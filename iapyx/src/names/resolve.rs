@@ -27,8 +27,8 @@ use iapyx_syntax::SyntaxKind::*;
 
 use super::build::{
     self, ArrayShape, BindForm, BindTarget, BoundInstances, Builder, ClassArgument, ClassBindings,
-    Declared, HeldArgument, HeldAssignments, InBind, PendingTarget, PendingType, Placed,
-    TypeActual, TypeName, TypeRef,
+    Declared, HeldArgument, HeldAssignments, InBind, OutsideClass, PendingTarget, PendingType,
+    Placed, TypeActual, TypeName, TypeRef,
 };
 use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
@@ -100,6 +100,30 @@ pub(super) fn source_loc(file: FileId, node: &SyntaxNode) -> crate::design::Loc 
     crate::design::Loc::new(file as u32, range.start.as_usize(), range.end.as_usize())
 }
 
+/// The class and the member a declaration outside the class names, `C` and
+/// `m` in `function C::m` (IEEE 1800 §8.24) and `C` and `k` in `constraint
+/// C::k { ... }` (§18.5.1).
+struct NamedOutside {
+    path: SyntaxNode,
+    /// The name as it is written, `pk::C::m`.
+    written: String,
+    /// What is written before the member, `pk::C`.
+    class: String,
+    member: String,
+    element: ElementId,
+    /// The symbol the name of the class reaches.
+    symbol: Option<SymbolId>,
+}
+
+/// The name of a declaration outside its class: a method writes it in its
+/// `NAME`, and a constraint has it in place of one.
+fn outside_class_name(declaration: &SyntaxNode) -> Option<SyntaxNode> {
+    match declaration.child_node(NAME) {
+        Some(name) => name.child_node(PATH_EXPR),
+        None => declaration.child_node(PATH_EXPR),
+    }
+}
+
 /// Operations whose lexical bindings depend on earlier source locations.
 pub(super) enum OrderedUse {
     Name(ScopeId, String),
@@ -109,11 +133,12 @@ pub(super) enum OrderedUse {
         first: bool,
         clause: Clause,
     },
-    ExternalMethod {
+    /// A method or a constraint declared outside its class.
+    External {
         scope: ScopeId,
         file: FileId,
         node: SyntaxNode,
-        kind: ScopeKind,
+        completes: OutsideClass,
     },
     Export {
         element: ElementId,
@@ -2342,33 +2367,32 @@ impl Builder {
             .is_some_and(|target| self.require_type(target).is_ok())
     }
 
-    /// The declarations of methods outside their class, `function C::m` (IEEE
-    /// 1800 §8.24): the class declares the prototype, `extern function int
-    /// m(...)`, and the declaration outside gives the method its body, whose
-    /// names are read in the class, then in the scopes that enclose it. The
-    /// declaration shall follow the class and be in the scope of the class,
-    /// shall match the prototype, and shall be the only one for the method.
-    /// A method of a nested class is defined in the scope that declares the
-    /// nested class, `D::m` inside `C` after `endclass` of `D` (§8.23,
-    /// §8.24); `C::D::m` after both classes is outside that scope. The class
-    /// is named where the declaration is: through the class that declares
-    /// it, `C::D::m` inside `C`, through its package, `pk::G::m`, which
-    /// is in the scope of the class only where it is written in the package,
-    /// or through `$unit`, `$unit::G::m`, for a class the compilation unit
-    /// declares (§3.12.1), in the compilation unit alone. Each name before
-    /// the last is a class declared in the class before it. The type before
-    /// the name of the method is read in the scope of the declaration, and
-    /// the arguments and the body in the class. Each rule the declaration
-    /// breaks is reported at the declaration.
-    fn resolve_out_of_block(
+    /// The class a declaration outside it names, `C` in `function C::m`
+    /// (IEEE 1800 §8.24) and in `constraint C::k { ... }` (§18.5.1), where
+    /// the class declares the prototype. The declaration shall follow the
+    /// class and be in the scope of the class. A member of a nested class is
+    /// completed in the scope that declares the nested class, `D::m` inside
+    /// `C` after `endclass` of `D` (§8.23, §8.24); `C::D::m` after both
+    /// classes is outside that scope. The class is named where the
+    /// declaration is: through the class that declares it, `C::D::m` inside
+    /// `C`, through its package, `pk::G::m`, which is in the scope of the
+    /// class only where it is written in the package, or through `$unit`,
+    /// `$unit::G::m`, for a class the compilation unit declares (§3.12.1),
+    /// in the compilation unit alone. Each name before the last is a class
+    /// declared in the class before it. Each rule the declaration breaks is
+    /// reported at its name.
+    fn class_named_outside(
         &mut self,
         scope: ScopeId,
         file: FileId,
-        node: SyntaxNode,
-        kind: ScopeKind,
-    ) -> Option<(ScopeId, usize)> {
-        let name = node.child_node(NAME)?;
-        let path = name.child_node(PATH_EXPR)?;
+        node: &SyntaxNode,
+        completes: OutsideClass,
+    ) -> Option<NamedOutside> {
+        let noun = match completes {
+            OutsideClass::Method(_) => "method",
+            OutsideClass::Constraint => "constraint",
+        };
+        let path = outside_class_name(node)?;
         let parsed = path::parse(&path);
         if parsed.links.is_empty() || !parsed.links.iter().all(|&link| link == path::Link::Scope) {
             return None;
@@ -2381,8 +2405,7 @@ impl Builder {
         let classes = &parsed.segments[..parsed.segments.len() - 1];
         let written = parsed.text();
         let at = path.text_range();
-        let method = &last.text;
-        // The first name is read where the declaration is (§8.24). It
+        // The first name is read where the declaration is (§8.24, §18.5.1). It
         // names the class, or the package the class is named in,
         // `pk::G::m` (A.1.4, A.2.2.2); `$unit::G::m` names a class the
         // compilation unit declares (§3.12.1).
@@ -2416,7 +2439,7 @@ impl Builder {
                     file,
                     at,
                     format!(
-                        "`{written}` names `$unit`, which is the compilation-unit scope, not a class: a declaration outside the class names the class that declares the method ({written})"
+                        "`{written}` names `$unit`, which is the compilation-unit scope, not a class: a declaration outside the class names the class that declares the {noun} ({written})"
                     ),
                 );
                 return None;
@@ -2432,7 +2455,7 @@ impl Builder {
                         file,
                         at,
                         format!(
-                            "`{written}` names `{}`, which is a package, not a class: a declaration outside the class names the class that declares the method ({written})",
+                            "`{written}` names `{}`, which is a package, not a class: a declaration outside the class names the class that declares the {noun} ({written})",
                             first.text
                         ),
                     );
@@ -2446,8 +2469,8 @@ impl Builder {
         } else {
             (first, rest, found)
         };
-        // The class, with the scope it is declared in, which a
-        // declaration of its own methods shall be in (§8.24).
+        // The class, with the scope it is declared in, which a declaration
+        // of its own methods and constraints shall be in (§8.24, §18.5.1).
         let Some((declared, outer_element)) = declared.and_then(|symbol| {
             class_named(&self.tables(), Some(symbol)).map(|element| (symbol, element))
         }) else {
@@ -2456,9 +2479,9 @@ impl Builder {
                 .iter()
                 .any(|element| element.kind == ElementKind::Class && element.name == outer.text);
             let rule = if elsewhere && package.is_none() && !unit {
-                "a declaration outside the class shall be in the scope of the class"
+                "a declaration outside the class shall be in the scope of the class".to_owned()
             } else {
-                "a declaration outside the class names the class that declares the method"
+                format!("a declaration outside the class names the class that declares the {noun}")
             };
             let what = if let Some(package) = package {
                 format!(
@@ -2507,12 +2530,12 @@ impl Builder {
                 file,
                 at,
                 format!(
-                    "`{written}` names `{missing}`, which the class `{owner}` does not declare as a class: a declaration outside the class names the class that declares the method ({written})"
+                    "`{written}` names `{missing}`, which the class `{owner}` does not declare as a class: a declaration outside the class names the class that declares the {noun} ({written})"
                 ),
             );
             return None;
         }
-        // The declaration follows the class that declares the method: a
+        // The declaration follows the class that declares the prototype: a
         // nested class is defined inside the class that declares it,
         // after its own `endclass`. The diagnostic names the first class
         // of the name the declaration precedes.
@@ -2562,7 +2585,57 @@ impl Builder {
             .map(|class| class.text.as_str())
             .collect::<Vec<_>>()
             .join("::");
-        let class_scope = self.elements[element].scope;
+        Some(NamedOutside {
+            member: last.text.clone(),
+            path,
+            written,
+            class,
+            element,
+            symbol: class_symbol,
+        })
+    }
+
+    /// Reports the second declaration outside the class for one prototype.
+    fn outside_again(
+        &mut self,
+        file: FileId,
+        at: TextRange,
+        written: &str,
+        (first_file, first): (FileId, TextRange),
+    ) {
+        let mut where_ = self.position(first_file, first);
+        if first_file != file {
+            where_ = format!("{}:{where_}", self.files[first_file].name);
+        }
+        self.error(
+            file,
+            at,
+            format!(
+                "`{written}` is declared outside the class again: the first declaration is at {where_} ({written})"
+            ),
+        );
+    }
+
+    /// The declarations of methods outside their class, `function C::m` (IEEE
+    /// 1800 §8.24): the class declares the prototype, `extern function int
+    /// m(...)`, and the declaration outside gives the method its body, whose
+    /// names are read in the class, then in the scopes that enclose it. The
+    /// declaration names the class (`class_named_outside`), shall match the
+    /// prototype, and shall be the only one for the method. The type before
+    /// the name of the method is read in the scope of the declaration, and
+    /// the arguments and the body in the class. Each rule the declaration
+    /// breaks is reported at the declaration.
+    fn resolve_out_of_block(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: SyntaxNode,
+        kind: ScopeKind,
+    ) -> Option<(ScopeId, usize)> {
+        let named = self.class_named_outside(scope, file, &node, OutsideClass::Method(kind))?;
+        let (written, class, method) = (&named.written, &named.class, &named.member);
+        let at = named.path.text_range();
+        let class_scope = self.elements[named.element].scope;
         let prototype = self.scopes[class_scope].symbols.get(method).copied();
         let (symbol, prototype_kind) = match prototype
             .map(|symbol| (symbol, &self.symbols[symbol].kind))
@@ -2607,17 +2680,8 @@ impl Builder {
         }
         let inner = self.symbols[symbol].members?;
         if let Some((first, first_file, _)) = self.out_of_block_bodies.get(&inner) {
-            let mut where_ = self.position(*first_file, first.text_range());
-            if *first_file != file {
-                where_ = format!("{}:{where_}", self.files[*first_file].name);
-            }
-            self.error(
-                file,
-                at,
-                format!(
-                    "`{written}` is declared outside the class again: the first declaration is at {where_} ({written})"
-                ),
-            );
+            let first = (*first_file, first.text_range());
+            self.outside_again(file, at, written, first);
             return None;
         }
         if let Some(difference) = method_argument_mismatch(method, &in_class, &node) {
@@ -2642,14 +2706,100 @@ impl Builder {
         // The name of the class is a reference to the class the method
         // is declared in.
         self.references.push(Reference {
-            node: path.clone(),
+            node: named.path,
             scope,
             file,
-            target: class_symbol.map(Target::Symbol),
+            target: named.symbol.map(Target::Symbol),
             instance: None,
             sites: Vec::new(),
         });
         Some((inner, existing_types))
+    }
+
+    /// The constraint declared outside its class, `constraint C::k { ... }`
+    /// (IEEE 1800 §18.5.1): the class declares the prototype, `extern
+    /// constraint k;` or `constraint k;`, and the declaration outside gives
+    /// it its block. The declaration names the class
+    /// (`class_named_outside`) and shall be the only one for the prototype.
+    /// A constraint that has its block in the class and a pure one (§18.5.2)
+    /// take none. Returns the scope of the class, in which the names of the
+    /// block are read. Each rule the declaration breaks is reported once, at
+    /// its name, and its block is then not read.
+    fn resolve_external_constraint(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> Option<ScopeId> {
+        let named = self.class_named_outside(scope, file, node, OutsideClass::Constraint)?;
+        let (written, class, constraint) = (&named.written, &named.class, &named.member);
+        let at = named.path.text_range();
+        let class_scope = self.elements[named.element].scope;
+        let prototype = self.scopes[class_scope]
+            .symbols
+            .get(constraint)
+            .copied()
+            .and_then(|symbol| {
+                let declared = &self.symbols[symbol];
+                (declared.kind == SymbolKind::Constraint)
+                    .then(|| ast::ConstraintDecl::cast(declared.node.clone()))
+                    .flatten()
+                    .map(|prototype| (symbol, prototype))
+            });
+        let Some((symbol, prototype)) = prototype else {
+            self.error(
+                file,
+                at,
+                format!(
+                    "`{class}` declares no constraint `{constraint}` for the declaration outside the class to give a block ({written})"
+                ),
+            );
+            return None;
+        };
+        if prototype.is_pure() {
+            self.error(
+                file,
+                at,
+                format!(
+                    "the constraint `{constraint}` of `{class}` is pure, so `{written}` gives it no block: a class derived from `{class}` declares it ({written})"
+                ),
+            );
+            return None;
+        }
+        if prototype.block().is_some() {
+            self.error(
+                file,
+                at,
+                format!(
+                    "the constraint `{constraint}` of `{class}` has its block in the class, and `{written}` declares it again ({written})"
+                ),
+            );
+            return None;
+        }
+        if let Some((first, first_file)) = self.out_of_block_constraints.get(&symbol) {
+            let first = (*first_file, first.text_range());
+            self.outside_again(file, at, written, first);
+            return None;
+        }
+        self.out_of_block_constraints
+            .insert(symbol, (node.clone(), file));
+        self.references.push(Reference {
+            node: named.path,
+            scope,
+            file,
+            target: Some(Target::Symbol(symbol)),
+            instance: None,
+            sites: Vec::new(),
+        });
+        Some(class_scope)
+    }
+
+    /// Reads the names of the block of a constraint in the scope of its
+    /// class, wherever the block is written (IEEE 1800 §18.5.1).
+    fn walk_constraint_block(&mut self, class: ScopeId, file: FileId, constraint: &SyntaxNode) {
+        if let Some(block) = constraint.child_node(CONSTRAINT_BLOCK) {
+            self.walk(class, file, &block);
+        }
     }
 
     /// The simple name `name` as seen from `scope`; `used` is where, so
@@ -2717,8 +2867,9 @@ impl Builder {
         }
         // At an extends clause, earlier references have selected any wildcard
         // base. Subsequent uses in the class can now find its inherited members.
-        // Bind external methods at their definitions, after the same earlier
-        // uses and bases. Their newly collected bodies also contribute uses.
+        // Bind external methods and constraints at their definitions, after the
+        // same earlier uses and bases. Their newly collected bodies also
+        // contribute uses.
         while let Some((used, actions)) = ordered.pop_first() {
             for action in actions {
                 match action {
@@ -2756,11 +2907,27 @@ impl Builder {
                     } => {
                         self.resolve_named_export(element, package, member, &item, used);
                     }
-                    OrderedUse::ExternalMethod {
+                    OrderedUse::External {
                         scope,
                         file,
                         node,
-                        kind,
+                        completes: OutsideClass::Constraint,
+                    } => {
+                        let Some(class) = self.resolve_external_constraint(scope, file, &node)
+                        else {
+                            continue;
+                        };
+                        self.wildcard_uses = Some(Vec::new());
+                        self.walk_constraint_block(class, file, &node);
+                        for (used, action) in self.wildcard_uses.take().unwrap() {
+                            ordered.entry(used).or_default().push(action);
+                        }
+                    }
+                    OrderedUse::External {
+                        scope,
+                        file,
+                        node,
+                        completes: OutsideClass::Method(kind),
                     } => {
                         let first_new_scope = self.scopes.len();
                         let Some((inner, existing_types)) =
@@ -2833,11 +3000,8 @@ impl Builder {
                 }
             }
         }
-        for (file, node, kind) in self.out_of_block.remove(&scope).unwrap_or_default() {
-            let Some(path) = node
-                .child_node(NAME)
-                .and_then(|name| name.child_node(PATH_EXPR))
-            else {
+        for (file, node, completes) in self.out_of_block.remove(&scope).unwrap_or_default() {
+            let Some(path) = outside_class_name(&node) else {
                 continue;
             };
             // Read a leading return type at its position before the qualifier.
@@ -2849,11 +3013,11 @@ impl Builder {
             }
             self.wildcard_uses.as_mut().unwrap().push((
                 Use::at(file, &path),
-                OrderedUse::ExternalMethod {
+                OrderedUse::External {
                     scope,
                     file,
                     node,
-                    kind,
+                    completes,
                 },
             ));
         }
@@ -7044,6 +7208,17 @@ impl Builder {
         };
         let prototype_start = self.references.len();
         self.walk(scope, file, &node);
+        if self.scopes[scope].kind == ScopeKind::Class && !self.out_of_block_constraints.is_empty()
+        {
+            let outside: Vec<_> = self.scopes[scope]
+                .symbols
+                .values()
+                .filter_map(|symbol| self.out_of_block_constraints.get(symbol).cloned())
+                .collect();
+            for (constraint, file) in outside {
+                self.walk_constraint_block(scope, file, &constraint);
+            }
+        }
         if let Some((body, body_file, declared_in)) = self.out_of_block_bodies.get(&scope).cloned()
         {
             let definition_start = self.references.len();
@@ -7308,6 +7483,9 @@ impl Builder {
                 ScopeKind::Covergroup,
             ),
             kind if opens_scope(kind) => {}
+            // The block of a constraint declared outside its class is read in
+            // the class (§18.5.1), once the declaration is bound to it.
+            CONSTRAINT_DECL if build::completes_constraint(&child) => {}
             IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
             DECL_ITEM | BLOCKING_ASSIGN | NONBLOCKING_ASSIGN => {
                 self.walk(scope, file, &child);
