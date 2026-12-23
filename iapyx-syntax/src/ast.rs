@@ -674,6 +674,13 @@ fn first_text_past<'a>(node: &'a SyntaxNode, skip: &[SyntaxKind]) -> Option<&'a 
         .map(|token| node.text_at(token.text_range()))
 }
 
+/// The kind of the first thing a port writes, past its attribute instances.
+fn first_written(port: &SyntaxNode) -> Option<SyntaxKind> {
+    port.children_with_tokens()
+        .map(|element| element.kind())
+        .find(|kind| !kind.is_trivia() && *kind != ATTRIBUTE)
+}
+
 fn port_direction(node: &SyntaxNode) -> Option<&str> {
     direct_tokens(node)
         .find(|token| token.kind().is_port_direction())
@@ -1372,6 +1379,15 @@ impl PortDecl {
         self.direction().is_some() && self.0.children_with_tokens().any(|part| part.kind() == DOT)
     }
 
+    /// Whether the port takes the type of the port before it in the list, as
+    /// the `b` of `input [7:0] a, b` does: it writes nothing before its
+    /// declarator but attribute instances (IEEE 1800-2017 §23.2.2.3). A
+    /// `NAME` there is the interface of an interface port, not a declarator.
+    /// The first port of a list has none before it to take a type from.
+    pub fn inherits_type(&self) -> bool {
+        first_written(&self.0) == Some(DECL_ITEM)
+    }
+
     /// The names declared.
     pub fn names(&self) -> Vec<DeclItem> {
         self.0
@@ -1858,6 +1874,15 @@ impl TfPort {
     /// The direction: `input`, `output`, `inout`, `ref` or none.
     pub fn direction(&self) -> Option<&str> {
         direct_token_text(&self.0, &[KW_input, KW_output, KW_inout, KW_ref])
+    }
+
+    /// Whether the port takes the type of the port before it in the list, as
+    /// the `b` of `f(input [7:0] a, b)` does: it writes nothing before its
+    /// name but attribute instances (IEEE 1800-2017 §13.3, §13.4, A.2.7).
+    /// Read as Verilog-2005, the name has no declarator around it. The first
+    /// port of a list has none before it to take a type from.
+    pub fn inherits_type(&self) -> bool {
+        matches!(first_written(&self.0), Some(DECL_ITEM | NAME))
     }
 
     /// Whether an assertion port is declared `local` (IEEE 1800 §16.7, §16.15).

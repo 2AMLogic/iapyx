@@ -1,5 +1,3 @@
-- Verilog-2005 and SystemVerilog tasks and functions accept ports interleaved
-  with body declarations. A port range uses preceding local parameters and
-  variable types, including in constant function calls. For example, a body
-  parameter `N = 4` gives a following `input [N-1:0] a` four bits even
-  when the enclosing module declares `N = 2`.
+- The body of a task or function can declare parameters, variables and
+  events ahead of a port declaration. Each port reads what the body declares
+  above it, and the arguments keep the order of their port declarations.

@@ -827,28 +827,23 @@ struct Failure {
     sites: Vec<InstanceId>,
 }
 
+/// What reading a path resolved to, and the diagnostics it reported.
+type Reading = (Resolved, Vec<super::Diagnostic>);
+
 /// A symbol found above the reader can take its type from the instance
 /// that declares it (§6.20.3, §23.8). Keep that instance with the first
 /// name so readers can share a lookup only when they found the same value.
 type PathStart = (Cursor, Option<InstanceId>);
 
-/// The reader and the instance supplying its first name’s type, if found upward.
-#[derive(Clone, Copy, Debug)]
-struct LookupSite {
-    reader: InstanceId,
-    upward_owner: Option<InstanceId>,
-}
+/// For each instance that reads a hierarchical name, where the upward
+/// search of its first name got to (§23.8): each scope that has the name,
+/// nearest first; none when no enclosing instance declares it.
+type SiteStarts = Vec<(InstanceId, Vec<PathStart>)>;
 
-impl From<InstanceId> for LookupSite {
-    fn from(reader: InstanceId) -> Self {
-        Self {
-            reader,
-            upward_owner: None,
-        }
-    }
+/// The one place a first name got to.
+fn one(cursor: Cursor) -> Vec<PathStart> {
+    vec![(cursor, None)]
 }
-
-type SiteStarts = Vec<(LookupSite, Option<Cursor>)>;
 
 /// Where the first name of a hierarchical name got to.
 #[derive(Clone, Debug)]
@@ -1231,6 +1226,10 @@ struct Resolved {
     /// parameters of its class (§8.25.1): the bindings a typedef or a
     /// static property read through `C#(D)::` is declared against.
     scope_arguments: ClassBindings,
+    /// A path that did not resolve stopped in a value it reached after its
+    /// first name, after which the upward search takes no further step
+    /// (§23.8).
+    stopped: bool,
 }
 
 impl Resolved {
@@ -1243,6 +1242,7 @@ impl Resolved {
             through: None,
             array: None,
             scope_arguments: Vec::new(),
+            stopped: false,
         }
     }
 
@@ -11574,7 +11574,7 @@ impl Builder {
                                     let cursor = self
                                         .cursor_of(symbol, Some(reading))
                                         .unwrap_or(Cursor::Symbol(symbol));
-                                    (reading.into(), Some(cursor))
+                                    (reading, one(cursor))
                                 })
                                 .collect();
                             resolved = self
@@ -11724,7 +11724,7 @@ impl Builder {
                 head = Head::Downward(
                     sites
                         .iter()
-                        .map(|&site| (site.into(), Some(cursor.clone())))
+                        .map(|&site| (site, one(cursor.clone())))
                         .collect(),
                 );
             }
@@ -11762,20 +11762,20 @@ impl Builder {
         if !matches!(usage, PathUse::Value | PathUse::TypeQuery) {
             return true;
         }
-        let declared_in = |cursor: &Option<Cursor>| {
+        let declared_in = |cursor: &Cursor| {
             let scope = match cursor {
-                Some(Cursor::Symbol(id) | Cursor::Member(id)) => self.symbols[*id].scope,
-                Some(Cursor::Scope(scope, _)) => *scope,
+                Cursor::Symbol(id) | Cursor::Member(id) => self.symbols[*id].scope,
+                Cursor::Scope(scope, _) => *scope,
                 _ => return false,
             };
             self.element_of(self.scope_outside_classes(scope))
                 .is_some_and(|element| self.modules_with_type_parameters.contains(&element))
         };
         match head {
-            Head::Lexical(cursor) => declared_in(cursor),
-            Head::Each(found) | Head::Downward(found) => {
-                found.iter().any(|(_, cursor)| declared_in(cursor))
-            }
+            Head::Lexical(cursor) => cursor.as_ref().is_some_and(declared_in),
+            Head::Each(found) | Head::Downward(found) => found
+                .iter()
+                .any(|(_, starts)| starts.iter().any(|(cursor, _)| declared_in(cursor))),
         }
     }
 
@@ -11839,6 +11839,7 @@ impl Builder {
         let mut last_instance = None;
         let mut through = None;
         let mut array = None;
+        let mut stopped = false;
         let mut iterations: Vec<Iteration> = Vec::new();
         let specialized = (usage.retains_receiver() || upward_owner.is_some())
             && self.plan.is_some()
@@ -12239,6 +12240,11 @@ impl Builder {
                     )
                 }
             };
+            // Once a name after the first matched an object, a structure, a
+            // union, a class or a covergroup, no further upwards step is
+            // taken even if the next name finds no match (§23.8).
+            stopped =
+                stepped.is_none() && link == Link::Member && index > 1 && self.is_object(&current);
             // A member held for the specializations of a generic class, one
             // of a value whose type a type parameter gives, ends the read
             // of the path here: the names after it are read in each
@@ -12393,6 +12399,27 @@ impl Builder {
             through,
             array,
             scope_arguments,
+            stopped,
+        }
+    }
+
+    /// Whether a failed member of `cursor` ends the upward search of the
+    /// path (§23.8): the path reached an object after its first name, a
+    /// member of a value or a value itself. An instance, a subprogram, a
+    /// block and a view of an interface are scopes, which the search goes
+    /// on past.
+    fn is_object(&self, cursor: &Cursor) -> bool {
+        match cursor {
+            Cursor::Member(_) => true,
+            Cursor::Symbol(symbol) => !matches!(
+                self.symbols[*symbol].kind,
+                SymbolKind::Instance { .. }
+                    | SymbolKind::CheckerInstance { .. }
+                    | SymbolKind::ConditionalScope(_)
+                    | SymbolKind::Function
+                    | SymbolKind::Task
+            ),
+            _ => false,
         }
     }
 
@@ -12658,7 +12685,9 @@ impl Builder {
             )
     }
 
-    /// Reads the path from what each instance found. Readers with the same
+    /// Reads the path from what each instance found. A reader whose first
+    /// name several enclosing scopes have reads it from the nearest one
+    /// where the whole path is read ([`Self::choose`]). Readers with the same
     /// cursor and declaring instance can share a result when they supply no
     /// indices. A diagnostic shared by only some readers names those instances.
     fn follow_each(
@@ -12669,16 +12698,26 @@ impl Builder {
         resolve: impl Fn(&mut Self, PathStart, &str, &[InstanceId]) -> Resolved,
     ) -> Resolved {
         let total = found.len();
-        let mut groups = Vec::new();
+        // Each group: where it reads the path from, the readers it covers
+        // by their index, and what it read already, when choosing the start
+        // read the path.
+        let mut groups: Vec<(Option<PathStart>, Vec<usize>, Option<Reading>)> = Vec::new();
         let mut by_cursor = HashMap::new();
-        for (index, (site, cursor)) in found.iter().enumerate() {
-            let own = indexed.then_some(site.reader);
-            let start = cursor.clone().map(|cursor| (cursor, site.upward_owner));
+        for (index, &(reader, ref starts)) in found.iter().enumerate() {
+            let (start, reading) = if starts.len() > 1 {
+                let (start, resolved, reported) = self.choose(reader, starts, text, &resolve);
+                (Some(start), Some((resolved, reported)))
+            } else {
+                (starts.first().cloned(), None)
+            };
+            // A reader that chose among several starts was read on its own.
+            let own = (indexed || reading.is_some()).then_some(reader);
             let group = by_cursor.entry((start.clone(), own)).or_insert_with(|| {
-                groups.push((start, Vec::new()));
+                groups.push((start, Vec::new(), None));
                 groups.len() - 1
             });
             groups[*group].1.push(index);
+            groups[*group].2 = reading;
         }
         // Each group is read on its own, and its diagnostics held back: groups
         // that fail the same way report once, naming the instances of all of
@@ -12691,14 +12730,22 @@ impl Builder {
         // instance; keep those of the first reading for a type reference.
         let mut scope_arguments = Vec::new();
         let mut failures: Vec<Failure> = Vec::new();
-        for (start, indices) in groups {
+        for (start, indices, reading) in groups {
             let Some(start) = start else {
                 continue;
             };
             // The instances this group reads the name in.
-            let sites: Vec<InstanceId> =
-                indices.iter().map(|&index| found[index].0.reader).collect();
-            let before = self.diagnostics.len();
+            let sites: Vec<InstanceId> = indices.iter().map(|&index| found[index].0).collect();
+            let (resolved, reported) = match reading {
+                Some(reading) => reading,
+                None => {
+                    let before = self.diagnostics.len();
+                    let resolved = resolve(self, start.clone(), text, &sites);
+                    let reported: Vec<super::Diagnostic> =
+                        self.diagnostics.drain(before..).collect();
+                    (resolved, reported)
+                }
+            };
             let Resolved {
                 target,
                 instance,
@@ -12707,8 +12754,7 @@ impl Builder {
                 array: found_array,
                 scope_arguments: found_arguments,
                 ..
-            } = resolve(self, start.clone(), text, &sites);
-            let reported: Vec<super::Diagnostic> = self.diagnostics.drain(before..).collect();
+            } = resolved;
             for &index in &indices {
                 read[index] = Some((target, instance));
             }
@@ -12751,19 +12797,19 @@ impl Builder {
                 continue;
             }
             covered.sort_unstable();
-            let instances: Vec<InstanceId> =
-                covered.iter().map(|&index| found[index].0.reader).collect();
+            let instances: Vec<InstanceId> = covered.iter().map(|&index| found[index].0).collect();
             let named = format!("{text} {}", self.among(&instances));
             resolve(self, start, &named, &sites);
         }
         let (target, instance) = read.first().copied().flatten().unwrap_or((None, None));
         let sites: Vec<Site> = found
-            .into_iter()
+            .iter()
+            .cloned()
             .zip(read)
             .map(|((instance, _), read)| {
                 let (target, descended) = read.unwrap_or((None, None));
                 Site {
-                    instance: instance.reader,
+                    instance,
                     target,
                     descended,
                 }
@@ -12780,7 +12826,46 @@ impl Builder {
             through,
             array,
             scope_arguments,
+            stopped: false,
         }
+    }
+
+    /// Where the path is read from in the instance `reader`, among the
+    /// starts `starts` its first name got to, nearest first (§23.8): the
+    /// nearest one from which every name of the path is read. A scope that
+    /// has the first name and not the rest does not end the search, nor
+    /// does a net or a variable of the name; a value the path reaches
+    /// after its first name does. When no start reads the whole path, the
+    /// nearest reports what it found, as the only start would. Returns what
+    /// was read from the start chosen, with the diagnostics it reported.
+    fn choose(
+        &mut self,
+        reader: InstanceId,
+        starts: &[PathStart],
+        text: &str,
+        resolve: &impl Fn(&mut Self, PathStart, &str, &[InstanceId]) -> Resolved,
+    ) -> (PathStart, Resolved, Vec<super::Diagnostic>) {
+        let mut nearest: Option<Reading> = None;
+        for start in starts {
+            let before = self.diagnostics.len();
+            let resolved = resolve(self, start.clone(), text, &[reader]);
+            let reported: Vec<super::Diagnostic> = self.diagnostics.drain(before..).collect();
+            // A path held for the specializations of a class reports nothing
+            // and resolves to nothing, and ends the search as well.
+            let complete = resolved.target.is_some() || reported.is_empty();
+            let stopped = resolved.stopped;
+            if complete {
+                return (start.clone(), resolved, reported);
+            }
+            if nearest.is_none() {
+                nearest = Some((resolved, reported));
+            }
+            if stopped {
+                break;
+            }
+        }
+        let (resolved, reported) = nearest.expect("a reader is given at least one start");
+        (starts[0].clone(), resolved, reported)
     }
 
     /// `in the instance `top.c``, or `in the instances `top.a.c` and
@@ -13342,14 +13427,14 @@ impl Builder {
                 let mut found = Vec::new();
                 let mut missing = Vec::new();
                 for &reader in self.reference_sites(scope, &site) {
-                    let (start, cursor) = match self.cursor_of(symbol, Some(reader)) {
-                        Some(cursor) => (reader.into(), Some(cursor)),
+                    let starts = match self.cursor_of(symbol, Some(reader)) {
+                        Some(cursor) => one(cursor),
                         None => self.search_upward(reader, &first.text, used),
                     };
-                    if cursor.is_none() {
+                    if starts.is_empty() {
                         missing.push(reader);
                     }
-                    found.push((start, cursor));
+                    found.push((reader, starts));
                 }
                 if !missing.is_empty() {
                     self.error(
@@ -13416,7 +13501,7 @@ impl Builder {
             return Head::Downward(
                 sites
                     .iter()
-                    .map(|&id| (id.into(), cursor(Some(id))))
+                    .map(|&id| (id, cursor(Some(id)).map_or_else(Vec::new, one)))
                     .collect(),
             );
         }
@@ -13492,7 +13577,7 @@ impl Builder {
                 }
                 _ => None,
             };
-            found.push((site.into(), cursor));
+            found.push((site, cursor.map_or_else(Vec::new, one)));
         }
         self.unconnected(file, &first.node, text, port, &open, found.len());
         found
@@ -14408,12 +14493,15 @@ impl Builder {
     /// Upward name referencing, through each instance of the element the
     /// name is written in: the scopes that enclose the instance, instance by
     /// instance, then the top-level instances under `$root` (IEEE 1800
-    /// §23.8). An element instantiated in more than one place resolves the
-    /// name in each of its instances, so one name may be found by some and
-    /// not by others; each that does not find it is reported. `miss` is why
-    /// the scopes where the name is written did not find it: a declaration
-    /// that follows the use is the reason to give when no instance finds
-    /// the name either.
+    /// §23.8). Each instance that has the name in several scopes keeps them
+    /// all, nearest first ([`Self::search_upward`]), and the path is read
+    /// from the nearest one that reads it whole ([`Self::choose`]). An
+    /// element instantiated in more than one place resolves the name in
+    /// each of its instances, so one name may be found by some and not by
+    /// others; each that does not find it is reported. `miss` is why the
+    /// scopes where the name is written did not find it: a declaration that
+    /// follows the use is the reason to give when no instance finds the
+    /// name either.
     fn upward(
         &mut self,
         scope: ScopeId,
@@ -14427,15 +14515,21 @@ impl Builder {
         let sites = self.reference_sites(scope, &site).to_vec();
         let mut found: SiteStarts = sites
             .iter()
-            .map(|&site| self.search_upward(site, name, self.used(file, &first.node)))
+            .map(|&site| {
+                (
+                    site,
+                    self.search_upward(site, name, self.used(file, &first.node)),
+                )
+            })
             .collect();
         // `get_randstate.len()` in a class reads the result of the method
         // built into its object where nothing else declares the name.
-        if matches!(miss, Miss::NotFound) && found.iter().any(|(_, found)| found.is_none()) {
+        if matches!(miss, Miss::NotFound) && found.iter().any(|(_, starts)| starts.is_empty()) {
             if let Some(method) = self.called_object_method(scope, first, file, text, false) {
-                for (_, start) in &mut found {
-                    if start.is_none() {
-                        start.clone_from(&method);
+                let start = method.map_or_else(Vec::new, one);
+                for (_, starts) in &mut found {
+                    if starts.is_empty() {
+                        starts.clone_from(&start);
                     }
                 }
                 return found;
@@ -14443,8 +14537,8 @@ impl Builder {
         }
         let missing: Vec<InstanceId> = found
             .iter()
-            .filter(|(_, found)| found.is_none())
-            .map(|(site, _)| site.reader)
+            .filter(|(_, starts)| starts.is_empty())
+            .map(|&(reader, _)| reader)
             .collect();
         let reason = if self.in_bind == InBind::Instance {
             BIND_TARGET
@@ -14482,25 +14576,27 @@ impl Builder {
         found
     }
 
-    /// The upward search of `name` from the instance `site`. In `site`
-    /// itself the search is over the scopes the name is written in, so a
-    /// declaration that follows the use at `used` is not visible there
-    /// either (§6.5, §23.7).
-    fn search_upward(
-        &self,
-        site: InstanceId,
-        name: &str,
-        used: Option<Use>,
-    ) -> (LookupSite, Option<Cursor>) {
+    /// The upward search of `name` from the instance `site` (IEEE 1800
+    /// §23.8): each place the name is found, nearest first, and with a
+    /// value, the instance whose arguments supply its type. In each
+    /// instance, the instance itself when it, or its element, has the
+    /// name; then what the scopes around the instance declared in it have,
+    /// up to its element. A scope that has the name and not the rest of a
+    /// path does not end the search, so all of them are kept, and the last
+    /// is the top-level instance of the name. In `site` itself the search
+    /// is over the scopes the name is written in, so a declaration that
+    /// follows the use at `used` is not visible there either (§6.5, §23.7).
+    fn search_upward(&self, site: InstanceId, name: &str, used: Option<Use>) -> Vec<PathStart> {
+        let mut starts = Vec::new();
         let mut current = site;
         while current != ROOT {
             let instance = &self.instances[current];
-            if instance.name == name
+            let itself = instance.name == name
                 || instance
                     .element
-                    .is_some_and(|id| self.elements[id].name == name)
-            {
-                return (site.into(), Some(Cursor::Instance(current)));
+                    .is_some_and(|id| self.elements[id].name == name);
+            if itself {
+                starts.push((Cursor::Instance(current), None));
             }
             let mut lexical = Some(instance.scope);
             while let Some(id) = lexical {
@@ -14508,19 +14604,18 @@ impl Builder {
                     current != site || declared_before(&self.tables(), id, *symbol, used)
                 }) {
                     if let Some(cursor) = self.cursor_of(symbol, instance.parent) {
-                        let upward_owner = instance.parent.filter(|&owner| {
-                            matches!(cursor, Cursor::Symbol(_))
-                                && self.instances[owner].element.is_some_and(|el| {
-                                    self.modules_with_type_parameters.contains(&el)
-                                })
-                        });
-                        return (
-                            LookupSite {
-                                reader: site,
-                                upward_owner,
-                            },
-                            Some(cursor),
-                        );
+                        // The instance itself, found again by its declaration.
+                        let again =
+                            itself && matches!(cursor, Cursor::Instance(id) if id == current);
+                        if !again {
+                            let upward_owner = instance.parent.filter(|&owner| {
+                                matches!(cursor, Cursor::Symbol(_))
+                                    && self.instances[owner].element.is_some_and(|el| {
+                                        self.modules_with_type_parameters.contains(&el)
+                                    })
+                            });
+                            starts.push((cursor, upward_owner));
+                        }
                     }
                 }
                 if self.scopes[id].element.is_some() {
@@ -14530,10 +14625,16 @@ impl Builder {
             }
             current = instance.parent.unwrap_or(ROOT);
         }
-        (
-            site.into(),
-            self.children_of_root(name).map(Cursor::Instance),
-        )
+        // The top-level instance of the name, unless the search reached it.
+        if let Some(child) = self.children_of_root(name) {
+            let reached = starts
+                .iter()
+                .any(|(cursor, _)| matches!(cursor, Cursor::Instance(id) if *id == child));
+            if !reached {
+                starts.push((Cursor::Instance(child), None));
+            }
+        }
+        starts
     }
 
     /// The instance directly under `$root` named `name`.
@@ -15233,10 +15334,10 @@ impl Builder {
     /// one its call randomizes (§18.7.1). The initializer of a property and
     /// the arguments the header gives the base class are read while the
     /// object is constructed (§8.7, §8.17): §8.11 lists neither as a place
-    /// for `this`, which both references read in the initializer. A static
-    /// property is part of no object (§8.9), and any other expression in
-    /// the body of a class, a dimension or the value of a parameter, is a
-    /// constant.
+    /// for `this`, which both references read in the initializer and in the
+    /// arguments. A static property is part of no object (§8.9), and any
+    /// other expression in the body of a class, a dimension or the value of
+    /// a parameter, is a constant.
     fn object_of_class(
         &self,
         scope: ScopeId,

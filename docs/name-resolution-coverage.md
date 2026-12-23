@@ -362,12 +362,18 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **Rules**
 
 - Upward name referencing: the first name of a hierarchical name is searched where it is written, in the scopes that enclose the instance's declaration, then in each enclosing instance.
+- The search goes on through the enclosing scopes until every name of the path is matched: a scope that has the first name and not the rest of the path does not end it, nor does a net or a variable of the name, nor an index of an instance array that selects no element of the nearest one;
+- a path that reaches a structure, a union, a class or a covergroup after its first name takes no further upward step, and a path that no enclosing scope completes is reported where the nearest scope fails;
+- a first name found in the scopes of the module itself decides the path.
 - A value found there has the type supplied by that instance (§6.20.3);
 - a simple name does not leave its element
 
 **Read by**
 
 - `upward`
+- `search_upward`
+- `choose`
+- `is_object`
 - `head`
 
 **Tests**
@@ -378,6 +384,14 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_name_of_an_enclosing_module_is_not_reachable_by_its_simple_name`
 - `tests/name_resolution.rs::a_definition_name_only_reaches_an_enclosing_or_top_instance`
 - `tests/name_resolution.rs::an_upward_value_uses_the_type_of_each_enclosing_instance`
+- `tests/name_resolution.rs::the_upward_search_goes_on_past_a_scope_that_lacks_the_rest_of_the_path`
+- `tests/name_resolution.rs::the_upward_search_goes_on_past_an_instance_array_index_out_of_range`
+- `tests/name_resolution.rs::an_upward_task_call_goes_on_to_the_task_of_an_enclosing_instance`
+- `tests/name_resolution.rs::an_upward_name_goes_on_past_the_module_it_is_written_in_to_an_instance_of_its_name`
+- `tests/name_resolution.rs::a_net_of_the_first_name_that_does_not_complete_the_path_does_not_end_the_upward_search`
+- `tests/name_resolution.rs::a_path_that_reaches_a_structure_after_its_first_name_goes_no_further_up`
+- `tests/name_resolution.rs::a_path_no_enclosing_scope_completes_is_reported_where_the_nearest_scope_fails`
+- `tests/name_resolution.rs::a_first_name_of_the_module_itself_decides_the_path`
 
 ### §23.8
 
@@ -385,6 +399,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - Upward name referencing through every instance of an element instantiated more than once, including through the generate scopes that enclose each instance's declaration.
 - Each instance resolves the name through the instances that enclose it, so one name may denote a different declaration in each;
+- each goes on past a scope of its own that lacks the rest of the path, from a generate block to the module around it and to a top-level instance, on its own;
 - a name that resolves in one instance and not in another is reported in each instance that does not find it, and one no instance finds is reported once.
 - When those instances give different types to the same declaration, each reader selects the member in its enclosing instance’s type, including a type forwarded through another instantiation (§6.20.3).
 - Lookup uses the active generate branches and nonempty loops in each instantiation, and skips references whose enclosing scope has no sites.
@@ -396,6 +411,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `upward`
 - `search_upward`
 - `follow_each`
+- `choose`
 
 **Tests**
 
@@ -418,6 +434,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_inactive_reference_and_an_uninstantiated_module_have_no_lookup_sites`
 - `tests/name_resolution.rs::an_unnamed_generate_block_identifies_the_failing_instance`
 - `tests/name_resolution.rs::an_upward_value_uses_the_type_forwarded_to_the_declaring_instance`
+- `tests/name_resolution.rs::each_instance_goes_on_through_its_own_enclosing_instances`
+- `tests/name_resolution.rs::the_upward_search_goes_on_from_a_generate_block_and_to_a_top_level_instance`
 
 ### §23.6
 
@@ -1250,10 +1268,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A qualified instance member needs an implicit object of the declaring class or a derived class.
 - A nested class supplies its own object (§8.23).
 - The methods built into every object, `randomize()`, `srandom()` (§18.13.3), `get_randstate()`, `set_randstate()`, `rand_mode()` (§18.8) and `constraint_mode()` (§18.9), are read in a method of a class that is not static as they are on a handle: after `this` (§8.11), in parentheses or not, after `super` and by name, where they are methods of the object of the class, in a derived class, in a nested class, in a method declared outside the class and with an inline constraint (§18.7).
-- They are read the same way wherever else a class has an object: in the initializer of a property that is not static, which runs while the object is constructed (§8.7), in a constraint and in a covergroup of the class (§8.11), and in the arguments the header gives the base class, which the constructor passes on (§8.17).
+- They are read the same way wherever else a class has an object: in the initializer of a property that is not static, which runs while the object is constructed (§8.7), in a constraint and in a covergroup of the class (§8.11), and in the arguments the header gives the base class, which the constructor passes on (§8.17): `this` and `super` are read in those arguments, before a member the class or its base declares as before one of these methods.
 - `randomize` and `get_randstate` take no argument (§18.6.1, §18.13.4), so by name too they are called without parentheses (§13.5.5), as a statement, as a value and with a member of the result after them, `get_randstate.len()`;
 - a name that is assigned, triggered, disabled, iterated over by a `foreach` or written as the key of an assignment pattern is no call and is reported as declared nowhere.
 - A constraint, an inline one included, does not call `rand_mode` or `constraint_mode` on the object, as a function in a constraint does not change the constraints (§18.5.12): both are reported at the name.
+- By name, a top-level instance of the name is read before the built-in method (§23.8), and one without the rest of the path, as in `get_randstate.len()`, is reported at the first name it lacks, as both references do.
 - A method the class or its base declares under the name is the one that is read, after `this`, after `super` and by name;
 - after `::` the name is reported as one the class does not declare, and a name no class encloses is reported as declared nowhere.
 - A specialized qualifier must agree with the receiver’s value and type parameters (§8.25).
@@ -1297,7 +1316,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Neither reference reads a method declared outside its class named through `$unit`, so that form has no agreeing reference and the standard decides.
 - A method built into every object is not read after the name of the class, `C::randomize()` written in a method of `C`, which Verilator 5.054 accepts and Icarus Verilog 13.0 refuses at syntax;
 - whether the standard reads it is not checked.
-- §8.11 does not list the initializer of a property among the places for `this`, and the resolver reads `int y = this.x;` and `int y = this.randomize();` there, as the object exists by then (§8.7): both references accept the first, and Verilator 5.054 the second.
+- §8.11 lists neither the initializer of a property nor the arguments the header gives the base class among the places for `this`, and the resolver reads it in both, as the object exists by then (§8.7) and its constructor passes the arguments on (§8.17).
+- In the initializer, both references accept `int y = this.x;`, and Verilator 5.054 accepts `int y = this.randomize();`.
+- In the arguments, both references accept `extends B(this.x)` and `extends B(super.bx)`, and Verilator 5.054 accepts `extends B(this.get_randstate())` and stops on an internal fault at `extends B(this.randomize())`, which is no refusal of `this`.
+- Icarus Verilog 13.0 has none of the methods built into every object, so it refuses `randomize()` and `get_randstate()` in both places.
 - A property or a method of the class that is not static is not reported in the initializer of a static property when it is named by name or after `this`, `static int y = this.f();` and `static int y = f();`, which Verilator 5.054 refuses, and Icarus Verilog 13.0 refuses the first and crashes on the second;
 - after `::` it is reported.
 - Verilator 5.054 faults on `extends C#(D)::Inner` (`Extended class is unresolved`), so that form has no differential probe and the standard decides.
@@ -2116,7 +2138,9 @@ refused probe among `REJECTED`, with both references, the accepted ones
 in `builtin_methods_a_receiver_does_have_match_the_references`, and the
 calls a class makes on its own object in
 `builtin_methods_a_class_calls_on_its_own_object_match_the_references` and
-`builtin_methods_in_the_body_of_a_class_match_the_references`.
+`builtin_methods_in_the_body_of_a_class_match_the_references`. The
+properties read in the arguments a class header gives its base class are
+among `ACCEPTED`, with both references.
 
 | Probe | Verilator 5.054 | Icarus 13.0 | Resolver |
 |---|---|---|---|
@@ -2142,6 +2166,9 @@ calls a class makes on its own object in
 | `randomize() with { x > this.rand_mode(0); }`, and the same by name and after `super` | Reject, `'rand_mode()' with arguments cannot be called as a function` | Reject, `syntax error` | Reject at `rand_mode` (§18.5.12) |
 | `covergroup g; coverpoint this.randomize(); endgroup` in the class, and the same by name and after `super` | Accept, and after `super` reject, `'super' used on non-extended class` | Reject, `syntax error` | Accept: §8.11 allows `this` in a covergroup of a class, and `super` names the same object (§8.15) |
 | `class C extends B(randomize());` | Accept | Reject, ``No function named `randomize'`` | Accept: the constructor passes the arguments on (§8.17) |
+| `class C extends B(this.x);`, `x` a property of `C`, and `class C extends B(super.bx);`, `bx` a property of `B` | Accept | Accept | Accept: §8.11 does not list the arguments among the places for `this`, and both references read it there |
+| `class C extends B(this.randomize());`, and the same after `super` | Internal fault, `Internal Error`, which is no refusal | Reject, `randomize is not a method of class C`, and after `super` the same of class `B` | Accept, as `extends B(randomize())` is |
+| `class C extends B(this.get_randstate());`, the constructor of `B` taking a string, and the same after `super` | Accept | Reject, `get_randstate is not a method of class C`, and after `super` the same of class `B` | Accept, as `extends B(this.x)` is |
 | `randomize;` and `void'(randomize);` in a method, and the same after `this` and `super` | Accept | Reject, `Enable of unknown task` | Accept (§13.5.5) |
 | `s = get_randstate;`, `x = randomize;`, `if (!randomize) x = 1;` and `x = get_randstate.len();` in a method, and the same after `this` and `super` | Reject, `Can't find definition of variable: 'get_randstate'`, and `Can't find definition of scope/variable` for the last | Reject, ``Unable to bind wire/reg/memory `get_randstate'`` by name and `Class C has no property get_randstate.` after `this` | Accept: the parentheses of a class method that takes no argument are optional (§13.5.5) |
 | `x = h.randomize;`, `s = h.get_randstate;` and `x = h.get_randstate.len();` on a handle | Accept the first, reject the others, `Member 'get_randstate' not found in class 'C'` | Reject, `sorry: Nested member path not yet supported for class properties.`, and `sorry: Method name nesting is not supported yet.` for the last | Accept (§13.5.5) |
@@ -2177,6 +2204,30 @@ reports a name every instance fails to find once.
 | A child occurs only in an inactive branch | Accept. The upward reference has no instance in which to bind (§23.8, §27.5). | Accept | Accept |
 | A generate case matches `4'shf` to `4'hf`, selecting a child with no enclosing `l` | Reject. Case equality selects the arm with the missing name (§27.5, §23.8). | Reject | Reject |
 | No parent declares `l` | The name is not declared in any enclosing instance. | Reject | Reject |
+
+The search of the first name goes on through the enclosing scopes until
+every name of the path is matched (§23.8 b), c)). Each probe below has the
+one top `top`; `user` reads the path under `mid`, or under one of two
+parents, the parent has an `s` without what the path reads after it, and a
+scope around has one with it. Both references stop at the first scope that
+has the name. Icarus Verilog 13.0 and Verilator 5.054 ran as above, and
+`iapyx/tests/name_resolution_differential.rs` runs the programs.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `mid` instantiates `none s()`, `user` reads `s.x`, `top` instantiates `leaf s()` | Accept. The search goes on past the `s` of `mid` to the `s` of `top`, until all name components are matched. | Reject, cannot bind `s.x` in `top.m.u` | Reject, cannot find `x` in `s.x` |
+| `mid` instantiates `leaf s [0:1] ()`, `user` reads `s[3].x`, `top` instantiates `leaf s [0:3] ()` | Accept. An index that selects no element of the nearest array does not end the search. | Accept | Accept |
+| `mid` instantiates `none s()`, `user` calls `s.t` | Accept, by the same rule. | Accept | Reject, cannot find `t` in `s.t` |
+| `mid` declares `wire s`, `user` reads `s.x`, `top` instantiates `leaf s()` | Accept. A net or a variable that has the first name and does not complete the path does not end the search. | Accept | Reject, cannot find `s` |
+| `mid` instantiates `leafa s()`, whose struct `q` has no `b`; `top` instantiates `leafb s()`, whose `q` has one; `user` reads `s.q.b` | Reject. The path reached a structure after its first name: no further upwards step is taken. | Reject, `b` is not a member of the struct `q` | Reject, member `b` not found in the structure |
+| `user` itself instantiates `none s()` and reads `s.x`, `top` instantiates `leaf s()` | Reject. The first name is found in the scopes of the module itself, which decide the path. | Reject | Reject |
+| `user` is in the generate block `g` of `mid`, which instantiates `none s()`; `top` instantiates `leaf s()` | Accept. The search goes on from the generate block to the module around it, then to `top`. | Reject, cannot bind `s.x` in `top.m.g.u` | Reject |
+| No enclosing instance declares `s`, and `s` is a top-level module | Accept. The search goes on to the top-level instance. | Reject | Reject |
+| `user` is under `p1`, which instantiates `leaf s()`, and under `p2`, which instantiates `none s()`; `top` instantiates `leaf s()` | Accept. Each instance searches through its own enclosing instances: the first reads its own `s.x`, the second goes on to the one of `top`. | Reject, cannot bind `s.x` in `top.b.u` | Reject |
+
+A path that no enclosing scope completes is reported where the nearest
+scope fails, as before: `s.x` past an instance without `x` and a `top`
+without `s` reports `x` in `s`.
 
 A reference written `$root.top.l.q` (§23.6) is a syntax error to Icarus
 Verilog 13.0 and is accepted by Verilator 5.054. Icarus Verilog does not read
