@@ -114,7 +114,8 @@ keeps both references' baselines.
 - [`docs/sources.md`](docs/sources.md): the register of external sources,
   their licences and what may be opened from each.
 - [`CHANGELOG.md`](CHANGELOG.md): the notable changes of each release,
-  newest first, and the releases still to come.
+  newest first. A change not yet released is a file of its own under
+  `changelog.d/`, collected into the changelog when its release is cut.
 - [`corpus/README.md`](corpus/README.md): the design corpus of open designs
   with testbenches, pinned in [`corpus/manifest.toml`](corpus/manifest.toml),
   and how it is fetched and run under the references.
