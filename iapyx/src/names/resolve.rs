@@ -29,12 +29,13 @@ pub(super) use specialization::{
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode, SyntaxNodeChildren};
 use iapyx_syntax::text::TextSize;
+use iapyx_syntax::Language;
 use iapyx_syntax::SyntaxKind::*;
 
 use super::build::{
     self, ArrayShape, BindForm, BindTarget, BoundInstances, Builder, ClassArgument, ClassBindings,
-    Declared, HeldArgument, HeldAssignments, InBind, PendingTarget, PendingType, Placed,
-    TypeActual, TypeName, TypeRef,
+    Declared, HeldArgument, HeldAssignments, InBind, OutsideClass, PendingTarget, PendingType,
+    Placed, TypeActual, TypeName, TypeRef,
 };
 use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
@@ -43,8 +44,8 @@ use super::symbol::{
     SymbolKind, WildcardImport,
 };
 use super::{
-    opens_scope, path, Design, ElementId, FileId, InstanceId, Reference, ScopeId, Site, SymbolId,
-    Target, TextRange, ROOT,
+    builtin, opens_scope, path, Design, ElementId, FileId, InstanceId, Reference, ScopeId, Site,
+    SymbolId, Target, TextRange, ROOT,
 };
 use crate::connections::{match_connections, Matches, Reached, Wildcard};
 use crate::typing::methods::{EnumMethod, Method, StringMethod};
@@ -106,6 +107,30 @@ pub(super) fn source_loc(file: FileId, node: &SyntaxNode) -> crate::design::Loc 
     crate::design::Loc::new(file as u32, range.start.as_usize(), range.end.as_usize())
 }
 
+/// The class and the member a declaration outside the class names, `C` and
+/// `m` in `function C::m` (IEEE 1800 §8.24) and `C` and `k` in `constraint
+/// C::k { ... }` (§18.5.1).
+struct NamedOutside {
+    path: SyntaxNode,
+    /// The name as it is written, `pk::C::m`.
+    written: String,
+    /// What is written before the member, `pk::C`.
+    class: String,
+    member: String,
+    element: ElementId,
+    /// The symbol the name of the class reaches.
+    symbol: Option<SymbolId>,
+}
+
+/// The name of a declaration outside its class: a method writes it in its
+/// `NAME`, and a constraint has it in place of one.
+fn outside_class_name(declaration: &SyntaxNode) -> Option<SyntaxNode> {
+    match declaration.child_node(NAME) {
+        Some(name) => name.child_node(PATH_EXPR),
+        None => declaration.child_node(PATH_EXPR),
+    }
+}
+
 /// Operations whose lexical bindings depend on earlier source locations.
 pub(super) enum OrderedUse {
     Name(ScopeId, String),
@@ -115,11 +140,12 @@ pub(super) enum OrderedUse {
         first: bool,
         clause: Clause,
     },
-    ExternalMethod {
+    /// A method or a constraint declared outside its class.
+    External {
         scope: ScopeId,
         file: FileId,
         node: SyntaxNode,
-        kind: ScopeKind,
+        completes: OutsideClass,
     },
     Export {
         element: ElementId,
@@ -216,6 +242,45 @@ fn object_method(name: &str, call: bool) -> bool {
                 name,
                 "set_randstate" | "srandom" | "rand_mode" | "constraint_mode"
             ))
+}
+
+/// Whether a path written without parentheses is read as a value, which can
+/// be a call of a class method that takes no argument (IEEE 1800 §13.5.5);
+/// `around` is the nodes around its first name, the outermost first. The
+/// target of an assignment, the array of a `foreach`, a variable a `solve`
+/// orders, the event a trigger names, what `disable` names, the type of a
+/// cast and the key of an assignment pattern are not read.
+fn is_value_read(around: &[SyntaxNode]) -> bool {
+    let Some(path) = around.iter().rposition(|node| node.kind() == PATH_EXPR) else {
+        return false;
+    };
+    let outside = &around[..path];
+    let steps = |operation: &SyntaxNode| {
+        operation
+            .children_with_tokens()
+            .any(|part| matches!(part.kind(), PLUS2 | DASH2))
+    };
+    let other_use = outside.last().is_some_and(|parent| match parent.kind() {
+        FOREACH_STMT | PROPERTY_IF | EVENT_TRIGGER | DISABLE_STMT | WAIT_ORDER_STMT | CAST_EXPR => {
+            true
+        }
+        UNARY_EXPR | POSTFIX_EXPR => steps(parent),
+        _ => false,
+    });
+    let ends = around[path].text_range().end;
+    // An index or an argument written inside a target is read.
+    !other_use
+        && !outside
+            .iter()
+            .rev()
+            .take_while(|node| !matches!(node.kind(), SELECT | ARG_LIST))
+            .any(|node| match node.kind() {
+                LVALUE => true,
+                PATTERN_ITEM => node
+                    .children_with_tokens()
+                    .any(|part| part.kind() == COLON && part.text_range().start >= ends),
+                _ => false,
+            })
 }
 
 /// A path supplied as an operand or connection, possibly in parentheses.
@@ -2218,7 +2283,11 @@ impl Builder {
             }
         }
         let mut bases = vec![BaseList::new(); self.elements.len()];
-        for (element, mut scopes) in package_scopes.into_iter().enumerate() {
+        // Any package can use the classes of `std`, so it comes first (§26.7).
+        let std = self.std;
+        let packages = (0..package_scopes.len()).filter(|&id| Some(id) != std);
+        for element in std.into_iter().chain(packages) {
+            let mut scopes = std::mem::take(&mut package_scopes[element]);
             if scopes.is_empty() {
                 continue;
             }
@@ -2351,7 +2420,7 @@ impl Builder {
         };
         let parsed = path::parse(&path);
         let reported = self.diagnostics.len();
-        let resolved = self.resolve_path(scope, file, &path, &parsed, PathUse::Value, None);
+        let resolved = self.resolve_path(scope, file, &path, &parsed, PathUse::TypeQuery, None);
         // The walk reports what does not resolve; only the kind is wanted.
         self.diagnostics.truncate(reported);
         resolved
@@ -2359,33 +2428,32 @@ impl Builder {
             .is_some_and(|target| self.require_type(target).is_ok())
     }
 
-    /// The declarations of methods outside their class, `function C::m` (IEEE
-    /// 1800 §8.24): the class declares the prototype, `extern function int
-    /// m(...)`, and the declaration outside gives the method its body, whose
-    /// names are read in the class, then in the scopes that enclose it. The
-    /// declaration shall follow the class and be in the scope of the class,
-    /// shall match the prototype, and shall be the only one for the method.
-    /// A method of a nested class is defined in the scope that declares the
-    /// nested class, `D::m` inside `C` after `endclass` of `D` (§8.23,
-    /// §8.24); `C::D::m` after both classes is outside that scope. The class
-    /// is named where the declaration is: through the class that declares
-    /// it, `C::D::m` inside `C`, through its package, `pk::G::m`, which
-    /// is in the scope of the class only where it is written in the package,
-    /// or through `$unit`, `$unit::G::m`, for a class the compilation unit
-    /// declares (§3.12.1), in the compilation unit alone. Each name before
-    /// the last is a class declared in the class before it. The type before
-    /// the name of the method is read in the scope of the declaration, and
-    /// the arguments and the body in the class. Each rule the declaration
-    /// breaks is reported at the declaration.
-    fn resolve_out_of_block(
+    /// The class a declaration outside it names, `C` in `function C::m`
+    /// (IEEE 1800 §8.24) and in `constraint C::k { ... }` (§18.5.1), where
+    /// the class declares the prototype. The declaration shall follow the
+    /// class and be in the scope of the class. A member of a nested class is
+    /// completed in the scope that declares the nested class, `D::m` inside
+    /// `C` after `endclass` of `D` (§8.23, §8.24); `C::D::m` after both
+    /// classes is outside that scope. The class is named where the
+    /// declaration is: through the class that declares it, `C::D::m` inside
+    /// `C`, through its package, `pk::G::m`, which is in the scope of the
+    /// class only where it is written in the package, or through `$unit`,
+    /// `$unit::G::m`, for a class the compilation unit declares (§3.12.1),
+    /// in the compilation unit alone. Each name before the last is a class
+    /// declared in the class before it. Each rule the declaration breaks is
+    /// reported at its name.
+    fn class_named_outside(
         &mut self,
         scope: ScopeId,
         file: FileId,
-        node: SyntaxNode,
-        kind: ScopeKind,
-    ) -> Option<(ScopeId, usize)> {
-        let name = node.child_node(NAME)?;
-        let path = name.child_node(PATH_EXPR)?;
+        node: &SyntaxNode,
+        completes: OutsideClass,
+    ) -> Option<NamedOutside> {
+        let noun = match completes {
+            OutsideClass::Method(_) => "method",
+            OutsideClass::Constraint => "constraint",
+        };
+        let path = outside_class_name(node)?;
         let parsed = path::parse(&path);
         if parsed.links.is_empty() || !parsed.links.iter().all(|&link| link == path::Link::Scope) {
             return None;
@@ -2398,8 +2466,7 @@ impl Builder {
         let classes = &parsed.segments[..parsed.segments.len() - 1];
         let written = parsed.text();
         let at = path.text_range();
-        let method = &last.text;
-        // The first name is read where the declaration is (§8.24). It
+        // The first name is read where the declaration is (§8.24, §18.5.1). It
         // names the class, or the package the class is named in,
         // `pk::G::m` (A.1.4, A.2.2.2); `$unit::G::m` names a class the
         // compilation unit declares (§3.12.1).
@@ -2433,7 +2500,7 @@ impl Builder {
                     file,
                     at,
                     format!(
-                        "`{written}` names `$unit`, which is the compilation-unit scope, not a class: a declaration outside the class names the class that declares the method ({written})"
+                        "`{written}` names `$unit`, which is the compilation-unit scope, not a class: a declaration outside the class names the class that declares the {noun} ({written})"
                     ),
                 );
                 return None;
@@ -2449,7 +2516,7 @@ impl Builder {
                         file,
                         at,
                         format!(
-                            "`{written}` names `{}`, which is a package, not a class: a declaration outside the class names the class that declares the method ({written})",
+                            "`{written}` names `{}`, which is a package, not a class: a declaration outside the class names the class that declares the {noun} ({written})",
                             first.text
                         ),
                     );
@@ -2463,8 +2530,8 @@ impl Builder {
         } else {
             (first, rest, found)
         };
-        // The class, with the scope it is declared in, which a
-        // declaration of its own methods shall be in (§8.24).
+        // The class, with the scope it is declared in, which a declaration
+        // of its own methods and constraints shall be in (§8.24, §18.5.1).
         let Some((declared, outer_element)) = declared.and_then(|symbol| {
             class_named(&self.tables(), Some(symbol)).map(|element| (symbol, element))
         }) else {
@@ -2473,9 +2540,9 @@ impl Builder {
                 .iter()
                 .any(|element| element.kind == ElementKind::Class && element.name == outer.text);
             let rule = if elsewhere && package.is_none() && !unit {
-                "a declaration outside the class shall be in the scope of the class"
+                "a declaration outside the class shall be in the scope of the class".to_owned()
             } else {
-                "a declaration outside the class names the class that declares the method"
+                format!("a declaration outside the class names the class that declares the {noun}")
             };
             let what = if let Some(package) = package {
                 format!(
@@ -2524,12 +2591,12 @@ impl Builder {
                 file,
                 at,
                 format!(
-                    "`{written}` names `{missing}`, which the class `{owner}` does not declare as a class: a declaration outside the class names the class that declares the method ({written})"
+                    "`{written}` names `{missing}`, which the class `{owner}` does not declare as a class: a declaration outside the class names the class that declares the {noun} ({written})"
                 ),
             );
             return None;
         }
-        // The declaration follows the class that declares the method: a
+        // The declaration follows the class that declares the prototype: a
         // nested class is defined inside the class that declares it,
         // after its own `endclass`. The diagnostic names the first class
         // of the name the declaration precedes.
@@ -2542,7 +2609,9 @@ impl Builder {
         };
         let class_file = self.elements[element].file;
         let class_end = self.elements[element].node.text_range().end;
-        if (class_file, class_end) > (file, start) {
+        // The file of `std` is read last and its classes are declared before
+        // every file (§26.7).
+        if (class_file, class_end) > (file, start) && self.std_file() != Some(class_file) {
             let before = chain
                 .iter()
                 .copied()
@@ -2579,7 +2648,57 @@ impl Builder {
             .map(|class| class.text.as_str())
             .collect::<Vec<_>>()
             .join("::");
-        let class_scope = self.elements[element].scope;
+        Some(NamedOutside {
+            member: last.text.clone(),
+            path,
+            written,
+            class,
+            element,
+            symbol: class_symbol,
+        })
+    }
+
+    /// Reports the second declaration outside the class for one prototype.
+    fn outside_again(
+        &mut self,
+        file: FileId,
+        at: TextRange,
+        written: &str,
+        (first_file, first): (FileId, TextRange),
+    ) {
+        let mut where_ = self.position(first_file, first);
+        if first_file != file {
+            where_ = format!("{}:{where_}", self.files[first_file].name);
+        }
+        self.error(
+            file,
+            at,
+            format!(
+                "`{written}` is declared outside the class again: the first declaration is at {where_} ({written})"
+            ),
+        );
+    }
+
+    /// The declarations of methods outside their class, `function C::m` (IEEE
+    /// 1800 §8.24): the class declares the prototype, `extern function int
+    /// m(...)`, and the declaration outside gives the method its body, whose
+    /// names are read in the class, then in the scopes that enclose it. The
+    /// declaration names the class (`class_named_outside`), shall match the
+    /// prototype, and shall be the only one for the method. The type before
+    /// the name of the method is read in the scope of the declaration, and
+    /// the arguments and the body in the class. Each rule the declaration
+    /// breaks is reported at the declaration.
+    fn resolve_out_of_block(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: SyntaxNode,
+        kind: ScopeKind,
+    ) -> Option<(ScopeId, usize)> {
+        let named = self.class_named_outside(scope, file, &node, OutsideClass::Method(kind))?;
+        let (written, class, method) = (&named.written, &named.class, &named.member);
+        let at = named.path.text_range();
+        let class_scope = self.elements[named.element].scope;
         let prototype = self.scopes[class_scope].symbols.get(method).copied();
         let (symbol, prototype_kind) = match prototype
             .map(|symbol| (symbol, &self.symbols[symbol].kind))
@@ -2624,17 +2743,8 @@ impl Builder {
         }
         let inner = self.symbols[symbol].members?;
         if let Some((first, first_file, _)) = self.out_of_block_bodies.get(&inner) {
-            let mut where_ = self.position(*first_file, first.text_range());
-            if *first_file != file {
-                where_ = format!("{}:{where_}", self.files[*first_file].name);
-            }
-            self.error(
-                file,
-                at,
-                format!(
-                    "`{written}` is declared outside the class again: the first declaration is at {where_} ({written})"
-                ),
-            );
+            let first = (*first_file, first.text_range());
+            self.outside_again(file, at, written, first);
             return None;
         }
         if let Some(difference) = method_argument_mismatch(method, &in_class, &node) {
@@ -2659,14 +2769,100 @@ impl Builder {
         // The name of the class is a reference to the class the method
         // is declared in.
         self.references.push(Reference {
-            node: path.clone(),
+            node: named.path,
             scope,
             file,
-            target: class_symbol.map(Target::Symbol),
+            target: named.symbol.map(Target::Symbol),
             instance: None,
             sites: Vec::new(),
         });
         Some((inner, existing_types))
+    }
+
+    /// The constraint declared outside its class, `constraint C::k { ... }`
+    /// (IEEE 1800 §18.5.1): the class declares the prototype, `extern
+    /// constraint k;` or `constraint k;`, and the declaration outside gives
+    /// it its block. The declaration names the class
+    /// (`class_named_outside`) and shall be the only one for the prototype.
+    /// A constraint that has its block in the class and a pure one (§18.5.2)
+    /// take none. Returns the scope of the class, in which the names of the
+    /// block are read. Each rule the declaration breaks is reported once, at
+    /// its name, and its block is then not read.
+    fn resolve_external_constraint(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> Option<ScopeId> {
+        let named = self.class_named_outside(scope, file, node, OutsideClass::Constraint)?;
+        let (written, class, constraint) = (&named.written, &named.class, &named.member);
+        let at = named.path.text_range();
+        let class_scope = self.elements[named.element].scope;
+        let prototype = self.scopes[class_scope]
+            .symbols
+            .get(constraint)
+            .copied()
+            .and_then(|symbol| {
+                let declared = &self.symbols[symbol];
+                (declared.kind == SymbolKind::Constraint)
+                    .then(|| ast::ConstraintDecl::cast(declared.node.clone()))
+                    .flatten()
+                    .map(|prototype| (symbol, prototype))
+            });
+        let Some((symbol, prototype)) = prototype else {
+            self.error(
+                file,
+                at,
+                format!(
+                    "`{class}` declares no constraint `{constraint}` for the declaration outside the class to give a block ({written})"
+                ),
+            );
+            return None;
+        };
+        if prototype.is_pure() {
+            self.error(
+                file,
+                at,
+                format!(
+                    "the constraint `{constraint}` of `{class}` is pure, so `{written}` gives it no block: a class derived from `{class}` declares it ({written})"
+                ),
+            );
+            return None;
+        }
+        if prototype.block().is_some() {
+            self.error(
+                file,
+                at,
+                format!(
+                    "the constraint `{constraint}` of `{class}` has its block in the class, and `{written}` declares it again ({written})"
+                ),
+            );
+            return None;
+        }
+        if let Some((first, first_file)) = self.out_of_block_constraints.get(&symbol) {
+            let first = (*first_file, first.text_range());
+            self.outside_again(file, at, written, first);
+            return None;
+        }
+        self.out_of_block_constraints
+            .insert(symbol, (node.clone(), file));
+        self.references.push(Reference {
+            node: named.path,
+            scope,
+            file,
+            target: Some(Target::Symbol(symbol)),
+            instance: None,
+            sites: Vec::new(),
+        });
+        Some(class_scope)
+    }
+
+    /// Reads the names of the block of a constraint in the scope of its
+    /// class, wherever the block is written (IEEE 1800 §18.5.1).
+    fn walk_constraint_block(&mut self, class: ScopeId, file: FileId, constraint: &SyntaxNode) {
+        if let Some(block) = constraint.child_node(CONSTRAINT_BLOCK) {
+            self.walk(class, file, &block);
+        }
     }
 
     /// The simple name `name` as seen from `scope`; `used` is where, so
@@ -2677,6 +2873,72 @@ impl Builder {
             self.record_wildcard(name, used.map(|at| (at, at)), symbol, binding);
         }
         Ok(symbol)
+    }
+
+    /// The class of the built-in package `std` that `name` is, where `miss`
+    /// says nothing else is, in a file `file` whose language has the
+    /// package. The package is imported by wildcard into every compilation
+    /// unit, and its names are available "unless they are redefined by user
+    /// code" (§26.7): it is no wildcard import of `$unit`, so that no name a
+    /// user package exports is ambiguous with it (§26.3), and it is searched
+    /// where the grammar has a type or a name before `::`, so that a variable
+    /// left undeclared is reported and not taken for the class of its name.
+    ///
+    /// A declaration or an import of the name in `$unit` that follows the use
+    /// is illegal once the use has made the name of `std` visible there
+    /// (§26.3), and stays reported as it is with no `std`. A `bind` directive
+    /// sees nothing "present or imported into $unit" (§23.11).
+    fn std_class(&self, file: FileId, name: &str, miss: &Miss) -> Option<SymbolId> {
+        if matches!(miss, Miss::Ambiguous(_))
+            || self.in_bind != InBind::None
+            || !self.has_std(file)
+            || self.scopes[self.unit].symbols.contains_key(name)
+        {
+            return None;
+        }
+        exported(&self.tables(), self.std?, name)
+    }
+
+    /// Whether the language of a file has the package `std`: IEEE 1364 has
+    /// no packages.
+    fn has_std(&self, file: FileId) -> bool {
+        self.files[file].parse.syntax().language() == Language::SystemVerilog
+    }
+
+    /// [`Self::lookup`] for a name written as a type, which can be a class
+    /// of `std` (§26.7).
+    fn lookup_type(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        name: &str,
+        used: Option<Use>,
+    ) -> Result<SymbolId, Miss> {
+        self.lookup(scope, name, used)
+            .or_else(|miss| self.std_class(file, name, &miss).ok_or(miss))
+    }
+
+    /// Whether the path `node` is written where the grammar has a type: a
+    /// data type, a class type, as after `extends`, or the type of a cast
+    /// (A.2.2.1, A.8.4). A node does not know the one it is in, so it is
+    /// found from the root of its file.
+    fn is_written_as_type(&self, file: FileId, node: &SyntaxNode) -> bool {
+        let start = node.text_range().start;
+        let mut parent = self.files[file].parse.syntax();
+        while let Some(child) = parent
+            .children()
+            .find(|child| child.text_range().contains(start))
+        {
+            if child == *node {
+                return match parent.kind() {
+                    DATA_TYPE | CLASS_TYPE => true,
+                    CAST_EXPR => parent.children().next().as_ref() == Some(node),
+                    _ => false,
+                };
+            }
+            parent = child;
+        }
+        false
     }
 
     fn record_wildcard(
@@ -2734,8 +2996,9 @@ impl Builder {
         }
         // At an extends clause, earlier references have selected any wildcard
         // base. Subsequent uses in the class can now find its inherited members.
-        // Bind external methods at their definitions, after the same earlier
-        // uses and bases. Their newly collected bodies also contribute uses.
+        // Bind external methods and constraints at their definitions, after the
+        // same earlier uses and bases. Their newly collected bodies also
+        // contribute uses.
         while let Some((used, actions)) = ordered.pop_first() {
             for action in actions {
                 match action {
@@ -2773,11 +3036,27 @@ impl Builder {
                     } => {
                         self.resolve_named_export(element, package, member, &item, used);
                     }
-                    OrderedUse::ExternalMethod {
+                    OrderedUse::External {
                         scope,
                         file,
                         node,
-                        kind,
+                        completes: OutsideClass::Constraint,
+                    } => {
+                        let Some(class) = self.resolve_external_constraint(scope, file, &node)
+                        else {
+                            continue;
+                        };
+                        self.wildcard_uses = Some(Vec::new());
+                        self.walk_constraint_block(class, file, &node);
+                        for (used, action) in self.wildcard_uses.take().unwrap() {
+                            ordered.entry(used).or_default().push(action);
+                        }
+                    }
+                    OrderedUse::External {
+                        scope,
+                        file,
+                        node,
+                        completes: OutsideClass::Method(kind),
                     } => {
                         let first_new_scope = self.scopes.len();
                         let Some((inner, existing_types)) =
@@ -2850,11 +3129,8 @@ impl Builder {
                 }
             }
         }
-        for (file, node, kind) in self.out_of_block.remove(&scope).unwrap_or_default() {
-            let Some(path) = node
-                .child_node(NAME)
-                .and_then(|name| name.child_node(PATH_EXPR))
-            else {
+        for (file, node, completes) in self.out_of_block.remove(&scope).unwrap_or_default() {
+            let Some(path) = outside_class_name(&node) else {
                 continue;
             };
             // Read a leading return type at its position before the qualifier.
@@ -2866,11 +3142,11 @@ impl Builder {
             }
             self.wildcard_uses.as_mut().unwrap().push((
                 Use::at(file, &path),
-                OrderedUse::ExternalMethod {
+                OrderedUse::External {
                     scope,
                     file,
                     node,
-                    kind,
+                    completes,
                 },
             ));
         }
@@ -3000,7 +3276,7 @@ impl Builder {
                 // A package is in a name space of its own (§3.13): it is
                 // no declaration of `$unit`, and where nothing else has
                 // the name, the report says what the name is.
-                let package = self.package_named(name).map(|_| {
+                let package = self.package_seen(file, name).map(|_| {
                     format!(
                         "`{name}` is a package, which a simple name does not refer to: its names are read with `::` or through an import (§3.13, §26.3)"
                     )
@@ -3107,6 +3383,13 @@ impl Builder {
         }
     }
 
+    /// [`Self::package_named`] as a file sees it: one read as Verilog-2005
+    /// has no built-in package.
+    fn package_seen(&self, file: FileId, name: &str) -> Option<ElementId> {
+        self.package_named(name)
+            .filter(|&package| Some(package) != self.std || self.has_std(file))
+    }
+
     /// The name before `::` as seen from `scope` (IEEE 1800 §23.7.1): "If
     /// the prefix name can be resolved using the normal scope resolution
     /// rules, the `::` shall denote the class scope resolution operator.
@@ -3115,7 +3398,8 @@ impl Builder {
     /// declares; a name they do not resolve, as one declared after its use
     /// is not (§6.5), is the package of that name. A name two wildcard
     /// imports export is ambiguous to those rules, which is not a name
-    /// they do not find.
+    /// they do not find. A class of `std` is found after the packages, as a
+    /// package of its name is a declaration of the user (§26.7).
     fn lookup_prefix(
         &mut self,
         scope: ScopeId,
@@ -3125,7 +3409,10 @@ impl Builder {
         let found = self.lookup(scope, name, used);
         match (&found, self.packages.get(name)) {
             (Err(Miss::NotFound | Miss::DeclaredLater(_)), Some(&package)) => Ok(package),
-            _ => found,
+            _ => found.or_else(|miss| {
+                let file = used.map_or(self.scopes[scope].file, |used| used.file);
+                self.std_class(file, name, &miss).ok_or(miss)
+            }),
         }
     }
 
@@ -3307,7 +3594,7 @@ impl Builder {
             matches!(self.symbols[symbol].kind, SymbolKind::Element(element)
                 if self.elements[element].kind == ElementKind::Interface)
         }) else {
-            return lexical;
+            return lexical.or_else(|miss| self.std_type(pending, name, miss));
         };
         let is_port = pending
             .symbols
@@ -3331,7 +3618,22 @@ impl Builder {
         {
             Ok((interface, None))
         } else {
-            lexical
+            lexical.or_else(|miss| self.std_type(pending, name, miss))
+        }
+    }
+
+    /// The class of `std` a declaration names as its type (§26.7), or `miss`
+    /// when it names none.
+    fn std_type(
+        &self,
+        pending: &PendingType,
+        name: &str,
+        miss: Miss,
+    ) -> Result<(SymbolId, Option<WildcardBinding>), Miss> {
+        let file = self.symbols[pending.symbols[0]].file;
+        match self.std_class(file, name, &miss) {
+            Some(class) => Ok((class, None)),
+            None => Err(miss),
         }
     }
 
@@ -6776,7 +7078,7 @@ impl Builder {
                 .flatten();
             let symbol = match inherited {
                 Some(symbol) => symbol,
-                None => match self.lookup(scope, name, self.used(file, path.syntax())) {
+                None => match self.lookup_type(scope, file, name, self.used(file, path.syntax())) {
                     Ok(symbol) => symbol,
                     Err(miss) => {
                         let reported = self.diagnostics.len();
@@ -6835,6 +7137,19 @@ impl Builder {
                 );
                 self.error(file, range, message);
             }
+        }
+        if clause == Clause::Extends
+            && self.elements[target].name == builtin::PROCESS
+            && self.std_file() == Some(self.elements[target].file)
+        {
+            self.error(
+                file,
+                range,
+                format!(
+                    "`{}` is the built-in class `process`, which cannot be extended (§9.7)",
+                    parsed.text()
+                ),
+            );
         }
         let (what, rule) = match (clause, interface, target_interface) {
             (Clause::Extends, true, false) => (
@@ -7061,6 +7376,17 @@ impl Builder {
         };
         let prototype_start = self.references.len();
         self.walk(scope, file, &node);
+        if self.scopes[scope].kind == ScopeKind::Class && !self.out_of_block_constraints.is_empty()
+        {
+            let outside: Vec<_> = self.scopes[scope]
+                .symbols
+                .values()
+                .filter_map(|symbol| self.out_of_block_constraints.get(symbol).cloned())
+                .collect();
+            for (constraint, file) in outside {
+                self.walk_constraint_block(scope, file, &constraint);
+            }
+        }
         if let Some((body, body_file, declared_in)) = self.out_of_block_bodies.get(&scope).cloned()
         {
             let definition_start = self.references.len();
@@ -7325,6 +7651,9 @@ impl Builder {
                 ScopeKind::Covergroup,
             ),
             kind if opens_scope(kind) => {}
+            // The block of a constraint declared outside its class is read in
+            // the class (§18.5.1), once the declaration is bound to it.
+            CONSTRAINT_DECL if build::completes_constraint(&child) => {}
             IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
             DECL_ITEM | BLOCKING_ASSIGN | NONBLOCKING_ASSIGN => {
                 self.walk(scope, file, &child);
@@ -10929,7 +11258,7 @@ impl Builder {
             sites,
             scope_arguments,
             ..
-        } = self.resolve_path(scope, file, actual, &parsed, PathUse::Value, None);
+        } = self.resolve_path(scope, file, actual, &parsed, PathUse::TypeQuery, None);
         if let Some(kind) = target.and_then(|target| self.require_type(target).err()) {
             let name = parsed.text();
             let range = parsed
@@ -11569,14 +11898,16 @@ impl Builder {
                     // reported as one the class does not declare.
                     let member = &parsed.segments[1];
                     let reported = self.diagnostics.split_off(before);
+                    let missing = format!("has no member `{}`", member.text);
                     let class = receivers
                         .iter()
                         .filter_map(|receiver| self.object_class(receiver))
                         .next()
                         .filter(|_| {
-                            reported
-                                .iter()
-                                .all(|diagnostic| diagnostic.range == member.node.text_range())
+                            reported.iter().all(|diagnostic| {
+                                diagnostic.range == member.node.text_range()
+                                    && diagnostic.message.contains(&missing)
+                            })
                         });
                     match class {
                         Some((class, _)) => {
@@ -11908,13 +12239,19 @@ impl Builder {
                         resolved
                     }
                     Err(miss) => {
-                        // A method built into every object, called by name
-                        // in a method of a class, is called on the object of
-                        // the class (§8.10, §18.13.3).
-                        if matches!(miss, Miss::NotFound)
-                            && self.called_object_method(scope, &first.text, usage)
-                        {
-                            return Resolved::single(Some(Target::Builtin), None);
+                        let call = matches!(usage, PathUse::Call | PathUse::ArrayMethod);
+                        if matches!(miss, Miss::NotFound) {
+                            if let Some(found) =
+                                self.called_object_method(scope, first, file, &first.text, call)
+                            {
+                                return Resolved::single(found.map(|_| Target::Builtin), None);
+                            }
+                        }
+                        let class = self.std_class(file, &first.text, &miss).filter(|_| {
+                            usage == PathUse::TypeQuery || self.is_written_as_type(file, node)
+                        });
+                        if let Some(class) = class {
+                            return Resolved::single(Some(Target::Symbol(class)), site);
                         }
                         self.miss(file, node, &first.text, miss);
                         Resolved::single(None, None)
@@ -14721,11 +15058,23 @@ impl Builder {
         site: Option<InstanceId>,
     ) -> SiteStarts {
         let name = first.text.as_str();
-        let sites = self.reference_sites(scope, &site);
-        let found: SiteStarts = sites
+        let sites = self.reference_sites(scope, &site).to_vec();
+        let mut found: SiteStarts = sites
             .iter()
             .map(|&site| self.search_upward(site, name, self.used(file, &first.node)))
             .collect();
+        // `get_randstate.len()` in a class reads the result of the method
+        // built into its object where nothing else declares the name.
+        if matches!(miss, Miss::NotFound) && found.iter().any(|(_, found)| found.is_none()) {
+            if let Some(method) = self.called_object_method(scope, first, file, text, false) {
+                for (_, start) in &mut found {
+                    if start.is_none() {
+                        start.clone_from(&method);
+                    }
+                }
+                return found;
+            }
+        }
         let missing: Vec<InstanceId> = found
             .iter()
             .filter(|(_, found)| found.is_none())
@@ -14745,7 +15094,7 @@ impl Builder {
             // name searches (§3.13, §23.6); a package is read with `::`.
             _ if missing.len() == sites.len()
                 && self.in_bind != InBind::Instance
-                && self.package_named(name).is_some() =>
+                && self.package_seen(file, name).is_some() =>
             {
                 Some(format!(
                     "`{name}` is a package; its names are read with `::` ({text})"
@@ -15474,19 +15823,122 @@ impl Builder {
         Some((method, self.scopes[self.symbols[method].scope].element?))
     }
 
-    /// Whether a name called by name at `scope` is a method built into
-    /// every object, which a method of a class that is not static calls on
-    /// the object of its class as `this.name()` does (IEEE 1800 §8.10,
-    /// §18.13.3): not outside a class, and not in a static method, which
-    /// has no object. A declaration of the name is read first. The callee
-    /// of an inline constraint is read as an array method's is, for its
-    /// receiver (§18.7), so that use is accepted too.
-    fn called_object_method(&self, scope: ScopeId, name: &str, usage: PathUse) -> bool {
-        matches!(usage, PathUse::Call | PathUse::ArrayMethod)
-            && object_method(name, true)
-            && self
-                .method_of_class(scope)
-                .is_some_and(|method| !self.is_static_member(method))
+    /// The nodes around `name`, written at `scope` in a class or in a
+    /// subroutine, the outermost first: from the declaration of the
+    /// subroutine or of the class, or from the body of a method declared
+    /// outside its class (§8.24), down to the node that holds `name`.
+    fn nodes_around(&self, scope: ScopeId, file: FileId, name: &SyntaxNode) -> Vec<SyntaxNode> {
+        let at = name.text_range().start;
+        let holds = |node: &SyntaxNode| node.text_range().contains(at);
+        let mut within = std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+            .filter(|&id| {
+                matches!(
+                    self.scopes[id].kind,
+                    ScopeKind::Class | ScopeKind::Function | ScopeKind::Task
+                )
+            })
+            .find_map(|id| {
+                let current = &self.scopes[id];
+                let declared = current.node.as_ref().filter(|_| current.file == file);
+                let body = self
+                    .out_of_block_bodies
+                    .get(&id)
+                    .filter(|(_, defined, _)| *defined == file)
+                    .map(|(body, ..)| body);
+                declared.into_iter().chain(body).find(|node| holds(node))
+            })
+            .cloned();
+        let mut around = Vec::new();
+        while let Some(node) = within.filter(|node| node != name) {
+            within = node.children().find(holds);
+            around.push(node);
+        }
+        around
+    }
+
+    /// Whether the place in a class where a name is written has an object
+    /// of the class, on which the methods built into every object are
+    /// called: `Err` says what has none, for a diagnostic. `around` is the
+    /// nodes around the name, which is written at `scope`.
+    ///
+    /// A method has the object it is called on, unless it is static (IEEE
+    /// 1800 §8.10). A constraint and a covergroup of a class have the
+    /// object they are part of (§8.11), and an inline constraint has the
+    /// one its call randomizes (§18.7.1). The initializer of a property and
+    /// the arguments the header gives the base class are read while the
+    /// object is constructed (§8.7, §8.17): §8.11 lists neither as a place
+    /// for `this`, which both references read in the initializer. A static
+    /// property is part of no object (§8.9), and any other expression in
+    /// the body of a class, a dimension or the value of a parameter, is a
+    /// constant.
+    fn object_of_class(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        around: &[SyntaxNode],
+    ) -> Result<(), String> {
+        if let Some(method) = self.method_of_class(scope) {
+            if self.is_static_member(method) {
+                return Err(format!("the static method `{}`", self.symbols[method].name));
+            }
+            return Ok(());
+        }
+        for (index, node) in around.iter().enumerate().rev() {
+            let held = around.get(index + 1);
+            match node.kind() {
+                CONSTRAINT_BLOCK | COVERGROUP_DECL => return Ok(()),
+                CLASS_DECL if held.is_some_and(|held| held.kind() == ARG_LIST) => return Ok(()),
+                CLASS_DECL => break,
+                VAR_DECL => {
+                    let Some(property) = held.filter(|held| {
+                        held.kind() == DECL_ITEM
+                            && around
+                                .get(index + 2)
+                                .is_some_and(|part| part.kind() != UNPACKED_DIMENSION)
+                    }) else {
+                        break;
+                    };
+                    let start = node.text_range().start;
+                    if !self.static_property_ranges.contains_key(&(file, start)) {
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "the initializer of the static property `{}`",
+                        ast::DeclItem::from_syntax(property.clone())
+                            .name()
+                            .unwrap_or_default()
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Err("a constant expression".to_owned())
+    }
+
+    /// Reads by name a method built into every object, on the object of the
+    /// class the name is written in, as `this.name()` does (IEEE 1800 §8.10,
+    /// §18.13.3); `call` is whether parentheses follow the name and `text`
+    /// is the path that starts with it. `None` where the name is no such
+    /// method: outside a class, and where it is neither called nor read as
+    /// a value. `Some(None)` is a method reported there. A declaration of
+    /// the name is read first.
+    fn called_object_method(
+        &mut self,
+        scope: ScopeId,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+        call: bool,
+    ) -> Option<Option<Cursor>> {
+        if !object_method(&segment.text, call) {
+            return None;
+        }
+        let class = std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+            .find(|&id| self.scopes[id].kind == ScopeKind::Class)?;
+        if !call && !is_value_read(&self.nodes_around(scope, file, &segment.node)) {
+            return None;
+        }
+        Some(self.own_object_method(class, segment, file, text, scope))
     }
 
     /// A static method has no object of its class, so a property or a
@@ -15650,11 +16102,13 @@ impl Builder {
     }
 
     /// A method built into every object, read after `this` or `super`
-    /// (§8.11, §8.15) in the class whose scope is `scope`, which declares
-    /// none of that name (IEEE 1800 §18.8, §18.9, §18.13.3): it is a method
-    /// of the object of the class, which a static method has none of
-    /// (§8.10), so in one it is reported at the name. Elsewhere it is a
-    /// built-in.
+    /// (§8.11, §8.15) or by name in the class whose scope is `scope`, which
+    /// declares none of that name (IEEE 1800 §18.8, §18.9, §18.13.3): it is
+    /// a method of the object of the class, so it is reported at the name
+    /// where there is none, as [`Self::object_of_class`] says. A function in
+    /// a constraint, an inline one included, does not change the
+    /// constraints, so `rand_mode` and `constraint_mode` are reported there
+    /// too (§18.5.12). Elsewhere it is a built-in.
     fn own_object_method(
         &mut self,
         scope: ScopeId,
@@ -15663,22 +16117,29 @@ impl Builder {
         text: &str,
         written_in: ScopeId,
     ) -> Option<Cursor> {
-        let Some((method, _)) = self.static_method(written_in) else {
-            return Some(Cursor::Builtin);
+        let name = &segment.text;
+        let around = self.nodes_around(written_in, file, &segment.node);
+        let message = match self.object_of_class(written_in, file, &around) {
+            Err(place) => {
+                let owner = self.scopes[scope].element.map_or_else(
+                    || "a class".to_owned(),
+                    |class| format!("the class `{}`", self.elements[class].name),
+                );
+                format!(
+                    "`{name}` is a method of an object of {owner}, so {place} does not call it without an object ({text})"
+                )
+            }
+            Ok(())
+                if matches!(name.as_str(), "rand_mode" | "constraint_mode")
+                    && around.iter().any(|node| node.kind() == CONSTRAINT_BLOCK) =>
+            {
+                format!(
+                    "`{name}` changes how an object is randomized, so a constraint does not call it ({text})"
+                )
+            }
+            Ok(()) => return Some(Cursor::Builtin),
         };
-        let owner = self.scopes[scope].element.map_or_else(
-            || "a class".to_owned(),
-            |class| format!("the class `{}`", self.elements[class].name),
-        );
-        let method = &self.symbols[method].name;
-        self.error(
-            file,
-            segment.node.text_range(),
-            format!(
-                "`{}` is a method of an object of {owner}, so the static method `{method}` does not call it without an object ({text})",
-                segment.text
-            ),
-        );
+        self.error(file, segment.node.text_range(), message);
         None
     }
 
@@ -15806,6 +16267,14 @@ impl Builder {
         match cursor {
             Cursor::Package(package) => match exported(&self.tables(), package, &segment.text) {
                 Some(symbol) => self.cursor_of(symbol, None),
+                None if Some(package) == self.std && segment.text == builtin::RANDOMIZE => {
+                    let message = format!(
+                        "`{}` of the built-in package `std` is not supported yet (§18.12) ({path})",
+                        segment.text
+                    );
+                    self.error(file, segment.node.text_range(), message);
+                    None
+                }
                 None => {
                     let name = self.elements[package].name.clone();
                     self.error(
@@ -15820,7 +16289,8 @@ impl Builder {
                 }
             },
             Cursor::Scope(scope, _) if scope == self.unit => {
-                match self.lookup(scope, &segment.text, self.used(file, &segment.node)) {
+                let used = self.used(file, &segment.node);
+                match self.lookup_type(scope, file, &segment.text, used) {
                     Ok(symbol) => self.cursor_of(symbol, None),
                     Err(miss) => {
                         self.miss(file, &segment.node, &segment.text, miss);
@@ -16841,6 +17311,30 @@ impl Builder {
             return None;
         }
         let members = match self.value_member(&ty, &segment.text, is_call, selects.indices) {
+            // A function in a constraint does not change the constraints,
+            // an inline one included, so a mode method is not called on the
+            // object it randomizes either (§18.5.12), as it is not after
+            // `this` in a method of a class.
+            Ok(Cursor::Builtin)
+                if is_call
+                    && matches!(segment.text.as_str(), "rand_mode" | "constraint_mode")
+                    && self
+                        .inline_constraints_at(file, &segment.node)
+                        .next()
+                        .is_some() =>
+            {
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!(
+                        "`{}` changes how an object is randomized, so a constraint does not call it ({text})",
+                        segment.text
+                    ),
+                );
+                // The name is the built-in it names, reported; the scope of
+                // the call is not searched for it.
+                return Some(Cursor::Builtin);
+            }
             Ok(cursor) => return Some(cursor),
             Err(_) if held => return None,
             Err(members) => members,
@@ -17531,7 +18025,24 @@ pub(crate) fn lookup_lexical(
     scope: ScopeId,
     name: &str,
 ) -> Result<SymbolId, Miss> {
-    lookup(&design.tables(), scope, name, None).map(|(symbol, _)| symbol)
+    lookup(&design.tables(), scope, name, None)
+        .map(|(symbol, _)| symbol)
+        .or_else(|miss| match miss {
+            Miss::NotFound => std_class_seen(design, scope, name).ok_or(miss),
+            _ => Err(miss),
+        })
+}
+
+/// The class `name` of the built-in package `std` (IEEE 1800 §26.7) as
+/// `scope` sees it where nothing else has the name: a scope of a file read
+/// as Verilog-2005 has no package.
+fn std_class_seen(design: &Design, scope: ScopeId, name: &str) -> Option<SymbolId> {
+    let read_in = &design.scopes[scope];
+    let language = design.files[read_in.file].parse.syntax().language();
+    if read_in.kind != ScopeKind::Unit && language != Language::SystemVerilog {
+        return None;
+    }
+    exported(&design.tables(), design.std?, name)
 }
 
 /// The packages whose wildcard import, in the scopes from `scope` out to

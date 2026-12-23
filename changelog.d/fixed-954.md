@@ -23,3 +23,6 @@
   anywhere. Verilator 5.054 refuses `super` on a handle, `local::this` and
   `local::` in a call on the object of its own class, which the standard
   allows; the resolver follows the standard there.
+- `rand_mode()` and `constraint_mode()` are reported in an inline constraint
+  on a handle, by name, after `this` and on a handle, as in any constraint
+  (§18.5.12), where the class of the object now supplies them.

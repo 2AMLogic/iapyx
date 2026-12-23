@@ -90,6 +90,48 @@ type ResolvedParameters = Rc<HashMap<TextRange, Vec<(String, Binding)>>>;
 pub(super) type CheckedBodyDeclarations =
     HashMap<TextRange, Vec<(ast::FunctionDecl, ResolvedParameters)>>;
 
+/// The argument types of each function, by the range of its declaration, as
+/// [`CheckedBodyDeclarations`] holds the parameters of its body.
+#[derive(Default)]
+pub(super) struct ResolvedFormals(HashMap<TextRange, Vec<(ast::FunctionDecl, ResolvedSignature)>>);
+
+/// The type of each argument, by position, and the calls that finding the
+/// types made.
+#[derive(Clone)]
+struct ResolvedSignature {
+    types: Vec<Option<DataType>>,
+    /// The functions this added to those an initializer has to check. `None`
+    /// when no initializer collected them.
+    calls: Option<Vec<ast::FunctionDecl>>,
+}
+
+impl ResolvedFormals {
+    /// The types resolved for `function` with its calls collected or not, as
+    /// `collected` says.
+    fn get(&self, function: &ast::FunctionDecl, collected: bool) -> Option<&ResolvedSignature> {
+        self.0
+            .get(&function.syntax().text_range())?
+            .iter()
+            .find(|(decl, formals)| decl == function && formals.calls.is_some() == collected)
+            .map(|(_, formals)| formals)
+    }
+
+    fn insert(&mut self, function: &ast::FunctionDecl, formals: ResolvedSignature) {
+        self.0
+            .entry(function.syntax().text_range())
+            .or_default()
+            .push((function.clone(), formals));
+    }
+}
+
+/// The arguments of one call by the ports they supply, before any is read.
+struct MatchedArguments {
+    ports: Vec<ast::TfPort>,
+    /// The argument written for each port, `None` where its default applies.
+    actuals: Vec<Option<ast::Arg>>,
+    port_types: Vec<Option<DataType>>,
+}
+
 /// The bindings of a function body.
 struct Frame<'a> {
     declaring_scope: FunctionScope<'a>,
@@ -151,6 +193,14 @@ impl Resolver for Locals<'_> {
             None
         } else {
             self.parent.reference_error(name, at)
+        }
+    }
+
+    fn non_value_error(&self, name: &str) -> Option<String> {
+        if self.bindings.borrow().contains_key(identifier_key(name)) {
+            None
+        } else {
+            self.parent.non_value_error(name)
         }
     }
 
@@ -245,6 +295,7 @@ impl ArgumentValues<'_> {
                         spendings: &spendings,
                         ..*self
                     }),
+                    default: Some((self.ports, *index)),
                     ..*scope
                 };
                 let supplied = self.actuals[*index].as_ref();
@@ -299,6 +350,11 @@ struct BoundArguments<'a> {
     values: Option<ArgumentValues<'a>>,
     /// The call is read for its value, as a constant function call.
     constant_call: bool,
+    /// The ports of the function and the position of the one whose default
+    /// is read in this scope. An argument declared after it is not declared
+    /// yet where the default stands (IEEE 1800-2017 §6.5). `None` where the
+    /// scope reads no default, as for the type of a port.
+    default: Option<(&'a [ast::TfPort], usize)>,
 }
 
 impl BoundArguments<'_> {
@@ -313,6 +369,25 @@ impl BoundArguments<'_> {
         }
         Some(binding)
     }
+
+    /// The error of the default of the port at `position` when it names an
+    /// argument declared after it. The argument is not declared yet where the
+    /// default stands (IEEE 1800-2017 §6.5), so a name the declaring scope
+    /// declares is read there, as the search of §23.9 continues, and one
+    /// nothing declares names nothing yet.
+    fn declared_after_default(
+        &self,
+        ports: &[ast::TfPort],
+        position: usize,
+        name: &str,
+    ) -> Option<String> {
+        let later = ports[position + 1..].iter().any(|port| {
+            port.name()
+                .is_some_and(|declared| identifier_key(declared) == identifier_key(name))
+        });
+        (later && !self.parent.declares(name))
+            .then(|| used_before_declaration(name, ports[position].name()))
+    }
 }
 
 impl Resolver for BoundArguments<'_> {
@@ -322,10 +397,22 @@ impl Resolver for BoundArguments<'_> {
 
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
         if self.argument(name).is_some() {
-            None
-        } else {
-            self.parent.reference_error(name, at)
+            return None;
         }
+        if let Some(error) = self.parent.reference_error(name, at) {
+            return Some(error);
+        }
+        // A default is that of a constant function whatever the call (§13.4.3).
+        let (ports, position) = self.default?;
+        self.declared_after_default(ports, position, name)
+            .or_else(|| self.parent.non_value_error(name))
+    }
+
+    fn non_value_error(&self, name: &str) -> Option<String> {
+        self.argument(name)
+            .is_none()
+            .then(|| self.parent.non_value_error(name))
+            .flatten()
     }
 
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
@@ -392,6 +479,20 @@ impl Resolver for BoundArguments<'_> {
     fn is_net(&self, name: &str) -> bool {
         self.argument(name).is_none() && self.parent.is_net(name)
     }
+}
+
+/// The error of a default that names an argument of its function declared
+/// after it: the argument is not declared yet where the default stands
+/// (IEEE 1800-2017 §6.5).
+fn used_before_declaration(name: &str, argument: Option<&str>) -> String {
+    let default = argument.map_or_else(
+        || "the default of an argument".to_owned(),
+        |argument| format!("the default of argument `{argument}`"),
+    );
+    format!(
+        "`{name}` is used before its declaration: {default} reads an argument declared after it \
+         (IEEE 1800-2017 §6.5)"
+    )
 }
 
 /// What running a statement ended in: the flow, or `Err` when a diagnostic
@@ -628,7 +729,7 @@ impl<'a> Evaluator<'a> {
         let range = function.syntax().text_range();
         if let Some(types) = inner.port_types(function, &ports, scope, range) {
             let mut arguments = BTreeMap::new();
-            for (port, ty) in ports.iter().zip(types) {
+            for (position, (port, ty)) in ports.iter().zip(types).enumerate() {
                 let (Some(name), Some(ty)) = (port.name(), ty) else {
                     continue;
                 };
@@ -638,6 +739,7 @@ impl<'a> Evaluator<'a> {
                         bound: &arguments,
                         values: None,
                         constant_call: true,
+                        default: Some((&ports, position)),
                     };
                     let typed =
                         inner
@@ -920,12 +1022,7 @@ impl<'a> Evaluator<'a> {
             return Self::poison();
         };
         if !want {
-            if let Some(calls) = self.initializer_calls {
-                let mut calls = calls.borrow_mut();
-                if !calls.contains(function) {
-                    calls.push(function.clone());
-                }
-            }
+            self.collect_initializer_calls(std::slice::from_ref(function));
             if self.folding_skipped_predicates()
                 && !self.check_skipped_body(node, function, variables, &return_type)
             {
@@ -934,6 +1031,18 @@ impl<'a> Evaluator<'a> {
             return Evaluated::new(return_type, None);
         }
         self.call_constant_body(range, function, variables, return_type)
+    }
+
+    /// Add what an initializer calls to the functions it has to check.
+    fn collect_initializer_calls(&self, functions: &[ast::FunctionDecl]) {
+        if let Some(calls) = self.initializer_calls {
+            let mut calls = calls.borrow_mut();
+            for function in functions {
+                if !calls.contains(function) {
+                    calls.push(function.clone());
+                }
+            }
+        }
     }
 
     /// A constant function called one level deeper than the limit allows.
@@ -1210,14 +1319,52 @@ impl<'a> Evaluator<'a> {
         node: &SyntaxNode,
         want: bool,
     ) -> Option<BTreeMap<String, Binding>> {
-        let range = node.text_range();
+        let matched = self.match_arguments(function, name, args, node.text_range())?;
+        self.bind_matched(function, name, matched, node, want)
+    }
+
+    /// Match the actuals of a call to the ports, with the type of each port.
+    /// Reading the types can call the function again, so this stands apart
+    /// from [`Self::bind_matched`], whose large frame would otherwise stay on
+    /// the stack at each level of that recursion.
+    fn match_arguments(
+        &mut self,
+        function: &ast::FunctionDecl,
+        name: &str,
+        args: Option<&ast::ArgList>,
+        range: TextRange,
+    ) -> Option<MatchedArguments> {
         let ports: Vec<ast::TfPort> = function.ports().collect();
         let actuals = validate::match_arguments(name, &ports, args, range)
             .map_err(|(range, message)| self.diags.error(range, message))
             .ok()?;
         let lexical = FunctionScope::new(self.scope, function);
+        let port_types = self.port_types(function, &ports, lexical.resolver(), range)?;
+        Some(MatchedArguments {
+            ports,
+            actuals,
+            port_types,
+        })
+    }
+
+    /// Read the arguments [`Self::match_arguments`] placed, in the order of
+    /// the ports.
+    fn bind_matched(
+        &mut self,
+        function: &ast::FunctionDecl,
+        name: &str,
+        matched: MatchedArguments,
+        node: &SyntaxNode,
+        want: bool,
+    ) -> Option<BTreeMap<String, Binding>> {
+        let MatchedArguments {
+            ports,
+            actuals,
+            port_types,
+        } = matched;
+        let range = node.text_range();
+        let lexical = FunctionScope::new(self.scope, function);
         let declaring_scope = lexical.resolver();
-        let port_types = self.port_types(function, &ports, declaring_scope, range)?;
         if let Some(reads) = &self.skipped_reads {
             if let Some(last_default) = actuals.iter().rposition(Option::is_none) {
                 reads
@@ -1266,6 +1413,7 @@ impl<'a> Evaluator<'a> {
                 // constant expression. The private frame of a skipped call
                 // refuses what the call itself would.
                 constant_call: want && self.value_probe != Some(ValueProbe::SkippedOperand),
+                default: Some((&ports, position)),
             };
             let value_probe = self.value_probe;
             let evaluated = match supplied {
@@ -1426,6 +1574,11 @@ impl<'a> Evaluator<'a> {
     /// port the body completes takes the type of that declaration, read
     /// where the body declares it. `range` is where a call of the function
     /// stands, or the function.
+    ///
+    /// The types depend on the declaration and not on the call, so they are
+    /// resolved once. A body parameter that completes a port can call another
+    /// function whose ports are completed the same way, and resolving each
+    /// again for every call multiplies the work at each step of the chain.
     fn port_types(
         &mut self,
         function: &ast::FunctionDecl,
@@ -1451,7 +1604,63 @@ impl<'a> Evaluator<'a> {
                 return types;
             }
         }
-        formals::resolve(self, function, ports, declaring_scope, range)
+        let resolved = match &self.skipped_reads {
+            Some(reads) => reads.borrow_mut().resolved_formals(),
+            None => Rc::clone(&self.resolved_formals),
+        };
+        if let Some(types) = self.recall_port_types(&resolved, function) {
+            return Some(types);
+        }
+        // Collect the calls made here apart from those already known, to add
+        // them again when a later initializer takes the types from memory.
+        let errors = self.diags.error_count();
+        let earlier = self.initializer_calls.map(RefCell::take);
+        let types = formals::resolve(self, function, ports, declaring_scope, range);
+        self.remember_port_types(&resolved, function, types, earlier, errors)
+    }
+
+    /// The argument types of `function` if `resolved` has them, with the
+    /// calls that finding them made collected again.
+    fn recall_port_types(
+        &self,
+        resolved: &RefCell<ResolvedFormals>,
+        function: &ast::FunctionDecl,
+    ) -> Option<Vec<Option<DataType>>> {
+        let formals = resolved
+            .borrow()
+            .get(function, self.initializer_calls.is_some())
+            .cloned()?;
+        self.collect_initializer_calls(formals.calls.as_deref().unwrap_or_default());
+        Some(formals.types)
+    }
+
+    /// Keep the argument types just resolved for `function`, and return them.
+    /// `earlier` holds the calls collected before they were resolved, and
+    /// `errors` is the number of errors reported by then.
+    fn remember_port_types(
+        &self,
+        resolved: &RefCell<ResolvedFormals>,
+        function: &ast::FunctionDecl,
+        types: Option<Vec<Option<DataType>>>,
+        earlier: Option<Vec<ast::FunctionDecl>>,
+        errors: usize,
+    ) -> Option<Vec<Option<DataType>>> {
+        let calls = self
+            .initializer_calls
+            .zip(earlier)
+            .map(|(calls, earlier)| calls.replace(earlier));
+        self.collect_initializer_calls(calls.as_deref().unwrap_or_default());
+        let types = types?;
+        // A declaration that is no port can be in error above the one that
+        // completes a port. Resolve again to report it for the next call.
+        if self.diags.error_count() == errors {
+            let formals = ResolvedSignature {
+                types: types.clone(),
+                calls,
+            };
+            resolved.borrow_mut().insert(function, formals);
+        }
+        Some(types)
     }
 
     /// Initialize the locals and the implicit result after the arguments bind.
@@ -5164,4 +5373,51 @@ fn report<T>(
 ) -> Result<T, ()> {
     evaluator.diags.error(range, message);
     Err(())
+}
+
+#[cfg(test)]
+mod tests {
+    use iapyx_syntax::Language;
+
+    use super::*;
+    use crate::typing::scope::MapScope;
+
+    /// An initializer checks every function it calls, so it collects `g`,
+    /// which only the type of an argument of `f` names, for each call of
+    /// `f`: after a type query that read `f` and collects nothing, and for
+    /// a second initializer that starts a list of its own.
+    #[test]
+    fn an_initializer_collects_the_calls_of_argument_types_resolved_before() {
+        let parse = Language::SystemVerilog.parse(
+            "module m;\n\
+             function automatic int g(input int x); return x; endfunction\n\
+             function automatic int f(input logic [(1 ? 8 : g(1))-1:0] a); return 1; endfunction\n\
+             wire [31:0] w = f(1);\nendmodule\n",
+        );
+        assert!(parse.is_ok());
+        let mut diagnostics = Diagnostics::new();
+        let mut scope = MapScope::new();
+        for function in parse.syntax().descendants() {
+            if let Some(function) = ast::FunctionDecl::cast(function) {
+                scope.add_item(&ast::Item::Function(function), &mut diagnostics);
+            }
+        }
+        let call = parse
+            .syntax()
+            .descendants()
+            .filter_map(ast::Call::cast)
+            .find(|call| call.syntax().text() == "f(1)")
+            .unwrap();
+        let (first, second) = (RefCell::default(), RefCell::default());
+        let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+        assert_eq!(evaluator.type_of(call.syntax()), DataType::int());
+        for calls in [&first, &second] {
+            evaluator.initializer_calls = Some(calls);
+            assert_eq!(evaluator.type_of(call.syntax()), DataType::int());
+            let calls = calls.borrow();
+            let names: Vec<_> = calls.iter().filter_map(ast::FunctionDecl::name).collect();
+            assert_eq!(names, ["g", "f"]);
+        }
+        assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    }
 }

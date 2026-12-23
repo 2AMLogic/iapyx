@@ -611,26 +611,12 @@ impl Elaborator<'_> {
     /// declaration assignment initializes it
     /// before the processes start, as one at the module level does
     /// (docs/specs/scheduling.md §S4). The assignment is of IEEE 1800: read
-    /// as Verilog-2005 it is an error at the `=`, as Icarus Verilog reports
-    /// it (IEEE 1364-2005 §9.8.1).
+    /// as Verilog-2005 it is an error reported where it is written
+    /// ([`Self::refuse_verilog_2005_initializers`]), and nothing of it is
+    /// lowered.
     fn block_initializers(&mut self, ctx: Ctx, decl: &SyntaxNode) {
         if decl.language().is_systemverilog() {
             self.declaration_assignments(ctx, decl, true);
-            return;
-        }
-        for item in decl.child_nodes(DECL_ITEM) {
-            for token in item
-                .children_with_tokens()
-                .filter_map(SyntaxElement::into_token)
-                .filter(|token| token.kind() == EQ)
-            {
-                self.error(
-                    Code::Syntax,
-                    self.token_loc(&token),
-                    "a variable declaration assignment inside a block requires SystemVerilog"
-                        .to_owned(),
-                );
-            }
         }
     }
 
@@ -809,7 +795,7 @@ impl Elaborator<'_> {
                             } else {
                                 self.lower_expr(ctx, &child)
                             };
-                            self.refuse_task_in_function_step(ctx, call);
+                            self.refuse_task_in_function(ctx, call);
                             steps.push(self.builder.add_stmt(Stmt {
                                 kind: StmtKind::Call { call },
                                 loc: self.loc(&child),
@@ -840,11 +826,12 @@ impl Elaborator<'_> {
         }
     }
 
-    /// A task of the design called in the step of a `for` header in the
-    /// body of a function: a function calls no task, whether or not the task
-    /// waits (IEEE 1800 §13.4), and it is an error at the call. A step in a
-    /// `fork ... join_none` block of the function may call one (§13.4.4).
-    fn refuse_task_in_function_step(&mut self, ctx: Ctx, call: ExprId) {
+    /// A task of the design called in the body of a function, as a statement
+    /// or in the step of a `for` header: a function calls no task, whether or
+    /// not the task waits (IEEE 1800 §13.4), and it is an error at the call.
+    /// What a `fork ... join_none` block of the function holds may call one
+    /// (§13.4.4).
+    fn refuse_task_in_function(&mut self, ctx: Ctx, call: ExprId) {
         let expr = self.design().expr(call);
         let ExprKind::Call {
             callee: Callee::Function(id),
@@ -857,8 +844,7 @@ impl Elaborator<'_> {
         let subroutine = self.design().subroutine(id);
         if ctx.in_function && subroutine.kind == SubroutineKind::Task {
             let message = format!(
-                "`{}` is a task and cannot be called in the step of a `for` header in a function \
-                 (IEEE 1800 §13.4)",
+                "`{}` is a task and cannot be called in a function (IEEE 1800 §13.4)",
                 subroutine.name
             );
             self.refuse_call(loc, message);
@@ -1177,6 +1163,7 @@ impl Elaborator<'_> {
                 }
             },
         };
+        self.refuse_task_in_function(ctx, call);
         StmtKind::Call { call }
     }
 
