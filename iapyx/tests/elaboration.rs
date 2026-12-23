@@ -17115,6 +17115,58 @@ fn expression_text_reparses_to_the_same_expression() {
     assert!(again.diagnostics.is_empty(), "{}", again.render());
 }
 
+/// A unary operator applies to a primary (IEEE 1364-2005 A.8.3, A.8.4;
+/// IEEE 1800-2017 A.8.3, A.8.4), so a unary expression as the operand of
+/// a unary operator prints in parentheses, for every unary operator and at
+/// any depth: `q = -(-1);` and `q = -(-(-a));`. Before, the tree printed
+/// the two operators with nothing between them, `q = - -1;`, which Icarus
+/// Verilog refuses (`elaboration_differential.rs`). An operand that is a
+/// primary prints as before. iapyx reads each statement as printed back to
+/// the same text.
+#[test]
+fn a_unary_operator_over_a_unary_expression_writes_its_operand_in_parentheses() {
+    let module = |body: &str| {
+        format!("module top;\n  reg [3:0] q, a, b;\n  real r;\n  initial begin\n{body}  end\nendmodule\n")
+    };
+    let text = |statements: &[&str]| {
+        statements.iter().fold(String::new(), |body, statement| {
+            format!("{body}    {statement}\n")
+        })
+    };
+    let cases: &[(&str, &str)] = &[
+        ("q = -(-1);", "q = -(-1);"),
+        ("r = -(+2.5);", "r = -(+2.5);"),
+        ("q = ~(~a);", "q = ~(~a);"),
+        ("q = &(~a);", "q = &(~a);"),
+        ("q = -(-(-a));", "q = -(-(-a));"),
+        ("q = +(-a);", "q = +(-a);"),
+        ("q = !(!a);", "q = !(!a);"),
+        ("q = |(~a);", "q = |(~a);"),
+        ("q = ^(-a);", "q = ^(-a);"),
+        ("q = ~&(-a);", "q = ~&(-a);"),
+        ("q = ~|(-a);", "q = ~|(-a);"),
+        ("q = ~^(-a);", "q = ~^(-a);"),
+        ("r = -(!q);", "r = -(!q);"),
+        ("q = ~(-1);", "q = ~(-1);"),
+        ("q = ~(&(-a));", "q = ~(&(-a));"),
+        ("q = a + -(-1);", "q = a + -(-1);"),
+        ("q = a - -1;", "q = a - -1;"),
+        ("q = a & &b;", "q = a & &b;"),
+        ("q = a ** -1;", "q = a ** -1;"),
+        ("q = -a ** b;", "q = -a ** b;"),
+        ("q = -a[0];", "q = -a[0];"),
+        ("q = -{a, b};", "q = -{a, b};"),
+    ];
+    let written: Vec<&str> = cases.iter().map(|&(written, _)| written).collect();
+    let printed: Vec<&str> = cases.iter().map(|&(_, printed)| printed).collect();
+    let found = plain(&module(&text(&written)));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(statements(&found, "top"), printed);
+    let again = plain(&module(&text(&printed)));
+    assert!(again.diagnostics.is_empty(), "{}", again.render());
+    assert_eq!(statements(&again, "top"), printed);
+}
+
 /// A real literal that overflows reads as an infinity, as Icarus Verilog
 /// 13.0 and Verilator 5.054 read it, and prints as a literal again. No
 /// literal spells an infinity (IEEE 1364-2005 A.8.7), so the tree printed
@@ -17180,7 +17232,7 @@ fn an_infinite_real_or_time_literal_prints_as_a_literal_that_overflows_to_it() {
             "e = 1e999;".to_owned(),
             "e = -1e999;".to_owned(),
             "e = a + 1e999;".to_owned(),
-            "e = - -1e999;".to_owned(),
+            "e = -(-1e999);".to_owned(),
             format!("e = {digits}us;"),
             format!("e = -{digits}ps;"),
             "#1e999;".to_owned(),
