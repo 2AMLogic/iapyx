@@ -154,6 +154,11 @@ pub(in crate::names) struct DependentMember {
     pub(super) text: String,
     /// The type parameters the declared type is read through.
     pub(super) parameters: Vec<SymbolId>,
+    /// A name of an inline constraint read as a member of the object before
+    /// the scope of the call is searched (§18.7): the whole path and its
+    /// use, to read there where the class of a specialization has no member
+    /// of the name. `None` for any other member.
+    pub(super) constraint: Option<(SyntaxNode, super::PathUse)>,
 }
 
 pub(super) struct ConstructorTarget {
@@ -479,6 +484,9 @@ impl Builder {
             let mut sites = Vec::new();
             let mut callees = Callees::default();
             let mut receivers = Vec::new();
+            // What each specialization read: the instance, the target and
+            // the problem, in the order of the instance tree.
+            let mut reads = Vec::new();
             self.used_specializations(member.scope, found, |instance, enclosing| {
                 let (value, bindings, problem) =
                     self.dependent_member_resolution(&member, enclosing);
@@ -488,8 +496,6 @@ impl Builder {
                     target: resolved,
                     descended: None,
                 });
-                sites.extend(site);
-                target = target.or(resolved);
                 if let Some(super::Cursor::Member(symbol)) = value {
                     callees.add(symbol, instance);
                 }
@@ -510,23 +516,89 @@ impl Builder {
                         ..ResultReceiver::default()
                     });
                 }
+                reads.push((instance, resolved, problem));
+            });
+            // A name of an inline constraint that the class of the object
+            // lacks in a specialization is read where the call is written
+            // (§18.7), as it is at once where the class is known there.
+            let lacks = |read: &(Option<InstanceId>, Option<Target>, Option<String>)| {
+                read.1.is_none() && read.2.is_some()
+            };
+            let fallen = member
+                .constraint
+                .as_ref()
+                .filter(|_| reads.iter().any(lacks))
+                .map(|(node, usage)| {
+                    let parsed = path::parse(node);
+                    self.resolve_parsed(member.scope, member.file, node, &parsed, *usage, None)
+                });
+            let all_fallen = fallen.is_some() && reads.iter().all(lacks);
+            for (instance, resolved, problem) in reads {
+                let (resolved, problem) = match (&fallen, resolved, problem) {
+                    (Some(fallback), None, Some(_)) => (fallback.target, None),
+                    (_, resolved, problem) => (resolved, problem),
+                };
+                sites.extend(instance.map(|instance| Site {
+                    instance,
+                    target: resolved,
+                    descended: None,
+                }));
+                target = target.or(resolved);
                 if let Some(problem) = problem {
                     reported.insert(problem);
                 }
-            });
+            }
             let instance_sites = sites.first().copied().map(|first| {
                 target = first.target;
                 super::compact_lexical_sites(&mut sites, target);
                 sites
             });
             targets.insert(at, (target, instance_sites));
+            if all_fallen {
+                // The whole path is read where the call is written, so its
+                // last name denotes what that read found.
+                let names: Vec<SyntaxNode> = member
+                    .constraint
+                    .as_ref()
+                    .map(|(node, _)| node.child_nodes(PATH_NAME).collect())
+                    .unwrap_or_default();
+                if let Some(last) = names.len().checked_sub(1).filter(|&last| last > 0) {
+                    targets.insert(Use::at(member.file, &names[last]), (target, None));
+                }
+            }
             for problem in reported {
                 self.error(member.file, member.range, problem);
             }
             if let Some(arguments) = member.arguments {
                 self.named_arguments(member.scope, member.file, &arguments, &callees);
             }
-            if let Some(tail) = member.tail {
+            // Nothing follows the held member where every specialization
+            // read the path where the call is written instead.
+            let predicate = member
+                .tail
+                .as_ref()
+                .filter(|_| all_fallen)
+                .and_then(|tail| tail.steps.last())
+                .and_then(|step| step.filter.clone());
+            let tail = member.tail.filter(|_| !all_fallen);
+            if let Some(predicate) = predicate {
+                // An array method whose path is read there keeps its
+                // predicate, which the read after the member held there
+                // walks in each specialization.
+                let after = member
+                    .constraint
+                    .as_ref()
+                    .and_then(|(node, _)| node.child_nodes(PATH_NAME).last())
+                    .map(|last| Use::at(member.file, &last))
+                    .and_then(|last| self.held_ending_at(&last))
+                    .and_then(|at| self.dependent_members.get_mut(&at))
+                    .and_then(|member| member.tail.as_mut())
+                    .and_then(|tail| tail.steps.last_mut());
+                if let Some(step) = after {
+                    step.filter = Some(predicate);
+                }
+            }
+            if let Some(tail) = tail {
                 // The names a dotted path holds are read after the member
                 // in each specialization; the path is the one reference the
                 // ordinary walk recorded, so it resolves to what its last
@@ -644,6 +716,11 @@ impl Builder {
             }
         }
         self.check_dependent_scopes(found);
+        // A name of an inline constraint read where the call is written can
+        // hold a member there in turn (§8.25), which is read the same way.
+        if !self.dependent_members.is_empty() {
+            self.check_dependent_uses(found);
+        }
     }
 
     /// Whether the type parameter `symbol` is declared where nothing gives

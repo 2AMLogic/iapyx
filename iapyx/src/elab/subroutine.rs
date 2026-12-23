@@ -10,6 +10,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
 use super::decl::{ConstantSite, View};
 use super::expr::binary_op;
+use super::hierarchical::Typed;
 use super::{direction_of, plan, Ctx, Elaborator, NonValueName};
 use crate::body_rules::{self, Body, Rule};
 use crate::design::{
@@ -648,7 +649,10 @@ impl Elaborator<'_> {
         quiet: bool,
     ) {
         let target = self.design().r#type(self.design().object(object).ty);
-        if target.is_error() || matches!(self.design().expr(value).kind, ExprKind::Unsupported) {
+        if target.is_error()
+            || matches!(self.design().expr(value).kind, ExprKind::Unsupported)
+                && !self.is_reference(value)
+        {
             return;
         }
         let target = plan::data_type(target);
@@ -670,7 +674,9 @@ impl Elaborator<'_> {
             Err(found) => {
                 if quiet {
                     for diagnostic in found {
-                        if diagnostic.code != Code::Unsupported {
+                        if diagnostic.code != Code::Unsupported
+                            && !self.reads_reference_at(diagnostic.loc)
+                        {
                             self.error(
                                 Code::Assignment,
                                 diagnostic.loc.unwrap_or(loc),
@@ -682,21 +688,17 @@ impl Elaborator<'_> {
                 None
             }
         };
+        if self.awaits_type(value) {
+            let (target, source) = (Typed::Known(target), Typed::Awaited(value));
+            self.check_assignment_later(ctx, target, Some(source), false, node);
+            return;
+        }
         // A resolved object or function has a declared type even if typing
         // an operand encountered an unsupported construct.
         let Some(source) = self.initializer_stored_type(value).or(queried) else {
             return;
         };
-        if target.incompatible_assignment_from(&source) {
-            self.error(
-                Code::Assignment,
-                loc,
-                format!(
-                    "`{}` is a value of type `{source}`, and the target has type `{target}`",
-                    node.text()
-                ),
-            );
-        }
+        self.compare_assignment_types(&target, &source, loc, node.text());
     }
 
     /// Query an initializer or one of its bounds in its lexical scope. Calls
@@ -2222,9 +2224,7 @@ impl Elaborator<'_> {
                             );
                         }
                     }
-                    Direction::Ref
-                        if !matches!(self.design().expr(expr).kind, ExprKind::Ref(_)) =>
-                    {
+                    Direction::Ref if !self.names_object(expr) => {
                         valid = false;
                         self.actual_error(
                             expr,

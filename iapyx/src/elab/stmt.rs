@@ -10,6 +10,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
 use iapyx_value::Vec4;
 
 use super::expr::binary_op;
+use super::hierarchical::HierarchicalNames;
 use super::plan;
 use super::{Ctx, Elaborator};
 use crate::body_rules::{Rule, Timing};
@@ -171,7 +172,11 @@ impl Elaborator<'_> {
             return StmtKind::Unsupported;
         };
         let array_loc = self.loc(path.syntax());
-        let array = self.lower_expr(ctx, path.syntax());
+        let array_ctx = ctx.with_names(HierarchicalNames::Unread(
+            Section::SvStatements,
+            "a `foreach` over an array named through a hierarchy",
+        ));
+        let array = self.lower_expr(array_ctx, path.syntax());
         // The dimensions of the array, when elaboration reads its type: an
         // array that was not read was reported where it stands. The
         // characters of a string are no dimension of a declaration: they
@@ -1308,7 +1313,7 @@ impl Elaborator<'_> {
                 };
                 let expr = self.lower_expr(ctx, &item.expr);
                 if let Some(edge) = edge {
-                    self.check_edge_operand(ctx, edge, &item.expr);
+                    self.check_edge_operand(ctx, edge, &item.expr, expr);
                 }
                 let cond = item.cond.map(|cond| self.lower_expr(ctx, &cond));
                 items.push(Sensitivity { edge, expr, cond });
@@ -1323,7 +1328,11 @@ impl Elaborator<'_> {
 
     /// An edge detects a transition on the low bit of the expression's
     /// result (IEEE 1800 §6.12.1, §9.4.2).
-    fn check_edge_operand(&mut self, ctx: Ctx, edge: Edge, operand: &SyntaxNode) {
+    fn check_edge_operand(&mut self, ctx: Ctx, edge: Edge, operand: &SyntaxNode, expr: ExprId) {
+        if self.awaits_type(expr) {
+            self.check_edge_later(ctx, edge, expr, operand);
+            return;
+        }
         let loc = self.loc(operand);
         let site = plan::Site {
             reference: Some(loc),
@@ -1331,14 +1340,7 @@ impl Elaborator<'_> {
             declaration: &|name| self.procedural_declaration(ctx, name, loc),
         };
         match plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, operand, site) {
-            Ok(ty) if ty != DataType::Error && !ty.is_integral() => self.error(
-                Code::EventControl,
-                loc,
-                format!(
-                    "`{}` requires an integral expression, found `{ty}`",
-                    edge.keyword()
-                ),
-            ),
+            Ok(ty) => self.check_edge_type(edge, loc, &ty),
             Err(problems) => {
                 // Lowering already reports unresolved names and unsupported syntax.
                 if self.diagnostics.iter().any(|d| {
@@ -1347,13 +1349,28 @@ impl Elaborator<'_> {
                     return;
                 }
                 for mut problem in problems {
+                    if self.reads_reference_at(problem.loc) {
+                        continue;
+                    }
                     if problem.code == Code::Parameter {
                         problem.code = Code::EventControl;
                     }
                     self.hierarchy_diagnostic(&problem);
                 }
             }
-            Ok(_) => {}
+        }
+    }
+
+    pub(super) fn check_edge_type(&mut self, edge: Edge, loc: Loc, ty: &DataType) {
+        if *ty != DataType::Error && !ty.is_integral() {
+            self.error(
+                Code::EventControl,
+                loc,
+                format!(
+                    "`{}` requires an integral expression, found `{ty}`",
+                    edge.keyword()
+                ),
+            );
         }
     }
 
