@@ -2275,6 +2275,8 @@ fn a_module_item_without_its_closer_preserves_following_descriptions() {
     ] {
         for (kind, keyword, body) in [
             (PACKAGE_DECL, "package", "; int y; endpackage"),
+            (PACKAGE_DECL, "package automatic", "; int y; endpackage"),
+            (PACKAGE_DECL, "package static", "; int y; endpackage"),
             (
                 UDP_DECL,
                 "primitive",
@@ -2477,6 +2479,8 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
         "primitive x(q, a); output q; input a; table 0 : 0; 1 : 1; endtable endprimitive";
     const CONFIG: &str = "config x; design a; endconfig";
     const PACKAGE: &str = "package x; int y; endpackage";
+    const PACKAGE_AUTOMATIC: &str = "package automatic x; int y; endpackage";
+    const PACKAGE_STATIC: &str = "package static x; int y; endpackage";
     const INTERFACE: &str = "interface x; int y; endinterface";
     const PROGRAM: &str = "program automatic x; int y; endprogram";
     const EXTERN_PROGRAM: &str = "extern program x;";
@@ -2486,6 +2490,8 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
         PRIMITIVE,
         CONFIG,
         PACKAGE,
+        PACKAGE_AUTOMATIC,
+        PACKAGE_STATIC,
         "extern module x;",
         "(* keep *) extern macromodule x;",
     ];
@@ -2587,6 +2593,54 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
         "t.sv:1:19: error: expected a module name\n"
     );
     assert_eq!(root_texts(&parse).len(), 1);
+}
+
+#[test]
+fn a_package_declaration_reads_a_lifetime_before_its_name() {
+    // `package_declaration` of IEEE 1800-2017 reads `package [ lifetime ]
+    // package_identifier ;`, with `lifetime ::= static | automatic`
+    // (§A.2.1.3). Icarus Verilog 13.0 (`-g2012`) and Verilator 5.054 accept
+    // both forms. The keyword is a token of the declaration itself, before
+    // its name, as a class's is.
+    for (lifetime, kind) in [("automatic", KW_automatic), ("static", KW_static)] {
+        for (attributes, label) in [("", ""), ("(* keep *) ", ""), ("", " : p")] {
+            let source = format!("{attributes}package {lifetime} p; int y; endpackage{label}");
+            let parse = iapyx_syntax::parse_systemverilog(&source);
+            assert!(parse.is_ok(), "{}", parse.render("t.sv"));
+            assert_eq!(parse.syntax().text(), source);
+            assert_eq!(root_texts(&parse), [source.as_str()], "{source}");
+            let package = parse.syntax().child_node(PACKAGE_DECL).unwrap();
+            let shape: Vec<_> = package
+                .children_with_tokens()
+                .filter(|element| !element.kind().is_trivia())
+                .map(|element| element.kind())
+                .collect();
+            let attribute: &[SyntaxKind] = if attributes.is_empty() {
+                &[]
+            } else {
+                &[ATTRIBUTE]
+            };
+            let end_label: &[SyntaxKind] = if label.is_empty() {
+                &[]
+            } else {
+                &[COLON, NAME]
+            };
+            let expected: Vec<SyntaxKind> = attribute
+                .iter()
+                .copied()
+                .chain([KW_package, kind, NAME, SEMI, MODULE_ITEM, KW_endpackage])
+                .chain(end_label.iter().copied())
+                .collect();
+            assert_eq!(shape, expected, "{source}\n{}", dump(&parse.syntax()));
+            let package = ast::PackageDecl::cast(package).unwrap();
+            assert_eq!(package.name(), Some("p"), "{source}");
+            let items: Vec<_> = package
+                .items()
+                .map(|item| item.syntax().text().to_string())
+                .collect();
+            assert_eq!(items, ["int y;"], "{source}");
+        }
+    }
 }
 
 #[test]
@@ -4553,6 +4607,36 @@ fn pulse_style_and_show_cancelled_declarations_are_specify_items() {
         "{kinds:?}"
     );
     assert!(matches!(kinds[4], ast::SpecifyKind::Path(_)), "{kinds:?}");
+    let written: Vec<(String, Vec<(String, bool)>)> = kinds[..4]
+        .iter()
+        .filter_map(|kind| match kind {
+            ast::SpecifyKind::Pulse(decl) => Some((
+                decl.keyword()?.to_owned(),
+                decl.outputs()
+                    .filter_map(|output| {
+                        Some((output.name()?.to_owned(), output.select().is_some()))
+                    })
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let list = |keyword: &str, outputs: &[(&str, bool)]| {
+        let outputs = outputs
+            .iter()
+            .map(|(name, select)| ((*name).to_owned(), *select))
+            .collect::<Vec<_>>();
+        (keyword.to_owned(), outputs)
+    };
+    assert_eq!(
+        written,
+        [
+            list("pulsestyle_onevent", &[("b", false)]),
+            list("pulsestyle_ondetect", &[("b", false), ("c", true)]),
+            list("showcancelled", &[("b", false)]),
+            list("noshowcancelled", &[("b", false), ("c", false)]),
+        ]
+    );
 }
 
 #[test]
@@ -4870,6 +4954,56 @@ fn the_ports_of_a_subroutine_are_those_of_its_header_or_of_its_body() {
         assert_eq!(function.items().count(), 2, "{header}");
         assert_eq!(task.items().count(), 2, "{header}");
     }
+}
+
+/// Parentheses at the start of the value of a `PATHPULSE$` specparam hold
+/// its limits when they are the whole of it (IEEE 1800-2017 A.2.4), and are
+/// an operand of the one limit when an operator follows them. Icarus Verilog
+/// 13.0 reads `(3 + 1) * 2` under `-gspecify`.
+#[test]
+fn parentheses_that_start_a_pathpulse_value_may_be_an_operand_of_it() {
+    let assigned = |value: &str| {
+        let source = format!(
+            "module m; specify specparam PATHPULSE$ = {value}, s = 1; endspecify endmodule"
+        );
+        let parse = ok(&source);
+        assert_eq!(parse.syntax().text(), source);
+        let decl = parse
+            .syntax()
+            .descendants()
+            .find_map(ast::SpecparamDecl::cast)
+            .unwrap();
+        assert_eq!(decl.assignments().count(), 2, "{source}");
+        decl.assignments().next().unwrap()
+    };
+    for value in [
+        "(3 + 1) * 2",
+        "(1:2:3) + 1",
+        "(1) ? 2 : 3",
+        "(1):(2):(3)",
+        "({1'b1, 1'b0}) + 1",
+        "(f(1, 2)) - 1",
+    ] {
+        let assign = assigned(value);
+        assert_eq!(assign.pulse_control(), None, "{value}");
+        assert_eq!(assign.value().unwrap().text(), value);
+    }
+    for (value, reject, error) in [
+        ("(3 + 1)", "3 + 1", None),
+        ("({1'b1, 1'b0})", "{1'b1, 1'b0}", None),
+        ("((3 + 1) * 2, 9)", "(3 + 1) * 2", Some("9")),
+        ("(1, (3 + 1) * 2)", "1", Some("(3 + 1) * 2")),
+    ] {
+        let limits = assigned(value).pulse_control().expect(value);
+        assert_eq!(limits.reject_limit().unwrap().text(), reject);
+        assert_eq!(
+            limits.error_limit().map(|limit| limit.text().to_string()),
+            error.map(str::to_owned),
+            "{value}"
+        );
+    }
+    let list = "module m; specify specparam PATHPULSE$ = (3, 4) + 7; endspecify endmodule";
+    assert!(!iapyx_syntax::parse(list).is_ok());
 }
 
 #[test]

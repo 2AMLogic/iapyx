@@ -79,7 +79,10 @@ pub enum Code {
     /// A module path of a specify block that breaks a rule of the
     /// language: an end that is not a port of the right direction, a
     /// parallel connection of ends of different sizes, a delay that is no
-    /// constant, or a number of delays the language gives no meaning.
+    /// constant, or a number of delays the language gives no meaning. The
+    /// pulse limits and the pulse styles of the paths too: a `PATHPULSE$`
+    /// specparam that names no path, an error limit below the reject limit,
+    /// or a pulse style declared after a path to its output.
     Path,
     /// A system timing check of a specify block that breaks a rule of the
     /// language: a name that is no timing check, an argument that is

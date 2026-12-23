@@ -23,5 +23,4 @@
   threshold and an event-based flag, which take it in parentheses, and for
   a notifier and a delayed signal, which are names (A.7.5.2). The
   design holds the checks and nothing runs them yet: no violation is
-  reported and no notifier toggles. Pulse style declarations and
-  `PATHPULSE$` specparams are still reported as not elaborated yet.
+  reported and no notifier toggles.
