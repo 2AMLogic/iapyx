@@ -8,10 +8,13 @@
 //! `docs/elaboration-coverage.md`. See `docs/elaborated-design.md` for the
 //! design representation. The connections of an instantiation are matched
 //! to the ports of its definition once, for name resolution and for
-//! elaboration alike.
+//! elaboration alike, and the rules of the body of a task or a function that
+//! need neither a type nor a scope are decided once for elaboration and for
+//! the constant-function reader.
 
 #![forbid(unsafe_code)]
 
+mod body_rules;
 mod connections;
 
 pub mod design;
