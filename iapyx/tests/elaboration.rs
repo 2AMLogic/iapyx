@@ -4432,18 +4432,65 @@ fn a_case_equality_of_type_references_is_read_where_an_equality_is() {
     }
 }
 
-/// No comparison reads a string beside a real, or an unpacked array, so a
-/// generate `case` that holds such an expression is reported at it whichever
-/// arm would be selected: the types of all the expressions determine the
-/// comparison (IEEE 1800-2017 §12.5, §27.5).
+/// No comparison reads a string beside a real, an unpacked array or a call
+/// of a `void` function, so a generate `case` that holds such an expression
+/// is reported at it whichever arm would be selected: the types of all the
+/// expressions determine the comparison (IEEE 1800-2017 §12.5, §27.5). A
+/// type parameter is a type, not a value, and is reported where its value
+/// is read. Each is an error of the program, in the words the same `case`
+/// of a constant function is reported in.
 #[test]
 fn a_generate_case_reports_an_expression_no_comparison_reads_before_selecting_an_arm() {
-    for (selector, items, at) in [
-        ("S", &["\"AB\"", "1.5"][..], "1.5"),
-        ("S", &["1.5", "\"AB\""], "1.5"),
-        ("R", &["5.0", "S"], "R"),
-        ("1", &["1", "L"], "L"),
-        ("L", &["1"], "L"),
+    let declarations = "localparam string S = \"AB\";
+                localparam real R = 5.0;
+                localparam int L[2] = '{1, 2};
+                localparam type T = int;
+                function automatic void v(); endfunction";
+    for (selector, items, at, message) in [
+        (
+            "S",
+            &["\"AB\"", "1.5"][..],
+            "1.5",
+            "an arm of a `case` beside a string shall be a string or an integral value, and this is a real",
+        ),
+        (
+            "S",
+            &["1.5", "\"AB\""],
+            "1.5",
+            "an arm of a `case` beside a string shall be a string or an integral value, and this is a real",
+        ),
+        (
+            "R",
+            &["5.0", "S"],
+            "R",
+            "the selector of a `case` shall be integral or a string where an arm is a string, and this is a real",
+        ),
+        (
+            "1",
+            &["1", "L"],
+            "L",
+            "an arm of a `case` shall be integral, a real or a string, and this is a int $ [0:1]",
+        ),
+        (
+            "L",
+            &["1"],
+            "L",
+            "the selector of a `case` shall be integral, a real or a string, and this is a int $ [0:1]",
+        ),
+        (
+            "v()",
+            &["1", "2"],
+            "v()",
+            "the selector of a `case` shall be integral, a real or a string, and this is a void",
+        ),
+        (
+            "1",
+            &["v()", "2"],
+            "v()",
+            "an arm of a `case` shall be integral, a real or a string, and this is a void",
+        ),
+        ("T", &["1", "2"], "T", "`int` is a type, not a value"),
+        ("1", &["2", "T"], "T", "`int` is a type, not a value"),
     ] {
         let arms: String = (1..)
             .zip(items)
@@ -4451,9 +4498,7 @@ fn a_generate_case_reports_an_expression_no_comparison_reads_before_selecting_an
             .collect();
         let program = format!(
             "module top;
-               localparam string S = \"AB\";
-               localparam real R = 5.0;
-               localparam int L[2] = '{{1, 2}};
+               {declarations}
                case ({selector})
                  {arms}
                endcase
@@ -4463,13 +4508,8 @@ fn a_generate_case_reports_an_expression_no_comparison_reads_before_selecting_an
         let [diagnostic] = found.diagnostics.as_slice() else {
             panic!("{program}: {}", found.render());
         };
-        assert!(
-            diagnostic
-                .message
-                .contains("comparing different types in a generate case"),
-            "{program}: {}",
-            found.render()
-        );
+        assert_eq!(diagnostic.code, Code::Parameter, "{program}: {}", found.render());
+        assert_eq!(diagnostic.message, message, "{program}: {}", found.render());
         let loc = diagnostic.loc.expect("a place");
         assert_eq!(
             &program[loc.start as usize..loc.end as usize],
@@ -4477,6 +4517,29 @@ fn a_generate_case_reports_an_expression_no_comparison_reads_before_selecting_an
             "{program}"
         );
         assert!(found.design.find("top.arm1").is_none(), "{program}");
+
+        let returns: String = (1..)
+            .zip(items)
+            .map(|(index, item)| format!("{item}: return {index};\n"))
+            .collect();
+        let called = format!(
+            "module top;
+               {declarations}
+               function automatic int f();
+                 case ({selector})
+                   {returns}
+                   default: return 0;
+                 endcase
+               endfunction
+               localparam int F = f();
+             endmodule"
+        );
+        let found = systemverilog(&called);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{called}: {}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Parameter, "{called}: {}", found.render());
+        assert_eq!(diagnostic.message, message, "{called}: {}", found.render());
     }
 }
 

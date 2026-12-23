@@ -33,7 +33,8 @@ impl CaseComparison {
     /// The comparison the types of the expressions determine, or the index
     /// of the first expression it cannot read: one that is neither integral,
     /// a real nor a string, or a real beside a string. An expression with no
-    /// type, whose own report stands, takes no part.
+    /// type, whose own report stands, takes no part. [`Self::refused`] gives
+    /// the rule the expression at that index breaks.
     pub(crate) fn of(types: &[DataType]) -> Result<Self, usize> {
         let beside_string = types.contains(&DataType::String);
         let compares = |ty: &DataType| match ty {
@@ -55,6 +56,25 @@ impl CaseComparison {
                 zero_replication: false,
             })
         })
+    }
+
+    /// The rule the expression at `index` breaks, among the `types`
+    /// [`Self::of`] reads: which expression it is, the selector or an arm,
+    /// what it shall be, and the type it has. Each reader of a `case`
+    /// reports it in these words.
+    pub(crate) fn refused(types: &[DataType], index: usize) -> String {
+        let beside_string = types.contains(&DataType::String);
+        let rule = match (index == 0, beside_string) {
+            (true, true) => {
+                "the selector of a `case` shall be integral or a string where an arm is a string"
+            }
+            (true, false) => "the selector of a `case` shall be integral, a real or a string",
+            (false, true) => {
+                "an arm of a `case` beside a string shall be a string or an integral value"
+            }
+            (false, false) => "an arm of a `case` shall be integral, a real or a string",
+        };
+        format!("{rule}, and this is a {}", types[index])
     }
 
     /// The context each expression is read in.
