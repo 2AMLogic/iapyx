@@ -2068,6 +2068,80 @@ fn a_function_or_task_statement_stopped_at_the_token_it_reported_is_reported_onc
 }
 
 #[test]
+fn a_statement_list_without_its_closer_ends_at_the_next_description() {
+    // Each row is a list of statements in a module, or the productions
+    // around one: the text before what closes it, the closer, and the
+    // text after. Without the closer the list ends where the next
+    // description starts, so the number of errors does not depend on how
+    // much follows the mistake.
+    let cases: [(&str, &str, &str); 7] = [
+        ("initial begin y = 1;", "end", ""),
+        ("function int f(input int n); f = n;", "endfunction", ""),
+        ("task t(input int n); y = n;", "endtask", ""),
+        (
+            "initial randsequence (main) main : { y = 1;",
+            "}",
+            "; endsequence",
+        ),
+        (
+            "initial randsequence (main) main : { y = 1;",
+            "}; endsequence",
+            "",
+        ),
+        (
+            "initial randsequence (main) main : { y = 1; };",
+            "endsequence",
+            "",
+        ),
+        ("initial clocking cb; y = 1;", "endclocking", ""),
+    ];
+    for (before, closer, after) in cases {
+        let source = |closer: &str, following: usize| {
+            let mut source =
+                format!("module a;\n  int y;\n  {before}\n  {closer}{after}\nendmodule\n");
+            for index in 1..=following {
+                source.push_str(&format!(
+                    "module m{index};\n  int y;\n  initial y = 1;\nendmodule\n"
+                ));
+            }
+            source
+        };
+        // The closer is all the source lacks.
+        let whole = iapyx_syntax::parse_systemverilog(&source(closer, 1));
+        assert!(whole.is_ok(), "{}", whole.render("t.sv"));
+        let [one, ten] = [1, 10].map(|following| {
+            let source = source("", following);
+            let parse = iapyx_syntax::parse_systemverilog(&source);
+            assert_eq!(parse.syntax().text(), source);
+            parse
+        });
+        assert!(!one.is_ok(), "no `{closer}` after `{before}`");
+        assert_eq!(
+            one.diagnostics().len(),
+            ten.diagnostics().len(),
+            "no `{closer}` after `{before}`\n{}\n{}",
+            one.render("one.sv"),
+            ten.render("ten.sv")
+        );
+        // Recovery reads the header of the module after the mistake; each
+        // later one is a description of its own.
+        let modules: Vec<_> = ten
+            .syntax()
+            .children()
+            .filter_map(ast::ModuleDecl::cast)
+            .filter(|module| closes_with(module.syntax(), KW_endmodule))
+            .filter_map(|module| module.name().map(str::to_string))
+            .collect();
+        for index in 2..=10 {
+            assert!(
+                modules.contains(&format!("m{index}")),
+                "no `{closer}` after `{before}`: {modules:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_stuck_item_is_reported_once_with_or_without_white_space_before_it() {
     // Each pair differs only in the white space before the offending
     // token, which the item's node emits before it reads anything.

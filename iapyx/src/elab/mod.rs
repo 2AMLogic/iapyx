@@ -884,6 +884,7 @@ impl Elaborator<'_> {
                             object: Some(String::new()),
                             members: Vec::new(),
                             direction,
+                            default: false,
                             loc,
                         });
                         continue;
@@ -897,6 +898,7 @@ impl Elaborator<'_> {
                             object: None,
                             members: Vec::new(),
                             direction,
+                            default: direction == Some(Direction::Input) && item.value().is_some(),
                             loc: self.name_loc(item.syntax()),
                         });
                     }
@@ -949,6 +951,7 @@ impl Elaborator<'_> {
                         object: None,
                         members: Vec::new(),
                         direction,
+                        default: false,
                         loc: path.map_or(at, |path| self.loc(&path)),
                     });
                 }
@@ -966,6 +969,7 @@ impl Elaborator<'_> {
                         object: None,
                         members: Vec::new(),
                         direction: None,
+                        default: false,
                         loc,
                     };
                     match port_object(&node) {
@@ -1022,6 +1026,7 @@ impl Elaborator<'_> {
                                     object: None,
                                     members: Vec::new(),
                                     direction: None,
+                                    default: false,
                                     loc: at,
                                 });
                             } else {
@@ -1031,6 +1036,7 @@ impl Elaborator<'_> {
                                     object: Some(name),
                                     members: Vec::new(),
                                     direction: None,
+                                    default: false,
                                     loc: at,
                                 });
                             }
@@ -1041,6 +1047,7 @@ impl Elaborator<'_> {
                                 object: None,
                                 members: Vec::new(),
                                 direction: None,
+                                default: false,
                                 loc: at,
                             };
                             let expression =
@@ -1061,6 +1068,7 @@ impl Elaborator<'_> {
                                 object: None,
                                 members: Vec::new(),
                                 direction: None,
+                                default: false,
                                 loc: at,
                             });
                         }

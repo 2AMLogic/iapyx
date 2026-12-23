@@ -15401,6 +15401,47 @@ fn an_input_port_default_drives_only_the_instances_that_leave_it_unconnected() {
         .any(|problem| problem.contains("only an output variable may have a port initializer")));
 }
 
+/// A `.*` connects each port to the object of its name in the
+/// instantiating scope; where the scope has no name of a defaulted input,
+/// the port takes its default and nothing is reported (IEEE 1800
+/// §23.3.2.4). Where the name exists, the object is connected and the
+/// default supplies no driver.
+#[test]
+fn a_wildcard_leaves_a_defaulted_input_to_its_default_where_no_name_matches() {
+    let found = systemverilog(concat!(
+        "module leaf(input logic a, input logic b = 1'b0); endmodule\n",
+        "module top; logic a; leaf u(.*); endmodule\n",
+        "module wide; logic a, b; leaf v(.*); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let design = &found.design;
+    let ports = |path: &str| -> Vec<Option<String>> {
+        design
+            .instance(instance(&found, path))
+            .connections
+            .iter()
+            .map(|connection| connection.expr.map(|expr| design.expr_text(expr)))
+            .collect()
+    };
+    assert_eq!(ports("top.u"), [Some("a".to_owned()), None]);
+    assert_eq!(
+        ports("wide.v"),
+        [Some("a".to_owned()), Some("b".to_owned())]
+    );
+    for (path, drives_b) in [("top.u", true), ("wide.v", false)] {
+        let found_one = design.processes_of(instance(&found, path)).any(|process| {
+            match &design.process(process).kind {
+                ProcessKind::Continuous { assigns, .. } => assigns.iter().any(|assign| {
+                    design.expr_text(assign.lhs) == "b" && design.expr_text(assign.rhs) == "1'd0"
+                }),
+                _ => false,
+            }
+        });
+        assert_eq!(found_one, drives_b, "{path}");
+    }
+}
+
 #[test]
 fn input_port_defaults_require_a_constant_even_when_connected() {
     for (default, error) in [

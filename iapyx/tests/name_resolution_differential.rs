@@ -1607,6 +1607,71 @@ fn a_declaration_after_a_wildcard_import_matches_icarus_and_differs_from_verilat
     }
 }
 
+/// "When using .*, however, the default value shall be used if the name does
+/// not exist in the instantiating scope" (§23.3.2.4). Icarus Verilog 13.0
+/// reads it so and accepts the program; Verilator 5.054 refuses the missing
+/// name, as it does for a port with no default, which both references and
+/// the resolver report.
+#[test]
+fn a_wildcard_over_a_defaulted_input_matches_icarus_and_the_standard() {
+    let work = Scratch::new("iapyx-names", "wildcard-default");
+    for (index, (program, clean)) in [
+        (
+            concat!(
+                "module leaf(input logic a, input logic b = 1'b0); endmodule\n",
+                "module top; logic a; leaf u(.*); endmodule\n",
+            ),
+            true,
+        ),
+        (
+            concat!(
+                "module leaf(input logic a, input logic b); endmodule\n",
+                "module top; logic a; leaf u(.*); endmodule\n",
+            ),
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ours = ours(program).unwrap();
+        if clean {
+            assert!(ours.is_empty(), "case {index}: {ours:?}");
+        } else {
+            assert_eq!(ours.len(), 1, "case {index}: {ours:?}");
+            assert!(
+                ours[0].contains("`.*` finds no `b` in scope"),
+                "case {index}: {ours:?}"
+            );
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in references() {
+            if name == "iverilog" {
+                let read = iverilog(&source, work.path(), index);
+                if clean {
+                    read.unwrap_or_else(|error| {
+                        panic!("Icarus Verilog {version} refuses the defaulted input under `.*`: {error}")
+                    });
+                } else {
+                    let error = read.expect_err("Icarus Verilog refuses the unnamed port");
+                    assert!(
+                        error.contains("did not find a matching identifier"),
+                        "{version}: {error}"
+                    );
+                }
+            } else {
+                let error = verilator(&source)
+                    .expect_err("Verilator refuses the name the wildcard does not find");
+                assert!(
+                    error.contains("Can't find definition of variable: 'b'"),
+                    "{version}: {error}"
+                );
+            }
+        }
+    }
+}
+
 /// `$unit::` does not reach a name the compilation unit defines later
 /// (§3.12.1). Both references accept the program, against the clause: Icarus
 /// Verilog reads `$unit::` over the whole compilation unit, and Verilator
@@ -9194,6 +9259,50 @@ fn a_base_that_is_a_header_type_parameter_given_no_class_matches_the_references(
     check_typed("type-parameter-base", &programs);
 }
 
+/// Verilator 5.054 locates an interface-class base at the parameter in
+/// `extends T` (§8.26.2). For a package-qualified default it instead
+/// fails lookup for either kind of class. Icarus Verilog 13.0 stops at
+/// syntax for every program in these pairs.
+#[test]
+fn a_header_type_parameter_given_an_interface_class_matches_the_references() {
+    for case in array_base::interface_base_cases() {
+        let (refused, control) = if case.name == "qualified" {
+            (
+                ".sv:2:35: Class for 'extends' not found: 'T'".to_owned(),
+                ".sv:2:34: Class for 'extends' not found: 'T'",
+            )
+        } else {
+            (
+                format!(".sv:{}: Attempting to extend from interface class", case.at),
+                "",
+            )
+        };
+        let reported = format!(
+            "top.sv:{}: error: `T` is given interface class `IC`",
+            case.at
+        );
+        check_typed(
+            &format!("interface-base-{}", case.name),
+            &[
+                Typed {
+                    name: "interface class",
+                    program: &case.interface,
+                    verilator: &refused,
+                    iverilog: "syntax error",
+                    ours: &[&reported],
+                },
+                Typed {
+                    name: "ordinary class",
+                    program: &case.ordinary,
+                    verilator: control,
+                    iverilog: "syntax error",
+                    ours: &[],
+                },
+            ],
+        );
+    }
+}
+
 /// Icarus Verilog 13.0 refuses a member after the argument list of a call
 /// at syntax, `make().x` included, so Verilator 5.054 is the one reference
 /// for it (IEEE 1800 A.8.1). The result of a function has the type its
@@ -11964,7 +12073,13 @@ fn virtual_interfaces_agree_with_verilator() {
             "a_function_result_outside_the_modport",
             &result("f().y"),
             &[&format!("Member 'y' {outside}")],
-            &["`f()` returns `bus`, which has no member `y` (f().y)"],
+            &["`y` is not declared in modport `m` of interface `bus`, the type of `f()` names (f().y)"],
+        ),
+        (
+            "a_function_result_member_the_interface_lacks",
+            &result("f().zz"),
+            &["Member 'zz' not found in interface 'bus'"],
+            &["`zz` is not declared in interface `bus`, of which `f()` is a virtual interface (f().zz)"],
         ),
         (
             "a_typedef_without_a_modport",
