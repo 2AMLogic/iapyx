@@ -1177,16 +1177,15 @@ impl<'a> Evaluator<'a> {
                 bound: &variables,
                 constant_call: want,
             };
-            let read_default = |evaluator: &mut Self, want: bool| -> Option<Evaluated> {
-                let default = port.default_value()?;
+            let read_default = |evaluator: &mut Self, default: &SyntaxNode| {
                 let probing_constant = evaluator.probing_constant;
                 let mut default_in = evaluator.in_scope(&default_scope);
                 default_in.probing_constant = probing_constant;
-                Some(default_in.port_default(&default, &port_type, want))
+                default_in.port_default(default, &port_type, want)
             };
             let evaluated = match supplied {
                 Some(argument) => self.argument_typed(argument, &port_type, want),
-                None => read_default(self, want)?,
+                None => read_default(self, &port.default_value()?),
             };
             if evaluated.ty == DataType::Error {
                 return None;
@@ -1211,13 +1210,9 @@ impl<'a> Evaluator<'a> {
             // A default the call does not use is a default of the constant
             // function still (§13.4.3).
             if want && supplied.is_some() {
-                let default = port.default_value();
-                self.check_unused_default(
-                    name,
-                    port_name,
-                    default.map_or(range, |default| default.text_range()),
-                    &read_default,
-                )?;
+                if let Some(default) = port.default_value() {
+                    self.check_unused_default(name, port_name, default, read_default)?;
+                }
             }
             let value = if !want && self.folding_skipped_predicates() {
                 if let Some(argument) = supplied {
@@ -1250,26 +1245,32 @@ impl<'a> Evaluator<'a> {
     /// of them shall be one (IEEE 1800-2017 §13.4.3), and the argument the
     /// call supplies decides the value passed and nothing more. The default
     /// is read for a value where the function was declared, among the
-    /// arguments as variables, and the value is done without. `None` after
-    /// its diagnostic; a port with no default has nothing to check.
+    /// arguments as variables. A successful check is independent of the
+    /// supplied values, so subsequent calls can reuse it.
     fn check_unused_default(
         &mut self,
         name: &str,
         port_name: &str,
-        at: TextRange,
-        read_default: &dyn Fn(&mut Self, bool) -> Option<Evaluated>,
+        default: SyntaxNode,
+        read_default: impl FnOnce(&mut Self, &SyntaxNode) -> Evaluated,
     ) -> Option<()> {
-        let Some(default) = read_default(self, true) else {
+        let key = (default, self.probing_constant);
+        if self.checked_unused_defaults.borrow().contains(&key) {
             return Some(());
-        };
-        if default.ty == DataType::Error {
+        }
+        let errors = self.diags.error_count();
+        let evaluated = read_default(self, &key.0);
+        if evaluated.ty == DataType::Error {
             return None;
         }
-        if default.value.is_some() {
-            return Some(());
+        if evaluated.value.is_none() {
+            self.nonconstant_default(key.0.text_range(), name, port_name);
+            return None;
         }
-        self.nonconstant_default(at, name, port_name);
-        None
+        if self.diags.error_count() == errors {
+            self.checked_unused_defaults.borrow_mut().push(key);
+        }
+        Some(())
     }
 
     fn nonconstant_default(&mut self, at: TextRange, name: &str, port_name: &str) {

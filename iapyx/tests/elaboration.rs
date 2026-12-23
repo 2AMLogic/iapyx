@@ -30450,6 +30450,10 @@ fn a_constant_call_checks_a_default_the_call_does_not_use() {
     let nested = "int v; function automatic int g(input int a, input int b = v); return b; \
                   endfunction\n  \
                   function automatic int f(input int x); return g(x, 9); endfunction";
+    // Typing a replication probes f(1) for its count. That optional fold
+    // skips g's default, which the subsequent constant call must check.
+    let probed = "int v; function automatic int g(input int z = v); return z; endfunction\n  \
+                  function automatic int f(input int x = 0 && g(0)); return x; endfunction";
     // An omitted default is checked the same way where the operand is not
     // read, and an argument it names is a variable there, not a name the
     // scope does not know.
@@ -30464,6 +30468,7 @@ fn a_constant_call_checks_a_default_the_call_does_not_use() {
         (argument, "0 && f(4)", "3:55", "a"),
         (later, "f(4, 5, 6)", "3:68", "a"),
         (nested, "f(4)", "3:62", "v"),
+        (probed, r#"$bits({f(1){"a"}}) + f(1)"#, "3:49", "v"),
     ] {
         let found = read(functions, call);
         assert_eq!(
@@ -30519,6 +30524,31 @@ fn a_constant_call_checks_a_default_the_call_does_not_use() {
         "{}",
         found.render()
     );
+}
+
+#[test]
+fn an_unused_default_is_checked_in_each_parameterized_instance() {
+    let found = systemverilog(
+        "module child #(parameter int P = 0) ();
+           int v;
+           function automatic int f(input int x = P ? v : 3); return x; endfunction
+           localparam int Q = f(4) + f(5);
+         endmodule
+         module top; child good(); child #(.P(1)) bad(); endmodule",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:3:55: `v` is a variable: a constant expression may only read parameters, \
+          localparams, specparams, genvars and the members of enums"
+        ],
+        "{}",
+        found.render()
+    );
+    match &found.design.object(object(&found, "top.good.Q")).kind {
+        ObjKind::Param { value, .. } => assert_eq!(*value, Some(int_const(9))),
+        other => panic!("top.good.Q is {other:?}"),
+    }
 }
 
 /// A short-circuit operand checks constant-function defaults in the same

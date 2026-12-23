@@ -19251,6 +19251,42 @@ fn calls_bind_actuals_to_formals_in_both_typing_modes() {
 }
 
 #[test]
+fn repeated_calls_validate_an_unused_default_once() {
+    let scope = scope_of_sv(
+        "function automatic int sum_first(input int n);
+             int acc = 0;
+             for (int i = 1; i <= n; i++) acc += i;
+             return acc;
+         endfunction
+         function automatic int identity(input int x = sum_first(16));
+             return x;
+         endfunction
+         function automatic int total();
+             int acc = 0;
+             for (int i = 0; i < 16; i++) acc += identity(i);
+             return acc;
+         endfunction",
+    );
+    // Both loops fit once. Running sum_first on every call to identity does not.
+    let mut diagnostics = Diagnostics::new();
+    let value = Evaluator::with_options(
+        &scope,
+        &mut diagnostics,
+        Options {
+            max_steps: 200,
+            ..Options::default()
+        },
+    )
+    .evaluate(&expr_sv("total()"), None);
+    assert_eq!(
+        value.and_then(|v| v.to_i128()),
+        Some(120),
+        "{diagnostics:?}"
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn function_defaults_follow_the_declared_type() {
     let scope = scope_of_sv(
         "function automatic logic b(); bit y; return y; endfunction \

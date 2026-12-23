@@ -524,6 +524,9 @@ pub struct Evaluator<'a> {
     /// Skipped operands in the bodies of constant functions that passed
     /// their checks whatever the values of the variables they name.
     pub(super) checked_operands: Rc<RefCell<Vec<SyntaxNode>>>,
+    /// Defaults validated for a supplied argument in this evaluator's instance.
+    /// An optional constant fold can skip checks required by a constant expression.
+    pub(super) checked_unused_defaults: Rc<RefCell<Vec<(SyntaxNode, bool)>>>,
     /// A constant expression delegated by elaboration records functions
     /// used only in type queries.
     pub(super) in_elaboration_constant: bool,
@@ -584,6 +587,7 @@ impl<'a> Evaluator<'a> {
             probing_constant: false,
             folding_value: false,
             checked_operands: Rc::default(),
+            checked_unused_defaults: Rc::default(),
             in_elaboration_constant: false,
             skipped_reads: None,
             skipped_call_probe: None,
@@ -735,6 +739,7 @@ impl<'a> Evaluator<'a> {
             probing_constant: false,
             folding_value: self.folding_value,
             checked_operands: Rc::clone(&self.checked_operands),
+            checked_unused_defaults: Rc::clone(&self.checked_unused_defaults),
             in_elaboration_constant: false,
             skipped_reads: self.skipped_reads.clone(),
             skipped_call_probe: self.skipped_call_probe,
