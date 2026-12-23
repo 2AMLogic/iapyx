@@ -14375,18 +14375,27 @@ fn a_port_type_that_reads_the_value_of_an_argument_is_refused_as_the_references_
 /// A port type that needs the type of an argument whose completing
 /// declaration reads what the body declares above it (IEEE 1800 §13.3,
 /// §13.4, §6.20): a type the module declares by a type parameter, a type
-/// and parameters the body declares, and a parameter the body declares
-/// through others. Both references read the first program. Verilator alone
-/// reads the second, of an argument completed from a parameter the body
-/// declares: Icarus Verilog refuses it as a scalar port with a vectored
-/// declaration. The order of the body is kept against Verilator in the
-/// last function of the second, which reads for `a` a parameter the body
-/// declares below the declaration of `a`. A body that is circular, through
-/// two arguments, through a parameter and through a type, both references
-/// refuse, and elaboration reports an error. Where the declaration of `a`,
-/// or a parameter above it, reads a variable of the body, Verilator reads
-/// it wherever it stands and elaboration reports the port, rather than read
-/// the parameter the module declares by that name.
+/// and parameters the body declares, a parameter the body declares through
+/// others, a variable, a port after the one being read, and a type
+/// parameter that reads them. Both references read the first program.
+/// Verilator alone reads the second, of an argument completed from a
+/// parameter the body declares: Icarus Verilog refuses it as a scalar port
+/// with a vectored declaration, and it refuses the third, of a variable of
+/// the body, the same way. The order of the body is kept against Verilator
+/// in the last function of the second and in the two of the third that read
+/// `c` below the declaration of `a`: Icarus Verilog reads the module's
+/// there too. Both references read the fourth program, where a type
+/// parameter of the body completes `a` through a variable, a port and a
+/// type parameter above it, in a function, in a task and in a static
+/// function with an initializer. Where the variable stands below, Icarus
+/// Verilog reads the module's `c`, as elaboration does, and Verilator the
+/// body's. In the two functions whose port names `c` itself, above its
+/// declaration, Icarus Verilog and elaboration read the module's, and
+/// Verilator the body's, which it had declared for the type of `a`. A body
+/// that is circular, through two arguments, through a parameter, through a
+/// type and through two variables, both references refuse, and elaboration
+/// reports an error, as it does for a range that reads the value of a
+/// variable.
 #[test]
 fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_references_read_it() {
     let references = references();
@@ -14467,6 +14476,35 @@ fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_referen
             4,
         ),
     ];
+    // A variable of the body completes `a` from what stands above its
+    // declaration: another variable, through a parameter, a port after the
+    // port being read, and a port a variable declaration completes. Where
+    // it stands below, `c` is the module's, and Verilator reads the body's.
+    let variables = [
+        (read, "reg [7:0] c; reg [$bits(c)-1:0] a;", 8, 8),
+        (read, "reg [3:0] c; reg [$bits(c)-1:0] a;", 4, 4),
+        (read, "reg [$bits(c)-1:0] a; reg [7:0] c;", 8, 32),
+        (
+            read,
+            "reg [7:0] c; localparam N = $bits(c); reg [N-1:0] a;",
+            8,
+            8,
+        ),
+        (
+            read,
+            "localparam N = $bits(c); reg [N-1:0] a; reg [7:0] c;",
+            8,
+            32,
+        ),
+        (read, "input [7:0] c; reg [$bits(c)-1:0] a;", 8, 8),
+        (
+            read,
+            "reg [7:0] d; reg [$bits(d)-1:0] c; reg [$bits(c)-1:0] a;",
+            8,
+            8,
+        ),
+        (read, "input c; reg [7:0] c; reg [$bits(c)-1:0] a;", 8, 8),
+    ];
     // The program of `rows`, each function beside a display of what it
     // returns, and the lines Verilator prints for it.
     let program = |header: &str, rows: &[(&str, &str, u32, u32)], prefix: &str| {
@@ -14483,8 +14521,10 @@ fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_referen
         let calls: String = rows
             .iter()
             .enumerate()
-            .map(|(index, (ports, _, _, _))| {
-                let arguments = vec!["1"; ports.matches("input ").count()].join(", ");
+            .map(|(index, (ports, body, _, _))| {
+                let arguments =
+                    vec!["1"; ports.matches("input ").count() + body.matches("input ").count()]
+                        .join(", ");
                 format!("    $display(\"{prefix}{index}=%0d\", {prefix}{index}({arguments}));\n")
             })
             .collect();
@@ -14509,9 +14549,25 @@ fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_referen
         &completed,
         "g",
     );
-    for (index, (source, rows, prefix, printed)) in [
-        (&types, &declared[..], "f", &types_printed),
-        (&parameters, &completed[..], "g", &parameters_printed),
+    let (found_variables, variables_printed) = program("localparam int c = 0;", &variables, "h");
+    // `vectored` says that Icarus Verilog refuses the program, as a scalar
+    // port with a vectored declaration.
+    for (index, (source, rows, prefix, printed, vectored)) in [
+        (&types, &declared[..], "f", &types_printed[..], false),
+        (
+            &parameters,
+            &completed[..],
+            "g",
+            &parameters_printed[..],
+            true,
+        ),
+        (
+            &found_variables,
+            &variables[..],
+            "h",
+            &variables_printed[..],
+            true,
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -14547,9 +14603,7 @@ fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_referen
             };
             let as_recorded = match (&outcome, *simulator) {
                 (Ok(output), _) => lines(output) == printed[..],
-                // Icarus Verilog refuses the argument a variable declaration
-                // completes from a parameter the body declares.
-                (Err(error), "iverilog") if index == 1 => {
+                (Err(error), "iverilog") if vectored => {
                     error.contains("has a vectored net declaration")
                 }
                 _ => false,
@@ -14562,70 +14616,166 @@ fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_referen
         }
     }
 
-    let refusal = "a port type that names an argument whose later declaration reads a name of \
-                  the body";
-    // A variable of the body under a parameter of the module: elaboration
-    // reports each port and gives none a width.
-    let variables = [
-        (read, "reg [7:0] c; reg [$bits(c)-1:0] a;", 8, 0),
-        (read, "reg [3:0] c; reg [$bits(c)-1:0] a;", 4, 0),
-        (read, "reg [$bits(c)-1:0] a; reg [7:0] c;", 8, 0),
+    // A type parameter of the body completes `a` through what stands above
+    // its declaration: a variable, in a function, in a task and in a static
+    // function that initializes it; a port; and a port a type parameter of
+    // the body completes. Where the variable stands below, and in the two
+    // functions whose port names `c` itself, Icarus Verilog reads the
+    // module's `c` and Verilator the body's. Each prints what it reads for
+    // `a` and for `b`: what Icarus Verilog prints, what Verilator prints,
+    // and the widths elaboration gives.
+    let unit = "localparam type U = logic [$bits(c)-1:0];";
+    let names = "input a; input [$bits(a)+$bits(c)-1:0] b;";
+    let through = [
         (
+            "function automatic int k0",
             read,
-            "reg [7:0] c; localparam N = $bits(c); reg [N-1:0] a;",
-            8,
-            0,
+            format!("reg [7:0] c; {unit} U a;"),
+            "808",
+            "808",
+            [8, 8],
         ),
         (
+            "task automatic k1",
             read,
-            "localparam N = $bits(c); reg [N-1:0] a; reg [7:0] c;",
-            8,
-            0,
+            format!("reg [7:0] c; {unit} U a;"),
+            "808",
+            "808",
+            [8, 8],
+        ),
+        (
+            "function int k2",
+            read,
+            format!("reg [7:0] c = 5; {unit} U a;"),
+            "808",
+            "808",
+            [8, 8],
+        ),
+        (
+            "function automatic int k3",
+            read,
+            format!("input [7:0] c; {unit} U a;"),
+            "808",
+            "808",
+            [8, 8],
+        ),
+        (
+            "function automatic int k4",
+            read,
+            format!("input c; localparam type V = logic [7:0]; V c; {unit} U a;"),
+            "808",
+            "808",
+            [8, 8],
+        ),
+        (
+            "function automatic int k5",
+            read,
+            format!("{unit} U a; reg [7:0] c;"),
+            "3232",
+            "808",
+            [32, 32],
+        ),
+        (
+            "function automatic int k6",
+            names,
+            format!("reg [7:0] c; {unit} U a;"),
+            "840",
+            "816",
+            [8, 40],
+        ),
+        (
+            "function automatic int k7",
+            names,
+            format!("input [7:0] c; {unit} U a;"),
+            "840",
+            "816",
+            [8, 40],
         ),
     ];
-    let (source, printed) = program("localparam int c = 0;", &variables, "h");
+    let items: String = through
+        .iter()
+        .map(|(header, ports, body, ..)| {
+            let name = header.rsplit(' ').next().expect("the name");
+            let task = header.starts_with("task");
+            let statement = if task {
+                format!("$display(\"{name}=%0d\", $bits(a) * 100 + $bits(b));")
+            } else {
+                format!("{name} = $bits(a) * 100 + $bits(b);")
+            };
+            let arguments =
+                vec!["1"; ports.matches("input ").count() + body.matches("input ").count()]
+                    .join(", ");
+            let call = if task {
+                format!("{name}({arguments});")
+            } else {
+                format!("$display(\"{name}=%0d\", {name}({arguments}));")
+            };
+            format!(
+                "  {header};\n    {ports}\n    {body}\n    {statement}\n  {}\n  initial {call}\n",
+                if task { "endtask" } else { "endfunction" }
+            )
+        })
+        .collect();
+    let source = format!("module top;\n  localparam int c = 3;\n{items}endmodule\n");
     let parsed = Language::SystemVerilog.parse(&source);
     assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
     let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
-    assert_eq!(
-        found.diagnostics.len(),
-        variables.len(),
-        "{}",
-        found.render()
-    );
-    assert!(
-        found
-            .diagnostics
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (index, (_, _, _, _, _, [a, b])) in through.iter().enumerate() {
+        let subroutine = found
+            .design
+            .subroutines()
             .iter()
-            .all(|diagnostic| diagnostic.message.contains(refusal)),
-        "{}",
-        found.render()
-    );
+            .find(|subroutine| subroutine.name == format!("k{index}"))
+            .expect("the subroutine");
+        for (argument, width) in subroutine.arguments.iter().zip([a, b]) {
+            assert_eq!(
+                found
+                    .design
+                    .r#type(found.design.object(argument.object).ty)
+                    .to_string(),
+                format!("logic [{}:0]", width - 1),
+                "k{index}.{}: {}",
+                argument.name,
+                source
+            );
+        }
+    }
     fs::write(&path, &source).expect("the source");
     for (simulator, _, version) in &references {
         let outcome = match *simulator {
-            "iverilog" => run_iverilog(&path, work.path(), 2),
-            _ => run_verilator(&path, work.path(), 2),
+            "iverilog" => run_iverilog(&path, work.path(), 3),
+            _ => run_verilator(&path, work.path(), 3),
         };
-        let as_recorded = match (&outcome, *simulator) {
-            (Err(error), "iverilog") => error.contains("has a vectored net declaration"),
-            (Ok(output), "verilator") => lines(output) == printed[..],
-            _ => false,
-        };
+        let printed: Vec<String> = through
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let width = if *simulator == "iverilog" {
+                    row.3
+                } else {
+                    row.4
+                };
+                format!("k{index}={width}")
+            })
+            .collect();
         assert!(
-            as_recorded,
-            "{simulator} {version} reads a variable of the body otherwise than \
+            matches!(&outcome, Ok(output) if lines(output) == printed[..]),
+            "{simulator} {version} reads a type parameter of the body otherwise than \
              docs/elaboration-coverage.md records; make the record again: {outcome:?}"
         );
     }
 
-    for (index, (ports, body, arguments, icarus, verilator)) in [
+    let refusal = "a port type that names an argument whose later declaration reads a name of \
+                   the body";
+    for (index, (ports, body, arguments, icarus, verilator, ours)) in [
         (
             "input x; input a; input [$bits(a)-1:0] b;",
             "reg [$bits(x)-1:0] a; reg [$bits(a)-1:0] x;",
             "1, 1, 1",
             "Circular dependency detected in declaration of 'a'",
             "circular, but without value",
+            refusal,
         ),
         (
             read,
@@ -14633,6 +14783,7 @@ fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_referen
             "1, 1",
             "Recursive parameter reference found involving N",
             "Variable's initial value is circular",
+            refusal,
         ),
         (
             read,
@@ -14640,6 +14791,7 @@ fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_referen
             "1, 1",
             "Circular type definition found involving",
             "circular, but without value",
+            refusal,
         ),
         (
             read,
@@ -14647,6 +14799,34 @@ fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_referen
             "1, 1",
             "Recursive parameter reference found involving N",
             "Variable's initial value is circular",
+            refusal,
+        ),
+        // Two variables of the body that read each other's width, one
+        // through the port being read.
+        (
+            read,
+            "reg [$bits(b)-1:0] c; reg [$bits(c)-1:0] a;",
+            "1, 1",
+            "Circular dependency detected in declaration of 'a'",
+            "circular, but without value",
+            refusal,
+        ),
+        (
+            read,
+            "reg [$bits(a)-1:0] c; reg [$bits(c)-1:0] a;",
+            "1, 1",
+            "Circular dependency detected in declaration of 'a'",
+            "circular, but without value",
+            refusal,
+        ),
+        // A range that reads the value of a variable.
+        (
+            read,
+            "reg [7:0] c; reg [c-1:0] a;",
+            "1, 1",
+            "A reference to a net or variable (`c') is not allowed in a constant expression",
+            "Expecting expression to be constant, but variable isn't const: 'c'",
+            "`c` is a variable",
         ),
     ]
     .into_iter()
@@ -14654,23 +14834,23 @@ fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_referen
     {
         let source = format!(
             "module top;\n  localparam int a = 0;\n  function automatic int f;\n    {ports}\n    \
-             {body}\n    f = $bits(b);\n  endfunction\n  \
-             initial $display(\"f=%0d\", f({arguments}));\nendmodule\n"
+              {body}\n    f = $bits(b);\n  endfunction\n  \
+              initial $display(\"f=%0d\", f({arguments}));\nendmodule\n"
         );
         let parsed = Language::SystemVerilog.parse(&source);
         assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
         let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
         let rendered = found.render();
         assert!(
-            found.has_errors() && rendered.contains(refusal),
+            found.has_errors() && rendered.contains(ours),
             "{source}: {rendered}"
         );
 
         fs::write(&path, &source).expect("the source");
         for (simulator, _, version) in &references {
             let outcome = match *simulator {
-                "iverilog" => run_iverilog(&path, work.path(), index + 3),
-                _ => run_verilator(&path, work.path(), index + 3),
+                "iverilog" => run_iverilog(&path, work.path(), index + 4),
+                _ => run_verilator(&path, work.path(), index + 4),
             };
             let reason = if *simulator == "iverilog" {
                 icarus
