@@ -41,6 +41,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §23.7, §6.20.5 | not started |
 | §26.3–§26.6 | done |
 | §3.13, §23.7.1, §8.23 | done |
+| §26.7, §9.7, §15.3, §15.4 | partial |
 | §23.8 | done |
 | §23.8 | done |
 | §23.6 | done |
@@ -309,6 +310,52 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_declaration_of_the_unit_can_share_the_name_of_a_package`
 - `tests/name_resolution.rs::a_name_the_scope_rules_resolve_is_not_a_package_before_the_scope_operator`
 - `tests/name_resolution.rs::a_package_is_named_before_the_scope_operator_and_in_an_import`
+
+### §26.7, §9.7, §15.3, §15.4
+
+**Rules**
+
+- The built-in package `std` declares the classes `semaphore`, `mailbox` and `process`, whose names every compilation unit reads with no declaration of its own.
+- A semaphore has the methods of §15.3 and a mailbox those of §15.4;
+- a process has those of §9.7, three of which Annex G leaves out: `srandom`, `get_randstate` and `set_randstate`, and `process::state` with its values.
+- A name the class lacks is reported at the name, and so is a name after `std::` that the package does not declare.
+- A mailbox with no type argument takes a message of any type (§15.4.9).
+- A class of `std` is found where the grammar has a type or a name before `::`, after every scope, every import and, before `::`, every package;
+- a declaration of the user with its name is what is read, and `std::` still names the built-in class.
+- `std` is not among the packages an ambiguous name is exported by.
+- A variable left undeclared, or used before its declaration, is reported though `std` has a class of its name.
+- A declaration or an import of the name in the compilation unit that follows a use is illegal once the use has read the name of `std` there (§26.3), and the use is reported.
+- A call of `new` for a process and a class that extends `process` are errors (§9.7).
+- A `bind` directive does not see what is imported into `$unit` (§23.11), so it reads a class of `std` after `std::` alone.
+- A file read as Verilog-2005 has no package `std`.
+- See the pinned simulator results below.
+
+**What is not resolved**
+
+- `std::randomize` (§18.12) is reported as not supported yet.
+
+**Read by**
+
+- `declare_std`
+- `std_class`
+- `std_type`
+- `lookup_type`
+- `is_written_as_type`
+- `lookup_prefix`
+
+**Tests**
+
+- `tests/name_resolution.rs::the_classes_of_std_are_found_without_a_declaration`
+- `tests/name_resolution.rs::the_members_of_the_classes_of_std_are_read_and_no_other_name_is`
+- `tests/name_resolution.rs::a_user_declaration_comes_before_the_class_of_std`
+- `tests/name_resolution.rs::std_is_not_among_the_packages_of_an_ambiguous_name`
+- `tests/name_resolution.rs::a_class_of_the_unit_declared_after_its_use_is_not_read_as_that_of_std`
+- `tests/name_resolution.rs::an_undeclared_variable_is_not_taken_for_a_class_of_std`
+- `tests/name_resolution.rs::a_verilog_2005_file_has_no_package_std`
+- `tests/name_resolution.rs::a_process_is_neither_constructed_nor_extended`
+- `tests/name_resolution.rs::a_bind_directive_sees_a_class_of_std_after_its_package_alone`
+- `tests/name_resolution.rs::a_method_of_a_class_of_std_is_not_declared_by_the_design`
+- `tests/name_resolution.rs::a_design_lists_the_names_of_its_files_and_not_those_of_std`
 
 ### §23.8
 
@@ -1203,7 +1250,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A qualified instance member needs an implicit object of the declaring class or a derived class.
 - A nested class supplies its own object (§8.23).
 - The methods built into every object, `randomize()`, `srandom()` (§18.13.3), `get_randstate()`, `set_randstate()`, `rand_mode()` (§18.8) and `constraint_mode()` (§18.9), are read in a method of a class that is not static as they are on a handle: after `this` (§8.11), in parentheses or not, after `super` and by name, where they are methods of the object of the class, in a derived class, in a nested class, in a method declared outside the class and with an inline constraint (§18.7).
-- They are read the same way wherever else a class has an object: in the initializer of a property that is not static, which runs while the object is constructed (§8.7), in a constraint and in a covergroup of the class (§8.11), and in the arguments the header gives the base class, which the constructor passes on (§8.17).
+- They are read the same way wherever else a class has an object: in the initializer of a property that is not static, which runs while the object is constructed (§8.7), in a constraint and in a covergroup of the class (§8.11), and in the arguments the header gives the base class, which the constructor passes on (§8.17): `this` and `super` are read in those arguments, before a member the class or its base declares as before one of these methods.
 - `randomize` and `get_randstate` take no argument (§18.6.1, §18.13.4), so by name too they are called without parentheses (§13.5.5), as a statement, as a value and with a member of the result after them, `get_randstate.len()`;
 - a name that is assigned, triggered, disabled, iterated over by a `foreach` or written as the key of an assignment pattern is no call and is reported as declared nowhere.
 - A constraint, an inline one included, does not call `rand_mode` or `constraint_mode` on the object, as a function in a constraint does not change the constraints (§18.5.12): both are reported at the name.
@@ -1250,7 +1297,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Neither reference reads a method declared outside its class named through `$unit`, so that form has no agreeing reference and the standard decides.
 - A method built into every object is not read after the name of the class, `C::randomize()` written in a method of `C`, which Verilator 5.054 accepts and Icarus Verilog 13.0 refuses at syntax;
 - whether the standard reads it is not checked.
-- §8.11 does not list the initializer of a property among the places for `this`, and the resolver reads `int y = this.x;` and `int y = this.randomize();` there, as the object exists by then (§8.7): both references accept the first, and Verilator 5.054 the second.
+- §8.11 lists neither the initializer of a property nor the arguments the header gives the base class among the places for `this`, and the resolver reads it in both, as the object exists by then (§8.7) and its constructor passes the arguments on (§8.17).
+- In the initializer, both references accept `int y = this.x;`, and Verilator 5.054 accepts `int y = this.randomize();`.
+- In the arguments, both references accept `extends B(this.x)` and `extends B(super.bx)`, and Verilator 5.054 accepts `extends B(this.get_randstate())` and stops on an internal fault at `extends B(this.randomize())`, which is no refusal of `this`.
+- Icarus Verilog 13.0 has none of the methods built into every object, so it refuses `randomize()` and `get_randstate()` in both places.
 - A property or a method of the class that is not static is not reported in the initializer of a static property when it is named by name or after `this`, `static int y = this.f();` and `static int y = f();`, which Verilator 5.054 refuses, and Icarus Verilog 13.0 refuses the first and crashes on the second;
 - after `::` it is reported.
 - Verilator 5.054 faults on `extends C#(D)::Inner` (`Extended class is unresolved`), so that form has no differential probe and the standard decides.
@@ -1867,7 +1917,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-30 rows: 15 done, 14 partial, 1 not started.
+31 rows: 15 done, 15 partial, 1 not started.
 
 ## Package probes against the pinned simulators
 
@@ -1958,6 +2008,54 @@ The name resolution differential suite holds each reference to these
 verdicts, in `package_names_agree_with_verilator` and
 `package_names_hidden_before_the_scope_operator_follow_the_standard`.
 
+## Built-in package probes against the pinned simulators
+
+Each probe has a module named `top`. Verilator 5.054 ran with
+`--lint-only --timing -Wno-fatal --top-module top`. Icarus Verilog 13.0
+has none of the classes of `std` and answers `syntax error` to a
+declaration of one and to `import std::*;`, so it is no reference here. The
+clauses are those of IEEE 1800-2017.
+
+Verilator agrees with the resolver on these probes:
+
+| Probe | Resolver rule | Verilator 5.054 |
+|---|---|---|
+| `process p; mailbox #(int) m; semaphore s;`, the same types after `std::` and after `$unit::`, `process::self()`, `import std::*;` and `import std::process;` | `std` is imported by wildcard into every compilation unit, and `std::` names it (§26.7). | Accept |
+| Every method of the three classes, and `process::state` with its five values | The prototypes of §15.3, §15.4 and §9.7. | Accept |
+| `class S extends semaphore;` and `class M extends std::mailbox #(int);` | The two classes can be base classes (§15.2). | Accept |
+| A class of `std` as a type argument, as the type of a cast, as an index type and as the operand of `$bits` | Each is a type (A.2.2.1). | Accept |
+| `package p; import std::*; export std::*; process a; endpackage`, then `import p::*; process b;` | `std` is imported and exported as any package is (§26.6). | Accept |
+| `class mailbox;` in the compilation unit, or `class process;` in a package that `top` imports by wildcard, with the class of `std` after `std::` | The names of `std` are available "unless they are redefined by user code" (§26.7). | Accept |
+| `mailbox #(int) m; int mailbox;` | The variable is declared after the type is read (§26.3). | Accept |
+| `s.peek(1)` of a semaphore, `m.size()` of a mailbox, `p.stop()` and `process::stop()` of a process | The class has no such method. | Reject, at the name |
+| `std::nosuch(a)` and `std::nosuch a;` | The package declares no such name. | Reject, at the name |
+| `x = process;` with no variable `process` | A class is no value. | Reject, `Data type used where a non-data type is expected: 'process'` |
+| `mailbox m;`, then `class mailbox;` later in the compilation unit | A class of the compilation unit is declared before its use (§3.12.1). | Reject, `Reference to 'mailbox' before declaration` |
+| `function int mailbox::nosuch(int k);` | The method of a class is declared in the scope of the class (§8.24). | Reject, `extern not found that declares 'nosuch'` |
+
+Verilator 5.054 disagrees on these, and the resolver follows the standard:
+
+| Probe | Resolver rule | Verilator 5.054 |
+|---|---|---|
+| `mailbox m;`, and `import std::mailbox;` | "The default mailbox is typeless" (§15.4.9), so the type argument can be left out. | Reject, `Class parameter type without default value is never given value` |
+| `import p::*;` in the compilation unit, where `p` exports a class `mailbox`, then `mailbox m;` | Accept: the class of `p` is read. §26.7 imports `std` by wildcard into the compilation unit, and §26.3 makes a name that two wildcard imports of a scope supply illegal, but §26.7 also has the names of `std` available "unless they are redefined by user code", and §15.2 says that the classes "can be redefined by user code in any other scope". The standard does not say which holds; the resolver takes the second. | Reject: it reads the class of `std` |
+| `import p::semaphore;` in the compilation unit, then `semaphore s;` | An import by name is searched before any wildcard import (§26.3): the class of `p` is read. | Reject: it reads the class of `std` |
+| `import p::*; import q::*;` in the compilation unit, where both export `mailbox`, then `mailbox m;` | The name is ambiguous between `p` and `q` (§26.3). | Reject: it reads the class of `std` |
+| `mailbox m;`, then `class mailbox;` later in the module | A class of a module can be declared after its use, as one with another name can. | Reject, `Reference to 'mailbox' before declaration` |
+| `package process; int k; endpackage`, then `process::k` | The package is a declaration of the user, which comes before the class of `std` (§26.7). | Reject, `Can't find definition of scope/variable/func: 'k'` |
+| `package std;` | Accept, and `std::` reads that package. "Users cannot insert additional declarations into the built-in package" (§26.7), which a package of its own does not do. | Reject, `Redeclaring the 'std' package is not allowed` |
+| `interface mailbox;`, then `module sub(mailbox m);` | The interface is what the port names (§25.3). | Reject: it reads the class of `std` |
+| `mailbox #(int) m; import p::mailbox;` in the compilation unit | "If a wildcard imported symbol is made locally visible in a scope, any later locally visible declaration of the same name in that scope shall be illegal" (§26.3). The use is reported. | Accept |
+| `process = 1; int process;` | A variable is declared before it is used (§6.5). | Accept |
+| `int process; process p;`, and `process::self()` after it | The scope declares `process` as a variable, which the search finds first (§26.3, §23.7.1). | Accept |
+| `process p = new;` | "Users cannot create objects of type process" (§9.7). | Accept |
+| `class C extends process;` | "The process class cannot be extended" (§9.7). | Accept |
+| `bind m sub #(.T(process)) s();` | "Declarations present or imported into $unit are not visible in the bind statement" (§23.11). `std::process` is read. | Accept |
+
+The name resolution differential suite holds each to these verdicts, in
+`std_classes_agree_with_verilator` and
+`std_class_disagreements_with_verilator_follow_the_standard`.
+
 ## Modport and aggregate probes
 
 These probes used Icarus Verilog 13.0 and Verilator 5.054. The Verilator
@@ -2021,7 +2119,9 @@ refused probe among `REJECTED`, with both references, the accepted ones
 in `builtin_methods_a_receiver_does_have_match_the_references`, and the
 calls a class makes on its own object in
 `builtin_methods_a_class_calls_on_its_own_object_match_the_references` and
-`builtin_methods_in_the_body_of_a_class_match_the_references`.
+`builtin_methods_in_the_body_of_a_class_match_the_references`. The
+properties read in the arguments a class header gives its base class are
+among `ACCEPTED`, with both references.
 
 | Probe | Verilator 5.054 | Icarus 13.0 | Resolver |
 |---|---|---|---|
@@ -2047,6 +2147,9 @@ calls a class makes on its own object in
 | `randomize() with { x > this.rand_mode(0); }`, and the same by name and after `super` | Reject, `'rand_mode()' with arguments cannot be called as a function` | Reject, `syntax error` | Reject at `rand_mode` (§18.5.12) |
 | `covergroup g; coverpoint this.randomize(); endgroup` in the class, and the same by name and after `super` | Accept, and after `super` reject, `'super' used on non-extended class` | Reject, `syntax error` | Accept: §8.11 allows `this` in a covergroup of a class, and `super` names the same object (§8.15) |
 | `class C extends B(randomize());` | Accept | Reject, ``No function named `randomize'`` | Accept: the constructor passes the arguments on (§8.17) |
+| `class C extends B(this.x);`, `x` a property of `C`, and `class C extends B(super.bx);`, `bx` a property of `B` | Accept | Accept | Accept: §8.11 does not list the arguments among the places for `this`, and both references read it there |
+| `class C extends B(this.randomize());`, and the same after `super` | Internal fault, `Internal Error`, which is no refusal | Reject, `randomize is not a method of class C`, and after `super` the same of class `B` | Accept, as `extends B(randomize())` is |
+| `class C extends B(this.get_randstate());`, the constructor of `B` taking a string, and the same after `super` | Accept | Reject, `get_randstate is not a method of class C`, and after `super` the same of class `B` | Accept, as `extends B(this.x)` is |
 | `randomize;` and `void'(randomize);` in a method, and the same after `this` and `super` | Accept | Reject, `Enable of unknown task` | Accept (§13.5.5) |
 | `s = get_randstate;`, `x = randomize;`, `if (!randomize) x = 1;` and `x = get_randstate.len();` in a method, and the same after `this` and `super` | Reject, `Can't find definition of variable: 'get_randstate'`, and `Can't find definition of scope/variable` for the last | Reject, ``Unable to bind wire/reg/memory `get_randstate'`` by name and `Class C has no property get_randstate.` after `this` | Accept: the parentheses of a class method that takes no argument are optional (§13.5.5) |
 | `x = h.randomize;`, `s = h.get_randstate;` and `x = h.get_randstate.len();` on a handle | Accept the first, reject the others, `Member 'get_randstate' not found in class 'C'` | Reject, `sorry: Nested member path not yet supported for class properties.`, and `sorry: Method name nesting is not supported yet.` for the last | Accept (§13.5.5) |

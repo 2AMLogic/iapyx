@@ -529,11 +529,25 @@ its size names, each the default value of its type, the elements of the
 array the value in parentheses names, which shall be one array the
 target takes (IEEE 1800-2017 §7.5.1); the size is a constant, known, nonnegative integer. `$` selects
 the last element of a queue, on either side of an assignment (§7.10.1).
-A `case` whose selector, or one of the expressions of an arm, is of the
-string type compares the selector with each of them in order by `==`, by
-their characters as `strings_equal` reads them, and runs the first arm
-that matches (IEEE 1800-2017 §12.5, §6.16); `casez` and `casex` read as
-`case`, a string having no don't-care bit.
+A `case`, a `casez` and a `casex` compare the selector with the expressions
+of the arms in order and run the first arm that matches (IEEE 1800-2017
+§12.5). `CaseComparison`, in `iapyx/src/typing/case.rs`, holds the rule, for
+a constant function and for the generate construct alike (§27.5). It is made
+from the types of all the expressions, gives the context each is read in and
+decides whether two values match:
+
+- integral expressions are read at the width of the longest, and as unsigned
+  when one is unsigned;
+- with a real among them all compare as reals, each integral expression read
+  on its own;
+- with a string among them each is read on its own. A string and an integral
+  value compare by their characters (§6.16), and two integral values by
+  their bits as unsigned values. An `x` or a `z` bit equals no bit of a
+  string, and `casez` and `casex` pass over the bits that are do-not-cares
+  to them (§12.5.1).
+
+A real beside a string and an unpacked array compare with nothing, and are
+reported before any arm is chosen.
 A statement that calls a method of a string that writes it, `s.putc(i, c);`
 or `void'(s.itoa(n));` (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15),
 gives the string it names, a variable of the function, an argument it

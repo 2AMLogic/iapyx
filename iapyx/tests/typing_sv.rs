@@ -20666,6 +20666,39 @@ fn a_string_case_reports_the_arm_that_cannot_compare() {
     );
 }
 
+/// `casez` and `casex` pass over the `z` bits, and `casex` the `x` bits, of
+/// each integral expression (IEEE 1800-2017 §12.5.1), beside a string too: a
+/// string has no such bit, and an integral expression compared with one may.
+/// Two reals have none, and an unknown bit read as a real is 0.
+#[test]
+fn a_case_with_dont_cares_passes_over_the_bits_of_each_integral_expression() {
+    for (selector, items, case, casez, casex) in [
+        ("8'h15", "8'hz5: return 1;", 0, 1, 1),
+        ("8'h15", "8'hx5: return 1;", 0, 0, 1),
+        ("SB", "16'hzz42: return 1;", 0, 1, 1),
+        ("SB", "16'hxx42: return 1;", 0, 0, 1),
+        ("16'h4z42", "S: return 1;", 0, 1, 1),
+        ("16'h4z43", "S: return 1;", 0, 0, 0),
+        ("8'h15", "S: return 1; 8'hz5: return 2;", 0, 2, 2),
+        ("R", "5.0: return 1;", 1, 1, 1),
+        ("8'h15", "2.5: return 1; 8'hz5: return 2;", 0, 0, 0),
+        ("R", "8'b0000z101: return 1;", 1, 1, 1),
+    ] {
+        for (keyword, expected) in [("case", case), ("casez", casez), ("casex", casex)] {
+            let body = format!("{keyword} ({selector}) {items} default: return 0; endcase");
+            let functions = format!(
+                "localparam string S = \"AB\"; localparam string SB = \"B\"; localparam real R = 5.0; \
+                 function automatic int f(); {body} endfunction"
+            );
+            assert_eq!(
+                eval_sv(&scope_of_sv(&functions), "f()").to_i128(),
+                Some(expected),
+                "{body}"
+            );
+        }
+    }
+}
+
 #[test]
 fn case_rejects_a_type_name_before_selecting_an_arm() {
     for argument in [r#""ok""#, r#""other""#] {
@@ -27492,4 +27525,21 @@ fn a_case_inside_traverses_an_array_item_and_rejects_an_aggregate_selector() {
         "A",
         "the selector of `case ... inside` shall be integral or a string",
     );
+}
+
+/// A declaration of the body that is no argument is read on the way to the
+/// one that completes `a`. The argument has its type all the same, and each
+/// call reports the declaration that has none.
+#[test]
+fn each_call_reports_a_bad_declaration_above_a_completed_argument() {
+    let scope = scope_of_sv(
+        "function automatic int f; input a; reg x [missing:0]; \
+         localparam N = 8; reg [N-1:0] a; f = 1; endfunction",
+    );
+    let missing = "`missing` is not a name this scope knows";
+    for (text, count) in [("$bits(f(1))", 1), ("$bits(f(1)) + $bits(f(2))", 2)] {
+        let mut diagnostics = Diagnostics::new();
+        let _ = typed_diags(&scope, text, &mut diagnostics);
+        assert_eq!(diagnostics.messages(), vec![missing; count], "{text}");
+    }
 }

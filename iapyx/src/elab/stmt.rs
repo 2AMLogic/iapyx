@@ -616,26 +616,12 @@ impl Elaborator<'_> {
     /// declaration assignment initializes it
     /// before the processes start, as one at the module level does
     /// (docs/specs/scheduling.md §S4). The assignment is of IEEE 1800: read
-    /// as Verilog-2005 it is an error at the `=`, as Icarus Verilog reports
-    /// it (IEEE 1364-2005 §9.8.1).
+    /// as Verilog-2005 it is an error reported where it is written
+    /// ([`Self::refuse_verilog_2005_initializers`]), and nothing of it is
+    /// lowered.
     fn block_initializers(&mut self, ctx: Ctx, decl: &SyntaxNode) {
         if decl.language().is_systemverilog() {
             self.declaration_assignments(ctx, decl, true);
-            return;
-        }
-        for item in decl.child_nodes(DECL_ITEM) {
-            for token in item
-                .children_with_tokens()
-                .filter_map(SyntaxElement::into_token)
-                .filter(|token| token.kind() == EQ)
-            {
-                self.error(
-                    Code::Syntax,
-                    self.token_loc(&token),
-                    "a variable declaration assignment inside a block requires SystemVerilog"
-                        .to_owned(),
-                );
-            }
         }
     }
 
