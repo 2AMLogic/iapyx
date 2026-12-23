@@ -181,6 +181,17 @@ impl Evaluator<'_> {
             }
             return Evaluated::new(DataType::Void, None);
         }
+        // The call of a function declared `void` gives no value to convert
+        // (IEEE 1800-2017 §13.4.1), whether or not one is asked for here.
+        if operand_type == DataType::Void {
+            return self.error(
+                inner.text_range(),
+                format!(
+                    "the operand of a cast to `{cast_type}` shall be an integral value, a real or \
+                     a string, and this is a void"
+                ),
+            );
+        }
         // Static casts convert as an assignment to the target type does
         // (IEEE 1800-2017 §6.24.1). A string can be assigned a string or
         // integral value (§6.16), and real and string are not cast-compatible
