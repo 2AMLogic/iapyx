@@ -891,6 +891,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::subroutine_initializer_type_checks_agree_with_references`
 - `tests/elaboration.rs::an_initializer_call_reads_its_function_in_the_scope_that_declares_it`
 - `tests/elaboration_differential.rs::a_local_initializer_call_reads_a_function_of_its_generate_block`
+- `tests/elaboration_differential.rs::a_completed_argument_reads_the_local_parameters_of_its_function`
 
 ### Gate and switch instantiation
 

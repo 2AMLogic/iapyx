@@ -13759,6 +13759,96 @@ fn a_constant_call_does_not_read_a_default_that_names_an_argument() {
     }
 }
 
+/// The declaration that completes a non-ANSI argument is read where the
+/// body declares it (IEEE 1364-2005 §10.3.1; IEEE 1800-2017 §13.3): its
+/// range names a local parameter of the function and reads that one, not a
+/// parameter of the module with the same name. Both references read `a` as
+/// eight bits and print `out=8` for the constant call and for the call that
+/// runs, with and without `N = 3` in the module.
+#[test]
+fn a_completed_argument_reads_the_local_parameters_of_its_function() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "completed-argument-scope");
+    let path = work.path().join("top.sv");
+    let function = "function automatic int f;
+       input [7:0] a; input b; localparam N = 8; reg [N-1:0] a;
+       f = $bits(a);
+     endfunction";
+    for (index, (module, call, constant)) in [
+        (
+            "",
+            "localparam int Q = f(1, 1); initial $display(\"out=%0d\", Q);",
+            true,
+        ),
+        (
+            "localparam int N = 3;",
+            "localparam int Q = f(1, 1); initial $display(\"out=%0d\", Q);",
+            true,
+        ),
+        ("", "initial $display(\"out=%0d\", f(1, 1));", false),
+        (
+            "localparam int N = 3;",
+            "initial $display(\"out=%0d\", f(1, 1));",
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!("module top;\n  {module}\n  {function}\n  {call}\nendmodule\n");
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            !found.has_errors() && found.design.is_complete(),
+            "{module} {call}: {}",
+            found.render()
+        );
+        // `a` has the eight bits the declaration of the body gives it.
+        let subroutine = found
+            .design
+            .subroutines()
+            .iter()
+            .find(|subroutine| subroutine.name == "f")
+            .expect("the function");
+        let a = found.design.object(subroutine.arguments[0].object);
+        assert_eq!(
+            found.design.r#type(a.ty).width(),
+            Some(8),
+            "{module} {call}"
+        );
+        if constant {
+            // The constant call reads `a` as eight bits too.
+            let parameter = match found.design.find("top.Q") {
+                Some(Found::Object(object)) => found.design.object(object),
+                other => panic!("`top.Q` is {other:?}, not an object"),
+            };
+            let ObjKind::Param {
+                value: Some(value), ..
+            } = &parameter.kind
+            else {
+                panic!("`top.Q` holds no value: {module}");
+            };
+            assert_eq!(value, &iapyx::design::Const::int(8, 32, true), "{module}");
+        }
+
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let printed = if *simulator == "iverilog" {
+                run_iverilog(&path, work.path(), index)
+            } else {
+                run_verilator(&path, work.path(), index)
+            }
+            .unwrap_or_else(|error| panic!("{simulator} {version}, {module} {call}: {error}"));
+            assert_eq!(
+                lines(&printed),
+                ["out=8"],
+                "{simulator} {version}, {module} {call}"
+            );
+        }
+    }
+}
+
 /// A call in a local initializer reads the default and the return range of
 /// a function a generate block declares in the block (IEEE 1800 §13.4.1,
 /// §13.5.3, §27.2): `K` is a parameter of the block, which the module does
