@@ -25362,32 +25362,110 @@ fn a_defparam_does_not_reach_a_parameter_of_a_block() {
 }
 
 /// A `defparam` whose target starts at `$root` is of the standard (IEEE
-/// 1364-2005 §12.2.1; IEEE 1800 §23.10.2, A.9.3).
-/// The target is not resolved from the root of the instance tree yet: it
-/// is reported as not elaborated yet, not as an instance nothing declares,
-/// and the parameter keeps the value of its declaration.
+/// 1364-2005 §12.2.1; IEEE 1800 §23.3.1, §23.10.2, A.9.3): the target is
+/// resolved from the root of the instance tree, whatever module the
+/// defparam is written in. The first name after `$root` is a top-level
+/// instance and no scope is searched upward, and the names after it lead
+/// down from there, to an instance below a top-level module, to a parameter
+/// of one, to an element of an instance array and into a second top-level
+/// module. An instance whose escaped name is `$root` is not the root.
+/// Icarus Verilog 13.0 and Verilator 5.054 refuse the form with a syntax
+/// error, which `docs/elaboration-coverage.md` records.
 #[test]
-fn a_defparam_target_that_starts_at_root_is_reported_as_not_elaborated_yet() {
+fn a_defparam_target_that_starts_at_root_is_resolved_from_the_root_of_the_instance_tree() {
+    use iapyx::design::ParameterOrigin;
+
     let found = systemverilog(concat!(
         "module leaf; parameter P = 1; endmodule\n",
-        "module top; leaf u();\n",
+        "module inner; parameter P = 1; endmodule\n",
+        "module mid;\n",
         "  defparam $root.top.u.P = 3;\n",
-        "  defparam $root.top.v.P = 4, u.P = 5;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter Q = 2;\n",
+        "  leaf u(), a[1:0]();\n",
+        "  inner \\$root ();\n",
+        "  mid m();\n",
+        "  defparam $root.top.Q = 4;\n",
+        "  defparam $root.top.a[1].P = 5;\n",
+        "  defparam $root.other.v.P = 6;\n",
+        "  defparam \\$root .P = 7;\n",
+        "endmodule\n",
+        "module other; leaf v(); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for (path, value, origin) in [
+        ("top.u.P", 3, ParameterOrigin::Defparam),
+        ("top.Q", 4, ParameterOrigin::Defparam),
+        ("top.a[1].P", 5, ParameterOrigin::Defparam),
+        ("top.a[0].P", 1, ParameterOrigin::Default),
+        ("other.v.P", 6, ParameterOrigin::Defparam),
+        (r"top.\$root .P", 7, ParameterOrigin::Defparam),
+    ] {
+        let ObjKind::Param {
+            value: Some(found_value),
+            origin: found_origin,
+            ..
+        } = &found.design.object(object(&found, path)).kind
+        else {
+            panic!("`{path}` is no parameter with a value")
+        };
+        assert_eq!(*found_value, Const::int(value, 32, true), "{path}");
+        assert_eq!(*found_origin, origin, "{path}");
+    }
+}
+
+/// A target of a `defparam` that starts at `$root` and leads nowhere is an
+/// error at the name that is not found: the first, when no top-level
+/// instance has the name; one after it, when the instance before it has no
+/// such child; and the last, when the instance the path leads to has no
+/// such parameter. No scope is searched upward for the name after `$root`:
+/// an instance that encloses the defparam does not answer it, as a
+/// parameter of that name does not. A target with no instance between
+/// `$root` and the parameter names no module instance.
+#[test]
+fn a_defparam_target_from_root_that_leads_nowhere_is_an_error_at_the_name() {
+    let found = systemverilog(concat!(
+        "module leaf; parameter P = 1; endmodule\n",
+        "module outer;\n",
+        "  leaf u();\n",
+        "  defparam $root.outer.u.P = 3;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf u();\n",
+        "  outer o();\n",
+        "  parameter nope = 8;\n",
+        "  defparam $root.nope.u.P = 4;\n",
+        "  defparam $root.top.nope.P = 5;\n",
+        "  defparam $root.top.u.nope = 6;\n",
+        "  defparam $root.nope = 7;\n",
         "endmodule\n",
     ));
     assert_eq!(
         problems(&found, Severity::Error),
         [
-            "top.sv:3:12: a defparam target that starts at `$root` (IEEE 1364-2005 §12.2; IEEE \
-             1800 §6.7, §6.20, §23.10) is not elaborated yet",
-            "top.sv:4:12: a defparam target that starts at `$root` (IEEE 1364-2005 §12.2; IEEE \
-             1800 §6.7, §6.20, §23.10) is not elaborated yet",
+            "top.sv:4:18: `$root` has no top-level instance `outer`",
+            "top.sv:10:18: `$root` has no top-level instance `nope`",
+            "top.sv:11:22: no instance named `$root.top.nope.P` in the scope `top`",
+            "top.sv:12:24: no parameter named `nope` in `leaf`",
+            "top.sv:13:12: `$root.nope` is not a module instance: a defparam shall name a \
+             parameter of one",
         ],
         "{}",
         found.render()
     );
-    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
-    assert_eq!(value_of(&found, "top.u.P"), Some(Const::int(5, 32, true)));
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code == Code::Parameter),
+        "{}",
+        found.render()
+    );
+    assert_eq!(value_of(&found, "top.u.P"), Some(Const::int(1, 32, true)));
+    assert_eq!(value_of(&found, "top.o.u.P"), Some(Const::int(1, 32, true)));
+    assert_eq!(value_of(&found, "top.nope"), Some(Const::int(8, 32, true)));
 }
 
 #[test]

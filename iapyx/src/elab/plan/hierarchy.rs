@@ -166,15 +166,33 @@ struct ScopeState {
 }
 
 /// A `defparam` item as it was read in the first pass: its target, relative
-/// to the scope it stands in, and its value.
+/// to the scope it stands in or to `$root`, and its value.
 struct Defparam {
     /// Calls used by the target indices and the value, retained if applied.
     ran: HashSet<Loc>,
     scope: ScopeId,
+    /// Whether the target starts at `$root` (IEEE 1800 §23.3.1): its first
+    /// name is a top-level instance, and no scope is searched upward.
+    from_root: bool,
     segments: Vec<ScopeSegment>,
+    /// Where each name of the target is written, one for each segment.
+    names: Vec<TextRange>,
     expr: SyntaxNode,
     node: SyntaxNode,
     file: usize,
+}
+
+impl Defparam {
+    /// Where to report the name at `position` of the target: the name itself
+    /// for a target from `$root`, so that a name that is not found is an
+    /// error there, and the defparam for any other target.
+    fn name_loc(&self, position: usize) -> Loc {
+        if self.from_root {
+            loc(self.file, self.names[position])
+        } else {
+            loc(self.file, self.node.text_range())
+        }
+    }
 }
 
 /// One instantiation to elaborate: a root, or an instance of a definition.
@@ -2404,20 +2422,23 @@ impl Builder {
     }
 
     /// The segments of a hierarchical name, each with the selects written
-    /// after it. A constant index is evaluated where the name is written
-    /// (IEEE 1364-2005 §12.2.1), so `u[N]` names the element `u[1]`.
+    /// after it and where its name is written. A constant index is evaluated
+    /// where the name is written (IEEE 1364-2005 §12.2.1), so `u[N]` names
+    /// the element `u[1]`.
     fn defparam_segments(
         &mut self,
         design: &super::Plan,
         scope: ScopeId,
         path: &SyntaxNode,
-    ) -> Option<Vec<ScopeSegment>> {
+    ) -> Option<(Vec<ScopeSegment>, Vec<TextRange>)> {
         let file = self.file(scope);
         let mut segments = Vec::new();
+        let mut names = Vec::new();
         for child in path.children() {
             match child.kind() {
                 PATH_NAME => {
                     segments.push(ScopeSegment::new(child.first_token_text()?, None));
+                    names.push(child.text_range());
                 }
                 SELECT => {
                     let current = segments.last_mut()?;
@@ -2475,7 +2496,7 @@ impl Builder {
                 _ => {}
             }
         }
-        Some(segments)
+        Some((segments, names))
     }
 
     fn defparam(&mut self, design: &super::Plan, scope: ScopeId, dp: &ast::Defparam) {
@@ -2492,37 +2513,37 @@ impl Builder {
                 ));
                 continue;
             };
-            // A target from `$root` (IEEE 1800 §23.3.1) is searched from
-            // the root of the instance tree, which `resolve_defparams`
-            // does not read: the defparam is reported and not applied.
-            if ast::PathExpr::cast(path.clone()).is_some_and(|path| path.name() == Some("$root")) {
-                self.defparam_diagnostics.push(
-                    Diagnostic::error(
-                        Code::Unsupported,
-                        loc(file, path.text_range()),
-                        "not supported yet: a defparam target that starts at `$root`".to_owned(),
-                    )
-                    .in_section(Section::Parameters),
-                );
-                continue;
-            }
+            // A target from `$root` (IEEE 1800 §23.3.1) is told by the parsed
+            // path: an instance written with an escaped name is not the root.
+            let from_root =
+                ast::PathExpr::cast(path.clone()).is_some_and(|path| path.name() == Some("$root"));
             let Some(value_node) = ast::exprs(&item).next() else {
                 continue;
             };
             let (segments, ran) =
                 self.collect_calls(|builder| builder.defparam_segments(design, scope, &path));
-            let Some(segments) = segments else {
+            let Some((segments, names)) = segments else {
                 continue;
             };
             self.defparams.push(Defparam {
                 ran,
                 scope,
+                from_root,
                 segments,
+                names,
                 expr: value_node,
                 node: item.clone(),
                 file,
             });
         }
+    }
+
+    /// The top-level instance named `segment`, if the design has one.
+    fn top_named(&self, segment: &ScopeSegment) -> Option<ScopeId> {
+        self.roots
+            .iter()
+            .copied()
+            .find(|&root| self.scopes[root].scope.segment == *segment)
     }
 
     fn children_named(&self, scope: ScopeId, segment: &ScopeSegment) -> Option<ScopeId> {
@@ -2553,35 +2574,86 @@ impl Builder {
                 continue;
             }
             let last = &parameter.identifier;
-            let mut at = parents.is_empty().then_some(defparam.scope);
-            if let Some(first) = parents.first() {
-                // The first name is searched in the scope and upward through the scopes that enclose it (IEEE 1364-2005 §4.9).
-                let mut current = Some(defparam.scope);
-                while let Some(id) = current {
-                    if self.scopes[id].scope.segment == *first {
-                        at = Some(id);
-                        break;
-                    }
-                    if let Some(child) = self.children_named(id, first) {
-                        at = Some(child);
-                        break;
-                    }
-                    current = self.scopes[id].scope.parent;
-                }
-            }
-            for segment in parents.iter().skip(1) {
-                at = at.and_then(|id| self.children_named(id, segment));
-            }
-            let Some(target) = at else {
+            if defparam.from_root && parents.len() == 1 {
+                // `$root` alone (IEEE 1800 §23.3.1) is the top-level scope,
+                // which is no module instance.
                 diagnostics.push(Diagnostic::error(
                     Code::Parameter,
                     loc(defparam.file, defparam.node.text_range()),
                     format!(
-                        "no instance named `{}` in the scope `{}`",
-                        render_path(&defparam.segments),
-                        self.path(defparam.scope)
+                        "`{}` is not a module instance: a defparam shall name a parameter of one",
+                        render_path(&defparam.segments)
                     ),
                 ));
+                continue;
+            }
+            // The names of instances the target leads through: for a target
+            // from `$root`, the names after it.
+            let instances = if defparam.from_root {
+                &parents[1..]
+            } else {
+                parents
+            };
+            let mut at = instances.is_empty().then_some(defparam.scope);
+            // The position in `instances` of the first name that names no scope.
+            let mut missing = None;
+            if let Some(first) = instances.first() {
+                if defparam.from_root {
+                    // The name after `$root` is a top-level instance (IEEE 1800
+                    // §23.3.1), and no scope is searched upward.
+                    at = self.top_named(first);
+                } else {
+                    // The first name is searched in the scope and upward through the scopes that enclose it (IEEE 1364-2005 §4.9).
+                    let mut current = Some(defparam.scope);
+                    while let Some(id) = current {
+                        if self.scopes[id].scope.segment == *first {
+                            at = Some(id);
+                            break;
+                        }
+                        if let Some(child) = self.children_named(id, first) {
+                            at = Some(child);
+                            break;
+                        }
+                        current = self.scopes[id].scope.parent;
+                    }
+                }
+                if at.is_none() {
+                    missing = Some(0);
+                }
+            }
+            for (position, segment) in instances.iter().enumerate().skip(1) {
+                let child = at.and_then(|id| self.children_named(id, segment));
+                if child.is_none() && missing.is_none() {
+                    missing = Some(position);
+                }
+                at = child;
+            }
+            let Some(target) = at else {
+                let (at, message) = match missing.filter(|_| defparam.from_root) {
+                    // A name of a target from `$root` that is not found is an
+                    // error at the name.
+                    Some(0) => (
+                        defparam.name_loc(1),
+                        format!("`$root` has no top-level instance `{}`", instances[0]),
+                    ),
+                    Some(position) => (
+                        defparam.name_loc(position + 1),
+                        format!(
+                            "no instance named `{}` in the scope `{}`",
+                            render_path(&defparam.segments),
+                            render_path(&instances[..position])
+                        ),
+                    ),
+                    None => (
+                        loc(defparam.file, defparam.node.text_range()),
+                        format!(
+                            "no instance named `{}` in the scope `{}`",
+                            render_path(&defparam.segments),
+                            self.path(defparam.scope)
+                        ),
+                    ),
+                };
+                diagnostics.push(Diagnostic::error(Code::Parameter, at, message));
                 continue;
             };
             let scope = &self.scopes[target].scope;
@@ -2605,7 +2677,7 @@ impl Builder {
             let Some(param) = module.params.iter().find(|param| param.name == *last) else {
                 diagnostics.push(Diagnostic::error(
                     Code::Parameter,
-                    loc(defparam.file, defparam.node.text_range()),
+                    defparam.name_loc(defparam.names.len() - 1),
                     format!("no parameter named `{last}` in `{}`", module.name),
                 ));
                 continue;
