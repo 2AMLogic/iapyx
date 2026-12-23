@@ -1479,6 +1479,367 @@ fn an_upward_name_no_instance_finds_is_reported_once() {
     assert!(reference.sites.iter().all(|site| site.target.is_none()));
 }
 
+// ---- upward name referencing from a class body (§23.8, §23.9, §3.2)
+
+/// An element instantiated under each of two parents under `top`, where each
+/// parent declares what the upward name `l.q` finds in a method of a class
+/// declared in `child`.
+fn two_parents_of_a_class(p1: &str, p2: &str) -> String {
+    format!(
+        "module top; p1 a(); p2 b(); endmodule module p1; {p1} child c(); endmodule \
+         module p2; {p2} child c(); endmodule \
+         module child; class C; function int f(); return l.q; endfunction endclass C c = new; endmodule"
+    )
+}
+
+/// A class declared in `mid`, whose method reads `path`, and `top`, which
+/// instantiates `mid` as `m`.
+fn class_in_mid(path: &str, mid: &str) -> String {
+    format!(
+        "module mid;\n  class C; function int f(); return {path}; endfunction endclass\n  C c = new;\n{mid}endmodule\n\
+         module top; mid m(); leaf foo(); endmodule\nmodule leaf; int y = 5; endmodule\n"
+    )
+}
+
+#[test]
+fn a_hierarchical_name_in_a_class_body_is_searched_from_the_instances_of_the_element_that_declares_the_class(
+) {
+    let design = resolve(&class_in_mid(
+        "foo.y",
+        "  initial #1 $display(\"y=%0d\", c.f());\n",
+    ));
+    clean(&design);
+    let y = Some(Target::Symbol(symbol_of(&design, "leaf", "y")));
+    let reference = reference(&design, "foo.y");
+    assert_eq!(
+        reference.sites,
+        [Site {
+            instance: instance_at(&design, "top.m"),
+            target: y,
+            descended: Some(instance_at(&design, "top.foo")),
+        }]
+    );
+    assert_eq!(
+        (reference.target, reference.instance),
+        (y, Some(instance_at(&design, "top.foo")))
+    );
+}
+
+#[test]
+fn a_class_body_names_its_element_and_its_instance_by_an_upward_name() {
+    let design = resolve(concat!(
+        "module mid;\n",
+        "  int q = 3;\n",
+        "  class C; function int f(); return mid.q + m.q; endfunction endclass\n",
+        "  C c = new;\n",
+        "endmodule\n",
+        "module top; mid m(); endmodule\n",
+    ));
+    clean(&design);
+    let m = instance_at(&design, "top.m");
+    let q = Some(Target::Symbol(symbol_of(&design, "mid", "q")));
+    for path in ["mid.q", "m.q"] {
+        let reference = reference(&design, path);
+        assert_eq!(
+            (reference.target, reference.instance),
+            (q, Some(m)),
+            "{path}"
+        );
+        assert_eq!(
+            reference.sites,
+            [Site {
+                instance: m,
+                target: q,
+                descended: Some(m),
+            }],
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn an_upward_name_in_a_class_body_may_denote_a_different_declaration_in_each_instance() {
+    let design = resolve(&format!(
+        "{} {}",
+        "module leaf; wire q; endmodule module leaf2; wire q; endmodule",
+        two_parents_of_a_class("leaf l();", "leaf2 l();")
+    ));
+    clean(&design);
+    let reference = reference(&design, "l.q");
+    let q_of = |name: &str| {
+        Some(Target::Symbol(
+            *design.symbols_of(body(&design, name)).get("q").unwrap(),
+        ))
+    };
+    let (first, second) = (&reference.sites[0], &reference.sites[1]);
+    assert_eq!(first.instance, instance_at(&design, "top.a.c"));
+    assert_eq!(first.target, q_of("leaf"));
+    assert_eq!(first.descended, Some(instance_at(&design, "top.a.l")));
+    assert_eq!(second.instance, instance_at(&design, "top.b.c"));
+    assert_eq!(second.target, q_of("leaf2"));
+    assert_eq!(second.descended, Some(instance_at(&design, "top.b.l")));
+    assert_eq!(
+        (reference.target, reference.instance),
+        (first.target, first.descended)
+    );
+}
+
+#[test]
+fn an_upward_name_in_a_class_body_one_instance_cannot_find_is_reported_there() {
+    let design = resolve(&format!(
+        "{} {}",
+        "module leaf; wire q; endmodule",
+        two_parents_of_a_class("leaf l();", "")
+    ));
+    one_error(&design, &["`l` is not declared in the instance `top.b.c`: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance (l.q)"]);
+    let reference = reference(&design, "l.q");
+    assert_eq!(reference.sites.len(), 2);
+    assert_eq!(reference.sites[0].instance, instance_at(&design, "top.a.c"));
+    assert_eq!(
+        reference.sites[0].target,
+        Some(Target::Symbol(
+            *design.symbols_of(body(&design, "leaf")).get("q").unwrap()
+        ))
+    );
+    assert_eq!(
+        reference.sites[1],
+        Site {
+            instance: instance_at(&design, "top.b.c"),
+            target: None,
+            descended: None,
+        }
+    );
+}
+
+#[test]
+fn an_upward_name_in_a_class_body_no_instance_finds_is_reported_once() {
+    let design = resolve(concat!(
+        "module mid;\n  class C; function int f(); return foo.y; endfunction endclass\nendmodule\n",
+        "module top; mid m(); endmodule\n",
+    ));
+    one_error(&design, &["`foo` is not declared: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance (foo.y)"]);
+    assert_eq!(
+        reference(&design, "foo.y").sites,
+        [Site {
+            instance: instance_at(&design, "top.m"),
+            target: None,
+            descended: None,
+        }]
+    );
+}
+
+#[test]
+fn a_class_no_instance_encloses_keeps_the_root_as_its_only_start() {
+    let root = [Site {
+        instance: ROOT,
+        target: None,
+        descended: None,
+    }];
+    for (program, path) in [
+        (
+            concat!(
+                "package pk; class C; function int f(); return foo.y; endfunction endclass endpackage\n",
+                "module leaf; int y; endmodule\n",
+                "module top; import pk::*; leaf foo(); pk::C c = new; endmodule\n",
+            ),
+            "foo.y",
+        ),
+        (
+            concat!(
+                "class C; function int f(); return foo.y; endfunction endclass\n",
+                "module leaf; int y; endmodule\n",
+                "module top; leaf foo(); C c = new; endmodule\n",
+            ),
+            "foo.y",
+        ),
+    ] {
+        let design = resolve(program);
+        one_error(&design, &["`foo` is not declared: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance (foo.y)"]);
+        assert_eq!(reference(&design, path).sites, root, "{program}");
+    }
+    // A name of a top-level instance is found from `$root` as it is outside
+    // a class. The names of a package are read before any instance exists,
+    // so from a class of one no instance is reached.
+    let design = resolve(concat!(
+        "class C; function int f(); return top.foo.y; endfunction endclass\n",
+        "module leaf; int y; endmodule\n",
+        "module top; leaf foo(); C c = new; endmodule\n",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "top.foo.y"), Target::Symbol(_)));
+    let design = resolve(concat!(
+        "package pk; class C; function int f(); return top.foo.y; endfunction endclass endpackage\n",
+        "module leaf; int y; endmodule\n",
+        "module top; import pk::*; leaf foo(); pk::C c = new; endmodule\n",
+    ));
+    one_error(&design, &["`top` is not declared"]);
+    assert_eq!(
+        reference(&design, "top.foo.y").sites,
+        root,
+        "a class of a package"
+    );
+}
+
+#[test]
+fn a_generic_interface_port_is_read_in_each_instance_of_the_element_that_declares_the_class() {
+    let design = resolve(concat!(
+        "interface bus; int x = 8; endinterface\n",
+        "module mid(interface ib);\n",
+        "  class C; function int f(); return ib.x; endfunction endclass\n",
+        "  C c = new;\n",
+        "endmodule\n",
+        "module top; bus b(); mid m(b); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        (
+            reference(&design, "ib.x").target,
+            reference(&design, "ib.x").instance
+        ),
+        (Some(interface_member(&design, "bus", "x")), None)
+    );
+
+    let design = resolve(concat!(
+        "interface bus; int x = 8; endinterface interface bare; int w; endinterface\n",
+        "module mid(interface ib);\n",
+        "  class C; function int f(); return ib.x; endfunction endclass\n",
+        "endmodule\n",
+        "module top; bus b(); mid m(b); bare n(); mid m2(n); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["t.sv:3:40: error: `x` is not declared in interface `bare` (ib.x in the instance `top.m2`)"],
+    );
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [
+            (
+                "top.m".to_owned(),
+                Some(interface_member(&design, "bus", "x"))
+            ),
+            ("top.m2".to_owned(), None),
+        ]
+    );
+}
+
+#[test]
+fn an_upward_name_in_a_class_resolves_wherever_the_class_is_declared() {
+    let declared = [
+        // A nested class.
+        "module mid; class C; class D; function int f(); return foo.y; endfunction endclass endclass C c = new; endmodule\n",
+        // A method declared outside its class, in the element that declares it (§8.24).
+        "module mid; class C; extern function int f(); endclass\n  function int C::f(); return foo.y; endfunction C c = new; endmodule\n",
+        // A parameterized class (§8.25).
+        "module mid; class C #(int W = 1); function int f(); return foo.y; endfunction endclass C c = new; endmodule\n",
+        // A constraint (§18.5).
+        "module mid; class C; rand int x; constraint k { x > foo.y; } endclass C c = new; endmodule\n",
+    ];
+    for declared in declared {
+        let design = resolve(&format!(
+            "{declared}module top; mid m(); leaf foo(); endmodule\nmodule leaf; int y = 5; endmodule\n"
+        ));
+        clean(&design);
+        assert!(
+            matches!(target(&design, "foo.y"), Target::Symbol(_)),
+            "{declared}"
+        );
+    }
+    // A class of an interface, and a class of a module instantiated in a
+    // live generate block.
+    for (element, ends) in [("interface", "endinterface"), ("module", "endmodule")] {
+        let design = resolve(&format!(
+            "module leaf; int y = 5; endmodule\n{element} mid; class C; function int f(); return foo.y; endfunction endclass C c = new; {ends}\n\
+             module top; if (1) begin : g mid m(); leaf foo(); end endmodule\n"
+        ));
+        clean(&design);
+        assert_eq!(
+            reference(&design, "foo.y").sites[0].instance,
+            instance_at(&design, "top.m"),
+            "{element}"
+        );
+    }
+    // A class declared in a live generate block (§27.5) is searched from
+    // the instances the block is a scope of.
+    let design = resolve(concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module sub; if (1) begin : g class C; function int f(); return foo.y; endfunction endclass end endmodule\n",
+        "module top; sub s(); leaf foo(); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        reference(&design, "foo.y").sites,
+        [Site {
+            instance: instance_at(&design, "top.s"),
+            target: Some(Target::Symbol(symbol_of(&design, "leaf", "y"))),
+            descended: Some(instance_at(&design, "top.foo")),
+        }]
+    );
+    // A task called upward.
+    let design = resolve(concat!(
+        "module leaf; task t(); $display(\"t\"); endtask endmodule\n",
+        "module mid; class C; task f(); foo.t(); endtask endclass C c = new; endmodule\n",
+        "module top; mid m(); leaf foo(); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "foo.t"),
+        Target::Symbol(symbol_of(&design, "leaf", "t"))
+    );
+}
+
+#[test]
+fn an_instance_enclosing_a_class_is_read_before_the_builtin_object_method() {
+    // §23.8 finds the instance `get_randstate` of `top` before the method
+    // built into every object is read (§18.13.3).
+    let with = |leaf: &str| {
+        format!(
+            "module leaf; {leaf} endmodule\n\
+             module mid;\n  class C; function int f(); return get_randstate.len(); endfunction endclass\n  C c = new;\nendmodule\n\
+             module top; mid m(); leaf get_randstate(); initial $display(\"%0d\", m.c.f()); endmodule\n"
+        )
+    };
+    let design = resolve(&with("function int len(); return 3; endfunction"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "get_randstate.len"),
+        Target::Symbol(symbol_of(&design, "leaf", "len"))
+    );
+    let design = resolve(&with(""));
+    // Reported at `len`, in the single instance that reads it.
+    one_error(
+        &design,
+        &["t.sv:3:51: error: `len` is not declared in `get_randstate` (get_randstate.len)"],
+    );
+}
+
+#[test]
+fn a_class_in_a_generate_block_that_is_not_elaborated_reads_no_instance() {
+    // Only the selected block of a conditional generate construct is
+    // instantiated (§27.5), so a name written in one that is not has no
+    // instance to be searched from.
+    let design = resolve(concat!(
+        "module top;\n",
+        "  if (0) begin : dead class C; function int f(); return nosuch.y; endfunction endclass end\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert!(reference(&design, "nosuch.y").sites.is_empty());
+}
+
+#[test]
+fn a_simple_name_in_a_class_body_does_not_reach_an_enclosing_instance() {
+    // A simple name is searched in the scopes that lexically enclose it,
+    // as before (§23.9).
+    let design = resolve(&class_in_mid("z", ""));
+    one_error(&design, &["`z` is not declared"]);
+    let design = resolve(concat!(
+        "module mid;\n  class C; function int f(); return z; endfunction endclass\nendmodule\n",
+        "module top; int z; mid m(); endmodule\n",
+    ));
+    one_error(&design, &["`z` is not declared"]);
+    assert!(reference(&design, "z").sites.is_empty());
+}
+
 #[test]
 fn every_instance_of_an_element_is_a_site_wherever_it_is_instantiated() {
     let design = resolve(concat!(
@@ -3024,6 +3385,200 @@ fn the_genvar_of_a_loop_header_belongs_to_the_loop() {
         resolve("module top; for (genvar i = 0; i < 2; i++) begin : b wire x = i; end endmodule");
     clean(&design);
     assert!(design.lookup(body(&design, "top"), "i").is_none());
+}
+
+/// "Within the generate block of a loop generate construct, there is an
+/// implicit localparam declaration" of the name of the loop index variable,
+/// and "It can be referenced with a hierarchical name" (IEEE 1800 §27.4).
+/// The index "shall be declared in a genvar declaration prior to its use in
+/// a loop generate scheme", so a genvar declared before the loop gives each
+/// block that declaration as a genvar declared in the loop header does.
+#[test]
+fn a_loop_generate_block_declares_a_genvar_declared_before_the_loop() {
+    for (header, in_module) in [
+        ("for (genvar i = 0; i < 2; i = i + 1)", false),
+        ("genvar i; for (i = 0; i < 2; i = i + 1)", true),
+    ] {
+        let design = resolve(&format!(
+            "module top; integer y; {header} begin : g reg q; end\n  initial y = g[1].i; endmodule"
+        ));
+        clean(&design);
+        let top = body(&design, "top");
+        let loop_scope = design
+            .scopes()
+            .iter()
+            .position(|scope| scope.kind == ScopeKind::GenerateLoop && scope.parent == Some(top))
+            .unwrap();
+        let index = design.symbols_of(loop_scope)["i"];
+        assert_eq!(design.symbol(index).kind, SymbolKind::Genvar);
+        assert_eq!(target(&design, "g[1].i"), Target::Symbol(index));
+        // The genvar of the loop header belongs to the loop alone; one
+        // declared before the loop stays declared in the module.
+        assert_eq!(design.symbols_of(top).contains_key("i"), in_module);
+        assert_eq!(design.lookup(loop_scope, "i"), Some(index));
+    }
+}
+
+/// Each block of a nested loop declares its own loop index (IEEE 1800
+/// §27.4), for genvars declared before the loops: a hierarchical name reads
+/// the index of the block it names, and an inner block does not declare the
+/// index of the loop around it.
+#[test]
+fn nested_loops_over_genvars_declared_before_them_read_each_index_in_its_block() {
+    let program = concat!(
+        "module top; genvar i, j; integer y, z;\n",
+        "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+        "    for (j = 0; j < 2; j = j + 1) begin : h reg q; end\n",
+        "  end\n",
+        "  initial y = g[1].h[0].j;\n",
+        "  initial z = g[1].i;\n",
+        "endmodule",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for (path, block) in [("g[1].h[0].j", "h"), ("g[1].i", "g")] {
+        let Target::Symbol(index) = target(&design, path) else {
+            panic!("{path} reads no declaration")
+        };
+        assert_eq!(design.symbol(index).kind, SymbolKind::Genvar);
+        assert_eq!(
+            design.scopes()[design.symbol(index).scope].name.as_deref(),
+            Some(block)
+        );
+    }
+    // The inner block declares `j` alone: `i` is the index of the loop around it.
+    one_error_at(
+        &program.replace("g[1].h[0].j", "g[1].h[0].i"),
+        5,
+        "i;",
+        &["`i` is not declared in loop generate block `h` (g[1].h[0].i)".to_owned()],
+    );
+}
+
+/// A hierarchical name whose first name no scope of the child declares is
+/// searched upward through the instances that enclose it (IEEE 1800 §23.8),
+/// so a child reads the loop index of the block that instantiates it
+/// (§27.4), for a genvar declared before the loop as for one declared in
+/// the loop header.
+#[test]
+fn a_child_reads_the_loop_index_of_its_block_upward() {
+    for header in [
+        "for (genvar i = 0; i < 2; i = i + 1)",
+        "genvar i; for (i = 0; i < 2; i = i + 1)",
+    ] {
+        let design = resolve(&format!(
+            "module child; integer y; initial y = g[1].i; endmodule\n\
+             module top; {header} begin : g child c(); reg q; end\nendmodule"
+        ));
+        clean(&design);
+        let top = body(&design, "top");
+        let loop_scope = design
+            .scopes()
+            .iter()
+            .position(|scope| scope.kind == ScopeKind::GenerateLoop && scope.parent == Some(top))
+            .unwrap();
+        assert_eq!(
+            target(&design, "g[1].i"),
+            Target::Symbol(design.symbols_of(loop_scope)["i"])
+        );
+    }
+}
+
+/// Two loops over one genvar each give their blocks the loop index (IEEE
+/// 1800 §27.4), with the values of their own loop.
+#[test]
+fn two_loops_over_one_genvar_declare_their_own_index() {
+    let design = resolve(concat!(
+        "module top; genvar i; integer y;\n",
+        "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+        "  for (i = 2; i < 4; i = i + 1) begin : k reg q; end\n",
+        "  initial y = g[0].i + k[3].i;\n",
+        "endmodule",
+    ));
+    clean(&design);
+    let (Target::Symbol(g), Target::Symbol(k)) =
+        (target(&design, "g[0].i"), target(&design, "k[3].i"))
+    else {
+        panic!("each name reads the index of its block")
+    };
+    assert_ne!(g, k);
+    for index in [g, k] {
+        assert_eq!(design.symbol(index).kind, SymbolKind::Genvar);
+    }
+}
+
+/// A block of a loop over a genvar declared before the loop declares its
+/// loop index and nothing else that it does not declare (IEEE 1800 §23.6,
+/// §27.4).
+#[test]
+fn a_loop_block_over_a_genvar_declared_before_it_refuses_what_it_does_not_declare() {
+    let program = concat!(
+        "module top; genvar i; integer y;\n",
+        "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+        "  initial y = g[1].nope;\n",
+        "endmodule",
+    );
+    one_error_at(
+        program,
+        3,
+        "nope",
+        &["`nope` is not declared in loop generate block `g` (g[1].nope)".to_owned()],
+    );
+    one_error_at(
+        &program.replace("g[1].nope", "g[5].i"),
+        3,
+        "[5]",
+        &[selects_nothing(
+            "5",
+            "loop generate block `g`",
+            "its blocks are indexed from 0 to 1",
+            "g[5].i",
+        )],
+    );
+}
+
+/// A block that declares its loop index by name declares the name twice, as
+/// "there is an implicit localparam declaration" of it in every block of
+/// the loop (IEEE 1800 §27.4). The declaration of the block is reported for
+/// a genvar declared in the loop header and for one declared before the
+/// loop, and the first declaration is the one of the loop header.
+#[test]
+fn a_block_declaring_its_loop_index_by_name_is_reported_in_both_forms_of_the_loop() {
+    for (program, line, first) in [
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+                "    reg i;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            3,
+            "2:15",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    reg i;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            4,
+            "3:8",
+        ),
+    ] {
+        one_error_at(
+            program,
+            line,
+            "i;",
+            &[
+                "`i` is already declared in this scope as a genvar".to_owned(),
+                format!("the first declaration is at {first}"),
+            ],
+        );
+    }
 }
 
 #[test]

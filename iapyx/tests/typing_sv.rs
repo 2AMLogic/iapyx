@@ -274,7 +274,7 @@ fn a_select_of_a_receiver_of_no_type_names_no_placeholder() {
 /// `type(a) == type(b)` and `type(a) != type(b)` give one `bit` by the
 /// matching rules of IEEE 1800-2017 §6.22.1 (§6.23): `1` when the two types
 /// match as a type key of an assignment pattern matches a slot, and `0`
-/// when they do not.
+/// when they do not. `===` gives what `==` gives, and `!==` what `!=` does.
 #[test]
 fn type_references_compare_by_the_matching_rules() {
     let scope = scope_of_sv(
@@ -291,6 +291,17 @@ fn type_references_compare_by_the_matching_rules() {
          int aa[string]; int ab[string]; int ax[*];",
     );
     let same = |text: &str| eval_sv(&scope, text).to_i128();
+    let compares = |text: &str, matches: i128| {
+        for (operator, expected) in [
+            ("==", matches),
+            ("===", matches),
+            ("!=", 1 - matches),
+            ("!==", 1 - matches),
+        ] {
+            let text = text.replace("==", operator);
+            assert_eq!(same(&text), Some(expected), "`{text}`");
+        }
+    };
     for text in [
         "type(i) == type(int)",
         "type(i) == type(sb)",
@@ -317,7 +328,7 @@ fn type_references_compare_by_the_matching_rules() {
         "type(t) == type(time)",
         "type(logic signed [6:2]) == type(logic signed [6:2])",
     ] {
-        assert_eq!(same(text), Some(1), "`{text}`");
+        compares(text, 1);
     }
     for text in [
         "type(i) == type(n)",
@@ -342,19 +353,20 @@ fn type_references_compare_by_the_matching_rules() {
         "type(ch) == type(i)",
         "type(logic signed [6:2]) == type(logic [5:0])",
     ] {
-        assert_eq!(same(text), Some(0), "`{text}`");
+        compares(text, 0);
     }
-    // `!=` is the other way round, and the result is one `bit`.
-    assert_eq!(same("type(i) != type(n)"), Some(1));
-    assert_eq!(same("type(i) != type(int)"), Some(0));
-    assert_eq!(typed_sv(&scope, "type(i) == type(int)"), DataType::bit());
-    assert_eq!(typed_sv(&scope, "type(i) != type(int)"), DataType::bit());
+    // The result is one `bit`.
+    for operator in ["==", "!=", "===", "!=="] {
+        let text = format!("type(i) {operator} type(int)");
+        assert_eq!(typed_sv(&scope, &text), DataType::bit(), "`{text}`");
+    }
     assert_eq!(same("type(type(i) == type(int)) == type(bit)"), Some(1));
     assert_eq!(same("type(type(i) == type(int)) == type(logic)"), Some(0));
     assert_eq!(same("type(type(i) != type(int)) == type(bit)"), Some(1));
     // Grouping parentheses change nothing.
     assert_eq!(same("(type(i)) == (type(int))"), Some(1));
     assert_eq!(same("(type(n)) != type(int)"), Some(1));
+    assert_eq!(same("(type(i)) === (type(int))"), Some(1));
     // A number literal is of a four-state type whatever its digits (§5.7),
     // so a sum with one is four-state where Verilator 5.054 gives `bit`.
     assert_eq!(same("type(bw + 8'd0) == type(logic [7:0])"), Some(1));
@@ -426,13 +438,17 @@ fn a_type_comparison_reads_no_value_and_stands_in_a_constant_expression() {
          if (type(k) == type(int)) k += 1; \
          if (type(m) != type(int)) k += 2; \
          return (type(i) == type(int)) ? k + 10 : k + 20; endfunction \
+         function automatic int h(); int k; \
+         return {type(k) === type(int), type(k) !== type(int)}; endfunction \
          localparam A = type(i) == type(j); \
          localparam B = (type(i) != type(byte_t)) ? 5 : 6; \
          localparam C = (type(i) == type(int)) + 3; \
          localparam [7:0] D = type(i) == type(int); \
          localparam E = f(0); \
          localparam F = $bits(type(i) == type(int)); \
-         int V = type(i) == type(int);",
+         localparam G = type(i) !== type(j); \
+         localparam H = h(); \
+         int V = type(i) == type(int); int W = type(i) === type(int);",
     );
     let value = |name: &str| eval_sv(&scope, name).to_i128();
     assert_eq!(value("A"), Some(1));
@@ -441,6 +457,8 @@ fn a_type_comparison_reads_no_value_and_stands_in_a_constant_expression() {
     assert_eq!(value("D"), Some(1));
     assert_eq!(value("E"), Some(13));
     assert_eq!(value("F"), Some(1));
+    assert_eq!(value("G"), Some(0));
+    assert_eq!(value("H"), Some(2));
     // A call in the operand gives its return type and is not made: `reads`
     // would report reading the variable `i`.
     for text in [
@@ -466,20 +484,22 @@ fn a_type_comparison_reads_no_value_and_stands_in_a_constant_expression() {
     }
     assert_eq!(typed_sv(&scope, "type(i) == type(int)"), DataType::bit());
     assert_eq!(*scope.get("V").unwrap().ty().unwrap(), DataType::int());
+    assert_eq!(*scope.get("W").unwrap().ty().unwrap(), DataType::int());
 }
 
-/// A type reference is compared with another by `==` or `!=` (IEEE 1800-2017
-/// §6.23): beside another operator it is an error at the type references,
-/// beside an operand that is not a type reference an error at that operand,
-/// and anywhere else in an expression an error at itself. An operand that
-/// breaks a rule of §6.23 is reported there, once.
+/// A type reference is compared with another by an equality or a case
+/// equality operator (IEEE 1800-2017 §6.23, footnote 40 of A.8.4): beside
+/// another operator it is an error at the type references, beside an operand
+/// that is not a type reference an error at that operand, and anywhere else
+/// in an expression an error at itself. An operand that breaks a rule of
+/// §6.23 is reported there, once.
 #[test]
 fn a_type_reference_is_compared_with_another_by_equality_alone() {
     for (declarations, place, message) in [
         (
             "localparam P = type(i) == 3;",
             "3",
-            "`3` is not a type reference: `type ( expression )` is compared with another by `==` or `!=`",
+            "`3` is not a type reference: `type ( expression )` is compared with another by `==`, `!=`, `===` or `!==`",
         ),
         (
             "localparam P = 3 == type(int);",
@@ -497,14 +517,24 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
             "`(3)` is not a type reference",
         ),
         (
-            "localparam P = type(i) === type(int);",
-            "type(i) === type(int)",
-            "a type reference is compared with another by `==` or `!=`, not with `===`",
+            "localparam P = type(i) === 3;",
+            "3",
+            "`3` is not a type reference",
+        ),
+        (
+            "localparam P = 3 !== type(int);",
+            "3",
+            "`3` is not a type reference",
         ),
         (
             "localparam P = type(i) ==? type(int);",
             "type(i) ==? type(int)",
-            "not with `==?`",
+            "a type reference is compared with another by `==`, `!=`, `===` or `!==`, not with `==?`",
+        ),
+        (
+            "localparam P = type(i) !=? type(int);",
+            "type(i) !=? type(int)",
+            "not with `!=?`",
         ),
         (
             "localparam P = type(i) < type(int);",
@@ -583,9 +613,14 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
     // In the body of a constant function the same rules hold.
     for (function, place, message) in [
         (
-            "function automatic int f(); int k; return type(k) === type(int); endfunction",
-            "type(k) === type(int)",
-            "not with `===`",
+            "function automatic int f(); int k; return type(k) ==? type(int); endfunction",
+            "type(k) ==? type(int)",
+            "not with `==?`",
+        ),
+        (
+            "function automatic int f(); int k; return type(k) !== 1; endfunction",
+            "1",
+            "is not a type reference",
         ),
         (
             "function automatic int f(); int k; return type(k) == 1; endfunction",

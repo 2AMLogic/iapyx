@@ -12402,12 +12402,7 @@ impl Builder {
         let specialized = usage.retains_receiver()
             && self.plan.is_some()
             && !self.modules_with_type_parameters.is_empty();
-        let caller = if specialized {
-            self.scope_outside_classes(scope)
-        } else {
-            scope
-        };
-        let sites = self.reference_sites(caller, &site).to_vec();
+        let sites = self.reference_sites(scope, &site).to_vec();
         let read_in = ReadIn {
             scope,
             sites: &sites,
@@ -14258,7 +14253,12 @@ impl Builder {
 
     /// A connection is read in its enclosing instance. Other names are
     /// read in each active instance of the scope's element, or once from
-    /// `$root` when written outside an instantiated element.
+    /// `$root` when written outside an instantiated element. A class is a
+    /// scope and not a design element (§23.9, §3.2): a name written in a
+    /// class body, or in a method of one, leaves the classes enclosing it
+    /// in step a) of the upward search, and is read in each instance of
+    /// the element that declares the outermost class, as a name written
+    /// there is.
     fn reference_sites<'a>(
         &'a self,
         scope: ScopeId,
@@ -14267,6 +14267,7 @@ impl Builder {
         if site.is_some() {
             return site.as_slice();
         }
+        let scope = self.scope_outside_classes(scope);
         match self.element_of(scope) {
             Some(element)
                 if !self.sites_of.is_empty() && self.elements[element].kind.is_instantiated() =>
