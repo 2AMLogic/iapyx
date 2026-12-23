@@ -217,6 +217,86 @@ pub(crate) fn dynamic_bit_stream_operand(name: &str) -> String {
     format!("a dynamically sized bit-stream operand of `${name}`")
 }
 
+/// Whether a system name, without its `$`, is one of the tasks of IEEE 1800
+/// clauses 20 and 21 or `$sdf_annotate`: a call of it is a statement and
+/// returns no value. A name the standard also gives a function, `$cast` or
+/// `$system`, is none of them.
+pub(crate) fn is_system_task(name: &str) -> bool {
+    // The tasks that print take the radix of an argument without a format as
+    // a letter at the end.
+    const PRINTS: [&str; 9] = [
+        "display", "write", "strobe", "monitor", "fdisplay", "fwrite", "fstrobe", "fmonitor",
+        "swrite",
+    ];
+    let family = name.strip_suffix(['b', 'h', 'o']).unwrap_or(name);
+    if PRINTS.contains(&name) || PRINTS.contains(&family) {
+        return true;
+    }
+    matches!(
+        name,
+        // Control of the simulation, the time scale and the severity tasks.
+        "finish" | "stop" | "exit" | "printtimescale" | "timeformat"
+            | "fatal" | "error" | "warning" | "info"
+            // Control of the assertions and of coverage.
+            | "asserton" | "assertoff" | "assertkill" | "assertcontrol"
+            | "assertpasson" | "assertpassoff" | "assertfailon" | "assertfailoff"
+            | "assertnonvacuouson" | "assertvacuousoff"
+            | "set_coverage_db_name" | "load_coverage_db"
+            // The queues of stochastic analysis, of which `$q_full` is a function.
+            | "q_initialize" | "q_add" | "q_remove" | "q_exam"
+            // Output, files and memories.
+            | "monitoron" | "monitoroff" | "sformat" | "fclose" | "fflush"
+            | "readmemb" | "readmemh" | "writememb" | "writememh" | "sdf_annotate"
+            // Value change dump files.
+            | "dumpfile" | "dumpvars" | "dumpoff" | "dumpon" | "dumpall" | "dumplimit"
+            | "dumpflush" | "dumpports" | "dumpportsoff" | "dumpportson" | "dumpportsall"
+            | "dumpportslimit" | "dumpportsflush"
+    ) || is_pla_task(name)
+}
+
+/// Whether a system name, without its `$`, is one of the sixteen tasks that
+/// model a programmable logic array, `$async$and$array` (IEEE 1364-2005
+/// §17.5; IEEE 1800-2017 §20.16): `sync` or `async`, a logic and a format.
+/// Another name with the same start, `$sync$custom`, may be the user's.
+fn is_pla_task(name: &str) -> bool {
+    let mut parts = name.split('$');
+    matches!(parts.next(), Some("sync" | "async"))
+        && matches!(parts.next(), Some("and" | "or" | "nand" | "nor"))
+        && matches!(parts.next(), Some("array" | "plane"))
+        && parts.next().is_none()
+}
+
+/// Whether a system function of the standard computes with the value of its
+/// argument at `index`, which a named event does not have (IEEE 1800-2017
+/// clauses 16, 20 and 21). The query functions read the type of their first
+/// argument, `$typename` and `$cast` take any type and `$sformatf` formats
+/// what follows its format. `false` for a name the standard does not have.
+pub(crate) fn takes_value(name: &str, index: usize) -> bool {
+    if is_array_query(name) {
+        return index > 0;
+    }
+    match name {
+        "bits" => false,
+        "sformatf" => index == 0,
+        // The sampled values of an expression.
+        "sampled" | "rose" | "fell" | "stable" | "changed" | "past" | "rose_gclk" | "fell_gclk"
+        | "stable_gclk" | "changed_gclk" | "past_gclk" | "future_gclk" | "rising_gclk"
+        | "falling_gclk" | "steady_gclk" | "changing_gclk"
+        // Random numbers and the queues of stochastic analysis.
+        | "random" | "urandom" | "urandom_range" | "dist_uniform" | "dist_normal"
+        | "dist_exponential" | "dist_poisson" | "dist_chi_square" | "dist_t" | "dist_erlang"
+        | "q_full"
+        // Files, the command line and the system.
+        | "fopen" | "feof" | "ferror" | "fgetc" | "fgets" | "ungetc" | "fread" | "fscanf"
+        | "sscanf" | "fseek" | "ftell" | "rewind" | "test$plusargs" | "value$plusargs"
+        | "system"
+        // Coverage.
+        | "coverage_control" | "coverage_get_max" | "coverage_get" | "coverage_merge"
+        | "coverage_save" => true,
+        _ => FUNCTIONS.contains(&name),
+    }
+}
+
 /// The functions a constant expression may call.
 const FUNCTIONS: [&str; 44] = [
     "signed",
@@ -814,7 +894,7 @@ impl Evaluator<'_> {
         };
         if want {
             let message = format!("`${name}` is not a constant system function");
-            if self.probing_constant && ty.is_some() {
+            if self.value_probe.is_some() && ty.is_some() {
                 self.diags.runtime_value_error(range, message);
             } else {
                 self.diags.error(range, message);
@@ -1187,15 +1267,20 @@ impl Evaluator<'_> {
                 let mut runs =
                     !deferred && (want || !Self::calls_a_function(dimension) || selector_required);
                 let mut trial_read = None;
-                if runs && !want && self.skipped_reads.is_some() {
-                    // While a skipped call's declaration is typed, its formals
-                    // hold no values yet. A dimension that fails only for want
-                    // of a runtime value is read when the call's arguments are
-                    // bound, so defer it like a call's value.
+                if runs && !want {
+                    // While a declaration or the default of a call is typed,
+                    // its formals hold no values yet. A dimension that fails
+                    // only for want of a runtime value is read when a call's
+                    // arguments are bound, so defer it like a call's value.
+                    // A call read for its type alone never needs it.
                     let saved = std::mem::take(self.diags);
                     let read = self.argument(dimension, SELF, true);
                     let trial = std::mem::replace(self.diags, saved);
-                    if trial.has_errors() && !trial.failed_constant_probe() {
+                    if trial.has_errors()
+                        && !trial.failed_constant_probe()
+                        && (self.skipped_reads.is_some()
+                            || self.reads_unvalued_local(dimension.syntax()))
+                    {
                         runs = false;
                     } else {
                         self.diags.extend(trial);
@@ -1215,18 +1300,18 @@ impl Evaluator<'_> {
                         "the dimension shall be a positive constant",
                     );
                 }
-                if !runs
+                let folds = !runs
                     && self
                         .skipped_reads
                         .as_ref()
-                        .is_some_and(|reads| reads.borrow().folds_call_site_selector(arg.syntax()))
-                {
+                        .is_some_and(|reads| reads.borrow().folds_call_site_selector(arg.syntax()));
+                if folds {
                     // Only the dimension is needed here. A skipped recursive
                     // call may have a type without a foldable value.
                     evaluated.value =
                         self.skipped_value(|probe| probe.argument(dimension, SELF, true).value);
                 }
-                if deferred || (!runs && evaluated.value.is_none()) {
+                if (deferred && !folds) || (!runs && evaluated.value.is_none()) {
                     if let Some(reads) = &self.skipped_reads {
                         // One is the only positive one-bit dimension number.
                         let count = if evaluated.ty.bit_width() == Some(1) {
@@ -1239,9 +1324,11 @@ impl Evaluator<'_> {
                                 && query_bound(name, dim) == ArrayQuery::NotConstant
                         });
                         let first = bounds.next().unwrap_or(false);
+                        let needs_arguments = self.scope.is_constant_function()
+                            || self.reads_unvalued_local(dimension.syntax());
                         let mut reads = reads.borrow_mut();
                         let site = reads.site();
-                        if self.scope.is_constant_function() {
+                        if needs_arguments {
                             site.deferred_dimensions.push(dimension.syntax().clone());
                         } else {
                             site.call_site_query_args.push(arg.syntax().clone());
@@ -1348,6 +1435,16 @@ impl Evaluator<'_> {
                 want,
             ),
         }
+    }
+
+    /// Whether `node` names an argument or a variable of a function that
+    /// has no value where the function is typed.
+    fn reads_unvalued_local(&self, node: &SyntaxNode) -> bool {
+        std::iter::once(node.clone())
+            .chain(node.descendants())
+            .filter_map(ast::PathExpr::cast)
+            .filter_map(|path| path.segments().next())
+            .any(|name| self.scope.is_unvalued_local(&name))
     }
 
     fn array_dimension_error(

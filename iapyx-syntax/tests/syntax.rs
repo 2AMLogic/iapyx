@@ -2251,6 +2251,93 @@ fn an_item_body_without_a_closer_ends_at_the_next_description() {
 }
 
 #[test]
+fn a_module_item_without_its_closer_preserves_following_descriptions() {
+    use Language::{SystemVerilog, Verilog2005};
+    for (language, item, closer) in [
+        (
+            SystemVerilog,
+            "function int f(input int n); f = n;",
+            "endfunction",
+        ),
+        (
+            Verilog2005,
+            "function integer f(input integer n); f = n;",
+            "endfunction",
+        ),
+        (SystemVerilog, "generate wire w;", "endgenerate"),
+        (SystemVerilog, "if (1) begin : g wire w;", "end"),
+        (SystemVerilog, "specify specparam t = 1;", "endspecify"),
+    ] {
+        for (kind, keyword, body) in [
+            (PACKAGE_DECL, "package", "; int y; endpackage"),
+            (
+                UDP_DECL,
+                "primitive",
+                "(q, a); output q; input a; table 0 : 0; 1 : 1; endtable endprimitive",
+            ),
+            (CONFIG_DECL, "config", "; design a; endconfig"),
+            (MODULE_DECL, "module", "; wire y; endmodule"),
+        ] {
+            if kind == PACKAGE_DECL && !language.is_systemverilog() {
+                continue;
+            }
+            let [one, ten] = [1, 10].map(|count| {
+                let following: Vec<_> = (1..=count)
+                    .map(|n| format!("{keyword} x{n}{body}"))
+                    .collect();
+                let parse = |end: &str| {
+                    let source = format!(
+                        "module a;\n{item}\n{end}\nendmodule\n{}\n",
+                        following.join("\n")
+                    );
+                    let parse = language.parse(&source);
+                    assert_eq!(parse.syntax().text(), source);
+                    let roots: Vec<_> = parse
+                        .syntax()
+                        .children()
+                        .skip(1)
+                        .filter(|node| node.kind() == kind)
+                        .map(|node| node.text().to_string())
+                        .collect();
+                    if kind == MODULE_DECL && end.is_empty() {
+                        // A module may nest another module. Recovery can
+                        // consume the first one while its body is open.
+                        assert!(roots.ends_with(&following[1..]), "{source}\n{roots:?}");
+                    } else {
+                        assert_eq!(roots, following, "{source}\n{}", parse.render("t.sv"));
+                    }
+                    parse
+                };
+                let whole = parse(closer);
+                assert!(whole.is_ok(), "{}", whole.render("t.sv"));
+                let broken = parse("");
+                assert!(!broken.is_ok(), "{item} without `{closer}`");
+                broken.diagnostics().len()
+            });
+            assert_eq!(
+                one, ten,
+                "{language:?}: missing `{closer}` before {keyword}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_program_declaration_is_a_module_item_but_not_a_generate_item() {
+    let program = "program p; int y; endprogram";
+    let parse = iapyx_syntax::parse_systemverilog(&format!("module m; {program} endmodule"));
+    assert!(parse.is_ok(), "{}", parse.render("t.sv"));
+    let module = parse.syntax().child_node(MODULE_DECL).unwrap();
+    let item = module.child_node(MODULE_ITEM).unwrap();
+    assert_eq!(item.child_node(PROGRAM_DECL).unwrap().text(), program);
+
+    let source = format!("module m; generate {program} endgenerate endmodule");
+    let parse = iapyx_syntax::parse_systemverilog(&source);
+    assert!(!parse.is_ok(), "{source}");
+    assert_eq!(parse.syntax().text(), source);
+}
+
+#[test]
 fn a_statement_list_without_its_closer_leaves_the_next_description_whole() {
     // The list ends at the first token of the description, which is its
     // keyword, an attribute instance or the `extern` of a program declared
@@ -2374,6 +2461,16 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
     let nested_nowhere = [MODULE, MACROMODULE, PRIMITIVE, CONFIG, PACKAGE];
     let every = [&nested_nowhere[..], &[INTERFACE, PROGRAM, EXTERN_PROGRAM]].concat();
     for (open, close, outside) in [
+        (
+            "module m;",
+            "endmodule",
+            &[
+                PRIMITIVE,
+                CONFIG,
+                PACKAGE,
+                "(* keep *) package x; endpackage",
+            ][..],
+        ),
         ("class c;", "endclass", &every[..]),
         ("package p;", "endpackage", &every[..]),
         ("program p;", "endprogram", &every[..]),
@@ -2900,10 +2997,12 @@ fn trivia_does_not_repeat_a_stuck_constraint_diagnostic() {
 
 #[test]
 fn body_item_recovery_reports_the_token_once_with_or_without_attributes() {
+    // Without a name, `package` and `primitive` do not start descriptions.
+    // The module's item loop still retries them after reading the attribute.
     for (language, attributed, token) in [
         (
             Language::SystemVerilog,
-            "module a;\n(* keep *) package p; endpackage\nendmodule",
+            "module a;\n(* keep *) package ; endpackage\nendmodule",
             "package",
         ),
         (
@@ -2918,7 +3017,7 @@ fn body_item_recovery_reports_the_token_once_with_or_without_attributes() {
         ),
         (
             Language::Verilog2005,
-            "module a;\n(* keep *) primitive p; endprimitive\nendmodule",
+            "module a;\n(* keep *) primitive ; endprimitive\nendmodule",
             "primitive",
         ),
     ] {
@@ -2958,6 +3057,28 @@ fn body_item_recovery_preserves_the_missing_semicolon_diagnostic() {
             TextRange::at(source.find("endgenerate").unwrap(), "endgenerate".len())
         );
         assert_eq!(parsed.syntax().text(), source);
+    }
+}
+
+#[test]
+fn a_modport_without_its_port_list_is_reported_once() {
+    for (open, close) in [
+        ("module a;", "endmodule"),
+        ("package p;", "endpackage"),
+        ("interface i;", "endinterface"),
+    ] {
+        // The white space before the `;` is not the token reported.
+        for declaration in ["modport m;", "(* keep *) modport m;", "modport m ;"] {
+            let source = format!("{open}\n{declaration}\n{close}");
+            let parsed = Language::SystemVerilog.parse(&source);
+            let [diagnostic] = parsed.diagnostics() else {
+                panic!("{source}\n{}", parsed.render("t.sv"));
+            };
+            assert_eq!(diagnostic.message, "expected `(`, found `;`", "{source}");
+            let semicolon = open.len() + "\n".len() + declaration.len() - ";".len();
+            assert_eq!(diagnostic.range, TextRange::at(semicolon, 1), "{source}");
+            assert_eq!(parsed.syntax().text(), source);
+        }
     }
 }
 
@@ -4097,6 +4218,279 @@ fn a_typed_declaration_with_an_unpacked_range_is_still_a_declaration() {
     ] {
         let parse = ok(source);
         assert!(dump(&parse.syntax()).contains("VAR_DECL"), "{source}");
+    }
+}
+
+/// The arguments of a system timing check by position (A.7.5.1): a null one
+/// is there without a node, the one after a last comma too, and an event
+/// gives its edge, its signal and its condition apart. An argument after the
+/// events may be a `min:typ:max`, which A.7.5.2 gives a condition, an offset
+/// and the remain-active flag; the limits read it too, as Icarus Verilog 13.0
+/// and Verilator 5.054 do.
+#[test]
+fn the_arguments_of_a_timing_check_are_read_by_position() {
+    let source = concat!(
+        "module m(input d, clk, en); reg n; wire dc, dd;\n",
+        "  specify\n",
+        "    $setuphold(posedge clk &&& en, edge [01, x1] d, 0:0:0, 1:2:3, n, , en ? 1 : 0, dc, dd);\n",
+        "    $nochange(negedge clk, d, -1:0:1, (1:2:3), );\n",
+        "    $width(posedge clk, 1 /* , */ , /* none */ );\n",
+        "    $setup();\n",
+        "  endspecify\n",
+        "endmodule\n",
+    );
+    let parsed = ok(source);
+    assert_eq!(parsed.syntax().text(), source);
+    let checks: Vec<ast::TimingCheck> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::TimingCheck::cast)
+        .collect();
+    let values = |check: &ast::TimingCheck| -> Vec<Option<String>> {
+        check
+            .args()
+            .expect("a closed list")
+            .iter()
+            .map(|arg| Some(arg.as_ref()?.value()?.text().to_owned()))
+            .collect()
+    };
+    let some = |text: &str| Some(text.to_owned());
+    assert_eq!(checks[0].name(), Some("$setuphold"));
+    assert_eq!(
+        values(&checks[0]),
+        [
+            some("clk"),
+            some("d"),
+            some("0:0:0"),
+            some("1:2:3"),
+            some("n"),
+            None,
+            some("en ? 1 : 0"),
+            some("dc"),
+            some("dd"),
+        ]
+    );
+    let events = checks[0].args().unwrap();
+    let (reference, data) = (events[0].as_ref().unwrap(), events[1].as_ref().unwrap());
+    assert_eq!(reference.edge(), Some("posedge"));
+    assert_eq!(reference.condition().unwrap().text(), "en");
+    assert!(reference.edge_specifier().is_none());
+    assert_eq!((data.edge(), data.condition()), (None, None));
+    assert_eq!(data.edge_specifier().unwrap().descriptors().count(), 2);
+    assert_eq!(
+        values(&checks[1]),
+        [
+            some("clk"),
+            some("d"),
+            some("-1:0:1"),
+            some("(1:2:3)"),
+            None
+        ]
+    );
+    assert_eq!(values(&checks[2]), [some("clk"), some("1"), None]);
+    assert!(values(&checks[3]).is_empty());
+
+    // A list without its end is the parser's to report, and has no arguments.
+    let broken = parse("module m; specify $setup(d, posedge clk; endspecify endmodule");
+    assert!(!broken.is_ok());
+    let check = broken
+        .syntax()
+        .descendants()
+        .find_map(ast::TimingCheck::cast)
+        .expect("a timing check");
+    assert!(check.args().is_none());
+}
+
+/// The threshold of `$width` and the event-based flag of `$timeskew` and
+/// `$fullskew` are each a `constant_expression` (A.7.5.2), so a `min:typ:max`
+/// there takes parentheses; the remain-active flag takes one without them. A
+/// bare one is one error at its first `:`, and the check after it is read.
+#[test]
+fn a_threshold_and_an_event_based_flag_take_a_triple_in_parentheses_alone() {
+    let program = |check: &str| {
+        format!(
+            "module m(input d, clk);\n  specify\n    {check};\n    $hold(posedge clk, d, 1);\n  \
+             endspecify\nendmodule\n"
+        )
+    };
+    for (check, place, value) in [
+        ("$width(posedge clk, 1, (0:1:1))", 2, "(0:1:1)"),
+        ("$width(posedge clk, 1:2:3, 1 ? 0 : 1)", 2, "1 ? 0 : 1"),
+        ("$timeskew(posedge clk, d, 1, , (0:1:1), 1)", 4, "(0:1:1)"),
+        ("$timeskew(posedge clk, d, 1, , 1, 0:1:1)", 5, "0:1:1"),
+        (
+            "$fullskew(posedge clk, d, 1, 1, , (0:1:1), 1)",
+            5,
+            "(0:1:1)",
+        ),
+        ("$fullskew(posedge clk, d, 1, 1, , 1, 0:1:1)", 6, "0:1:1"),
+    ] {
+        let parsed = ok(&program(check));
+        let found = parsed
+            .syntax()
+            .descendants()
+            .find_map(ast::TimingCheck::cast)
+            .expect("a timing check");
+        let args = found.args().expect("a closed list");
+        let written = args[place].as_ref().expect("an argument").value();
+        assert_eq!(written.expect("a value").text(), value, "{check}");
+    }
+    for (check, what) in [
+        (
+            "$width(posedge clk, 1, 0@:1:1)",
+            "the threshold of `$width`",
+        ),
+        (
+            "$timeskew(posedge clk, d, 1, , 0@:1:1, 1)",
+            "the event-based flag of `$timeskew`",
+        ),
+        (
+            "$fullskew(posedge clk, d, 1, 1, , 0@:1:1, 1)",
+            "the event-based flag of `$fullskew`",
+        ),
+    ] {
+        let source = program(&check.replace('@', ""));
+        let parsed = parse(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        let [error] = parsed.diagnostics() else {
+            panic!("{check}: {:?}", parsed.diagnostics())
+        };
+        let at = source.find("$").unwrap() + check.find('@').unwrap();
+        assert_eq!(error.range.start.as_usize(), at, "{check}");
+        assert_eq!(
+            error.message,
+            format!("{what} is one expression: a `min:typ:max` there takes parentheses, `(1:2:3)`")
+        );
+        let checks = parsed
+            .syntax()
+            .descendants()
+            .filter_map(ast::TimingCheck::cast);
+        assert_eq!(checks.count(), 2, "{check}");
+    }
+}
+
+/// The notifier of a timing check is a `variable_identifier` and a delayed
+/// signal a `terminal_identifier` (A.7.5.2), so neither takes a
+/// `min:typ:max`: a bare one is one error at its first `:` in either
+/// language, and the check after it is read.
+#[test]
+fn a_notifier_and_a_delayed_signal_of_a_timing_check_take_no_triple() {
+    let notifier = |check: &str| {
+        format!("the notifier of `{check}` is the name of a variable and takes no `min:typ:max`")
+    };
+    let delayed = |check: &str| {
+        format!("a delayed signal of `{check}` is the name of a signal and takes no `min:typ:max`")
+    };
+    for (check, message) in [
+        ("$setup(d, posedge clk, 1, n@:2:3)", notifier("$setup")),
+        ("$hold(posedge clk, d, 1, n@:2:3)", notifier("$hold")),
+        (
+            "$setuphold(posedge clk, d, 1, 1, n@:2:3)",
+            notifier("$setuphold"),
+        ),
+        (
+            "$recovery(posedge clk, d, 1, n@:2:3)",
+            notifier("$recovery"),
+        ),
+        ("$removal(posedge clk, d, 1, n@:2:3)", notifier("$removal")),
+        ("$recrem(posedge clk, d, 1, 1, n@:2:3)", notifier("$recrem")),
+        ("$skew(posedge clk, d, 1, n@:2:3)", notifier("$skew")),
+        (
+            "$timeskew(posedge clk, d, 1, n@:2:3, 1, 0)",
+            notifier("$timeskew"),
+        ),
+        (
+            "$fullskew(posedge clk, d, 1, 1, n@:2:3)",
+            notifier("$fullskew"),
+        ),
+        ("$period(posedge clk, 1, n@:2:3)", notifier("$period")),
+        ("$width(posedge clk, 1, 0, n@:2:3)", notifier("$width")),
+        (
+            "$nochange(posedge clk, d, 0, 0, n@:2:3)",
+            notifier("$nochange"),
+        ),
+        (
+            "$setuphold(posedge clk, d, 1, 1, , , , w@:2:3, w)",
+            delayed("$setuphold"),
+        ),
+        (
+            "$setuphold(posedge clk, d, 1, 1, , , , w, w@:2:3)",
+            delayed("$setuphold"),
+        ),
+        (
+            "$recrem(posedge clk, d, 1, 1, , , , w@:2:3, w)",
+            delayed("$recrem"),
+        ),
+        (
+            "$recrem(posedge clk, d, 1, 1, , , , w, w@:2:3)",
+            delayed("$recrem"),
+        ),
+        (
+            "$setup(d, posedge clk, 1, n, 1@:2:3)",
+            "argument 5 of `$setup` takes no `min:typ:max`".to_owned(),
+        ),
+    ] {
+        let source = format!(
+            "module m(input d, clk);\n  specify\n    {};\n    $hold(posedge clk, d, 1);\n  \
+             endspecify\nendmodule\n",
+            check.replace('@', "")
+        );
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            let parsed = language.parse(&source);
+            assert_eq!(parsed.syntax().text(), source);
+            let [error] = parsed.diagnostics() else {
+                panic!("{check}: {:?}", parsed.diagnostics())
+            };
+            let at = source.find('$').unwrap() + check.find('@').unwrap();
+            assert_eq!(error.range.start.as_usize(), at, "{check}");
+            assert_eq!(error.message, message);
+            let checks: Vec<_> = parsed
+                .syntax()
+                .descendants()
+                .filter_map(ast::TimingCheck::cast)
+                .collect();
+            assert_eq!(checks.len(), 2, "{check}");
+            assert_eq!(checks[1].name(), Some("$hold"));
+            assert!(checks[1].is_terminated(), "{check}");
+        }
+    }
+    // A limit, an offset, a condition and a remain-active flag take one.
+    for check in [
+        "$setup(d, posedge clk, 1:2:3, n)",
+        "$nochange(posedge clk, d, 0:1:2, 0:1:2, n)",
+        "$recrem(posedge clk, d, 1:2:3, 1:2:3, n, 0:1:1, 0:1:1, w, w)",
+        "$fullskew(posedge clk, d, 1:2:3, 1:2:3, n, 1, 0:1:1)",
+    ] {
+        ok(&format!(
+            "module m(input d, clk);\n  specify {check}; endspecify\nendmodule\n"
+        ));
+    }
+}
+
+/// A timing check has the delimiters of its own: a parenthesis of an
+/// expression at either end of its arguments does not stand for one of the
+/// list, and the `;` is the one after it.
+#[test]
+fn a_timing_check_is_closed_by_its_own_delimiters() {
+    for (check, args, terminated) in [
+        ("$setup((d), posedge clk, (1));", true, true),
+        ("$setup(d, posedge clk, (1);", false, true),
+        ("$setup d, posedge clk, (1));", false, true),
+        ("$setup(d, posedge clk, 1)", true, false),
+    ] {
+        let parsed = parse(&format!(
+            "module m; specify {check} $hold(posedge clk, d, 1); endspecify endmodule"
+        ));
+        assert_eq!(parsed.is_ok(), args && terminated, "{check}");
+        let checks: Vec<ast::TimingCheck> = parsed
+            .syntax()
+            .descendants()
+            .filter_map(ast::TimingCheck::cast)
+            .collect();
+        assert_eq!(checks.len(), 2, "{check}");
+        assert_eq!(checks[0].args().is_some(), args, "{check}");
+        assert_eq!(checks[0].is_terminated(), terminated, "{check}");
+        assert!(checks[1].args().is_some() && checks[1].is_terminated());
     }
 }
 

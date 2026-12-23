@@ -1346,7 +1346,12 @@ impl Elaborator<'_> {
             // reported only the failing parameter or function declaration,
             // also explain why this port has no binding.
             Value::Error
-                if matches!(site, ConstantSite::PortSelect | ConstantSite::PathTerminal) =>
+                if matches!(
+                    site,
+                    ConstantSite::PortSelect
+                        | ConstantSite::PathTerminal
+                        | ConstantSite::CheckTerminal
+                ) =>
             {
                 if !self.diagnostics.iter().any(|diagnostic| {
                     diagnostic.severity == Severity::Error
@@ -1454,15 +1459,22 @@ pub(super) enum ConstantSite {
     /// A delay of a module path (IEEE 1800 A.7.4
     /// `constant_mintypmax_expression`).
     PathDelay(DelayCorner),
+    /// The index or a bound of the select of a signal of a system timing
+    /// check (IEEE 1800 A.7.3 `constant_range_expression`).
+    CheckTerminal,
+    /// A limit, an offset, a threshold or a flag of a system timing check
+    /// (IEEE 1800 §31.2, A.7.5.2).
+    CheckConstant(DelayCorner),
 }
 
 impl ConstantSite {
-    fn code(self) -> Code {
+    pub(super) fn code(self) -> Code {
         match self {
             Self::Range => Code::Range,
             Self::BlockParameter => Code::Parameter,
             Self::InputDefault | Self::OutputInitializer | Self::PortSelect => Code::Port,
             Self::PathTerminal | Self::PathDelay(_) => Code::Path,
+            Self::CheckTerminal | Self::CheckConstant(_) => Code::TimingCheck,
         }
     }
 
@@ -1473,7 +1485,11 @@ impl ConstantSite {
     fn allows_specparam_values(self) -> bool {
         matches!(
             self,
-            Self::OutputInitializer | Self::PathTerminal | Self::PathDelay(_)
+            Self::OutputInitializer
+                | Self::PathTerminal
+                | Self::PathDelay(_)
+                | Self::CheckTerminal
+                | Self::CheckConstant(_)
         )
     }
 }
@@ -1646,7 +1662,7 @@ impl RangeConstants<'_, '_> {
 impl Expressions for RangeConstants<'_, '_> {
     fn expression(&mut self, node: &SyntaxNode, target: Option<&DataType>) -> Read {
         let corner = match self.site {
-            ConstantSite::PathDelay(corner) => corner,
+            ConstantSite::PathDelay(corner) | ConstantSite::CheckConstant(corner) => corner,
             _ => DelayCorner::Typ,
         };
         let result = self.typed(|site| {

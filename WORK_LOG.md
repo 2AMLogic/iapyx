@@ -12,6 +12,26 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **Issue #862** (closed): A constant call refuses an argument whose body declaration reads a localparam of the function
+- **PR #881**: fix: read a completed function argument in the scope of its body
+- **Issue #864** (closed): syntax: a class, package, interface or program item that lacks its closer runs to the end of the file
+- **PR #870**: fix(syntax): end an unclosed item body at the next description
+- **Issue #878** (closed): syntax: an attribute before a declaration of a task, function or named block body is refused
+- **PR #885**: fix(syntax): keep an attribute with the body declaration it precedes
+- **Issue #852** (closed): Check the statement rules of a function body with one function shared by elaboration and the constant-function reader
+- **PR #874**: fix: decide the rules of a subroutine body once for both readers
+- **Issue #879** (closed): syntax: an item the loop cannot read is reported twice when an attribute stands before it
+- **PR #882**: fix(syntax): report a retried body item token once
+- **Issue #863** (closed): Let the typing layer's wrapper scopes inherit name-independent Resolver answers: 21 hand-written forwards, and an enum initializer that loses the delay corner
+- **PR #867**: fix(typing): read an enum initializer at the corner of the path delay
+- **Issue #866** (closed): Let one function own the reference flags in elaboration_differential.rs, where 45 Verilator flag lists are written out and 29 are the same
+- **PR #872**: test: let one function own the elaboration tests' reference flags
+- **Issue #678** (closed): Read a parameter's assignment pattern through the typing Evaluator and retire the elaborator's own pattern reader
+- **PR #810**: refactor(elab): evaluate parameter assignment patterns in the declared type
+- **Issue #847** (closed): A port type that reads an earlier argument is refused, where both references read it
+- **PR #855**: fix: read the type of an earlier argument in the type of a port
+- **Issue #861** (closed): Use the trailing comma token directly when elaborating task and function calls
+- **PR #865**: refactor(elab): take the omitted argument's comma from the AST
 - **PR #859**: fix(syntax): end an unclosed statement list at the next description
 - **PR #856**: fix: name the selected modport in function result diagnostics
 - **PR #858**: fix: reject interface classes as specialized base classes

@@ -264,6 +264,13 @@ pub trait Resolver {
         false
     }
 
+    /// Whether `name` is a variable or an argument of a function whose call
+    /// or body is typed here with no value for it. An expression that needs
+    /// its value waits for a call that binds one.
+    fn is_unvalued_local(&self, _name: &str) -> bool {
+        false
+    }
+
     /// Whether the local name is declared as a net, which no procedural
     /// write or iterator argument can drive.
     fn is_net(&self, _name: &str) -> bool {

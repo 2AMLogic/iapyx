@@ -987,9 +987,8 @@ impl<'s> Parser<'s> {
     }
 
     /// Whether the items of a `body` that lacks its closer end here: at a
-    /// description that IEEE 1800 does not nest in the body. The body is a
-    /// class, a package, a program or an interface, named by its node; the
-    /// grammar nests a module in a module, whose items do not end here.
+    /// description that IEEE 1800 does not nest in the body. Generate
+    /// and specify items (§A.4.2, §A.7.1) cannot be descriptions.
     ///
     /// The keyword opens a description when a name follows it, after an
     /// optional lifetime. `interface class` (§A.1.2) and the anonymous
@@ -1000,10 +999,14 @@ impl<'s> Parser<'s> {
             return false;
         };
         let nests = match body {
-            CLASS_DECL | PACKAGE_DECL | PROGRAM_DECL => false,
+            // §A.1.4 `non_port_module_item`.
+            MODULE_DECL => matches!(
+                self.tokens[keyword].kind,
+                KW_module | KW_macromodule | KW_interface | KW_program
+            ),
             // §A.1.6 `non_port_interface_item`.
             INTERFACE_DECL => matches!(self.tokens[keyword].kind, KW_interface | KW_program),
-            _ => true,
+            _ => false,
         };
         if nests {
             return false;
@@ -2414,6 +2417,7 @@ impl<'s> Parser<'s> {
         self.bump();
         while !self.at_any(&[KW_endgenerate, EOF])
             && !(context == GenerateContext::Checker && self.at_checker_end())
+            && !self.at_description_outside(GENERATE_REGION)
         {
             let before = self.raw();
             self.begin_item();
@@ -2557,6 +2561,7 @@ impl<'s> Parser<'s> {
         }
         while !self.at_any(&[KW_end, EOF])
             && !(context == GenerateContext::Checker && self.at_checker_end())
+            && !self.at_description_outside(GENERATE_BLOCK)
         {
             let before = self.raw();
             self.begin_item();
@@ -2576,7 +2581,7 @@ impl<'s> Parser<'s> {
     fn specify_block(&mut self) {
         let mark = self.start(SPECIFY_BLOCK);
         self.bump();
-        while !self.at_any(&[KW_endspecify, EOF]) {
+        while !self.at_any(&[KW_endspecify, EOF]) && !self.at_description_outside(SPECIFY_BLOCK) {
             let before = self.raw();
             self.begin_item();
             let item = self.start(SPECIFY_ITEM);
@@ -2786,9 +2791,10 @@ impl<'s> Parser<'s> {
     /// `$setup(...) ;` and the other system timing checks (§13.5).
     fn timing_check(&mut self) {
         let mark = self.start(TIMING_CHECK);
+        let name = String::from(self.text());
         // IEEE 1800 A.7.5.1 lists the event arguments first. Only they
         // take a timing condition; the limits can be conditional expressions.
-        let event_count = match self.text() {
+        let event_count = match name.as_str() {
             "$period" | "$width" => 1,
             "$setup" | "$hold" | "$setuphold" | "$recovery" | "$removal" | "$recrem" | "$skew"
             | "$timeskew" | "$fullskew" | "$nochange" => 2,
@@ -2840,8 +2846,18 @@ impl<'s> Parser<'s> {
                     self.expr();
                     self.complete(condition);
                 }
-            } else {
+            } else if let Some(refusal) = Self::timing_check_refuses_triple(&name, index) {
                 self.expr();
+                if self.at(COLON) {
+                    self.error(refusal);
+                    let rest = self.start(ERROR);
+                    while self.eat(COLON) {
+                        self.expr();
+                    }
+                    self.complete(rest);
+                }
+            } else {
+                self.mintypmax();
             }
             self.complete(arg);
             if !self.eat(COMMA) {
@@ -2852,6 +2868,50 @@ impl<'s> Parser<'s> {
         self.complete(list);
         self.expect(SEMI);
         self.complete(mark);
+    }
+
+    /// Why the argument of a timing check at `index`, one after its events,
+    /// takes no `min:typ:max` without parentheses; `None` for one that does.
+    /// A.7.5.2 gives a condition, an offset of `$nochange` and the
+    /// remain-active flag a `min:typ:max`, and a limit an expression alone,
+    /// where the references read the three values too. The threshold and the
+    /// event-based flag are a `constant_expression`, where three values take
+    /// parentheses, and the notifier and the delayed signals are names.
+    fn timing_check_refuses_triple(name: &str, index: usize) -> Option<String> {
+        let what = match (name, index) {
+            ("$setup" | "$hold" | "$recovery" | "$removal" | "$skew" | "$timeskew", 2)
+            | ("$setuphold" | "$recrem", 2 | 3 | 5 | 6)
+            | ("$fullskew", 2 | 3 | 6)
+            | ("$timeskew", 5)
+            | ("$nochange", 2 | 3)
+            | ("$period" | "$width", 1) => return None,
+            ("$width", 2) => "threshold",
+            ("$timeskew", 4) | ("$fullskew", 5) => "event-based flag",
+            ("$setup" | "$hold" | "$recovery" | "$removal" | "$skew" | "$timeskew", 3)
+            | ("$setuphold" | "$recrem" | "$fullskew" | "$nochange", 4)
+            | ("$period", 2)
+            | ("$width", 3) => {
+                return Some(format!(
+                    "the notifier of `{name}` is the name of a variable and takes no `min:typ:max`"
+                ))
+            }
+            ("$setuphold" | "$recrem", 7 | 8) => {
+                return Some(format!(
+                    "a delayed signal of `{name}` is the name of a signal and takes no \
+                     `min:typ:max`"
+                ))
+            }
+            _ => {
+                return Some(format!(
+                    "argument {} of `{name}` takes no `min:typ:max`",
+                    index + 1
+                ))
+            }
+        };
+        Some(format!(
+            "the {what} of `{name}` is one expression: a `min:typ:max` there takes parentheses, \
+             `(1:2:3)`"
+        ))
     }
 
     /// `edge [ descriptor {, descriptor} ]`, the edge control specifier
