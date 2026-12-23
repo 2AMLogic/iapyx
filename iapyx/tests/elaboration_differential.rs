@@ -95,6 +95,13 @@
 //! which Icarus Verilog 13.0 refuses with a syntax error and Verilator 5.054
 //! reads: elaboration follows the standard and Icarus Verilog, and reports
 //! the concatenation.
+//! Another pins an attribute instance before a declaration at the start
+//! of the body of a task, a function or a named block: Icarus Verilog 13.0
+//! refuses it with a syntax error under `-g2005` and under `-g2012`,
+//! Verilator 5.054 reads it as 1364-2005 and as 1800-2017, and
+//! elaboration follows the standard and Verilator in both languages; an
+//! instance before the first statement of a body, which both read, stays
+//! with the statement.
 //! Another pins a select in a port of
 //! a non-ANSI header: Icarus Verilog 13.0 binds the selected bits, Verilator
 //! binds the whole object of a plain select port and refuses the alias form,
@@ -160,6 +167,15 @@
 //! `break` inside a fork-join block to control the loop outside it is an
 //! error here, as the standard gives; Verilator breaks the loop and Icarus
 //! Verilog ends the branch alone.
+//! Another holds the rules of the body of a function that need neither a
+//! type nor a scope, for a function only a constant expression calls and
+//! for one only a process calls (IEEE 1800 §12.8, §13.4, §13.4.1): both
+//! references refuse a `break`, a `continue` and a `return` without a value
+//! in a function a parameter calls, and a delay control, an event control
+//! and a `wait` in a function a process calls, and each is an error at the
+//! statement here, whichever reader meets the body. A control inside a
+//! `fork ... join_none` block of a function is read, as the standard gives
+//! (§13.4.4) and as Verilator reads it; Icarus Verilog refuses it.
 //! Another holds `foreach` (IEEE 1800 §12.7.3): both references
 //! print the same for loops over unpacked and packed dimensions, an empty
 //! slot, a header with no loop variable, an integer atom, a net, loops one
@@ -7798,6 +7814,183 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
     }
 }
 
+/// An attribute instance before a declaration at the start of the body of
+/// a task, a function or a named block (IEEE 1364-2005 A.2.6, A.2.7,
+/// A.2.8; IEEE 1800-2017 A.2.6, A.2.7, A.2.8): Icarus Verilog 13.0
+/// reports a syntax error at the instance under `-g2005` and under
+/// `-g2012`, and Verilator 5.054 reads the declaration as 1364-2005 and as
+/// 1800-2017. The standard is with Verilator, so elaboration reads each
+/// program in both languages without a diagnostic and prints what
+/// Verilator prints. An instance before the first statement of a body
+/// belongs to the statement (IEEE 1364-2005 A.6.4; IEEE 1800-2017 A.6.3),
+/// which both references read, and so does elaboration.
+#[test]
+fn an_attribute_instance_before_a_declaration_of_a_body_is_read_as_verilator_reads_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "body-attributes");
+    // Each program, what it prints, and whether Icarus Verilog reads it.
+    // A probe prints what elaboration reads too: the result of a constant
+    // function, or the name of its scope.
+    let programs: [(&str, &str, &[&str], bool); 6] = [
+        (
+            "a `reg` the body of a function declares",
+            concat!(
+                "module top;\n",
+                "  function [15:0] f;\n",
+                "    input [7:0] a;\n",
+                "    (* keep *) reg [7:0] x;\n",
+                "    begin x = a; f = x; end\n",
+                "  endfunction\n",
+                "  localparam [15:0] R = f(5);\n",
+                "  initial $display(\"%m out=%0d\", R);\n",
+                "endmodule\n",
+            ),
+            &["top out=5"],
+            false,
+        ),
+        (
+            "an `input` the body of a function declares",
+            concat!(
+                "module top;\n",
+                "  function [15:0] f;\n",
+                "    (* keep *) input [7:0] a;\n",
+                "    reg [7:0] x;\n",
+                "    begin x = a + 1; f = x; end\n",
+                "  endfunction\n",
+                "  localparam [15:0] R = f(5);\n",
+                "  initial $display(\"%m out=%0d\", R);\n",
+                "endmodule\n",
+            ),
+            &["top out=6"],
+            false,
+        ),
+        (
+            "the ports and a `reg` the body of a task declares",
+            concat!(
+                "module top;\n",
+                "  task t;\n",
+                "    (* keep *) input [7:0] a;\n",
+                "    (* keep *) output [7:0] y;\n",
+                "    (* keep *) reg [7:0] x;\n",
+                "    begin x = a + 4; y = x; end\n",
+                "  endtask\n",
+                "  reg [7:0] y;\n",
+                "  initial begin t(5, y); $display(\"%m\"); end\n",
+                "endmodule\n",
+            ),
+            &["top"],
+            false,
+        ),
+        (
+            "a `reg` a named block declares",
+            concat!(
+                "module top;\n",
+                "  initial begin : b\n",
+                "    (* keep *) reg [7:0] x;\n",
+                "    x = 3;\n",
+                "    $display(\"%m\");\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            &["top.b"],
+            false,
+        ),
+        (
+            "an `input` of the header of a function",
+            concat!(
+                "module top;\n",
+                "  function [15:0] f((* keep *) input [7:0] a);\n",
+                "    f = a + 2;\n",
+                "  endfunction\n",
+                "  localparam [15:0] R = f(5);\n",
+                "  initial $display(\"%m out=%0d\", R);\n",
+                "endmodule\n",
+            ),
+            &["top out=7"],
+            false,
+        ),
+        (
+            "the first statement of the body of a function",
+            concat!(
+                "module top;\n",
+                "  function [15:0] f;\n",
+                "    input [7:0] a;\n",
+                "    (* keep *) f = a;\n",
+                "  endfunction\n",
+                "  localparam [15:0] R = f(5);\n",
+                "  initial $display(\"%m out=%0d\", R);\n",
+                "endmodule\n",
+            ),
+            &["top out=5"],
+            true,
+        ),
+    ];
+    // What elaboration prints for a program read in a language, after no
+    // diagnostic at all.
+    let read = |program: &str, language: Language| -> Result<Vec<String>, String> {
+        let parsed = language.parse(program);
+        if !parsed.is_ok() {
+            return Err(format!("the parser reports: {}", parsed.render("top.v")));
+        }
+        let files = vec![SourceFile::new("top.v", parsed)];
+        let found = elaborate(files.clone(), None);
+        if !found.diagnostics.is_empty() {
+            return Err(format!("elaboration reports: {}", found.render()));
+        }
+        let mut lines = probe::lines(files, None)?;
+        lines.sort();
+        Ok(lines)
+    };
+    for (index, (name, program, expected, icarus_reads)) in programs.iter().enumerate() {
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            let found = read(program, language)
+                .unwrap_or_else(|error| panic!("{name}: iapyx, {language:?}: {error}"));
+            assert_eq!(found, *expected, "{name}: iapyx, {language:?}");
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let printed = |run: Result<String, String>| match run {
+            Ok(printed) => lines(&printed),
+            Err(error) => panic!("{error}"),
+        };
+        for (simulator, _path, version) in &references {
+            if *simulator == "iverilog" {
+                for generation in ["-g2005", "-g2012"] {
+                    let run = run_iverilog_as(generation, &source, work.path(), index);
+                    if *icarus_reads {
+                        assert_eq!(
+                            printed(run),
+                            *expected,
+                            "{name}: iverilog {version} {generation}"
+                        );
+                    } else {
+                        let error = run.unwrap_err();
+                        assert!(
+                            error.starts_with("iverilog rejected the program")
+                                && error.contains("syntax error"),
+                            "Icarus Verilog {version} {generation} reads `{name}`, which \
+                             `elaboration-coverage.md` records it refuses: {error}"
+                        );
+                    }
+                }
+            } else {
+                let run = run_verilator_as(Some("1364-2005"), &source, work.path(), index);
+                assert_eq!(
+                    printed(run),
+                    *expected,
+                    "{name}: verilator {version}, 1364-2005"
+                );
+                let run = run_verilator_as(None, &source, work.path(), index);
+                assert_eq!(
+                    printed(run),
+                    *expected,
+                    "{name}: verilator {version}, 1800-2017"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn explicitly_typed_block_parameters_querying_their_own_width() {
     let references = references();
@@ -14102,6 +14295,258 @@ fn calls_that_do_not_fit_their_subroutine_are_refused_as_the_references_refuse_t
                 failures.push(format!(
                     "case {index}, {simulator} {version}: printed {printed:?}, wanted `{wanted}`; \
                      make the record in docs/elaboration-coverage.md again"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The rules of the body of a function that need neither a type nor a
+/// scope are the same for a function only a constant expression calls,
+/// whose body the constant-function reader runs, and for one only a process
+/// calls, whose body elaboration lowers (IEEE 1800 §12.8, §13.4,
+/// §13.4.1). Both references refuse each form from whichever caller the
+/// function has, and each is one error at the statement here.
+#[test]
+fn a_function_body_refuses_the_same_statements_whichever_the_caller() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "body-rules");
+    let cases: [(&str, &str, &str, &str, &str); 8] = [
+        (
+            "break;",
+            "",
+            "localparam int P = f(1);",
+            "a `break` outside a loop in a constant function",
+            "Unable to evaluate parameter P value",
+        ),
+        (
+            "continue;",
+            "",
+            "localparam int P = f(1);",
+            "a `continue` outside a loop in a constant function",
+            "Unable to evaluate parameter P value",
+        ),
+        (
+            "if (n == 0) break;",
+            "",
+            "localparam int P = f(1);",
+            "a `break` outside a loop in a constant function",
+            "'break' not in a loop",
+        ),
+        (
+            "if (n == 1) return;",
+            "",
+            "localparam int P = f(1);",
+            "a `return` without a value in a constant function",
+            "Return from top.f requires a return value expression",
+        ),
+        (
+            "if (n == 0) return;",
+            "",
+            "localparam int P = f(1);",
+            "a `return` without a value in a constant function",
+            "Return from top.f requires a return value expression",
+        ),
+        (
+            "#1 s = 1;",
+            "logic clk;",
+            "int r; initial r = f(1);",
+            "a function shall not contain a delay control",
+            "functions cannot have delay statements",
+        ),
+        (
+            "@(clk) s = 1;",
+            "logic clk;",
+            "int r; initial r = f(1);",
+            "a function shall not contain an event control",
+            "functions cannot have event statements",
+        ),
+        (
+            "wait (clk) s = 1;",
+            "logic clk;",
+            "int r; initial r = f(1);",
+            "a function shall not contain a `wait` statement",
+            "functions cannot have wait statements",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (index, (statement, declarations, caller, error, icarus)) in cases.iter().enumerate() {
+        let source = format!(
+            "module top;\n  {declarations}\n  function automatic int f(input int n);\n    int s;\n    \
+             s = 0;\n    {statement}\n    return s;\n  endfunction\n  {caller}\nendmodule\n"
+        );
+        let Err(reported) = ours(&source, Language::SystemVerilog) else {
+            failures.push(format!("case {index}: iapyx accepted `{statement}`"));
+            continue;
+        };
+        if !reported.contains(error) {
+            failures.push(format!(
+                "case {index}: iapyx reports {reported:?}, wanted `{error}`"
+            ));
+        }
+        let path = work.path().join(format!("case{index}.sv"));
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            // `lint` is `Ok` when Verilator refuses the program.
+            let printed = match *simulator {
+                "iverilog" => run_iverilog(&path, work.path(), index).unwrap_err(),
+                _ => match lint("verilator", &path) {
+                    Ok(()) => String::new(),
+                    Err(error) => {
+                        failures.push(format!("case {index}, verilator: {error}"));
+                        String::new()
+                    }
+                },
+            };
+            let wanted = if *simulator == "iverilog" {
+                *icarus
+            } else {
+                ""
+            };
+            if !wanted.is_empty() && !printed.contains(wanted) {
+                failures.push(format!(
+                    "case {index}, {simulator} {version}: printed {printed:?}, wanted `{wanted}`; \
+                     make the record in docs/elaboration-coverage.md again"
+                ));
+            }
+        }
+    }
+    // A form the references part on: a control written inside an
+    // assignment of the function. Icarus Verilog 13.0 compiles the program
+    // and Verilator 5.054 refuses it. Elaboration lowers it, and
+    // `docs/elaboration-coverage.md` records the stand.
+    let within = "module top;\n  int r;\n  function automatic int f(input int n); int s; s = #5 1; return s; \
+                  endfunction\n  initial r = f(1);\nendmodule\n";
+    if let Err(reported) = ours(within, Language::SystemVerilog) {
+        failures.push(format!(
+            "a control inside an assignment: iapyx refuses: {reported}"
+        ));
+    }
+    let path = work.path().join("within.sv");
+    fs::write(&path, within).expect("the source");
+    for (simulator, _, version) in &references {
+        // Icarus Verilog compiles and runs the program; `lint` is `Ok` when
+        // Verilator refuses it.
+        let outcome = match *simulator {
+            "iverilog" => run_iverilog(&path, work.path(), 8).map(|_| ()),
+            _ => lint("verilator", &path),
+        };
+        if let Err(error) = outcome {
+            failures.push(format!(
+                "a control inside an assignment, {simulator} {version}: {error}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A function shall not contain a time-controlled statement (IEEE 1800
+/// §13.4), "with exceptions noted in 13.4.4": a `fork ... join_none` block of
+/// a function may hold any statement a task may, and the first program here is
+/// the shape of the example the clause gives. Verilator 5.054 reads a control
+/// in such a block and Icarus Verilog 13.0 refuses it as it refuses any
+/// control of a function; elaboration follows the standard, and
+/// `docs/elaboration-coverage.md` records the split. A control in a block that
+/// ends with `join` or `join_any` all three refuse, and so do they a function
+/// with the block that a constant expression calls.
+#[test]
+fn a_join_none_block_of_a_function_may_wait_as_verilator_reads_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "function-join-none");
+    const PROCESS: &str = "int r; initial r = f(1);";
+    const CONSTANT: &str = "localparam int P = f(1);";
+    // The statement of the function, its caller, what iapyx reports, or
+    // nothing when it reads the program, what Icarus Verilog reports, and what
+    // Verilator does, or nothing when it reads the program.
+    let cases = [
+        (
+            "fork forever @(clk) begin if (q == 0) $display(\"zero\"); end join_none",
+            PROCESS,
+            None,
+            "functions cannot have event statements",
+            None,
+        ),
+        (
+            "fork #1 q = 1; join_none",
+            PROCESS,
+            None,
+            "functions cannot have delay statements",
+            None,
+        ),
+        (
+            "fork wait (clk) q = 1; join_none",
+            PROCESS,
+            None,
+            "functions cannot have wait statements",
+            None,
+        ),
+        (
+            "fork fork #1 q = 1; join join_none",
+            PROCESS,
+            None,
+            "functions cannot have delay statements",
+            None,
+        ),
+        (
+            "fork #1 q = 1; join",
+            PROCESS,
+            Some("a function shall not contain a delay control"),
+            "functions cannot have delay statements",
+            Some("Only fork .. join_none is legal in functions"),
+        ),
+        (
+            "fork #1 q = 1; join_any",
+            PROCESS,
+            Some("a function shall not contain a delay control"),
+            "functions cannot have delay statements",
+            Some("Only fork .. join_none is legal in functions"),
+        ),
+        (
+            "fork #1 q = 1; join_none",
+            CONSTANT,
+            Some("a parallel block in a constant function"),
+            "functions cannot have delay statements",
+            Some("Expecting expression to be constant"),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (index, (statement, caller, error, icarus, verilator)) in cases.iter().enumerate() {
+        let source = format!(
+            "module top;\n  logic clk;\n  int q;\n  function automatic int f(input int n);\n    \
+             int s;\n    s = 0;\n    {statement}\n    return s;\n  endfunction\n  {caller}\n\
+             endmodule\n"
+        );
+        match (ours(&source, Language::SystemVerilog), error) {
+            (Ok(_), None) => {}
+            (Err(reported), Some(error)) if reported.contains(error) => {}
+            (Ok(_), Some(error)) => failures.push(format!(
+                "case {index}: iapyx accepted `{statement}`, wanted `{error}`"
+            )),
+            (Err(reported), _) => failures.push(format!(
+                "case {index}: iapyx reports {reported:?}, wanted {error:?}"
+            )),
+        }
+        let path = work.path().join(format!("case{index}.sv"));
+        let model = work.path().join(format!("case{index}.vvp"));
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            let wanted = if *simulator == "iverilog" {
+                Some(*icarus)
+            } else {
+                *verilator
+            };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
+            let as_recorded = match wanted {
+                None => accepted,
+                Some(wanted) => !accepted && printed.contains(wanted),
+            };
+            if !as_recorded {
+                failures.push(format!(
+                    "case {index}, {simulator} {version}: accepted {accepted}, printed \
+                     {printed:?}, wanted {wanted:?}; make the record in \
+                     docs/elaboration-coverage.md again"
                 ));
             }
         }

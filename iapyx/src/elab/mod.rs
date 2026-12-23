@@ -160,18 +160,6 @@ fn block_value_error(name: &str) -> String {
     format!("`{name}` names a block and cannot be used as a value")
 }
 
-/// A loop or a fork-join block a statement is in (IEEE 1800 §12.8): a
-/// `break` or a `continue` controls the innermost loop it is in, and
-/// neither may control a loop outside a fork-join block it is in.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum JumpScope {
-    Loop,
-    Fork,
-    /// The body of a task or a function: what a `return` ends (IEEE 1800
-    /// §13.4.1, §13.5.1).
-    Subroutine,
-}
-
 /// The state of the directives that apply where a construct stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Directives {
@@ -227,9 +215,13 @@ pub(crate) struct Elaborator<'a> {
     initializer_slices: Vec<(SyntaxNode, crate::typing::DataType)>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(Loc, StmtId)>,
-    /// The loops and the fork-join blocks a statement is in, innermost
-    /// last: what a `break` or a `continue` may control (IEEE 1800 §12.8).
-    jumps: Vec<JumpScope>,
+    /// What the statements of the process or of the body of a subroutine
+    /// being lowered refuse by syntax alone: a `break` and a `continue`
+    /// outside a loop, a `return` the subroutine does not return, a timing
+    /// control in a function and the loop variables of a `foreach`, read
+    /// once before the statements are lowered and reported where each
+    /// stands as lowering meets it.
+    refusals: Option<crate::body_rules::Refusals>,
     /// The loop variables of the `foreach` loops: each is read-only in the
     /// statement of its loop (IEEE 1800 §12.7.3).
     loop_variables: std::collections::HashSet<ObjectId>,
@@ -307,7 +299,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         array_constants: HashMap::new(),
         initializer_slices: Vec::new(),
         blocks: Vec::new(),
-        jumps: Vec::new(),
+        refusals: None,
         loop_variables: std::collections::HashSet::new(),
         non_value_names: HashMap::new(),
         block_scopes: std::collections::HashSet::new(),
@@ -457,6 +449,18 @@ impl Elaborator<'_> {
     /// A construct elaboration does not read yet.
     pub(crate) fn unsupported(&mut self, section: Section, loc: Loc, what: &str) {
         self.report(Diagnostic::unsupported(section, loc, what));
+    }
+
+    /// What the statements being lowered refuse where `loc` stands, read
+    /// from the syntax of the process or of the body before its statements
+    /// are lowered.
+    fn refused(&self, loc: Loc) -> &[crate::body_rules::Refusal] {
+        self.refusals.as_ref().map_or(&[], |refusals| {
+            refusals.at(TextRange::new(
+                iapyx_syntax::TextSize::new(loc.start),
+                iapyx_syntax::TextSize::new(loc.end),
+            ))
+        })
     }
 
     /// Reports a diagnostic. A module elaborated for several instances

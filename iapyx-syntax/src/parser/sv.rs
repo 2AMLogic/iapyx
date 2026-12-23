@@ -32,6 +32,26 @@ enum DescriptionStart {
     Item,
 }
 
+/// What the current token opens as a block item declaration (§A.6.4
+/// `block_item_declaration`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockItemStart {
+    Port,
+    Parameter,
+    Typedef,
+    Import,
+    Let,
+    Event,
+    /// A data declaration that opens with a qualifier or an aggregate
+    /// keyword: `const`, `static`, `var`, `automatic`, `struct`, `union`,
+    /// `enum`, `virtual`, and `type ( ... )`.
+    Data,
+    /// A data declaration of a type that is one keyword, `int x;`.
+    DataType,
+    /// A data declaration of a type named by an identifier, `word_t x;`.
+    Named,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ForClause {
     Initialization,
@@ -1108,39 +1128,66 @@ impl<'s> Parser<'s> {
 
     /// The declarations at the start of a block (§9.8.1): a parameter, a
     /// localparam, a data declaration, a typedef, an import or a `let`.
-    /// A name that begins a statement is not one.
+    /// A name that begins a statement is not one. An attribute instance
+    /// belongs to the declaration it precedes (§A.2.8), which keeps it; one
+    /// before the first statement stays with the statement (§A.6.4).
     pub(super) fn sv_block_declarations(&mut self, allow_ports: bool) {
         loop {
             let before = self.raw();
             self.reset_suppress();
+            let Some(start) = self.sv_block_item_start(allow_ports) else {
+                break;
+            };
             let item = self.start(BLOCK_ITEM);
-            match self.kind() {
-                KW_input | KW_output | KW_inout | KW_ref if allow_ports => self.tf_body_ports(),
-                KW_const if allow_ports && self.nth(1) == KW_ref => self.tf_body_ports(),
-                KW_parameter | KW_localparam => self.param_decl(),
-                KW_typedef => self.typedef_decl(),
-                KW_import => self.import_decl(),
-                KW_let => self.let_decl(),
-                KW_event => self.simple_decl(EVENT_DECL),
-                KW_var | KW_const | KW_static | KW_automatic | KW_struct | KW_union | KW_enum => {
-                    self.sv_data_declaration(VAR_DECL)
-                }
-                KW_type if self.nth(1) == LPAREN => self.sv_data_declaration(VAR_DECL),
-                KW_virtual => self.sv_data_declaration(VAR_DECL),
-                kind if kind.is_data_type_keyword() => self.var_decl(),
-                IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => {
-                    self.sv_typed_decl()
-                }
-                _ => {
-                    self.events.pop();
-                    break;
-                }
+            self.attributes();
+            match start {
+                BlockItemStart::Port => self.tf_body_ports(),
+                BlockItemStart::Parameter => self.param_decl(),
+                BlockItemStart::Typedef => self.typedef_decl(),
+                BlockItemStart::Import => self.import_decl(),
+                BlockItemStart::Let => self.let_decl(),
+                BlockItemStart::Event => self.simple_decl(EVENT_DECL),
+                BlockItemStart::Data => self.sv_data_declaration(VAR_DECL),
+                BlockItemStart::DataType => self.var_decl(),
+                BlockItemStart::Named => self.sv_typed_decl(),
             }
             self.complete(item);
             if self.raw() == before {
                 break;
             }
         }
+    }
+
+    /// What the current token opens as a block item declaration, if
+    /// anything. Attribute instances belong to the declaration they
+    /// precede (§A.2.8), so it is recognised after them, as a description
+    /// is at the compilation-unit scope; the declaration's own parser
+    /// reads them, and an instance before a statement is left to it.
+    fn sv_block_item_start(&mut self, allow_ports: bool) -> Option<BlockItemStart> {
+        use BlockItemStart::*;
+        let saved = self.pos;
+        if self.at_attribute() {
+            self.pos = self.index_after_attributes();
+        }
+        let start = match self.kind() {
+            KW_input | KW_output | KW_inout | KW_ref if allow_ports => Some(Port),
+            KW_const if allow_ports && self.nth(1) == KW_ref => Some(Port),
+            KW_parameter | KW_localparam => Some(Parameter),
+            KW_typedef => Some(Typedef),
+            KW_import => Some(Import),
+            KW_let => Some(Let),
+            KW_event => Some(Event),
+            KW_var | KW_const | KW_static | KW_automatic | KW_struct | KW_union | KW_enum => {
+                Some(Data)
+            }
+            KW_type if self.nth(1) == LPAREN => Some(Data),
+            KW_virtual => Some(Data),
+            kind if kind.is_data_type_keyword() => Some(DataType),
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => Some(Named),
+            _ => None,
+        };
+        self.pos = saved;
+        start
     }
 
     // ---- items ----------------------------------------------------------------

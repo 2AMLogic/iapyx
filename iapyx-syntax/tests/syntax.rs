@@ -2582,6 +2582,69 @@ fn trivia_does_not_repeat_a_stuck_constraint_diagnostic() {
 }
 
 #[test]
+fn body_item_recovery_reports_the_token_once_with_or_without_attributes() {
+    for (language, attributed, token) in [
+        (
+            Language::SystemVerilog,
+            "module a;\n(* keep *) package p; endpackage\nendmodule",
+            "package",
+        ),
+        (
+            Language::SystemVerilog,
+            "package p;\n(* keep *) endgenerate\nendpackage",
+            "endgenerate",
+        ),
+        (
+            Language::SystemVerilog,
+            "(* keep *) extern int y;",
+            "extern",
+        ),
+        (
+            Language::Verilog2005,
+            "module a;\n(* keep *) primitive p; endprimitive\nendmodule",
+            "primitive",
+        ),
+    ] {
+        let plain = attributed.replace("(* keep *) ", "");
+        for source in [attributed, &plain] {
+            let parsed = language.parse(source);
+            let start = TextSize::of(source.find(token).unwrap());
+            let messages: Vec<_> = parsed
+                .diagnostics()
+                .iter()
+                .filter(|diagnostic| diagnostic.range.start == start)
+                .map(|diagnostic| diagnostic.message.as_str())
+                .collect();
+            assert_eq!(
+                messages,
+                [format!("expected a module item, found `{token}`")],
+                "{source}"
+            );
+            assert_eq!(parsed.syntax().text(), source);
+        }
+    }
+}
+
+#[test]
+fn body_item_recovery_preserves_the_missing_semicolon_diagnostic() {
+    for source in [
+        "module a;\nwire w endgenerate\nendmodule",
+        "package p;\nint w endgenerate\nendpackage",
+    ] {
+        let parsed = Language::SystemVerilog.parse(source);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!("{source}\n{}", parsed.render("t.sv"));
+        };
+        assert_eq!(diagnostic.message, "expected `;`, found `endgenerate`");
+        assert_eq!(
+            diagnostic.range,
+            TextRange::at(source.find("endgenerate").unwrap(), "endgenerate".len())
+        );
+        assert_eq!(parsed.syntax().text(), source);
+    }
+}
+
+#[test]
 fn a_token_no_item_reads_is_reported_once_after_a_good_item_of_a_module_body() {
     // Each pair differs only in the white space before the offending
     // token, which the recovery's error node emits before it skips.
@@ -3111,6 +3174,104 @@ fn an_attribute_instance_before_an_operand_is_reported_and_the_operand_kept() {
                 .unwrap();
         assert_eq!(expression_texts([conditional.else_expr().unwrap()]), ["d"]);
     }
+}
+
+/// An attribute instance before a declaration at the start of a task, a
+/// function or a named block belongs to that declaration: the body port
+/// takes one (IEEE 1364-2005 A.2.6 `tf_input_declaration`, A.2.7
+/// `tf_output_declaration` and `tf_inout_declaration`), and so does each
+/// `block_item_declaration` (A.2.8). Icarus Verilog 13.0 (`-g2005`,
+/// `-g2012`) reports a syntax error at each instance below and Verilator
+/// 5.054 reads each, so the grammar decides. The instance is kept inside
+/// the `BLOCK_ITEM` of its declaration, and one before the first statement
+/// of a body stays with the statement (A.6.4).
+#[test]
+fn an_attribute_instance_before_a_declaration_of_a_body_belongs_to_the_declaration() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  function [15:0] f;\n",
+        "    (* keep *) input [7:0] a;\n",
+        "    (* keep *) (* full_case *) reg [7:0] x;\n",
+        "    (* note *) x = a;\n",
+        "    f = x;\n",
+        "  endfunction\n",
+        "  task t;\n",
+        "    (* keep *) input [7:0] a;\n",
+        "    (* keep *) output [7:0] y;\n",
+        "    (* keep *) integer i;\n",
+        "    begin : b\n",
+        "      (* keep *) reg [7:0] x;\n",
+        "      (* keep *) event e;\n",
+        "      (* keep *) parameter P = 1;\n",
+        "      (* keep *) localparam L = 2;\n",
+        "      (* note *) x = a;\n",
+        "    end\n",
+        "    y = x;\n",
+        "  endtask\n",
+        "endmodule\n",
+    ));
+    // For each item at the start of a body, the nodes it is made of: the
+    // attribute instances, then its declaration.
+    let opening = |items: Vec<SyntaxNode>| -> Vec<Vec<String>> {
+        items
+            .iter()
+            .map(|item| {
+                item.children()
+                    .map(|child| child.text().to_owned())
+                    .collect()
+            })
+            .collect()
+    };
+    let function =
+        ast::FunctionDecl::cast(parsed.syntax().descendant(FUNCTION_DECL).unwrap()).unwrap();
+    assert_eq!(
+        opening(function.items().collect()),
+        [
+            vec!["(* keep *)", "input [7:0] a"],
+            vec!["(* keep *)", "(* full_case *)", "reg [7:0] x;"],
+        ]
+    );
+    let statements: Vec<Stmt> = function.statements().collect();
+    let texts: Vec<&str> = statements.iter().map(|stmt| stmt.text()).collect();
+    assert_eq!(texts, ["(* note *) x = a;", "f = x;"]);
+    assert_eq!(
+        statements[0].syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* note *)"
+    );
+    assert!(statements[1].syntax().child_node(ATTRIBUTE).is_none());
+
+    let task = ast::TaskDecl::cast(parsed.syntax().descendant(TASK_DECL).unwrap()).unwrap();
+    assert_eq!(
+        opening(task.items().collect()),
+        [
+            vec!["(* keep *)", "input [7:0] a"],
+            vec!["(* keep *)", "output [7:0] y"],
+            vec!["(* keep *)", "integer i;"],
+        ]
+    );
+    let statements: Vec<Stmt> = task.statements().collect();
+    assert_eq!(statements.len(), 2);
+    assert_eq!(statements[1].text(), "y = x;");
+    let StmtKind::Seq(block) = statements[0].kind() else {
+        panic!("the body is a named block, {}", statements[0].text())
+    };
+    assert_eq!(block.name(), Some("b"));
+    assert_eq!(
+        opening(block.items().collect()),
+        [
+            vec!["(* keep *)", "reg [7:0] x;"],
+            vec!["(* keep *)", "event e;"],
+            vec!["(* keep *)", "parameter P = 1;"],
+            vec!["(* keep *)", "localparam L = 2;"],
+        ]
+    );
+    let statements: Vec<Stmt> = block.statements().collect();
+    assert_eq!(statements.len(), 1);
+    assert_eq!(statements[0].text(), "(* note *) x = a;");
+    assert_eq!(
+        statements[0].syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* note *)"
+    );
 }
 
 #[test]
@@ -4065,7 +4226,8 @@ fn task_and_function_ports_of_verilog_2005_take_a_type_keyword() {
 
 #[test]
 fn subroutine_body_ports_can_follow_block_items() {
-    let declarations = "parameter N = 4; input [N-1:0] a; reg b; input c; event e; input d;";
+    let declarations =
+        "parameter N = 4; (* keep *) input [N-1:0] a; reg b; input c; event e; input d;";
     for (open, close, statement) in [
         ("function f", "endfunction", "f = a;"),
         ("task t", "endtask", "b = c;"),
@@ -4078,7 +4240,7 @@ fn subroutine_body_ports_can_follow_block_items() {
                 .syntax()
                 .descendants()
                 .filter(|n| n.kind() == BLOCK_ITEM)
-                .map(|n| n.children().next().unwrap().kind())
+                .map(|n| n.child_after_attributes().unwrap().kind())
                 .collect();
             assert_eq!(
                 items,

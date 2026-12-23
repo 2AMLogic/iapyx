@@ -1286,7 +1286,7 @@ impl<'s> Parser<'s> {
 impl<'s> Parser<'s> {
     /// One item of a module body (§A.1.4 `module_item`).
     fn module_item(&mut self) {
-        self.reset_suppress();
+        self.begin_item();
         let mark = self.start(MODULE_ITEM);
         self.attributes();
         self.item_content();
@@ -3465,7 +3465,9 @@ impl<'s> Parser<'s> {
     }
 
     /// The declarations at the start of a block (§9.8.1), in IEEE 1800
-    /// every block item declaration (§A.6.4).
+    /// every block item declaration (§A.6.4). An attribute instance
+    /// belongs to the declaration it precedes (A.2.8), which keeps it; one
+    /// before the first statement stays with the statement (A.6.4).
     fn block_items(&mut self) {
         self.block_declarations(false);
     }
@@ -3478,17 +3480,16 @@ impl<'s> Parser<'s> {
         loop {
             let before = self.raw();
             self.reset_suppress();
+            let parse: fn(&mut Self) = match self.kind_after_attributes() {
+                KW_input | KW_output | KW_inout if allow_ports => Self::tf_body_ports,
+                KW_event => |parser| parser.simple_decl(EVENT_DECL),
+                KW_parameter | KW_localparam => Self::param_decl,
+                KW_reg | KW_integer | KW_real | KW_time | KW_realtime => Self::var_decl,
+                _ => break,
+            };
             let item = self.start(BLOCK_ITEM);
-            match self.kind() {
-                KW_input | KW_output | KW_inout if allow_ports => self.tf_body_ports(),
-                KW_event => self.simple_decl(EVENT_DECL),
-                KW_parameter | KW_localparam => self.param_decl(),
-                KW_reg | KW_integer | KW_real | KW_time | KW_realtime => self.var_decl(),
-                _ => {
-                    self.events.pop();
-                    break;
-                }
-            }
+            self.attributes();
+            parse(self);
             self.complete(item);
             if self.raw() == before {
                 break;

@@ -260,7 +260,7 @@ impl Plan {
 fn declared_names(block: &SyntaxNode) -> HashSet<String> {
     block
         .child_nodes(BLOCK_ITEM)
-        .filter_map(|item| item.children().next())
+        .filter_map(|item| item.child_after_attributes())
         .flat_map(|decl| {
             decl.child_nodes(DECL_ITEM)
                 .chain(decl.child_nodes(PARAM_ASSIGN))
