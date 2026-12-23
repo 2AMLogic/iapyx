@@ -11867,13 +11867,13 @@ impl Builder {
             Some("this") | Some("super") if link == Some(&Link::Member) => {
                 if !constraint.receivers.is_empty() {
                     let base = keyword == Some("super");
+                    let before = self.diagnostics.len();
+                    let read = self.references.len();
                     let receivers = if base {
                         self.base_receivers(&constraint.receivers, file, first, &text)
                     } else {
                         constraint.receivers.clone()
                     };
-                    let before = self.diagnostics.len();
-                    let read = self.references.len();
                     let resolved = self.read_in_object(
                         scope,
                         file,
