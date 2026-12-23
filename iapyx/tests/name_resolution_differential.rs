@@ -1216,6 +1216,99 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module top; mid m(); leaf get_randstate(); initial $display(\"%0d\", m.c.f()); endmodule\n",
         ),
     ),
+    // An instance declared beside a class is read by its name from the class
+    // body, in each instance of the element that declares the class: a name
+    // found in an enclosing scope is a downward reference from the scope it
+    // is found in (§23.8 step a), and a class has no instance of its own.
+    (
+        "an_instance_beside_a_class_is_read_by_its_name_from_the_class_body",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); class C; function int f(); return foo.y; endfunction endclass endmodule\n",
+        ),
+    ),
+    (
+        "an_instance_beside_a_class_is_read_in_each_instance_of_the_element",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid; leaf foo(); class C; function int f(); return foo.y; endfunction endclass endmodule\n",
+            "module top; mid a(); mid b(); endmodule\n",
+        ),
+    ),
+    (
+        "a_generate_block_of_the_element_is_read_from_a_class_body",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; if (1) begin : g leaf foo(); end\n",
+            "  class C; function int f(); return g.foo.y; endfunction endclass endmodule\n",
+        ),
+    ),
+    (
+        "a_loop_generate_block_of_the_element_is_indexed_from_a_class_body",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; for (genvar i = 0; i < 2; i++) begin : g leaf foo(); end\n",
+            "  class C; function int f(); return g[1].foo.y; endfunction endclass endmodule\n",
+        ),
+    ),
+    (
+        "an_instance_array_beside_a_class_is_indexed_from_the_class_body",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo[2](); class C; function int f(); return foo[1].y; endfunction endclass endmodule\n",
+        ),
+    ),
+    (
+        "a_task_of_an_instance_beside_a_class_is_called_from_the_class_body",
+        concat!(
+            "module leaf; task t(); endtask endmodule\n",
+            "module top; leaf foo(); class C; task run(); foo.t(); endtask endclass endmodule\n",
+        ),
+    ),
+    (
+        "an_interface_instance_beside_a_class_is_read_by_its_name_from_the_class_body",
+        concat!(
+            "interface ia; int x = 1; endinterface\n",
+            "module top; ia b(); class C; function int f(); return b.x; endfunction endclass endmodule\n",
+        ),
+    ),
+    (
+        "a_property_initializer_reads_an_instance_beside_its_class",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); class C; int q = foo.y; endclass endmodule\n",
+        ),
+    ),
+    // An index of the name is a constant expression of the instance that
+    // reads it, and is compared with what the name denotes there (§23.6).
+    (
+        "an_instance_array_index_written_in_a_class_body_selects_an_element_in_each_instance",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid #(int N = 1, int S = 2); leaf foo[S](); ",
+            "class C; function int f(); return foo[N].y; endfunction endclass endmodule\n",
+            "module top; mid #(1, 2) a(); mid #(4, 5) b(); endmodule\n",
+        ),
+    ),
+    (
+        "an_upward_instance_array_index_written_in_a_class_body_selects_an_element_in_each_instance",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid #(int N = 1); class C; function int f(); return foo[N].y; endfunction endclass endmodule\n",
+            "module p1; leaf foo[2](); mid #(1) m(); endmodule\n",
+            "module p2; leaf foo[5](); mid #(4) m(); endmodule\n",
+            "module top; p1 a(); p2 b(); endmodule\n",
+        ),
+    ),
+    (
+        "a_loop_generate_block_index_written_in_a_class_body_selects_an_iteration_in_each_instance",
+        concat!(
+            "module mid #(int N = 1, int S = 2); genvar i;\n",
+            "  for (i = 0; i < S; i++) begin : g int v = i; end\n",
+            "  class C; function int f(); return g[N].v; endfunction endclass endmodule\n",
+            "module top; mid #(1, 2) a(); mid #(4, 5) b(); endmodule\n",
+        ),
+    ),
 ];
 
 /// Programs both references refuse, and what name resolution says of each.
@@ -1897,6 +1990,31 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "module top; int z; mid m(); endmodule\n",
         ),
         &["`z` is not declared: "],
+    ),
+    // A member an instance beside a class does not declare is reported at
+    // the member, in the class body as outside one.
+    (
+        "a_member_an_instance_beside_a_class_does_not_declare",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); class C; function int f(); return foo.nosuch; endfunction endclass endmodule\n",
+        ),
+        &["`nosuch` is not declared in `foo`"],
+    ),
+    // An index written in a class body selects no element in one instance
+    // of the element, which is named alone (§23.6).
+    (
+        "an_instance_array_index_written_in_a_class_body_selects_no_element_in_one_instance",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid #(int N = 1, int S = 2); leaf foo[S](); ",
+            "class C; function int f(); return foo[N].y; endfunction endclass endmodule\n",
+            "module top; mid #(1, 2) a(); mid #(4, 3) b(); endmodule\n",
+        ),
+        &[
+            "index 4 of instance array `foo` is out of range",
+            "in the instance `top.b`",
+        ],
     ),
 ];
 
@@ -5668,6 +5786,107 @@ fn out_of_block_methods_agree_with_verilator() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An instance declared beside a class is read by its name from the class
+/// body (§23.8 step a), however the class is written: beside the instance in
+/// a generate block, which the name reaches by its own name and through the
+/// block; in a nested class; in a method declared outside its class; in a
+/// parameterized class; in a constraint; and through an interface port of
+/// the element, to an instance in the interface. Verilator 5.054 reads each;
+/// Icarus Verilog 13.0 reads none of these forms of class, a class in a
+/// generate block making it fail an assertion, so it is held to its refusal
+/// alone. The programs both references read are in `ACCEPTED`, and the
+/// target of each instance is asserted in `name_resolution.rs`.
+#[test]
+fn a_downward_name_from_a_class_body_agrees_with_verilator_where_icarus_cannot_read_the_class() {
+    let leaf = "module leaf; int y = 5; endmodule\n";
+    let read = "class C; function int f(); return foo.y; endfunction endclass";
+    let in_block = format!("{leaf}module top; if (1) begin : g leaf foo(); {read} end endmodule\n");
+    let through_block = format!(
+        concat!(
+            "{leaf}module top; if (1) begin : g leaf foo(); ",
+            "class C; function int f(); return g.foo.y; endfunction endclass end endmodule\n"
+        ),
+        leaf = leaf
+    );
+    let programs = [
+        Typed {
+            name: "class_and_instance_in_a_generate_block",
+            program: &in_block,
+            verilator: "",
+            iverilog: "failed assertion !pform_cur_generate",
+            ours: &[],
+        },
+        Typed {
+            name: "class_in_a_generate_block_names_the_block",
+            program: &through_block,
+            verilator: "",
+            iverilog: "failed assertion !pform_cur_generate",
+            ours: &[],
+        },
+        Typed {
+            name: "nested_class",
+            program: &format!(
+                concat!(
+                    "{leaf}module top; leaf foo(); class C; class D; ",
+                    "function int f(); return foo.y; endfunction endclass endclass endmodule\n"
+                ),
+                leaf = leaf
+            ),
+            verilator: "",
+            iverilog: "Invalid class item",
+            ours: &[],
+        },
+        Typed {
+            name: "method_declared_outside_its_class",
+            program: &format!(
+                concat!(
+                    "{leaf}module top; leaf foo(); class C; extern function int f(); endclass; ",
+                    "function int C::f(); return foo.y; endfunction endmodule\n"
+                ),
+                leaf = leaf
+            ),
+            verilator: "",
+            iverilog: "External methods are not yet supported",
+            ours: &[],
+        },
+        Typed {
+            name: "parameterized_class",
+            program: &format!(
+                concat!(
+                    "{leaf}module top; leaf foo(); class C#(int W = 1); ",
+                    "function int f(); return foo.y; endfunction endclass endmodule\n"
+                ),
+                leaf = leaf
+            ),
+            verilator: "",
+            iverilog: "Invalid module item",
+            ours: &[],
+        },
+        Typed {
+            name: "constraint",
+            program: &format!(
+                "{leaf}module top; leaf foo(); class C; constraint c {{ foo.y == 5; }} endclass endmodule\n"
+            ),
+            verilator: "",
+            iverilog: "sorry: Constraint declarations not supported",
+            ours: &[],
+        },
+        Typed {
+            name: "through_an_interface_port_of_the_element",
+            program: concat!(
+                "module leaf; int z = 3; endmodule\n",
+                "interface ia; leaf s(); endinterface\n",
+                "module mid(ia ib); class C; function int f(); return ib.s.z; endfunction endclass endmodule\n",
+                "module top; ia a(); mid m(a); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "Module instantiations are not allowed in interfaces",
+            ours: &[],
+        },
+    ];
+    check_typed("class-downward", &programs);
 }
 
 /// Verilator 5.054 reads no package name in a declaration outside the

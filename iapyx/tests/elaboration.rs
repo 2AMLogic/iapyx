@@ -31285,6 +31285,253 @@ fn disable_fork_wait_fork_and_nonblocking_triggers_are_held_as_written() {
     assert_eq!(objects(stmts[4]), ["top.ev"]);
 }
 
+/// An event trigger names a named event (IEEE 1364-2005 §9.7.2; IEEE 1800
+/// §15.5.1). `->` and `->>` on a net, a variable or a constant are errors
+/// at the operand, in the scope of the operand and through a hierarchy,
+/// where the name is resolved after the whole design is lowered, and an
+/// array of events is not one event. What the references make of each is
+/// pinned by the differential test and recorded in
+/// `elaboration-coverage.md`.
+#[test]
+fn an_event_trigger_requires_a_named_event_at_its_operand() {
+    for (declaration, name, arrow, found_type) in [
+        ("reg [3:0] x;", "x", "->", "found `logic [3:0]`"),
+        ("wire w;", "w", "->", "found `logic`"),
+        ("integer n;", "n", "->", "found `integer`"),
+        ("time t;", "t", "->", "found `time`"),
+        ("real r;", "r", "->", "found `real`"),
+        ("string s;", "s", "->", "found `string`"),
+        ("parameter P = 1;", "P", "->", "found `logic signed [31:0]`"),
+        (
+            "localparam [3:0] L = 4'd3;",
+            "L",
+            "->",
+            "found `logic [3:0]`",
+        ),
+        ("specparam s = 1;", "s", "->", "found `logic signed [31:0]`"),
+        ("logic [7:0] x;", "x", "->>", "found `logic [7:0]`"),
+        (
+            "event e [2];",
+            "e",
+            "->",
+            "and `event $ [0:1]` is an array of them",
+        ),
+    ] {
+        let source = format!(
+            "module leaf;\n  {declaration}\nendmodule\n\
+             module top;\n  {declaration}\n  leaf u();\n  initial begin\n\
+             \x20   {arrow} {name};\n    {arrow} u.{name};\n  end\nendmodule\n"
+        );
+        let found = systemverilog(&source);
+        let message = format!("`{arrow}` requires a named event, {found_type}");
+        let column = 6 + arrow.len();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                format!("top.sv:8:{column}: {message}"),
+                format!("top.sv:9:{column}: {message}"),
+            ],
+            "{declaration}: {}",
+            found.render()
+        );
+        let operands = [name.to_owned(), format!("u.{name}")];
+        for (diagnostic, operand) in found.diagnostics.iter().zip(&operands) {
+            assert_eq!(diagnostic.code, Code::EventControl);
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some(operand.as_str())
+            );
+        }
+    }
+
+    // The blocking trigger is Verilog-2005's, and its operand is read
+    // alike there.
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [3:0] x;\n",
+        "  event ev;\n",
+        "  initial -> x;\n",
+        "  initial -> ev;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:4:14: `->` requires a named event, found `logic [3:0]`"],
+        "{}",
+        found.render()
+    );
+}
+
+/// A named event is triggered alone, through a hierarchy, from a named
+/// block of the process and as a formal argument of a task declared
+/// `event`, which is a variable of the type `event` and not an object of
+/// the kind `event`: the type of the operand decides (IEEE 1364-2005
+/// §9.7.2; IEEE 1800 §15.5.1). Each trigger is held with the object it
+/// names.
+#[test]
+fn a_named_event_is_triggered_alone_through_a_hierarchy_and_as_a_formal_argument() {
+    let found = systemverilog(concat!(
+        "module leaf;\n",
+        "  event e;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  event ev, done [2];\n",
+        "  leaf u();\n",
+        "  task automatic t(input event a, output event b, inout event c, ref event d);\n",
+        "    -> a;\n",
+        "    -> b;\n",
+        "    -> c;\n",
+        "    ->> d;\n",
+        "  endtask\n",
+        "  initial begin : run\n",
+        "    event local_ev;\n",
+        "    -> local_ev;\n",
+        "    -> u.e;\n",
+        "    ->> ev;\n",
+        "    t(ev, ev, ev, ev);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        found.design.stmt_text(body),
+        "begin : run -> local_ev; -> u.e; ->> ev; t(ev, ev, ev, ev); end"
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    assert_eq!(stmts.len(), 4);
+    let triggered = |index: usize| {
+        let StmtKind::Trigger { event, .. } = &stmt(&found, stmts[index]).kind else {
+            panic!("statement {index} is a trigger");
+        };
+        let Ref(object) = &expr(&found, *event).kind else {
+            panic!("statement {index} names its event");
+        };
+        found.design.object_path(*object)
+    };
+    assert_eq!(triggered(0), "top.run.local_ev");
+    assert_eq!(triggered(1), "top.u.e");
+    assert_eq!(triggered(2), "top.ev");
+
+    // A formal argument declared `event` is a variable of that type, and
+    // the triggers of the task name it.
+    let (task, id) = subroutine(&found, "t");
+    assert_eq!(
+        arguments(&found, id),
+        [
+            "input event top.t.a",
+            "output event top.t.b",
+            "inout event top.t.c",
+            "ref event top.t.d"
+        ]
+    );
+    assert!(task
+        .arguments
+        .iter()
+        .all(|argument| { found.design.object(argument.object).kind == ObjKind::Var }));
+    let StmtKind::Block { stmts, .. } = &stmt(&found, task.body.unwrap()).kind else {
+        panic!("the body of the task is a block");
+    };
+    assert_eq!(stmts.len(), 4);
+    let triggered = |index: usize| {
+        let StmtKind::Trigger { event, .. } = &stmt(&found, stmts[index]).kind else {
+            panic!("statement {index} of the task is a trigger");
+        };
+        let Ref(object) = &expr(&found, *event).kind else {
+            panic!("statement {index} of the task names its event");
+        };
+        found.design.object_path(*object)
+    };
+    assert_eq!(
+        (0..4).map(triggered).collect::<Vec<_>>(),
+        ["top.t.a", "top.t.b", "top.t.c", "top.t.d"]
+    );
+}
+
+/// An operand of an event trigger that elaboration cannot read keeps the
+/// diagnostic of that alone, with no second one for the trigger: an
+/// undeclared name, a name that is no value, a member of an object and an
+/// object of an automatic task reached through the hierarchy are each
+/// reported once, as they are where no trigger stands.
+#[test]
+fn an_event_trigger_operand_elaboration_cannot_read_keeps_its_one_diagnostic() {
+    let program = |items: &str, inside: &str, operand: &str| {
+        format!(
+            "module leaf; endmodule\nmodule top;\n  event ev;\n  {items}\n  \
+             initial begin : run\n    {inside}\n    -> {operand};\n    -> ev;\n  end\nendmodule\n"
+        )
+    };
+    for (source, operand, code, message) in [
+        (
+            program("", "", "nope"),
+            "nope",
+            Code::Undeclared,
+            "nothing declares `nope`",
+        ),
+        (
+            program("task t; endtask", "", "t"),
+            "t",
+            Code::Undeclared,
+            "`t` names a task and cannot be used as a value",
+        ),
+        (
+            program("function f; f = 1; endfunction", "", "f"),
+            "f",
+            Code::Undeclared,
+            "`f` names a function and cannot be used as a value",
+        ),
+        (
+            program("leaf u();", "", "u"),
+            "u",
+            Code::Undeclared,
+            "`u` names an instance and cannot be used as a value",
+        ),
+        (
+            program("", "begin : block end", "block"),
+            "block",
+            Code::Undeclared,
+            "`block` names a block and cannot be used as a value",
+        ),
+        (
+            program("logic [3:0] v;", "", "v.f"),
+            "v.f",
+            Code::Undeclared,
+            "`v` is a variable of type `logic [3:0]` and has no member `f` (IEEE 1800 §23.7)",
+        ),
+        (
+            program("event inner;", "", "inner.f"),
+            "inner.f",
+            Code::Unsupported,
+            "a select of a member of an object",
+        ),
+        (
+            program("task automatic a; event hidden; endtask", "", "a.hidden"),
+            "a.hidden",
+            Code::Undeclared,
+            "no hierarchical name reaches it",
+        ),
+    ] {
+        let found = systemverilog(&source);
+        let reported = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .collect::<Vec<_>>();
+        let [reported] = reported[..] else {
+            panic!("expected one error for `-> {operand};`: {}", found.render());
+        };
+        assert_eq!(reported.code, code, "`-> {operand};`: {}", found.render());
+        assert!(
+            reported.message.contains(message),
+            "`-> {operand};`: {}",
+            found.render()
+        );
+    }
+}
+
 /// `disable fork`, `wait fork` and `->>` are of IEEE 1800: read as
 /// Verilog-2005, each is a syntax error of the parser, as IEEE 1364-2005
 /// gives none of them. A `disable` of a named block, a `wait` on a

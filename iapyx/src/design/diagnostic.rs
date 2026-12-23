@@ -45,7 +45,8 @@ pub enum Code {
     Connection,
     /// An assignment or driver targets a read-only object.
     Assignment,
-    /// An edge in an event control has a non-integral operand.
+    /// An edge in an event control has a non-integral operand, or an event
+    /// trigger names what is no single named event.
     EventControl,
     /// A `break` or a `continue` outside a loop, or inside a fork-join
     /// block to control a loop outside the block.

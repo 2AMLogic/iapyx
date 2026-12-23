@@ -940,7 +940,11 @@ impl Elaborator<'_> {
             None
         };
         let event = match statement.event() {
-            Some(event) => self.lower_expr(ctx, event.syntax()),
+            Some(event) => {
+                let expr = self.lower_expr(ctx, event.syntax());
+                self.check_trigger_operand(ctx, nonblocking, event.syntax(), expr);
+                expr
+            }
             None => self.unread_expr(self.loc(node)),
         };
         StmtKind::Trigger {
@@ -1367,6 +1371,39 @@ impl Elaborator<'_> {
                 ),
             );
         }
+    }
+
+    /// An event trigger names a named event (IEEE 1364-2005 §9.7.2; IEEE
+    /// 1800 §15.5.1). The type of the operand decides, not the kind of its
+    /// declaration: a formal argument of a task declared `event` is a
+    /// variable. An operand elaboration could not read, or whose type it
+    /// could not, keeps its diagnostic alone.
+    fn check_trigger_operand(
+        &mut self,
+        ctx: Ctx,
+        nonblocking: bool,
+        operand: &SyntaxNode,
+        expr: ExprId,
+    ) {
+        if self.awaits_type(expr) {
+            self.check_trigger_later(ctx, nonblocking, expr, operand);
+            return;
+        }
+        if let Some(ty) = self.stored_type(expr) {
+            self.check_trigger_type(nonblocking, self.loc(operand), &ty);
+        }
+    }
+
+    pub(super) fn check_trigger_type(&mut self, nonblocking: bool, loc: Loc, ty: &DataType) {
+        let keyword = if nonblocking { "->>" } else { "->" };
+        let message = match ty {
+            DataType::Event | DataType::Error => return,
+            DataType::Array(array) if array.base_element() == &DataType::Event => {
+                format!("`{keyword}` requires a named event, and `{ty}` is an array of them")
+            }
+            ty => format!("`{keyword}` requires a named event, found `{ty}`"),
+        };
+        self.error(Code::EventControl, loc, message);
     }
 
     /// A delay or event control and the statement after it, as one

@@ -128,6 +128,12 @@ enum Check {
     },
     /// An edge is detected on an integral expression.
     Edge { edge: Edge, expr: ExprId, loc: Loc },
+    /// An event trigger names a named event.
+    Trigger {
+        nonblocking: bool,
+        expr: ExprId,
+        loc: Loc,
+    },
     /// The operand of a bit-vector query is no string.
     BitQuery { name: String, operand: ExprId },
 }
@@ -304,6 +310,24 @@ impl Elaborator<'_> {
     ) {
         let loc = self.loc(operand);
         self.check_later(ctx, Check::Edge { edge, expr, loc });
+    }
+
+    pub(super) fn check_trigger_later(
+        &mut self,
+        ctx: Ctx,
+        nonblocking: bool,
+        expr: ExprId,
+        operand: &SyntaxNode,
+    ) {
+        let loc = self.loc(operand);
+        self.check_later(
+            ctx,
+            Check::Trigger {
+                nonblocking,
+                expr,
+                loc,
+            },
+        );
     }
 
     pub(super) fn check_bit_query_later(&mut self, ctx: Ctx, name: &str, operand: ExprId) {
@@ -997,6 +1021,15 @@ impl Elaborator<'_> {
             Check::Edge { edge, expr, loc } => {
                 if let Some(ty) = self.stored_type(expr) {
                     self.check_edge_type(edge, loc, &ty);
+                }
+            }
+            Check::Trigger {
+                nonblocking,
+                expr,
+                loc,
+            } => {
+                if let Some(ty) = self.stored_type(expr) {
+                    self.check_trigger_type(nonblocking, loc, &ty);
                 }
             }
             Check::BitQuery { name, operand } => self.check_string_operand(&name, operand),
