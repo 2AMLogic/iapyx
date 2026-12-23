@@ -99,7 +99,9 @@ impl Elaborator<'_> {
                     }
                 }
             }
-            WrittenKind::Disable(statement) => self.disable(ctx, statement.syntax()),
+            WrittenKind::Disable(statement) => {
+                return self.disable(ctx, statement.syntax());
+            }
             WrittenKind::Trigger(statement) => self.trigger(ctx, statement.syntax()),
             WrittenKind::ProcdAssign(statement) => self.procedural_assign(ctx, statement.syntax()),
             WrittenKind::Blocking(statement) => {
@@ -522,6 +524,7 @@ impl Elaborator<'_> {
             }
             self.open_block_scope(&mut ctx, name.to_owned(), node, loc);
             self.blocks.push((name_loc, id));
+            self.block_statements.insert(ctx.scope, id);
         } else if !items.is_empty() {
             self.open_block_scope(&mut ctx, String::new(), node, loc);
         }
@@ -873,26 +876,40 @@ impl Elaborator<'_> {
         }
     }
 
-    /// A `disable` statement (IEEE 1364-2005 clause 11): the named block
-    /// it disables, when that block encloses the statement; `disable fork`
+    /// A `disable` statement (IEEE 1364-2005 clause 11; IEEE 1800-2017
+    /// §9.6.2): the named block it disables, when that block encloses the
+    /// statement; a block or a task named through a hierarchy, `disable
+    /// u.b;`, which is held until every body is lowered and then takes the
+    /// block or the task its path leads to as its target; `disable fork`
     /// ends every descendant process of the process that runs it (IEEE
     /// 1800 clause 9).
-    fn disable(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+    fn disable(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtId {
         let statement = ast::DisableStmt::from_syntax(node.clone());
         let loc = self.loc(node);
         if node
             .children_with_tokens()
             .any(|element| element.kind() == KW_fork)
         {
-            return StmtKind::DisableFork;
+            return self.builder.add_stmt(Stmt {
+                kind: StmtKind::DisableFork,
+                loc,
+            });
         }
         let Some(target) = statement.target() else {
-            return StmtKind::Unsupported;
+            return self.unread_stmt(loc);
         };
         let segments: Vec<String> = target.segments().collect();
         if segments.len() != 1 {
-            self.unsupported(Section::Names, loc, "a hierarchical reference in a disable");
-            return StmtKind::Unsupported;
+            // The statement is held as unread until its path is resolved.
+            let stmt = self.builder.add_stmt(Stmt {
+                kind: StmtKind::Disable {
+                    name: String::new(),
+                    target: None,
+                },
+                loc,
+            });
+            self.disable_through_hierarchy(ctx, target.syntax(), loc, stmt);
+            return stmt;
         }
         let name = segments[0].clone();
         let (declaration, _) = self.visible_declaration(ctx, &name, loc);
@@ -912,7 +929,10 @@ impl Elaborator<'_> {
                     )
                     .with_note(self.design().object(id).loc, "declared here"),
                 );
-                return StmtKind::Disable { name, target: None };
+                return self.builder.add_stmt(Stmt {
+                    kind: StmtKind::Disable { name, target: None },
+                    loc,
+                });
             }
             Some(super::LexicalDeclaration::NonValue(_)) | None => None,
         };
@@ -923,7 +943,10 @@ impl Elaborator<'_> {
                 "a disable of a block or a task that does not enclose it",
             );
         }
-        StmtKind::Disable { name, target }
+        self.builder.add_stmt(Stmt {
+            kind: StmtKind::Disable { name, target },
+            loc,
+        })
     }
 
     /// An event trigger, `-> event` (IEEE 1364-2005 §9.7.2) or `->> event`
@@ -1117,7 +1140,9 @@ impl Elaborator<'_> {
     /// A subroutine called as a statement (IEEE 1364-2005 §10.2.2;
     /// IEEE 1800 A.6.9): a system task by name, or the task or the
     /// function of the design a name declares, with or without its
-    /// parentheses when it takes no arguments, `nop;`.
+    /// parentheses when it takes no arguments, `nop;`. A call through a
+    /// hierarchy, `u.t(1, r);` or `u.t;`, is held until its path names the
+    /// task or the function it calls, as a call in an expression is.
     fn task(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let loc = self.loc(node);
         let statement = ast::TaskEnable::from_syntax(node.clone());
@@ -1133,7 +1158,9 @@ impl Elaborator<'_> {
                             .map(|path| path.segments().collect::<Vec<String>>().join("."))
                             .unwrap_or_default();
                         if through_scope(&name) {
-                            return self.scoped_call(loc, &name);
+                            return StmtKind::Call {
+                                call: self.call_statement(ctx, call.syntax()),
+                            };
                         }
                         self.user_call(ctx, &name, call.args(), loc, true, verilog_2005)
                     }
@@ -1149,7 +1176,12 @@ impl Elaborator<'_> {
                 .filter(|name| !name.is_empty())
                 .as_deref()
             {
-                Some(name) if through_scope(name) => return self.scoped_call(loc, name),
+                Some(name) if through_scope(name) => {
+                    let path = node.descendant(PATH_EXPR).expect("the path of the name");
+                    return StmtKind::Call {
+                        call: self.scoped_call(ctx, &path, name, loc, verilog_2005),
+                    };
+                }
                 Some(name) if name.starts_with('$') => self.builder.add_expr(Expr {
                     kind: ExprKind::Call {
                         callee: Callee::System(name.trim_start_matches('$').to_owned()),
@@ -1171,14 +1203,27 @@ impl Elaborator<'_> {
         StmtKind::Call { call }
     }
 
-    /// A call statement through a scope or a hierarchy, `u.t`, is not read.
-    fn scoped_call(&mut self, loc: Loc, path: &str) -> StmtKind {
-        self.unsupported(
-            Section::TasksFunctions,
-            loc,
-            &format!("a call of a task or a function through a scope or a hierarchy, `{path}`"),
-        );
-        StmtKind::Unsupported
+    /// A call statement written without its parentheses whose name reaches
+    /// through a scope or the hierarchy, `u.t;`. One through `$unit` or a
+    /// `::` scope is not read; one through a hierarchy is held as a call in
+    /// an expression is.
+    fn scoped_call(
+        &mut self,
+        ctx: Ctx,
+        path: &SyntaxNode,
+        name: &str,
+        loc: Loc,
+        verilog_2005: bool,
+    ) -> ExprId {
+        if name.starts_with("$unit") || name.contains("::") {
+            self.unsupported(
+                Section::TasksFunctions,
+                loc,
+                &format!("a call of a task or a function through a scope, `{name}`"),
+            );
+            return self.unread_expr(loc);
+        }
+        self.call_through_hierarchy(ctx, path, None, loc, true, verilog_2005)
     }
 
     // ---- parts of statements --------------------------------------------

@@ -218,7 +218,11 @@ pub enum StmtKind {
         cond: ExprId,
         body: Option<StmtId>,
     },
-    /// `disable name;`: the named block, when it is in the same process.
+    /// `disable name;`: the named block, when it is in the same process,
+    /// or the body of the named task. A hierarchical name,
+    /// `disable u.b;`, names the block or the task in the instance its path
+    /// leads to (IEEE 1364-2005 §12.5; IEEE 1800 §9.6.2, §23.6), and the
+    /// target is that block or that body, in that instance alone.
     Disable {
         name: String,
         target: Option<StmtId>,

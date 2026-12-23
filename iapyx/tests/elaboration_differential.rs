@@ -340,7 +340,7 @@ use std::process::Command;
 
 use iapyx::design::{
     Callee, Code, Const, Construct, Design, Dim, Direction, Element, ExprKind, Found, InstanceId,
-    ObjKind, ObjectId, ProcessKind, Section, Severity, StmtKind,
+    ObjKind, ObjectId, ProcessKind, Severity, StmtKind,
 };
 use iapyx::elab::{elaborate, probe, Elaborated, SourceFile};
 use iapyx_syntax::Language;
@@ -23154,11 +23154,8 @@ fn hierarchical_names_the_references_refuse_or_read_apart_are_recorded() {
         ),
         (
             "a task called and a block disabled from `$root`",
-            "module top; task b; endtask leaf u(); initial begin $root.top.b(); disable $root.top.b; end endmodule\n".to_owned(),
-            vec![
-                format!("2:53: a call of a function through a scope or a hierarchy, `$root.top.b` ({}) is not elaborated yet", Section::TasksFunctions.citation()),
-                format!("2:68: a hierarchical reference in a disable ({}) is not elaborated yet", Section::Names.citation()),
-            ],
+            "module top; task b; begin end endtask leaf u(); initial begin : c $root.top.b(); disable $root.top.c; end endmodule\n".to_owned(),
+            Vec::new(),
             Err("syntax error"),
             Ok(()),
         ),
@@ -23691,6 +23688,595 @@ fn a_scope_is_read_where_a_system_task_takes_one_and_refused_where_one_reads_an_
                     "{simulator} {version} reads {name} otherwise than recorded: {printed}"
                 ));
             }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A task and a function called through a hierarchy, and a block and a task
+/// disabled through one, in a program both references run in either
+/// language: the task `t` and the function `f` of `leaf` are called in the
+/// instance `u`, the block `b` and the task `tk` of `u` are disabled, and
+/// what the calls return and what the disables stop is printed.
+const HIERARCHICAL_CALLS: &str = concat!(
+    "module leaf;\n",
+    "  integer c = 0;\n",
+    "  initial begin : b\n",
+    "    forever begin #5; c = c + 1; end\n",
+    "  end\n",
+    "  task tk;\n",
+    "    begin : inner\n",
+    "      forever begin #3; c = c + 100; end\n",
+    "    end\n",
+    "  endtask\n",
+    "  function integer f;\n",
+    "    input a;\n",
+    "    integer a;\n",
+    "    begin f = a * 2; end\n",
+    "  endfunction\n",
+    "  task t;\n",
+    "    input a;\n",
+    "    output y;\n",
+    "    integer a, y;\n",
+    "    begin y = a + 1; end\n",
+    "  endtask\n",
+    "endmodule\n",
+    "module top;\n",
+    "  integer r, q;\n",
+    "  leaf u();\n",
+    "  initial u.tk;\n",
+    "  initial begin\n",
+    "    u.t(3, r);\n",
+    "    #12 disable u.b;\n",
+    "    #10 disable u.tk;\n",
+    "    q = u.f(21);\n",
+    "    #10 $display(\"r=%0d q=%0d c=%0d\", r, q, u.c);\n",
+    "    $finish(0);\n",
+    "  end\n",
+    "endmodule\n",
+);
+
+/// The same with the forms of IEEE 1800: an element of an instance array,
+/// named actuals, a function declared `void`, and a call and a `disable`
+/// from `$root`. Icarus Verilog 13.0 has no `$root`.
+const HIERARCHICAL_CALLS_SV: &str = concat!(
+    "module leaf;\n",
+    "  integer c = 0, n = 0;\n",
+    "  initial begin : b\n",
+    "    forever begin #5; c = c + 1; end\n",
+    "  end\n",
+    "  task tk; begin : inner forever begin #3; c = c + 100; end end endtask\n",
+    "  function automatic integer f(input integer a); f = a * 2; endfunction\n",
+    "  function void v(); n = n + 1; endfunction\n",
+    "  task t(input integer a, output integer y); y = a + 1; endtask\n",
+    "endmodule\n",
+    "module top;\n",
+    "  integer r, q;\n",
+    "  leaf u(), a[1:0]();\n",
+    "  initial u.tk;\n",
+    "  initial begin\n",
+    "    u.t(3, r);\n",
+    "    a[1].t(.y(q), .a(20));\n",
+    "    u.v();\n",
+    "    $root.top.u.v();\n",
+    "    #12 disable u.b;\n",
+    "    #10 disable u.tk;\n",
+    "    disable $root.top.u.tk;\n",
+    "    q = q + u.f(1);\n",
+    "    #10 $display(\"r=%0d q=%0d c=%0d n=%0d\", r, q, u.c, u.n);\n",
+    "    $finish(0);\n",
+    "  end\n",
+    "endmodule\n",
+);
+
+/// The statements of each procedural process of an instance, in source
+/// order, each before the statements it holds.
+fn statements_of(found: &Elaborated, path: &str) -> Vec<iapyx::design::StmtId> {
+    let design = &found.design;
+    let instance = match design.find(path) {
+        Some(Found::Instance(instance)) => instance,
+        other => panic!("`{path}` is {other:?}, not an instance"),
+    };
+    let mut stack: Vec<_> = design
+        .processes_of(instance)
+        .filter_map(|process| match &design.process(process).kind {
+            ProcessKind::Procedural { body, .. } => Some(*body),
+            _ => None,
+        })
+        .collect();
+    stack.reverse();
+    let mut statements = Vec::new();
+    while let Some(statement) = stack.pop() {
+        statements.push(statement);
+        let mut children = design.stmt(statement).children();
+        children.reverse();
+        stack.extend(children);
+    }
+    statements
+}
+
+/// The calls of a task or a function among the statements, in source order:
+/// the call as the design writes it, the path of the subroutine it names,
+/// and the text of each actual.
+fn calls_through(found: &Elaborated, path: &str) -> Vec<(String, String, Vec<String>)> {
+    let design = &found.design;
+    let mut calls = Vec::new();
+    for statement in statements_of(found, path) {
+        for expr in design.stmt(statement).exprs() {
+            let mut stack = vec![expr];
+            while let Some(id) = stack.pop() {
+                match &design.expr(id).kind {
+                    ExprKind::Call {
+                        callee: Callee::Function(callee),
+                        args,
+                    } => calls.push((
+                        design.expr_text(id),
+                        design.scope_path(design.subroutine(*callee).own),
+                        args.iter().map(|arg| design.expr_text(*arg)).collect(),
+                    )),
+                    _ => stack.extend(design.expr(id).operands().into_iter().rev()),
+                }
+            }
+        }
+    }
+    calls
+}
+
+/// Where the target of each `disable` among the statements is: the path of
+/// the task whose body it is, or the instance of the process that holds the
+/// block, and the block as the design writes it.
+fn disables_through(found: &Elaborated, path: &str) -> Vec<(String, String)> {
+    let design = &found.design;
+    statements_of(found, path)
+        .into_iter()
+        .filter_map(|statement| match &design.stmt(statement).kind {
+            StmtKind::Disable { name, target } => Some((name.clone(), *target)),
+            _ => None,
+        })
+        .map(|(name, target)| {
+            let target = target.expect("a `disable` the design reads has its target");
+            let task = design
+                .subroutines()
+                .iter()
+                .find(|subroutine| subroutine.body == Some(target));
+            let where_ = match task {
+                Some(task) => design.scope_path(task.own),
+                None => {
+                    let holder = (0..design.processes().len() as u32)
+                        .map(iapyx::design::ProcessId::from)
+                        .find(|process| {
+                            let ProcessKind::Procedural { body, .. } =
+                                design.process(*process).kind
+                            else {
+                                return false;
+                            };
+                            let mut stack = vec![body];
+                            while let Some(id) = stack.pop() {
+                                if id == target {
+                                    return true;
+                                }
+                                stack.extend(design.stmt(id).children());
+                            }
+                            false
+                        })
+                        .map(|process| design.instance_path(design.process(process).instance))
+                        .unwrap_or_else(|| {
+                            panic!("`disable {name};` names a statement in no process")
+                        });
+                    format!("{holder} {}", design.stmt_text(target))
+                }
+            };
+            (name, where_)
+        })
+        .collect()
+}
+
+/// The tasks and functions an instance declares, by path, and whether the
+/// design holds the body of each.
+fn held_bodies(found: &Elaborated, path: &str) -> Vec<(String, bool)> {
+    let design = &found.design;
+    let Some(Found::Instance(instance)) = design.find(path) else {
+        panic!("`{path}` is no instance")
+    };
+    design
+        .subroutines()
+        .iter()
+        .filter(|subroutine| subroutine.instance == instance)
+        .map(|subroutine| (design.scope_path(subroutine.own), subroutine.body.is_some()))
+        .collect()
+}
+
+/// A call through a hierarchy names the task or the function of the
+/// instance its path leads to and a `disable` through one ends the block or
+/// the task of it (IEEE 1364-2005 §10.2.2, §12.5; IEEE 1800-2017 §9.6.2,
+/// §13.5, §23.6): Icarus Verilog 13.0 and Verilator 5.054 run the program
+/// alike in Verilog-2005 and in SystemVerilog, the calls giving what the
+/// callees return and the disables stopping what they name, and elaboration
+/// holds each call with its callee in that instance and each `disable` with
+/// its target in it.
+#[test]
+fn calls_and_disables_through_a_hierarchy_run_as_the_references_run_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "hierarchical-calls");
+    let loop_ = "forever begin #5; c = c + 1; end";
+    for (index, language) in [Language::Verilog2005, Language::SystemVerilog]
+        .into_iter()
+        .enumerate()
+    {
+        let parsed = language.parse(HIERARCHICAL_CALLS);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+        let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        assert_eq!(
+            calls_through(&found, "top"),
+            [
+                ("u.tk()".to_owned(), "top.u.tk".to_owned(), vec![]),
+                (
+                    "u.t(3, r)".to_owned(),
+                    "top.u.t".to_owned(),
+                    vec!["3".to_owned(), "r".to_owned()]
+                ),
+                (
+                    "u.f(21)".to_owned(),
+                    "top.u.f".to_owned(),
+                    vec!["21".to_owned()]
+                ),
+            ],
+            "{language:?}"
+        );
+        assert_eq!(
+            disables_through(&found, "top"),
+            [
+                ("u.b".to_owned(), format!("top.u begin : b {loop_} end")),
+                ("u.tk".to_owned(), "top.u.tk".to_owned()),
+            ],
+            "{language:?}"
+        );
+        assert_eq!(
+            held_bodies(&found, "top.u"),
+            [
+                ("top.u.tk".to_owned(), true),
+                ("top.u.f".to_owned(), true),
+                ("top.u.t".to_owned(), true),
+            ]
+        );
+        let source = work.path().join(format!("top{index}.v"));
+        fs::write(&source, HIERARCHICAL_CALLS).expect("the source");
+        for (simulator, _, version) in &references {
+            let (icarus, verilator) = match language {
+                Language::Verilog2005 => ("-g2005", "1364-2005"),
+                Language::SystemVerilog => ("-g2012", "1800-2017"),
+            };
+            let ran = if *simulator == "iverilog" {
+                run_iverilog_as(icarus, &source, work.path(), index)
+            } else {
+                run_verilator_as(Some(verilator), &source, work.path(), index)
+            };
+            let ran = ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&ran), ["r=4 q=42 c=702"], "{simulator} {version}");
+        }
+    }
+
+    // The forms of IEEE 1800, which Verilator 5.054 reads; Icarus Verilog
+    // 13.0 has no `$root` and refuses the program.
+    let parsed = Language::SystemVerilog.parse(HIERARCHICAL_CALLS_SV);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(
+        calls_through(&found, "top"),
+        [
+            ("u.tk()".to_owned(), "top.u.tk".to_owned(), vec![]),
+            (
+                "u.t(3, r)".to_owned(),
+                "top.u.t".to_owned(),
+                vec!["3".to_owned(), "r".to_owned()]
+            ),
+            (
+                "a[1].t(20, q)".to_owned(),
+                "top.a[1].t".to_owned(),
+                vec!["20".to_owned(), "q".to_owned()]
+            ),
+            ("u.v()".to_owned(), "top.u.v".to_owned(), vec![]),
+            ("$root.top.u.v()".to_owned(), "top.u.v".to_owned(), vec![]),
+            (
+                "u.f(1)".to_owned(),
+                "top.u.f".to_owned(),
+                vec!["1".to_owned()]
+            ),
+        ]
+    );
+    assert_eq!(
+        disables_through(&found, "top"),
+        [
+            (
+                "u.b".to_owned(),
+                "top.u begin : b forever begin #5; c = c + 1; end end".to_owned()
+            ),
+            ("u.tk".to_owned(), "top.u.tk".to_owned()),
+            ("$root.top.u.tk".to_owned(), "top.u.tk".to_owned()),
+        ]
+    );
+    assert_eq!(
+        held_bodies(&found, "top.a[1]"),
+        [
+            ("top.a[1].tk".to_owned(), false),
+            ("top.a[1].f".to_owned(), false),
+            ("top.a[1].v".to_owned(), false),
+            ("top.a[1].t".to_owned(), true),
+        ]
+    );
+    let source = work.path().join("top2.sv");
+    fs::write(&source, HIERARCHICAL_CALLS_SV).expect("the source");
+    let (_, _, version) = references
+        .iter()
+        .find(|(simulator, _, _)| *simulator == "verilator")
+        .expect("Verilator on PATH");
+    let ran = run_verilator_as(Some("1800-2017"), &source, work.path(), 2)
+        .unwrap_or_else(|error| panic!("verilator {version}: {error}"));
+    assert_eq!(lines(&ran), ["r=4 q=23 c=702 n=2"], "verilator {version}");
+    if let Some((simulator, _, version)) = references
+        .iter()
+        .find(|(simulator, _, _)| *simulator == "iverilog")
+    {
+        let refused = run_iverilog_as("-g2012", &source, work.path(), 3)
+            .expect_err("Icarus Verilog 13.0 has no `$root`");
+        assert!(
+            refused.contains("syntax error"),
+            "{simulator} {version}: {refused}"
+        );
+    }
+}
+
+/// What a call or a `disable` through a hierarchy names and cannot be
+/// used as: both references refuse each, and elaboration reports it at the
+/// statement (IEEE 1364-2005 §10.2.2, §12.5; IEEE 1800-2017 §9.6.2,
+/// §13.5, A.6.5, A.9.3).
+#[test]
+fn calls_and_disables_through_a_hierarchy_are_refused_as_the_references_refuse_them() {
+    const LEAF: &str = concat!(
+        "module leaf; integer x = 0;\n",
+        "  function integer f; input a; integer a; begin f = a * 2; end endfunction\n",
+        "  task t; input a; output y; integer a, y; begin y = a + 1; end endtask\n",
+        "  initial begin : b forever begin #5; end end\n",
+        "endmodule\n",
+    );
+    let rows: [(&str, &str, &str, &str); 8] = [
+        (
+            "r = u.t(2, r);",
+            "`u.t` is a task and cannot be called in an expression",
+            "No function named `u.t' found",
+            "Cannot call a task/void-function as a function: 't'",
+        ),
+        (
+            "r = u.x(1);",
+            "`u.x` names a variable and cannot be called",
+            "Object x in top.u is not a function",
+            "Found definition of 'u.x' as a VAR but expected a task/function",
+        ),
+        (
+            "u.b();",
+            "`u.b` names a block and cannot be called",
+            "Enable of unknown task ``u.b''",
+            "Found definition of 'u.b' as a BEGIN but expected a task/function",
+        ),
+        (
+            "disable u.f;",
+            "`u.f` names a function and cannot be disabled",
+            "Cannot disable functions",
+            "Node of type FUNCREF 'f' referenced by disable",
+        ),
+        (
+            "disable u.x;",
+            "`u.x` does not name a block or a task for `disable`",
+            "Cannot find scope u.x in top",
+            "Found definition of 'u.x' as a VAR but expected a block/task",
+        ),
+        (
+            "disable u.nope;",
+            "the module `leaf` declares no `nope`",
+            "Cannot find scope u.nope in top",
+            "Can't find definition of 'nope' in dotted block/task: 'u.nope'",
+        ),
+        (
+            "u.t(1);",
+            "the argument `y` of the task `u.t` is not given by the call",
+            "Missing argument 2 of call to task",
+            "Missing argument on non-defaulted argument 'y' in function call to TASK 't'",
+        ),
+        (
+            "u.t(1, 2);",
+            "the actual of an output argument `y` of the task `u.t` shall be an lvalue",
+            "Constant values not allowed in l-value expressions",
+            "Function/task output connected to constant instead of variable: 'y'",
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "hierarchical-calls-refused");
+    let mut failures = Vec::new();
+    for (index, language) in [Language::Verilog2005, Language::SystemVerilog]
+        .into_iter()
+        .enumerate()
+    {
+        for (item, report, icarus, verilator) in rows {
+            let program = format!(
+                "{LEAF}module top; integer r; leaf u();\n  initial begin {item} end\nendmodule\n"
+            );
+            let parsed = language.parse(&program);
+            assert!(parsed.is_ok(), "{item}: {}", parsed.render("top.v"));
+            let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+            let rendered = found.render();
+            if !rendered.contains(report) {
+                failures.push(format!(
+                    "iapyx, read as {language:?}, reads `{item}`: {rendered}"
+                ));
+            }
+            if found.unsupported().next().is_some() {
+                failures.push(format!(
+                    "iapyx, read as {language:?}, reports `{item}` as not elaborated: {rendered}"
+                ));
+            }
+            let path = work.path().join(format!("case{index}.v"));
+            fs::write(&path, &program).expect("the source");
+            for (simulator, _, version) in &references {
+                let wanted = if *simulator == "iverilog" {
+                    icarus
+                } else {
+                    verilator
+                };
+                let flags = reference_flags(simulator, language);
+                let (accepted, printed) = reference_stderr(
+                    simulator,
+                    &flags,
+                    &path,
+                    &work.path().join(format!("case{index}.vvp")),
+                );
+                if accepted || !printed.contains(wanted) {
+                    failures.push(format!(
+                        "{simulator} {version}, read as {language:?}, reads `{item}` otherwise \
+                         than recorded: {printed}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The `disable` statements through a hierarchy the references read apart,
+/// and what elaboration does with each, pinned. A block inside a task and
+/// an element of an instance array are disabled as Icarus Verilog 13.0
+/// reads them; Verilator 5.054 refuses each. A task no call reaches is
+/// disabled by both where elaboration reports the statement as not
+/// elaborated yet. The disagreements are recorded in
+/// `docs/elaboration-coverage.md`.
+#[test]
+fn disables_through_a_hierarchy_the_references_read_apart_are_recorded() {
+    const LEAF: &str = concat!(
+        "module leaf; integer c = 0;\n",
+        "  initial begin : b forever begin #5; c = c + 1; end end\n",
+        "  task tk; integer k; begin : inner forever begin #3; end end endtask\n",
+        "endmodule\n",
+    );
+    type Read = Result<(), &'static str>;
+    // The statement of the process of `top`, what elaboration reports, and
+    // what each reference does.
+    let rows: [(&str, Option<&str>, Read, Read); 3] = [
+        (
+            "disable u.tk.inner;",
+            Some("a disable through what is not elaborated"),
+            Ok(()),
+            Err("Node of type MEMBERSEL 'inner' referenced by disable"),
+        ),
+        (
+            "u.tk(); disable u.tk.inner;",
+            None,
+            Ok(()),
+            Err("Node of type MEMBERSEL 'inner' referenced by disable"),
+        ),
+        (
+            "disable u.tk;",
+            Some("a disable of a task no call reaches through a hierarchy"),
+            Ok(()),
+            Ok(()),
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "hierarchical-disables-apart");
+    let mut failures = Vec::new();
+    let check =
+        |found: &Elaborated, item: &str, report: Option<&str>, failures: &mut Vec<String>| {
+            let rendered = found.render();
+            match report {
+                Some(report) if !rendered.contains(report) => {
+                    failures.push(format!("iapyx reads `{item}`: {rendered}"))
+                }
+                None if !rendered.is_empty() => {
+                    failures.push(format!("iapyx reads `{item}`: {rendered}"))
+                }
+                _ => {}
+            }
+            if report.is_none() {
+                // The block inside the task is the target, in the instance.
+                let [(_, where_)] = &disables_through(found, "top")[..] else {
+                    failures.push(format!(
+                        "iapyx holds one `disable` for `{item}`: {rendered}"
+                    ));
+                    return;
+                };
+                if !where_.starts_with("top.u.tk") {
+                    failures.push(format!("iapyx holds `disable u.tk.inner;` at `{where_}`"));
+                }
+            }
+        };
+    for (index, (item, report, icarus, verilator)) in rows.iter().enumerate() {
+        let program =
+            format!("{LEAF}module top; leaf u();\n  initial begin {item} end\nendmodule\n");
+        let parsed = Language::SystemVerilog.parse(&program);
+        assert!(parsed.is_ok(), "{item}: {}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        check(&found, item, *report, &mut failures);
+        let path = work.path().join(format!("case{index}.sv"));
+        fs::write(&path, &program).expect("the source");
+        for (simulator, _, version) in &references {
+            let expected = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, printed) = reference_stderr(
+                simulator,
+                &flags,
+                &path,
+                &work.path().join(format!("case{index}.vvp")),
+            );
+            let as_recorded = match expected {
+                Ok(()) => accepted,
+                Err(message) => !accepted && printed.contains(message),
+            };
+            if !as_recorded {
+                failures.push(format!(
+                    "{simulator} {version} reads `{item}` otherwise than recorded: {printed}"
+                ));
+            }
+        }
+    }
+    // A block of an element of an instance array: the parser reads no
+    // select in the target of a `disable` (A.9.3 `constant_bit_select`), so
+    // the statement is a syntax error here. Icarus Verilog 13.0 reads it;
+    // Verilator 5.054 refuses it.
+    let program =
+        format!("{LEAF}module top; leaf a[1:0]();\n  initial disable a[1].b;\nendmodule\n");
+    let parsed = Language::SystemVerilog.parse(&program);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    if !found.render().contains("expected `;`, found `[`") {
+        failures.push(format!(
+            "iapyx reads `disable a[1].b;` otherwise than recorded: {}",
+            found.render()
+        ));
+    }
+    let path = work.path().join("array.sv");
+    fs::write(&path, &program).expect("the source");
+    for (simulator, _, version) in &references {
+        let expected = if *simulator == "iverilog" {
+            Ok(())
+        } else {
+            Err("Node of type CELLREF referenced by disable")
+        };
+        let flags = reference_flags(simulator, Language::SystemVerilog);
+        let (accepted, printed) =
+            reference_stderr(simulator, &flags, &path, &work.path().join("array.vvp"));
+        let as_recorded = match expected {
+            Ok(()) => accepted,
+            Err(message) => !accepted && printed.contains(message),
+        };
+        if !as_recorded {
+            failures.push(format!(
+                "{simulator} {version} reads `disable a[1].b;` otherwise than recorded: {printed}"
+            ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
