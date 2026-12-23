@@ -8226,10 +8226,17 @@ fn a_nested_generate_region_is_a_syntax_error_where_the_grammar_has_none() {
         "module top;\n  if (1) begin : g generate wire t = 1; endgenerate initial #1 $display(\"%m %b\", t); end\nendmodule\n",
     )
     .expect("the source");
-    assert_eq!(
-        run_iverilog(&source, work.path(), cases.len()),
-        Ok("top.g 1\n".to_owned())
-    );
+    for (simulator, _path, version) in &references {
+        if *simulator != "iverilog" {
+            continue;
+        }
+        assert_eq!(
+            run_iverilog(&source, work.path(), cases.len()),
+            Ok("top.g 1\n".to_owned()),
+            "{simulator} {version} reads the region otherwise than \
+             docs/elaboration-coverage.md records; make the record again"
+        );
+    }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
