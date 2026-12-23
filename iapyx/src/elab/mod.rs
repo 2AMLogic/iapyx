@@ -16,6 +16,7 @@ mod array;
 pub mod decl;
 pub mod expr;
 pub mod items;
+mod pulse;
 mod specify;
 pub mod stmt;
 pub(crate) mod subroutine;
@@ -1289,6 +1290,7 @@ impl Elaborator<'_> {
                     scope: None,
                     processes: Vec::new(),
                     paths: Vec::new(),
+                    pulse_styles: Vec::new(),
                     timing_checks: Vec::new(),
                     connections,
                     params,
@@ -1466,6 +1468,7 @@ impl Elaborator<'_> {
                 self.elaborate_item(ctx, item.clone(), &mut path_declarations);
             }
         }
+        self.give_pulse_limits(path_declarations);
         for child in children {
             self.lower_scope(hierarchy, child, Some(ctx));
             self.unit = unit;
@@ -1979,7 +1982,7 @@ impl Elaborator<'_> {
             | Item::GenerateConstruct(_)
             | Item::Genvar(_) => {}
             Item::Specify(block) => self.specify_block(ctx, &block, paths),
-            Item::Specparam(decl) => self.specparam_declaration(ctx, &decl),
+            Item::Specparam(decl) => self.specparam_declaration(ctx, &decl, paths),
             Item::Macro(_) => {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
             }
@@ -2055,11 +2058,17 @@ impl Elaborator<'_> {
     /// specparam is declared in the body of a module or in a specify block.
     /// Icarus also accepts one in a program, where we follow Verilator.
     /// The definition reported each already, so the same report here leaves one
-    /// diagnostic. The pulse limits of a `PATHPULSE$` specparam are not read
-    /// yet (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5).
-    fn specparam_declaration(&mut self, ctx: Ctx, decl: &ast::SpecparamDecl) {
+    /// diagnostic (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5). A `PATHPULSE$`
+    /// specparam is one the hierarchy pass leaves out: it gives pulse limits
+    /// to module paths ([`Self::pulse_specparam`]).
+    fn specparam_declaration(
+        &mut self,
+        ctx: Ctx,
+        decl: &ast::SpecparamDecl,
+        paths: &mut specify::PathDeclarations,
+    ) {
         let scope = &self.hierarchy.scopes[ctx.plan_scope];
-        let unread: Vec<(SyntaxNode, bool)> = decl
+        let unread: Vec<ast::SpecparamAssign> = decl
             .assignments()
             .filter(|assign| {
                 !scope
@@ -2067,7 +2076,6 @@ impl Elaborator<'_> {
                     .iter()
                     .any(|specparam| specparam.declared.decl == *assign.syntax())
             })
-            .map(|assign| (assign.syntax().clone(), assign.is_pulse_limit()))
             .collect();
         let in_generate = matches!(scope.kind, plan::ScopeKind::Generate { .. });
         let outside = if in_generate {
@@ -2075,14 +2083,14 @@ impl Elaborator<'_> {
         } else {
             self.specparam_outside_module(ctx)
         };
-        for (assign, pulse) in unread {
-            let loc = self.loc(&assign);
+        for assign in unread {
+            let loc = self.loc(assign.syntax());
             if in_generate {
                 self.specparam_in_generate_block(loc);
             } else if let Some(outside) = outside {
                 self.specparam_in_interface_or_program(loc, outside);
-            } else if pulse {
-                self.unsupported(Section::Specify, loc, "a `PATHPULSE$` specparam");
+            } else if assign.is_pulse_limit() {
+                self.pulse_specparam(ctx, decl, &assign, paths);
             }
         }
     }
@@ -2092,8 +2100,8 @@ impl Elaborator<'_> {
     /// specparam of the body is (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5),
     /// and a path it declares is a module path of the instance
     /// ([`Self::path_declaration`]). A system timing check it holds is one of
-    /// the instance ([`Self::timing_check`]). A pulse style declaration is not
-    /// read yet and is reported where it stands.
+    /// the instance ([`Self::timing_check`]), and so is a pulse style or a
+    /// showcancelled declaration ([`Self::pulse_style_declaration`]).
     /// Inside a generate block, in an interface and in a program the block
     /// is an error of the design, which the definition reported at its
     /// keyword; nothing it holds is reported again.
@@ -2107,13 +2115,10 @@ impl Elaborator<'_> {
             return;
         }
         for item in block.items() {
-            let loc = self.word_loc(item.syntax());
             match item.kind() {
-                ast::SpecifyKind::Specparam(decl) => self.specparam_declaration(ctx, &decl),
+                ast::SpecifyKind::Specparam(decl) => self.specparam_declaration(ctx, &decl, paths),
                 ast::SpecifyKind::Path(decl) => self.path_declaration(ctx, &item, &decl, paths),
-                ast::SpecifyKind::Pulse(_) => {
-                    self.unsupported(Section::Specify, loc, "a pulse style declaration")
-                }
+                ast::SpecifyKind::Pulse(decl) => self.pulse_style_declaration(ctx, &decl, paths),
                 ast::SpecifyKind::Check(check) => self.timing_check(ctx, &check),
                 ast::SpecifyKind::Error(_) => {}
             }

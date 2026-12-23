@@ -3396,6 +3396,287 @@ fn a_call_of_a_builtin_method_is_not_a_name() {
     assert_eq!(target(&design, "a.size"), Target::Builtin);
 }
 
+/// A method built into a string or into an enum value is a member of
+/// neither a class nor an aggregate (IEEE 1800 §6.16, §6.19.5): called on a
+/// class object, on a class whose base classes lack it too, on a packed
+/// struct or on an enum value, it is reported at the method, as a member
+/// the value does not have is. A string has no `strlen` or `puts` method.
+#[test]
+fn builtin_methods_are_reported_on_a_value_whose_members_lack_them() {
+    // The diagnostic is at the method name, and quotes the path.
+    let reported = |program: &str, line: usize, receiver: char, call: &str| {
+        let name = call.split('(').next().unwrap();
+        one_error_at(
+            program,
+            line,
+            call,
+            &[
+                format!("has no member `{name}`"),
+                format!("({receiver}.{name})"),
+            ],
+        );
+    };
+    // A class object, and a class whose base classes lack the method too.
+    let class = "class C; int x; endclass\n";
+    let derived = "class B; int y; endclass\nclass C extends B; int x; endclass\n";
+    for head in [class, derived] {
+        let line = head.lines().count() + 1;
+        for call in [
+            "compare(c)",
+            "len()",
+            "name()",
+            "next()",
+            "size()",
+            "push_back(1)",
+        ] {
+            let program =
+                format!("{head}module top; C c = new; int n; initial n = c.{call}; endmodule\n");
+            reported(&program, line, 'c', call);
+        }
+    }
+    let struct_head = "module top;\n  typedef struct packed { int a; int b; } s_t;\n";
+    for call in ["compare(\"x\")", "len()"] {
+        let program = format!("{struct_head}  s_t v; int n; initial n = v.{call}; endmodule\n");
+        reported(&program, 3, 'v', call);
+    }
+    let enum_head = "module top;\n  typedef enum { red, green } color_t;\n";
+    for call in ["len()", "compare(\"x\")", "size()"] {
+        let program = format!("{enum_head}  color_t c; int n; initial n = c.{call}; endmodule\n");
+        reported(&program, 3, 'c', call);
+    }
+    for call in ["strlen()", "puts(\"x\")"] {
+        let program = format!("module top;\n  string s; initial $display(s.{call}); endmodule\n");
+        reported(&program, 2, 's', call);
+    }
+}
+
+/// The built-ins a receiver does have still resolve: `srandom` on a class
+/// object (§18.13.3), the six enum methods on an enum value with or without
+/// parentheses (§6.19.5), the methods of a string, one that takes an
+/// argument when it is called and one that takes none with or without
+/// parentheses (§6.16), and a string method called on a class whose base
+/// is a type parameter, which lookup does not follow (§8.25).
+#[test]
+fn builtin_methods_a_receiver_does_have_still_resolve() {
+    let design = resolve(
+        "class C; int x; endclass\nmodule top; C c = new; initial c.srandom(1); endmodule\n",
+    );
+    clean(&design);
+    assert_eq!(target(&design, "c.srandom"), Target::Builtin);
+
+    for method in ["first", "last", "next", "prev", "num", "name"] {
+        for suffix in ["", "()"] {
+            let read = format!("c.{method}{suffix}");
+            let program = format!(
+                "module top; typedef enum {{ red, green }} color_t; color_t c; int n; initial n = {read}; endmodule\n"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(
+                target(&design, &format!("c.{method}")),
+                Target::Builtin,
+                "{program}"
+            );
+        }
+    }
+
+    // A method of a string that takes an argument is read as one only when
+    // it is called; one that takes none is read without an argument list.
+    let string = "module top; string s, t; initial $display(READ); endmodule\n";
+    for read in [
+        "s.getc(0)",
+        "s.substr(0, 1)",
+        "s.compare(t)",
+        "s.icompare(t)",
+        "s.len",
+        "s.len()",
+    ] {
+        let program = string.replace("READ", read);
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            target(&design, read.split('(').next().unwrap()),
+            Target::Builtin,
+            "{program}"
+        );
+    }
+    for bare in ["s.getc", "s.substr", "s.compare"] {
+        let program = string.replace("READ", bare);
+        let name = &bare[2..];
+        one_error_at(
+            &program,
+            1,
+            name,
+            &[format!("has no member `{name}`"), format!("({bare})")],
+        );
+    }
+
+    let head = concat!(
+        "class A; int y; function int compare(A other); return 0; endfunction endclass\n",
+        "class D #(type T = A) extends T; endclass\n",
+    );
+    for (derived, class) in [("", "D"), ("class E extends D; endclass\n", "E")] {
+        let program = format!(
+            "{head}{derived}module top; {class} d = new; A a; initial $display(d.compare(a)); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, "d.compare"), Target::Builtin, "{program}");
+    }
+}
+
+#[test]
+fn unread_base_keeps_inherited_strlen_and_puts_calls() {
+    let design = resolve(concat!(
+        "class A;\n",
+        "  function int strlen(); return 1; endfunction\n",
+        "  function void puts(string s); endfunction\n",
+        "endclass\n",
+        "class D #(type T = A) extends T; endclass\n",
+        "module top; D d = new; initial begin $display(d.strlen()); d.puts(\"x\"); end endmodule\n",
+    ));
+    clean(&design);
+}
+
+/// No built-in type has a `strlen` or a `puts` method, but a class can
+/// declare one, so a call of either is reported only on a value known to be
+/// of a built-in type. The type is not known when `type(v)` writes it (IEEE
+/// 1800 §6.23), when it is a type parameter another specialization can give
+/// a class, and when none is written (§11.12, §16.8, §17.2).
+#[test]
+fn strlen_and_puts_calls_resolve_on_a_value_whose_type_is_not_known() {
+    let class = "class C; function int strlen(); return 1; endfunction function int puts(); return 1; endfunction endclass\n";
+    for program in [
+        "module top; C v; type(v) x; initial $display(x.CALL); endmodule\n",
+        "module top; C v; typedef type(v) T; T x; initial $display(x.CALL); endmodule\n",
+        "module top; C v; localparam type T = type(v); T x; initial $display(x.CALL); endmodule\n",
+        "module top; C v; type(v) x[2]; initial $display(x[0].CALL); endmodule\n",
+        "module top; C v; typedef struct { type(v) x; } s_t; s_t s; initial $display(s.x.CALL); endmodule\n",
+        "module top; C v; function type(v) f(); return v; endfunction initial $display(f().CALL); endmodule\n",
+        "module top; C v; typedef type(v) T; initial $display(T'(v).CALL); endmodule\n",
+        // An argument that writes no type has the type of the one before it.
+        "module top; C v; function int f(type(v) a, b); return b.CALL; endfunction endmodule\n",
+        "class W #(type T = int); T x; endclass\nmodule top; C v; W#(type(v)) w; initial $display(w.x.CALL); endmodule\n",
+        "module m #(type T = int) (); T x; initial $display(x.CALL); endmodule\nmodule top; C v; m #(type(v)) u(); endmodule\n",
+        "interface I #(type T = string) (); T x; endinterface\nmodule top; I #(C) i(); virtual I #(C) v; initial $display(v.x.CALL); endmodule\n",
+        "module top; C v; let f(a) = a.CALL; initial $display(f(v)); endmodule\n",
+        "module top; C v; property p(a); a.CALL == 1; endproperty endmodule\n",
+        "checker k(a); initial $display(a.CALL); endchecker\nmodule top; C v; k u(v); endmodule\n",
+        // The index variable has the type of the key.
+        "module top; int m[C]; initial foreach (m[k]) $display(k.CALL); endmodule\n",
+        "module top; C v; int m[type(v)]; int r[$]; initial r = m.find_index(x) with (x.index.CALL == 1); endmodule\n",
+    ] {
+        for call in ["strlen()", "puts()"] {
+            let program = format!("{class}{}", program.replace("CALL", call));
+            let design = resolve(&program);
+            assert!(!design.has_errors(), "{program}{}", design.render());
+        }
+    }
+}
+
+/// `strlen` and `puts` are reported on a string however its type is
+/// written: by the keyword, by a name of the type, or by the entry before it
+/// in a list (IEEE 1800 §6.18, §6.20.4, §13.3).
+#[test]
+fn strlen_and_puts_calls_are_reported_on_a_string_however_it_is_declared() {
+    for program in [
+        "module top; string a, x; initial $display(x.CALL); endmodule\n",
+        "module top; typedef string S; typedef S T; T x; initial $display(x.CALL); endmodule\n",
+        "module top; localparam type T = string; T x; initial $display(x.CALL); endmodule\n",
+        "module top; string x[2]; initial $display(x[0].CALL); endmodule\n",
+        "module top; typedef struct { string x; } s_t; s_t s; initial $display(s.x.CALL); endmodule\n",
+        "module top; function string f(); return \"\"; endfunction initial $display(f().CALL); endmodule\n",
+        "module top; initial $display(string'(\"a\").CALL); endmodule\n",
+        "module top; function int f(string a, x); return x.CALL; endfunction endmodule\n",
+        "module top(input string a, x); initial $display(x.CALL); endmodule\n",
+        "module top #(parameter string a = \"a\", x = \"b\"); initial $display(x.CALL); endmodule\n",
+        "class W #(type T = int); T x; endclass module top; W#(string) w; initial $display(w.x.CALL); endmodule\n",
+        "module top; string q[$]; int r[$]; initial r = q.find_index with (item.CALL == 1); endmodule\n",
+    ] {
+        for call in ["strlen()", "puts()"] {
+            let program = program.replace("CALL", call);
+            let name = &call[..call.len() - 2];
+            one_error_at(&program, 1, call, &[format!("has no member `{name}`")]);
+        }
+    }
+}
+
+/// A class whose base is bound to no class has members lookup does not
+/// know, so a call of a built-in method name on it, or on a class derived
+/// from it, adds no diagnostic to the one the `extends` clause has (IEEE
+/// 1800 §8.25). The base names a type parameter of a scope around the class,
+/// directly or through a typedef or a package, a type a type parameter of
+/// the header holds, or nothing.
+#[test]
+fn a_base_bound_to_no_class_adds_no_error_for_a_builtin_method_call() {
+    let methods = ["len", "strlen", "puts", "compare", "next", "size", "find"];
+    let declared: String = methods
+        .iter()
+        .map(|name| format!("function int {name}(); return 1; endfunction "))
+        .collect();
+    for (program, expected) in [
+        (
+            "module top #(parameter type T = C); class D extends T; endclass D d; initial $display(d.CALL()); endmodule\n",
+            "`T` is not a class and cannot be extended",
+        ),
+        (
+            "module top #(parameter type T = C); class D extends T; endclass class E extends D; endclass E d; initial $display(d.CALL()); endmodule\n",
+            "`T` is not a class and cannot be extended",
+        ),
+        (
+            "package p; parameter type T = C; endpackage module top; class D extends p::T; endclass D d; initial $display(d.CALL()); endmodule\n",
+            "`p::T` is not a class and cannot be extended",
+        ),
+        (
+            "class G #(type T = C); class D extends T; endclass D d; function int f(); return d.CALL(); endfunction endclass\n",
+            "`T` is not a class and cannot be extended",
+        ),
+        (
+            "class G #(type T = C); typedef T U; class D extends U; endclass D d; function int f(); return d.CALL(); endfunction endclass\n",
+            "`U` is not a class and cannot be extended",
+        ),
+        (
+            "class D extends Missing; endclass module top; D d; initial $display(d.CALL()); endmodule\n",
+            "`Missing`",
+        ),
+        (
+            "class G; typedef C U; endclass class D #(type T = G) extends T::U; endclass module top; D d; initial $display(d.CALL()); endmodule\n",
+            "",
+        ),
+    ] {
+        for method in methods {
+            let program = format!(
+                "class C; {declared}endclass\n{}",
+                program.replace("CALL", method)
+            );
+            let design = resolve(&program);
+            if expected.is_empty() {
+                clean(&design);
+            } else {
+                one_error(&design, &[expected]);
+            }
+        }
+    }
+    // The bases of this class are all read, so the call is reported.
+    one_error_at(
+        "class B; endclass class D extends B; endclass module top; D d; initial $display(d.len()); endmodule\n",
+        1,
+        "len()",
+        &["has no member `len`".to_owned()],
+    );
+}
+
+#[test]
+fn unread_base_reports_bare_method_names() {
+    for name in ["len", "size", "sum"] {
+        let program = format!(
+            "class A; int x; endclass\nclass D #(type T = A) extends T; endclass\n\
+             module top; D d = new; initial $display(d.{name}); endmodule\n"
+        );
+        one_error_at(&program, 3, name, &[format!("has no member `{name}`")]);
+    }
+}
+
 #[test]
 fn array_methods_without_parentheses_resolve_on_variables_of_aggregate_arrays() {
     // An array variable whose element type has members reads a parameterless

@@ -54,7 +54,8 @@ pub enum Code {
     /// has dimensions, or a loop variable with the name of its array.
     Loop,
     /// A delay control, an event control, a cycle delay, a `wait` or a
-    /// `wait_order` that is a statement of the body of a function.
+    /// `wait_order` that is a statement of the body of a function, or a
+    /// `fork ... join` or a `fork ... join_any` block of one.
     Timing,
     /// A call that does not match the task or the function it names: a
     /// wrong number of arguments, an argument it does not have, an actual
@@ -78,7 +79,10 @@ pub enum Code {
     /// A module path of a specify block that breaks a rule of the
     /// language: an end that is not a port of the right direction, a
     /// parallel connection of ends of different sizes, a delay that is no
-    /// constant, or a number of delays the language gives no meaning.
+    /// constant, or a number of delays the language gives no meaning. The
+    /// pulse limits and the pulse styles of the paths too: a `PATHPULSE$`
+    /// specparam that names no path, an error limit below the reject limit,
+    /// or a pulse style declared after a path to its output.
     Path,
     /// A system timing check of a specify block that breaks a rule of the
     /// language: a name that is no timing check, an argument that is

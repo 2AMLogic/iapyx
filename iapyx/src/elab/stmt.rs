@@ -390,6 +390,33 @@ impl Elaborator<'_> {
         );
     }
 
+    /// A `fork ... join` or a `fork ... join_any` block that is a statement
+    /// of the body of a function (IEEE 1800 §13.4): it holds the process
+    /// that called the function until its branches end, as a delay control
+    /// holds it, and it is an error at the block, each nested one included.
+    /// What a `fork ... join_none` block of a function holds is read
+    /// (§13.4.4). Verilator 5.054 refuses the block and Icarus Verilog 13.0
+    /// reads it. The rule was not checked against IEEE 1364-2005: read as
+    /// Verilog-2005 the block is read as it was, as Icarus Verilog reads it.
+    fn refuse_joined_fork(&mut self, block: &SyntaxNode) {
+        if !block.language().is_systemverilog() {
+            return;
+        }
+        if self
+            .refused(self.loc(block))
+            .iter()
+            .any(|refusal| refusal.rule == Rule::JoinedFork)
+        {
+            self.error(
+                Code::Timing,
+                self.loc(block),
+                "a function shall not contain a `fork ... join` or a `fork ... join_any` block \
+                 (IEEE 1800 §13.4)"
+                    .to_owned(),
+            );
+        }
+    }
+
     /// A statement elaboration could not read; the caller reports it.
     pub(crate) fn unread_stmt(&mut self, loc: Loc) -> StmtId {
         self.builder.add_stmt(Stmt {
@@ -453,6 +480,11 @@ impl Elaborator<'_> {
         let loc = self.loc(node);
         let name = label.as_ref().and_then(SyntaxNode::first_token_text);
         let items: Vec<SyntaxNode> = node.child_nodes(BLOCK_ITEM).collect();
+        // A fork-join block that waits for its branches is refused in the
+        // body of a function, read before the block is lowered.
+        if matches!(body, WrittenKind::Par(_)) {
+            self.refuse_joined_fork(node);
+        }
         let mut ctx = ctx;
         let id = self.builder.reserve_stmt();
         if let Some((label, name)) = label.as_ref().zip(name) {
@@ -1209,12 +1241,10 @@ impl Elaborator<'_> {
         }
     }
 
-    /// A delay: one value, or the rise, fall and turn-off values, each
-    /// possibly a `min:typ:max` (Annex A A.2.2.4).
+    /// A delay: one value, or the rise, fall and turn-off values, each an
+    /// expression of any kind or a `min:typ:max` (Annex A A.2.2.3).
     pub(crate) fn delay(&mut self, ctx: Ctx, node: &SyntaxNode) -> Delay {
-        let values: Vec<ExprId> = node
-            .children()
-            .filter(|child| matches!(child.kind(), EXPR | MIN_TYP_MAX))
+        let values: Vec<ExprId> = ast::exprs(node)
             .map(|value| self.lower_expr(ctx, &value))
             .collect();
         if values.is_empty() || values.len() > 3 {

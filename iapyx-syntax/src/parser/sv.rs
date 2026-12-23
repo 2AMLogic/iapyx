@@ -217,11 +217,12 @@ impl<'s> Parser<'s> {
                     || (self.nth(1) == KW_interface && self.nth(2) == KW_class)))
     }
 
-    /// `package name ; { item } endpackage [: name]` (§A.1.1, §26.1).
+    /// `package [lifetime] name ; { item } endpackage [: name]` (§A.1.1, §26.1).
     fn package_decl(&mut self) {
         let mark = self.start(PACKAGE_DECL);
         self.attributes();
         self.bump();
+        self.opt_lifetime();
         self.name();
         self.expect(SEMI);
         self.opt_timeunit_decls();
@@ -243,7 +244,7 @@ impl<'s> Parser<'s> {
     }
 
     /// `[lifetime]`: `automatic` or `static` after a module, interface,
-    /// program or function keyword (§A.1.3, §13.4.1).
+    /// program, package or function keyword (§A.1.3, §13.4.1).
     pub(super) fn opt_lifetime(&mut self) {
         if self.kind().is_lifetime() {
             self.bump();
