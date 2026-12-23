@@ -16632,6 +16632,140 @@ fn an_inactive_reference_and_an_uninstantiated_module_have_no_lookup_sites() {
 }
 
 #[test]
+fn a_name_through_a_local_instance_in_an_inactive_block_is_read_in_no_instance() {
+    for source in [
+        "module leaf; int y = 5; endmodule
+         module top; leaf foo(); if (0) begin : g int w = foo.y; end endmodule",
+        "module leaf; int y = 5; endmodule
+         module top; if (0) begin : g leaf foo(); int w = foo.y; end endmodule",
+        "module leaf; int y = 5; endmodule
+         module top; for (genvar i = 0; i < 0; i++) begin : g leaf foo(); int w = foo.y; end endmodule",
+        "module leaf; int y = 5; endmodule
+         module mid #(int P = 0); if (P) begin : g leaf foo(); assign foo.y = 1; end endmodule
+         module top; mid m(); endmodule",
+    ] {
+        let design = resolve(source);
+        clean(&design);
+        let found = reference(&design, "foo.y");
+        assert!(found.sites.is_empty(), "foo.y");
+        assert_eq!(found.instance, None, "foo.y");
+        assert_eq!(found.target, None, "foo.y");
+    }
+}
+
+#[test]
+fn the_same_name_is_read_in_each_instance_whose_block_is_elaborated() {
+    let design = resolve(
+        "module leaf; int y = 5; endmodule
+         module top; if (1) begin : g leaf foo(); int w = foo.y; end endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "foo.y"), Target::Symbol(_)));
+    assert_eq!(
+        reference(&design, "foo.y").instance,
+        Some(instance_at(&design, "top.foo"))
+    );
+    assert_eq!(
+        design
+            .scope(design.instance(instance_at(&design, "top.foo")).scope)
+            .name
+            .as_deref(),
+        Some("g")
+    );
+    let design = resolve(
+        "module leaf; int y = 5; endmodule
+         module mid #(int P = 0); if (P) begin : g leaf foo(); int w = foo.y; end endmodule
+         module top; mid #(1) a(); mid #(0) b(); endmodule",
+    );
+    clean(&design);
+    let found = reference(&design, "foo.y");
+    assert!(found.sites.is_empty());
+    assert_eq!(found.instance, Some(instance_at(&design, "top.a.foo")));
+    assert!(found.target.is_some());
+}
+
+#[test]
+fn an_element_instantiated_only_in_an_inactive_block_reads_its_names_in_no_instance() {
+    for (source, path) in [
+        (
+            "module leaf; int y = 5; endmodule
+             module child; leaf foo(); int w = foo.y; endmodule
+             module top; if (0) begin : g child c(); end endmodule",
+            "foo.y",
+        ),
+        (
+            "module leaf; int y = 5; endmodule
+             module top; leaf foo[2](); if (0) begin : g int w = foo[0].y; end endmodule",
+            "foo[0].y",
+        ),
+        (
+            "interface bus; int y = 5; endinterface
+             module top; bus b(); if (0) begin : g int w = b.y; end endmodule",
+            "b.y",
+        ),
+    ] {
+        let design = resolve(source);
+        clean(&design);
+        let found = reference(&design, path);
+        assert!(found.sites.is_empty(), "{path}");
+        assert_eq!(found.instance, None, "{path}");
+        assert_eq!(found.target, None, "{path}");
+    }
+    // The same child under a block that is elaborated is read there.
+    let design = resolve(
+        "module leaf; int y = 5; endmodule
+         module child; leaf foo(); int w = foo.y; endmodule
+         module top; if (0) begin : g child c(); end else begin : h child d(); end endmodule",
+    );
+    clean(&design);
+    let found = reference(&design, "foo.y");
+    assert_eq!(found.instance, Some(instance_at(&design, "top.d.foo")));
+    assert!(found.target.is_some());
+}
+
+#[test]
+fn a_member_through_an_instance_in_an_inactive_block_is_not_checked() {
+    for source in [
+        "module leaf; int y = 5; endmodule
+         module top; if (0) begin : g leaf foo(); int w = foo.nosuch; end endmodule",
+        "module leaf; int y = 5; endmodule
+         module top; leaf foo(); if (0) begin : g int w = foo.nosuch; end endmodule",
+        "module leaf; int y = 5; endmodule
+         module mid; int w = foo.nosuch; endmodule
+         module top; leaf foo(); if (0) begin : g mid m(); end endmodule",
+    ] {
+        let design = resolve(source);
+        clean(&design);
+        assert_eq!(reference(&design, "foo.nosuch").target, None);
+    }
+    one_error(
+        &resolve(
+            "module leaf; int y = 5; endmodule
+             module top; if (1) begin : g leaf foo(); int w = foo.nosuch; end endmodule",
+        ),
+        &["`nosuch` is not declared in `foo` (foo.nosuch)"],
+    );
+    // The member of a named block is read where the block is declared.
+    one_error(
+        &resolve(
+            "module top; if (0) begin : g begin : h int y; end int w = h.nosuch; end endmodule",
+        ),
+        &["`nosuch` is not declared in generate block `h` (h.nosuch)"],
+    );
+}
+
+#[test]
+fn a_select_of_a_name_through_an_instance_in_an_inactive_block_is_read_where_it_is_written() {
+    one_error(
+        &resolve(
+            "module leaf; int y = 5; endmodule
+             module top; leaf foo[2](); if (0) begin : g int w = foo[nope].y; end endmodule",
+        ),
+        &["`nope` is not declared"],
+    );
+}
+
+#[test]
 fn a_declared_interface_instance_uses_its_active_generate_scopes() {
     let design = resolve(concat!(
         "interface bus; localparam OFF=0; if (OFF) begin : dead wire z=missing.q; end endinterface ",
