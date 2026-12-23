@@ -16,9 +16,11 @@
 //! what else is visible, and is reported when nothing is. A hierarchical
 //! name is resolved in two
 //! halves (§23.6–§23.8): its first name is searched in the scopes that
-//! enclose the reference, instance by instance up to `$root`; each name
-//! after it is searched in the scope the name before it denotes, a module
-//! instance, an interface, a generate block or a named block.
+//! enclose the reference, instance by instance up to `$root`, and the
+//! search goes on past a scope that has the name without the rest of the
+//! path; each name after it is searched in the scope the name before it
+//! denotes, a module instance, an interface, a generate block or a named
+//! block.
 //!
 //! Nothing here fails: a name that cannot be resolved is a diagnostic with
 //! its file, line and column, and the design is returned with the rest of
