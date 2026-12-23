@@ -4188,9 +4188,11 @@ impl<'s> Parser<'s> {
     /// or a task by (§A.6.5, A.9.3): `[ $root . ] { identifier
     /// constant_bit_select . } identifier` in IEEE 1800, the same without
     /// `$root` in Verilog-2005. A select stands after a name only where a
-    /// `.` follows it; `$unit ::` opens none of these. A select after the
-    /// last name is read into the tree and reported, so the name is not
-    /// taken for the block it would name without the select.
+    /// `.` follows it, and names one element there: a part-select is
+    /// reported at its `[` and kept in the tree. `$unit ::` opens none of
+    /// these names. A select after the last name is read into the tree and
+    /// reported, so the name is not taken for the block it would name
+    /// without the select.
     fn hier_name(&mut self) {
         let mark = self.start(PATH_EXPR);
         if self.at_root_path() {
@@ -4208,8 +4210,14 @@ impl<'s> Parser<'s> {
             }
             self.complete(part);
             let select = self.at(LBRACKET).then(|| self.range());
+            let mut part_select = None;
             while self.at(LBRACKET) {
+                let bracket = self.range();
+                let start = self.events.len();
                 self.select();
+                if part_select.is_none() && self.is_part_select(start) {
+                    part_select = Some(bracket);
+                }
             }
             if !self.eat(DOT) {
                 if let Some(select) = select {
@@ -4220,8 +4228,35 @@ impl<'s> Parser<'s> {
                 }
                 break;
             }
+            if let Some(bracket) = part_select {
+                self.error_at(
+                    bracket,
+                    "a select before a `.` in the target of a `disable` takes one index, not a \
+                     part-select",
+                );
+            }
         }
         self.complete(mark);
+    }
+
+    /// Whether the select read since `start`, an index in the events, is a
+    /// part-select: it holds the `:`, `+:` or `-:` of a range itself, and
+    /// not inside the expression of its index, as `[c ? 1 : 0]` and
+    /// `[q[1:0]]` do not.
+    fn is_part_select(&self, start: usize) -> bool {
+        let mut depth = 0usize;
+        self.events[start..].iter().any(|event| match event {
+            Event::Start(_) => {
+                depth += 1;
+                false
+            }
+            Event::Finish => {
+                depth = depth.saturating_sub(1);
+                false
+            }
+            Event::Token(COLON | PLUS_COLON | DASH_COLON, _) => depth == 1,
+            Event::Token(..) => false,
+        })
     }
 
     /// `$task(args) ;` (§A.6.1 `system_task_enable`).
