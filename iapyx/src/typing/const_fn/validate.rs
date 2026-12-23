@@ -16,6 +16,10 @@ use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope,
 pub(super) enum BodyError {
     Invalid(TextRange, String),
     VariableRead(TextRange, String),
+    /// A name the function declares twice in one scope, at its later
+    /// declaration. An elaborator that declares the scope itself reports
+    /// the name as well.
+    DeclaredTwice(TextRange, String),
 }
 
 impl From<(TextRange, String)> for BodyError {
@@ -35,8 +39,10 @@ enum Local {
     ForwardType,
     FunctionResult,
     Block(TextRange),
-    /// A formal. Signature typing checks whether a body variable can complete it.
-    Port,
+    /// A formal, with the range of its name: it is entered before the body
+    /// whatever its place in it. Signature typing checks whether a body
+    /// variable can complete it.
+    Port(TextRange),
 }
 
 enum Visit {
@@ -373,7 +379,9 @@ fn referenced_bodies(
         if let Some((reads, path)) = &body {
             if let Some(diagnostics) = reads.probe_diagnostics(path) {
                 if let Some(error) = diagnostics.errors().first() {
-                    return Err(if diagnostics.failed_constant_probe() {
+                    return Err(if diagnostics.is_declared_twice(error) {
+                        BodyError::DeclaredTwice(error.range, error.message.clone())
+                    } else if diagnostics.failed_constant_probe() {
                         BodyError::Invalid(error.range, error.message.clone())
                     } else {
                         BodyError::VariableRead(error.range, error.message.clone())
@@ -496,7 +504,7 @@ fn referenced_bodies(
                 let mut bound = BTreeMap::new();
                 for (position, port) in ports.iter().take(index).enumerate() {
                     let Some(name) = port.name() else { continue };
-                    earlier.push((name.to_owned(), Local::Port));
+                    earlier.push((name.to_owned(), Local::Port(port_name_range(port))));
                     if let Some(Some(ty)) = formals.get(position) {
                         bound.insert(
                             identifier_key(name).to_owned(),
@@ -561,7 +569,7 @@ fn function_body(
         {
             return Err(declared_twice(name, port_name_range(&port)));
         }
-        locals.push((name.to_owned(), Local::Port));
+        locals.push((name.to_owned(), Local::Port(port_name_range(&port))));
     }
     if let Some(name) = function.name() {
         locals.push((name.to_owned(), Local::FunctionResult));
@@ -781,7 +789,7 @@ fn walk(
                             })
                         });
                     if twice {
-                        return Err(BodyError::Invalid(
+                        return Err(BodyError::DeclaredTwice(
                             variable.text_range(),
                             format!(
                                 "`{}` is declared twice in the header of this `foreach`",
@@ -947,7 +955,7 @@ fn local(locals: &[(String, Local)], name: &str) -> Option<Local> {
 
 /// The error of a second declaration of `name` in one scope, at the name.
 pub(super) fn declared_twice(name: &str, at: TextRange) -> BodyError {
-    BodyError::Invalid(
+    BodyError::DeclaredTwice(
         at,
         format!("`{}` is declared twice in this scope", identifier_key(name)),
     )
@@ -992,7 +1000,11 @@ fn refused(refusal: &Refusal, node: &SyntaxNode) -> BodyError {
             name()
         ),
     };
-    BodyError::Invalid(refusal.at, message)
+    if matches!(refusal.rule, Rule::LoopVariableTwice { .. }) {
+        BodyError::DeclaredTwice(refusal.at, message)
+    } else {
+        BodyError::Invalid(refusal.at, message)
+    }
 }
 
 /// Insert a declaration after checking the real names in its lexical scope.
@@ -1007,15 +1019,23 @@ fn declare_local(
         *local != Local::FunctionResult && identifier_key(seen) == identifier_key(&name)
     });
     if let Some((_, previous)) = previous {
+        let port = match previous {
+            Local::Port(range) => Some(*range),
+            _ => None,
+        };
         let completes_port =
-            *previous == Local::Port && matches!(kind, Local::Variable | Local::ConstVariable);
+            port.is_some() && matches!(kind, Local::Variable | Local::ConstVariable);
         let forward_typedef = matches!(
             (previous, kind),
             (Local::ForwardType, Local::ForwardType | Local::Typedef)
                 | (Local::Typedef, Local::ForwardType)
         );
         if !completes_port && !forward_typedef {
-            return Err(declared_twice(&name, at));
+            // An argument is entered before the body whatever its place in
+            // it, so of the two declarations the later in the text is the
+            // error's, as it is for two of the body.
+            let later = port.filter(|range| range.start > at.start).unwrap_or(at);
+            return Err(declared_twice(&name, later));
         }
     }
     locals.push((name, kind));
@@ -1247,7 +1267,7 @@ fn check_path(
     let local = local(locals, name);
     if matches!(
         local,
-        Some(Local::Variable | Local::Port | Local::ConstVariable | Local::FunctionResult)
+        Some(Local::Variable | Local::Port(_) | Local::ConstVariable | Local::FunctionResult)
     ) {
         if let Some((range, message)) = super::value_selections(node, 1).find_map(Result::err) {
             return Err(BodyError::Invalid(range, message.into()));
@@ -1259,7 +1279,7 @@ fn check_path(
             format!("cannot assign to const variable `{name}`")
         } else if !matches!(
             local,
-            Some(Local::Variable | Local::Port | Local::FunctionResult)
+            Some(Local::Variable | Local::Port(_) | Local::FunctionResult)
         ) {
             // A member of a constant or of a variable of the scope is not
             // the function's to assign either; a name the scope does not

@@ -19206,6 +19206,52 @@ fn a_constant_function_reports_a_name_declared_twice_in_one_scope() {
     }
 }
 
+/// An argument of a constant function is entered before its body whatever
+/// its place in it, and a parameter of the body with the name of the
+/// argument is a name declared twice (IEEE 1800-2017 §13.3, §13.4, §6.16):
+/// of the two declarations the later in the text is the error's, the
+/// parameter where the argument is written first and the port where the
+/// parameter is, as elaboration reports it.
+#[test]
+fn a_parameter_and_an_argument_of_one_name_are_reported_at_the_later_one() {
+    for (function, later) in [
+        (
+            "function automatic int f(input int a); parameter a = 4; return a; endfunction",
+            "parameter a",
+        ),
+        (
+            "function automatic int f; input int a; parameter a = 4; return a; endfunction",
+            "parameter a",
+        ),
+        (
+            "function automatic int f; parameter a = 4; input int a; return a; endfunction",
+            "input int a",
+        ),
+        (
+            "function automatic int f; localparam a = 4; input int a; return a; endfunction",
+            "input int a",
+        ),
+    ] {
+        let (_, diagnostics, source) =
+            scope_reporting(&format!("{function} localparam int R = f(1);"));
+        let [error] = diagnostics.errors() else {
+            panic!("{function}: {:?}", diagnostics.messages())
+        };
+        assert_eq!(
+            error.message, "`a` is declared twice in this scope",
+            "{function}"
+        );
+        let (start, end) = (error.range.start.as_usize(), error.range.end.as_usize());
+        assert_eq!(&source[start..end], "a", "{function}");
+        assert_eq!(
+            start,
+            source.find(later).unwrap() + later.len() - 1,
+            "{function}"
+        );
+        assert!(diagnostics.is_declared_twice(error), "{function}");
+    }
+}
+
 /// A label before a statement names a block around it, and a `disable` of
 /// that name ends the statement, whatever its kind: the statement after it
 /// runs next (IEEE 1800-2017 §9.3.5, §9.6.2). A block inside a `begin ...
