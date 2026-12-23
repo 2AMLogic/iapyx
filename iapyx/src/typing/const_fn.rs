@@ -19,6 +19,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
+use crate::body_rules::{self, Rule};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
 use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum, name_range};
 use crate::typing::diagnostics::Diagnostics;
@@ -2311,9 +2312,12 @@ impl Frame<'_> {
         names: &[Option<SyntaxNode>],
         mode: FrameMode,
     ) -> Result<(DataType, Vec<Iterated>), ()> {
-        let receiver_name = array.name().map(identifier_key);
-        for variable in names.iter().flatten() {
-            if Some(identifier_key(variable.text())) == receiver_name {
+        // A loop variable with the name of its array (IEEE 1800 §12.7.3) is
+        // one of the rules of the body that need neither a type nor a
+        // scope, decided once for this reader and for elaboration; the
+        // header reports it before the receiver is read.
+        for (variable, rule) in body_rules::loop_variables(Some(array), names) {
+            if rule == Rule::LoopVariableOfArray {
                 return report(
                     evaluator,
                     variable.text_range(),
