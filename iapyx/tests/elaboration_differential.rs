@@ -10636,13 +10636,13 @@ fn a_select_in_a_port_of_the_header_the_references_refuse_is_refused() {
         (
             "a[7]",
             "a",
-            "index 7 of the port reference `a` is out of range: 3 to 0",
+            "the port `a[7]` of the header is out of range: `a` is declared `3:0`",
             "Index a[7] is out of range.",
         ),
         (
             "u[0:1]",
             "u",
-            "the part select `u[0:1]` of the header is reversed: `u` is declared `3:0`",
+            "the port `u[0:1]` of the header is reversed: `u` is declared `3:0` (IEEE 1800 §11.5.1)",
             "Part select u[0:1] indices reversed.",
         ),
     ];
