@@ -1286,7 +1286,7 @@ impl<'s> Parser<'s> {
 impl<'s> Parser<'s> {
     /// One item of a module body (§A.1.4 `module_item`).
     fn module_item(&mut self) {
-        self.reset_suppress();
+        self.begin_item();
         let mark = self.start(MODULE_ITEM);
         self.attributes();
         self.item_content();
