@@ -19,7 +19,7 @@ use super::value::Value;
 use super::{
     loc, render_path, scope_path, ArrayElement, Code, DefinitionKind, Diagnostic,
     GenerateConstruct, Loc, Origin, Parameter, Scope, ScopeId, ScopeKind, ScopeSegment, Section,
-    Specparam,
+    Specparam, ValueSource,
 };
 use crate::typing::data_type::DataType;
 
@@ -66,6 +66,28 @@ impl ParamState {
             type_calls: Vec::new(),
         }
     }
+
+    /// What gives the parameter of the scope `id` its value, where
+    /// `defparam_scopes` holds the scope each defparam stands in.
+    fn source(&self, id: ScopeId, defparam_scopes: &[Option<ScopeId>]) -> Option<ValueSource> {
+        let (expr, scope, defparam) = match &self.given {
+            Some(Given::Instance {
+                value: GivenValue::Expr(node),
+                scope,
+            }) => (node, *scope, false),
+            Some(Given::Instance { .. }) => return None,
+            Some(Given::Defparam { index, .. }) => {
+                let (expr, _) = self.origin_node.as_ref()?;
+                (expr, (*defparam_scopes.get(*index)?)?, true)
+            }
+            None => (self.declared.default.as_ref()?, id, false),
+        };
+        Some(ValueSource {
+            expr: expr.clone(),
+            scope,
+            defparam,
+        })
+    }
 }
 
 /// A specparam of one scope while the scope is elaborated.
@@ -107,6 +129,8 @@ enum Given {
     /// A `defparam`'s value, and whether the type an untyped parameter takes
     /// from it is two-state, read where the `defparam` is.
     Defparam {
+        /// Its index in [`Builder::defparams`].
+        index: usize,
         value: Value,
         two_state: bool,
     },
@@ -265,12 +289,26 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         ran: HashSet::new(),
     };
     builder.pass(design, roots);
+    // The scope each defparam stands in, once the defparams are applied.
+    let mut defparam_scopes = Vec::new();
     if !builder.defparams.is_empty() {
+        let written_in: Vec<Vec<ScopeSegment>> = builder
+            .defparams
+            .iter()
+            .map(|defparam| builder.scope_key(defparam.scope))
+            .collect();
         builder.resolve_defparams(design);
         builder.diagnostics.clear();
         builder.ran.clear();
         builder.applying = true;
         builder.pass(design, roots);
+        let scopes: BTreeMap<Vec<ScopeSegment>, ScopeId> = (0..builder.scopes.len())
+            .map(|id| (builder.scope_key(id), id))
+            .collect();
+        defparam_scopes = written_in
+            .iter()
+            .map(|key| scopes.get(key).copied())
+            .collect();
         let applied = builder.applied.clone();
         let unapplied: Vec<(SyntaxNode, usize, String)> = builder
             .defparam_values
@@ -298,11 +336,13 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
     design.scopes = builder
         .scopes
         .into_iter()
-        .map(|state| Scope {
+        .enumerate()
+        .map(|(id, state)| Scope {
             params: state
                 .params
                 .into_iter()
                 .map(|param| Parameter {
+                    source: param.source(id, &defparam_scopes),
                     name: param.declared.name.clone(),
                     declared: param.declared.clone(),
                     value: param.resolved.unwrap_or(Value::Error),
@@ -722,7 +762,9 @@ impl Builder {
         // parameter stands. Convert a stored defparam using the type resolved
         // here, since another defparam can change its bounds.
         let value = match given {
-            Some(Given::Defparam { value, two_state }) => {
+            Some(Given::Defparam {
+                value, two_state, ..
+            }) => {
                 let value = param::convert(&mut cx, value, &ty, &decl);
                 Some((value, Some(two_state)))
             }
@@ -1097,6 +1139,7 @@ impl Builder {
                 }
                 self.applied.insert(*index);
                 param.given = Some(Given::Defparam {
+                    index: *index,
                     value: value.clone(),
                     two_state: *two_state,
                 });

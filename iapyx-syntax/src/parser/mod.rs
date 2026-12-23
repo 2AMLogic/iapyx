@@ -1687,9 +1687,9 @@ impl<'s> Parser<'s> {
     }
 
     /// `specparam [range] name = expr {, ...} ;` (§13.2). A name that
-    /// begins `PATHPULSE$` followed by `= ( ... )` is a
-    /// `pulse_control_specparam` (A.2.4): a reject limit and an optional
-    /// error limit.
+    /// begins `PATHPULSE$` followed by `= ( ... )`, with nothing after the
+    /// parentheses, is a `pulse_control_specparam` (A.2.4): a reject limit
+    /// and an optional error limit.
     fn specparam_decl(&mut self) {
         let mark = self.start(SPECPARAM_DECL);
         self.bump();
@@ -1717,14 +1717,44 @@ impl<'s> Parser<'s> {
     }
 
     /// Whether a `pulse_control_specparam` (A.2.4) is assigned here: a
-    /// simple identifier beginning `PATHPULSE$`, then `= (`. Without the
-    /// parenthesis the name is that of an ordinary specparam, which the
-    /// grammar allows, so the value decides.
+    /// simple identifier beginning `PATHPULSE$`, then `= (`, where the
+    /// parentheses hold the limits. Without them the name is that of an
+    /// ordinary specparam, which the grammar allows, so the value decides.
     fn at_pulse_control(&self) -> bool {
         self.at(IDENT)
             && self.text().starts_with("PATHPULSE$")
             && self.nth(1) == EQ
             && self.nth(2) == LPAREN
+            && self.parentheses_hold_pulse_limits()
+    }
+
+    /// Whether the first parentheses ahead are the list of a
+    /// `pulse_control_specparam` rather than an operand of one expression,
+    /// as those of `(3 + 1) * 2` are: they hold a list, or they are the
+    /// whole of the value. Parentheses nothing closes are reported where the
+    /// list ends.
+    fn parentheses_hold_pulse_limits(&self) -> bool {
+        let mut depth = 0usize;
+        let mut ahead = self.tokens[self.raw()..]
+            .iter()
+            .map(|token| token.kind)
+            .filter(|kind| !kind.is_trivia())
+            .skip_while(|&kind| kind != LPAREN);
+        for kind in ahead.by_ref() {
+            match kind {
+                LPAREN | LBRACKET | LBRACE => depth += 1,
+                RPAREN | RBRACKET | RBRACE => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                COMMA if depth == 1 => return true,
+                SEMI | KW_endspecify | KW_endmodule => return true,
+                _ => {}
+            }
+        }
+        matches!(ahead.next(), None | Some(COMMA | SEMI | EOF))
     }
 
     /// `( reject [, error] )`: the limits of a `PATHPULSE$` specparam

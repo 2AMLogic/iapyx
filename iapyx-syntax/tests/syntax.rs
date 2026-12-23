@@ -4839,6 +4839,56 @@ fn a_pathpulse_specparam_takes_a_reject_limit_and_an_error_limit() {
     }
 }
 
+/// Parentheses at the start of the value of a `PATHPULSE$` specparam hold
+/// its limits when they are the whole of it (IEEE 1800-2017 A.2.4), and are
+/// an operand of the one limit when an operator follows them. Icarus Verilog
+/// 13.0 reads `(3 + 1) * 2` under `-gspecify`.
+#[test]
+fn parentheses_that_start_a_pathpulse_value_may_be_an_operand_of_it() {
+    let assigned = |value: &str| {
+        let source = format!(
+            "module m; specify specparam PATHPULSE$ = {value}, s = 1; endspecify endmodule"
+        );
+        let parse = ok(&source);
+        assert_eq!(parse.syntax().text(), source);
+        let decl = parse
+            .syntax()
+            .descendants()
+            .find_map(ast::SpecparamDecl::cast)
+            .unwrap();
+        assert_eq!(decl.assignments().count(), 2, "{source}");
+        decl.assignments().next().unwrap()
+    };
+    for value in [
+        "(3 + 1) * 2",
+        "(1:2:3) + 1",
+        "(1) ? 2 : 3",
+        "(1):(2):(3)",
+        "({1'b1, 1'b0}) + 1",
+        "(f(1, 2)) - 1",
+    ] {
+        let assign = assigned(value);
+        assert_eq!(assign.pulse_control(), None, "{value}");
+        assert_eq!(assign.value().unwrap().text(), value);
+    }
+    for (value, reject, error) in [
+        ("(3 + 1)", "3 + 1", None),
+        ("({1'b1, 1'b0})", "{1'b1, 1'b0}", None),
+        ("((3 + 1) * 2, 9)", "(3 + 1) * 2", Some("9")),
+        ("(1, (3 + 1) * 2)", "1", Some("(3 + 1) * 2")),
+    ] {
+        let limits = assigned(value).pulse_control().expect(value);
+        assert_eq!(limits.reject_limit().unwrap().text(), reject);
+        assert_eq!(
+            limits.error_limit().map(|limit| limit.text().to_string()),
+            error.map(str::to_owned),
+            "{value}"
+        );
+    }
+    let list = "module m; specify specparam PATHPULSE$ = (3, 4) + 7; endspecify endmodule";
+    assert!(!iapyx_syntax::parse(list).is_ok());
+}
+
 #[test]
 fn task_and_function_ports_of_verilog_2005_take_a_type_keyword() {
     // IEEE 1364-2005 A.2.7: `input task_port_type list_of_port_identifiers`,

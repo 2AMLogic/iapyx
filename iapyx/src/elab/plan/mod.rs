@@ -116,6 +116,22 @@ pub struct Parameter {
     pub local: bool,
     pub origin: Origin,
     pub value_loc: Option<crate::design::Loc>,
+    /// What gives the value, for a read under another selection of a
+    /// `min:typ:max` than the typical one `value` is of. `None` for a type
+    /// parameter given a type and for a parameter without a value.
+    pub(super) source: Option<ValueSource>,
+}
+
+/// The expression a parameter takes its value from, and the scope the
+/// expression is read in: the parameter's own for its default, and the one
+/// the instantiation or the `defparam` stands in for an override.
+#[derive(Clone, Debug)]
+pub(super) struct ValueSource {
+    pub(super) expr: iapyx_syntax::SyntaxNode,
+    pub(super) scope: ScopeId,
+    /// A `defparam`, whose value is converted to the type of the parameter
+    /// after it is read.
+    pub(super) defparam: bool,
 }
 
 /// A specparam with its value in one scope (IEEE 1364-2005 §3.12; IEEE 1800

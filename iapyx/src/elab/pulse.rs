@@ -15,11 +15,12 @@ use iapyx_syntax::SyntaxKind::*;
 use super::decl::ConstantSite;
 use super::plan::Value;
 use super::specify::{Bits, End, PathDeclarations, SpecifyConstant, Written};
-use super::{Ctx, Elaborator};
+use super::{Ctx, Elaborator, NonValueName};
 use crate::design::{
     Code, Diagnostic, ExprId, Loc, ObjectId, PathId, PulseLimits, PulseStyle,
     PulseStyleDeclaration, Section, Severity,
 };
+use crate::typing::scope::identifier_key;
 
 /// The source and the destination of a module path.
 type Ends = (ObjectId, ObjectId);
@@ -109,14 +110,22 @@ impl Elaborator<'_> {
         declarations: &mut PathDeclarations,
     ) {
         // A limit that is missing, one too many or not closed is the
-        // parser's to report. One too many ends the list before it.
+        // parser's to report. One too many ends the list before it, and so
+        // does a value that goes on where the parser could not read it.
         let closed = assign.pulse_control().is_none_or(|control| {
             control
                 .syntax()
                 .last_token()
                 .is_some_and(|token| token.kind() == RPAREN)
         });
-        if !closed || self.has_syntax_error(assign.syntax()) {
+        let ended = decl
+            .syntax()
+            .children_with_tokens()
+            .skip_while(|element| element.text_range() != assign.syntax().text_range())
+            .skip(1)
+            .find(|element| !element.is_trivia())
+            .is_some_and(|next| matches!(next.kind(), COMMA | SEMI));
+        if !closed || !ended || self.has_syntax_error(assign.syntax()) {
             return;
         }
         let Some(name) = assign.name() else { return };
@@ -136,13 +145,21 @@ impl Elaborator<'_> {
             );
             return;
         }
-        let first = declarations.pulses.names.get(name).copied().or_else(|| {
-            let object = self.design().lookup(ctx.scope, name)?;
-            Some(self.design().object(object).loc)
-        });
-        if let Some(first) = first {
+        if let Some(&first) = declarations.pulses.names.get(name) {
             self.duplicate_object(name, loc, first);
             return;
+        }
+        // The declaration written first keeps the name.
+        let (earlier, later): (Vec<Loc>, Vec<Loc>) = self
+            .declarations_of_name(ctx, name)
+            .into_iter()
+            .partition(|declared| declared.start < loc.start);
+        if let Some(&first) = earlier.first() {
+            self.duplicate_object(name, loc, first);
+            return;
+        }
+        for declared in later {
+            self.duplicate_object(name, declared, loc);
         }
         declarations.pulses.names.insert(name.to_owned(), loc);
 
@@ -159,6 +176,32 @@ impl Elaborator<'_> {
                 limits,
             });
         }
+    }
+
+    /// Where the module declares a name as anything but a pulse limit, in
+    /// source order: an object, or an instance, a block, a task, a function
+    /// or a genvar, which shares the namespace of the objects (IEEE 1800
+    /// §3.13).
+    fn declarations_of_name(&self, ctx: Ctx, name: &str) -> Vec<Loc> {
+        let object = self
+            .design()
+            .lookup(ctx.scope, name)
+            .map(|object| self.design().object(object).loc);
+        let block = self
+            .non_value_names
+            .get(&ctx.scope)
+            .and_then(|names| names.get(identifier_key(name)))
+            .and_then(|declared| match declared {
+                NonValueName::Block(loc) => Some(*loc),
+                _ => None,
+            });
+        let other = self.hierarchy.scopes[ctx.plan_scope]
+            .other_declaration(name)
+            .map(|declared| self.loc(&declared));
+        let mut found: Vec<Loc> = [object, block, other].into_iter().flatten().collect();
+        found.sort_by_key(|loc| loc.start);
+        found.dedup();
+        found
     }
 
     /// The limits of a `PATHPULSE$` specparam: constant expressions, the

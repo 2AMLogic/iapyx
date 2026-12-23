@@ -441,6 +441,8 @@ impl Scopes<'_, '_> {
             builder.resolve(self.plan, id, index, self.read_at);
             let param = &builder.scopes[id].params[index];
             binding(param.resolved.as_ref()?, &param.ty)
+        } else if let Some(delay) = self.path_delay {
+            delay.parameter(*self, id, index)
         } else {
             self.plan.scopes[id].params[index].binding()
         }

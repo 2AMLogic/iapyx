@@ -4429,18 +4429,20 @@ fn module_paths_are_read_as_clause_30_gives_them_beside_the_references() {
 /// body of the module, before the paths or after them, and the four pulse
 /// style and showcancelled declarations. Elaboration reads the three values
 /// of a `min:typ:max` as a limit (A.2.4), as Verilator does and Icarus
-/// Verilog does not. Verilator and elaboration refuse a `PATHPULSE$` name
-/// declared twice, which Icarus Verilog reads. Icarus Verilog and elaboration
-/// refuse a delay that reads `PATHPULSE$`, and a declaration without an
-/// output, which Verilator reads.
+/// Verilog does not. All three read one limit that starts with parentheses,
+/// `(3 + 1) * 2`, and refuse an operator after a list of two. Verilator and
+/// elaboration refuse a `PATHPULSE$` name declared twice, by another
+/// specparam, a net or a task, which Icarus Verilog reads. Icarus Verilog
+/// and elaboration refuse a delay that reads `PATHPULSE$`, and a declaration
+/// without an output, which Verilator reads.
 ///
 /// Both references read, and elaboration refuses: an error limit below the
-/// reject limit (§30.7); a limit that is no constant (A.2.4); a name that
-/// gives no input and output port (§30.7.1); an output that is an input port
-/// or that nothing declares (A.7.3); and a pulse style or a showcancelled
-/// declaration after a path to its output (§30.7.4.1, §30.7.4.2). A specparam
-/// that names other than the first terminals of a path is ignored by all
-/// three (§30.7.1).
+/// reject limit (§30.7), at one corner of a parameter too; a limit that is
+/// no constant (A.2.4); a name that gives no input and output port (§30.7.1);
+/// an output that is an input port or that nothing declares (A.7.3); and a
+/// pulse style or a showcancelled declaration after a path to its output
+/// (§30.7.4.1, §30.7.4.2). A specparam that names other than the first
+/// terminals of a path is ignored by all three (§30.7.1).
 #[test]
 fn pulse_control_is_read_as_clause_30_7_gives_it_beside_the_references() {
     enum Ours {
@@ -4497,6 +4499,39 @@ fn pulse_control_is_read_as_clause_30_7_gives_it_beside_the_references() {
             Ours::Holds(&["(a => y) = (5) (1:2:3, 4:5:6)"]),
             SYNTAX,
             IGNORED,
+        ),
+        (
+            "(a => y) = 10; specparam PATHPULSE$ = (3 + 1) * 2;",
+            Ours::Holds(&["(a => y) = (10) ((3 + 1) * 2)"]),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 10; specparam PATHPULSE$ = (3, 4) @+ 7;",
+            Ours::Refuses("expected `;`, found `+`"),
+            SYNTAX,
+            (false, "syntax error, unexpected '+', expecting ',' or ';'"),
+        ),
+        (
+            "(a => y) = 5; endspecify parameter P = (1:2:9);\n\
+             specify specparam PATHPULSE$ = (P, @3);",
+            Ours::Refuses("the error limit of `PATHPULSE$` is below its reject limit"),
+            (true, "Choosing typ expression."),
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; specparam PATHPULSE$ = 1;\n\
+             endspecify wire @\\PATHPULSE$ ; specify",
+            Ours::Refuses("`PATHPULSE$` is declared twice in one scope"),
+            SILENT,
+            (false, "Duplicate declaration of signal: 'PATHPULSE$'"),
+        ),
+        (
+            "(a => y) = 5; endspecify task \\PATHPULSE$ ; begin end endtask\n\
+             specify specparam @PATHPULSE$ = 1;",
+            Ours::Refuses("`PATHPULSE$` is declared twice in one scope"),
+            SILENT,
+            (false, "Variable has same name as task: 'PATHPULSE$'"),
         ),
         (
             "(a => y) = 5; specparam PATHPULSE$ = (1, 2); specparam @PATHPULSE$ = 3;",
