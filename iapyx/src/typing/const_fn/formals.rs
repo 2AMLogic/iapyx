@@ -278,12 +278,18 @@ impl<'a> FormalTypes<'a> {
     /// above it (IEEE 1800-2017 §6.5, §13.4, §23.9). Once every argument has
     /// a type the call reads the body again in order, so nothing else has to
     /// be read here.
+    ///
+    /// A completion left waiting by a declaration that is in error for
+    /// another reason, as `reg w [zz-1:0];` leaves `w`, ends the walk with
+    /// that error alone, a circle the waiting declarations show being
+    /// named still.
     fn read_body(
         &mut self,
         evaluator: &mut Evaluator<'_>,
         function: &ast::FunctionDecl,
         declaring: &dyn Resolver,
     ) -> Option<()> {
+        let reported = evaluator.diags.error_count();
         let mut frame = Frame::declarations(evaluator.scope, function);
         let items: Vec<_> = function.items().collect();
         let mut ahead = self.completion_schedule(&items);
@@ -333,7 +339,11 @@ impl<'a> FormalTypes<'a> {
         if !self.unresolved() {
             return Some(());
         }
-        let (name, at) = self.circular(&waiting, function)?;
+        let (name, at) = self.circular(
+            &waiting,
+            function,
+            evaluator.diags.error_count() == reported,
+        )?;
         evaluator.diags.error(
             at,
             format!(
@@ -534,12 +544,17 @@ impl<'a> FormalTypes<'a> {
     /// The name of an argument not complete whose completing declaration
     /// reads, through the declarations of the body that wait on what they
     /// read, the type of that argument again, and where its declaration is
-    /// written. The first one in the order of the arguments, when none reads
-    /// itself.
+    /// written. The first one in the order of the arguments when none reads
+    /// itself and `unreported` holds, the walk of the body having reported
+    /// no error: a circle through the type of a port is not among the
+    /// declarations that wait, and is named so. An argument left incomplete
+    /// by a declaration in error for another reason needs nothing after
+    /// that error.
     fn circular(
         &self,
         waiting: &[Waiting],
         function: &ast::FunctionDecl,
+        unreported: bool,
     ) -> Option<(&'a str, TextRange)> {
         let incomplete: Vec<_> = self
             .formals
@@ -548,10 +563,14 @@ impl<'a> FormalTypes<'a> {
             .filter(|(_, formal)| formal.ty.is_none())
             .filter_map(|(index, formal)| Some((index, formal.port.name()?)))
             .collect();
-        let (index, name) = incomplete
+        let (index, name) = match incomplete
             .iter()
             .find(|(_, name)| self.reads_again(name, name, waiting))
-            .or_else(|| incomplete.first())?;
+        {
+            Some(found) => found,
+            None if unreported => incomplete.first()?,
+            None => return None,
+        };
         let at = self.formals[*index].completion.as_ref().map_or_else(
             || function.syntax().text_range(),
             |(decl, _)| decl.syntax().text_range(),
