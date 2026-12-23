@@ -35,7 +35,8 @@ use crate::typing::methods::{
 };
 use crate::typing::operators::{strings_equal, Operand};
 use crate::typing::scope::{
-    identifier_key, Binding, ConstantName, FunctionReturnTypes, FunctionScope, MapScope, Resolver,
+    identifier_key, Binding, ConstantName, DelayCorner, FunctionReturnTypes, FunctionScope,
+    MapScope, Resolver,
 };
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
@@ -165,6 +166,10 @@ impl Resolver for Locals<'_> {
         }
     }
 
+    fn delay_corner(&self) -> DelayCorner {
+        self.parent.delay_corner()
+    }
+
     fn time_scale(&self) -> TimeScale {
         self.parent.time_scale()
     }
@@ -226,9 +231,19 @@ impl Resolver for Locals<'_> {
 /// declaring scope knows keeps that reading, which
 /// `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`
 /// holds.
+///
+/// An argument is a variable of the function, whatever the call bound to
+/// it. The default of a constant function shall be a constant expression
+/// (§13.4.3), and a variable is no operand of one (§11.2.1), so a call read
+/// for its value gives the default the type of an argument and not its
+/// value (`constant_call`): `$bits(a)` is read, and `a + 1` is refused at
+/// the name. A call read for its type alone, or lowered to run, reads the
+/// default with what it bound.
 struct BoundArguments<'a> {
     parent: &'a dyn Resolver,
     bound: &'a BTreeMap<String, Binding>,
+    /// The call is read for its value, as a constant function call.
+    constant_call: bool,
 }
 
 impl BoundArguments<'_> {
@@ -256,6 +271,7 @@ impl Resolver for BoundArguments<'_> {
         let (name, rest) = path.split_first()?;
         match self.argument(name) {
             Some(_) if !rest.is_empty() => None,
+            Some(binding) if self.constant_call => binding.ty().cloned().map(Binding::variable),
             Some(binding) => Some(binding.clone()),
             None => self.parent.lookup(path),
         }
@@ -270,6 +286,7 @@ impl Resolver for BoundArguments<'_> {
 
     fn constant_name(&self, name: &str) -> ConstantName {
         match self.argument(name) {
+            Some(Binding::Value { .. }) if self.constant_call => ConstantName::Variable,
             Some(Binding::Value { value: None, .. }) => ConstantName::Variable,
             Some(Binding::Value { .. } | Binding::Type(_)) => ConstantName::ConstantOrType,
             Some(Binding::Function(_)) => ConstantName::Other,
@@ -307,6 +324,10 @@ impl Resolver for BoundArguments<'_> {
 
     fn is_net(&self, name: &str) -> bool {
         self.argument(name).is_none() && self.parent.is_net(name)
+    }
+
+    fn delay_corner(&self) -> DelayCorner {
+        self.parent.delay_corner()
     }
 
     fn time_scale(&self) -> TimeScale {
@@ -937,10 +958,13 @@ impl<'a> Evaluator<'a> {
             let supplied_range = supplied.map_or(range, |argument| argument.syntax().text_range());
             // The default of a port is read where the function was declared,
             // above the arguments bound before it, a pattern at its top in
-            // the type of the port (§10.9).
+            // the type of the port (§10.9). A call read for its value is a
+            // constant function call, whose default reads no argument's
+            // value (§13.4.3).
             let default_scope = BoundArguments {
                 parent: declaring_scope,
                 bound: &variables,
+                constant_call: want,
             };
             let read_default = |evaluator: &mut Self, want: bool| -> Option<Evaluated> {
                 let default = port.default_value()?;

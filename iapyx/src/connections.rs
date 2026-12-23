@@ -1,6 +1,6 @@
 //! What each connection of an instantiation reaches in the element it
 //! instantiates (IEEE 1800-2017 §23.3.2), read once for name resolution
-//! and for elaboration: which port a connection reaches, and the four ways
+//! and for elaboration: which port a connection reaches, and the five ways
 //! the connection list of an instantiation is refused, are decided here.
 //! What each layer does with a connection, resolving its actual or lowering
 //! it, stays in the layer.
@@ -28,6 +28,11 @@ pub(crate) enum Refusal {
     Unnamed,
     PastLast,
     Twice,
+    /// A `.*` after the first of its list: "The .* token shall appear at
+    /// most once in a list of port connections" (IEEE 1800-2017 Annex A,
+    /// footnote 29, on `list_of_port_connections` and
+    /// `list_of_checker_port_connections`; §23.3.2.4).
+    WildcardAgain,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +42,8 @@ pub(crate) struct Matched {
     pub mixed: bool,
     /// A repeated written name, including one absent from the header.
     pub repeated_name: bool,
+    /// A `.*` written after another `.*` of the list.
+    pub repeated_wildcard: bool,
 }
 
 impl Matched {
@@ -48,12 +55,14 @@ impl Matched {
             Reached::UnknownName => Some(Refusal::Unnamed),
             Reached::PastLast(_) => Some(Refusal::PastLast),
             _ if self.repeated_name => Some(Refusal::Twice),
+            _ if self.repeated_wildcard => Some(Refusal::WildcardAgain),
             _ => None,
         }
     }
 }
 
-/// The last written wildcard and the named ports without an explicit name.
+/// The first written wildcard, the one a list may write (Annex A, footnote
+/// 29), and the named ports without an explicit name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Wildcard {
     pub index: usize,
@@ -105,8 +114,12 @@ pub(crate) fn match_connections(
         let named = connection.is_named();
         let mixed = *by_name.get_or_insert(named) != named;
         let mut repeated_name = false;
+        let mut repeated_wildcard = false;
         let target = if connection.is_wildcard() {
-            wildcard = Some(index);
+            // The first `.*` is the one that connects; a later one is
+            // refused and connects nothing.
+            repeated_wildcard = wildcard.is_some();
+            wildcard.get_or_insert(index);
             Reached::Wildcard
         } else if let Some(written) = connection.name() {
             let name = name_key(written);
@@ -136,6 +149,7 @@ pub(crate) fn match_connections(
             target,
             mixed,
             repeated_name,
+            repeated_wildcard,
         });
     }
 
@@ -216,7 +230,7 @@ mod tests {
 
     #[test]
     fn each_form_of_connections_reaches_its_ports_or_is_refused() {
-        use Refusal::{Mixed, PastLast, Twice, Unnamed};
+        use Refusal::{Mixed, PastLast, Twice, Unnamed, WildcardAgain};
         let (a, b, y) = (Reached::Port(0), Reached::Port(1), Reached::Port(2));
         let star = Reached::Wildcard;
         let ports = [Some("a"), Some("b"), Some("y")];
@@ -231,6 +245,42 @@ mod tests {
             (".*", (connects(vec![star]), all())),
             (".*, .a(p)", (connects(vec![star, a]), Some(vec![1, 2]))),
             (".a(p), .*", (connects(vec![a, star]), Some(vec![1, 2]))),
+            (
+                ".*, .*",
+                (vec![(star, None), (star, Some(WildcardAgain))], all()),
+            ),
+            (
+                ".*, .a(p), .*",
+                (
+                    vec![(star, None), (a, None), (star, Some(WildcardAgain))],
+                    Some(vec![1, 2]),
+                ),
+            ),
+            (
+                ".*, .*, .*",
+                (
+                    vec![
+                        (star, None),
+                        (star, Some(WildcardAgain)),
+                        (star, Some(WildcardAgain)),
+                    ],
+                    all(),
+                ),
+            ),
+            (
+                ".*, p, .*",
+                (
+                    vec![(star, None), (b, Some(Mixed)), (star, Some(WildcardAgain))],
+                    all(),
+                ),
+            ),
+            (
+                "p, .*, .*",
+                (
+                    vec![(a, None), (star, Some(Mixed)), (star, Some(Mixed))],
+                    None,
+                ),
+            ),
             (
                 "p, .b(q), .y(r)",
                 (vec![(a, None), (b, Some(Mixed)), (y, Some(Mixed))], None),
@@ -273,6 +323,33 @@ mod tests {
             assert_eq!(verdict(&matches), expected, "{written}");
             let mixed = expected.0.iter().any(|read| read.1 == Some(Mixed));
             assert_eq!(matches.mixing().is_some(), mixed, "{written}");
+        }
+    }
+
+    #[test]
+    fn the_first_wildcard_of_a_list_is_the_one_that_connects() {
+        let ports = [Some("a"), Some("b"), Some("y")];
+        for (written, first, by_port) in [
+            (".*, .*", 0, [Some(0), Some(0), Some(0)]),
+            (".*, .a(p), .*", 0, [Some(1), Some(0), Some(0)]),
+            (".a(p), .*, .b(q), .*", 1, [Some(0), Some(2), Some(1)]),
+        ] {
+            let matches = matched(&ports, written);
+            let wildcard = matches.wildcard.as_ref().expect("the wildcard");
+            assert_eq!(wildcard.index, first, "{written}");
+            assert_eq!(matches.by_port, by_port, "{written}");
+            let repeated: Vec<bool> = matches
+                .connections
+                .iter()
+                .map(|matched| matched.repeated_wildcard)
+                .collect();
+            let expected: Vec<bool> = matches
+                .connections
+                .iter()
+                .enumerate()
+                .map(|(index, matched)| matched.target == Reached::Wildcard && index != first)
+                .collect();
+            assert_eq!(repeated, expected, "{written}");
         }
     }
 

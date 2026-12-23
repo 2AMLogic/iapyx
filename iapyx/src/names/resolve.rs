@@ -16,7 +16,9 @@ use std::rc::Rc;
 
 mod specialization;
 use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
-pub(super) use specialization::{DependentMember, DependentNew, DependentScope, ScopedMember};
+pub(super) use specialization::{
+    DependentBase, DependentMember, DependentNew, DependentScope, ScopedMember,
+};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode, SyntaxNodeChildren};
@@ -25,8 +27,8 @@ use iapyx_syntax::SyntaxKind::*;
 
 use super::build::{
     self, ArrayShape, BindForm, BindTarget, BoundInstances, Builder, ClassArgument, ClassBindings,
-    HeldArgument, HeldAssignments, InBind, PendingTarget, PendingType, Placed, TypeActual,
-    TypeName, TypeRef,
+    Declared, HeldArgument, HeldAssignments, InBind, PendingTarget, PendingType, Placed,
+    TypeActual, TypeName, TypeRef,
 };
 use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
@@ -6641,6 +6643,16 @@ impl Builder {
                             parsed.text()
                         ),
                     );
+                } else if let Some(parameter) = parameter {
+                    let held = DependentBase {
+                        element,
+                        parameter,
+                        file,
+                        range,
+                    };
+                    if !self.dependent_bases.contains(&held) {
+                        self.dependent_bases.push(held);
+                    }
                 }
                 return None;
             }
@@ -6789,7 +6801,9 @@ impl Builder {
     /// parameters of the class. `enclosing` is what a specialization written
     /// before the last `::` gives the type parameters the typedef is
     /// declared against (§8.25.1). A typedef of any other type names no
-    /// class.
+    /// class, and neither does a typedef of an array of a class type: the
+    /// clause takes a class type (§8.13, §8.26.2, A.1.2), which an array of
+    /// class handles is not (§7.4).
     fn base_named(
         &mut self,
         symbol: SymbolId,
@@ -6802,6 +6816,12 @@ impl Builder {
             SymbolKind::Typedef { .. } => {
                 let reference = self.typedef_reference(symbol)?;
                 let (base, arguments) = self.typedef_base(&reference, enclosing, 0)?;
+                // A typedef on the way to the class that declares a
+                // dimension makes the type an array of the class (§6.18).
+                // Each of them is read by now, which `defined_as` follows.
+                if self.defined_as(symbol) == Some(Declared::Array) {
+                    return None;
+                }
                 Some(Base::Typedef(symbol, base, arguments))
             }
             _ => None,
@@ -6813,7 +6833,11 @@ impl Builder {
     /// reads the types of its scope, so the declaration of a typedef the
     /// clause names is read here when the pass has not reached it; what
     /// that reading would record, its references and its diagnostics, is
-    /// left to the pass.
+    /// left to the pass. A struct, a union or an enum the declaration gives
+    /// a type parameter in place declares its members in the first reading
+    /// of it (§7.2, §6.19), this one: the pass takes the members as they
+    /// are declared and reports nothing of the declarations, so what
+    /// declaring them reports stays reported here.
     fn typedef_reference(&mut self, symbol: SymbolId) -> Option<TypeRef> {
         if let Some(reference) = self.named_types.get(&symbol) {
             return Some(reference.clone());
@@ -6826,10 +6850,13 @@ impl Builder {
         let typed = self.typed.len();
         let references = self.references.len();
         let reported = self.diagnostics.len();
+        let declared = self.inline_reported.len();
         self.resolve_declared_type(scope, pending);
         self.typed.truncate(typed);
         self.references.truncate(references);
         self.diagnostics.truncate(reported);
+        self.diagnostics
+            .extend_from_slice(&self.inline_reported[declared..]);
         self.named_types.get(&symbol).cloned()
     }
 
@@ -9555,7 +9582,10 @@ impl Builder {
     /// parameter the element does not declare is an error, positional and
     /// named port connections are not mixed in one instantiation, `.*`
     /// binds each port the instantiation does not name to the same name in
-    /// the instantiating scope, and an ordered connection reaches the port
+    /// the instantiating scope, where an input with a default keeps it
+    /// (§23.3.2.4), and is written at most once in the connections of an
+    /// instance (§23.3.2.4; Annex A, footnote 29), the first binding the
+    /// ports, and an ordered connection reaches the port
     /// at its position in the header (§23.3.2.1), while one past the last
     /// position is an error. What is connected to an interface port is
     /// checked, by name and by position; the compatibility of the other
@@ -9614,6 +9644,20 @@ impl Builder {
                     }
                     continue;
                 }
+                // "The .* token shall appear at most once in a list of port
+                // connections" (Annex A, footnote 29; §23.3.2.4): each one
+                // after the first is reported where it is written, and the
+                // first binds the ports.
+                if matched.repeated_wildcard {
+                    self.error(
+                        file,
+                        connection.text_range(),
+                        format!(
+                            "`.*` shall appear at most once in the port connections of an instance of `{type_name}`"
+                        ),
+                    );
+                    continue;
+                }
                 let Some(name) = connection.child_node(NAME) else {
                     continue;
                 };
@@ -9667,6 +9711,9 @@ impl Builder {
                 let selected = matches.by_port[position] == Some(wildcard.index);
                 let wildcard = matches.connections[wildcard.index].connection.syntax();
                 let used = self.used(file, wildcard);
+                // A defaulted input takes its default where the scope has
+                // no name of the port, and nothing is reported (§23.3.2.4).
+                let defaulted = self.defaulted_ports.contains(&symbol);
                 let target = match self.lookup(scope, &port, used) {
                     Ok(symbol) => Some(symbol),
                     Err(Miss::DeclaredLater(symbol)) => {
@@ -9677,7 +9724,7 @@ impl Builder {
                         None
                     }
                     Err(_) => {
-                        if !generic {
+                        if !generic && !defaulted {
                             self.error(
                                 file,
                                 wildcard.text_range(),

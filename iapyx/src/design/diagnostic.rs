@@ -72,6 +72,11 @@ pub enum Code {
     Gate,
     /// A time scale that cannot be read.
     TimeScale,
+    /// A module path of a specify block that breaks a rule of the
+    /// language: an end that is not a port of the right direction, a
+    /// parallel connection of ends of different sizes, a delay that is no
+    /// constant, or a number of delays the language gives no meaning.
+    Path,
 }
 
 impl Code {
@@ -95,6 +100,7 @@ impl Code {
             Code::Parameter => "parameter",
             Code::Gate => "gate",
             Code::TimeScale => "time_scale",
+            Code::Path => "path",
         }
     }
 }

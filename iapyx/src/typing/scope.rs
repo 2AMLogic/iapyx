@@ -154,6 +154,26 @@ impl FunctionReturnTypes {
     }
 }
 
+/// The selected value of a min:typ:max expression (IEEE 1800 §11.11).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DelayCorner {
+    Min,
+    #[default]
+    Typ,
+    Max,
+}
+
+impl DelayCorner {
+    pub(super) fn select<T>(self, values: &[T]) -> Option<&T> {
+        let index = match self {
+            Self::Min => 0,
+            Self::Typ => 1,
+            Self::Max => 2,
+        };
+        values.get(index).or_else(|| values.first())
+    }
+}
+
 /// What a path names in a scope.
 pub trait Resolver {
     /// What `path` names, its segments outermost first: `top.u1.P` is
@@ -233,6 +253,11 @@ pub trait Resolver {
     /// write or iterator argument can drive.
     fn is_net(&self, _name: &str) -> bool {
         false
+    }
+
+    /// The timing corner used when evaluating expressions in this scope.
+    fn delay_corner(&self) -> DelayCorner {
+        DelayCorner::Typ
     }
 
     /// The scale of time of the scope: what a time literal is measured in.
@@ -326,6 +351,10 @@ impl Resolver for &dyn Resolver {
         (**self).declaring_scope_of(function)
     }
 
+    fn delay_corner(&self) -> DelayCorner {
+        (**self).delay_corner()
+    }
+
     fn time_scale(&self) -> TimeScale {
         (**self).time_scale()
     }
@@ -352,6 +381,11 @@ impl<'a> FunctionScope<'a> {
         Self { module, lexical }
     }
 
+    /// Where to resolve callees after leaving this function's own bindings.
+    pub(super) fn declaring_scope(&self) -> &'a dyn Resolver {
+        self.module
+    }
+
     pub(super) fn resolver(&self) -> &dyn Resolver {
         match &self.lexical {
             Some(bindings) => bindings,
@@ -373,6 +407,10 @@ impl Resolver for FunctionBindings<'_> {
 
     fn is_const_variable(&self, name: &str) -> bool {
         self.names.is_const_variable(name)
+    }
+
+    fn delay_corner(&self) -> DelayCorner {
+        self.module.delay_corner()
     }
 
     fn time_scale(&self) -> TimeScale {

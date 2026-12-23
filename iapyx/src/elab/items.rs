@@ -372,11 +372,14 @@ impl Elaborator<'_> {
 
     /// What an instance connects to the ports of its definition, by order
     /// or by name: `.name` stands for `.name(name)`, `.name()` connects
-    /// nothing and `.*` connects every port left to the object of its name
-    /// (IEEE 1364-2005 §12.3; IEEE 1800 §23.3.2). Positional and named
-    /// connections are not mixed in one instantiation, a connection the
-    /// definition cannot take is reported where it is written, and a
-    /// refused connection connects nothing.
+    /// nothing and `.*` connects every port left to the object of its name,
+    /// an input with a default keeping it where the scope has no name of
+    /// the port (IEEE 1364-2005 §12.3; IEEE 1800 §23.3.2, §23.3.2.4).
+    /// Positional and named connections are not mixed in one instantiation,
+    /// `.*` is written at most once in the connections of an instance
+    /// (§23.3.2.4; Annex A, footnote 29), a connection the definition
+    /// cannot take is reported where it is written, and a refused
+    /// connection connects nothing.
     fn connections(&mut self, ctx: Ctx, instance: &ast::Instance, def: DefId) -> Vec<Connection> {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
         let mut found: Vec<Option<ExprId>> = vec![None; ports.len()];
@@ -434,7 +437,15 @@ impl Elaborator<'_> {
             let loc = self.loc(matched.connections[wildcard.index].connection.syntax());
             for &index in &wildcard.ports {
                 let port = &ports[index];
-                if let Some(object) = self.resolve(ctx, &port.name, loc) {
+                // A defaulted input finds no name: it keeps its default,
+                // and nothing is reported (IEEE 1800 §23.3.2.4).
+                let declared = self.declarations_named(ctx, &port.name).next();
+                let object = match declared {
+                    Some(declaration) => self.referenced_object(declaration, &port.name, loc),
+                    None if port.default => None,
+                    None => self.resolve(ctx, &port.name, loc),
+                };
+                if let Some(object) = object {
                     let expr = self.builder.add_expr(Expr {
                         kind: ExprKind::Ref(object),
                         loc,
@@ -483,6 +494,9 @@ impl Elaborator<'_> {
                 };
                 format!("the port `{}` is connected twice", port.name)
             }
+            Some(Refusal::WildcardAgain) => format!(
+                "`.*` shall appear at most once in the port connections of an instance of `{module}`"
+            ),
             None => unreachable!("a connection that connects is not refused"),
         };
         self.error(Code::Connection, loc, message);
@@ -704,6 +718,7 @@ impl Elaborator<'_> {
             children: Vec::new(),
             scope: None,
             processes: Vec::new(),
+            paths: Vec::new(),
             connections: terminals,
             params: Vec::new(),
             time_scale: None,

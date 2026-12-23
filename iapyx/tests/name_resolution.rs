@@ -2,6 +2,8 @@
 //! with the diagnostic a violation gets. The rules are tracked by language
 //! section in `docs/name-resolution-coverage.md`.
 
+#[path = "common/array_base.rs"]
+mod array_base;
 #[path = "common/array_qualifier.rs"]
 mod array_qualifier;
 #[path = "common/nested_type_actual.rs"]
@@ -12308,6 +12310,57 @@ fn a_wildcard_port_connection_binds_each_port_to_the_same_name_in_scope() {
     clean(&design);
 }
 
+/// A `.*` connection is an implicit `.name` connection for every port the
+/// instantiation does not name, with one exception (IEEE 1800 §23.3.2.4):
+/// where the name does not exist in the instantiating scope, an input with
+/// a default takes the default and nothing is reported. Without the default
+/// the name is reported, and an explicit `.name` reports it with the default.
+#[test]
+fn a_wildcard_leaves_a_defaulted_input_to_its_default_where_the_scope_has_no_name() {
+    let child = "module child(input logic x, input logic y = 1'b0); endmodule ";
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.*); endmodule"
+    ));
+    clean(&design);
+    let bound = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == ".*")
+        .filter(|reference| matches!(reference.target, Some(Target::Symbol(_))))
+        .count();
+    assert_eq!(bound, 1, "{}", design.render());
+    let x = design.symbols_of(body(&design, "top"))["x"];
+    assert!(design.references().iter().any(|reference| {
+        reference.node.text() == ".*" && reference.target == Some(Target::Symbol(x))
+    }));
+    let design = resolve(&format!(
+        "{child}module top; logic x, y; child u(.*); endmodule"
+    ));
+    clean(&design);
+    let design = resolve(
+        "module child(input logic x, input logic y); endmodule module top; logic x; child u(.*); endmodule",
+    );
+    one_error(&design, &["`.*` finds no `y` in scope"]);
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.x, .y); endmodule"
+    ));
+    one_error(&design, &["`y` is not declared"]);
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.*); logic y; endmodule"
+    ));
+    one_error(&design, &["`y` is used before its declaration"]);
+    // A non-ANSI port declaration takes no initializer (A.2.1.2), so one
+    // written in the body is no default and the missing name is reported,
+    // with a data type on the declaration and without one.
+    for declaration in ["input logic y = 1'b0", "input y = 1'b0"] {
+        let design = resolve(&format!(
+            "module child(x, y); input logic x; {declaration}; endmodule \
+             module top; logic x; child u(.*); endmodule"
+        ));
+        one_error(&design, &["`.*` finds no `y` in scope"]);
+    }
+}
+
 #[test]
 fn a_named_port_connection_the_element_does_not_declare_is_reported() {
     let design = resolve(
@@ -12467,6 +12520,97 @@ fn a_repeated_port_connection_is_reported_at_the_second_name_in_each_instance() 
         &design,
         &["t.sv:2:39:", "port `x` is connected more than once"],
     );
+}
+
+#[test]
+fn a_wildcard_port_connection_is_written_at_most_once_in_each_instance() {
+    // "The .* token shall appear at most once in a list of port
+    // connections" (IEEE 1800-2017 Annex A, footnote 29, on
+    // `list_of_port_connections`, A.4.1.1, and on
+    // `list_of_checker_port_connections`, A.4.1.4), and "The .* token can
+    // only appear at most once in the port list" (§23.3.2.4). Each `.*`
+    // after the first is reported where it is written, and the first binds
+    // the ports as it does alone.
+    let again = |at: &str, element: &str| {
+        format!(
+            "t.sv:{at}: error: `.*` shall appear at most once in the port connections of an instance of `{element}`"
+        )
+    };
+    let leaf = "module leaf(input logic a, input logic b); endmodule\n";
+    let top =
+        |written: &str| format!("{leaf}module top;\n  logic a, b;\n  leaf {written};\nendmodule");
+    let design = resolve(&top("u(.*, .*)"));
+    assert_eq!(rendered(&design), [again("4:14", "leaf")]);
+    // The first `.*` is the one that binds: each port once, where it is
+    // written.
+    let bound: Vec<usize> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == ".*")
+        .filter(|reference| matches!(reference.target, Some(Target::Symbol(_))))
+        .map(|reference| reference.node.text_range().start.as_usize())
+        .collect();
+    let first = top("u(.*, .*)").find(".*").unwrap();
+    assert_eq!(bound, [first, first], "{}", design.render());
+
+    for (written, expected) in [
+        ("u(.*, .a(a), .*)", vec![again("4:21", "leaf")]),
+        ("u(.b, .*, .a, .*)", vec![again("4:22", "leaf")]),
+        (
+            "u(.*, .*, .*)",
+            vec![again("4:14", "leaf"), again("4:18", "leaf")],
+        ),
+        // Each instance of an instantiation has a list of its own.
+        ("u(.*), v(.*)", vec![]),
+        ("u(.*), v(.*, .*)", vec![again("4:21", "leaf")]),
+        // A list that mixes its forms as well is reported for both.
+        (
+            "u(a, .*, .*)",
+            vec![
+                "t.sv:4:13: error: positional and named port connections shall not be mixed in one instantiation of `leaf`".to_owned(),
+                again("4:17", "leaf"),
+            ],
+        ),
+    ] {
+        assert_eq!(rendered(&resolve(&top(written))), expected, "{written}");
+    }
+
+    // An interface, a program and a checker are instantiated with the same
+    // list, and a `bind` instantiates with it too.
+    for (declared, instance, element) in [
+        (
+            "interface bus(input logic a, input logic b); endinterface\n",
+            "bus u(.*, .*);",
+            "bus",
+        ),
+        (
+            "program prog(input logic a, input logic b); endprogram\n",
+            "prog u(.*, .*);",
+            "prog",
+        ),
+        (
+            "checker chk(logic a, logic b); endchecker\n",
+            "chk u(.*, .*);",
+            "chk",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "{declared}module top;\n  logic a, b;\n  {instance}\nendmodule"
+        ));
+        let column = 2 + instance.rfind(".*").unwrap() + 1;
+        assert_eq!(
+            rendered(&design),
+            [again(&format!("4:{column}"), element)],
+            "{instance}"
+        );
+    }
+    let design = resolve(concat!(
+        "module leaf(input logic a, input logic b); endmodule\n",
+        "module target; logic a, b; endmodule\n",
+        "module top; target t(); endmodule\n",
+        "bind target leaf u(.*, .*);\n",
+    ));
+    assert_eq!(rendered(&design), [again("4:24", "leaf")]);
 }
 
 #[test]
@@ -17410,6 +17554,139 @@ fn an_aggregate_given_to_a_type_parameter_declares_its_members_once() {
     one_error(&design, &["`Q` is not declared"]);
 }
 
+// The clause that binds the base makes the first reading of an aggregate
+// the typedef gives a type parameter, the reading that declares its members
+// (§7.2, §6.19). What declaring them reports is reported once, where it is
+// declared, as when no class extends the typedef, however many do.
+#[test]
+fn an_aggregate_a_base_typedef_gives_a_type_parameter_reports_its_declarations_once() {
+    let program = |argument: &str, read: &str, derived: &[&str]| {
+        let mut program =
+            format!("class C #(type X = int); X f; endclass\ntypedef C#({argument}) td_t;\n");
+        for class in derived {
+            program.push_str(&format!("class {class} extends td_t; endclass\n"));
+        }
+        let handle = derived.first().copied().unwrap_or("td_t");
+        program.push_str(&format!(
+            "module top; {handle} d; int y; initial y = {read}; endmodule\n"
+        ));
+        program
+    };
+    // No class extends the typedef, one does, and two do.
+    let readers: [&[&str]; 3] = [&[], &["D"], &["D", "E"]];
+    for (argument, read, expected) in [
+        (
+            "struct packed {int z; int z;}",
+            "d.f.z",
+            "t.sv:2:38: error: `z` is already declared in this scope as a variable; the first declaration is at 2:31",
+        ),
+        (
+            "union packed {int z; int z;}",
+            "d.f.z",
+            "t.sv:2:37: error: `z` is already declared in this scope as a variable; the first declaration is at 2:30",
+        ),
+        (
+            "enum {Z, Z}",
+            "d.f",
+            "t.sv:2:21: error: `Z` is already declared in this scope as an enum literal; the first declaration is at 2:18",
+        ),
+        // The range of an enum name is not expanded, which is reported once.
+        (
+            "enum {Z[2]}",
+            "d.f",
+            "t.sv:2:19: error: expanding the range of enum literal `Z` requires constant evaluation",
+        ),
+        // A struct written as the type of a field declares its own members.
+        (
+            "struct packed {struct packed {int z; int z;} n;}",
+            "d.f.n.z",
+            "t.sv:2:53: error: `z` is already declared in this scope as a variable; the first declaration is at 2:46",
+        ),
+    ] {
+        for derived in readers {
+            let program = program(argument, read, derived);
+            assert_eq!(rendered(&resolve(&program)), [expected], "{program}");
+        }
+    }
+    for derived in readers {
+        let design = resolve(&program("struct packed {int z; int w;}", "d.f.z", derived));
+        clean(&design);
+        let Target::Member(member) = target(&design, "d.f.z") else {
+            panic!("d.f.z must resolve to a member: {}", design.render());
+        };
+        assert_eq!(design.symbol(member).name, "z");
+    }
+    // The base is the class the last typedef of a chain names, an interface
+    // class is implemented through a typedef, and the typedef and the class
+    // extending it are declared in a module or in a class.
+    let duplicate = "`z` is already declared in this scope as a variable";
+    for (program, line, at) in [
+        (
+            concat!(
+                "class C #(type X = int); X f; endclass\n",
+                "typedef C#(struct packed {int z; int z;}) a_t;\n",
+                "typedef a_t b_t;\n",
+                "class D extends b_t; endclass\n",
+                "module top; D d; int y; initial y = d.f.z; endmodule\n",
+            ),
+            2,
+            "z;})",
+        ),
+        (
+            concat!(
+                "interface class I #(type X = int); pure virtual function X g(); endclass\n",
+                "typedef I#(struct packed {int z; int z;}) i_t;\n",
+                "class D implements i_t; virtual function int g(); endfunction endclass\n",
+                "module top; D d; endmodule\n",
+            ),
+            2,
+            "z;})",
+        ),
+        (
+            concat!(
+                "class C #(type X = int); X f; endclass\n",
+                "module top; typedef C#(struct packed {int z; int z;}) td_t;\n",
+                "  class D extends td_t; endclass\n",
+                "  D d; int y; initial y = d.f.z; endmodule\n",
+            ),
+            2,
+            "z;})",
+        ),
+        (
+            concat!(
+                "class C #(type X = int); X f; endclass\n",
+                "class O; typedef C#(struct packed {int z; int z;}) td_t;\n",
+                "  class D extends td_t; endclass\n",
+                "endclass\n",
+                "module top; O::D d; int y; initial y = d.f.z; endmodule\n",
+            ),
+            2,
+            "z;})",
+        ),
+    ] {
+        error_at(program, line, at, &[duplicate]);
+    }
+    // A base named through the specialization itself is read by the clause,
+    // which reports what the aggregate declares once as well.
+    let qualified = |fields: &str| {
+        format!(
+            "class Outer #(type X = int); class Base; X f; endclass endclass\n\
+             class D extends Outer#(struct packed {{{fields}}})::Base; endclass\n\
+             module top; D d; int y; initial y = d.f.z; endmodule\n"
+        )
+    };
+    assert_eq!(
+        rendered(&resolve(&qualified("int z; int z;"))),
+        ["t.sv:2:50: error: `z` is already declared in this scope as a variable; the first declaration is at 2:43"],
+    );
+    let design = resolve(&qualified("int z;"));
+    clean(&design);
+    let Target::Member(member) = target(&design, "d.f.z") else {
+        panic!("d.f.z must resolve to a member: {}", design.render());
+    };
+    assert_eq!(design.symbol(member).name, "z");
+}
+
 // A type argument of a module instantiation is read with the names of the
 // instantiation, once the instance tree stands: the names inside the
 // aggregate are read where it is written, once. A member of a value of that
@@ -18589,6 +18866,139 @@ fn a_typedef_of_a_type_that_is_not_a_class_cannot_be_extended() {
     }
 }
 
+#[test]
+fn a_typedef_of_an_array_of_a_class_cannot_be_extended_or_implemented() {
+    use array_base::{DIMENSIONS, FORMS};
+
+    // `extends` and `implements` take a class type (§8.13, §8.26.2, A.1.2).
+    // A typedef that declares a dimension names an array of class handles
+    // (§6.18, §7.4), and so does a typedef of that typedef: the clause
+    // names no class, which is reported at the name it writes, and it
+    // gives the class no base, so a member of the class of an element is
+    // not a member of the class that writes the clause.
+    for form in &FORMS {
+        for dimension in DIMENSIONS {
+            for program in [form.typedef(dimension), form.second_typedef(dimension)] {
+                let design = resolve(&program);
+                assert_eq!(
+                    rendered(&design),
+                    form.reported("t.sv", &program),
+                    "{}: {program}",
+                    form.name
+                );
+                if let Some(derived) = form.derived {
+                    assert_eq!(
+                        design.element_by_id(named_element(&design, derived)).base,
+                        None,
+                        "{program}"
+                    );
+                }
+            }
+        }
+        // The scalar typedef names the class, and so does a typedef of it.
+        for program in [form.typedef(""), form.second_typedef("")] {
+            let design = resolve(&program);
+            clean(&design);
+            let class = named_element(&design, form.class);
+            if let Some(derived) = form.derived {
+                assert_eq!(
+                    design.element_by_id(named_element(&design, derived)).base,
+                    Some(class),
+                    "{program}"
+                );
+            }
+            if form.reads_member {
+                assert_eq!(
+                    target(&design, "d.k"),
+                    Target::Member(design.symbols_of(design.element_by_id(class).scope)["k"]),
+                    "{program}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_typedef_of_an_array_names_no_base_wherever_its_dimension_is_declared() {
+    let not_a_class =
+        |name: &str, verb: &str| format!("`{name}` is not a class and cannot be {verb}");
+    let class = "class K; int k; endclass\n";
+    // More than one dimension, a packed dimension, and a dimension that a
+    // typedef in the middle of a chain of typedefs declares.
+    for typedefs in [
+        "typedef K Via[2][3];",
+        "typedef K [1:0] Via;",
+        "typedef K A1; typedef A1 A2[2]; typedef A2 A3; typedef A3 Via;",
+    ] {
+        error_at(
+            &format!("{class}{typedefs}\nclass D extends Via; endclass\nmodule top; endmodule\n"),
+            3,
+            "Via",
+            &[&not_a_class("Via", "extended")],
+        );
+    }
+    // The typedef follows a forward typedef of the class it is an array of.
+    error_at(
+        "typedef class K;\ntypedef K Via[2];\nclass D extends Via; endclass\nclass K; int k; endclass\nmodule top; endmodule\n",
+        3,
+        "Via",
+        &[&not_a_class("Via", "extended")],
+    );
+    // A forward typedef of the name is completed by the array typedef, and
+    // one the scalar typedef completes names the class.
+    let forward = |dimension: &str| {
+        format!("typedef Via;\n{class}typedef K Via{dimension};\nclass D extends Via; endclass\nmodule top; endmodule\n")
+    };
+    error_at(
+        &forward("[2]"),
+        4,
+        "Via",
+        &[&not_a_class("Via", "extended")],
+    );
+    clean(&resolve(&forward("")));
+    // A nested class names a typedef of its outer class, and a class one
+    // that a module declares.
+    error_at(
+        &format!("{class}class Outer; typedef K B[2]; class Inner extends B; endclass endclass\nmodule top; endmodule\n"),
+        2,
+        "B;",
+        &[&not_a_class("B", "extended")],
+    );
+    error_at(
+        &format!(
+            "module top;\n{class}typedef K Via[2];\nclass D extends Via; endclass\nendmodule\n"
+        ),
+        4,
+        "Via",
+        &[&not_a_class("Via", "extended")],
+    );
+    // The typedef is named through a specialization of the class that
+    // declares it.
+    error_at(
+        &format!("{class}class C #(type T = int); typedef K Via[2]; endclass\nclass D extends C#(byte)::Via; endclass\nmodule top; endmodule\n"),
+        3,
+        "C#(byte)::Via",
+        &[&not_a_class("C::Via", "extended")],
+    );
+    // An `implements` name is read through the types the base inherits.
+    error_at(
+        "interface class IC; endclass\nclass Base; typedef IC Iface[2]; endclass\nclass D extends Base implements Iface; endclass\nmodule top; endmodule\n",
+        3,
+        "Iface",
+        &[&not_a_class("Iface", "implemented")],
+    );
+    // The array typedef is the type of a declaration as before, and an
+    // element of a value of that type has the members of its class.
+    let design = resolve(&format!(
+        "{class}typedef K Via[2];\nmodule top; Via arr; int v; initial v = arr[0].k; endmodule\n"
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "arr[0].k"),
+        Target::Member(symbol_of(&design, "K", "k"))
+    );
+}
+
 const SPECIALIZED_BASE: &str = "class D; int m; endclass\nclass E; int n; endclass\n";
 
 // ---- a class that extends itself or a class derived from it (§8.13)
@@ -18793,6 +19203,170 @@ fn a_base_named_by_a_class_header_type_parameter_depends_on_the_specialization()
             );
         }
     }
+}
+
+#[test]
+fn a_base_named_by_a_class_header_type_parameter_is_reported_where_given_no_class() {
+    use array_base::PARAMETER_FORMS;
+
+    // The base a header type parameter names is read in each specialization
+    // the design uses (§8.25). One that gives the parameter a type that is
+    // no class, an array of class handles (§6.18, §7.4) or a built-in type,
+    // is reported at the name of the parameter in the clause: the clause
+    // takes a class type (§8.13, §8.26.2, A.1.2). It gives the class no base
+    // there, so a member of the class of an element is not read. A use
+    // that gives a class is not reported, and what two uses give alike is
+    // said once. Verilator 5.054 refuses the same programs at the argument
+    // that gives the type.
+    for form in &PARAMETER_FORMS {
+        let program = form.no_class();
+        assert_eq!(
+            rendered(&resolve(&program)),
+            form.reported("t.sv", &program),
+            "{}: {program}",
+            form.name
+        );
+        let program = form.a_class();
+        assert_eq!(
+            rendered(&resolve(&program)),
+            form.scalar_reported("t.sv", &program),
+            "{}: {program}",
+            form.name
+        );
+    }
+}
+
+#[test]
+fn a_base_named_by_a_class_header_type_parameter_is_read_where_the_specialization_is_used() {
+    let given =
+        |what: &str| format!("`T` is given {what}, which is not a class and cannot be extended");
+    let array = given("an array type");
+    let base = |typedefs: &str, default: &str, uses: &str| {
+        format!(
+            "class K; int k; endclass\n\
+             {typedefs}\
+             class D #(type T = {default}) extends T; endclass\n\
+             {uses}"
+        )
+    };
+    // A generic class no specialization of which is used is not read, as a
+    // member read in it is not.
+    clean(&resolve(&base(
+        "typedef K Via[2];\n",
+        "Via",
+        "module top; endmodule\n",
+    )));
+    // Each kind of array, and more than one dimension.
+    for dimension in ["[$]", "[]", "[int]", "[2][3]"] {
+        error_at(
+            &base(
+                &format!("typedef K Via{dimension};\n"),
+                "Via",
+                "module top; D d = new; endmodule\n",
+            ),
+            3,
+            "T;",
+            &[&array],
+        );
+    }
+    // Another type that is no class: a packed vector, an aggregate written
+    // in place, and a typedef of a built-in type, of a struct and of an enum.
+    for (typedefs, default, what) in [
+        ("", "bit [3:0]", "an array type"),
+        ("", "struct { int q; }", "`struct { int q; }`"),
+        ("typedef int TI;\n", "TI", "`TI`"),
+        ("typedef struct { int q; } S;\n", "S", "`S`"),
+        ("typedef enum { A, B } E;\n", "E", "`E`"),
+    ] {
+        error_at(
+            &base(typedefs, default, "module top; D d = new; endmodule\n"),
+            2 + typedefs.lines().count(),
+            "T;",
+            &[&given(what)],
+        );
+    }
+    // What two uses give, each is said.
+    let said = rendered(&resolve(&base(
+        "typedef K Via[2];\n",
+        "int",
+        "module top; D a = new; D #(Via) b = new; endmodule\n",
+    )));
+    assert_eq!(said.len(), 2, "{said:?}");
+    for expected in [given("`int`"), array.clone()] {
+        let expected = format!("t.sv:3:33: error: {expected}");
+        assert!(said.contains(&expected), "{said:?} lacks {expected:?}");
+    }
+    // The specialization is read where the class is used: through another
+    // generic class that forwards its own parameter, by the clause of a
+    // derived class, through a package, through a typedef, as a type
+    // argument and in a module instantiated more than once.
+    let forwarded = format!(
+        "{}\
+         class E #(type U = K) extends D #(U); endclass\n",
+        base("typedef K Via[2];\n", "K", "")
+    );
+    error_at(
+        &format!("{forwarded}module top; E #(Via) e = new; endmodule\n"),
+        3,
+        "T;",
+        &[&array],
+    );
+    for uses in [
+        "module top; E e = new; endmodule\n",
+        "module top; E #(K) e = new; endmodule\n",
+        "module top; endmodule\n",
+    ] {
+        clean(&resolve(&format!("{forwarded}{uses}")));
+    }
+    error_at(
+        &format!(
+            "{}class F extends D #(Via); endclass\nmodule top; endmodule\n",
+            base("typedef K Via[2];\n", "K", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
+    error_at(
+        "class K; int k; endclass\n\
+         package p; typedef K Via[2]; class D #(type T = Via) extends T; endclass; endpackage\n\
+         module top; p::D d = new; endmodule\n",
+        2,
+        "T;",
+        &[&array],
+    );
+    clean(&resolve(
+        "class K; int k; endclass\n\
+         package p; typedef K Via; class D #(type T = Via) extends T; endclass; endpackage\n\
+         module top; p::D d = new; endmodule\n",
+    ));
+    error_at(
+        &format!(
+            "{}typedef D TD;\nmodule top; TD d = new; endmodule\n",
+            base("typedef K Via[2];\n", "Via", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
+    error_at(
+        &format!(
+            "{}class Box #(type X); endclass\nmodule top; Box #(D #(Via)) b; endmodule\n",
+            base("typedef K Via[2];\n", "Via", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
+    error_at(
+        &format!(
+            "{}module m; D d = new; endmodule\nmodule top; m u1(); m u2(); endmodule\n",
+            base("typedef K Via[2];\n", "Via", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
 }
 
 #[test]

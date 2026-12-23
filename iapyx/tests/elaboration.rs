@@ -8,15 +8,17 @@ use std::sync::Arc;
 
 use iapyx::design::{
     BinaryOp, CaseKind, Code, Const, Construct, DefKind, Dim, Direction, Edge, Element, ExprId,
-    ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, ProcessKind, Qualifier, Section,
-    Select, Severity, SourceUnit, StmtId, StmtKind, Strength, SubroutineKind, TimeUnit, UnaryOp,
-    VectorKind,
+    ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, PathCondition, PathConnection,
+    Polarity, ProcessKind, Qualifier, Section, Select, Severity, SourceUnit, StmtId, StmtKind,
+    Strength, SubroutineKind, TimeUnit, UnaryOp, VectorKind,
 };
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
 use iapyx_syntax::{parse, Language};
 use iapyx_value::{Bit, Vec4};
 
+#[path = "common/nested_function_query.rs"]
+mod nested_function_query;
 #[path = "typing_common/mod.rs"]
 mod typing;
 
@@ -117,6 +119,15 @@ fn object(found: &Elaborated, path: &str) -> iapyx::design::ObjectId {
         Some(Found::Object(object)) => object,
         other => panic!("`{path}` is {other:?}, not an object"),
     }
+}
+
+/// The module paths of an instance, as the design writes them.
+fn paths(found: &Elaborated, path: &str) -> Vec<String> {
+    let design = &found.design;
+    design
+        .paths_of(instance(found, path))
+        .map(|id| design.path_text(id))
+        .collect()
 }
 
 fn names(found: &Elaborated, path: &str) -> Vec<String> {
@@ -1204,10 +1215,37 @@ fn invalid_literal_sizes_report_errors_and_recover_at_the_width_limits() {
 /// (`verilator --lint-only --timing -Wno-fatal --top-module top top.sv`).
 /// `the_references_and_iapyx_reject_the_same_bad_elaboration` holds one of
 /// them against both.
+///
+/// The grammar writes the one `x` or `z` digit with underscores after it
+/// (Annex A.8.7 of both standards), so a decimal number with a second one is
+/// refused in the same three places, in words of its own, whatever its size
+/// and its sign (#787). Measured on 2026-12-22 by the same two commands,
+/// with each of the eight written here in each of the three places: Icarus
+/// Verilog 13.0 reports a syntax error for all twenty-four. Verilator 5.054
+/// reads each in the two assignments, and as a range bound it stops at each
+/// with an internal error over the unknown bits it read, `toUQuad with
+/// 4-state 8'bzzzzzzzz` for `8'dzz`, as it does at `8'dz`.
+/// `a_decimal_number_with_a_second_x_or_z_digit_is_refused_as_icarus_refuses_it`
+/// (`elaboration_differential.rs`) holds four of them against both, in a
+/// net declaration assignment and in a parameter.
 #[test]
 fn a_literal_the_grammar_does_not_have_is_refused_where_the_lowering_pass_reads_it() {
-    let refusal = "a digit is not one of the number's base";
-    for literal in ["8'd1x", "8'dx1", "8'd1z", "8'h_"] {
+    let digit = "a digit is not one of the number's base";
+    let second = "a decimal number may not have more than one `x` or `z` digit";
+    for (literal, refusal) in [
+        ("8'd1x", digit),
+        ("8'dx1", digit),
+        ("8'd1z", digit),
+        ("8'h_", digit),
+        ("8'dzz", second),
+        ("8'dz_z", second),
+        ("8'dxx", second),
+        ("8'd?z", second),
+        ("8'dZz", second),
+        ("8'd??", second),
+        ("'dzz", second),
+        ("8'sdzz", second),
+    ] {
         for (place, program, at) in [
             (
                 "a net declaration assignment",
@@ -1252,15 +1290,13 @@ fn a_literal_the_grammar_does_not_have_is_refused_where_the_lowering_pass_reads_
             }
         }
     }
-    // One `x` digit is a decimal number, and so are `z` digits alone, here
-    // as in a parameter. The grammar writes one `x` or `z` digit and
-    // underscores after it (IEEE 1364-2005 Annex A.8.7), so `8'dz_z` is read
-    // more widely than it is written there. Measured on 2026-12-22 with the
-    // net declaration assignment of each as `top.sv`, by the two commands
-    // above: both references read `8'dx`; Icarus Verilog 13.0 reports a
-    // syntax error for `8'dz_z`, and Verilator 5.054 reads it.
-    let found =
-        plain("module top; wire [7:0] w = 8'dx; wire [7:0] v; assign v = 8'dz_z; endmodule");
+    // One `x` digit is a decimal number, and so is one `z` digit with an
+    // underscore after it, here as in a parameter: the grammar writes one
+    // `x` or `z` digit and underscores after it (IEEE 1364-2005 Annex
+    // A.8.7). Measured on 2026-12-22 with the net declaration assignment of
+    // each as `top.sv`, by the two commands above: both references read
+    // `8'dx` and `8'dz_`.
+    let found = plain("module top; wire [7:0] w = 8'dx; wire [7:0] v; assign v = 8'dz_; endmodule");
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     let values: Vec<(u32, String, bool)> = assigns(&found, "top")
         .iter()
@@ -2355,6 +2391,105 @@ fn positional_and_named_connections_are_not_mixed_in_one_instantiation() {
     let found = systemverilog(&top(".*"));
     assert!(!found.has_errors(), "{}", found.render());
     assert_eq!(connections(&found, "top.u"), all("a"));
+}
+
+#[test]
+fn a_wildcard_connection_is_written_at_most_once_in_the_connections_of_an_instance() {
+    // "The .* token shall appear at most once in a list of port
+    // connections" (IEEE 1800-2017 Annex A, footnote 29, on
+    // `list_of_port_connections` in A.4.1.1), and "The .* token can only
+    // appear at most once in the port list" (§23.3.2.4). Each `.*` after
+    // the first is reported where it is written and connects nothing; the
+    // first connects as it does alone. Verilator 5.054 refuses the form
+    // with `Duplicate .* in an instance`, and Icarus Verilog 13.0 accepts
+    // it. Measured on 2026-12-22 with the pinned releases.
+    let leaf = "module leaf(input logic a, input logic b, output logic y); endmodule\n";
+    let top = |written: &str| {
+        format!("{leaf}module top;\n  logic p, q, r, a, b, y;\n  leaf u({written});\nendmodule\n")
+    };
+    let again = |column: usize| {
+        format!(
+            "top.sv:4:{column}: `.*` shall appear at most once in the port connections of an instance of `leaf`"
+        )
+    };
+    let mixed = |column: usize| {
+        format!(
+            "top.sv:4:{column}: positional and named port connections shall not be mixed in one instantiation of `leaf`"
+        )
+    };
+    // The errors of each list, as the `.*` each is written at, counted from
+    // zero, with whether it reports the repeated `.*` or the mixed forms.
+    for (written, errors, connected) in [
+        (".*, .*", vec![(1, true)], [Some("a"), Some("b"), Some("y")]),
+        (
+            ".*, .a(p), .*",
+            vec![(1, true)],
+            [Some("p"), Some("b"), Some("y")],
+        ),
+        (
+            ".a(p), .*, .b(q), .*",
+            vec![(1, true)],
+            [Some("p"), Some("q"), Some("y")],
+        ),
+        (
+            ".*, .*, .*",
+            vec![(1, true), (2, true)],
+            [Some("a"), Some("b"), Some("y")],
+        ),
+        // A connection of a mixed list is refused for the mixed forms, and
+        // the list is reported once for them.
+        ("p, .*, .*", vec![(0, false)], [Some("p"), None, None]),
+    ] {
+        let source = top(written);
+        let found = systemverilog(&source);
+        let stars: Vec<usize> = source
+            .lines()
+            .nth(3)
+            .unwrap()
+            .match_indices(".*")
+            .map(|(at, _)| at + 1)
+            .collect();
+        let expected: Vec<String> = errors
+            .into_iter()
+            .map(|(star, repeated)| {
+                if repeated {
+                    again(stars[star])
+                } else {
+                    mixed(stars[star])
+                }
+            })
+            .collect();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            expected,
+            "{written}: {}",
+            found.render()
+        );
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                .all(|diagnostic| diagnostic.code == Code::Connection),
+            "{written}: {:?}",
+            found.diagnostics
+        );
+        assert_eq!(
+            connections(&found, "top.u"),
+            connected.map(|name| name.map(str::to_owned)),
+            "{written}"
+        );
+    }
+    // Each instance of an instantiation has a list of its own.
+    let found = systemverilog(&top(".*), v(.*"));
+    assert!(!found.has_errors(), "{}", found.render());
+    for path in ["top.u", "top.v"] {
+        assert_eq!(
+            connections(&found, path),
+            ["a", "b", "y"].map(|name| Some(name.to_owned())),
+            "{path}"
+        );
+    }
 }
 
 #[test]
@@ -7742,7 +7877,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  import \"DPI-C\" function void f();\n",
         "  constraint other::c { x > 0; }\n",
         "  wire [3:0] r [0:$shortrealtobits(4)];\n",
-        "  specify specparam t = 1; (x => y) = t; endspecify\n",
+        "  specify specparam t = 1; $setup(x, y, t); endspecify\n",
         "  parameter struct packed { logic a; } S = 1;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
         "  task tsk; input a; $display(a); endtask\n",
@@ -9174,10 +9309,11 @@ fn a_specparam_of_a_specify_block_is_declared_in_each_instance() {
     }
 }
 
-/// A specify block declares more than specparams. A path, a system timing
-/// check and a pulse style declaration are not read yet, and each is
+/// A specify block declares more than specparams and paths. A system
+/// timing check and a pulse style declaration are not read yet, and each is
 /// reported where it stands, as a `PATHPULSE$` specparam is, with the section
-/// of the specify blocks; the rest of the block and of the design is read.
+/// of the specify blocks; the rest of the block and of the design is read,
+/// its paths among it.
 #[test]
 fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
     let found = systemverilog(concat!(
@@ -9214,9 +9350,6 @@ fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
         unread,
         [
             "top.sv:3:22: a `PATHPULSE$` specparam",
-            "top.sv:4:5: a path declaration",
-            "top.sv:5:5: a path declaration",
-            "top.sv:6:5: a path declaration",
             "top.sv:7:5: a system timing check",
             "top.sv:8:5: a system timing check",
             "top.sv:9:5: a pulse style declaration",
@@ -9238,6 +9371,14 @@ fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
         ObjKind::Specparam { value, .. } => assert_eq!(value, &Some(Const::int(1, 32, true))),
         kind => panic!("`t` is {kind:?}, not a specparam"),
     }
+    assert_eq!(
+        paths(&found, "top"),
+        [
+            "(a => y) = (t)",
+            "if (b) (a => y) = (t)",
+            "(b *> y) = (1, 2)"
+        ]
+    );
 }
 
 /// A specparam of a specify block shares the namespace of the module with
@@ -9526,7 +9667,7 @@ fn a_scalar_pathpulse_specparam_is_reported_where_it_stands() {
         ),
         (
             "module top(input a, output y);\nspecify\nspecparam PATHPULSE$ = 3;\n(a => y) = 1;\nendspecify\nendmodule\n",
-            vec!["top.sv:3:11: a `PATHPULSE$` specparam", "top.sv:4:1: a path declaration"],
+            vec!["top.sv:3:11: a `PATHPULSE$` specparam"],
         ),
         (
             "module top; specparam PATHPULSE$a$b = 3; endmodule\n",
@@ -9548,6 +9689,769 @@ fn a_scalar_pathpulse_specparam_is_reported_where_it_stands() {
                 .iter()
                 .all(|object| !object.name.starts_with("PATHPULSE$")),
             "{program}"
+        );
+    }
+}
+
+/// A path declaration of a specify block is a module path of the instance
+/// (IEEE 1364-2005 clause 14; IEEE 1800 §30.4, §30.5): the design holds its
+/// condition, the edge and the polarity it names, its ends as references
+/// to the ports of the instance, its data source and its delays as they
+/// are written, without their parentheses or with them. A select of a
+/// terminal reads the parameters of the instance, so two instances of one
+/// module hold different paths.
+#[test]
+fn the_module_paths_of_a_specify_block_are_held_by_each_instance() {
+    let found = plain(concat!(
+        "module leaf(a, b, c, en, clk, d, y, z, q, bus);\n",
+        "  parameter W = 4;\n",
+        "  input a, b, c, en, clk, d;\n",
+        "  output y, z;\n",
+        "  output reg q;\n",
+        "  inout [W-1:0] bus;\n",
+        "  specify\n",
+        "    specparam tr = 2, tf = 3;\n",
+        "    (a => y) = 1;\n",
+        "    (a, b *> z, q) = (tr, tf);\n",
+        "    (b +=> y) = (1:2:3, 4:5:6, 7:8:9);\n",
+        "    (c -*> q) = tr + 1;\n",
+        "    if (en & ~b) (c => y) = 1.5;\n",
+        "    ifnone (c => y) = 4;\n",
+        "    (posedge clk => (q +: d)) = (tr, tf);\n",
+        "    (negedge clk *> (q, y -: d & en)) = 1;\n",
+        "    (clk => (q : d)) = 1;\n",
+        "    (bus[W-1] *> bus[0]) = (W - 1) * tr, 2;\n",
+        "    (bus[W-1:1] => bus[W-2:0]) = 1, 2, 3, 4, 5, 6;\n",
+        "  endspecify\n",
+        "endmodule\n",
+        "module top;\n",
+        "  wire a, b, c, en, clk, d, y, z, q;\n",
+        "  wire [3:0] wide;\n",
+        "  wire [1:0] narrow;\n",
+        "  leaf u (a, b, c, en, clk, d, y, z, q, wide);\n",
+        "  leaf #(2) v (a, b, c, en, clk, d, y, z, q, narrow);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let common = [
+        "(a => y) = (1)",
+        "(a, b *> z, q) = (tr, tf)",
+        "(b +=> y) = (1:2:3, 4:5:6, 7:8:9)",
+        "(c -*> q) = (tr + 1)",
+        "if (en & ~b) (c => y) = (1.5)",
+        "ifnone (c => y) = (4)",
+        "(posedge clk => (q +: d)) = (tr, tf)",
+        "(negedge clk *> (q, y -: d & en)) = (1)",
+        "(clk => (q : d)) = (1)",
+    ];
+    let with = |selected: [&str; 2]| -> Vec<String> {
+        common
+            .iter()
+            .chain(&selected)
+            .map(|path| (*path).to_owned())
+            .collect()
+    };
+    assert_eq!(
+        paths(&found, "top.u"),
+        with([
+            "(bus[3] *> bus[0]) = ((W - 1) * tr, 2)",
+            "(bus[3:1] => bus[2:0]) = (1, 2, 3, 4, 5, 6)",
+        ])
+    );
+    assert_eq!(
+        paths(&found, "top.v"),
+        with([
+            "(bus[1] *> bus[0]) = ((W - 1) * tr, 2)",
+            "(bus[1:1] => bus[0:0]) = (1, 2, 3, 4, 5, 6)",
+        ])
+    );
+    // The paths are the instance's own, in the order they are written.
+    let design = &found.design;
+    let u = instance(&found, "top.u");
+    let held: Vec<_> = design.paths_of(u).map(|id| design.path(id)).collect();
+    assert_eq!(design.paths().len(), 22);
+    assert!(held.iter().all(|path| path.instance == u));
+    assert!(held
+        .iter()
+        .all(|path| Some(path.scope) == design.instance(u).scope));
+    let position = |index: usize| design.position(held[index].loc).unwrap().to_string();
+    assert_eq!(position(0), "top.v:9:5");
+    assert_eq!(position(5), "top.v:14:5");
+
+    let simple = held[0];
+    assert_eq!(simple.condition, PathCondition::Unconditional);
+    assert_eq!(simple.edge, None);
+    assert_eq!(simple.polarity, None);
+    assert_eq!(simple.connection, PathConnection::Parallel);
+    assert!(!simple.is_edge_sensitive());
+    let names = |end: ExprId, path: &str| expr(&found, end).kind == Ref(object(&found, path));
+    assert!(names(simple.sources[0], "top.u.a"));
+    assert!(names(simple.destinations[0], "top.u.y"));
+    assert_eq!(simple.delays.len(), 1);
+
+    assert_eq!(held[1].connection, PathConnection::Full);
+    assert_eq!((held[1].sources.len(), held[1].destinations.len()), (2, 2));
+    assert_eq!(held[2].polarity, Some(Polarity::Positive));
+    assert_eq!(held[2].delays.len(), 3);
+    assert_eq!(held[3].polarity, Some(Polarity::Negative));
+    assert!(matches!(held[4].condition, PathCondition::If(_)));
+    assert_eq!(held[5].condition, PathCondition::Ifnone);
+
+    let rising = held[6];
+    assert_eq!(rising.edge, Some(Edge::Posedge));
+    assert!(rising.is_edge_sensitive());
+    let source = rising.data_source.expect("a data source");
+    assert_eq!(source.polarity, Some(Polarity::Positive));
+    assert!(names(source.expr, "top.u.d"));
+    assert_eq!(held[7].edge, Some(Edge::Negedge));
+    assert_eq!(
+        held[7].data_source.unwrap().polarity,
+        Some(Polarity::Negative)
+    );
+    assert_eq!(held[8].edge, None);
+    assert_eq!(held[8].data_source.unwrap().polarity, None);
+    assert_eq!(held[10].delays.len(), 6);
+}
+
+/// Read as IEEE 1800, the edge of an edge-sensitive path may be `edge`
+/// (A.7.4), either transition of the source.
+#[test]
+fn an_edge_sensitive_path_takes_edge_in_systemverilog() {
+    let found = systemverilog(concat!(
+        "module top(input clk, d, output logic q);\n",
+        "  specify (edge clk => (q : d)) = (1, 2); endspecify\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(paths(&found, "top"), ["(edge clk => (q : d)) = (1, 2)"]);
+    let design = &found.design;
+    let path = design.path(design.paths_of(instance(&found, "top")).next().unwrap());
+    assert_eq!(path.edge, Some(Edge::Both));
+}
+
+/// The source of a module path is a net of an input or an inout port, and
+/// its destination a net or a variable of an output or an inout port (IEEE
+/// 1800 §30.4.1); a path connects scalars and vectors (§30.4). Anything
+/// else is an error at the name, and the instance holds no such path.
+#[test]
+fn the_ends_of_a_module_path_are_ports_of_the_right_direction() {
+    let found = systemverilog(concat!(
+        "module top(input a, input var logic v, output y, output logic q, inout io,\n",
+        "           ref logic r, input real x, input wire u [1:0]);\n",
+        "  wire w; parameter P = 1; localparam L = 1; event e;\n",
+        "  specify\n",
+        "    specparam s = 1;\n",
+        "    (io => io) = 1;\n",
+        "    (a => q) = 1;\n",
+        "    (w => y) = 1;\n",
+        "    (y => q) = 1;\n",
+        "    (v => y) = 1;\n",
+        "    (a => a) = 1;\n",
+        "    (a => w) = 1;\n",
+        "    (a => r) = 1;\n",
+        "    (r => y) = 1;\n",
+        "    (P => y) = 1;\n",
+        "    (L => y) = 1;\n",
+        "    (s => y) = 1;\n",
+        "    (e => y) = 1;\n",
+        "    (nope => y) = 1;\n",
+        "    (a => nope) = 1;\n",
+        "    (x *> y) = 1;\n",
+        "    (u *> y) = 1;\n",
+        "    (a, w *> y, a) = 1;\n",
+        "  endspecify\n",
+        "endmodule\n",
+    ));
+    let source = "the source of a module path is a net of an input or an inout port \
+                  (IEEE 1800 §30.4.1)";
+    let destination = "the destination of a module path is a net or a variable of an output or \
+                       an inout port (IEEE 1800 §30.4.1)";
+    let shape = "a module path connects scalars and vectors (IEEE 1800 §30.4)";
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            format!("top.sv:8:6: {source}: `w` is no port of the module"),
+            format!("top.sv:9:6: {source}: `y` is an output port"),
+            format!("top.sv:10:6: {source}: `v` is a variable"),
+            format!("top.sv:11:11: {destination}: `a` is an input port"),
+            format!("top.sv:12:11: {destination}: `w` is no port of the module"),
+            format!("top.sv:13:11: {destination}: `r` is a ref port"),
+            format!("top.sv:14:6: {source}: `r` is a ref port"),
+            format!("top.sv:15:6: {source}: `P` is a parameter"),
+            format!("top.sv:16:6: {source}: `L` is a localparam"),
+            format!("top.sv:17:6: {source}: `s` is a specparam"),
+            format!("top.sv:18:6: {source}: `e` is a named event"),
+            "top.sv:19:6: nothing declares `nope`".to_owned(),
+            "top.sv:20:11: nothing declares `nope`".to_owned(),
+            format!("top.sv:21:6: {shape}: `x` is of type `real`"),
+            format!("top.sv:22:6: {shape}: `u` is an unpacked array"),
+            // Every end of a list is checked.
+            format!("top.sv:23:9: {source}: `w` is no port of the module"),
+            format!("top.sv:23:17: {destination}: `a` is an input port"),
+        ],
+        "{}",
+        found.render()
+    );
+    assert!(found
+        .diagnostics
+        .iter()
+        .all(|diagnostic| matches!(diagnostic.code, Code::Path | Code::Undeclared)));
+    assert_eq!(paths(&found, "top"), ["(io => io) = (1)", "(a => q) = (1)"]);
+}
+
+/// A terminal of a module path may select a bit or a part of its port
+/// (IEEE 1800 A.7.3 `constant_range_expression`). The index and the bounds
+/// are constants of the instance; a part select runs as the range of the
+/// declaration does, an indexed one has a positive width and a scalar
+/// takes no select (§11.5.1); and the select names bits the port has
+/// (§30.4.1). The design holds the select with the values the instance
+/// gives it.
+#[test]
+fn a_select_in_a_terminal_of_a_module_path_reads_the_constants_of_the_instance() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter W = 4) (\n",
+        "  input a, input wire [W-1:0] v, input wire [0:3] up, input wire [1:0][3:0] pk,\n",
+        "  output y, output logic [W-1:0] w, output int n, output wire [7:0] wide);\n",
+        "  localparam L = 1;\n",
+        "  specify\n",
+        "    specparam s = 2;\n",
+        "    (v[W-1] *> n[31]) = 1;\n",
+        "    (v[s] *> n[L +: 2]) = 1;\n",
+        "    (v[3 -: 2] => w[1:0]) = 1;\n",
+        "    (up[0:1] => w[1:0]) = 1;\n",
+        "    (pk[1] => w) = 1;\n",
+        "    (pk[1:0] => wide) = 1;\n",
+        "    (up[1:0] *> y) = 1;\n",
+        "    (v[W] *> y) = 1;\n",
+        "    (v[0 +: 0] *> y) = 1;\n",
+        "    (v[1 -: 3] *> y) = 1;\n",
+        "    (v[a] *> y) = 1;\n",
+        "    (v[1.5] *> y) = 1;\n",
+        "    (a[0] *> y) = 1;\n",
+        "  endspecify\n",
+        "endmodule\n",
+        "module top;\n",
+        "  wire a, y; wire [3:0] v4, up; wire [1:0] v2; wire [1:0][3:0] pk;\n",
+        "  logic [3:0] w4; logic [1:0] w2; int n; wire [7:0] wide;\n",
+        "  leaf four (a, v4, up, pk, y, w4, n, wide);\n",
+        "  leaf #(2) two (a, v2, up, pk, y, w2, n, wide);\n",
+        "endmodule\n",
+    ));
+    let index = "the index of a select in a terminal of a module path";
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            // `four`, where `v` and `w` are `[3:0]`.
+            "top.sv:13:8: the terminal `up[1:0]` of a module path is reversed: `up` is declared \
+             `0:3` (IEEE 1800 §11.5.1)",
+            "top.sv:14:7: the terminal `v[4]` of a module path is out of range: `v` is declared \
+             `3:0`",
+            "top.sv:15:13: the width of the indexed part select `v[0+:0]` must be positive \
+             (IEEE 1800 §11.5.1)",
+            "top.sv:16:7: the terminal `v[1-:3]` of a module path is out of range: `v` is \
+             declared `3:0`",
+            "top.sv:17:8: `a` is a variable: a constant expression may only read parameters, \
+             localparams, specparams, genvars and the members of enums",
+            &format!("top.sv:18:8: {index} must be a known 64-bit integer"),
+            "top.sv:19:7: the terminal of a module path selects a bit of `a`, which its \
+             declaration gives no range (IEEE 1800 §11.5.1)",
+            // `two`, where they are `[1:0]`: what `four` reads is out of
+            // range here, and the element of `pk` is wider than `w`.
+            "top.sv:8:7: the terminal `v[2]` of a module path is out of range: `v` is declared \
+             `1:0`",
+            "top.sv:9:7: the terminal `v[3-:2]` of a module path is out of range: `v` is \
+             declared `1:0`",
+            "top.sv:11:5: a parallel connection `=>` joins a source and a destination of the \
+             same number of bits (IEEE 1800 §30.4.5): `pk` gives 4 and `w` gives 2; a full \
+             connection `*>` joins any",
+            "top.sv:14:7: the terminal `v[2]` of a module path is out of range: `v` is declared \
+             `1:0`",
+            "top.sv:16:7: the terminal `v[1-:3]` of a module path is out of range: `v` is \
+             declared `1:0`",
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        paths(&found, "top.four"),
+        [
+            "(v[3] *> n[31]) = (1)",
+            "(v[2] *> n[1 +: 2]) = (1)",
+            "(v[3 -: 2] => w[1:0]) = (1)",
+            "(up[0:1] => w[1:0]) = (1)",
+            "(pk[1] => w) = (1)",
+            "(pk[1:0] => wide) = (1)",
+        ]
+    );
+    assert_eq!(
+        paths(&found, "top.two"),
+        [
+            "(v[1] *> n[31]) = (1)",
+            "(up[0:1] => w[1:0]) = (1)",
+            "(pk[1:0] => wide) = (1)",
+        ]
+    );
+    // The design holds the values, not the expressions that gave them.
+    let design = &found.design;
+    let first = design.path(
+        design
+            .paths_of(instance(&found, "top.four"))
+            .next()
+            .unwrap(),
+    );
+    let ExprKind::Select { base, select } = &expr(&found, first.sources[0]).kind else {
+        panic!("a select");
+    };
+    assert_eq!(expr(&found, *base).kind, Ref(object(&found, "top.four.v")));
+    let Select::Bit(bit) = select else {
+        panic!("a bit select");
+    };
+    assert_eq!(integer(&found, *bit), (32, bits(32, 3), true));
+}
+
+/// A bit or part select of a `vectored` net is refused in a terminal of a
+/// module path as it is in an expression, and the whole net is a terminal.
+#[test]
+fn a_terminal_of_a_module_path_does_not_select_a_vectored_net() {
+    let found = plain(concat!(
+        "module top(a, y);\n",
+        "  input [3:0] a; wire vectored [3:0] a; output y;\n",
+        "  specify (a[0] *> y) = 1; (a *> y) = 2; endspecify\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:3:13: `a` is declared `vectored`: iapyx does not read a bit or part select of it \
+          (an implementation choice, IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2)"],
+        "{}",
+        found.render()
+    );
+    assert_eq!(paths(&found, "top"), ["(a *> y) = (2)"]);
+}
+
+/// A parallel connection joins one source and one destination of the same
+/// number of bits; a full connection joins lists of any (IEEE 1800
+/// §30.4.5, §30.4.6).
+#[test]
+fn a_parallel_connection_joins_one_source_and_one_destination_of_one_width() {
+    let found = plain(concat!(
+        "module top(a, b, v, y, z, w, clk, q, qn);\n",
+        "  input a, b, clk; input [3:0] v; output y, z; output [3:0] w; output reg q, qn;\n",
+        "  specify\n",
+        "    (v => w) = 1;\n",
+        "    (v[1:0] => w[3:2]) = 1;\n",
+        "    (a, b, v *> y, z, w) = 1;\n",
+        "    (v *> y) = 1;\n",
+        "    (v => y) = 1;\n",
+        "    (a => w[2:0]) = 1;\n",
+        "    (a, b => y) = 1;\n",
+        "    (posedge clk => (q, qn : a)) = 1;\n",
+        "    (posedge clk, a => (q : b)) = 1;\n",
+        "  endspecify\n",
+        "endmodule\n",
+    ));
+    let width = |source: &str, destination: &str| {
+        format!(
+            "a parallel connection `=>` joins a source and a destination of the same number of \
+             bits (IEEE 1800 §30.4.5): {source} and {destination}; a full connection `*>` joins \
+             any"
+        )
+    };
+    let one = "a parallel connection `=>` joins one source and one destination (IEEE 1800 \
+               §30.4.5); a full connection `*>` joins a list of them";
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            format!("top.v:8:5: {}", width("`v` gives 4", "`y` gives 1")),
+            format!("top.v:9:5: {}", width("`a` gives 1", "`w` gives 3")),
+            format!("top.v:10:5: {one}"),
+            format!("top.v:11:5: {one}"),
+            format!("top.v:12:5: {one}"),
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        paths(&found, "top"),
+        [
+            "(v => w) = (1)",
+            "(v[1:0] => w[3:2]) = (1)",
+            "(a, b, v *> y, z, w) = (1)",
+            "(v *> y) = (1)",
+        ]
+    );
+}
+
+/// A module path takes one, two, three, six or twelve delays (IEEE 1800
+/// §30.5.1), each a constant expression of the instance that may read its
+/// parameters and its specparams and call a constant function, and each
+/// possibly a `min:typ:max`. A negative delay is held as it is written: it
+/// is treated as zero where the path is used (§30.5).
+#[test]
+fn the_delays_of_a_module_path_are_constants_and_one_two_three_six_or_twelve() {
+    let found = plain(concat!(
+        "module top(a, y);\n",
+        "  input a; output y; wire w; reg r;\n",
+        "  parameter P = 3; parameter real R = 0.5;\n",
+        "  function integer twice; input integer x; twice = 2 * x; endfunction\n",
+        "  specify\n",
+        "    specparam t = 2, neg = -1;\n",
+        "    (a => y) = (1, 2);\n",
+        "    (a => y) = (1, 2, 3);\n",
+        "    (a => y) = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);\n",
+        "    (a => y) = (P * t, R + t:P:twice(P));\n",
+        "    (a => y) = -1, neg;\n",
+        "    (a => y) = (1, 2, 3, 4);\n",
+        "    (a => y) = 1, 2, 3, 4, 5;\n",
+        "    (a => y) = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);\n",
+        "    (a => y) = w;\n",
+        "    (a => y) = (1, r + 1);\n",
+        "    (a => y) = a;\n",
+        "    (a => y) = nope;\n",
+        "    (a => y) = $time;\n",
+        "    (a => y) = (a:1:2);\n",
+        "    (a => y) = (1:2:a);\n",
+        "    (a => y) = (1:2:r) * 2;\n",
+        "    (a => y) = ((0:0:1) ? w : 2);\n",
+        "  endspecify\n",
+        "endmodule\n",
+    ));
+    let count = "a module path takes 1, 2, 3, 6 or 12 delays (IEEE 1800 §30.5.1): this one gives";
+    let variable = "is a variable: a constant expression may only read parameters, localparams, \
+                    specparams, genvars and the members of enums";
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            format!("top.v:12:16: {count} 4"),
+            format!("top.v:13:16: {count} 5"),
+            format!("top.v:14:16: {count} 13"),
+            format!("top.v:15:16: `w` {variable}"),
+            format!("top.v:16:20: `r` {variable}"),
+            format!("top.v:17:16: `a` {variable}"),
+            // The evaluator of constant expressions reports the name.
+            "top.v:18:16: `nope` is not a name this scope knows".to_owned(),
+            "top.v:19:16: `$time` is not a constant system function".to_owned(),
+            format!("top.v:20:17: `a` {variable}"),
+            format!("top.v:21:21: `a` {variable}"),
+            format!("top.v:22:21: `r` {variable}"),
+            format!("top.v:23:27: `w` {variable}"),
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        paths(&found, "top"),
+        [
+            "(a => y) = (1, 2)",
+            "(a => y) = (1, 2, 3)",
+            "(a => y) = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)",
+            "(a => y) = (P * t, R + t:P:twice(P))",
+            "(a => y) = (-1, neg)",
+        ]
+    );
+}
+
+/// A specparam used in a path delay selects the same corner as the
+/// surrounding expression, including through another specparam.
+#[test]
+fn module_path_delays_read_named_and_inline_triples_at_the_same_corner() {
+    for (triple, delay, valid) in [
+        ("0:1:1", "SELECT ? 1 : a", false),
+        ("1:1:0", "SELECT ? 1 : a", false),
+        ("0:1:1", "(1:0:0) ? (SELECT ? a : 1) : 1", true),
+    ] {
+        let inline = format!("({triple})");
+        for selector in [inline.as_str(), "S", "alias_s"] {
+            let delay = delay.replace("SELECT", selector);
+            let source = format!(
+                "module top(input a, output y); assign y = a; specify
+                   specparam S = {triple};
+                   specparam [1:0] alias_s = S;
+                   (a => y) = ({delay});
+                 endspecify endmodule"
+            );
+            let found = plain(&source);
+            let errors: Vec<_> = found
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == Severity::Error)
+                .collect();
+            assert_eq!(
+                errors.len(),
+                usize::from(!valid),
+                "{source}\n{}",
+                found.render()
+            );
+            if let [error] = errors.as_slice() {
+                assert_eq!(error.code, Code::Path);
+                assert!(
+                    error.message.contains("`a` is a variable"),
+                    "{}",
+                    found.render()
+                );
+            }
+            assert_eq!(paths(&found, "top").len(), usize::from(valid), "{source}");
+        }
+    }
+}
+
+#[test]
+fn a_ranged_specparam_in_a_path_delay_converts_each_instances_corner_value() {
+    let found = plain(
+        "module leaf #(parameter P = 4)(input a, output y);
+           assign y = a;
+           specify
+             specparam [1:0] S = P:2:3;
+             (a => y) = (S ? 1 : a);
+           endspecify
+         endmodule
+         module top(input a, output y, z);
+           leaf #(4) zero(a, y);
+           leaf #(5) one(a, z);
+         endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(
+        errors[0].contains("`a` is a variable"),
+        "{}",
+        found.render()
+    );
+    assert!(paths(&found, "top.zero").is_empty());
+    assert_eq!(paths(&found, "top.one").len(), 1);
+}
+
+/// A min:typ:max used as an operand keeps its parentheses when the
+/// design writes out the path, so reparsing it builds the same expression.
+#[test]
+fn module_path_delay_operands_round_trip() {
+    let program =
+        |path: &str| format!("module top(input a, output y); specify {path}; endspecify endmodule");
+    let original = plain(&program("(a => y) = (1:2:3) * 2"));
+    assert!(!original.has_errors(), "{}", original.render());
+    let printed = paths(&original, "top");
+    assert_eq!(printed, ["(a => y) = ((1:2:3) * 2)"]);
+    let reparsed = plain(&program(&printed[0]));
+    assert!(!reparsed.has_errors(), "{}", reparsed.render());
+    let delay = reparsed.design.paths()[0].delays[0];
+    let ExprKind::Binary {
+        op: BinaryOp::Mul,
+        lhs,
+        ..
+    } = expr(&reparsed, delay).kind
+    else {
+        panic!("expected multiplication at the root of the printed delay");
+    };
+    assert!(matches!(expr(&reparsed, lhs).kind, MinTypMax { .. }));
+}
+
+/// `ifnone` stands before a simple path, and a module path that has one
+/// has no unconditional simple path (IEEE 1800 §30.4.4.4): an `ifnone`
+/// path and an unconditional simple path that connect one bit of a source
+/// to one bit of a destination between them are an error at the later of
+/// the two. A parallel connection joins the bits of its ends in order, so
+/// two paths between the same ports can share no bit.
+#[test]
+fn an_ifnone_path_is_simple_and_excludes_an_unconditional_path_for_its_module_path() {
+    let found = plain(concat!(
+        "module top(a, b, v, y, w);\n",
+        "  input a, b; input [3:0] v; output y; output [3:0] w;\n",
+        "  specify\n",
+        "    if (b) (a => y) = 1;\n",
+        "    ifnone (a => y) = 2;\n",
+        "    (b => y) = 3;\n",
+        "    ifnone (v[1:0] => w[1:0]) = 1;\n",
+        "    (v[3:2] => w[3:2]) = 1;\n",
+        "    (v[1] *> w[3]) = 1;\n",
+        "    (v[2:1] => w[1:0]) = 1;\n",
+        "    (posedge a => (y : b)) = 1;\n",
+        "    (v[2:1] => w[2:1]) = 1;\n",
+        "    (v *> w) = 1;\n",
+        "    (v[0] *> w[0]) = 1;\n",
+        "    (a => y) = 4;\n",
+        "    (b *> w[2]) = 1;\n",
+        "    ifnone (a, b *> w[3:2], y) = 1;\n",
+        "    ifnone (posedge a => (y : b)) = 1;\n",
+        "    ifnone (a => (y : b)) = 1;\n",
+        "  endspecify\n",
+        "endmodule\n",
+    ));
+    let after_ifnone = |source: &str, destination: &str| {
+        format!(
+            "an unconditional path from `{source}` to `{destination}`, which an `ifnone` path \
+             declares too: a module path takes one or the other (IEEE 1800 §30.4.4.4)"
+        )
+    };
+    let after_unconditional = |source: &str, destination: &str| {
+        format!(
+            "an `ifnone` path from `{source}` to `{destination}`, which an unconditional path \
+             declares too: a module path takes one or the other (IEEE 1800 §30.4.4.4)"
+        )
+    };
+    let simple = "`ifnone` stands before a simple module path, and this one is edge-sensitive \
+                  (IEEE 1800 §30.4.4.4)";
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            format!("top.v:12:5: {}", after_ifnone("v", "w")),
+            format!("top.v:13:5: {}", after_ifnone("v", "w")),
+            format!("top.v:14:5: {}", after_ifnone("v", "w")),
+            format!("top.v:15:5: {}", after_ifnone("a", "y")),
+            // The list of the `ifnone` path shares `b` to `y`, `b` to
+            // `w[2]` and `a` to `y` with the three paths before it.
+            format!("top.v:17:5: {}", after_unconditional("b", "y")),
+            format!("top.v:17:5: {}", after_unconditional("a", "y")),
+            format!("top.v:17:5: {}", after_unconditional("b", "w")),
+            format!("top.v:18:5: {simple}"),
+            format!("top.v:19:5: {simple}"),
+        ],
+        "{}",
+        found.render()
+    );
+    // Each error names the other declaration.
+    let noted: Vec<String> = found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| !diagnostic.notes.is_empty())
+        .map(|diagnostic| {
+            let at = |loc| found.design.position(loc).unwrap().to_string();
+            format!(
+                "{} <- {}",
+                at(diagnostic.loc.unwrap()),
+                at(diagnostic.notes[0].loc)
+            )
+        })
+        .collect();
+    assert_eq!(
+        noted,
+        [
+            "top.v:12:5 <- top.v:7:5",
+            "top.v:13:5 <- top.v:7:5",
+            "top.v:14:5 <- top.v:7:5",
+            "top.v:15:5 <- top.v:5:5",
+            "top.v:17:5 <- top.v:6:5",
+            "top.v:17:5 <- top.v:15:5",
+            "top.v:17:5 <- top.v:16:5",
+        ]
+    );
+    let expected = [
+        "if (b) (a => y) = (1)",
+        "ifnone (a => y) = (2)",
+        "(b => y) = (3)",
+        "ifnone (v[1:0] => w[1:0]) = (1)",
+        "(v[3:2] => w[3:2]) = (1)",
+        "(v[1] *> w[3]) = (1)",
+        "(v[2:1] => w[1:0]) = (1)",
+        "(posedge a => (y : b)) = (1)",
+        "(b *> w[2]) = (1)",
+    ];
+    assert_eq!(paths(&found, "top"), expected);
+    assert_eq!(found.design.paths().len(), expected.len());
+    // An `ifnone` path beside conditions alone, or alone, is read without
+    // a diagnostic.
+    let found = plain(concat!(
+        "module top(a, b, clk, y, q);\n",
+        "  input a, b, clk; output y; output reg q;\n",
+        "  specify\n",
+        "    if (b) (a => y) = 1;\n",
+        "    if (!b) (a => y) = 2;\n",
+        "    ifnone (a => y) = 3;\n",
+        "    ifnone (b => y) = 4;\n",
+        "    if (a) (posedge clk => (q +: b)) = 1;\n",
+        "    ifnone (clk => q) = 2;\n",
+        "  endspecify\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(paths(&found, "top").len(), 6);
+}
+
+/// The edge of a source and the parentheses around a destination belong
+/// to an edge-sensitive path, which gives the destination a data source in
+/// those parentheses (IEEE 1800 §30.4.3). The condition and the data source
+/// are expressions of the instance: a name nothing declares is an error.
+#[test]
+fn an_edge_sensitive_path_writes_its_data_source_with_its_destination() {
+    let found = plain(concat!(
+        "module top(clk, d, q);\n",
+        "  input clk, d; output reg q;\n",
+        "  specify\n",
+        "    (posedge clk => q) = 1;\n",
+        "    (clk => (q)) = 1;\n",
+        "    (clk => q : d) = 1;\n",
+        "    (clk => (q : nope)) = 1;\n",
+        "    if (nope) (clk => q) = 1;\n",
+        "    (clk => (q : d)) = 1;\n",
+        "    (posedge clk => (q) : d) = 1;\n",
+        "    (posedge clk => (q : d) : missing) = 1;\n",
+        "  endspecify\n",
+        "endmodule\n",
+    ));
+    let edge_sensitive = |names: &str| {
+        format!(
+            "a module path that names {names} is edge-sensitive and gives the destination a \
+             data source, `(posedge clk => (q : d))` (IEEE 1800 §30.4.3)"
+        )
+    };
+    let misplaced = "the destination and the data source of an edge-sensitive path are \
+                     written in parentheses of their own, `(clk => (q : d))` (IEEE 1800 §30.4.3)";
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            format!("top.v:4:6: {}", edge_sensitive("the edge of its source")),
+            format!(
+                "top.v:5:5: {}",
+                edge_sensitive("its destination in parentheses")
+            ),
+            format!("top.v:6:17: {misplaced}"),
+            "top.v:7:18: nothing declares `nope`".to_owned(),
+            "top.v:8:9: nothing declares `nope`".to_owned(),
+            format!("top.v:10:27: {misplaced}"),
+            format!("top.v:11:31: {misplaced}"),
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(paths(&found, "top"), ["(clk => (q : d)) = (1)"]);
+}
+
+/// A module that is instantiated twice reports an error of one of its
+/// paths once, and neither instance holds the path: the second instance
+/// does not take a path the first one refused.
+#[test]
+fn a_path_that_is_reported_is_held_by_no_instance_of_its_module() {
+    let found = plain(concat!(
+        "module leaf(a, y);\n",
+        "  input a; output y; wire w;\n",
+        "  specify (a => y) = 1; (w => y) = 1; (a => y) = w; (a => y) = 2'd9; endspecify\n",
+        "endmodule\n",
+        "module top; wire a, y; leaf u (a, y); leaf v (a, y); endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:3:26: the source of a module path is a net of an input or an inout port \
+             (IEEE 1800 §30.4.1): `w` is no port of the module",
+            "top.v:3:50: `w` is a variable: a constant expression may only read parameters, \
+             localparams, specparams, genvars and the members of enums",
+        ],
+        "{}",
+        found.render()
+    );
+    // A warning of a delay does not cost the instance its path: the
+    // literal keeps the two bits its size gives it.
+    assert_eq!(
+        problems(&found, Severity::Warning),
+        ["top.v:3:64: the literal has more digits than its size keeps"],
+        "{}",
+        found.render()
+    );
+    for instance in ["top.u", "top.v"] {
+        assert_eq!(
+            paths(&found, instance),
+            ["(a => y) = (1)", "(a => y) = (2'd1)"],
+            "{instance}"
         );
     }
 }
@@ -10109,6 +11013,47 @@ fn a_type_query_reads_a_function_declared_inside_a_generate_block() {
             "{declaration}"
         );
     }
+}
+
+#[test]
+fn a_type_query_resolves_nested_calls_in_their_declaring_blocks() {
+    for (variable, program) in nested_function_query::cases() {
+        let found = systemverilog(&program);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{program}\n{}",
+            found.render()
+        );
+        let w = found.design.object(object(&found, variable));
+        assert_eq!(
+            found.design.r#type(w.ty).packed,
+            [Dim::new(6, 0)],
+            "{variable}"
+        );
+    }
+}
+
+#[test]
+fn a_type_query_checks_callees_shadowed_at_the_query_site() {
+    let found = systemverilog(
+        "module top;
+  localparam int W = 7;
+  function automatic [W-1:0] from_module(); return W; endfunction
+  if (1) begin : g
+    int W;
+    localparam int P = 1;
+    function automatic int leaf(); return P; endfunction
+    function automatic [6:0] f(); return leaf() + from_module(); endfunction
+    if (1) begin : h
+      localparam int leaf = 0;
+      logic [$bits(f())-1:0] w;
+    end
+  end
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let w = found.design.object(object(&found, "top.g.h.w"));
+    assert_eq!(found.design.r#type(w.ty).packed, [Dim::new(6, 0)]);
 }
 
 /// A call for a value is a constant function call, with a type query of the
@@ -13944,6 +14889,47 @@ fn an_input_port_default_drives_only_the_instances_that_leave_it_unconnected() {
     assert!(problems(&verilog, Severity::Error)
         .iter()
         .any(|problem| problem.contains("only an output variable may have a port initializer")));
+}
+
+/// A `.*` connects each port to the object of its name in the
+/// instantiating scope; where the scope has no name of a defaulted input,
+/// the port takes its default and nothing is reported (IEEE 1800
+/// §23.3.2.4). Where the name exists, the object is connected and the
+/// default supplies no driver.
+#[test]
+fn a_wildcard_leaves_a_defaulted_input_to_its_default_where_no_name_matches() {
+    let found = systemverilog(concat!(
+        "module leaf(input logic a, input logic b = 1'b0); endmodule\n",
+        "module top; logic a; leaf u(.*); endmodule\n",
+        "module wide; logic a, b; leaf v(.*); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let design = &found.design;
+    let ports = |path: &str| -> Vec<Option<String>> {
+        design
+            .instance(instance(&found, path))
+            .connections
+            .iter()
+            .map(|connection| connection.expr.map(|expr| design.expr_text(expr)))
+            .collect()
+    };
+    assert_eq!(ports("top.u"), [Some("a".to_owned()), None]);
+    assert_eq!(
+        ports("wide.v"),
+        [Some("a".to_owned()), Some("b".to_owned())]
+    );
+    for (path, drives_b) in [("top.u", true), ("wide.v", false)] {
+        let found_one = design.processes_of(instance(&found, path)).any(|process| {
+            match &design.process(process).kind {
+                ProcessKind::Continuous { assigns, .. } => assigns.iter().any(|assign| {
+                    design.expr_text(assign.lhs) == "b" && design.expr_text(assign.rhs) == "1'd0"
+                }),
+                _ => false,
+            }
+        });
+        assert_eq!(found_one, drives_b, "{path}");
+    }
 }
 
 #[test]
@@ -29474,28 +30460,79 @@ fn an_initializer_call_reads_an_omitted_default_among_the_bound_arguments() {
     }
 }
 
-/// A constant call reads an omitted default among the bound arguments
-/// too, and with their values: `f(4)` is 5, the size of the array the
-/// initializer copies (IEEE 1800-2017 §13.5.3, §7.6).
+/// A constant call does not read an omitted default among the bound
+/// arguments. A default of a constant function shall be a constant
+/// expression (IEEE 1800-2017 §13.4.3), and an argument is a variable of
+/// the function, none of the operands §11.2.1 gives a constant expression,
+/// whatever constant the call bound to it: `f(4)` with `b = a + 1` is
+/// refused at the `a` of the default, as Icarus Verilog 13.0 and Verilator
+/// 5.054 refuse it. An argument the call supplies is a variable to a later
+/// default as well, and so is the argument of a function a constant
+/// function calls, which is held to the rules of a constant function too.
+/// A default that reads a parameter of the module is a constant expression,
+/// and so is one that reads the type of an argument and not its value,
+/// `$bits(a)` (§20.6.2).
 #[test]
-fn a_constant_call_reads_an_omitted_default_among_the_bound_arguments() {
-    for (size, expected) in [(5, None), (4, Some(Code::Assignment))] {
-        let found = systemverilog(&format!(
-            "module top;
-               function automatic int f(input int a, input int b = a + 1, input int c = b);
-                 return c;
-               endfunction
-               localparam int P = f(4);
-               task automatic t();
-                 int q[{size}];
-                 int r[P] = q;
-                 $display(r[0]);
-               endtask
-               initial t();
-             endmodule"
-        ));
-        let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
-        assert_eq!(codes, expected.as_slice(), "{size}: {}", found.render());
+fn a_constant_call_does_not_read_an_omitted_default_among_the_bound_arguments() {
+    let read = |functions: &str, call: &str| {
+        systemverilog(&format!(
+            "module top;\n  localparam int K = 4;\n  {functions}\n  localparam int Q = {call};\n\
+             endmodule\n"
+        ))
+    };
+    let variable = |position: &str, name: &str| {
+        format!(
+            "top.sv:{position}: `{name}` is a variable: a constant expression may only read \
+             parameters, localparams, specparams, genvars and the members of enums"
+        )
+    };
+    let two = "function automatic int f(input int a, input int b = a + 1); return b; endfunction";
+    let three = "function automatic int f(input int a, input int b = a + 1, input int c = b); \
+                 return c; endfunction";
+    let nested = "function automatic int g(input int a, input int b = a + 1); return b; \
+                  endfunction\n  \
+                  function automatic int f(input int x); return g(x); endfunction";
+    // An operand the default does not evaluate is an operand of it still,
+    // as one that names a variable of the module is.
+    let skipped = "function automatic int f(input int a, input int b = 0 && a); return b; \
+                   endfunction";
+    for (functions, call, position, name) in [
+        (two, "f(4)", "3:55", "a"),
+        (two, "f(.a(4))", "3:55", "a"),
+        (three, "f(4)", "3:55", "a"),
+        (three, "f(4, 5)", "3:76", "b"),
+        (nested, "f(4)", "3:55", "a"),
+        (skipped, "f(4)", "3:60", "a"),
+    ] {
+        let found = read(functions, call);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [variable(position, name)],
+            "{functions}, {call}: {}",
+            found.render()
+        );
+    }
+    let constant = "function automatic int f(input int a, input int b = K + 1); return b; \
+                    endfunction";
+    let query = "function automatic int f(input int a, input int b = $bits(a)); return b; \
+                 endfunction";
+    for (functions, call, expected) in [
+        (constant, "f(4)", 5),
+        (constant, "f(.a(4))", 5),
+        (query, "f(4)", 32),
+    ] {
+        let found = read(functions, call);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{functions}, {call}: {}",
+            found.render()
+        );
+        match &found.design.object(object(&found, "top.Q")).kind {
+            ObjKind::Param { value, .. } => {
+                assert_eq!(*value, Some(int_const(expected)), "{functions}, {call}");
+            }
+            other => panic!("top.Q is {other:?}"),
+        }
     }
 }
 

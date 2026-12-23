@@ -22,6 +22,9 @@
 //! A method or an index of a string (IEEE 1800-2017 §6.16) is read the
 //! same way, through the typing layer's evaluator over the scope.
 
+mod path_delay;
+
+use path_delay::PathDelay;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 
@@ -42,7 +45,7 @@ use crate::elab::plan::{block_names, loc, simple_name, Parameter, Plan, Value};
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
 };
-use crate::typing::scope::{Binding, ConstantName, Resolver};
+use crate::typing::scope::{Binding, ConstantName, DelayCorner, Resolver};
 use crate::typing::time::{Measure, TimeScale, TimeUnit};
 use crate::typing::{Diagnostics, EvaluationContext, Evaluator, LookupSite, Value as Typed, SELF};
 
@@ -308,6 +311,7 @@ impl Plan {
 #[derive(Clone, Copy)]
 struct Scopes<'a, 'b> {
     plan: &'a Plan,
+    path_delay: Option<&'a PathDelay>,
     building: Option<&'a RefCell<&'b mut Builder>>,
     /// Procedural declarations visible at the call site. Declaration
     /// scopes resolve names through the hierarchy alone.
@@ -476,6 +480,18 @@ impl Scopes<'_, '_> {
             binding_of(specparam.resolved.as_ref()?, &ty)
         } else {
             let specparam = &self.plan.scopes[id].specparams[index];
+            if let Some(delay) = self.path_delay {
+                if self.allow_specparam_values
+                    || matches!(specparam.ty, ResolvedType::Inferred { .. })
+                {
+                    let found = delay.specparam(*self, id, index)?;
+                    return if self.allow_specparam_values {
+                        Some(found)
+                    } else {
+                        found.ty().cloned().map(Binding::variable)
+                    };
+                }
+            }
             binding_of(&specparam.value, &specparam.ty)
         }
     }
@@ -558,19 +574,14 @@ impl ScopeView<'_, '_> {
     /// In call position the enclosing function is visible through its
     /// return variable. Other procedural declarations still shadow it.
     fn callable_declaration(&self, name: &str) -> Option<Declaration> {
-        self.callable(name).map(|(_, declaration)| declaration)
-    }
-
-    /// [`Self::callable_declaration`] with the scope that declares it.
-    fn callable(&self, name: &str) -> Option<(ScopeId, Declaration)> {
         let name = simple_name(name);
         match self.scopes.declaration(self.id, &name)? {
-            (_, Declaration::FunctionResult(_)) => {
-                self.scopes
-                    .plan
-                    .declaration_at(self.id, &name, self.scopes.reference)
-            }
-            declared => Some(declared),
+            (_, Declaration::FunctionResult(_)) => self
+                .scopes
+                .plan
+                .declaration_at(self.id, &name, self.scopes.reference)
+                .map(|(_, declaration)| declaration),
+            (_, declared) => Some(declared),
         }
     }
 
@@ -618,6 +629,7 @@ pub(in crate::elab::plan) fn probe_variable_type(
     let at = std::cell::Cell::new(decl.text_range().start.as_usize());
     let scopes = Scopes {
         plan,
+        path_delay: None,
         building: None,
         site_declaration: &|name| site_declaration(name, at.get()),
         reference: Some(loc(plan.scopes[scope].file, decl.text_range())),
@@ -637,6 +649,12 @@ pub(in crate::elab::plan) fn probe_variable_type(
 }
 
 impl Resolver for ScopeView<'_, '_> {
+    fn delay_corner(&self) -> DelayCorner {
+        self.scopes
+            .path_delay
+            .map_or(DelayCorner::Typ, |delay| delay.corner)
+    }
+
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
         let name = simple_name(name);
         match self.scopes.declaration(self.id, &name)?.1 {
@@ -764,28 +782,28 @@ impl Resolver for ScopeView<'_, '_> {
     /// The scope whose items declare `function`: the module, or a generate
     /// block at or around the site.
     fn declaring_scope_of(&self, function: &ast::FunctionDecl) -> Option<&dyn Resolver> {
-        let id = match function.name().and_then(|name| self.callable(name)) {
-            Some((
-                id,
-                Declaration::Function {
-                    function: found, ..
-                },
-            )) if found == *function => id,
-            _ => return self.declaring_scope(),
+        // Use the declaration itself. A body reached through another function
+        // can be checked from a query site that shadows its name (§23.9).
+        let is_function = |item: &GenerateKind| match item {
+            GenerateKind::Item(Item::Function(declared)) => declared == function,
+            _ => false,
         };
-        let mut around = self.declared_in;
-        while let Some(scope) = around {
-            if scope.id == id {
-                return Some(scope);
+        // The call site and its first declaration view share a hierarchy ID.
+        // Only the latter leaves out procedural names local to the call.
+        let mut scope = self
+            .declared_in
+            .filter(|outer| outer.id == self.id)
+            .unwrap_or(self);
+        while let Some(outer) = scope.declared_in {
+            if scope
+                .scopes
+                .with_scope(scope.id, |block| block.items.iter().any(is_function))
+            {
+                break;
             }
-            around = scope.declared_in;
+            scope = outer;
         }
-        // This scope declares it, or none around it does.
-        if self.id == id {
-            None
-        } else {
-            self.declaring_scope()
-        }
+        Some(scope)
     }
 
     fn enter_constant_function(&self, function: &ast::FunctionDecl) -> Result<(), &'static str> {
@@ -1053,6 +1071,7 @@ pub(super) fn has_real_case_item(cx: &mut Context<'_>, generate: &ast::GenerateC
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes {
         plan: cx.design,
+        path_delay: None,
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
@@ -1223,6 +1242,7 @@ pub(super) fn lookup(cx: &mut Context<'_>, name: &str) -> Option<Value> {
     let evaluation = Evaluation::default();
     let value = Scopes {
         plan: cx.design,
+        path_delay: None,
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
@@ -1248,6 +1268,7 @@ pub(in crate::elab) fn lookup_resolved(
     let evaluation = Evaluation::default();
     let value = Scopes {
         plan,
+        path_delay: None,
         building: None,
         site_declaration,
         reference,
@@ -1326,6 +1347,7 @@ impl<'a, 'b> Scopes<'a, 'b> {
     fn resolved(plan: &'a Plan, site: &Site<'a>) -> Self {
         Self {
             plan,
+            path_delay: None,
             building: None,
             site_declaration: site.declaration,
             reference: site.reference,
@@ -1346,6 +1368,7 @@ pub(super) fn expression(
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes {
         plan: cx.design,
+        path_delay: None,
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
@@ -1364,6 +1387,7 @@ pub(super) fn expression_in_width(
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes {
         plan: cx.design,
+        path_delay: None,
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
@@ -1382,7 +1406,27 @@ pub(in crate::elab) fn expression_resolved(
     target: Option<&DataType>,
     site: Site<'_>,
 ) -> ExpressionResult {
-    read(Scopes::resolved(plan, &site), scope, node, target)
+    expression_at_corner(plan, scope, node, target, site, DelayCorner::Typ)
+}
+
+/// Read the complete expression at one delay corner, including nested triples.
+pub(in crate::elab) fn expression_at_corner(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    target: Option<&DataType>,
+    site: Site<'_>,
+    corner: DelayCorner,
+) -> ExpressionResult {
+    let mut scopes = Scopes::resolved(plan, &site);
+    if corner == DelayCorner::Typ {
+        return read(scopes, scope, node, target);
+    }
+    let delay = PathDelay::new(corner);
+    scopes.path_delay = Some(&delay);
+    let mut result = read(scopes, scope, node, target);
+    result.diagnostics.extend(delay.diagnostics.into_inner());
+    result
 }
 
 /// [`in_width`] in a finished plan, where the expression stands in `site`.

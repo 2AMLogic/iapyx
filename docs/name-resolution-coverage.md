@@ -469,8 +469,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - an empty slot of the header holds its position.
 - Positional and named connections are not mixed in one instantiation;
 - the first connection written in the other form is reported.
+- `.*` is written at most once in the connections of an instance (§23.3.2.4; Annex A, footnote 29): each one after the first is reported where it is written, and the first binds the ports.
 - The connections of an instantiation are matched to the ports of its header once, by `matched`, which name resolution shares with elaboration.
-- For each remaining named port, `.*` looks up its external name in the caller.
+- For each remaining named port, `.*` looks up its external name in the caller, where an input with a default keeps its default if the caller has no name of it (§23.3.2.4).
 - Named parameter overrides bind to the declared parameter.
 - A named override of a type parameter checks the type name and resolves its dimension expressions in the caller.
 - A non-ANSI header name backed by a variable with an ordinary named type requires a direction declaration.
@@ -481,9 +482,12 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A port left unconnected is not reported, and the compatibility of a connected expression with a data port is not checked;
 - the expression connected to an interface port is, by position as by name (the §25.3 rows).
 - A `.*` reference is recorded at the `.*` token.
-- Three probes differ between the references: a `.*` that finds no match for a defaulted input, a repeated `.*` and a repeated named parameter override are accepted by Icarus Verilog 13.0 and rejected by Verilator 5.054.
-- The resolver rejects the first and accepts the other two;
-- the standard's rules on them are not yet settled here.
+- One probe differs between the references: a repeated named parameter override is accepted by Icarus Verilog 13.0 and rejected by Verilator 5.054.
+- The resolver accepts it, and the standard's rule on it is not yet settled here.
+- A `.*` that finds no name of a defaulted input takes the default (§23.3.2.4): Icarus Verilog 13.0 accepts the program and Verilator 5.054 rejects the missing name.
+- The resolver follows the standard and reports nothing, where it reports a port with no default and a `.name` connection whose name is missing, the default written or not.
+- Only a declaration in the port list gives a default: an initializer on a non-ANSI port declaration in the body is not one (A.2.1.2), and the `.*` miss on that port is reported.
+- A third that differs, a repeated `.*`, is settled by the standard and recorded with the wildcard connection probes below.
 - A header name with no port declaration in the body is not a port.
 
 **Read by**
@@ -499,6 +503,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **Tests**
 
 - `tests/name_resolution.rs::a_wildcard_port_connection_binds_each_port_to_the_same_name_in_scope`
+- `tests/name_resolution.rs::a_wildcard_leaves_a_defaulted_input_to_its_default_where_the_scope_has_no_name`
 - `tests/name_resolution.rs::a_named_port_connection_the_element_does_not_declare_is_reported`
 - `tests/name_resolution.rs::a_named_parameter_override_the_element_does_not_declare_is_reported`
 - `tests/name_resolution.rs::an_implicit_named_port_connection_reads_the_signal_in_the_instantiating_scope`
@@ -506,6 +511,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::named_connections_bind_formals_and_actuals_in_their_respective_scopes`
 - `tests/name_resolution.rs::body_parameter_overrides_depend_on_the_presence_of_a_parameter_port_list`
 - `tests/name_resolution.rs::a_repeated_port_connection_is_reported_at_the_second_name_in_each_instance`
+- `tests/name_resolution.rs::a_wildcard_port_connection_is_written_at_most_once_in_each_instance`
 - `tests/name_resolution.rs::a_header_name_needs_a_port_declaration`
 - `tests/name_resolution.rs::a_non_ansi_interface_port_is_an_interface_port_not_an_instance`
 - `tests/name_resolution.rs::a_value_is_not_a_type_parameter_actual`
@@ -1157,12 +1163,17 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Any type can be supplied as a type parameter, an aggregate written in place included (§8.25): a struct or a union given to one, by name, by position, as the default, through a typedef or through a scope qualifier, declares its members in a scope of its own, as one written in a declaration does (§7.2, §7.3), and a member of a value of that type is read in it, through a field of a named type too.
 - The names inside it are read where it is written, and a member it does not declare is reported at the member.
 - The names of an enum given to one are declared in the scope the enum is written in (§6.19), and a value of that type has no member, as a value of a built-in type has none.
+- What declaring its members reports, a field or an enum name declared twice, is reported once, where it is declared, whichever reading of the type is the first: for `typedef C#(struct packed {int z; int z;}) B` that is the `extends` or the `implements` clause of a class naming `B`, read before the type of the typedef, and the second `z` is reported as it is when no class extends `B`, however many do.
 - A nested class uses the specialization of its outer class through a property, a typedef, or consecutive scope qualifiers (§8.23, §8.25.1), and as the base of an `extends` clause, `extends C#(D)::Inner` (§8.23, §8.25.1).
 - A typedef of a class type is another name of that class (§6.18), so a base named through one is the class it names (§8.26): by its simple name, through a chain of typedefs, as a nested class, through its package or an import, and through the specialization of a class the typedef is declared in, `extends Outer#(D)::B`.
 - A typedef of a specialization, `typedef C#(D) B`, gives the derived class that specialization: a member of a value whose type is `T` is read in `D`, and one only the default declares is reported.
 - A typedef of `C#(U)` declared in a parameterized class is read in the specialization of that class, so a nested class extending it inherits the one its outer class is given.
 - The base is bound before the types of the derived class are read, so a type the base declares is one the derived class declares with, and a typedef the base declares names a base class in its turn.
 - A typedef of a type that is no class is reported at the `extends` clause.
+- A typedef of an array of a class type names no class either (§6.18, §7.4): a fixed-size array, a queue, a dynamic array or an associative array of class handles, declared by the typedef the clause names or by a typedef on the way from it to the class, is reported at the `extends` or the `implements` clause, by the simple name of the typedef and through a class, a package or a specialization, and the clause gives the class no base (§8.13, §8.26.2, A.1.2).
+- A base named by a type parameter of the header of the class that writes the clause, `class D #(type T = Via) extends T;`, is read in each specialization of the class the design uses (§8.25, §8.13): one that gives the parameter a type that is no class is reported at the name of the parameter in the clause, an array of class handles, fixed-size, a queue, a dynamic array or an associative array (§6.18, §7.4), a built-in type and a typedef of one included;
+- the type is read where the class is used, as the default of the parameter or the assignment at a use, through a generic class that forwards its own parameter, by the clause of a derived class, through a package, as a type argument and in each instance of a module, and what two uses give is each said once;
+- a use that gives a class is not reported, and a class no specialization of which is used is not read; the clause gives the class no base there, so a member of the class of an element is not read.
 - Outside the class and the declarations of its methods outside it, the unadorned name of a parameterized class is not a prefix of `::`: `C#()::p` and `C#(3)::p` are (§8.25.1).
 - That holds wherever the name is written outside the class, by a first name, after a package, after `$unit` or after the class that declares it as a nested class, `Outer::Inner::q`;
 - a typedef of the class names its default specialization.
@@ -1231,6 +1242,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A base named by a class header type parameter (`extends T`) resolves to the parameter.
 - Member lookup and cycle detection do not follow that base through individual specializations.
 - A typedef of a type parameter (`extends B` for `typedef T B`) is still reported as no class.
+- An interface class given to a header type parameter that is the base is not reported, where a class may not extend one (§8.26.2); Verilator 5.054 refuses it, `Attempting to extend from interface class`.
 - A parameter assignment written on a typedef base, `extends B#(D)`, is not read, as one written on a typedef in a declaration is not.
 - A cycle of base classes is reached only where the base is bound: a class of the compilation unit cannot extend a class declared after it, which is reported as used before its declaration, and a forward declaration `typedef class B;` that `class B` follows is reported as a declaration made twice, so a cycle written through a forward reference is not reached as one.
 - A method or a parameter and a type inherited from two interface classes an interface class extends, or a class implements, is not compared with the others (§8.26.6), and an interface class is not reported when it is implemented or extended before it is declared (§8.26.4).
@@ -1349,6 +1361,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_class_extends_a_typedef_of_a_specialization`
 - `tests/name_resolution.rs::a_nested_class_extends_a_typedef_in_the_specialization_of_its_outer_class`
 - `tests/name_resolution.rs::a_typedef_of_a_type_that_is_not_a_class_cannot_be_extended`
+- `tests/name_resolution.rs::a_typedef_of_an_array_of_a_class_cannot_be_extended_or_implemented`
+- `tests/name_resolution.rs::a_typedef_of_an_array_names_no_base_wherever_its_dimension_is_declared`
 - `tests/name_resolution.rs::a_bare_parameterized_class_is_not_a_prefix_of_the_scope_operator_after_a_qualifier`
 - `tests/name_resolution.rs::a_member_that_is_not_static_is_not_reached_after_the_scope_operator_outside_the_class`
 - `tests/name_resolution.rs::a_member_is_not_read_after_the_name_of_a_class`
@@ -1370,6 +1384,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::every_walk_of_the_base_classes_terminates_on_a_cycle`
 - `tests/name_resolution.rs::an_interface_class_checks_every_extends_target_for_cycles`
 - `tests/name_resolution.rs::a_base_named_by_a_class_header_type_parameter_depends_on_the_specialization`
+- `tests/name_resolution.rs::a_base_named_by_a_class_header_type_parameter_is_reported_where_given_no_class`
+- `tests/name_resolution.rs::a_base_named_by_a_class_header_type_parameter_is_read_where_the_specialization_is_used`
 - `tests/name_resolution.rs::a_value_parameter_in_the_class_header_cannot_name_a_base_class`
 - `tests/name_resolution.rs::a_diamond_of_specialized_interface_bases_is_legal`
 - `tests/name_resolution.rs::overlapping_interface_extends_cycles_are_reported_once`
@@ -1397,6 +1413,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_value_of_a_built_in_or_an_enum_type_given_to_a_type_parameter_has_no_member`
 - `tests/name_resolution.rs::a_member_of_a_value_of_a_type_parameter_is_read_in_the_aggregate_that_is_its_default`
 - `tests/name_resolution.rs::an_aggregate_given_to_a_type_parameter_declares_its_members_once`
+- `tests/name_resolution.rs::an_aggregate_a_base_typedef_gives_a_type_parameter_reports_its_declarations_once`
 - `tests/name_resolution.rs::an_aggregate_given_to_a_type_parameter_of_a_module_is_read_once`
 - `tests/name_resolution.rs::a_member_read_through_a_class_handle_of_an_instance_is_read_in_the_specialization_of_that_instance`
 - `tests/name_resolution.rs::a_class_declared_in_the_element_is_read_through_its_instance`
@@ -2350,6 +2367,40 @@ Verilator does.
 | `leaf u(x, y, z)` for the same | The third connection is past them. | Reject, `Wrong number of ports. Expecting at most 2, got 3.` | Reject, `Pin not found: '__pinNumber3'` |
 | `leaf u(a, c, c)` for `leaf(interface ib, input logic c)` | An interface port is a position too. | Syntax error, as to every interface port | Reject, `Pin not found: '__pinNumber3'` |
 
+## Wildcard connection probes against the pinned simulators
+
+A list of port connections writes `.*` at most once. IEEE 1800-2017 says so
+twice: §23.3.2.4 has "The .* token can only appear at most once in the port
+list", and footnote 29 of Annex A, "The .* token shall appear at most once
+in a list of port connections", stands on `list_of_port_connections`
+(A.4.1.1), the list of a module, an interface and a program instance
+(A.4.1.2, A.4.1.3) and of the instantiation of a `bind` (A.1.4), and on
+`list_of_checker_port_connections` (A.4.1.4). The references disagree:
+Verilator 5.054 refuses each `.*` after the first, where it is written, with
+`Duplicate .* in an instance (IEEE 1800-2023 23.3.2)`, and Icarus Verilog
+13.0 accepts the list in each form it reads. The standard is with Verilator,
+so the resolver reports each `.*` after the first at the position Verilator
+does, and the first binds the ports as it does alone.
+
+Each probe has the one top `top`, the scope of its instance declares
+`logic a, b`, and it was run on 2026-12-22 with Icarus Verilog 13.0
+(`-g2012 -s top`) and Verilator 5.054 (`--lint-only --timing -Wno-fatal
+--top-module top`);
+`iapyx/tests/name_resolution_differential.rs` runs each program through
+name resolution and both references, in
+`a_repeated_wildcard_connection_follows_the_standard_and_verilator_where_icarus_accepts_it`.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `leaf u(.*)` for `leaf(input logic a, input logic b)` | One `.*` binds each port to the same name in the instantiating scope (§23.3.2.4). | Accept | Accept |
+| `leaf u(.*, .*)` | The second `.*` is one more than the list may write (Annex A, footnote 29; §23.3.2.4). | Accept | Reject, `Duplicate .* in an instance` |
+| `leaf u(.*, .a(a), .*)` | A named connection between them changes nothing: the `.*` after it is the second of the list. | Accept | Reject, `Duplicate .* in an instance` |
+| `leaf u(.*, .*, .*)` | Each `.*` after the first is reported, the second and the third. | Accept | Reject, `Duplicate .* in an instance` at each |
+| `bus u(.*, .*)` for `interface bus(input logic a, input logic b)` | An interface instance writes the same list (A.4.1.2). | Accept | Reject, `Duplicate .* in an instance` |
+| `prog u(.*, .*)` for `program prog(input logic a, input logic b)` | A program instance writes it too (A.4.1.3). | Accept | Reject, `Duplicate .* in an instance` |
+| `chk u(.*, .*)` for `checker chk(logic a, logic b)` | The footnote stands on the list of a checker instance as well (A.4.1.4). | Syntax error, as to every checker | Reject, `Duplicate .* in an instance` |
+| `bind target leaf u(.*, .*);` for a `target` that declares `logic a, b` | The instantiation of a `bind` is one of those above (A.1.4). | Syntax error, as to every `bind` | Reject, `Duplicate .* in an instance` |
+
 ## Instance select probes against the pinned simulators
 
 "Names in a hierarchical path name that refer to instance arrays or loop
@@ -2654,6 +2705,38 @@ nested aggregate type arguments, reads a nested field of a default aggregate
 in the enclosing specialization, and reports `e.x.RED` when a typedef
 giving an inline enum to a class is also used as a base class.
 
+An aggregate that a typedef of a specialization gives a type parameter
+declares its members once (§7.2, §6.19), whether the typedef is the type of
+a variable or the base of one class or of two (§8.26). Before, the resolver
+reported nothing of those declarations once a class extended the typedef:
+the `extends` clause made the first reading of the type and kept nothing of
+what it reported. `aggregates_a_base_typedef_gives_a_type_parameter_agree_with_verilator`
+holds Verilator 5.054 and the resolver to these verdicts for
+`class C #(type X = int); X f; endclass` and `typedef C#(...) td_t;` on the
+second line, read through `td_t d;`, through `class D extends td_t;`, and
+through `D` with a second class `E extends td_t`. Each verdict is the same
+in the three. Icarus Verilog 13.0 reads no class.
+
+| Probe | Verilator 5.054 | Resolver |
+|---|---|---|
+| `struct packed {int z; int z;}` | Reject at 2:38, `Duplicate declaration of MEMBERDTYPE 'z'`, the original at 2:31 | One diagnostic at 2:38, the first declaration at 2:31 |
+| `union packed {int z; int z;}` | Reject at 2:37, `Duplicate declaration of MEMBERDTYPE 'z'`, the original at 2:30 | One diagnostic at 2:37, the first declaration at 2:30 |
+| `enum {Z, Z}` | Reject at 2:21, `Duplicate declaration of enum value: Z`, the original at 2:18 | One diagnostic at 2:21, the first declaration at 2:18 |
+| `enum {Z[2]}` | Accept | One diagnostic at 2:19, that expanding the range requires constant evaluation |
+| `struct packed {int z; int w;}`, read as `d.f.z` | Accept | Accept |
+
+They disagree on `enum {Z[2]}`, which declares `Z0` and `Z1` (§6.19.2):
+Verilator 5.054 expands the range, and the resolver reports that it does
+not, the gap the row of §6.19, §6.20 and §7 records. A base named through
+the specialization itself,
+`class D extends Outer#(struct packed {int z; int z;})::Base;`, has a
+resolver test alone, in
+`an_aggregate_a_base_typedef_gives_a_type_parameter_reports_its_declarations_once`:
+Verilator 5.054 exits on it with the internal error `Implicit enum/struct
+type created under unexpected node type`, with one field as with two. The
+resolver reports the second `z` once, at 2:50, and reads `d.f.z` when the
+struct declares `z` once.
+
 A member is read through `.` after an instance or a value, never after a
 name that denotes a type or a class (§6.18, §6.19, §7.2, §8.7, §23.6).
 Before, the resolver read a member of a struct, of a union or of an enum
@@ -2920,6 +3003,51 @@ Assertion '0' failed`), with a direct base as with a typedef.
 | `typedef D B;` with `class X extends B;` and `function int f(); return m; endfunction` in `X`, for `int m;` in `D`, called as `v.f()` | Accept | Accept | Accept |
 | The same with `return nope;` | Reject, `Can't find definition of variable: 'nope'` | Reject, `Unable to bind wire/reg/memory 'nope' in '$unit.X.f'` | Reject at the name (§8.26) |
 | `typedef int B;` with `class X extends B;` | Reject, `Class for 'extends' not found: 'B'` | Reject, `Base type of X is not a class` | Reject at the clause, `` `B` is not a class and cannot be extended `` (§8.26) |
+
+A typedef that declares a dimension names an array of class handles (§6.18,
+§7.4), and so does a typedef of that typedef. An `extends` and an
+`implements` clause take a class type (§8.13, §8.26.2, A.1.2), which an
+array is not: the clause is reported at the name it writes, in the words of
+a typedef of any other type that is no class, and it gives the class no
+base, so `d.k` is reported as well where the program reads it. Before, the
+resolver read the class of an element as the base and accepted each
+program. Rows 1 to 8 are `class K; int k; endclass`, the typedef,
+`class D extends Via; endclass` and
+`module top; D d = new; int v = d.k; endmodule`, with the change the row
+names; rows 9 and 10 declare `interface class IC; endclass` in place of
+`K`, and their module constructs a `D` and reads no member. Each was run with Verilator 5.054 (`--lint-only --timing -Wno-fatal
+--top-module top`) and Icarus Verilog 13.0 (`-g2012 -s top`), beside its
+scalar counterpart, the same program without the dimension, which the
+resolver and Verilator 5.054 accept in every row.
+
+| Row | Probe | Verilator 5.054 | Icarus Verilog 13.0 | Icarus Verilog 13.0, scalar |
+|---|---|---|---|---|
+| 1 | `typedef K Via[2];` | Reject at `Via`, `Class for 'extends' not found: 'Via'` | Reject, `Base type of D is not a class` | Accept |
+| 2 | `typedef K Via[$];` | As row 1 | `Sorry: Queue of type ... is not yet supported`, then as row 1 | Accept |
+| 3 | `typedef K Via[];` | As row 1 | `Sorry: Dynamic array of type ... is not yet supported`, then as row 1 | Accept |
+| 4 | `typedef K Via[int];` | As row 1 | `Type names are not valid expressions here` and `Dimensions must be constant` at the typedef, then as row 1 | Accept |
+| 5 | `typedef K Arr[2]; typedef Arr Via;` | Reject at `Via`, `Unsupported: TYPEDEF 'Via' in 'class extends'` | As row 1 | Accept |
+| 6 | `class C; typedef K Via[2]; endclass` with `class D extends C::Via;` | As row 1 | `syntax error` at the clause | The same `syntax error` |
+| 7 | `package p; class K; int k; endclass typedef K Via[2]; endpackage` with `class D extends p::Via;` | As row 1 | ``sorry: Can not find the scope type definition `Via` ``, then as row 1 | The same two |
+| 8 | `class B; int b; endclass` and `class Box #(type X = int); X x; int k; endclass` in place of `K`, with `typedef Box#(B) Via[2];` | As row 1 | `syntax error` at the parameterized class | The same `syntax error` |
+| 9 | `typedef IC Via[2];` with `class D implements Via;` | Reject at `Via`, `Class for 'implements' not found: 'Via'` | `syntax error` at the interface class | The same `syntax error` |
+| 10 | `typedef IC Via[2];` with `interface class J extends Via;` and `class D implements J;` | As row 1 | `syntax error` at the interface class | The same `syntax error` |
+
+The resolver reports `` `Via` is not a class and cannot be extended `` in
+rows 1 to 5, 8 and 10, the path the clause writes, `C::Via` and `p::Via`,
+in rows 6 and 7, and `` `Via` is not a class and cannot be implemented `` in
+row 9. Verilator 5.054 reports each row at the typedef in the clause, the
+line and column the resolver reports a simple name at; the resolver
+reports a path at its first name, as it reports `extends p::B` for
+`typedef int B;`. Verilator 5.054 separates the array from the scalar in
+every row. In row 5 it calls the second typedef unsupported, and accepts
+a second typedef of the scalar, as Icarus Verilog 13.0 and the resolver
+do. Icarus Verilog 13.0 separates the array from the scalar in rows 1 to 5
+alone: it reads no class typedef through a class or a package, no
+parameterized class and no interface class, so in rows 6 to 10 it refuses
+the scalar as it refuses the array and gives no verdict on the clause.
+`a_typedef_of_an_array_of_a_class_in_extends_or_implements_matches_the_references`
+holds the resolver and both references to these verdicts.
 
 A typedef of a specialization has Verilator 5.054 as its one reference,
 Icarus Verilog 13.0 reading no parameterized class. For `typedef C#(D) B;`
@@ -3761,9 +3889,15 @@ holds the resolver and both references to these verdicts.
   through both simulators in the `pinned-oracles` job of
   `.github/workflows/oracles.yml`. The upward references of the §23.8 rows,
   the accepted programs of the declaration-order probes, the ordered
-  connection probes and the instance select probes are checked against
-  both, and so is the static lifetime of a class method and a base named
-  through a typedef of a class among the class probes; the instance type
+  connection probes, the wildcard connection probes (Icarus Verilog reads
+  neither the checker nor the `bind` among them, and its syntax error is
+  what is checked there) and the instance select probes are checked
+  against both, and so is the static lifetime of a class method and a base named
+  through a typedef of a class among the class probes, and a base or an
+  interface class named through a typedef of an array of a class,
+  `a_typedef_of_an_array_of_a_class_in_extends_or_implements_matches_the_references`,
+  where Icarus Verilog 13.0 gives a verdict in five of the ten rows; the
+  instance type
   argument probes and the probes of a member read in the body of an element
   with a type parameter are checked against both, and those with a class handle,
   a class given to the parameter or an interface port, and the `new` in such
@@ -3823,4 +3957,7 @@ holds the resolver and both references to these verdicts.
   array typedef scope probes are checked against both, Icarus Verilog 13.0
   stopping at syntax on each,
   `a_typedef_of_an_array_of_a_class_before_the_scope_operator_follows_the_standard`;
+  a type that is no class given to a header type parameter that is the base
+  is checked against Verilator alone, Icarus Verilog 13.0 stopping at syntax
+  on each row, `a_base_that_is_a_header_type_parameter_given_no_class_matches_the_references`;
   the other rules rest on the standard and on the probes.

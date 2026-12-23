@@ -615,7 +615,9 @@ impl Elaborator<'_> {
                         format!("an integer literal of more than {MAX_WIDTH} bits"),
                         MAX_WIDTH,
                     ),
-                    LiteralError::BadDigit | LiteralError::BadBase(_) => (error.message(), 32),
+                    LiteralError::BadDigit
+                    | LiteralError::ExtraUnknown
+                    | LiteralError::BadBase(_) => (error.message(), 32),
                 };
                 self.error(Code::Literal, loc, message);
                 Const::Int {
