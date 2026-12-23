@@ -28981,6 +28981,170 @@ fn nested_loop_generate_constructs_over_one_genvar_are_refused() {
     }
 }
 
+/// An escaped identifier whose characters are those of a simple identifier
+/// is that identifier (IEEE 1800-2017 §5.6.1; IEEE 1364-2005 §2.7.1), so a
+/// loop generate construct reads `\i` and `i` as one genvar: in its
+/// initialization, its condition and its step, for a genvar declared before
+/// it under either spelling and for one its header declares, and in the
+/// block of the loop, where the index is an implicit localparam (§27.4)
+/// under either spelling. Two nested loops over one genvar are refused
+/// (§27.4) when either spells it escaped, a nested loop whose header
+/// declares a genvar of its own is not, and two loops side by side over one
+/// genvar spelled apart are not nested. Elaboration compared each name as
+/// written, and reported the genvar as no genvar, the step as assigning
+/// another variable and the index of a block as a name the scope does not
+/// know. An escaped identifier that is no simple one, `\a+b `, is a name of
+/// its own, read as before.
+#[test]
+fn an_escaped_and_a_plain_spelling_of_one_genvar_are_one_name_in_a_loop_generate_construct() {
+    const PLAIN: &str = "i = 0; i < 2; i = i + 1";
+    const ESCAPED: &str = r"\i = 0; \i < 2; \i = \i + 1";
+    for (declared, header) in [
+        ("genvar i;", r"\i = 0; i < 2; i = i + 1"),
+        ("genvar i;", r"i = 0; i < 2; \i = i + 1"),
+        ("genvar i;", r"i = 0; \i < 2; i = i + 1"),
+        ("genvar i;", r"i = 0; i < 2; \i ++"),
+        ("genvar i;", r"i = 0; i < 2; \i += 1"),
+        ("genvar i;", ESCAPED),
+        (r"genvar \i ;", PLAIN),
+        (r"genvar \i ;", ESCAPED),
+        ("", r"genvar \i = 0; i < 2; i = i + 1"),
+        ("", r"genvar \i = 0; \i < 2; \i = \i + 1"),
+    ] {
+        // The range of `q` reads the index in the block of each iteration.
+        for (body, widths) in [
+            ("reg q;", [1, 1]),
+            ("reg [i:0] q;", [1, 2]),
+            (r"reg [\i :0] q;", [1, 2]),
+        ] {
+            let program = format!(
+                "module top; {declared}\n  for ({header}) begin : g {body} end\nendmodule\n"
+            );
+            let found = systemverilog(&program);
+            assert!(
+                found.diagnostics.is_empty(),
+                "{program}: {}",
+                found.render()
+            );
+            assert!(found.design.is_complete(), "{program}");
+            for (n, width) in widths.into_iter().enumerate() {
+                let block = format!("top.g[{n}]");
+                assert!(found.design.find(&block).is_some(), "{program}");
+                let q = found.design.object(object(&found, &format!("{block}.q")));
+                assert_eq!(
+                    found.design.r#type(q.ty).width(),
+                    Some(width),
+                    "{block}: {program}"
+                );
+            }
+        }
+    }
+    // An escaped identifier that is no simple one is a name of its own.
+    let found = systemverilog(concat!(
+        r#"module top; genvar \a+b ;"#,
+        "\n",
+        r"  for (\a+b = 0; \a+b < 2; \a+b = \a+b + 1) begin : g reg [\a+b :0] q; end",
+        "\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (n, width) in [(0, 1), (1, 2)] {
+        let q = found
+            .design
+            .object(object(&found, &format!("top.g[{n}].q")));
+        assert_eq!(found.design.r#type(q.ty).width(), Some(width));
+    }
+    // "It is not possible to have two nested loop generate constructs that
+    // use the same genvar" (§27.4), whichever loop spells it escaped.
+    const SAME: &str = "`i` is the index of an enclosing loop generate construct: two nested \
+                        loop generate constructs cannot use the same genvar (IEEE 1800 §27.4)";
+    for (declared, outer, inner) in [
+        ("genvar i;", ESCAPED, PLAIN),
+        (r"genvar \i ;", PLAIN, ESCAPED),
+        (r"genvar \i ;", ESCAPED, ESCAPED),
+        (r"genvar \i ;", ESCAPED, r"i = 0; \i < 2; i = i + 1"),
+        ("genvar i;", PLAIN, r"\i = 0; i < 2; i = i + 1"),
+        ("", r"genvar \i = 0; \i < 2; \i = \i + 1", PLAIN),
+        ("", r"genvar i = 0; i < 2; i = i + 1", ESCAPED),
+    ] {
+        let program = format!(
+            "module top; {declared}\n  for ({outer}) begin : g\n    for ({inner}) begin : h reg q; end\n  end\nendmodule\n"
+        );
+        let found = systemverilog(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:10: {SAME}")],
+            "{program}: {}",
+            found.render()
+        );
+        assert_eq!(
+            found.diagnostics.len(),
+            1,
+            "one error and nothing else: {program}: {}",
+            found.render()
+        );
+        assert!(found.design.find("top.g[0]").is_none(), "{program}");
+    }
+    // The header of the nested loop declares a genvar of its own, so the
+    // nesting is legal: inside the nested loop the name is its index and
+    // around it the index of the loop around, under either spelling.
+    for (declared, outer, inner) in [
+        ("genvar i;", PLAIN, r"genvar \i = 0; \i < 2; \i = \i + 1"),
+        ("genvar i;", ESCAPED, r"genvar \i = 0; i < 2; i = i + 1"),
+        (r"genvar \i ;", ESCAPED, "genvar i = 0; i < 2; i = i + 1"),
+        (
+            "",
+            r"genvar \i = 0; \i < 2; \i = \i + 1",
+            "genvar i = 0; i < 2; i = i + 1",
+        ),
+    ] {
+        let program = format!(
+            "module top; {declared}\n  for ({outer}) begin : g\n    wire [\\i :0] u;\n    \
+             for ({inner}) begin : h\n      wire [i:0] v;\n    end\n  end\nendmodule\n"
+        );
+        let found = systemverilog(&program);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{program}: {}",
+            found.render()
+        );
+        for (path, width) in [
+            ("top.g[0].u", 1),
+            ("top.g[1].u", 2),
+            ("top.g[0].h[0].v", 1),
+            ("top.g[0].h[1].v", 2),
+            ("top.g[1].h[0].v", 1),
+            ("top.g[1].h[1].v", 2),
+        ] {
+            let net = found.design.object(object(&found, path));
+            assert_eq!(
+                found.design.r#type(net.ty).width(),
+                Some(width),
+                "{path}: {program}"
+            );
+        }
+    }
+    // Two loops side by side over one genvar are not nested, spelled apart.
+    let found = systemverilog(concat!(
+        "module top; genvar i;\n",
+        r"  for (\i = 0; i < 2; i = i + 1) begin : g wire [\i :0] v; end",
+        "\n",
+        r"  for (i = 2; \i < 4; i = i + 1) begin : h wire [i:0] v; end",
+        "\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, width) in [
+        ("top.g[0].v", 1),
+        ("top.g[1].v", 2),
+        ("top.h[2].v", 3),
+        ("top.h[3].v", 4),
+    ] {
+        let net = found.design.object(object(&found, path));
+        assert_eq!(found.design.r#type(net.ty).width(), Some(width), "{path}");
+    }
+}
+
 /// Every scope of elaboration that evaluates a constant has the typing
 /// layer's evaluator read an index of a string (#516): a parameter
 /// initializer, a declaration bound of the lowering pass and a `$display`
