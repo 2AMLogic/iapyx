@@ -399,7 +399,8 @@ impl Elaborator<'_> {
                 not_counted = hierarchy.module_port_lists_under_a_strength(unit);
             }
             for found in file.parse.diagnostics() {
-                // The parser does not know what an instantiated name is.
+                // The parser does not know what an instantiated name is. Matched
+                // by range: no other diagnostic is made at that `(` today.
                 if not_counted.contains(&found.range) {
                     continue;
                 }

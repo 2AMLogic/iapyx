@@ -6068,8 +6068,8 @@ fn a_bare_delay_is_the_first_parameter_value_of_what_takes_no_delay() {
         ("sub #(5) u1 (a);", false, &["5"]),
         ("sub #(5, .Q(6)) u1 (a);", false, &["5", ".Q(6)"]),
         ("sub #(1:2:3) u1 (a);", false, &[]),
-        ("sub (strong0, strong1) #1 u1 (a);", false, &[]),
-        ("sub (strong0, strong1) #(1) u1 (a);", false, &[]),
+        ("sub (strong0, strong1) #1 u1 (a, b);", false, &[]),
+        ("sub (strong0, strong1) #(1) u1 (a, b);", false, &[]),
         ("sub u1 (a);", false, &[]),
         ("sub #5 u1 (a);", true, &[]),
         ("ud #(1) u1 (o, x, y);", true, &["1"]),
@@ -6116,7 +6116,7 @@ fn a_bare_delay_is_the_first_parameter_value_of_what_takes_no_delay() {
         ("sub #1.5 u1 (a);", Some("#1.5"), true),
         ("sub #W u1 (a);", Some("#W"), false),
         ("sub #(1:2:3) u1 (a);", None, false),
-        ("sub (strong0, strong1) #1 u1 (a);", None, true),
+        ("sub (strong0, strong1) #1 u1 (a, b);", None, true),
         ("sub u1 (a);", None, false),
     ] {
         let parsed = ok(&format!("module m; {source} endmodule"));
