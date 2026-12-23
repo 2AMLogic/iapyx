@@ -172,6 +172,7 @@ impl<'a> FormalTypes<'a> {
                 bound: &earlier,
                 values: None,
                 constant_call: true,
+                default: None,
             };
             let mut signature = evaluator.in_scope(&scope);
             if formal.base.is_none() {

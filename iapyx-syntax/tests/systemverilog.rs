@@ -450,6 +450,14 @@ fn the_tokens_ieee_1800_adds() {
         ]
     );
     assert_eq!(kinds("1ns", Language::Verilog2005), vec![INT_NUMBER, IDENT]);
+    // The number of a time literal is an integer or a fixed-point number
+    // (§5.8, A.8.4). One with an exponent takes no unit: the letters after
+    // it are a name.
+    for source in ["1e3ns", "1.5e3ns", "1e-3us", "1E2ps", "1e+3fs", "1e999s"] {
+        assert_eq!(sv_kinds(source), vec![REAL_NUMBER, IDENT], "{source}");
+    }
+    assert_eq!(sv_kinds("1_000ns"), vec![INT_NUMBER, TIME_UNIT]);
+    assert_eq!(sv_kinds("1_0.2_5ns"), vec![REAL_NUMBER, TIME_UNIT]);
     // The maximal munch of `++` and `--` is the language's (§A.8.3).
     assert_eq!(
         sv_kinds("a+++b a---b"),
@@ -467,6 +475,51 @@ fn the_tokens_ieee_1800_adds() {
         kinds("a &&& b a && &b", Language::Verilog2005),
         vec![IDENT, AND3, IDENT, IDENT, AND2, AMP, IDENT]
     );
+}
+
+/// `time_literal` admits an `unsigned_number` or a `fixed_point_number`
+/// before its unit (IEEE 1800-2017 §5.8, A.8.4), so `1e3ns` is the number
+/// `1e3` and the name `ns`: a syntax error where one number is read, and a
+/// delay before an assignment to `ns` where a statement follows.
+#[test]
+fn a_number_with_an_exponent_takes_no_time_unit() {
+    // Each with the token its first diagnostic stands at: the unit, or the
+    // token after it where a name may follow the number.
+    for (item, at) in [
+        ("initial x = 1e3ns;", "ns"),
+        ("initial x = 1e999s;", "s"),
+        ("initial x = 1.5e3ns;", "ns"),
+        ("initial x = 1e-3us;", "us"),
+        ("localparam real P = 1E2ps;", "ps"),
+        ("initial #1e3ns x = 1.0;", "x"),
+        ("assign #1e3ns a = b;", "a"),
+        // The other way round: a unit after an integer is its unit, so no
+        // name is left to assign to.
+        ("initial #1ns = 1;", "="),
+    ] {
+        let source = format!("module top; real x; wire a, b; logic ns; {item} endmodule");
+        let parsed = parse_systemverilog(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        let Some(first) = parsed.diagnostics().first() else {
+            panic!("`{item}` is read without a diagnostic");
+        };
+        let literal = source.find(item).unwrap() + item.find('1').unwrap();
+        let expected = literal + source[literal..].find(at).unwrap();
+        assert_eq!(
+            first.range.as_usize(),
+            (expected, expected + at.len()),
+            "`{item}`\n{}",
+            parsed.render("top.sv")
+        );
+    }
+
+    let parsed = ok("module top; logic ns; initial #1e3ns = 1; endmodule");
+    let delay = node(&parsed, DELAY_CONTROL);
+    assert_eq!(delay.text(), "#1e3");
+    assert!(!ast::Number::cast(node(&parsed, NUMBER))
+        .unwrap()
+        .is_time_literal());
+    assert_eq!(node(&parsed, BLOCKING_ASSIGN).text(), "ns = 1;");
 }
 
 #[test]
@@ -9561,4 +9614,132 @@ fn a_case_generate_construct_takes_case_not_casez_or_casex() {
     ] {
         ok(source);
     }
+}
+
+/// The delays of a tree, of nets, assignments, gates, statements and
+/// clocking skews.
+fn delays(parsed: &iapyx_syntax::Parse) -> Vec<String> {
+    parsed
+        .syntax()
+        .descendants()
+        .filter(|node| matches!(node.kind(), DELAY | DELAY_CONTROL))
+        .map(|node| node.text().to_string())
+        .collect()
+}
+
+/// IEEE 1800-2017 A.2.2.3 adds the time literal and the package scope to
+/// `delay_value`. The operand after it is the value, the terminals of the
+/// gate or the statement, as in Verilog-2005.
+#[test]
+fn a_bare_delay_of_ieee_1800_ends_before_the_operand_that_follows_it() {
+    for (delay, value) in [
+        ("#1ns", "-x"),
+        ("#1.5ns", "&x"),
+        ("#1", "'b0"),
+        ("#D", "'1"),
+        ("#D", "'{1, 2}"),
+        ("#D", "(x & y)"),
+        ("#D", "x -> y"),
+        ("#pk::P", "(x & y)"),
+        ("#pk::P", "-x"),
+        ("#$unit::U", "-x"),
+        ("#(pk::P)", "-x"),
+    ] {
+        let source = format!("module m; initial q <= {delay} {value}; endmodule");
+        let parsed = ok(&source);
+        assert_eq!(delays(&parsed), [delay], "{source}");
+        let assign = ast::NonblockingAssign::cast(node(&parsed, NONBLOCKING_ASSIGN)).unwrap();
+        assert_eq!(assign.value().unwrap().text(), value, "{source}");
+    }
+    for (item, delay, kind, rest) in [
+        ("initial #D ++i;", "#D", INC_DEC_STMT, "++i;"),
+        ("initial #1 --i;", "#1", INC_DEC_STMT, "--i;"),
+        ("initial #1ns -> e;", "#1ns", EVENT_TRIGGER, "-> e;"),
+        ("initial #pk::P q = 1;", "#pk::P", BLOCKING_ASSIGN, "q = 1;"),
+        (
+            "initial #$unit::U q = 1;",
+            "#$unit::U",
+            BLOCKING_ASSIGN,
+            "q = 1;",
+        ),
+        ("initial ->> #D e;", "#D", EVENT_TRIGGER, "->> #D e;"),
+        ("and #pk::P (o, x, y);", "#pk::P", INSTANCE, "(o, x, y)"),
+        ("wire #pk::P w = -x;", "#pk::P", DECL_ITEM, "w = -x"),
+    ] {
+        let source = format!("module m; {item} endmodule");
+        let parsed = ok(&source);
+        assert_eq!(delays(&parsed), [delay], "{source}");
+        assert_eq!(node(&parsed, kind).text(), rest, "{source}");
+    }
+    let parsed = ok(concat!(
+        "module m(input clk);\n",
+        "  clocking ck @(posedge clk);\n",
+        "    default input #1step output #D;\n",
+        "    input posedge #1ns a;\n",
+        "    output #pk::P b;\n",
+        "    input #(D + 1) c;\n",
+        "  endclocking\n",
+        "endmodule\n",
+    ));
+    assert_eq!(delays(&parsed), ["#1", "#D", "#1ns", "#pk::P", "#(D + 1)"]);
+    assert_eq!(node(&parsed, CLOCKING_SKEW).text(), "#1step");
+}
+
+/// What `delay_value` does not hold needs parentheses in IEEE 1800 too: an
+/// unsized number, a hierarchical name, a name in a class of a package. Each
+/// is reported once, and what follows is read.
+#[test]
+fn a_delay_of_ieee_1800_that_is_an_expression_requires_parentheses() {
+    // The delay, and where in it the diagnostic stands.
+    for (delay, token) in [
+        ("#'1", "'1"),
+        ("#'d5", "'d"),
+        ("#8'd5", "'d"),
+        ("#D + 1", "+"),
+        ("#1ns + 1", "+"),
+        ("#-1", "-"),
+        ("#top.t", "."),
+        ("#pk::C::Q", "::Q"),
+        ("#this.d", "this"),
+        ("#1:2:3", ":"),
+    ] {
+        for (place, closer) in [
+            ("initial @ q = 1;", ""),
+            ("initial ->> @ e;", ""),
+            ("wire @ w;", ""),
+            ("assign @ w = x;", ""),
+            ("and @ g (o, x, y);", ""),
+            ("clocking ck @@(posedge clk); input @ a;", " endclocking"),
+            (
+                "clocking ck @@(posedge clk); default input posedge @;",
+                " output b; endclocking",
+            ),
+        ] {
+            let item = place
+                .replace("@@", "\0")
+                .replacen('@', delay, 1)
+                .replace('\0', "@")
+                + closer;
+            let source = format!("module m;\n  {item}\n  wire tail;\nendmodule\n");
+            let parsed = parse_systemverilog(&source);
+            let column =
+                3 + item.rfind(delay).unwrap() + 1 + delay[1..].find(token).expect("the token");
+            assert_eq!(
+                parsed.render("m.sv"),
+                format!(
+                    "m.sv:2:{column}: error: a delay that is an expression requires parentheses\n"
+                ),
+                "{item}"
+            );
+            assert_eq!(parsed.syntax().text(), source);
+            let last = items(&parsed).pop();
+            assert!(
+                matches!(&last, Some(Item::Net(net)) if net.names()[0].name() == Some("tail")),
+                "{item}"
+            );
+        }
+    }
+    // `#1step` is a clocking skew alone (§14.4).
+    let parsed = parse_systemverilog("module m; initial #1step q = 1; endmodule");
+    assert!(!parsed.is_ok());
 }

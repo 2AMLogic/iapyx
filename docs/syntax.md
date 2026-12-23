@@ -48,7 +48,11 @@ opens an assignment pattern `'{ ... }` or a cast `int'(x)`, which
 Verilog-2005 reports as a stray `'`; the scope operator `::`; `++` and
 `--`, which Verilog-2005 reads as two signs; the time literal, a number
 and its unit standing directly after it, `1ns`, `2.1ms` (§5.8); the
-equivalence operator `<->` (§11.4.7).
+equivalence operator `<->` (§11.4.7). A unit follows an integer or a
+fixed-point number only (IEEE 1800-2017 A.8.4). After an exponent the
+letters are a name, so `x = 1e3ns;` is a syntax error and `#1e3ns = 1;`
+is a delay of `1e3` and an assignment to `ns`, as both references read
+them.
 
 `&&&` is not among them: both languages read it as one token, the pattern
 guard of IEEE 1800 (§12.6.1) and the condition of a timing-check event in
@@ -220,6 +224,23 @@ the file still parses.
   `PATHPULSE$ = (1:2:3, 4:5:6);` and Verilator 5.054 accepts it. This
   parser accepts it, as the standard does, and records the disagreement
   here.
+- A delay without parentheses is a `delay_value` (A.2.2.3): an unsigned
+  number, a real number or an identifier, to which IEEE 1800-2017 adds the
+  time literal, the package scope of a `ps_identifier` (`#pk::P`,
+  `#$unit::P`) and the `1step` of a clocking skew. It is complete by
+  itself, so what follows it is the value of the assignment, the terminals
+  of the gate or the statement: `q <= #D -x;` assigns `-x`, `q <= #D (x);`
+  calls nothing, `q <= #8'd5;` assigns `'d5` after 8, and `and #D (o, x, y);`
+  is a gate without a name. A text macro stands for a delay as well, with
+  its arguments when a `(` follows it. Any other expression is a delay only
+  in parentheses (A.6.5): `#x + y q = 1;`, `#-1 q = 1;`, `#8'd5 q = 1;`,
+  `#a[0] q = 1;` and `wire #1:2:3 w;` are errors, at the first token the
+  delay cannot hold, and both references refuse each. They disagree on an
+  unsized based number and on a hierarchical name: Icarus Verilog 13.0
+  refuses `#'d5 q = 1;`, `#top.t q = 1;` and, as IEEE 1800, `#'1 q = 1;`,
+  and Verilator 5.054 reads them. This parser refuses them, as the grammar
+  does. Both references refuse `#pk::P q = 1;`, which the grammar has, and
+  this parser reads it.
 - An attribute instance before a declaration at the start of the body of
   a task, a function or a named block belongs to the declaration: IEEE
   1364-2005 gives the port of a body and of a function's header an

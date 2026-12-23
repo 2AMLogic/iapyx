@@ -194,6 +194,7 @@ impl Builder {
         let files = self
             .files
             .iter()
+            .take(self.std_file().unwrap_or(self.files.len()))
             .map(|file| elab::SourceFile::new(&file.name, file.parse.clone()))
             .collect();
         let plan = plan::Plan::collect(files);

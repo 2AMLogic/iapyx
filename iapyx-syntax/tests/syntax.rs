@@ -1467,6 +1467,86 @@ fn position(source: &str, needle: &str) -> (u32, u32) {
     (line, column)
 }
 
+/// A branch of a generate `if` and an item of a generate `case` may be a
+/// lone `;` (IEEE 1364-2005 A.4.2 `generate_block_or_null`). Each is a
+/// generate item that holds the `;` and nothing else, so the branch is there
+/// and is empty.
+#[test]
+fn a_null_generate_block_is_a_branch_of_a_conditional_in_verilog_2005() {
+    for (construct, nulls) in [
+        ("if (1) ;", 1),
+        ("if (1) ; else ;", 2),
+        ("if (1) ; else begin : g wire w; end", 1),
+        ("if (0) begin : g wire w; end else ;", 1),
+        ("if (1) if (0) ; else begin : g wire w; end", 1),
+        ("case (1) 0: begin : g wire w; end default: ; endcase", 1),
+        ("case (1) 0: begin : g wire w; end default ; endcase", 1),
+        ("case (1) 1: ; default: begin : g wire w; end endcase", 1),
+        ("case (1) 0, 1: ; default: ; endcase", 2),
+    ] {
+        let source =
+            format!("module m;\ngenerate\n{construct}\nwire after;\nendgenerate\nendmodule");
+        let parsed = ok(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        let region =
+            ast::GenerateRegion::cast(parsed.syntax().descendant(GENERATE_REGION).unwrap());
+        assert_eq!(region.unwrap().items().count(), 2, "{construct}");
+        let found = parsed
+            .syntax()
+            .descendants()
+            .filter(|node| matches!(node.kind(), GENERATE_IF | CASE_ITEM | CASE_DEFAULT))
+            .flat_map(|node| node.child_nodes(GENERATE_ITEM).collect::<Vec<_>>())
+            .filter(|item| item.text() == ";")
+            .count();
+        assert_eq!(found, nulls, "{construct}");
+    }
+
+    // The `else` belongs to the inner `if`, whose first branch is the null
+    // one.
+    let parsed = ok("module m; generate if (1) if (0) ; else wire w; endgenerate endmodule");
+    let outer = ast::GenerateIf::cast(parsed.syntax().descendant(GENERATE_IF).unwrap()).unwrap();
+    assert!(outer.else_item().is_none());
+    let ast::GenerateKind::If(inner) = outer.then_item().unwrap().kind() else {
+        panic!("the branch is the inner `if`")
+    };
+    assert_eq!(inner.then_item().unwrap().syntax().text(), ";");
+    assert_eq!(inner.else_item().unwrap().syntax().text(), "wire w;");
+}
+
+/// Only the branches of a conditional take the null block (IEEE 1364-2005
+/// A.4.2): a loop takes a `generate_block`, and a `;` among the items of a
+/// module, a region or a block is none of its items. Both references read
+/// most of these, so no comparison with them pins the rule.
+#[test]
+fn a_lone_semicolon_is_no_other_generate_item_in_verilog_2005() {
+    // Each with `@` before the `;` that is reported.
+    for marked in [
+        "generate for (i = 0; i < 2; i = i + 1) @; endgenerate",
+        "generate if (1) ; @; endgenerate",
+        "generate if (1) ; else ; @; endgenerate",
+        "generate case (1) 1: ; @; endcase endgenerate",
+        "generate if (1) begin : g @; end endgenerate",
+        "generate if (1) (* keep *) @; endgenerate",
+        "generate @; endgenerate",
+        "generate wire a; @; endgenerate",
+        "wire a;@;",
+        "@;",
+    ] {
+        let marked = format!("module m;\ngenvar i;\n{marked}\nendmodule");
+        let (line, column) = position(&marked, "@");
+        let source = marked.replace('@', "");
+        let parsed = parse(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        let rendered = parsed.render("test.v");
+        assert_eq!(parsed.diagnostics().len(), 1, "{source}\n{rendered}");
+        assert!(
+            rendered.starts_with(&format!("test.v:{line}:{column}: error: expected a "))
+                && rendered.contains(" item, found `;`"),
+            "{source}\n{rendered}"
+        );
+    }
+}
+
 #[test]
 fn errors_are_reported_for_each_bad_construct_with_line_and_column() {
     let source = "\
@@ -5378,4 +5458,209 @@ fn task_and_function_ports_of_verilog_2005_take_a_type_keyword() {
     );
     assert_eq!(task.items().count(), 2);
     assert_eq!(task.statements().count(), 1);
+}
+
+/// The delays of a tree, of nets, assignments, gates and statements.
+fn delays(parsed: &iapyx_syntax::Parse) -> Vec<String> {
+    parsed
+        .syntax()
+        .descendants()
+        .filter(|node| matches!(node.kind(), DELAY | DELAY_CONTROL))
+        .map(|node| node.text().to_string())
+        .collect()
+}
+
+/// Whether the last item of the module is `wire tail;`, read whole after an
+/// item that was reported.
+fn ends_with_tail(parsed: &iapyx_syntax::Parse) -> bool {
+    let module = ast::ModuleDecl::cast(parsed.syntax().child_node(MODULE_DECL).unwrap()).unwrap();
+    let last = module.items().last();
+    matches!(last, Some(Item::Net(net)) if net.names()[0].name() == Some("tail"))
+}
+
+/// A delay without parentheses is a `delay_value` (IEEE 1364-2005 A.2.2.3):
+/// a number or a name, complete by itself. The operand after it is the value
+/// of the assignment, the terminals of the gate or the statement.
+#[test]
+fn a_bare_delay_ends_before_the_operand_that_follows_it() {
+    for (delay, value) in [
+        ("#D", "(x & y)"),
+        ("#D", "(x)"),
+        ("#D", "-x"),
+        ("#D", "+x"),
+        ("#D", "&x"),
+        ("#D", "|x"),
+        ("#D", "^x"),
+        ("#D", "~^x"),
+        ("#D", "{x, y}"),
+        ("#D", "x ? y : -x"),
+        ("#1", "-x"),
+        ("#1", "&x"),
+        ("#1", "'b0"),
+        ("#8", "'d5"),
+        ("#1.5", "-x"),
+        ("#`D", "-x"),
+        ("#(D)", "-x"),
+        ("#(D - x)", "(x)"),
+    ] {
+        for operator in ["=", "<="] {
+            let source = format!("module m; initial q {operator} {delay} {value}; endmodule");
+            let parsed = ok(&source);
+            assert_eq!(delays(&parsed), [delay], "{source}");
+            let root = parsed.syntax();
+            let read = match root.descendant(BLOCKING_ASSIGN) {
+                Some(node) => ast::BlockingAssign::cast(node).unwrap().value(),
+                None => ast::NonblockingAssign::cast(root.descendant(NONBLOCKING_ASSIGN).unwrap())
+                    .unwrap()
+                    .value(),
+            };
+            assert_eq!(read.unwrap().text(), value, "{source}");
+        }
+    }
+    // White space between a size and its base changes nothing: the delay is
+    // the number before the base.
+    let parsed = ok("module m; initial q <= #8'd5; endmodule");
+    assert_eq!(delays(&parsed), ["#8"]);
+
+    // The first terminal list of a gate without a name, a concatenation as
+    // the target of an assignment, and an event trigger.
+    for (source, delay, kind, rest) in [
+        ("and #D (o, x, y);", "#D", INSTANCE, "(o, x, y)"),
+        ("and #1 (o, x, y);", "#1", INSTANCE, "(o, x, y)"),
+        ("and #D g (o, x, y);", "#D", INSTANCE, "g (o, x, y)"),
+        ("assign #D {o, z} = x;", "#D", LVALUE, "{o, z}"),
+        ("wire #D w = -x;", "#D", DECL_ITEM, "w = -x"),
+        ("initial #D {q, r} = 2;", "#D", LVALUE, "{q, r}"),
+        ("initial #5 -> e;", "#5", EVENT_TRIGGER, "-> e;"),
+        ("initial #D -> e;", "#D", EVENT_TRIGGER, "-> e;"),
+    ] {
+        let source = format!("module m; {source} endmodule");
+        let parsed = ok(&source);
+        assert_eq!(delays(&parsed), [delay], "{source}");
+        let node = parsed.syntax().descendant(kind).unwrap();
+        assert_eq!(node.text(), rest, "{source}");
+    }
+}
+
+/// The node of a bare delay: an `EXPR` that holds the number, the path or
+/// the macro.
+#[test]
+fn a_bare_delay_holds_one_number_name_or_macro() {
+    for (delay, kind) in [
+        ("#5", NUMBER),
+        ("#1.5", NUMBER),
+        ("#D", PATH_EXPR),
+        ("#\\d.e ", PATH_EXPR),
+        ("#`D", MACRO_ITEM),
+        ("#`D(1)", MACRO_ITEM),
+    ] {
+        for source in [
+            format!("module m; initial {delay} q = 1; endmodule"),
+            format!("module m; wire {delay} w; endmodule"),
+        ] {
+            let parsed = ok(&source);
+            let root = parsed.syntax();
+            let node = root
+                .descendant(DELAY_CONTROL)
+                .or_else(|| root.descendant(DELAY))
+                .unwrap();
+            let values: Vec<_> = node.children().collect();
+            assert_eq!(values.len(), 1, "{source}");
+            assert_eq!(values[0].kind(), EXPR, "{source}");
+            let held: Vec<_> = values[0].children().map(|child| child.kind()).collect();
+            assert_eq!(held, [kind], "{source}");
+        }
+    }
+}
+
+/// An expression is a delay only in parentheses (IEEE 1364-2005 A.2.2.3,
+/// A.6.5). Each form is reported once, at the first token the delay cannot
+/// hold, and the items after it are read.
+#[test]
+fn a_delay_that_is_an_expression_requires_parentheses() {
+    let message = "a delay that is an expression requires parentheses";
+    // The delay, and where in it the diagnostic stands.
+    let refused = [
+        ("#x + y", "+"),
+        ("#1 + 2", "+"),
+        ("#-1", "-"),
+        ("#!x", "!"),
+        ("#\"a\"", "\"a\""),
+        ("#a[0]", "["),
+        ("#a[3:0]", "["),
+        ("#{x, y}", "{"),
+        ("#$time", "$time"),
+        ("#x ? 1 : 2", "?"),
+        ("#8'd5", "'d"),
+        ("#4'b1x", "'b"),
+        ("#'d5", "'d"),
+        ("#top.t", "."),
+        ("#1:2:3", ":"),
+    ];
+    for (delay, token) in refused {
+        for place in [
+            "initial @ q = 1;",
+            "always @ q = 1;",
+            "initial begin @ q = 1; r = 1; end",
+            "initial @ ;",
+            "wire @ w;",
+            "wire @ w = x;",
+            "assign @ w = x;",
+            "and @ g (o, x, y);",
+        ] {
+            let item = place.replacen('@', delay, 1);
+            let source = format!("module m;\n  {item}\n  wire tail;\nendmodule\n");
+            let parsed = parse(&source);
+            let (line, column) = position(&source, delay);
+            let column = column + 1 + delay[1..].find(token).unwrap() as u32;
+            assert_eq!(
+                parsed.render("m.v"),
+                format!("m.v:{line}:{column}: error: {message}\n"),
+                "{item}"
+            );
+            assert_eq!(parsed.syntax().text(), source);
+            assert!(ends_with_tail(&parsed), "{item}");
+        }
+    }
+
+    // An operator after the delay of an assignment opens the value, so what
+    // is reported there is the token after that value, or the token no value
+    // starts with.
+    for (statement, token, expected) in [
+        ("q = #r + b b;", "b;", "expected `;`, found `b`"),
+        ("q <= #8'd5 b;", "b;", "expected `;`, found `b`"),
+        ("q <= #a[0] b;", "[0]", "expected an expression, found `[`"),
+        ("q <= #top.t b;", ".t", "expected an expression, found `.`"),
+        ("q <= #-1 b;", "-1", message),
+        ("q = #{x, y} b;", "{x", message),
+        ("q = #'d5 b;", "'d5", message),
+        ("q = #$time b;", "$time", message),
+        ("q <= #;", ";", "expected a delay, found `;`"),
+    ] {
+        let source = format!("module m;\n  initial {statement}\n  wire tail;\nendmodule\n");
+        let parsed = parse(&source);
+        let column = position(&source, statement).1 + statement.rfind(token).unwrap() as u32;
+        let rendered = parsed.render("m.v");
+        assert_eq!(
+            rendered.lines().next().unwrap(),
+            format!("m.v:2:{column}: error: {expected}"),
+            "{statement}"
+        );
+        assert!(ends_with_tail(&parsed), "{statement}");
+    }
+
+    // A call is told from the terminals of a gate only by what follows it,
+    // so the token after the name is reported as each place reports it.
+    for item in [
+        "initial #f(2) q = 1;",
+        "wire #f(2) w;",
+        "assign #f(2) w = x;",
+        "and #f(2) g (o, x, y);",
+    ] {
+        let source = format!("module m;\n  {item}\n  wire tail;\nendmodule\n");
+        let parsed = parse(&source);
+        assert!(!parsed.is_ok(), "{item}");
+        assert_eq!(delays(&parsed)[0], "#f", "{item}");
+        assert!(ends_with_tail(&parsed), "{item}");
+    }
 }

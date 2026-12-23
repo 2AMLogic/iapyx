@@ -213,6 +213,22 @@ pub trait Resolver {
         }
     }
 
+    /// The error of reading `name` as a value where the scope declares
+    /// something that is no value to read, as a genvar outside its loop is
+    /// (IEEE 1800-2017 §27.4). `None` for every other name, one the scope
+    /// does not declare included.
+    fn non_value_error(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Whether this scope or one around it declares `name`, whatever it
+    /// names: a value, a type, a function, or a name that is no value to read.
+    fn declares(&self, name: &str) -> bool {
+        self.lookup(&[name]).is_some()
+            || self.function(&[name]).is_some()
+            || self.constant_name(name) != ConstantName::Other
+    }
+
     /// Whether a dot after this identifier crosses a scope boundary (§23.7).
     /// The caller normalizes equivalent escaped and plain names. Elaboration
     /// distinguishes instance and block names from local value bindings.
@@ -358,6 +374,14 @@ impl Resolver for FunctionBindings<'_> {
         self.names
             .lookup(path)
             .or_else(|| self.module.function(path).map(Binding::Function))
+    }
+
+    fn non_value_error(&self, name: &str) -> Option<String> {
+        self.names
+            .get(name)
+            .is_none()
+            .then(|| self.module.non_value_error(name))
+            .flatten()
     }
 
     fn is_net(&self, name: &str) -> bool {
