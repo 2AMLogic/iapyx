@@ -31867,6 +31867,79 @@ fn subroutine_body_ports_size_constant_calls() {
     }
 }
 
+/// A port reads the declarations above it, and the declaration that
+/// completes a port reads those above itself, which can stand below the next
+/// port. A constant call reads both as the lowered function does.
+#[test]
+fn subroutine_body_ports_and_their_completions_read_the_declarations_above_each() {
+    for read in [plain, systemverilog] {
+        for (declarations, arguments, a, b) in [
+            // `N` is the module's in `b` and the function's in `a`.
+            (
+                "input a; input [N-1:0] b; parameter N = 2; reg [N-1:0] a;",
+                "1,1",
+                2,
+                3,
+            ),
+            (
+                "input a; parameter N = 2; input [N-1:0] b; reg [N-1:0] a;",
+                "1,1",
+                2,
+                2,
+            ),
+            // A variable declared below `b` does not hide the module's `N`.
+            (
+                "input a; input [N-1:0] b; reg [6:0] N; reg [1:0] a;",
+                "1,1",
+                2,
+                3,
+            ),
+            // The declaration of `x` is read on the way to that of `a`, and
+            // `M` stays there for `b`.
+            (
+                "input a; input x; input b; reg [1:0] x; reg [2:0] a;
+                localparam M = 5; reg [M-1:0] b;",
+                "1,1,1",
+                3,
+                5,
+            ),
+            // The declaration that completes `a` declares `q` too.
+            (
+                "input a; input b; reg [1:0] a, q; reg [$bits(q)+2:0] b;",
+                "1,1",
+                2,
+                5,
+            ),
+        ] {
+            let found = read(&format!(
+                "module top; localparam N = 3; function integer f; {declarations}
+                f = 100 * $bits(a) + $bits(b); endfunction
+                wire [f({arguments}):1] w; endmodule"
+            ));
+            assert!(
+                found.diagnostics.is_empty(),
+                "{declarations}: {}",
+                found.render()
+            );
+            let (routine, _) = subroutine(&found, "f");
+            for (name, width) in [("a", a), ("b", b)] {
+                let id = found.design.lookup(routine.own, name).unwrap();
+                assert_eq!(
+                    found.design.r#type(found.design.object(id).ty).width(),
+                    Some(width),
+                    "{declarations}: `{name}`"
+                );
+            }
+            let w = found.design.object(object(&found, "top.w"));
+            assert_eq!(
+                found.design.r#type(w.ty).width(),
+                Some(100 * a + b),
+                "{declarations}: the constant call"
+            );
+        }
+    }
+}
+
 #[test]
 fn subroutine_body_ports_diagnose_names_in_constant_call_ranges() {
     let readers: [(Reader, &str); 2] = [(plain, "top.v"), (systemverilog, "top.sv")];

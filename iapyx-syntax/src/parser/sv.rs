@@ -224,7 +224,7 @@ impl<'s> Parser<'s> {
         self.name();
         self.expect(SEMI);
         self.opt_timeunit_decls();
-        while !self.at_any(&[KW_endpackage, EOF]) {
+        while !self.at_any(&[KW_endpackage, EOF]) && !self.at_description_outside(PACKAGE_DECL) {
             self.body_item();
         }
         self.expect(KW_endpackage);
@@ -619,7 +619,7 @@ impl<'s> Parser<'s> {
     /// may be `void` (§A.2.2.1 `struct_union_member`).
     fn struct_member(&mut self) {
         let mark = self.start(STRUCT_MEMBER);
-        self.attributes();
+        self.operand_attributes();
         // The `rand` and `randc` of a member that is randomized (§18.x).
         while self.at(KW_rand) || self.at(KW_randc) {
             self.bump();

@@ -3075,7 +3075,7 @@ fn a_list_element_that_reads_nothing_is_reported_once_with_or_without_white_spac
             "package p;\n  interface x;\nendpackage\n",
             "package p;interface x;\nendpackage\n",
             "interface",
-            "expected a module item, found `interface`",
+            "expected `endpackage`, found `interface`",
         ),
         (
             "module m;\n  function f;\n    x = 1;\n    endtask\n  endfunction\nendmodule\n",
