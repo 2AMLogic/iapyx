@@ -3,10 +3,10 @@
 //! belongs to, and the macro expansions around it; `--tree` then prints
 //! the design: every instance, its objects, what each port bound to a
 //! select or to a concatenation binds, its processes, the module paths
-//! and the timing checks its specify blocks declare, the tasks and
-//! functions it declares, and each generate block and named block it
-//! holds, under its path, with the objects and the tasks and functions
-//! the block declares. The files are
+//! with their pulse limits, the pulse styles and the timing checks its
+//! specify blocks declare, the tasks and functions it declares, and each
+//! generate block and named block it holds, under its path, with the
+//! objects and the tasks and functions the block declares. The files are
 //! read as IEEE 1800; `--verilog` reads them as Verilog-2005.
 //!
 //! ```sh
@@ -183,11 +183,24 @@ fn instance(design: &iapyx::design::Design, index: &Index, id: InstanceId, out: 
     for path in design.paths_of(id) {
         let _ = writeln!(
             out,
-            "  path {} {}",
+            "  path {} {}{}",
             design
                 .position(design.path(path).loc)
                 .map_or_else(String::new, |position| position.to_string()),
-            design.path_text(path)
+            design.path_text(path),
+            design
+                .pulse_limits_text(path)
+                .map_or_else(String::new, |limits| format!(" pulse limits {limits}"))
+        );
+    }
+    for style in design.pulse_styles_of(id) {
+        let _ = writeln!(
+            out,
+            "  pulse {} {}",
+            design
+                .position(design.pulse_style(style).loc)
+                .map_or_else(String::new, |position| position.to_string()),
+            design.pulse_style_text(style)
         );
     }
     for check in design.timing_checks_of(id) {

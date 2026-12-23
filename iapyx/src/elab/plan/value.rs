@@ -86,6 +86,26 @@ impl Value {
         }
     }
 
+    /// Whether the number is less than another: two integral values by what
+    /// each is, whatever its width and its sign, and a real and any other by
+    /// the reals they read as. False when an `x` or a `z` leaves no order, or
+    /// when either is no number.
+    pub(in crate::elab) fn is_below(&self, other: &Value) -> bool {
+        if let (Value::Int(bits, sign), Value::Int(other, other_sign)) = (self, other) {
+            // One bit more than either has holds both as signed values.
+            let width = bits.width().max(other.width()) + 1;
+            return bits
+                .resized(width, *sign)
+                .lt(&other.resized(width, *other_sign), Sign::Signed)
+                == iapyx_value::Bit::One;
+        }
+        let known = |value: &Value| match value {
+            Value::Int(bits, _) if !bits.is_two_state() => None,
+            value => value.real(),
+        };
+        matches!((known(self), known(other)), (Some(this), Some(other)) if this < other)
+    }
+
     /// The real a value reads as where a constant expression makes it one:
     /// an integral value by its known bits, as the typing layer converts it,
     /// with an `x` or a `z` reading 0 (IEEE 1364-2005 §4.8.2), as Icarus
