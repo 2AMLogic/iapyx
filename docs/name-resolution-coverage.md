@@ -490,6 +490,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - A loop generate label requires an index on descent.
 - The genvar in the loop header is visible in the header and body, including single-item bodies.
+- Each block of a loop generate construct declares an implicit localparam of the name of its loop index, which a hierarchical name reads, `g[1].i`, for a genvar declared in the loop header and for one declared before the loop: from the module, from a block of a nested loop, upward from a child instance and in two loops over one genvar (§27.4).
+- The references disagree there, and the resolver follows the standard: Icarus Verilog 13.0 accepts each of those programs and Verilator 5.054 refuses the name. See the loop index probes below.
+- A block that declares its loop index by name declares it twice, and the declaration of the block is reported in both forms of the loop. Icarus Verilog 13.0 accepts both programs and Verilator 5.054 refuses each for a reason of its own.
 - Conditional alternatives may share a label, including directly nested conditional branches.
 - Each branch has a distinct scope, including a single unlabelled item in an `if` or `case`.
 - A string-literal condition is true unless every byte is zero, so it selects an arm as a vector condition does (§5.9, §11.4.7, §27.5).
@@ -500,6 +503,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Implicit generate block names such as `genblk1` appear in diagnostic paths.
 - Downward lookup by an implicit name is not implemented.
 - A generate control whose constant expression cannot be evaluated reports its source location.
+- A loop index written as the target of an assignment, `initial g[1].i = 0;`, is not reported, in either form of the loop: the resolver judges no target of an assignment, `initial P = 0;` for a parameter included. Icarus Verilog 13.0 and Verilator 5.054 refuse each of the three programs.
+- A genvar referenced outside a loop generate scheme, `genvar i; initial $display(i);`, is not reported, where §27.4 says "A genvar shall not be referenced anywhere other than in a loop generate scheme". Icarus Verilog 13.0 and Verilator 5.054 refuse it.
 
 **Read by**
 
@@ -514,6 +519,12 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_name_inside_a_generate_block_is_reached_through_the_block`
 - `tests/name_resolution.rs::single_item_conditional_branches_have_distinct_scopes`
 - `tests/name_resolution.rs::the_genvar_of_a_loop_header_belongs_to_the_loop`
+- `tests/name_resolution.rs::a_loop_generate_block_declares_a_genvar_declared_before_the_loop`
+- `tests/name_resolution.rs::nested_loops_over_genvars_declared_before_them_read_each_index_in_its_block`
+- `tests/name_resolution.rs::a_child_reads_the_loop_index_of_its_block_upward`
+- `tests/name_resolution.rs::two_loops_over_one_genvar_declare_their_own_index`
+- `tests/name_resolution.rs::a_loop_block_over_a_genvar_declared_before_it_refuses_what_it_does_not_declare`
+- `tests/name_resolution.rs::a_block_declaring_its_loop_index_by_name_is_reported_in_both_forms_of_the_loop`
 - `tests/name_resolution.rs::conditional_alternatives_can_share_a_label`
 - `tests/name_resolution.rs::descending_through_a_loop_generate_requires_its_index`
 - `tests/name_resolution.rs::shared_labels_resolve_inside_each_conditional_branch`
@@ -2324,6 +2335,47 @@ probe's selected scopes and parameter values.
 | `if ("") begin : then ... end else begin : otherwise ... end` | An empty string is a zero vector, so `otherwise` is the active branch (§27.5). | `else top.otherwise` | `else top.otherwise` |
 | `("abc") ? 3 : 4` and `("") ? 3 : 4` as local parameters | The condition selects as a vector condition does (§11.4.7). | `3`, `4` | `3`, `4` |
 | `"\x00"` and `"\x00A"` as generate and conditional operator tests | Decode at most two hexadecimal digits per escape (§5.9.2). The zero byte selects false. The zero byte followed by `A` selects true (§11.4.7, §27.5). | `top.zero`, `top.mixed`, parameters `0`, `1` | `top.zero`, `top.mixed`, parameters `0`, `1` |
+
+## Loop index probes against the pinned simulators
+
+"Within the generate block of a loop generate construct, there is an
+implicit localparam declaration" of the name of the loop index variable, and
+"It can be referenced with a hierarchical name" (IEEE 1800-2017 §27.4). Each
+probe has the one top `top` and ran with Icarus Verilog 13.0 (`-g2012 -s
+top`) and Verilator 5.054 (`--lint-only --timing -Wno-fatal --top-module
+top`). The first five probes are the ones the references disagree on, and
+the resolver follows the standard. `iapyx/tests/name_resolution_differential.rs`
+runs every program: the first five in
+`a_loop_index_read_through_a_hierarchical_name_matches_icarus_and_the_standard`,
+the next three among the programs both references refuse, and the last two
+in `a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_disagree`.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `genvar i; for (i = 0; i < 2; i = i + 1) begin : g reg q; end`, then `g[1].i` | Accept. The implicit localparam "can be referenced with a hierarchical name" (§27.4). | Accept | Reject, `Can't find definition of 'i' in dotted variable/method` |
+| `for (genvar i = 0; i < 2; i = i + 1) begin : g reg q; end`, then `g[1].i` | Accept (§27.4). | Accept | Reject, `Genvar 'i' used outside generate for loop` |
+| The first loop around a second one over `genvar j`, `for (j = 0; j < 2; j = j + 1) begin : h reg q; end`, then `g[1].h[0].j` and `g[1].i` | Accept (§27.4). | Accept | Reject, `Can't find definition` of `j` and of `i` |
+| `g[1].i` read in a child instance of the block | Accept. The first name is searched upward through the enclosing instances (§23.8). | Accept | Reject, `Can't find definition of 'i' in dotted variable/method` |
+| Two loops over one `genvar i`, over 0 and 1 and over 2 and 3, then `g[0].i` and `k[3].i` | Accept (§27.4). | Accept | Reject, `Can't find definition of 'i' in dotted variable/method` |
+| The nested loops above, then `g[1].h[0].i` | Reject. The inner block declares `j` alone. | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'i' in dotted variable/method` |
+| The first loop, then `g[1].nope` | Reject. The block declares nothing of that name. | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'nope' in dotted variable/method` |
+| The first loop, then `g[5].i` | Reject. The index selects no block (§23.6, §27.4). | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'i' in dotted variable/method` |
+| The first loop, its block declaring `reg i;` | Reject. The block declares `i` twice: its implicit localparam and the `reg`. | Accept | Reject, `Non-genvar used in generate for: 'i'`, then `Unrolling generate loop took too long` |
+| The second loop, its block declaring `reg i;` | Reject, the same. | Accept | Reject, `Duplicate declaration of signal: 'i'`, then `Verilator internal fault` |
+
+Verilator 5.054 refuses the last two probes by rules of its own, neither
+being the standard's. In the last it reports the duplicate and then ends in
+an internal fault, with exit status 139 on Linux x86-64. In the one before
+it reads the `i` of the loop header as the `reg` of the block. Icarus
+Verilog 13.0 accepts both.
+
+The resolver judges no target of an assignment, so it accepts a loop index
+written as one, `initial g[1].i = 0;`, in either form of the loop, as it
+accepts `initial P = 0;` for a parameter. Icarus Verilog 13.0 and Verilator
+5.054 refuse the three programs. It also accepts a genvar referenced outside
+a loop generate scheme, `genvar i; initial $display(i);`, which §27.4
+forbids, and both references refuse it. The differential test runs none of
+these four programs.
 
 ## Declaration-order probes against the pinned simulators
 
