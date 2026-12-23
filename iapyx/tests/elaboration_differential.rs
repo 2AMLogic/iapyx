@@ -8092,6 +8092,289 @@ fn a_generate_case_with_a_later_real_item_uses_real_comparisons() {
     }
 }
 
+/// A `case` by its selector and its items, with the arm iapyx selects in
+/// both forms, and the arms Icarus Verilog and Verilator select, each as
+/// (generate construct, constant function).
+type CaseArms<'a> = (&'a str, &'a [&'a str], u32, (u32, u32), (u32, u32));
+
+/// The constants the headers of the `case` programs below name.
+const CASE_CONSTANTS: &str = "localparam [3:0] A = 4'hF, B = 4'h1;
+    localparam signed [3:0] SN = -1;
+    localparam signed [7:0] S8 = -3;
+    localparam [7:0] X = 8'hx5;
+    localparam real R = 5.0, H = 2.5, N = -3.0;
+    localparam string S = \"AB\", SB = \"B\";";
+
+/// The `case` of index `index` as a generate construct, with a block named
+/// for that index and the number of its item, 0 for the default, which
+/// prints its own path.
+fn generated_case(index: usize, selector: &str, items: &[&str]) -> String {
+    let arms: String = (1..)
+        .zip(items)
+        .map(|(arm, item)| {
+            format!("{item}: begin : g{index}_{arm} initial $display(\"%m\"); end\n")
+        })
+        .collect();
+    format!("case ({selector})\n{arms}default: begin : g{index}_0 initial $display(\"%m\"); end\nendcase\n")
+}
+
+/// The same `case` in a constant function, with a line for the number of
+/// the item the function returns.
+fn called_case(index: usize, keyword: &str, selector: &str, items: &[&str]) -> String {
+    let arms: String = (1..)
+        .zip(items)
+        .map(|(arm, item)| format!("{item}: return {arm};\n"))
+        .collect();
+    format!(
+        "function automatic int f{index}();
+           {keyword} ({selector})\n{arms}default: return 0;\nendcase
+         endfunction
+         localparam int F{index} = f{index}();
+         initial $display(\"%m f{index}=%0d\", F{index});\n"
+    )
+}
+
+/// The lines of a program of [`generated_case`] and [`called_case`], by the
+/// arm each form selects, sorted.
+fn case_lines(arms: impl IntoIterator<Item = (char, usize, u32)>) -> Vec<String> {
+    let mut lines: Vec<_> = arms
+        .into_iter()
+        .map(|(form, index, arm)| match form {
+            'g' => format!("top.g{index}_{arm}"),
+            _ => format!("top {form}{index}={arm}"),
+        })
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// The selector and the items of a `case` are made as long as the longest of
+/// them, and unsigned when one is unsigned (IEEE 1800-2017 §12.5), and §27.5
+/// gives the generate construct no other rule. Icarus Verilog 13.0 reads each
+/// expression of a generate `case` on its own and extends a pair by the signs
+/// of the two, and so selects another arm there than in a constant function.
+/// Beside a string the references differ in the constant function too: where
+/// two integral values equal one string and not each other, Icarus Verilog
+/// takes the default and Verilator 5.054 the first item.
+#[test]
+fn a_generate_case_reads_its_expressions_at_one_width_and_sign_as_verilator_does() {
+    let cases: [CaseArms<'_>; 18] = [
+        ("A + B", &["8'h10"], 1, (0, 1), (1, 1)),
+        ("8'h10", &["A + B"], 1, (0, 1), (1, 1)),
+        ("A + B", &["5'h10", "4'h0"], 1, (2, 1), (1, 1)),
+        ("~A", &["8'hF0", "8'h00"], 1, (2, 1), (1, 1)),
+        ("-B", &["8'hFF", "8'h0F"], 1, (2, 1), (1, 1)),
+        ("A << 1", &["8'h1E", "4'hE"], 1, (2, 1), (1, 1)),
+        ("'1", &["8'hFF"], 1, (0, 1), (1, 1)),
+        ("8'hFF", &["'1"], 1, (0, 1), (1, 1)),
+        ("SN", &["8'shFF", "8'h00"], 0, (1, 0), (0, 0)),
+        ("SN", &["-1", "4'hF"], 2, (1, 2), (2, 2)),
+        ("SN >>> 1", &["8'shFF", "8'h0F"], 0, (1, 0), (0, 0)),
+        ("SN", &["8'shFF", "8'sh00"], 1, (1, 1), (1, 1)),
+        ("SN", &["8'hFF", "8'h0F"], 2, (2, 2), (2, 2)),
+        ("A", &["4'hF", "8'h0F"], 1, (1, 1), (1, 1)),
+        ("S", &["16'h4142"], 1, (1, 1), (1, 1)),
+        ("SN", &["8'shFF", "S"], 0, (1, 0), (0, 0)),
+        ("16'h0042", &["8'h42", "S"], 1, (1, 1), (1, 1)),
+        ("24'h410042", &["16'h4142", "S"], 2, (0, 0), (1, 1)),
+    ];
+    let items: String = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (selector, items, ..))| {
+            generated_case(index, selector, items) + &called_case(index, "case", selector, items)
+        })
+        .collect();
+    let program = format!("module top;\n{CASE_CONSTANTS}\n{items}endmodule\n");
+    let expected = |arms: fn(&CaseArms<'_>) -> (u32, u32)| {
+        case_lines(cases.iter().enumerate().flat_map(|(index, case)| {
+            let (generated, called) = arms(case);
+            [('g', index, generated), ('f', index, called)]
+        }))
+    };
+    assert_eq!(
+        ours(&program, Language::SystemVerilog).unwrap(),
+        expected(|case| (case.2, case.2))
+    );
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "case-width-sign");
+    let source = work.path().join("top.sv");
+    fs::write(&source, &program).unwrap();
+    for (simulator, _, _) in &references {
+        if *simulator == "iverilog" {
+            let output = run_iverilog(&source, work.path(), 0).unwrap();
+            assert_eq!(lines(&output), expected(|case| case.3), "{simulator}");
+        } else {
+            let output = run_verilator(&source, work.path(), 0).unwrap();
+            assert_eq!(lines(&output), expected(|case| case.4), "{simulator}");
+        }
+    }
+}
+
+/// A `case`, a `casez` and a `casex` with a real among the expressions
+/// compare them as reals in a constant function (IEEE 1364-2005 §9.5; IEEE
+/// 1800-2017 §12.5), as the generate construct does: an integral expression
+/// is read on its own and by its own sign, an unknown bit as 0, and a real
+/// has no do-not-care bit.
+#[test]
+fn a_case_of_reals_in_a_constant_function_matches_both_references() {
+    let cases: [(&str, &str, &[&str], u32); 17] = [
+        ("case", "R", &["5.0"], 1),
+        ("case", "R", &["4", "5"], 2),
+        ("case", "H", &["5 / 2", "2.5"], 2),
+        ("case", "5", &["R"], 1),
+        ("case", "N", &["S8"], 1),
+        ("case", "S8", &["8'hFD", "-3.0"], 2),
+        ("case", "A + B", &["16.0", "0.0"], 2),
+        ("case", "R", &["X"], 1),
+        ("case", "X", &["5.0"], 1),
+        ("case", "0.0 / 0.0", &["0.0 / 0.0"], 0),
+        ("case", "65.0", &["\"A\""], 1),
+        ("casez", "R", &["5.0"], 1),
+        ("casex", "R", &["5.0"], 1),
+        ("casez", "R", &["8'b0000z101"], 1),
+        ("casez", "8'b0000z101", &["R"], 1),
+        ("casez", "8'h15", &["2.5", "8'hz5"], 0),
+        ("casex", "8'h15", &["2.5", "8'hx5"], 0),
+    ];
+    let items: String = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (keyword, selector, items, _))| called_case(index, keyword, selector, items))
+        .collect();
+    let program = format!("module top;\n{CASE_CONSTANTS}\n{items}endmodule\n");
+    let expected = case_lines(
+        cases
+            .iter()
+            .enumerate()
+            .map(|(index, case)| ('f', index, case.3)),
+    );
+    assert_eq!(ours(&program, Language::SystemVerilog).unwrap(), expected);
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "case-real-function");
+    let source = work.path().join("top.sv");
+    fs::write(&source, &program).unwrap();
+    for (simulator, _, _) in &references {
+        let output = if *simulator == "iverilog" {
+            run_iverilog(&source, work.path(), 0)
+        } else {
+            run_verilator(&source, work.path(), 0)
+        };
+        assert_eq!(lines(&output.unwrap()), expected, "{simulator}");
+    }
+}
+
+/// An `x` or a `z` bit of an integral expression equals no bit of a string,
+/// so a `case` does not match the two (IEEE 1800-2017 §12.5, §6.16), and a
+/// `casez` and a `casex` pass over the bits that are do-not-cares to them
+/// (§12.5.1). Icarus Verilog 13.0 agrees; Verilator 5.054 stops with an
+/// internal error on each function, and rejects the digits in a generate
+/// construct.
+#[test]
+fn unknown_bits_beside_a_string_in_a_case_match_as_icarus_matches_them() {
+    let cases: [(&str, &str, &[&str], u32); 9] = [
+        ("case", "SB", &["16'hxx42"], 0),
+        ("case", "SB", &["16'hxx42", "8'h42"], 2),
+        ("case", "16'hxx42", &["SB"], 0),
+        ("case", "16'hzz42", &["S", "16'hzz42"], 2),
+        ("casez", "SB", &["16'hzz42"], 1),
+        ("casex", "SB", &["16'hxx42"], 1),
+        ("casez", "16'h4z42", &["S"], 1),
+        ("casez", "8'h15", &["S", "8'hz5"], 2),
+        ("casex", "8'h15", &["S", "8'hx5"], 2),
+    ];
+    let program_of = |chosen: &[(usize, char)]| {
+        let items: String = chosen
+            .iter()
+            .map(|&(index, form)| {
+                let (keyword, selector, items, _) = cases[index];
+                if form == 'g' {
+                    generated_case(index, selector, items)
+                } else {
+                    called_case(index, keyword, selector, items)
+                }
+            })
+            .collect();
+        format!("module top;\n{CASE_CONSTANTS}\n{items}endmodule\n")
+    };
+    // `casez` and `casex` are no generate construct.
+    let forms: Vec<_> = (0..cases.len())
+        .flat_map(|index| {
+            let generated = (cases[index].0 == "case").then_some((index, 'g'));
+            generated.into_iter().chain([(index, 'f')])
+        })
+        .collect();
+    let program = program_of(&forms);
+    let expected = case_lines(
+        forms
+            .iter()
+            .map(|&(index, form)| (form, index, cases[index].3)),
+    );
+    assert_eq!(ours(&program, Language::SystemVerilog).unwrap(), expected);
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "case-string-unknown");
+    let source = work.path().join("top.sv");
+    for (simulator, _, _) in &references {
+        if *simulator == "iverilog" {
+            fs::write(&source, &program).unwrap();
+            let output = run_iverilog(&source, work.path(), 0).unwrap();
+            assert_eq!(lines(&output), expected, "{simulator}");
+            continue;
+        }
+        for &form in &forms {
+            fs::write(&source, program_of(&[form])).unwrap();
+            let error = run_verilator(&source, work.path(), 0).unwrap_err();
+            let message = if form.1 == 'g' {
+                "Use of x/? constant in generate case statement"
+            } else {
+                "Internal Error"
+            };
+            assert!(error.contains(message), "{form:?}: {error}");
+        }
+    }
+}
+
+/// No comparison reads a string beside a real, and the types of all the
+/// expressions of a `case` determine how it compares them, so iapyx reports
+/// the pair wherever the two stand, in both forms. Verilator 5.054 stops with
+/// an internal error on each program. Icarus Verilog 13.0 looks no further
+/// than the item that matches, and accepts them.
+#[test]
+fn a_string_beside_a_real_in_a_case_is_reported_where_verilator_stops() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "case-string-real");
+    let source = work.path().join("top.sv");
+    let cases: [(&str, &[&str]); 2] = [("S", &["\"AB\"", "1.5"]), ("5", &["5", "R", "S"])];
+    for (selector, items) in cases {
+        for (case, form, reported) in [
+            (
+                generated_case(0, selector, items),
+                "top.g0_1",
+                "comparing different types in a generate case",
+            ),
+            (
+                called_case(0, "case", selector, items),
+                "top f0=1",
+                "an arm of a `case` beside a string shall be a string or an integral value",
+            ),
+        ] {
+            let program = format!("module top;\n{CASE_CONSTANTS}\n{case}endmodule\n");
+            let error = ours(&program, Language::SystemVerilog).unwrap_err();
+            assert!(error.contains(reported), "{program}: {error}");
+            fs::write(&source, &program).unwrap();
+            for (simulator, _, _) in &references {
+                if *simulator == "iverilog" {
+                    let output = run_iverilog(&source, work.path(), 0).unwrap();
+                    assert_eq!(lines(&output), [form], "{program}");
+                } else {
+                    let error = run_verilator(&source, work.path(), 0).unwrap_err();
+                    assert!(error.contains("Internal Error"), "{program}: {error}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn real_generate_cases_with_unknown_bits_in_a_literal_or_localparam() {
     let references = references();
