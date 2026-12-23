@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use iapyx::design::{
-    BinaryOp, CaseKind, Code, Const, Construct, DefKind, Dim, Direction, Edge, Element, ExprId,
-    ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, PathCondition, PathConnection,
-    Polarity, ProcessKind, PulseStyle, Qualifier, Section, Select, Severity, SourceUnit, StmtId,
-    StmtKind, Strength, SubroutineKind, TimeUnit, TimingCheckEdge, TimingCheckKind, UnaryOp,
-    VectorKind,
+    BinaryOp, Callee, CaseKind, Code, Const, Construct, DefKind, Dim, Direction, Edge, Element,
+    ExprId, ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, PathCondition,
+    PathConnection, Polarity, ProcessKind, PulseStyle, Qualifier, Section, Select, Severity,
+    SourceUnit, StmtId, StmtKind, Strength, SubroutineKind, TimeUnit, TimingCheckEdge,
+    TimingCheckKind, UnaryOp, VectorKind,
 };
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
@@ -19696,68 +19696,236 @@ fn an_escaped_reference_keeps_the_space_that_ends_it() {
     assert!(again.diagnostics.is_empty(), "{}", again.render());
 }
 
+/// What each argument of the system calls among `stmts` is, as the design
+/// writes it: an object by its name, and a scope by its path.
+fn scope_arguments(found: &Elaborated, stmts: &[StmtId]) -> Vec<Vec<String>> {
+    let design = &found.design;
+    stmts
+        .iter()
+        .filter_map(|&id| match &design.stmt(id).kind {
+            StmtKind::Call { call } => Some(match &design.expr(*call).kind {
+                Call {
+                    callee: Callee::System(name),
+                    args,
+                } => {
+                    let arguments = args.iter().map(|&arg| {
+                        let text = design.expr_text(arg);
+                        match &design.expr(arg).kind {
+                            Scope(Found::Instance(instance)) => {
+                                format!("{text} = {}", design.instance_path(*instance))
+                            }
+                            Scope(Found::Scope(scope)) => {
+                                format!("{text} = {}", design.scope_path(*scope))
+                            }
+                            Scope(_) => panic!("`{text}` names an object as a scope"),
+                            _ => text,
+                        }
+                    });
+                    std::iter::once(format!("${name}"))
+                        .chain(arguments)
+                        .collect::<Vec<_>>()
+                }
+                _ => panic!("a call of a system task"),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An argument of a system task that can name a module names a scope of the
+/// design, which the design then holds: an instance, an element of an
+/// instance array, a generate block, a named block or a task, by its name,
+/// through a hierarchy and from `$root` (IEEE 1364-2005 §17.1.1.2, §12.5;
+/// IEEE 1800 §20.4.1, §21.7.1.2, §21.7.3.1, §32.9, §23.6). Where the
+/// argument is an object, it is read as any name of an argument is.
 #[test]
-fn scope_arguments_to_system_tasks_are_reported_as_unread_names() {
-    let found = plain(concat!(
-        "module child; reg s; endmodule\n",
+fn a_scope_an_argument_of_a_system_task_names_is_held_in_the_design() {
+    let program = concat!(
+        "module leaf; reg s; endmodule\n",
         "module top; reg s;\n",
         "  initial begin\n",
         "    $dumpvars(0, top);\n",
         "    $dumpvars(1, u);\n",
         "    $dumpvars(0, u.s);\n",
         "    $dumpvars(0, s);\n",
+        "    $dumpvars(0, s, u);\n",
         "  end\n",
-        "  child u();\n",
+        "  leaf u();\n",
         "endmodule\n",
-    ));
-    assert!(!found.design.is_complete());
-    assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
-    for (diagnostic, (name, position)) in found
-        .diagnostics
-        .iter()
-        .zip([("top", "top.v:4:18"), ("u", "top.v:5:18")])
-    {
-        assert_eq!(diagnostic.code, Code::Unsupported);
-        assert_eq!(diagnostic.section, Some(Section::Names));
-        let loc = diagnostic.loc.unwrap();
-        assert!(found.design.unread().contains(&loc));
-        assert_eq!(found.design.sources().text(loc), Some(name));
-        assert_eq!(found.design.position(loc).unwrap().to_string(), position);
+    );
+    let wanted: &[&[&str]] = &[
+        &["$dumpvars", "0", "top = top"],
+        &["$dumpvars", "1", "u = top.u"],
+        &["$dumpvars", "0", "u.s"],
+        &["$dumpvars", "0", "s"],
+        &["$dumpvars", "0", "s", "u = top.u"],
+    ];
+    for found in [plain(program), systemverilog(program)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let (_, block) = procedural(&found, "top", 0);
+        let calls = stmt(&found, block).children();
+        assert_eq!(scope_arguments(&found, &calls), wanted);
+        assert_eq!(found.design.stmt_text(calls[0]), "$dumpvars(0, top);");
     }
-    let (_, block) = procedural(&found, "top", 0);
-    let calls = stmt(&found, block).children();
-    assert_eq!(found.design.stmt_text(calls[2]), "$dumpvars(0, u.s);");
-    assert_eq!(found.design.stmt_text(calls[3]), "$dumpvars(0, s);");
 
-    // Through a hierarchy too a scope is not read, and an object is.
+    // Through a hierarchy, from `$root`, into an instance array and a
+    // generate block, a named block and a task, and where `$printtimescale`,
+    // `$dumpports` and `$sdf_annotate` take a module.
     let found = systemverilog(concat!(
-        "module child; reg s; endmodule\nmodule top; child u();\n",
-        "  initial begin\n",
+        "module leaf; reg s; endmodule\n",
+        "module top; genvar i;\n",
+        "  leaf u(); leaf v[1:0]();\n",
+        "  generate for (i = 0; i < 2; i = i + 1) begin : g leaf w(); end\n",
+        "  if (1) begin : h leaf w(); end endgenerate\n",
+        "  task tk; begin end endtask\n",
+        "  initial begin : b\n",
         "    $dumpvars(0, top.u);\n",
         "    $dumpvars(0, $root.top);\n",
-        "    $dumpvars(0, top.u.s);\n",
         "    $dumpvars(0, $root.top.u.s);\n",
+        "    $dumpvars(0, top.v[1]);\n",
+        "    $dumpvars(0, v[0]);\n",
+        "    $dumpvars(0, top.g[1]);\n",
+        "    $dumpvars(0, g[1].w);\n",
+        "    $dumpvars(0, h);\n",
+        "    $dumpvars(0, top.h.w);\n",
+        "    $dumpvars(0, top.b);\n",
+        "    $dumpvars(0, tk);\n",
+        "    $sdf_annotate(\"a.sdf\", u);\n",
+        "    $dumpports(u, v[1], \"p.dump\");\n",
+        "    $dumpports(\"p.dump\");\n",
+        "    $printtimescale(u);\n",
+        "    $printtimescale(top.h);\n",
         "  end\n",
         "endmodule\n",
     ));
-    let scopes: Vec<_> = found
-        .diagnostics
-        .iter()
-        .map(|diagnostic| {
-            assert_eq!(diagnostic.code, Code::Unsupported);
-            assert_eq!(diagnostic.section, Some(Section::Names));
-            found.design.sources().text(diagnostic.loc.unwrap())
-        })
-        .collect();
-    assert_eq!(scopes, [Some("top.u"), Some("$root.top")]);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, block) = procedural(&found, "top", 0);
+    let calls = stmt(&found, block).children();
+    let dump = |argument: &str| vec!["$dumpvars".to_owned(), "0".to_owned(), argument.to_owned()];
     assert_eq!(
-        hierarchical_names(&found),
-        ["top.u.s = top.u.s", "$root.top.u.s = top.u.s"]
+        scope_arguments(&found, &calls),
+        [
+            dump("top.u = top.u"),
+            dump("$root.top = top"),
+            dump("$root.top.u.s"),
+            dump("top.v[1] = top.v[1]"),
+            dump("v[0] = top.v[0]"),
+            dump("top.g[1] = top.g[1]"),
+            dump("g[1].w = top.g[1].w"),
+            dump("h = top.h"),
+            dump("top.h.w = top.h.w"),
+            dump("top.b = top.b"),
+            dump("tk = top.tk"),
+            vec![
+                "$sdf_annotate".to_owned(),
+                "\"a.sdf\"".to_owned(),
+                "u = top.u".to_owned()
+            ],
+            vec![
+                "$dumpports".to_owned(),
+                "u = top.u".to_owned(),
+                "v[1] = top.v[1]".to_owned(),
+                "\"p.dump\"".to_owned()
+            ],
+            vec!["$dumpports".to_owned(), "\"p.dump\"".to_owned()],
+            vec!["$printtimescale".to_owned(), "u = top.u".to_owned()],
+            vec!["$printtimescale".to_owned(), "top.h = top.h".to_owned()],
+        ]
     );
+    assert_eq!(
+        found.design.stmt_text(calls[3]),
+        "$dumpvars(0, top.v[1]);",
+        "{}",
+        found.design.stmt_text(block)
+    );
+    assert_eq!(
+        found.design.stmt_text(calls[11]),
+        "$sdf_annotate(\"a.sdf\", u);"
+    );
+    for id in (0..found.design.exprs().len() as u32).map(ExprId::from) {
+        assert_ne!(expr(&found, id).kind, ExprKind::Unsupported);
+    }
 
-    let unknown = plain("module top; initial $dumpvars(0, missing); endmodule");
-    assert_eq!(unknown.diagnostics.len(), 1, "{}", unknown.render());
-    assert_eq!(unknown.diagnostics[0].code, Code::Undeclared);
+    // A name that is neither an object nor a scope is an error where a
+    // hierarchical name that leads nowhere is, and an index is read as one
+    // of an instance it selects.
+    let design = |item: &str| {
+        format!(
+            concat!(
+                "module leaf; reg s; endmodule\n",
+                "module mid; leaf u0(); leaf u1 [1:0](); endmodule\n",
+                "module top; mid a(); integer i; reg r; genvar k;\n",
+                "  initial begin : b {} end\n",
+                "endmodule\n",
+            ),
+            item
+        )
+    };
+    for (item, message) in [
+        ("$dumpvars(0, missing);", "4:34: nothing declares `missing`"),
+        ("$dumpvars(0, mid);", "4:34: nothing declares `mid`"),
+        ("$dumpvars(0, u0);", "4:34: nothing declares `u0`"),
+        ("$dumpvars(0, k);", "4:34: `k` names a genvar outside its generate loop and cannot be used as a value"),
+        ("$dumpvars(0, a.nope);", "4:36: the module `mid` declares no `nope`"),
+        ("$dumpvars(0, nope.x);", "4:34: no scope `nope` is found from here (IEEE 1800 §23.6, §23.8)"),
+        ("$dumpvars(0, a.u1);", "4:36: `u1` is an array: a hierarchical name selects one element of it with an index (IEEE 1800 §23.6)"),
+        ("$dumpvars(0, a.u1[2]);", "4:36: `u1` has no element 2"),
+        ("$dumpvars(0, a.u1[i]);", "4:39: `i` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"),
+        ("$dumpvars(0, a.u0[0]);", "4:36: `u0` is no array and takes no index"),
+        ("$dumpvars(0, a.u0[0][1]);", "4:38: `a.u0` names an instance, and a select of it names no variable"),
+        ("$dumpvars(0, b[0]);", "4:34: `b` is no array and takes no index"),
+    ] {
+        let program = design(item);
+        let found = systemverilog(&program);
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(
+            errors,
+            [format!("top.sv:{message}")],
+            "{item}{}",
+            found.render()
+        );
+        // The name is read, and the error is the design's.
+        assert!(found.design.is_complete(), "{item}");
+    }
+
+    // Where a system task reads an expression, a scope is no value, as
+    // Verilator 5.054 refuses it: the levels of `$dumpvars`, a display task
+    // and every argument but the module instance of `$sdf_annotate`.
+    for (item, name) in [
+        ("$dumpvars(a);", "a"),
+        ("$display(a);", "a"),
+        ("$display(\"%m\", top.a);", "top.a"),
+        ("$monitor(a);", "a"),
+        ("$deposit(a, 1);", "a"),
+        ("$sdf_annotate(a, \"f.sdf\");", "a"),
+        ("$sdf_annotate(\"f.sdf\", \"c.sdf\", a);", "a"),
+        ("$dumpvars(0, a, 0 + a);", "a"),
+    ] {
+        let program = design(item);
+        let found = systemverilog(&program);
+        let errors = problems(&found, Severity::Error);
+        let refused: Vec<String> = errors
+            .iter()
+            .map(|line| {
+                format!(
+                    "{}: `{name}` names an instance and cannot be used as a value",
+                    line.split_once(": ").expect("a position").0
+                )
+            })
+            .collect();
+        assert_eq!(errors, refused, "{item}{}", found.render());
+        assert!(
+            found
+                .design
+                .sources()
+                .text(found.diagnostics[0].loc.unwrap())
+                .is_some_and(|text| text.contains(name)),
+            "{item}{}",
+            found.render()
+        );
+    }
 }
 
 #[test]
@@ -39985,6 +40153,7 @@ fn a_hierarchical_name_that_leads_nowhere_is_an_error_at_the_name() {
         ("assign w = top.k;", "8:16: `k` names a genvar outside its generate loop and cannot be used as a value"),
         ("assign w = top.u;", "8:12: `top.u` names an instance and cannot be used as a value"),
         ("assign w = top.g;", "8:12: `top.g` names a generate block and cannot be used as a value"),
+        ("assign w = top;", "8:12: `top` names an instance and cannot be used as a value"),
         ("assign w = top.b;", "8:12: `top.b` names a block and cannot be used as a value"),
         ("assign w = u.t;", "8:12: `u.t` names a task and cannot be used as a value"),
         ("assign w = z.x;", "8:12: `z` is an array: a hierarchical name selects one element of it with an index (IEEE 1800 §23.6)"),
@@ -40503,7 +40672,7 @@ fn a_hierarchical_name_through_what_is_not_elaborated_is_reported_as_unread() {
             names,
         ),
         (
-            "module leaf; logic x; endmodule\nmodule top; leaf u(); initial $dumpvars(0, top.u); endmodule\n",
+            "module top; foo u(); initial $dumpvars(0, top.u); endmodule\n",
             "top.u",
             names,
         ),
