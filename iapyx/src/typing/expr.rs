@@ -13,7 +13,7 @@ use crate::typing::data_type::{
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_width, Context, Evaluated, Evaluator, LookupSite, OperandState, SelectorRead,
-    Unwrapped, SELF,
+    Unwrapped, ValueProbe, SELF,
 };
 use crate::typing::literal;
 use crate::typing::methods::{
@@ -509,7 +509,7 @@ impl Evaluator<'_> {
             context,
             want,
             declaration_scope: std::ptr::eq(self.scope, self.constant_scope),
-            probing_constant: self.probing_constant,
+            value_probe: self.value_probe,
             in_type_reference: self.in_type_reference,
         };
         let reads = self.selector_reads.as_ref().unwrap().clone();
@@ -661,9 +661,9 @@ impl Evaluator<'_> {
 
     /// Reads a constant index expression on its own.
     pub(crate) fn index(&mut self, node: &SyntaxNode) -> Index {
-        let probing_constant = std::mem::take(&mut self.probing_constant);
+        let value_probe = std::mem::take(&mut self.value_probe);
         let index = self.index_element(&SyntaxElement::Node(node.clone()));
-        self.probing_constant = probing_constant;
+        self.value_probe = value_probe;
         index
     }
 
@@ -1822,7 +1822,7 @@ impl Evaluator<'_> {
     ) -> Result<Option<T>, Evaluated> {
         let mut diagnostics = Diagnostics::new();
         let mut probe = self.in_constant_scope();
-        probe.probing_constant = true;
+        probe.value_probe = Some(ValueProbe::DeclarationConstant);
         probe.diags = &mut diagnostics;
         let result = read(&mut probe);
         if diagnostics.failed_constant_probe() {
