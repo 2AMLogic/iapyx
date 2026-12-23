@@ -1561,10 +1561,16 @@ impl RangeConstants<'_, '_> {
         for diagnostic in &result.diagnostics {
             // A construct elaboration does not read keeps its section, and
             // an escape a literal writes is the literal's, reported once with
-            // the one the lowering of the expression reports; any other error
-            // of the language is the range's, the port's or the parameter's.
+            // the one the lowering of the expression reports; a name a
+            // constant function declares twice waits until every scope is
+            // lowered; any other error of the language is the range's, the
+            // port's or the parameter's.
             if diagnostic.code == Code::Unsupported {
                 self.elaborator.hierarchy_diagnostic(diagnostic);
+                continue;
+            }
+            if diagnostic.code == Code::Duplicate {
+                self.elaborator.hold_duplicate(diagnostic);
                 continue;
             }
             let loc = diagnostic.loc.unwrap_or(self.at);

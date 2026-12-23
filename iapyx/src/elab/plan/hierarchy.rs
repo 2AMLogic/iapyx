@@ -2157,15 +2157,17 @@ impl Builder {
                 }
             }
         };
-        if let Some(definition) = definition {
-            if design.definitions[definition].kind != DefinitionKind::Primitive {
-                self.refuse_primitive_parts(file, inst, &target);
-            }
+        // A gate and a primitive take a delay where a module, an interface
+        // and a program take their parameter values, so only the latter's
+        // bare `#value` is one.
+        let takes_delay = inst.is_gate()
+            || definition.is_some_and(|definition| {
+                design.definitions[definition].kind == DefinitionKind::Primitive
+            });
+        if definition.is_some() && !takes_delay {
+            self.refuse_primitive_parts(file, inst, &target);
         }
-        let overrides = inst
-            .params()
-            .map(|params| self.parse_overrides(scope, &params))
-            .unwrap_or_default();
+        let overrides = self.parse_overrides(scope, &inst.param_values(takes_delay));
         let target = Target {
             definition,
             name: target,
@@ -2179,11 +2181,20 @@ impl Builder {
         }
     }
 
-    /// Reports the drive strength or the delay of an instance of `target`,
-    /// which is no primitive. The parser reads both for a primitive without
-    /// knowing what the name is, so a `#5` or a `#(1:2:3)` here is a
-    /// parameter value it did not read as one; dropping it would leave the
-    /// parameter at its default without a word.
+    /// Reports what an instance of `target` writes that only the instance
+    /// of a primitive may, and what neither reference reads as a parameter
+    /// value. The parser reads a drive strength and a delay for a primitive
+    /// without knowing what the name is. A drive strength is no part of the
+    /// instance of a module. The `#( ... )` of the delay holds a
+    /// `min:typ:max`, which IEEE 1800-2017 also derives as an ordered value
+    /// of a module (A.4.1.1, A.10 `param_expression`) and which Icarus
+    /// Verilog 13.0 and Verilator 5.054 refuse in both languages. Of the
+    /// bare `#value` a number alone is read as the first ordered value, as
+    /// both references read it, in IEEE 1364-2005 and in IEEE 1800 alike,
+    /// on a module, an interface and a program; a name and a time literal,
+    /// which Icarus Verilog 13.0 refuses and Verilator 5.054 reads, and a
+    /// `ps_identifier`, which both refuse, are not. Dropping any of them
+    /// would leave the parameter at its default without a word.
     fn refuse_primitive_parts(&mut self, file: usize, inst: &ast::Instantiation, target: &str) {
         if let Some(strength) = inst.drive_strength() {
             self.diagnostics.push(Diagnostic::error(
@@ -2191,31 +2202,39 @@ impl Builder {
                 loc(file, strength.text_range()),
                 format!("`{target}` is not a primitive: its instance takes no drive strength"),
             ));
-        } else if let Some(delay) = inst.delay() {
-            let parenthesized = delay
-                .syntax()
-                .children_with_tokens()
-                .any(|part| part.kind() == LPAREN);
-            let what = if parenthesized {
-                "a `min:typ:max` as a parameter value of an instance"
-            } else {
-                "a parameter value of an instance written without parentheses"
-            };
-            self.unsupported(delay.syntax(), file, Section::Hierarchy, what);
+        } else if let Some(delay) = inst.delay().filter(|delay| delay.parenthesized()) {
+            self.report(
+                delay.syntax(),
+                file,
+                "a `min:typ:max` is not read as the parameter value of an instance: \
+                 Icarus Verilog and Verilator refuse it"
+                    .to_owned(),
+            );
+        } else if let Some(bare) = inst.bare_delay().filter(|delay| !delay.is_number()) {
+            let value = ast::exprs(bare.syntax())
+                .next()
+                .map_or_else(String::new, |expr| expr.text().to_owned());
+            self.report(
+                bare.syntax(),
+                file,
+                format!(
+                    "`#{value}` is not read as the parameter value of an instance \
+                     (IEEE 1364-2005 A.4.1.1; IEEE 1800-2017 A.4.1.1): without parentheses \
+                     a number alone is read, `#5`; write `#({value})`"
+                ),
+            );
         }
     }
 
-    /// The overrides an instantiation writes: the values of its own list.
-    /// A list nested in one of them, the `#(8)` of `.T(C#(8))` or of
-    /// `.W(C#(8)::P)`, holds the values of the class it specializes (IEEE
-    /// 1800-2017 §8.25) and no override of the instance.
-    fn parse_overrides(&mut self, scope: ScopeId, params: &SyntaxNode) -> Vec<Override> {
+    /// The overrides an instantiation writes: the values its nodes hold
+    /// ([`ast::Instantiation::param_values`]), the `PARAM_VALUE`s of its
+    /// `#( ... )` or the bare `#value`, a number, that stands for the first
+    /// ordered one. A list nested in one of them, the `#(8)` of `.T(C#(8))`
+    /// or of `.W(C#(8)::P)`, holds the values of the class it specializes
+    /// (IEEE 1800-2017 §8.25) and no override of the instance.
+    fn parse_overrides(&mut self, scope: ScopeId, values: &[SyntaxNode]) -> Vec<Override> {
         let file = self.file(scope);
         let mut overrides = Vec::new();
-        let values = params
-            .child_node(PARAM_VALUE_LIST)
-            .into_iter()
-            .flat_map(|list| list.child_nodes(PARAM_VALUE));
         for value in values {
             let named = value.first_token().is_some_and(|token| token.kind() == DOT);
             let name = if named {
@@ -2243,7 +2262,7 @@ impl Builder {
                 // `.N()` leaves the parameter at its default (IEEE 1800 §23.10.2).
                 None if named => {}
                 None => self.report(
-                    &value,
+                    value,
                     file,
                     "a parameter override without a value".to_owned(),
                 ),

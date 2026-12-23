@@ -6052,6 +6052,109 @@ fn a_bare_delay_of_a_primitive_instance_that_is_an_expression_requires_parenthes
     assert!(ends_with_tail(&parsed));
 }
 
+/// The parameter values an instantiation writes are the `PARAM_VALUE`s of
+/// its `#( ... )`, or, once the name is known to take no delay, the bare
+/// `#value` when that is a number, which the parser read as a delay. The
+/// node holds it as an ordered `PARAM_VALUE` holds its value: an expression
+/// child of its own. A name and a time literal are no value, nor is a
+/// delay in parentheses or after a drive strength, and a bare delay is none
+/// for a gate or a primitive.
+#[test]
+fn a_bare_delay_is_the_first_parameter_value_of_what_takes_no_delay() {
+    for (source, takes_delay, values) in [
+        ("sub #5 u1 (a);", false, &["#5"][..]),
+        ("sub #1.5 u1 (a);", false, &["#1.5"]),
+        ("sub #W u1 (a);", false, &[]),
+        ("sub #(5) u1 (a);", false, &["5"]),
+        ("sub #(5, .Q(6)) u1 (a);", false, &["5", ".Q(6)"]),
+        ("sub #(1:2:3) u1 (a);", false, &[]),
+        ("sub (strong0, strong1) #1 u1 (a);", false, &[]),
+        ("sub (strong0, strong1) #(1) u1 (a);", false, &[]),
+        ("sub u1 (a);", false, &[]),
+        ("sub #5 u1 (a);", true, &[]),
+        ("ud #(1) u1 (o, x, y);", true, &["1"]),
+    ] {
+        let parsed = ok(&format!("module m; {source} endmodule"));
+        let root = parsed.syntax();
+        let instantiation =
+            ast::Instantiation::cast(root.descendant(INSTANTIATION).unwrap()).unwrap();
+        let read: Vec<_> = instantiation
+            .param_values(takes_delay)
+            .iter()
+            .map(|value| value.text().to_string())
+            .collect();
+        assert_eq!(read, values, "{source}");
+    }
+
+    // The bare number is held as an ordered value is, as an `EXPR` child
+    // of its node.
+    let parsed = ok("module m; sub #5 u1 (a); endmodule");
+    let root = parsed.syntax();
+    let instantiation = ast::Instantiation::cast(root.descendant(INSTANTIATION).unwrap()).unwrap();
+    let values = instantiation.param_values(false);
+    assert_eq!(values.len(), 1);
+    let value = &values[0];
+    assert_eq!(value.kind(), DELAY);
+    assert_eq!(value.first_token().map(|token| token.kind()), Some(HASH));
+    let exprs: Vec<_> = ast::exprs(value)
+        .map(|expr| {
+            (
+                expr.kind(),
+                expr.children().next().map(|child| child.kind()),
+            )
+        })
+        .collect();
+    assert_eq!(exprs, [(EXPR, Some(NUMBER))]);
+    assert_eq!(value.child_node(NAME), None);
+    assert!(instantiation.param_values(true).is_empty());
+
+    // What stands without parentheses, and what is a number: a delay in
+    // parentheses and a delay after a drive strength, which names a
+    // primitive, are not bare.
+    for (source, bare, number) in [
+        ("sub #5 u1 (a);", Some("#5"), true),
+        ("sub #1.5 u1 (a);", Some("#1.5"), true),
+        ("sub #W u1 (a);", Some("#W"), false),
+        ("sub #(1:2:3) u1 (a);", None, false),
+        ("sub (strong0, strong1) #1 u1 (a);", None, true),
+        ("sub u1 (a);", None, false),
+    ] {
+        let parsed = ok(&format!("module m; {source} endmodule"));
+        let root = parsed.syntax();
+        let instantiation =
+            ast::Instantiation::cast(root.descendant(INSTANTIATION).unwrap()).unwrap();
+        assert_eq!(
+            instantiation
+                .bare_delay()
+                .map(|delay| delay.syntax().text().to_string()),
+            bare.map(str::to_owned),
+            "{source}"
+        );
+        assert_eq!(
+            instantiation.delay().is_some_and(|delay| delay.is_number()),
+            number,
+            "{source}"
+        );
+    }
+
+    // A time literal is a `delay_value` of IEEE 1800 alone, and no value.
+    let parsed = iapyx_syntax::parse_systemverilog("module m; sub #1ns u1 (a); endmodule");
+    assert!(parsed.is_ok(), "{}", parsed.render("test.sv"));
+    let root = parsed.syntax();
+    let instantiation = ast::Instantiation::cast(root.descendant(INSTANTIATION).unwrap()).unwrap();
+    let bare = instantiation.bare_delay().unwrap();
+    assert_eq!(bare.syntax().text(), "#1ns");
+    assert!(!bare.is_number());
+    assert!(instantiation.param_values(false).is_empty());
+
+    // A gate takes a delay.
+    let parsed = ok("module m; and #5 (o, x, y); endmodule");
+    let root = parsed.syntax();
+    let instantiation = ast::Instantiation::cast(root.descendant(INSTANTIATION).unwrap()).unwrap();
+    assert!(instantiation.is_gate());
+    assert!(instantiation.param_values(true).is_empty());
+}
+
 /// A `udp_instance` takes an `output_terminal` and at least one
 /// `input_terminal` (IEEE 1364-2005 A.5.4; IEEE 1800-2017 A.5.4 the same),
 /// so an instance of a primitive with fewer than two terminals is not
