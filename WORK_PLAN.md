@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T05:06:11Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T09:35:23Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -27,12 +27,13 @@ _None._
 - **#11**: [Epic #7] Pass-rate report published on every merge
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
+- **#952**: Decide in one place whether a port inherits the type before it: a Verilog-2005 header `f(input [7:0] a, b)` gives `b` one bit
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#952**: Decide in one place whether a port inherits the type before it: a Verilog-2005 header `f(input [7:0] a, b)` gives `b` one bit
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -51,28 +52,31 @@ Issues currently being built (`loom:building`).
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
 - **#687**: preproc: `include "/dev/null"` is refused as not found, where both references read an empty file
-- **#791**: A default argument that names an earlier argument reads a module name of the same spelling instead
-- **#826**: A constant call accepts a default argument value it does not use, where the default is no constant expression
-- **#869**: syntax: a module item that lacks its closer runs through the packages, primitives and configurations after it
-- **#875**: A port type cannot read an argument completed by a declaration that reads a name of the body
-- **#876**: Take string and enum method names from the typing layer in name resolution, and stop accepting them on a class or struct that lacks them
 - **#877**: A port after another declaration in a task or function body is refused, and so is a body `parameter` in Verilog-2005
-- **#880**: syntax: `extern module` and `extern interface` headers are refused, and so is `extern program` inside a module or an interface
-- **#883**: Diagnostics of a return cite IEEE 1800 §9.2.3 and §13.5.1 where §9.3.2 and §12.8 hold the rule
-- **#884**: Elaboration accepts a fork-join and a fork-join_any block in a function
-- **#889**: syntax: a modport declaration missing its port list reports the token twice
-- **#893**: elab: a long binary chain overflows the stack in expression lowering
+- **#910**: A port type cannot read an argument completed through a variable of the body
+- **#915**: [loom:hermit] Check where a specparam or a specify block stands once, in one walk of the syntax: lowering repeats a report the definition already made
+- **#926**: elaboration: a Verilog-2005 default argument or initializer in a subroutine is accepted in a generate branch the design does not take
+- **#927**: parser: a null generate block (`default: ;`, `if (1) ;`) is refused when read as Verilog-2005
+- **#929**: The parser reads an expression as a bare delay: it refuses `q <= #D -x;` and accepts `#r + b r = 1;`
+- **#930**: An infinite real constant prints as `inf`, which both references read as an identifier
+- **#932**: A constant call refuses a body variable that reads an argument completed below it
+- **#934**: Compare the selector and items of a `case` in one place: a generate case ignores their common width and sign, and a constant function refuses reals
+- **#935**: Elaboration: report a task called as a statement in the body of a function
+- **#941**: Name resolution: continue the upward search past a scope that does not hold the rest of the path
+- **#945**: elab: each nested constant function call that completes its arguments multiplies elaboration time by five
+- **#946**: A unary operator over a unary expression prints as `q = - -1;`, which Icarus Verilog refuses
+- **#948**: Built-in object methods after `this` are accepted where the class has no object, and the three readers disagree on a parenless read
+- **#949**: elaboration: a default argument naming a genvar or a later formal is refused as an unknown name
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#819**: fix(typing): read an earlier argument in a default before a name of the declaring scope
-- **#842**: fix: check a default a constant call does not use
-- **#860**: feat(elab): read system timing checks into the design
-- **#886**: fix(elab): cite the governing clauses in return diagnostics
-- **#890**: fix(syntax): report a modport's missing port list once
-- **#897**: fix(elab): lower a long binary chain without overflowing the stack
+- **#887**: fix: resolve interleaved task and function declarations in source order
+- **#925**: refactor(elab): check specparam placement once, in one walk
+- **#936**: fix: report Verilog-2005 defaults and initializers where written
+- **#937**: fix(syntax): read a null generate block in Verilog-2005
+- **#951**: fix(syntax): read a bare delay as a number or a name
 
 ## Approved (Awaiting Merge)
 
@@ -81,6 +85,8 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11
 - **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249
 - **#689**: fix(preproc): let an include find a path that is not a regular file — closes #687 *(held: champion critical-file hold)*
+- **#938**: fix(elab): read a body variable or a later port for a port type — closes #910
+- **#947**: fix(elab): print an infinite real or time literal as a literal again — closes #930
 
 ## Proposed
 
@@ -89,16 +95,19 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#791**: A default argument that names an earlier argument reads a module name of the same spelling instead *(curated)*
-- **#826**: A constant call accepts a default argument value it does not use, where the default is no constant expression *(curated)*
-- **#869**: syntax: a module item that lacks its closer runs through the packages, primitives and configurations after it *(curated)*
-- **#875**: A port type cannot read an argument completed by a declaration that reads a name of the body *(curated)*
 - **#877**: A port after another declaration in a task or function body is refused, and so is a body `parameter` in Verilog-2005 *(curated)*
-- **#880**: syntax: `extern module` and `extern interface` headers are refused, and so is `extern program` inside a module or an interface *(curated)*
-- **#883**: Diagnostics of a return cite IEEE 1800 §9.2.3 and §13.5.1 where §9.3.2 and §12.8 hold the rule *(curated)*
-- **#884**: Elaboration accepts a fork-join and a fork-join_any block in a function *(curated)*
-- **#889**: syntax: a modport declaration missing its port list reports the token twice *(curated)*
-- **#893**: elab: a long binary chain overflows the stack in expression lowering *(curated)*
+- **#910**: A port type cannot read an argument completed through a variable of the body *(curated)*
+- **#926**: elaboration: a Verilog-2005 default argument or initializer in a subroutine is accepted in a generate branch the design does not take *(curated)*
+- **#927**: parser: a null generate block (`default: ;`, `if (1) ;`) is refused when read as Verilog-2005 *(curated)*
+- **#929**: The parser reads an expression as a bare delay: it refuses `q <= #D -x;` and accepts `#r + b r = 1;` *(curated)*
+- **#930**: An infinite real constant prints as `inf`, which both references read as an identifier *(curated)*
+- **#932**: A constant call refuses a body variable that reads an argument completed below it *(curated)*
+- **#935**: Elaboration: report a task called as a statement in the body of a function *(curated)*
+- **#941**: Name resolution: continue the upward search past a scope that does not hold the rest of the path *(curated)*
+- **#945**: elab: each nested constant function call that completes its arguments multiplies elaboration time by five *(curated)*
+- **#946**: A unary operator over a unary expression prints as `q = - -1;`, which Icarus Verilog refuses *(curated)*
+- **#948**: Built-in object methods after `this` are accepted where the class has no object, and the three readers disagree on a parenless read *(curated)*
+- **#949**: elaboration: a default argument naming a genvar or a later formal is refused as an unknown name *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -122,13 +131,13 @@ Issues carrying `loom:curated`.
 |------|-------|
 | Operator merge-risk holds | 1 |
 | Very important | 0 |
-| Important | 3 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 18 |
-| Held, no other bucket | 8 |
-| PRs awaiting review | 6 |
-| Approved PRs awaiting merge | 3 |
-| Curated | 13 |
+| Important | 4 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| In Progress (`loom:building`) | 22 |
+| Held, no other bucket | 7 |
+| PRs awaiting review | 5 |
+| Approved PRs awaiting merge | 5 |
+| Curated | 16 |
 | Architect / Hermit proposals | 5 |
 | Active epics | 5 |
 <!-- guide:plan-body:end -->
