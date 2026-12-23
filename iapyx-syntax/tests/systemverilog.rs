@@ -7555,6 +7555,70 @@ fn foreach_loop_variable_slots_keep_the_position_of_an_empty_one() {
 }
 
 #[test]
+fn extern_design_headers_end_at_their_semicolon() {
+    for (keyword, kind) in [
+        ("module", MODULE_DECL),
+        ("macromodule", MODULE_DECL),
+        ("interface", INTERFACE_DECL),
+        ("program", PROGRAM_DECL),
+    ] {
+        for (prefix, header) in [
+            ("extern", "m;"),
+            (
+                "(* keep *) extern",
+                "automatic m #(parameter N = 4)(input logic [N-1:0] a);",
+            ),
+            ("extern (* keep *)", "static m(a, b);"),
+        ] {
+            let declaration = format!("{prefix} {keyword} {header}");
+            let source = format!("{declaration}\nmodule good; wire body; endmodule");
+            let parsed = ok(&source);
+            let file = ast::SourceFile::from_syntax(parsed.syntax());
+            let descriptions: Vec<_> = file.descriptions().collect();
+            assert_eq!(descriptions.len(), 2);
+            assert_eq!(descriptions[0].syntax().kind(), kind);
+            assert_eq!(descriptions[0].name(), Some("m"));
+            assert_eq!(descriptions[0].syntax().text(), declaration);
+            assert_eq!(
+                descriptions[1].syntax().text(),
+                "module good; wire body; endmodule"
+            );
+        }
+    }
+    assert!(parse("module m; reg extern; endmodule").is_ok());
+}
+
+#[test]
+fn extern_design_headers_in_module_and_interface_bodies() {
+    for (outer, end, headers) in [
+        (
+            "module",
+            "endmodule",
+            &["module", "macromodule", "interface", "program"][..],
+        ),
+        ("interface", "endinterface", &["interface", "program"][..]),
+    ] {
+        for keyword in headers {
+            let header = format!("extern {keyword} inner(input a);");
+            let source = format!("{outer} outer; wire a; (* keep *) {header} wire b; {end}");
+            let parsed = ok(&source);
+            let body = parsed.syntax().children().next().unwrap();
+            let items: Vec<_> = body.child_nodes(MODULE_ITEM).map(Item::from_node).collect();
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[1].syntax().text(), header);
+            assert_eq!(items[2].kind(), NET_DECL);
+        }
+    }
+    for item in [
+        "generate extern program p; endgenerate",
+        "if (1) begin : g extern program p; end",
+    ] {
+        let source = format!("module m; {item} endmodule");
+        assert!(!parse_systemverilog(&source).is_ok(), "{source}");
+    }
+}
+
+#[test]
 fn a_program_nests_in_a_module_and_has_an_external_header() {
     let parsed =
         ok("module top; program p; initial $display(\"nested program ran\"); endprogram endmodule");
