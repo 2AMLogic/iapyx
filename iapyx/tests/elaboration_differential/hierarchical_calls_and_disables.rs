@@ -325,13 +325,14 @@ fn calls_and_disables_through_a_hierarchy_run_as_the_references_run_them() {
     );
     let source = work.path().join("top2.sv");
     fs::write(&source, HIERARCHICAL_CALLS_SV).expect("the source");
-    let (_, _, version) = references
+    if let Some((_, _, version)) = references
         .iter()
         .find(|(simulator, _, _)| *simulator == "verilator")
-        .expect("Verilator on PATH");
-    let ran = run_verilator_as(Some("1800-2017"), &source, work.path(), 2)
-        .unwrap_or_else(|error| panic!("verilator {version}: {error}"));
-    assert_eq!(lines(&ran), ["r=4 q=23 c=702 n=2"], "verilator {version}");
+    {
+        let ran = run_verilator_as(Some("1800-2017"), &source, work.path(), 2)
+            .unwrap_or_else(|error| panic!("verilator {version}: {error}"));
+        assert_eq!(lines(&ran), ["r=4 q=23 c=702 n=2"], "verilator {version}");
+    }
     if let Some((simulator, _, version)) = references
         .iter()
         .find(|(simulator, _, _)| *simulator == "iverilog")
