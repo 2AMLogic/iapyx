@@ -9847,8 +9847,9 @@ fn a_specify_block_inside_a_generate_block_is_rejected_as_an_invalid_placement()
 
 /// A specify block is inside a generate block wherever a generate region
 /// stands between: a region nested in a block does not hide it, whichever
-/// branch the condition takes. Icarus Verilog 13.0 refuses the block and
-/// Verilator 5.054 refuses the nested region.
+/// branch the condition takes. The region is an error of its own, at its
+/// `generate`. Icarus Verilog 13.0 refuses the block and Verilator 5.054
+/// refuses the nested region.
 #[test]
 fn a_specify_block_in_a_generate_region_inside_a_generate_block_is_rejected() {
     for condition in ["1", "0"] {
@@ -9857,13 +9858,153 @@ fn a_specify_block_in_a_generate_region_inside_a_generate_block_is_rejected() {
         );
         let found = systemverilog(&program);
         let errors = problems(&found, Severity::Error);
-        assert_eq!(errors.len(), 1, "{program}\n{}", found.render());
+        let [region, block] = errors.as_slice() else {
+            panic!("two errors: {program}\n{}", found.render())
+        };
+        assert_eq!(
+            *region,
+            format!("top.sv:1:30: {NESTED_REGION}"),
+            "{program}"
+        );
         assert!(
-            errors[0].contains("a specify block may not be declared inside a generate block"),
+            block.starts_with(
+                "top.sv:1:39: a specify block may not be declared inside a generate block"
+            ),
             "{program}\n{}",
             found.render()
         );
-        assert!(errors[0].starts_with("top.sv:1:"), "{errors:?}");
+    }
+}
+
+const NESTED_REGION: &str =
+    "a generate region may not stand inside another generate region or a generate block";
+
+/// A generate region is an item of a module body and not of a region or of a
+/// generate block (IEEE 1364-2005 A.1.4, A.4.2; IEEE 1800 A.1.4, A.4.2). One
+/// that stands there is reported at its `generate`, and its items are read
+/// where it stands, so that a name they declare is found and an instance of
+/// nothing is reported: neither is lost without a word.
+#[test]
+fn a_nested_generate_region_is_reported_and_its_items_are_declared() {
+    for (program, nested, rest) in [
+        (
+            "module top(output w);\n  generate generate wire t = 1; endgenerate endgenerate\n  assign w = t;\nendmodule\n",
+            &["2:12"][..],
+            &[][..],
+        ),
+        (
+            "module top(output w);\n  generate generate wire t = 1; endgenerate endgenerate\n  assign w = 1;\nendmodule\n",
+            &["2:12"],
+            &[],
+        ),
+        (
+            "module top(output w);\n  generate generate generate wire t = 1; endgenerate endgenerate endgenerate\n  assign w = t;\nendmodule\n",
+            &["2:12", "2:21"],
+            &[],
+        ),
+        (
+            "module top;\n  generate if (1) begin : g generate wire t; endgenerate wire u; assign u = t; end endgenerate\nendmodule\n",
+            &["2:29"],
+            &[],
+        ),
+        (
+            "module top;\n  generate generate nosuch u(); endgenerate endgenerate\nendmodule\n",
+            &["2:12"],
+            &["2:21: the design defines no module `nosuch`"],
+        ),
+    ] {
+        for (file, found) in [("top.v", plain(program)), ("top.sv", systemverilog(program))] {
+            let expected: Vec<String> = nested
+                .iter()
+                .map(|at| format!("{file}:{at}: {NESTED_REGION}"))
+                .chain(rest.iter().map(|error| format!("{file}:{error}")))
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                expected,
+                "{program}\n{}",
+                found.render()
+            );
+        }
+    }
+    // A generate construct that stands in the body, as IEEE 1800 allows.
+    for (program, nested) in [
+        (
+            "module top;\n  if (1) begin : g generate wire t = 1; endgenerate wire u; assign u = t; end\nendmodule\n",
+            &["2:20"][..],
+        ),
+        (
+            "module top;\n  if (0) begin : g generate wire t = 1; endgenerate wire u; assign u = t; end\nendmodule\n",
+            &["2:20"],
+        ),
+        (
+            "module top;\n  case (1) 0: generate wire t; endgenerate default: begin generate wire t; endgenerate wire u = t; end endcase\nendmodule\n",
+            &["2:15", "2:59"],
+        ),
+        (
+            "module top;\n  for (genvar i = 0; i < 2; i++) begin : g generate wire t = 1; endgenerate wire u = t; end\nendmodule\n",
+            &["2:44"],
+        ),
+        (
+            "module top;\n  if (1) generate wire t = 1; endgenerate else generate wire t = 0; endgenerate\nendmodule\n",
+            &["2:10", "2:48"],
+        ),
+    ] {
+        let found = systemverilog(program);
+        let expected: Vec<String> = nested
+            .iter()
+            .map(|at| format!("top.sv:{at}: {NESTED_REGION}"))
+            .collect();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            expected,
+            "{program}\n{}",
+            found.render()
+        );
+    }
+}
+
+/// But for the error at its `generate`, a design with a nested generate
+/// region is the design without the keywords of that region: every other
+/// error is the same one, at the same place.
+#[test]
+fn a_nested_generate_region_reads_as_its_items_written_without_it() {
+    for (program, at) in [
+        // A non-ANSI port whose type an item of the region declares.
+        (
+            "module top(p);\n  generate <generate> typedef logic [3:0] n_t; <endgenerate> endgenerate\n  input n_t p;\nendmodule\n",
+            "2:12",
+        ),
+        // A parameter, a function and a generate construct of the region.
+        (
+            "module top;\n  generate <generate> parameter P = 2; function automatic int f(int x); return x + P; endfunction\n  if (P == 2) begin : g wire [f(1):0] w; end <endgenerate> endgenerate\nendmodule\n",
+            "2:12",
+        ),
+        // A name two items declare, one of them in the region.
+        (
+            "module top;\n  generate wire t; <generate> wire t; <endgenerate> endgenerate\nendmodule\n",
+            "2:20",
+        ),
+        // A specify block, which a region of the body may hold.
+        (
+            "module top(input a, output b);\n  generate <generate> specify specparam d = 2; endspecify <endgenerate> endgenerate\n  assign #d b = a;\nendmodule\n",
+            "2:12",
+        ),
+    ] {
+        let nested = program.replace(['<', '>'], "");
+        // Spaces as wide as the keywords keep every other token in place.
+        let flat = program
+            .replace("<generate>", &" ".repeat("generate".len()))
+            .replace("<endgenerate>", &" ".repeat("endgenerate".len()));
+        let mut expected = problems(&systemverilog(&flat), Severity::Error);
+        expected.insert(0, format!("top.sv:{at}: {NESTED_REGION}"));
+        let found = systemverilog(&nested);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            expected,
+            "{nested}\n{}",
+            found.render()
+        );
     }
 }
 
