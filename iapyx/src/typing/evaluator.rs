@@ -475,7 +475,7 @@ impl SkippedReads {
 }
 
 /// Only a parameter declaration and patterns directly initializing its parts
-/// inherit elaboration's bounds on the number of unpacked elements.
+/// inherit elaboration's element conversions and bounds on unpacked elements.
 #[derive(Clone, Copy)]
 pub(super) enum PatternOrigin {
     Expression,

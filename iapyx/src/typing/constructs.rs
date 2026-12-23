@@ -9,7 +9,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, StructType};
 use crate::typing::evaluator::{
-    checked_total, checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF,
+    checked_total, checked_width, Context, Evaluated, Evaluator, PatternOrigin, Unwrapped, SELF,
 };
 use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index};
 use crate::typing::literal::MAX_WIDTH;
@@ -2034,7 +2034,13 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
-        if evaluated.incompatible_assignment(ty, want) {
+        // A numeric parameter takes a string's bytes as an unsigned integer,
+        // including when a name supplies the string (IEEE 1364-2005 §2.6.1).
+        let parameter = matches!(self.pattern_origin, PatternOrigin::Parameter);
+        let numeric_from_string = parameter
+            && evaluated.ty == DataType::String
+            && matches!(ty, DataType::Vector(_) | DataType::Real(_));
+        if !numeric_from_string && evaluated.incompatible_assignment(ty, want) {
             return self.mismatch(range, text, &evaluated.ty, ty);
         }
         if !want {
@@ -2043,7 +2049,19 @@ impl Evaluator<'_> {
         let Some(value) = evaluated.value else {
             return Self::poison();
         };
-        let converted = value.convert_to(ty);
+        // Check before string conversion drops unknown bits, as for a scalar
+        // string parameter. Report the expression even for a keyed entry.
+        if parameter
+            && *ty == DataType::String
+            && value.bits().is_some_and(|bits| !bits.is_two_state())
+        {
+            return self.error(range, "a string parameter given a value with x or z bits");
+        }
+        let converted = if numeric_from_string && ty.is_real() {
+            value.cast_to_real(ty)
+        } else {
+            value.convert_to(ty)
+        };
         if !converted.fits(ty) {
             return self.mismatch(range, text, &evaluated.ty, ty);
         }

@@ -4155,6 +4155,59 @@ endmodule"#,
 }
 
 #[test]
+fn parameter_pattern_string_elements_report_unknown_bits_at_the_value() {
+    for (entry, literal) in [
+        ("'{8'b01x00001}", "8'b01x00001"),
+        ("'{0: 8'b01z00001}", "8'b01z00001"),
+        ("'{default: 8'b01x00001}", "8'b01x00001"),
+        ("'{1{8'b01z00001}}", "8'b01z00001"),
+    ] {
+        for declaration in [
+            format!("localparam string A[1] = {entry};"),
+            format!("leaf #(.A({entry})) u();"),
+        ] {
+            let found = systemverilog(&format!(
+                r#"module leaf #(parameter string A[1] = '{{"ok"}})(); endmodule
+module top; {declaration} endmodule"#
+            ));
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{declaration}: {}", found.render());
+            };
+            assert_eq!(
+                diagnostic.message,
+                "a string parameter given a value with x or z bits"
+            );
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some(literal)
+            );
+        }
+    }
+}
+
+#[test]
+fn parameter_pattern_numeric_elements_convert_named_strings() {
+    let found = systemverilog(
+        r#"module leaf #(parameter int P[2] = '{0, 0})();
+  if (P[0] == 16843009 && P[1] == 16843009) begin : selected wire ok; end
+endmodule
+module top;
+  localparam string S = "\x01\x01\x01\x01";
+  localparam shortreal A[1] = '{S};
+  localparam real B[1] = '{0: S};
+  localparam realtime C[2] = '{default: S};
+  localparam int D[2] = '{2{S}};
+  if (A[0] == 16843008.0 && B[0] == 16843009.0 && C[1] == 16843009.0
+      && D[1] == 16843009) begin : selected wire ok; end
+  leaf #(.P('{default: S})) u();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.selected.ok");
+    object(&found, "top.u.selected.ok");
+}
+
+#[test]
 fn parameter_patterns_keep_the_constant_width_limit_for_function_arguments() {
     let found = systemverilog(
         r#"module top;
