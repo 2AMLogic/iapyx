@@ -1679,9 +1679,45 @@ impl Instantiation {
         Delay::cast(self.0.child_node(DELAY)?)
     }
 
+    /// The `#value` without parentheses, where the parameter values of what
+    /// takes no delay stand. The parser reads it as a delay, since the
+    /// instance of a gate or of a primitive takes one there (A.3, A.5) and
+    /// it does not know what the name is. A delay in parentheses and a
+    /// delay after a drive strength, which names a primitive, are not one;
+    /// [`Self::delay`] gives each delay.
+    pub fn bare_delay(&self) -> Option<Delay> {
+        if self.drive_strength().is_some() {
+            return None;
+        }
+        self.delay().filter(|delay| !delay.parenthesized())
+    }
+
     /// The `#( ... )` parameter overrides, when there are any.
     pub fn params(&self) -> Option<SyntaxNode> {
         self.0.child_node(PARAM_VALUE_ASSIGNMENT)
+    }
+
+    /// The nodes that hold the parameter values the instantiation writes,
+    /// in order: each `PARAM_VALUE` of its `#( ... )`, or, where it has none
+    /// and what is instantiated takes no delay, the `DELAY` of its bare
+    /// `#value` when that is a number ([`Delay::is_number`]). The node holds
+    /// it as a `PARAM_VALUE` holds an ordered one: as a child of its own,
+    /// naming neither a parameter nor a data type.
+    pub fn param_values(&self, takes_delay: bool) -> Vec<SyntaxNode> {
+        if let Some(list) = self
+            .params()
+            .and_then(|params| params.child_node(PARAM_VALUE_LIST))
+        {
+            return list.child_nodes(PARAM_VALUE).collect();
+        }
+        let mut values = Vec::new();
+        if let Some(bare) = self
+            .bare_delay()
+            .filter(|delay| !takes_delay && delay.is_number())
+        {
+            values.push(bare.syntax().clone());
+        }
+        values
     }
 
     /// The instances.
@@ -2678,6 +2714,31 @@ impl Delay {
     /// `min:typ:max`.
     pub fn values(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
         exprs(&self.0)
+    }
+
+    /// Whether the delay is written in parentheses, `#( ... )`, which hold
+    /// one to three `min:typ:max` values; a `#value` without them is a
+    /// `delay_value` (A.2.2.3).
+    pub fn parenthesized(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .any(|part| part.kind() == LPAREN)
+    }
+
+    /// Whether the delay is one number, an integer or a real, and no time
+    /// literal: `#5` and `#1.5`.
+    pub fn is_number(&self) -> bool {
+        let mut values = self.values();
+        let Some(value) = values.next() else {
+            return false;
+        };
+        if values.next().is_some() {
+            return false;
+        }
+        let mut children = value.children();
+        children.next().is_some_and(|child| {
+            Number::cast(child).is_some_and(|number| !number.is_time_literal())
+        }) && children.next().is_none()
     }
 }
 
