@@ -218,7 +218,8 @@ node_type!(
     PathDesc = PATH_DESC
 );
 node_type!(
-    /// One end of a path: a name with an optional select.
+    /// One end of a path, or an output of a [`PulseDecl`]: a name with an
+    /// optional select.
     PathTerminal = PATH_TERMINAL
 );
 node_type!(
@@ -228,6 +229,10 @@ node_type!(
 node_type!(
     /// A system timing check.
     TimingCheck = TIMING_CHECK
+);
+node_type!(
+    /// One argument of a system timing check.
+    TimingCheckArg = ARG
 );
 node_type!(
     /// The `edge [ descriptor {, descriptor} ]` before the event of a
@@ -754,6 +759,20 @@ impl Description {
     }
 }
 
+/// The design-unit keyword of an external header (§A.1.2). Only direct
+/// tokens belong to the declaration itself; attributes and body items can
+/// contain keywords of their own.
+pub fn extern_header_keyword(node: &SyntaxNode) -> Option<&str> {
+    if !matches!(node.kind(), MODULE_DECL | INTERFACE_DECL | PROGRAM_DECL) {
+        return None;
+    }
+    let mut tokens = direct_tokens(node).filter(|token| !token.kind().is_trivia());
+    if tokens.next()?.kind() != KW_extern {
+        return None;
+    }
+    Some(node.text_at(tokens.next()?.text_range()))
+}
+
 /// An item of a module body, of an interface, of a package or of a
 /// generate region (§A.1.4, §A.4.2).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -809,6 +828,8 @@ pub enum Item {
     Assertion(SyntaxNode),
     /// An `import "DPI-C"` or `export "DPI-C"` declaration (§35).
     Dpi(SyntaxNode),
+    /// An external design-unit header nested in a module or interface.
+    ExternHeader(SyntaxNode),
     /// The parser could not read this item.
     Error(SyntaxNode),
 }
@@ -857,6 +878,7 @@ impl Item {
             CHECKER_DECL => Item::Checker(CheckerDecl::from_syntax(inner)),
             CONCURRENT_ASSERTION | IMMEDIATE_ASSERTION => Item::Assertion(inner),
             DPI_IMPORT_DECL | DPI_EXPORT_DECL => Item::Dpi(inner),
+            _ if extern_header_keyword(&inner).is_some() => Item::ExternHeader(inner),
             _ => Item::Error(node),
         }
     }
@@ -894,7 +916,7 @@ impl Item {
             Item::Covergroup(node) => node.syntax(),
             Item::Checker(node) => node.syntax(),
             Item::Assertion(node) => node,
-            Item::Dpi(node) => node,
+            Item::Dpi(node) | Item::ExternHeader(node) => node,
             Item::Error(node) => node,
         }
     }
@@ -936,7 +958,7 @@ impl Item {
             Item::Covergroup(_) => COVERGROUP_DECL,
             Item::Checker(_) => CHECKER_DECL,
             Item::Assertion(node) => node.kind(),
-            Item::Dpi(node) => node.kind(),
+            Item::Dpi(node) | Item::ExternHeader(node) => node.kind(),
             Item::Error(_) => ERROR,
         }
     }
@@ -1179,6 +1201,12 @@ impl SpecifyItem {
 }
 
 impl SourceFile {
+    /// The file's definitions, excluding external design-unit headers (§23.5).
+    pub fn definitions(&self) -> impl Iterator<Item = Description> + use<> {
+        self.descriptions()
+            .filter(|decl| extern_header_keyword(decl.syntax()).is_none())
+    }
+
     /// The descriptions of the file, in order.
     pub fn descriptions(&self) -> impl Iterator<Item = Description> + use<> {
         self.0.children().filter_map(|node| match node.kind() {
@@ -2089,19 +2117,83 @@ impl PathTerminal {
     }
 }
 
+impl PulseDecl {
+    /// The keyword: `pulsestyle_onevent`, `pulsestyle_ondetect`,
+    /// `showcancelled` or `noshowcancelled`.
+    pub fn keyword(&self) -> Option<&str> {
+        first_text(&self.0)
+    }
+
+    /// The outputs the declaration names (A.7.1 `list_of_path_outputs`).
+    pub fn outputs(&self) -> impl Iterator<Item = PathTerminal> + use<> {
+        self.0
+            .child_nodes(PATH_TERMINAL)
+            .filter_map(PathTerminal::cast)
+    }
+}
+
 impl TimingCheck {
     /// The name of the system task.
     pub fn name(&self) -> Option<&str> {
         first_text(&self.0)
     }
 
-    /// The arguments of the check.
-    pub fn args(&self) -> impl Iterator<Item = Expr> + use<> {
+    /// Whether the parser found the `;` that ends the check.
+    pub fn is_terminated(&self) -> bool {
+        has_direct_token(&self.0, SEMI)
+    }
+
+    /// The arguments of the check by position, `None` for one that is null:
+    /// nothing before its comma, or nothing after the last comma. `None` for
+    /// a list the parser did not find both parentheses of.
+    pub fn args(&self) -> Option<Vec<Option<TimingCheckArg>>> {
+        let list = self.0.child_node(ARG_LIST)?;
+        // The list's own, not one of an expression at either end of it.
+        if !has_direct_token(&list, LPAREN) || !has_direct_token(&list, RPAREN) {
+            return None;
+        }
+        let mut args = Vec::new();
+        let mut after_comma = false;
+        for element in list.children_with_tokens() {
+            match element {
+                SyntaxElement::Node(node) => {
+                    if let Some(arg) = TimingCheckArg::cast(node) {
+                        args.push((!arg.0.text().is_empty()).then_some(arg));
+                        after_comma = false;
+                    }
+                }
+                SyntaxElement::Token(token) => after_comma |= token.kind() == COMMA,
+            }
+        }
+        if after_comma {
+            args.push(None);
+        }
+        Some(args)
+    }
+}
+
+impl TimingCheckArg {
+    /// The `posedge`, `negedge` or bare `edge` before the event.
+    pub fn edge(&self) -> Option<&str> {
+        direct_token_text(&self.0, &[KW_posedge, KW_negedge, KW_edge])
+    }
+
+    /// The `edge [ ... ]` list before the event.
+    pub fn edge_specifier(&self) -> Option<EdgeControlSpecifier> {
+        EdgeControlSpecifier::cast(self.0.child_node(EDGE_CONTROL_SPECIFIER)?)
+    }
+
+    /// The value of the argument, or the signal of an event: an expression,
+    /// or a `min:typ:max` of three.
+    pub fn value(&self) -> Option<SyntaxNode> {
         self.0
-            .descendants()
-            .find(|node| node.kind() == ARG_LIST)
-            .into_iter()
-            .flat_map(all_exprs)
+            .children()
+            .find(|node| node.kind() == MIN_TYP_MAX || is_expr(node))
+    }
+
+    /// The expression after the `&&&` of an event.
+    pub fn condition(&self) -> Option<SyntaxNode> {
+        exprs(&self.0.child_node(TIMING_CONDITION)?).next()
     }
 }
 

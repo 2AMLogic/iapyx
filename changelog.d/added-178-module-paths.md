@@ -17,5 +17,4 @@
   reads a list of path delays without parentheses, `(a => y) = 1, 2;`, and
   `edge` as the edge of a path read as IEEE 1800 (A.7.4). The design holds
   the paths and nothing runs them yet: no delay is applied to a
-  transition. System timing checks, pulse style declarations and
-  `PATHPULSE$` specparams are still reported as not elaborated yet.
+  transition.

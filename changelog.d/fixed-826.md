@@ -11,7 +11,8 @@
   default of a function another constant function calls, and a call in the
   operand of `&&` that is not read are refused the same way; in that
   operand an omitted default that names an argument is refused as a
-  variable, where it was refused as a name the scope does not know. A
+  variable, `0 && f(7)` for `input int b = a`, where it was read with the
+  value of the argument. A
   default that names a parameter, `b = K + 1`, is read, and so is one that
   reads the type of an argument and not its value. A call in the body of a
   constant function is held to the rule where the body reaches it, in the

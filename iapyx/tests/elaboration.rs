@@ -9,8 +9,9 @@ use std::sync::Arc;
 use iapyx::design::{
     BinaryOp, CaseKind, Code, Const, Construct, DefKind, Dim, Direction, Edge, Element, ExprId,
     ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, PathCondition, PathConnection,
-    Polarity, ProcessKind, Qualifier, Section, Select, Severity, SourceUnit, StmtId, StmtKind,
-    Strength, SubroutineKind, TimeUnit, UnaryOp, VectorKind,
+    Polarity, ProcessKind, PulseStyle, Qualifier, Section, Select, Severity, SourceUnit, StmtId,
+    StmtKind, Strength, SubroutineKind, TimeUnit, TimingCheckEdge, TimingCheckKind, UnaryOp,
+    VectorKind,
 };
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
@@ -130,6 +131,15 @@ fn paths(found: &Elaborated, path: &str) -> Vec<String> {
         .collect()
 }
 
+/// The system timing checks of an instance, as the design writes them.
+fn timing_checks(found: &Elaborated, path: &str) -> Vec<String> {
+    let design = &found.design;
+    design
+        .timing_checks_of(instance(found, path))
+        .map(|id| design.timing_check_text(id))
+        .collect()
+}
+
 fn names(found: &Elaborated, path: &str) -> Vec<String> {
     found
         .design
@@ -209,6 +219,86 @@ fn expression(found: &Elaborated, id: ExprId, out: &mut Vec<iapyx::design::Objec
 }
 
 // ---- what a design holds --------------------------------------------------
+
+#[test]
+fn extern_headers_leave_the_definition_and_its_body_to_elaboration() {
+    for (keyword, end) in [
+        ("module", "endmodule"),
+        ("macromodule", "endmodule"),
+        ("interface", "endinterface"),
+        ("program", "endprogram"),
+    ] {
+        let header = format!("extern {keyword} unit();");
+        let input = format!(
+            "{header}\n{keyword} unit(); int member; {end}\nmodule top; unit u(); endmodule"
+        );
+        let result = systemverilog(&input);
+        let at_header: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.loc.is_some_and(|loc| loc.start == 0))
+            .collect();
+        assert_eq!(at_header.len(), 1, "{}", result.render());
+        assert_eq!(at_header[0].code, Code::Unsupported);
+        assert!(at_header[0].message.contains(&format!("extern {keyword}")));
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| d.code == Code::Unsupported),
+            "{}",
+            result.render()
+        );
+        object(&result, "top.u.member");
+    }
+}
+
+#[test]
+fn extern_headers_are_reported_once_even_in_unused_or_repeated_bodies() {
+    let input = concat!(
+        "extern module missing();\n",
+        "module leaf;\n",
+        "  extern module a;\n",
+        "  extern macromodule b;\n",
+        "  extern interface c;\n",
+        "  extern program d;\n",
+        "endmodule\n",
+        "interface unused;\n",
+        "  extern interface e;\n",
+        "  extern program f;\n",
+        "endinterface\n",
+        "module top; missing absent(); leaf first(), second(); endmodule\n",
+    );
+    let file = SourceFile::with_source(
+        Language::SystemVerilog.parse(input),
+        SourceUnit::file("top.sv", Arc::from(input)),
+    );
+    let result = elaborate(vec![file], Some("top"));
+    let mut headers: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Code::Unsupported && d.message.contains("extern"))
+        .map(|d| {
+            let loc = d.loc.unwrap();
+            &input[loc.start as usize..loc.end as usize]
+        })
+        .collect();
+    headers.sort_unstable();
+    let mut expected: Vec<_> = input
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("extern"))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(headers, expected, "{}", result.render());
+    assert!(!result.design.defs().iter().any(|def| def.name == "missing"));
+    assert!(result.design.find("top.absent").is_none());
+    assert!(
+        result.render().contains("defines no module `missing`"),
+        "{}",
+        result.render()
+    );
+}
 
 #[test]
 fn a_design_holds_its_instances_their_objects_and_their_processes() {
@@ -391,7 +481,7 @@ fn every_statement_of_verilog_2005_lowers_to_a_tree() {
         "force r = 0;",
         "release r;",
         "$display(\"v=%0d\", r);",
-        "$finish();",
+        "$finish;",
         "mem[i] = r[i +: 2];",
         "r[2] = mem[3];",
         ";",
@@ -1424,6 +1514,114 @@ fn rhs_of(found: &Elaborated, id: StmtId) -> ExprId {
     match &stmt(found, id).kind {
         StmtKind::Assign { rhs, .. } => *rhs,
         kind => panic!("{kind:?}"),
+    }
+}
+
+/// The text of the values of every delay an instance holds, in the order
+/// they are written: those of its nets, its continuous assignments and its
+/// gates, and those of the statement each procedural process runs.
+fn delay_values(found: &Elaborated, path: &str) -> Vec<Vec<String>> {
+    use iapyx::design::TimingControl;
+
+    let design = &found.design;
+    let nets = design
+        .objects_of(instance(found, path))
+        .iter()
+        .filter_map(|&id| design.object(id).net.as_ref()?.delay.as_ref());
+    let processes = design.processes_of(instance(found, path)).filter_map(|id| {
+        match &design.process(id).kind {
+            ProcessKind::Continuous { delay, .. } | ProcessKind::Gate { delay, .. } => {
+                delay.as_ref()
+            }
+            ProcessKind::Procedural { body, .. } => match &stmt(found, *body).kind {
+                StmtKind::Delay { delay, .. }
+                | StmtKind::Assign {
+                    control: Some(TimingControl::Delay(delay)),
+                    ..
+                } => Some(delay),
+                _ => None,
+            },
+        }
+    });
+    let value = |&id: &ExprId| match &expr(found, id).kind {
+        MinTypMax { min, typ, max } => [min, typ, max]
+            .map(|&corner| design.expr_text(corner))
+            .join(":"),
+        _ => design.expr_text(id),
+    };
+    nets.chain(processes)
+        .map(|delay| delay.values.iter().map(value).collect())
+        .collect()
+}
+
+/// Every value of a delay is held, in the order the list writes them,
+/// whatever its outermost operator is: each is a `mintypmax_expression`
+/// (IEEE 1800-2017 A.2.2.3), so a conditional, and the implication and the
+/// equivalence of §11.4.7, need no parentheses of their own.
+#[test]
+fn a_delay_holds_every_value_its_list_writes() {
+    let verilog: &[(&str, &[&str])] = &[
+        ("assign #(1, 3) w = b;", &["1", "3"]),
+        ("assign #(r ? 1 : 2) w = b;", &["r ? 1 : 2"]),
+        ("assign #(r ? 1 : 2, 3) w = b;", &["r ? 1 : 2", "3"]),
+        ("assign #(3, r ? 1 : 2) w = b;", &["3", "r ? 1 : 2"]),
+        ("assign #((r ? 1 : 2), 3) w = b;", &["r ? 1 : 2", "3"]),
+        ("assign #(1:2:3, r ? 1 : 2) w = b;", &["1:2:3", "r ? 1 : 2"]),
+        ("not #(r ? 1 : 2) g (w, b);", &["r ? 1 : 2"]),
+        ("not #(r ? 1 : 2, 3) g (w, b);", &["r ? 1 : 2", "3"]),
+        (
+            "bufif1 #(1, r ? 2 : 3, 4) g (w, b, r);",
+            &["1", "r ? 2 : 3", "4"],
+        ),
+        (
+            "bufif1 #(1, 4, r ? 2 : 3) g (w, b, r);",
+            &["1", "4", "r ? 2 : 3"],
+        ),
+        ("wire #(r ? 1 : 2) n = b;", &["r ? 1 : 2"]),
+        ("wire #(r ? 1 : 2, 3) n = b;", &["r ? 1 : 2", "3"]),
+        ("wire #(3, r ? 1 : 2) n = b;", &["3", "r ? 1 : 2"]),
+        ("initial #(r ? 1 : 2) r = 1;", &["r ? 1 : 2"]),
+        ("initial #((r ? 1 : 2)) r = 1;", &["r ? 1 : 2"]),
+        ("initial r = #(r ? 1 : 2) b;", &["r ? 1 : 2"]),
+        ("initial r <= #(r ? 1 : 2) b;", &["r ? 1 : 2"]),
+    ];
+    let implications: &[(&str, &[&str])] = &[
+        ("assign #(r -> b, 3) w = b;", &["r -> b", "3"]),
+        ("assign #(3, r <-> b) w = b;", &["3", "r <-> b"]),
+        ("not #(r <-> b, 3) g (w, b);", &["r <-> b", "3"]),
+        ("wire #(3, r -> b) n = b;", &["3", "r -> b"]),
+        ("initial #(r -> b) r = 1;", &["r -> b"]),
+        ("initial r = #(r <-> b) b;", &["r <-> b"]),
+    ];
+    let module = |item: &str| format!("module top; reg r, b; wire w; {item} endmodule\n");
+    let holds = |found: &Elaborated, item: &str, wanted: &[&str]| {
+        assert!(
+            found.diagnostics.is_empty(),
+            "`{item}`:\n{}",
+            found.render()
+        );
+        assert_eq!(delay_values(found, "top"), [wanted], "`{item}`");
+    };
+    for (item, wanted) in verilog {
+        holds(&plain(&module(item)), item, wanted);
+        holds(&systemverilog(&module(item)), item, wanted);
+    }
+    for (item, wanted) in implications {
+        holds(&systemverilog(&module(item)), item, wanted);
+    }
+
+    // A value elaboration does not read is reported and keeps its place.
+    for (item, wanted) in [
+        ("assign #(u.x, 3) w = b;", ["<unsupported>", "3"]),
+        ("not #(3, u.x) g (w, b);", ["3", "<unsupported>"]),
+        (
+            "wire #(u.x ? 1 : 2, 3) n = b;",
+            ["<unsupported> ? 1 : 2", "3"],
+        ),
+    ] {
+        let found = systemverilog(&module(item));
+        assert!(found.has_errors(), "`{item}` is not reported");
+        assert_eq!(delay_values(&found, "top"), [wanted], "`{item}`");
     }
 }
 
@@ -3305,17 +3503,18 @@ fn instance_arrays_distinguish_scalars_from_one_bit_vectors() {
     let found = systemverilog(
         "module leaf(input a); endmodule
          module top;
-           wire x;
+           wire x, z;
            wire [0:0] v;
            wire [1:0] y;
            leaf bad[1:0](x[0]);
            leaf nested[1:0](y[x[0]]);
+           leaf two[1:0](x[0] ^ z[0]);
            leaf good[1:0](v[0]);
            buf g[1:0](y, {x, v[0]});
          endmodule",
     );
     let errors = problems(&found, Severity::Error);
-    assert_eq!(errors.len(), 2, "{}", found.render());
+    assert_eq!(errors.len(), 3, "{}", found.render());
     assert!(
         errors
             .iter()
@@ -7976,7 +8175,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  import \"DPI-C\" function void f();\n",
         "  constraint other::c { x > 0; }\n",
         "  wire [3:0] r [0:$shortrealtobits(4)];\n",
-        "  specify specparam t = 1; $setup(x, y, t); endspecify\n",
+        "  specify specparam [1:0] PATHPULSE$ = 1; endspecify\n",
         "  parameter struct packed { logic a; } S = 1;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
         "  task tsk; input a; $display(a); endtask\n",
@@ -8968,57 +9167,6 @@ fn a_cycle_among_specparams_and_a_repeated_name_are_reported() {
     );
 }
 
-/// A specparam declaration elaboration does not read is reported where it
-/// stands, under its section: the pulse limits of a `PATHPULSE$` specparam,
-/// which both references accept and no path here reads. A specparam inside
-/// a generate block, and one in an interface or a program, are errors of
-/// the design, not unread constructs:
-/// `a_specparam_inside_a_generate_block_is_rejected_as_an_invalid_placement`
-/// and `a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`.
-#[test]
-fn a_specparam_that_is_not_read_is_reported_where_it_stands() {
-    let program = concat!(
-        "module top;\n",
-        "  specparam rise = 1, PATHPULSE$ = (1, 2);\n",
-        "  specparam PATHPULSE$out$in = (1);\n",
-        "  wire w;\n",
-        "  assign #rise w = 1;\n",
-        "endmodule\n",
-    );
-    let unread = |what: &str| {
-        format!(
-            "{what} ({}) is not elaborated yet",
-            Section::Specify.citation()
-        )
-    };
-    let expected = [
-        format!("top.sv:2:23: {}", unread("a `PATHPULSE$` specparam")),
-        format!("top.sv:3:13: {}", unread("a `PATHPULSE$` specparam")),
-    ];
-    let found = systemverilog(program);
-    let errors = problems(&found, Severity::Error);
-    let mine: Vec<&String> = errors
-        .iter()
-        .filter(|error| error.contains("is not elaborated yet") && error.contains("specparam"))
-        .collect();
-    assert_eq!(
-        mine,
-        expected.iter().collect::<Vec<_>>(),
-        "{program}\n{}",
-        found.render()
-    );
-    assert_eq!(
-        found
-            .unsupported()
-            .filter(|section| *section == Section::Specify)
-            .count(),
-        expected.len(),
-        "{program}\n{}",
-        found.render()
-    );
-    assert!(!found.design.is_complete(), "{program}");
-}
-
 /// A specparam is declared in the body of a module or in a specify block
 /// (IEEE 1800 §6.20.5 and its Table 6-11), and Annex A.1.6 and A.1.7 give
 /// no item of an interface or of a program a specparam declaration. So a
@@ -9408,24 +9556,25 @@ fn a_specparam_of_a_specify_block_is_declared_in_each_instance() {
     }
 }
 
-/// A specify block declares more than specparams and paths. A system
-/// timing check and a pulse style declaration are not read yet, and each is
-/// reported where it stands, as a `PATHPULSE$` specparam is, with the section
-/// of the specify blocks; the rest of the block and of the design is read,
-/// its paths among it.
+/// What elaboration does not read of a specify block is reported where it
+/// stands, with the section of the specify blocks: the range of a
+/// `PATHPULSE$` specparam and a hierarchical name as the signal of a timing
+/// check. The rest of the block and of the design is read, its paths, its
+/// timing checks and its pulse styles among it.
 #[test]
 fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
     let found = systemverilog(concat!(
         "module top(input a, b, output wire y);\n",
         "  specify\n",
-        "    specparam t = 1, PATHPULSE$a$b = (1, 2);\n",
+        "    specparam t = 1;\n",
+        "    specparam [3:0] PATHPULSE$a$y = (1, 2);\n",
+        "    pulsestyle_onevent y;\n",
         "    (a => y) = t;\n",
         "    if (b) (a => y) = t;\n",
         "    (b *> y) = (1, 2);\n",
         "    $setup(a, posedge b, t);\n",
         "    $hold(posedge b, a, t);\n",
-        "    pulsestyle_onevent y;\n",
-        "    showcancelled y;\n",
+        "    $setup(u.a, posedge b, t);\n",
         "  endspecify\n",
         "  assign y = a & b;\n",
         "endmodule\n",
@@ -9448,11 +9597,8 @@ fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
     assert_eq!(
         unread,
         [
-            "top.sv:3:22: a `PATHPULSE$` specparam",
-            "top.sv:7:5: a system timing check",
-            "top.sv:8:5: a system timing check",
-            "top.sv:9:5: a pulse style declaration",
-            "top.sv:10:5: a pulse style declaration",
+            "top.sv:4:15: the range of a `PATHPULSE$` specparam",
+            "top.sv:11:12: a hierarchical name as a signal of a timing check",
         ]
         .map(str::to_owned),
         "{}",
@@ -9477,6 +9623,10 @@ fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
             "if (b) (a => y) = (t)",
             "(b *> y) = (1, 2)"
         ]
+    );
+    assert_eq!(
+        timing_checks(&found, "top"),
+        ["$setup(a, posedge b, t)", "$hold(posedge b, a, t)"]
     );
 }
 
@@ -9755,39 +9905,837 @@ fn a_specparam_of_a_specify_block_may_be_read_before_the_block() {
     );
 }
 
-/// The scalar `PATHPULSE$` specparam is the global pulse limit (IEEE
-/// 1800-2017 §30.7.1): it is reported at its name, alone and beside a path.
+/// A `PATHPULSE$` specparam gives pulse limits to the module paths, of one
+/// name or of the whole module (IEEE 1800-2017 §30.7.1), in the body of the
+/// module or in a specify block, before the paths or after them. It is no
+/// constant of the module: the scope declares nothing under its name, and
+/// an expression that reads one is an error.
 #[test]
-fn a_scalar_pathpulse_specparam_is_reported_where_it_stands() {
-    for (program, expected) in [
+fn a_pathpulse_specparam_is_read_and_declares_no_name() {
+    for program in [
+        "module top; specify specparam PATHPULSE$ = 3; endspecify endmodule\n",
+        "module top(input a, output y); specparam PATHPULSE$ = (1, 2); endmodule\n",
+        "module top(input a, output y); specparam PATHPULSE$a$y = 2; specify (a => y) = 1; endspecify endmodule\n",
+        "module top(input a, output y); specify specparam PATHPULSE$ = 3; (a => y) = 1; endspecify endmodule\n",
+        "module top(input a, output y); specify (a => y) = 5; specparam PATHPULSE$a$y = (1, 2), t = 1; endspecify endmodule\n",
+        "module top(input a, output y); generate specparam PATHPULSE$ = (1:2:3, 4:5:6); endgenerate specify (a => y) = 5; endspecify endmodule\n",
+    ] {
+        for found in [plain(program), systemverilog(program)] {
+            assert!(found.diagnostics.is_empty(), "{program}\n{}", found.render());
+            assert!(found.design.is_complete(), "{program}");
+            assert!(
+                found
+                    .design
+                    .objects()
+                    .iter()
+                    .all(|object| !object.name.starts_with("PATHPULSE$")),
+                "{program}"
+            );
+        }
+    }
+    let found = systemverilog(
+        "module top(input a, output y); specify specparam PATHPULSE$ = 3; (a => y) = PATHPULSE$; endspecify endmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:1:77: `PATHPULSE$` is not a name this scope knows"],
+        "{}",
+        found.render()
+    );
+}
+
+/// The pulse limits of a `PATHPULSE$` specparam are held by the module
+/// paths they are for (IEEE 1800-2017 §30.7.1): the specparam that names the
+/// first input and the first output terminal of a declaration gives them to
+/// all its paths, and to every declaration that starts with the same two,
+/// and the one that names no path gives them to the rest. One limit is both.
+/// They are found wherever the specparam stands in the module, and read the
+/// parameters and the specparams of the instance.
+#[test]
+fn the_pulse_limits_of_a_module_are_held_by_the_paths_they_name() {
+    let limits = |found: &Elaborated, path: &str| -> Vec<(String, Option<String>)> {
+        let design = &found.design;
+        design
+            .paths_of(instance(found, path))
+            .map(|id| (design.path_text(id), design.pulse_limits_text(id)))
+            .collect()
+    };
+    let held = |paths: &[(&str, Option<&str>)]| -> Vec<(String, Option<String>)> {
+        paths
+            .iter()
+            .map(|(path, limits)| ((*path).to_owned(), limits.map(str::to_owned)))
+            .collect()
+    };
+    let found = plain(concat!(
+        "module leaf(ck, d, r, s, q, n);\n",
+        "  parameter P = 2;\n",
+        "  input ck, d, r, s; output q, n;\n",
+        "  specify\n",
+        "    (ck => q) = 12;\n",
+        "    (d => q) = 10;\n",
+        "    (r, s *> q, n) = 4;\n",
+        "    if (d) (ck => q) = 11;\n",
+        "    (s => n) = 3;\n",
+        "    specparam PATHPULSE$ck$q = (t, P * 3), t = 1, PATHPULSE$r$q = (0, 4), PATHPULSE$ = 3;\n",
+        "  endspecify\n",
+        "endmodule\n",
+        "module bare(input a, b, output y);\n",
+        "  specify (a => y) = 1; endspecify\n",
+        "  specify (b => y) = 1; endspecify\n",
+        "  specparam PATHPULSE$b$y = (1:2:3, 4:5:6);\n",
+        "endmodule\n",
+        "module top; wire [5:0] w; leaf u(w[0], w[1], w[2], w[3], w[4], w[5]);\n",
+        "  leaf #(5) v(w[0], w[1], w[2], w[3], , );\n",
+        "  bare b(w[0], w[1], );\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for path in ["top.u", "top.v"] {
+        assert_eq!(
+            limits(&found, path),
+            held(&[
+                ("(ck => q) = (12)", Some("(t, P * 3)")),
+                ("(d => q) = (10)", Some("(3)")),
+                ("(r, s *> q, n) = (4)", Some("(0, 4)")),
+                ("if (d) (ck => q) = (11)", Some("(t, P * 3)")),
+                ("(s => n) = (3)", Some("(3)")),
+            ])
+        );
+    }
+    assert_eq!(
+        limits(&found, "top.b"),
+        held(&[
+            ("(a => y) = (1)", None),
+            ("(b => y) = (1)", Some("(1:2:3, 4:5:6)")),
+        ])
+    );
+    let design = &found.design;
+    let of = |instance_path: &str, index: usize| {
+        let id = design
+            .paths_of(instance(&found, instance_path))
+            .nth(index)
+            .unwrap();
+        design.path(id).pulse_limits
+    };
+    // One limit is both, and the names are those of the instance.
+    let both = of("top.u", 1).unwrap();
+    assert_eq!(both.reject, both.error);
+    let apart = of("top.u", 0).unwrap();
+    assert_ne!(apart.reject, apart.error);
+    assert_eq!(
+        expr(&found, apart.reject).kind,
+        Ref(object(&found, "top.u.t"))
+    );
+    assert_eq!(
+        expr(&found, of("top.v", 0).unwrap().reject).kind,
+        Ref(object(&found, "top.v.t"))
+    );
+    assert_eq!(of("top.b", 0), None);
+}
+
+/// A port may have a `$` in its name, so the `$` between the two names of a
+/// `PATHPULSE$` specparam is any that leaves an input and an output port on
+/// its sides. When two readings name paths of the module, nothing says which is
+/// meant, and the specparam is an error.
+#[test]
+fn a_dollar_sign_in_a_port_name_is_part_of_the_name_a_pulse_limit_gives() {
+    let program = |paths: &str| {
+        format!(
+            "module top(input a, a$b, output c, b$c);\n  specify\n    {paths}\n    \
+             specparam PATHPULSE$a$b$c = (1, 2);\n  endspecify\nendmodule\n"
+        )
+    };
+    for (paths, limited) in [
+        ("(a$b => c) = 5; (a => c) = 6;", [true, false]),
+        ("(a => c) = 5; (a => b$c) = 6;", [false, true]),
+    ] {
+        let found = plain(&program(paths));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let design = &found.design;
+        let given: Vec<bool> = design
+            .paths_of(instance(&found, "top"))
+            .map(|id| design.pulse_limits_text(id).as_deref() == Some("(1, 2)"))
+            .collect();
+        assert_eq!(given, limited, "{paths}");
+    }
+    let found = plain(&program("(a$b => c) = 5; (a => b$c) = 6;"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:4:15: `PATHPULSE$a$b$c` names more than one module path of the module: from \
+             `a` to `b$c` and from `a$b` to `c` (IEEE 1800 §30.7.1)"
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// The range of a specparam declaration gives its values their type (IEEE
+/// 1800-2017 §6.20.5); what it does to the limits of a `PATHPULSE$`
+/// specparam is not read yet, and is reported at the range.
+#[test]
+fn the_range_of_a_pathpulse_specparam_is_reported_as_not_read() {
+    let found = plain(
+        "module top(input a, output y); specify specparam [3:0] PATHPULSE$ = (1, 2); (a => y) = 5; endspecify endmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!(
+            "top.v:1:50: the range of a `PATHPULSE$` specparam ({}) is not elaborated yet",
+            Section::Specify.citation()
+        )],
+        "{}",
+        found.render()
+    );
+    assert!(!found.design.is_complete());
+}
+
+/// A pulse style and a showcancelled declaration (IEEE 1800-2017 §30.7.4)
+/// are held by each instance in the order they are written, with their
+/// outputs as references to its ports or as constant selects of them, which
+/// read the parameters of the instance.
+#[test]
+fn the_pulse_styles_of_a_specify_block_are_held_by_each_instance() {
+    let found = plain(concat!(
+        "module leaf(a, y, q, bus);\n",
+        "  parameter W = 4;\n",
+        "  input a; output y; output reg q; inout [W-1:0] bus;\n",
+        "  specify\n",
+        "    showcancelled y, q;\n",
+        "    pulsestyle_ondetect y;\n",
+        "    (a => y) = (2, 3);\n",
+        "    pulsestyle_onevent q, bus[W-1:1], bus[0];\n",
+        "    noshowcancelled bus;\n",
+        "    (a *> bus) = 1;\n",
+        "  endspecify\n",
+        "endmodule\n",
+        "module top; wire y, q; wire [3:0] m; wire [1:0] n;\n",
+        "  leaf u(1'b0, y, q, m); leaf #(2) v(1'b0, , , n);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let styles = |path: &str| -> Vec<String> {
+        design
+            .pulse_styles_of(instance(&found, path))
+            .map(|id| design.pulse_style_text(id))
+            .collect()
+    };
+    let with = |select: &str| {
+        [
+            "showcancelled y, q".to_owned(),
+            "pulsestyle_ondetect y".to_owned(),
+            format!("pulsestyle_onevent q, bus[{select}], bus[0]"),
+            "noshowcancelled bus".to_owned(),
+        ]
+    };
+    assert_eq!(styles("top.u"), with("3:1"));
+    assert_eq!(styles("top.v"), with("1:1"));
+    assert_eq!(styles("top"), Vec::<String>::new());
+    let u = instance(&found, "top.u");
+    let first = design.pulse_style(design.pulse_styles_of(u).next().unwrap());
+    assert_eq!(first.style, PulseStyle::ShowCancelled);
+    assert_eq!(first.instance, u);
+    assert_eq!(Some(first.scope), design.instance(u).scope);
+    assert_eq!(design.position(first.loc).unwrap().to_string(), "top.v:5:5");
+    assert_eq!(
+        expr(&found, first.outputs[0]).kind,
+        Ref(object(&found, "top.u.y"))
+    );
+    for style in PulseStyle::ALL {
+        assert_eq!(PulseStyle::from_keyword(style.keyword()), Some(style));
+    }
+    assert_eq!(PulseStyle::from_keyword("specparam"), None);
+}
+
+/// The two terminals a `PATHPULSE$` specparam names follow the rules of the
+/// ends of a module path (IEEE 1800-2017 §30.7.1, §30.4.1): each a port of
+/// the right direction. One that names no two terminals is an error too.
+#[test]
+fn a_pathpulse_specparam_names_an_input_and_an_output_of_the_module() {
+    const SOURCE: &str = "the source of a module path is a net of an input or an inout port \
+                          (IEEE 1800 §30.4.1)";
+    const DESTINATION: &str = "the destination of a module path is a net or a variable of an \
+                               output or an inout port (IEEE 1800 §30.4.1)";
+    const FORM: &str = "a pulse limit is written `PATHPULSE$input$output` for one path, or \
+                        `PATHPULSE$` for every path of the module (IEEE 1800 §30.7.1)";
+    for (name, expected) in [
         (
-            "module top; specify specparam PATHPULSE$ = 3; endspecify endmodule\n",
-            vec!["top.sv:1:31: a `PATHPULSE$` specparam"],
+            "PATHPULSE$a$nope",
+            vec!["nothing declares `nope`".to_owned()],
         ),
         (
-            "module top(input a, output y);\nspecify\nspecparam PATHPULSE$ = 3;\n(a => y) = 1;\nendspecify\nendmodule\n",
-            vec!["top.sv:3:11: a `PATHPULSE$` specparam"],
+            "PATHPULSE$no$nope",
+            vec![
+                "nothing declares `no`".to_owned(),
+                "nothing declares `nope`".to_owned(),
+            ],
         ),
         (
-            "module top; specparam PATHPULSE$a$b = 3; endmodule\n",
-            vec!["top.sv:1:23: a `PATHPULSE$` specparam"],
+            "PATHPULSE$y$a",
+            vec![
+                format!("{SOURCE}: `y` is an output port"),
+                format!("{DESTINATION}: `a` is an input port"),
+            ],
+        ),
+        (
+            "PATHPULSE$w$y",
+            vec![format!("{SOURCE}: `w` is no port of the module")],
+        ),
+        (
+            "PATHPULSE$y",
+            vec![format!("`PATHPULSE$y` names no module path: {FORM}")],
+        ),
+        (
+            "PATHPULSE$a$b$c",
+            vec![format!("`PATHPULSE$a$b$c` names no module path: {FORM}")],
         ),
     ] {
-        let found = systemverilog(program);
-        let section =
-            " (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31) is not elaborated yet";
-        let reported: Vec<String> = problems(&found, Severity::Error)
+        for value in ["(1, 2)", "(1)", "3"] {
+            let program = format!(
+                "module top(input a, output y); wire w;\n  specify\n    (a => y) = 5;\n    \
+                 specparam {name} = {value};\n  endspecify\nendmodule\n"
+            );
+            let found = systemverilog(&program);
+            let expected: Vec<String> = expected
+                .iter()
+                .map(|message| format!("top.sv:4:15: {message}"))
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                expected,
+                "{program}\n{}",
+                found.render()
+            );
+            assert_eq!(problems(&found, Severity::Warning), Vec::<String>::new());
+        }
+    }
+}
+
+/// A pulse limit names the first input and the first output terminal of a
+/// path declaration, and one that names anything else is ignored (IEEE
+/// 1800-2017 §30.7.1): elaboration says so with a warning at the name. A
+/// terminal with a select is no terminal a pulse limit can name. A path
+/// that is itself reported may be the one it names, so nothing is added to
+/// that report.
+#[test]
+fn a_pathpulse_specparam_that_names_no_first_terminals_is_ignored_with_a_warning() {
+    let ignored = |name: &str| {
+        format!(
+            "`{name}` names no module path of the module and is ignored: a pulse limit names \
+             the first input and the first output terminal of a path declaration (IEEE 1800 \
+             §30.7.1)"
+        )
+    };
+    for (paths, name, warned) in [
+        ("(a, b *> y, z) = 5;", "PATHPULSE$a$y", false),
+        ("(a, b *> y, z) = 5;", "PATHPULSE$b$y", true),
+        ("(a, b *> y, z) = 5;", "PATHPULSE$a$z", true),
+        ("(a, b *> y, z) = 5; (b => y) = 1;", "PATHPULSE$b$y", false),
+        ("if (b) (a => y) = 5;", "PATHPULSE$a$y", false),
+        ("(posedge a => (y : b)) = 5;", "PATHPULSE$a$y", false),
+        ("(v[0] => y) = 5;", "PATHPULSE$v$y", true),
+        ("(v[1:0] *> y) = 5;", "PATHPULSE$v$y", true),
+        ("(v *> y) = 5;", "PATHPULSE$v$y", false),
+        ("", "PATHPULSE$a$y", true),
+    ] {
+        let program = format!(
+            "module top(input a, b, input [1:0] v, output y, z);\n  specify\n    {paths}\n    \
+             specparam {name} = (1, 2);\n  endspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            Vec::<String>::new(),
+            "{program}\n{}",
+            found.render()
+        );
+        let expected: Vec<String> = warned
+            .then(|| format!("top.v:4:15: {}", ignored(name)))
             .into_iter()
-            .map(|error| error.replace(section, ""))
             .collect();
-        assert_eq!(reported, expected, "{program}\n{}", found.render());
+        assert_eq!(
+            problems(&found, Severity::Warning),
+            expected,
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "{program}");
+    }
+    for path in [
+        "(a => nope) = 5;",
+        "(nope => y) = 5;",
+        "(a => y) = b;",
+        "(a => ) = 5;",
+    ] {
+        let program = format!(
+            "module top(input a, b, output y);\n  specify\n    {path}\n    \
+             specparam PATHPULSE$a$y = 1;\n  endspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        assert_eq!(
+            problems(&found, Severity::Warning),
+            Vec::<String>::new(),
+            "{program}\n{}",
+            found.render()
+        );
+        assert_eq!(
+            problems(&found, Severity::Error).len(),
+            1,
+            "{program}\n{}",
+            found.render()
+        );
+    }
+}
+
+/// A pulse limit is a constant expression (IEEE 1800-2017 A.2.4
+/// `limit_value`), and the error limit is at least as large as the reject
+/// limit (§30.7), under each selection of a `min:typ:max`. A limit with an
+/// `x` or a `z` has no order to go by.
+#[test]
+fn the_error_limit_of_a_pathpulse_specparam_is_not_below_its_reject_limit() {
+    let below = "the error limit of `PATHPULSE$a$y` is below its reject limit: it is at least as \
+                 large (IEEE 1800 §30.7)";
+    for (limits, column, fails) in [
+        ("(4, 2)", 35, Some(below)),
+        ("(2.5, 2)", 37, Some(below)),
+        ("(3, 2.999)", 35, Some(below)),
+        ("(1, -1)", 35, Some(below)),
+        ("(P, P - 1)", 35, Some(below)),
+        ("(1:2:3, 1:1:3)", 39, Some(below)),
+        ("(1:2:3, 2)", 39, Some(below)),
+        ("(128'd2 ** 100 + 1, 128'd2 ** 100)", 51, Some(below)),
+        ("(200'd2 ** 150 + 1, 200'd2 ** 150)", 51, Some(below)),
+        ("(2, 2)", 0, None),
+        ("(0, 4)", 0, None),
+        ("(2.5, 3)", 0, None),
+        ("(1:2:3, 1:2:3)", 0, None),
+        ("(4'd9, 5'd16)", 0, None),
+        ("(-2, 4'hF)", 0, None),
+        ("(1'bx, 0)", 0, None),
+        ("(s, s + 1)", 0, None),
+    ] {
+        let program = format!(
+            "module top(input a, output y);\n  parameter P = 2;\n  specify\n    specparam s = 1;\n    \
+             (a => y) = 5;\n    specparam PATHPULSE$a$y = {limits};\n  endspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        let expected: Vec<String> = fails
+            .map(|message| format!("top.v:6:{column}: {message}"))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            expected,
+            "{program}\n{}",
+            found.render()
+        );
+    }
+    for limits in ["(a, 2)", "(1, a)", "a"] {
+        let program = format!(
+            "module top(input a, output y);\n  specify\n    (a => y) = 5;\n    \
+             specparam PATHPULSE$a$y = {limits};\n  endspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{program}\n{}", found.render());
+        assert!(errors[0].contains("`a`"), "{program}\n{errors:?}");
+        assert!(found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code == Code::Path));
+    }
+}
+
+/// A limit is read under each selection of a `min:typ:max` through the
+/// constants it names (IEEE 1800-2017 §11.11, §30.7): a parameter and a
+/// localparam as a specparam, whichever expression gives them their value,
+/// the default, an override of the instance or a `defparam`.
+#[test]
+fn the_limits_of_a_pathpulse_specparam_read_a_constant_at_each_corner() {
+    let below = "the error limit of `PATHPULSE$` is below its reject limit: it is at least as \
+                 large (IEEE 1800 §30.7)";
+    // The constants of the module, the limits, the instantiation in `top`,
+    // and whether the error limit is below the reject limit at a corner.
+    for (constants, limits, top, fails) in [
+        ("parameter P = (1:2:9);", "(P, 3)", "leaf u(a, y);", true),
+        ("parameter P = (9:2:1);", "(P, 3)", "leaf u(a, y);", true),
+        ("localparam P = (1:2:9);", "(P, 3)", "leaf u(a, y);", true),
+        ("specparam P = (1:2:9);", "(P, 3)", "leaf u(a, y);", true),
+        ("parameter P = (1:2:9);", "(4, P)", "leaf u(a, y);", true),
+        ("parameter P = (1:2:3);", "(P, 3)", "leaf u(a, y);", false),
+        ("parameter P = (1:2:9);", "(P, P)", "leaf u(a, y);", false),
+        (
+            "parameter P = (1:2:9), Q = (3:4:9);",
+            "(P, Q)",
+            "leaf u(a, y);",
+            false,
+        ),
+        (
+            "parameter P = (1:2:9); localparam [7:0] Q = P + 1; specparam s = Q;",
+            "(s, 4)",
+            "leaf u(a, y);",
+            true,
+        ),
+        (
+            "parameter P = (1:2:9); function integer f; input integer x; f = P + x; endfunction",
+            "(f(0), 3)",
+            "leaf u(a, y);",
+            true,
+        ),
+        // An override takes the place of the default at every corner.
+        (
+            "parameter P = (1:2:9);",
+            "(P, 3)",
+            "leaf #(.P(2)) u(a, y);",
+            false,
+        ),
+        (
+            "parameter P = (1:2:9);",
+            "(P, 3)",
+            "leaf u(a, y); defparam u.P = 2;",
+            false,
+        ),
+        (
+            "parameter P = 1;",
+            "(P, 3)",
+            "localparam T = (1:2:9); leaf #(.P(T)) u(a, y);",
+            true,
+        ),
+        (
+            "parameter [7:0] P = 1;",
+            "(P, 3)",
+            "localparam T = (1:2:9); leaf u(a, y); defparam u.P = T;",
+            true,
+        ),
+    ] {
+        let program = format!(
+            "module leaf(input a, output y);\n  {constants}\n  specify\n    (a => y) = 5;\n    \
+             specparam PATHPULSE$ = {limits};\n  endspecify\nendmodule\n\
+             module top(input a, output y);\n  {top}\nendmodule\n"
+        );
+        let found = plain(&program);
+        // The report stands at the error limit.
+        let column = 28 + limits.rfind(", ").unwrap() + 2;
+        let expected: Vec<String> = fails
+            .then(|| format!("top.v:5:{column}: {below}"))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            expected,
+            "{program}\n{}",
+            found.render()
+        );
+        let design = &found.design;
+        let held: Vec<Option<String>> = design
+            .paths_of(instance(&found, "top.u"))
+            .map(|path| design.pulse_limits_text(path))
+            .collect();
+        assert_eq!(
+            held,
+            [(!fails).then(|| limits.to_owned())],
+            "{program}\n{}",
+            found.render()
+        );
+    }
+}
+
+/// The one limit of a `PATHPULSE$` specparam is the whole of its value, also
+/// when the value starts with parentheses.
+#[test]
+fn a_scalar_pulse_limit_that_starts_with_parentheses_is_held_whole() {
+    for (value, held) in [
+        ("(3 + 1) * 2", "((3 + 1) * 2)"),
+        ("(1:2:3) + 1", "((1:2:3) + 1)"),
+        ("(3 + 1)", "(3 + 1)"),
+        ("((3 + 1) * 2, 9)", "((3 + 1) * 2, 9)"),
+    ] {
+        let program = format!(
+            "module top(input a, output y);\n  specify\n    (a => y) = 10;\n    \
+             specparam PATHPULSE$ = {value};\n  endspecify\nendmodule\n"
+        );
+        for found in [plain(&program), systemverilog(&program)] {
+            assert!(
+                found.diagnostics.is_empty(),
+                "{program}\n{}",
+                found.render()
+            );
+            let design = &found.design;
+            let limits: Vec<Option<String>> = design
+                .paths_of(instance(&found, "top"))
+                .map(|path| design.pulse_limits_text(path))
+                .collect();
+            assert_eq!(limits, [Some(held.to_owned())], "{program}");
+        }
+    }
+}
+
+/// The name of a pulse limit shares the namespace of the module (IEEE
+/// 1800-2017 §3.13), with its objects and with the names that are no value.
+/// The later of two declarations is the error, whichever it is, and a pulse
+/// limit declared first keeps its paths.
+#[test]
+fn a_pathpulse_name_is_declared_once_among_all_the_names_of_its_module() {
+    // A declaration of the name, and where in it the name stands.
+    for (declaration, position) in [
+        ("wire \\PATHPULSE$ ;", 5),
+        ("parameter \\PATHPULSE$ = 1;", 10),
+        ("specparam \\PATHPULSE$ = 1;", 10),
+        ("event \\PATHPULSE$ ;", 6),
+        ("leaf \\PATHPULSE$ ();", 5),
+        ("initial begin : \\PATHPULSE$ end", 16),
+        ("generate if (0) begin : \\PATHPULSE$ end endgenerate", 24),
+        ("genvar \\PATHPULSE$ ;", 7),
+        ("task \\PATHPULSE$ ; begin end endtask", 5),
+        (
+            "function \\PATHPULSE$ ; input x; \\PATHPULSE$ = x; endfunction",
+            9,
+        ),
+    ] {
+        const LIMIT: &str = "specparam PATHPULSE$ = 1;";
+        for limit_first in [true, false] {
+            let (first, second) = if limit_first {
+                ((LIMIT, 10), (declaration, position))
+            } else {
+                ((declaration, position), (LIMIT, 10))
+            };
+            let program = format!(
+                "module leaf; endmodule\nmodule top(input a, output y);\n  {}\n  {}\n  \
+                 specify (a => y) = 5; endspecify\nendmodule\n",
+                first.0, second.0
+            );
+            let found = plain(&program);
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!(
+                    "top.v:4:{}: `PATHPULSE$` is declared twice in one scope",
+                    second.1 + 3
+                )],
+                "{program}\n{}",
+                found.render()
+            );
+            assert_eq!(found.diagnostics[0].code, Code::Duplicate);
+            let note = format!("top.v:3:{}: note: it was declared here", first.1 + 3);
+            assert!(
+                found.render().contains(&note),
+                "{program}\n{}",
+                found.render()
+            );
+            let design = &found.design;
+            let limits: Vec<Option<String>> = design
+                .paths_of(instance(&found, "top"))
+                .map(|path| design.pulse_limits_text(path))
+                .collect();
+            assert_eq!(limits, [limit_first.then(|| "(1)".to_owned())], "{program}");
+        }
+    }
+}
+
+/// A `PATHPULSE$` name is declared once in a module, as any other specparam
+/// is: a second declaration is an error at the later one.
+#[test]
+fn a_pathpulse_specparam_is_declared_once() {
+    for (first, second, name) in [
+        ("PATHPULSE$ = (1, 2)", "PATHPULSE$ = 3", "PATHPULSE$"),
+        (
+            "PATHPULSE$a$y = 1",
+            "PATHPULSE$a$y = (1, 2)",
+            "PATHPULSE$a$y",
+        ),
+    ] {
+        let program = format!(
+            "module top(input a, output y);\n  specparam {first};\n  specify\n    specparam {second};\n    \
+             (a => y) = 5;\n  endspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.v:4:15: `{name}` is declared twice in one scope"
+            )],
+            "{program}\n{}",
+            found.render()
+        );
         assert!(
             found
-                .design
-                .objects()
+                .render()
+                .contains("top.v:2:13: note: it was declared here"),
+            "{}",
+            found.render()
+        );
+    }
+    let found = plain(
+        "module top(input a, b, output y); specify (a => y) = 1; (b => y) = 1; \
+         specparam PATHPULSE$a$y = 1, PATHPULSE$b$y = 1, PATHPULSE$ = 1; endspecify endmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// A `PATHPULSE$` specparam with a syntax error is the parser's to report,
+/// alone, and gives no path a limit: what the parser read of its list is not
+/// what the text says.
+#[test]
+fn a_pathpulse_specparam_with_a_syntax_error_gives_no_limits() {
+    for limits in [
+        "(1, 2, 3)",
+        "(1, 2",
+        "(1, )",
+        "()",
+        "",
+        "(3, 4) + 7",
+        "(3, 4) 7",
+        "(3 + ) * 2",
+        "3 4",
+    ] {
+        let program = format!(
+            "module top(input a, output y);\n  specify\n    (a => y) = 5;\n    \
+             specparam PATHPULSE$a$y = {limits};\n  endspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        assert!(!found.diagnostics.is_empty(), "{program}");
+        assert!(
+            found
+                .diagnostics
                 .iter()
-                .all(|object| !object.name.starts_with("PATHPULSE$")),
+                .all(|diagnostic| diagnostic.code == Code::Syntax),
+            "{program}\n{}",
+            found.render()
+        );
+        let design = &found.design;
+        assert!(
+            design
+                .paths_of(instance(&found, "top"))
+                .all(|path| design.pulse_limits_text(path).is_none()),
             "{program}"
+        );
+    }
+}
+
+/// A pulse style declaration and a showcancelled declaration come before
+/// every path declaration to the output they name (IEEE 1800-2017
+/// §30.7.4.1, §30.7.4.2), whatever specify block of the module each stands
+/// in: the output would behave in one way from one input and in another from
+/// the next. The bits decide: another bit of a vector is another output,
+/// and an inout port that is a source alone has been no output yet.
+#[test]
+fn a_pulse_style_declared_after_a_path_to_its_output_is_rejected() {
+    for (keyword, clause) in [
+        ("pulsestyle_onevent", "§30.7.4.1"),
+        ("pulsestyle_ondetect", "§30.7.4.1"),
+        ("showcancelled", "§30.7.4.2"),
+        ("noshowcancelled", "§30.7.4.2"),
+    ] {
+        for (before, outputs, late) in [
+            ("(a => y) = 1;", "y", vec![("y", 0)]),
+            ("if (b) (a => y) = 1;", "y", vec![("y", 0)]),
+            ("(posedge a *> (y, z : b)) = 1;", "z", vec![("z", 0)]),
+            ("(a => y) = 1; endspecify specify", "y", vec![("y", 0)]),
+            ("(a *> v) = 1;", "v[1]", vec![("v[1]", 0)]),
+            ("(a => v[1]) = 1;", "v", vec![("v", 0)]),
+            ("(a *> y, z) = 1;", "z, io, y", vec![("z", 0), ("y", 7)]),
+            ("(a => y) = 1;", "z", vec![]),
+            ("(a => v[1]) = 1;", "v[0]", vec![]),
+            ("(io => y) = 1;", "io", vec![]),
+            ("", "y, z, io, v", vec![]),
+        ] {
+            let program = format!(
+                "module top(input a, b, output y, z, output [1:0] v, inout io);\nspecify {before}\n\
+                 {keyword} {outputs};\n(b => y) = 2; endspecify\nendmodule\n"
+            );
+            let found = plain(&program);
+            let expected: Vec<String> = late
+                .iter()
+                .map(|(name, offset)| {
+                    format!(
+                        "top.v:3:{}: `{keyword}` names the output `{name}` after a module path \
+                         declaration does: it comes before every path to the output (IEEE 1800 \
+                         {clause})",
+                        keyword.len() + 2 + offset
+                    )
+                })
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                expected,
+                "{program}\n{}",
+                found.render()
+            );
+            assert_eq!(
+                found
+                    .render()
+                    .matches("top.v:2:9: note: the path is declared here")
+                    .count(),
+                late.len(),
+                "{program}\n{}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// The outputs a pulse style or a showcancelled declaration lists are those
+/// of a module path (IEEE 1800-2017 A.7.1 `list_of_path_outputs`): output
+/// and inout ports of the module, or constant selects of them.
+#[test]
+fn the_outputs_of_a_pulse_style_declaration_are_output_ports() {
+    const RULE: &str = "an output of a pulse style or a showcancelled declaration is a net or a \
+                        variable of an output or an inout port (IEEE 1800 §30.7.4, §30.4.1)";
+    for (output, column, message) in [
+        ("a", 21, format!("{RULE}: `a` is an input port")),
+        ("w", 21, format!("{RULE}: `w` is no port of the module")),
+        ("nope", 21, "nothing declares `nope`".to_owned()),
+        (
+            "v[4]",
+            22,
+            "the terminal `v[4]` of a pulse style or a showcancelled declaration is out of \
+             range: `v` is declared `1:0`"
+                .to_owned(),
+        ),
+        (
+            "y[0]",
+            22,
+            "the terminal of a pulse style or a showcancelled declaration selects a bit of `y`, \
+             which its declaration gives no range (IEEE 1800 §11.5.1)"
+                .to_owned(),
+        ),
+    ] {
+        let program = format!(
+            "module top(input a, output y, output [1:0] v); wire w;\nspecify\n\
+             pulsestyle_ondetect {output};\nendspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.v:3:{column}: {message}")],
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| matches!(diagnostic.code, Code::Path | Code::Undeclared)));
+    }
+    // A list the parser could not read is the parser's to report, alone.
+    for text in [
+        "pulsestyle_ondetect ;",
+        "showcancelled y,;",
+        "showcancelled y v;",
+    ] {
+        let program = format!(
+            "module top(input a, output y, output [1:0] v);\nspecify\n{text}\nendspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        assert!(!found.diagnostics.is_empty(), "{program}");
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.code == Code::Syntax),
+            "{program}\n{}",
+            found.render()
         );
     }
 }
@@ -10251,6 +11199,837 @@ fn the_delays_of_a_module_path_are_constants_and_one_two_three_six_or_twelve() {
     );
 }
 
+/// A system timing check of a specify block is one of each instance of its
+/// module (IEEE 1364-2005 clause 15; IEEE 1800 clause 31), with the arguments
+/// A.7.5.1 gives each of the twelve: its events on ports of the instance or
+/// constant selects of them, its limits as they are written, its notifier,
+/// and what `$setuphold`, `$recrem`, `$timeskew` and `$fullskew` take after
+/// it. A select reads the parameters of the instance.
+#[test]
+fn the_timing_checks_of_a_specify_block_are_held_by_each_instance() {
+    let found = plain(concat!(
+        "module leaf(d, clk, clr, en, v, io, q);\n",
+        "  parameter W = 4;\n",
+        "  input d, clk, clr, en;\n",
+        "  input [W-1:0] v;\n",
+        "  inout io;\n",
+        "  output reg q;\n",
+        "  reg n;\n",
+        "  wire dclk, dd;\n",
+        "  wire [3:0] dv;\n",
+        "  specify\n",
+        "    specparam t = 3, neg = -4;\n",
+        "    $setup(d, posedge clk, t, n);\n",
+        "    $hold(posedge clk &&& (en === 1'b1), v[W-1], 1:2:3);\n",
+        "    $setuphold(posedge clk, d, neg, 2 * W, n, , en & ~clr, dclk, dv[0]);\n",
+        "    $recovery(posedge clr, posedge clk, 1.5);\n",
+        "    $removal(posedge clr, posedge clk, 0, n);\n",
+        "    $recrem(posedge clr, posedge clk, 1, -1, , en, , , dd);\n",
+        "    $skew(posedge clk, negedge io, 1);\n",
+        "    $timeskew(posedge clk, q, 1, , 1, 0);\n",
+        "    $fullskew(posedge clk, v[W-1:1], 1, 2, n, , 1:0:1);\n",
+        // A `min:typ:max` stands in parentheses but in a limit and an offset.
+        "    $period(edge [01, x1, 0Z] clk, t, n);\n",
+        "    $width(negedge clr &&& en, t);\n",
+        "    $width(posedge clk, 6, 0, n);\n",
+        "    $nochange(negedge clk, d, -1, 0:1:2, n);\n",
+        "  endspecify\n",
+        "endmodule\n",
+        "module top;\n",
+        "  wire d, clk, clr, en, io, q;\n",
+        "  leaf u (d, clk, clr, en, 4'd0, io, q);\n",
+        "  leaf #(3) v (d, clk, clr, en, 3'd0, io, q);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let with = |bit: &str, part: &str| {
+        vec![
+            "$setup(d, posedge clk, t, n)".to_owned(),
+            format!("$hold(posedge clk &&& en === 1'd1, {bit}, 1:2:3)"),
+            "$setuphold(posedge clk, d, neg, 2 * W, n, , en & ~clr, dclk, dv[0])".to_owned(),
+            "$recovery(posedge clr, posedge clk, 1.5)".to_owned(),
+            "$removal(posedge clr, posedge clk, 0, n)".to_owned(),
+            "$recrem(posedge clr, posedge clk, 1, -1, , en, , , dd)".to_owned(),
+            "$skew(posedge clk, negedge io, 1)".to_owned(),
+            "$timeskew(posedge clk, q, 1, , 1, 0)".to_owned(),
+            format!("$fullskew(posedge clk, {part}, 1, 2, n, , (1:0:1))"),
+            "$period(edge [01, x1, 0z] clk, t, n)".to_owned(),
+            "$width(negedge clr &&& en, t)".to_owned(),
+            "$width(posedge clk, 6, 0, n)".to_owned(),
+            "$nochange(negedge clk, d, -1, 0:1:2, n)".to_owned(),
+        ]
+    };
+    assert_eq!(timing_checks(&found, "top.u"), with("v[3]", "v[3:1]"));
+    assert_eq!(timing_checks(&found, "top.v"), with("v[2]", "v[2:1]"));
+
+    // The checks are the instance's own, in the order they are written.
+    let design = &found.design;
+    let u = instance(&found, "top.u");
+    let held: Vec<_> = design
+        .timing_checks_of(u)
+        .map(|id| design.timing_check(id))
+        .collect();
+    assert_eq!(design.timing_checks().len(), 26);
+    assert!(held.iter().all(|check| check.instance == u));
+    assert!(held
+        .iter()
+        .all(|check| Some(check.scope) == design.instance(u).scope));
+    let position = design.position(held[0].loc).unwrap().to_string();
+    assert_eq!(position, "top.v:12:5");
+    // Every check of the language is among them.
+    for kind in TimingCheckKind::ALL {
+        assert!(held.iter().any(|check| check.kind == kind), "{kind:?}");
+    }
+
+    let refers = |id: ExprId, path: &str| expr(&found, id).kind == Ref(object(&found, path));
+    // `$setup` writes its data event first.
+    let setup = held[0];
+    assert_eq!(
+        setup.reference.edge,
+        Some(TimingCheckEdge::Edge(Edge::Posedge))
+    );
+    assert!(refers(setup.reference.signal, "top.u.clk"));
+    let data = setup.data.as_ref().expect("a data event");
+    assert_eq!(data.edge, None);
+    assert!(refers(data.signal, "top.u.d"));
+    assert_eq!(setup.notifier, Some(object(&found, "top.u.n")));
+    assert_eq!(setup.limits.len(), 1);
+
+    let setuphold = held[2];
+    assert_eq!(setuphold.limits.len(), 2);
+    assert_eq!(setuphold.timestamp_condition, None);
+    assert!(setuphold.timecheck_condition.is_some());
+    assert!(refers(setuphold.delayed_reference.unwrap(), "top.u.dclk"));
+    assert!(setuphold.delayed_data.is_some());
+    let recrem = held[5];
+    assert!(refers(recrem.timestamp_condition.unwrap(), "top.u.en"));
+    assert_eq!(recrem.timecheck_condition, None);
+    assert_eq!(recrem.delayed_reference, None);
+    assert_eq!(recrem.notifier, None);
+    let timeskew = held[7];
+    assert!(timeskew.event_based.is_some() && timeskew.remain_active.is_some());
+    let fullskew = held[8];
+    assert!(fullskew.event_based.is_none() && fullskew.remain_active.is_some());
+
+    // `$period` and `$width` derive their data event.
+    let period = held[9];
+    assert_eq!(period.data, None);
+    let Some(TimingCheckEdge::Transitions(transitions)) = &period.reference.edge else {
+        panic!("{:?}", period.reference.edge)
+    };
+    let transitions: Vec<(Bit, Bit)> = transitions
+        .iter()
+        .map(|edge| (edge.from, edge.to))
+        .collect();
+    assert_eq!(
+        transitions,
+        [
+            (Bit::Zero, Bit::One),
+            (Bit::X, Bit::One),
+            (Bit::Zero, Bit::Z)
+        ]
+    );
+    assert_eq!((held[10].data.as_ref(), held[10].threshold), (None, None));
+    assert!(held[10].reference.condition.is_some());
+    assert!(held[11].threshold.is_some());
+    assert_eq!(held[12].limits.len(), 2);
+}
+
+/// Read as IEEE 1800, an event of a timing check may name a bare `edge`
+/// (A.7.5.3), but not the reference event of `$nochange` (§31.4.6). A name
+/// is found wherever the module declares it, and a module with several
+/// specify blocks has the checks of each.
+#[test]
+fn a_timing_check_reads_edge_in_systemverilog_and_a_notifier_declared_after_it() {
+    let found = systemverilog(concat!(
+        "module top(input clk, input var logic d, input [1:0][3:0] w);\n",
+        "  specify $width(edge clk, 1); $setup(edge d, posedge clk, 1, later); endspecify\n",
+        "  specify $hold(posedge clk, w[1], 1); endspecify\n",
+        "  logic later;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        timing_checks(&found, "top"),
+        [
+            "$width(edge clk, 1)",
+            "$setup(edge d, posedge clk, 1, later)",
+            "$hold(posedge clk, w[1], 1)"
+        ]
+    );
+    let design = &found.design;
+    let width = design.timing_checks_of(instance(&found, "top")).next();
+    assert_eq!(
+        design.timing_check(width.unwrap()).reference.edge,
+        Some(TimingCheckEdge::Edge(Edge::Both))
+    );
+}
+
+/// The errors of the timing checks `checks`, one a line from line 6 of the
+/// module that holds them, as `line:column: message`, and the checks the
+/// module holds. Every error has the code of the timing checks but one that
+/// a name nothing declares.
+fn check_errors(checks: &[&str]) -> (Vec<String>, Vec<String>) {
+    let program = format!(
+        "module top(input d, clk, en, input [3:0] v, input real r, input wire u [1:0],\n\
+         \x20          ref logic rf, inout io, output logic q);\n\
+         \x20 reg n; reg [1:0] n2; real nr; reg na [1:0]; event e; wire w; integer i;\n\
+         \x20 parameter P = 2; localparam L = -3;\n\
+         \x20 specify specparam s = -1;\n{}\n  endspecify\nendmodule\n",
+        checks.join("\n")
+    );
+    let found = systemverilog(&program);
+    for diagnostic in &found.diagnostics {
+        assert!(
+            matches!(diagnostic.code, Code::TimingCheck | Code::Undeclared),
+            "{}",
+            found.render()
+        );
+    }
+    let errors = problems(&found, Severity::Error)
+        .into_iter()
+        .map(|error| error.replace("top.sv:", ""))
+        .collect();
+    (errors, timing_checks(&found, "top"))
+}
+
+/// A timing check takes the arguments of its syntax (IEEE 1800 A.7.5.1): an
+/// event or a limit it needs is neither missing nor null, a comma after its
+/// last argument is one argument too many, and `$width` takes a notifier
+/// only after a threshold (§31.4.4). Each is one error at the check or at
+/// the argument, and so is a name that is no timing check (§31.2).
+#[test]
+fn a_timing_check_takes_the_arguments_of_its_syntax() {
+    let (errors, held) = check_errors(&[
+        "$setup(d, posedge clk, 1, n);",
+        "$setup(d, posedge clk, 1,);",
+        "$setup();",
+        "$setup(d, posedge clk);",
+        "$setup(d, , 1);",
+        "$setup(d, posedge clk, /* none */, n);",
+        "$setup(d, posedge clk, 1, n,);",
+        "$setup(d, posedge clk, 1, n, n);",
+        "$setuphold(posedge clk, d, 1);",
+        "$fullskew(posedge clk, d, 1, , n);",
+        "$setuphold(posedge clk, d, 1, 1, n, en, en, w, w, w);",
+        "$width(posedge clk, 1);",
+        "$width(posedge clk, 1,);",
+        "$width(posedge clk, 1, , n);",
+        "$display(d);",
+        "$SETUP(d, posedge clk, 1);",
+        "$setup(d, posedge clk, posedge en);",
+        "$setup(d, posedge clk, 1, negedge n);",
+    ]);
+    let threshold = "the threshold of `$width` can be left out only with the notifier after it: \
+                     write `0` for none (IEEE 1800 §31.4.4)";
+    let none = "is no system timing check: a specify block holds the checks of IEEE 1800 §31.2 \
+                and no system task";
+    assert_eq!(
+        errors,
+        [
+            "8:1: `$setup` is given no data event as its argument 1 (IEEE 1800 A.7.5.1)".to_owned(),
+            "9:1: `$setup` is given no limit as its argument 3 (IEEE 1800 A.7.5.1)".to_owned(),
+            "10:1: `$setup` is given no reference event as its argument 2 (IEEE 1800 A.7.5.1)"
+                .to_owned(),
+            "11:1: `$setup` is given no limit as its argument 3 (IEEE 1800 A.7.5.1)".to_owned(),
+            "12:1: `$setup` takes at most 4 arguments (IEEE 1800 A.7.5.1), and this one gives 5"
+                .to_owned(),
+            "13:30: `$setup` takes at most 4 arguments (IEEE 1800 A.7.5.1), and this one gives 5"
+                .to_owned(),
+            "14:1: `$setuphold` is given no limit as its argument 4 (IEEE 1800 A.7.5.1)".to_owned(),
+            "15:1: `$fullskew` is given no limit as its argument 4 (IEEE 1800 A.7.5.1)".to_owned(),
+            "16:51: `$setuphold` takes at most 9 arguments (IEEE 1800 A.7.5.1), and this one \
+             gives 10"
+                .to_owned(),
+            format!("18:1: {threshold}"),
+            format!("19:1: {threshold}"),
+            format!("20:1: `$display` {none}"),
+            format!("21:1: `$SETUP` {none}"),
+            "22:24: `posedge` qualifies an event of a timing check alone (IEEE 1800 A.7.5.3), and \
+             this argument is the limit of `$setup`"
+                .to_owned(),
+            "23:27: `negedge` qualifies an event of a timing check alone (IEEE 1800 A.7.5.3), and \
+             this argument is the notifier of `$setup`"
+                .to_owned(),
+        ]
+    );
+    // A check that is reported is held by no instance.
+    assert_eq!(
+        held,
+        [
+            "$setup(d, posedge clk, 1, n)",
+            "$setup(d, posedge clk, 1)",
+            "$width(posedge clk, 1)"
+        ]
+    );
+}
+
+/// An event of a timing check is a transition of a port of the module or of
+/// a constant select of one (IEEE 1800 A.7.5.3, A.7.3), a scalar or a vector
+/// (§31.8). The reference event of `$width` and of `$period` names an edge
+/// (§31.4.4, §31.4.5), and that of `$nochange` is a `posedge` or a `negedge`
+/// (§31.4.6).
+#[test]
+fn an_event_of_a_timing_check_is_a_transition_of_a_port() {
+    let (errors, held) = check_errors(&[
+        "$setup(io, posedge clk, 1); $setup(q, posedge clk, 1); $setup(v[P:1], posedge clk, 1);",
+        "$setup(w, posedge clk, 1);",
+        "$setup(n, posedge clk, 1);",
+        "$setup(rf, posedge clk, 1);",
+        "$setup(P, posedge clk, 1);",
+        "$setup(s, posedge clk, 1);",
+        "$setup(e, posedge clk, 1);",
+        "$setup(nope, posedge clk, 1);",
+        "$setup(r, posedge clk, 1);",
+        "$setup(u, posedge clk, 1);",
+        "$setup(d & en, posedge clk, 1);",
+        "$setup(d, posedge (clk), 1);",
+        "$setup(v[4], posedge clk, 1);",
+        "$setup(v[1:2], posedge clk, 1);",
+        "$setup(d[0], posedge clk, 1);",
+        "$setup(v[1][0], posedge clk, 1);",
+        "$setup(d, posedge clk &&& nope, 1);",
+        "$width(clk, 1);",
+        "$period(clk, 1);",
+        "$nochange(clk, d, 0, 0);",
+        "$nochange(edge clk, d, 0, 0);",
+        "$nochange(edge [01] clk, d, 0, 0);",
+    ]);
+    let port = "an event of a timing check is a transition of an input, an output or an inout \
+                port of the module (IEEE 1800 A.7.5.3, A.7.3)";
+    let shape = "a signal of a timing check is a scalar or a vector (IEEE 1800 §31.8)";
+    let expression = "an event of a timing check names a signal, and this is an expression (IEEE \
+                      1800 A.7.5.2, A.7.5.3)";
+    let nochange = "the reference event of `$nochange` must be a `posedge` or a `negedge` (IEEE \
+                    1800 §31.4.6)";
+    assert_eq!(
+        errors,
+        [
+            format!("7:8: {port}: `w` is no port of the module"),
+            format!("8:8: {port}: `n` is no port of the module"),
+            format!("9:8: {port}: `rf` is a ref port"),
+            format!("10:8: {port}: `P` is a parameter"),
+            format!("11:8: {port}: `s` is a specparam"),
+            format!("12:8: {port}: `e` is a named event"),
+            "13:8: nothing declares `nope`".to_owned(),
+            format!("14:8: {shape}: `r` is of type `real`"),
+            format!("15:8: {shape}: `u` is an unpacked array"),
+            format!("16:8: {expression}"),
+            format!("17:19: {expression}"),
+            "18:9: the signal `v[4]` of a timing check is out of range: `v` is declared `3:0`"
+                .to_owned(),
+            "19:9: the signal `v[1:2]` of a timing check is reversed: `v` is declared `3:0` \
+             (IEEE 1800 §11.5.1)"
+                .to_owned(),
+            "20:9: the signal of a timing check selects a bit of `d`, which its declaration gives \
+             no range (IEEE 1800 §11.5.1)"
+                .to_owned(),
+            "21:12: a signal of a timing check takes one select (IEEE 1800 A.7.5.2, A.7.3)"
+                .to_owned(),
+            "22:27: nothing declares `nope`".to_owned(),
+            "23:8: the reference event of `$width` must name an edge (IEEE 1800 §31.4.4)"
+                .to_owned(),
+            "24:9: the reference event of `$period` must name an edge (IEEE 1800 §31.4.5)"
+                .to_owned(),
+            format!("25:11: {nochange}"),
+            format!("26:11: {nochange}"),
+            format!("27:11: {nochange}"),
+        ]
+    );
+    assert_eq!(
+        held,
+        [
+            "$setup(io, posedge clk, 1)",
+            "$setup(q, posedge clk, 1)",
+            "$setup(v[2:1], posedge clk, 1)"
+        ]
+    );
+}
+
+/// A limit of a timing check reads a parameter and a localparam at each
+/// corner of a `min:typ:max`, as it reads a specparam (IEEE 1800-2017
+/// §11.11, §31.2).
+#[test]
+fn the_limit_of_a_timing_check_reads_a_parameter_at_each_corner() {
+    for keyword in ["parameter", "localparam", "specparam"] {
+        for (value, fails) in [("(-1:2:3)", true), ("(1:2:-3)", true), ("(1:2:3)", false)] {
+            let program = format!(
+                "module top(input clk);\n  {keyword} N = {value};\n  \
+                 specify $width(posedge clk, N); endspecify\nendmodule\n"
+            );
+            let found = plain(&program);
+            let expected: Vec<String> = fails
+                .then(|| {
+                    "top.v:3:31: the limit of `$width` must not be negative (IEEE 1800 §31.4.4)"
+                        .to_owned()
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                expected,
+                "{program}\n{}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// The diagnostic code says which rule a pulse control breaks: a name
+/// nothing declares is `undeclared`, as it is elsewhere, and a rule of clause
+/// 30 is `path`.
+#[test]
+fn a_pulse_control_that_names_nothing_declared_is_reported_as_undeclared() {
+    for (item, code) in [
+        ("specparam PATHPULSE$a$nope = 1;", Code::Undeclared),
+        ("pulsestyle_onevent nope;", Code::Undeclared),
+        ("specparam PATHPULSE$a = 1;", Code::Path),
+        ("specparam PATHPULSE$ = (2, 1);", Code::Path),
+        ("showcancelled a;", Code::Path),
+    ] {
+        let program = format!(
+            "module top(input a, output y); specify {item} (a => y) = 5; endspecify endmodule\n"
+        );
+        let found = plain(&program);
+        let codes: Vec<Code> = found.diagnostics.iter().map(|found| found.code).collect();
+        assert_eq!(codes, [code], "{program}\n{}", found.render());
+    }
+}
+
+/// A limit of a timing check is a constant expression that may read a
+/// specparam (IEEE 1800 §31.2), and is not negative in any of the three
+/// values of a `min:typ:max`; the limits of `$setuphold` and `$recrem`
+/// (§31.9) and the offsets of `$nochange` (§31.4.6) may be. A notifier is a
+/// variable, named alone (§31.6), and a delayed signal a net or a variable
+/// or one bit of it (A.7.5.2).
+#[test]
+fn the_limits_the_notifier_and_the_delayed_signals_of_a_timing_check_are_checked() {
+    let (errors, held) = check_errors(&[
+        "$setuphold(posedge clk, d, s, L); $recrem(posedge clk, d, 1, -1);",
+        "$nochange(posedge clk, d, s, L);",
+        "$hold(posedge clk, d, s + 1, n2);",
+        "$hold(posedge clk &&& en ? d : io, d, P ? 1 : s, n);",
+        "$setup(d, posedge clk, -1);",
+        "$setup(d, posedge clk, L);",
+        "$hold(posedge clk, d, s);",
+        "$skew(posedge clk, d, -0.5);",
+        "$hold(posedge clk, d, 1:-2:3);",
+        "$hold(posedge clk, d, 1:2:-3);",
+        "$hold(posedge clk, d, 80'sd0 - 80'sd1);",
+        "$width(posedge clk, 1, -1);",
+        "$fullskew(posedge clk, d, 1, -1);",
+        "$setup(d, posedge clk, i);",
+        "$width(posedge clk, 1, n);",
+        "$timeskew(posedge clk, d, 1, n, en);",
+        "$setup(d, posedge clk, 1, w);",
+        "$setup(d, posedge clk, 1, P);",
+        "$setup(d, posedge clk, 1, e);",
+        "$setup(d, posedge clk, 1, nr);",
+        "$setup(d, posedge clk, 1, na);",
+        "$setup(d, posedge clk, 1, n2[0]);",
+        "$setup(d, posedge clk, 1, nope);",
+        "$setuphold(posedge clk, d, 1, 1, , , , P, nope);",
+        "$setuphold(posedge clk, v, 1, 1, , , , w, n2[1:0]);",
+        "$setuphold(posedge clk, d, 1, 1, , , , n2[2], ~w);",
+        "$setup(\"d\", posedge clk, 1);",
+        "$setup(d, posedge clk, 1, \"n\");",
+    ]);
+    let negative = |check: &str, clause: &str| {
+        format!("the limit of `{check}` must not be negative (IEEE 1800 {clause})")
+    };
+    let variable = "a variable: a constant expression may only read parameters, localparams, \
+                    specparams, genvars and the members of enums";
+    let notifier = "the notifier of a timing check is a variable (IEEE 1800 §31.6)";
+    assert_eq!(
+        errors,
+        [
+            format!("10:24: {}", negative("$setup", "§31.3.1")),
+            format!("11:24: {}", negative("$setup", "§31.3.1")),
+            format!("12:23: {}", negative("$hold", "§31.3.2")),
+            format!("13:23: {}", negative("$skew", "§31.4.1")),
+            format!("14:23: {}", negative("$hold", "§31.3.2")),
+            format!("15:23: {}", negative("$hold", "§31.3.2")),
+            format!("16:23: {}", negative("$hold", "§31.3.2")),
+            "17:24: the threshold of `$width` must not be negative (IEEE 1800 §31.4.4)".to_owned(),
+            format!("18:30: {}", negative("$fullskew", "§31.4.3")),
+            format!("19:24: `i` is {variable}"),
+            format!("20:24: `n` is {variable}"),
+            format!("21:33: `en` is {variable}"),
+            format!("22:27: {notifier}: `w` is a net"),
+            format!("23:27: {notifier}: `P` is a parameter"),
+            format!("24:27: {notifier}: `e` is a named event"),
+            format!("25:27: {notifier}: `nr` is a variable that has no bits to toggle"),
+            format!("26:27: {notifier}: `na` is an unpacked array"),
+            format!("27:27: {notifier}, named without a select or an operator"),
+            "28:27: nothing declares `nope`".to_owned(),
+            "29:40: a delayed signal of a timing check is a net or a variable (IEEE 1800 \
+             §31.9.1): `P` is a parameter"
+                .to_owned(),
+            "29:43: nothing declares `nope`".to_owned(),
+            "30:45: a delayed signal of a timing check takes one bit select (IEEE 1800 A.7.5.2, \
+             A.7.3)"
+                .to_owned(),
+            "31:42: the signal `n2[2]` of a timing check is out of range: `n2` is declared `1:0`"
+                .to_owned(),
+            "31:47: a delayed signal of a timing check names a signal, and this is an expression \
+             (IEEE 1800 A.7.5.2, A.7.5.3)"
+                .to_owned(),
+            "32:8: an event of a timing check names a signal, and this is an expression (IEEE \
+             1800 A.7.5.2, A.7.5.3)"
+                .to_owned(),
+            format!("33:27: {notifier}, named without a select or an operator"),
+        ]
+    );
+    assert_eq!(
+        held,
+        [
+            "$setuphold(posedge clk, d, s, L)",
+            "$recrem(posedge clk, d, 1, -1)",
+            "$nochange(posedge clk, d, s, L)",
+            "$hold(posedge clk, d, s + 1, n2)",
+            "$hold(posedge clk &&& en ? d : io, d, P ? 1 : s, n)"
+        ]
+    );
+}
+
+/// A check is written back as its syntax reads it (IEEE 1800 A.7.5.2): a
+/// `min:typ:max` keeps its parentheses as a threshold and an event-based
+/// flag, which take it in them alone, and has them as a condition and a
+/// remain-active flag, which take it either way. The text reads as itself.
+#[test]
+fn a_triple_of_a_timing_check_is_written_as_its_place_takes_it() {
+    let written = [
+        "$width(posedge clk, 1, (0:1:1))",
+        "$width(posedge clk, 1:2:3, (0:1:1), n)",
+        "$timeskew(posedge clk, d, 1, , (0:1:1), (1:0:1))",
+        "$fullskew(posedge clk, d, 1, 1, , (0:1:1), (1:0:1))",
+        "$setuphold(posedge clk &&& (0:1:1), d, 1:2:3, 1, , (1:0:1), (0:1:1))",
+        "$nochange(posedge clk, d, 0:1:2, -1:0:1)",
+    ];
+    let lines: Vec<String> = written.iter().map(|check| format!("{check};")).collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (errors, held) = check_errors(&lines);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(held, written);
+    let (_, held) = check_errors(&[
+        "$timeskew(posedge clk, d, 1, , 1, 0:1:1);",
+        "$recrem(posedge clk, d, (1:2:3), 1, , 1:0:1, 0:1:1);",
+    ]);
+    assert_eq!(
+        held,
+        [
+            "$timeskew(posedge clk, d, 1, , 1, (0:1:1))",
+            "$recrem(posedge clk, d, 1:2:3, 1, , (1:0:1), (0:1:1))",
+        ]
+    );
+}
+
+/// The condition of an event and the conditions `$setuphold` and `$recrem`
+/// take are tested, so each has a value: a system task (IEEE 1800 clauses 20
+/// and 21) returns none, wherever in the condition it is called, and a named
+/// event has none to compute with. A system function has one, and a system
+/// name the standard does not have may be a function of the user's, one that
+/// starts as the PLA tasks of §20.16 do among them.
+#[test]
+fn a_condition_of_a_timing_check_has_a_value() {
+    let (errors, held) = check_errors(&[
+        "$setuphold(posedge clk, d, 1, 1, , $display(d));",
+        "$setuphold(posedge clk, d, 1, 1, , , $display(d));",
+        "$recrem(posedge clk, d, 1, 1, , $fwriteh(1, d));",
+        "$recrem(posedge clk, d, 1, 1, , , $finish);",
+        "$setup(d &&& $display(d), posedge clk, 1);",
+        "$setup(d, posedge clk &&& (en && !$display(d)), 1);",
+        "$setup(d, posedge clk &&& (en ? 1 : $setup(d, clk, 1)), 1);",
+        "$setup(d &&& $async$and$array(v, v, n), posedge clk, 1);",
+        "$setup(d &&& (e + 1), posedge clk, 1);",
+        "$setup(d &&& $time, posedge clk &&& $test$plusargs(\"t\"), 1);",
+        "$setup(d &&& $mine(e), posedge clk, 1);",
+        "$setup(d &&& $sync$custom(d), posedge clk &&& $async$custom(d), 1);",
+        "$setup(d &&& $sync$nor$plane(v, v, n), posedge clk, 1);",
+        "$setup(d &&& $sync$nor$plane$mine(d), posedge clk &&& $sync$nor(d), 1);",
+    ]);
+    let event =
+        |event: &str| format!("the condition of the {event} event of `$setup` tests a value");
+    let task = |name: &str| format!("and `{name}` is a system task, which returns none");
+    assert_eq!(
+        errors,
+        [
+            format!(
+                "6:36: the timestamp condition of `$setuphold` tests a value, {}",
+                task("$display")
+            ),
+            format!(
+                "7:38: the timecheck condition of `$setuphold` tests a value, {}",
+                task("$display")
+            ),
+            format!(
+                "8:33: the timestamp condition of `$recrem` tests a value, {}",
+                task("$fwriteh")
+            ),
+            format!(
+                "9:35: the timecheck condition of `$recrem` tests a value, {}",
+                task("$finish")
+            ),
+            format!("10:14: {}, {}", event("data"), task("$display")),
+            format!("11:35: {}, {}", event("reference"), task("$display")),
+            format!("12:37: {}, {}", event("reference"), task("$setup")),
+            format!("13:14: {}, {}", event("data"), task("$async$and$array")),
+            format!(
+                "14:15: {}, and `e` is a named event, which has none",
+                event("data")
+            ),
+            format!("18:14: {}, {}", event("data"), task("$sync$nor$plane")),
+        ]
+    );
+    assert_eq!(
+        held,
+        [
+            "$setup(d &&& $time, posedge clk &&& $test$plusargs(\"t\"), 1)",
+            "$setup(d &&& $mine(e), posedge clk, 1)",
+            "$setup(d &&& $sync$custom(d), posedge clk &&& $async$custom(d), 1)",
+            "$setup(d &&& $sync$nor$plane$mine(d), posedge clk &&& $sync$nor(d), 1)",
+        ]
+    );
+}
+
+/// An event in a condition is used as the operator or the function around it
+/// takes it. SystemVerilog compares two events and tests one for true or
+/// false (IEEE 1800-2017 §15.5.5.3), and a function may take one or read its
+/// type alone; anything else computes with a value, which an event does not
+/// have. The rule holds in each of the places of a condition.
+#[test]
+fn an_event_in_a_condition_of_a_timing_check_is_used_as_an_event_can_be() {
+    let program = |checks: &[String]| {
+        format!(
+            "module top(input d, clk, input [3:0] v);\n  event a, b, l [1:0]; reg r;\n\
+             \x20 function automatic int takes(event x); return 1; endfunction\n\
+             \x20 function automatic int number(int x); return 1; endfunction\n\
+             \x20 function automatic event gives(int x); return a; endfunction\n\
+             \x20 specify\n{}\n  endspecify\nendmodule\n",
+            checks.join("\n")
+        )
+    };
+    let read = |checks: &[String]| {
+        let found = systemverilog(&program(checks));
+        let held = timing_checks(&found, "top");
+        (problems(&found, Severity::Error), held)
+    };
+    let places = [
+        "$setup(d, posedge clk &&& @, 1)",
+        "$setup(d &&& @, posedge clk, 1)",
+        "$setuphold(posedge clk, d, 1, 1, , @)",
+        "$setuphold(posedge clk, d, 1, 1, , , @)",
+        "$recrem(posedge clk, d, 1, 1, , @)",
+        "$recrem(posedge clk, d, 1, 1, , , @)",
+    ];
+    for place in places {
+        let written = |condition: &str| place.replace('@', condition);
+        // Beside a condition after `&&&` a comparison is in parentheses, and
+        // an argument takes it without them.
+        let (errors, held) = read(&[format!("{};", written("a == b"))]);
+        assert!(errors.is_empty(), "{place}: {errors:?}");
+        assert_eq!(held, [written("a == b")]);
+        let (errors, held) = read(&[
+            format!("{};", written("$clog2(a)")),
+            "$hold(posedge clk, d, 1);".to_owned(),
+        ]);
+        let [error] = &errors[..] else {
+            panic!("{place}: {errors:?}")
+        };
+        let column = 1 + place.find('@').unwrap() + "$clog2(".len();
+        assert!(
+            error.starts_with(&format!("top.sv:7:{column}: "))
+                && error.ends_with("tests a value, and `a` is a named event, which has none"),
+            "{place}: {error}"
+        );
+        assert_eq!(held, ["$hold(posedge clk, d, 1)"]);
+    }
+    let check = |condition: &str| format!("$setup(d &&& {condition}, posedge clk, 1)");
+    let taken = [
+        "a",
+        "!a && r",
+        "a ? 1 : r",
+        "a !== b",
+        "a != b",
+        "a === b",
+        "a == b == r",
+        "a && r && b",
+        "(r ? a : b) == a",
+        "l[0] == l[1]",
+        "l == l",
+        "gives(1) == a",
+        "takes(a)",
+        "$dimensions(a)",
+        "$size(l, 1)",
+        "$clog2(a == b)",
+    ];
+    let (errors, held) = read(&taken.map(|condition| format!("{};", check(condition))));
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(held, taken.map(check));
+    for (condition, what) in [
+        ("@a == 1", "`a` is a named event"),
+        ("r == @a", "`a` is a named event"),
+        ("a == b == @a", "`a` is a named event"),
+        ("@l == a", "`l` is an array of events"),
+        ("@l", "`l` is an array of events"),
+        ("@a + 1", "`a` is a named event"),
+        ("@a ^ r ^ b", "`a` is a named event"),
+        ("r ^ @b ^ a", "`b` is a named event"),
+        ("~@a", "`a` is a named event"),
+        ("@a < b", "`a` is a named event"),
+        ("@a ==? b", "`a` is a named event"),
+        ("{@a, r}", "`a` is a named event"),
+        ("(r ? @a : 1)", "`a` is a named event"),
+        ("v[@a]", "`a` is a named event"),
+        ("@a[0]", "`a` is a named event"),
+        ("number(@a)", "`a` is a named event"),
+        ("number(.x(@a))", "`a` is a named event"),
+        ("$countones(@a)", "`a` is a named event"),
+        ("$past(@a)", "`a` is a named event"),
+        ("$size(l, @a)", "`a` is a named event"),
+        ("$clog2(@gives(1))", "this is an event"),
+    ] {
+        let marked = check(condition);
+        let (errors, held) = read(&[format!("{};", marked.replace('@', ""))]);
+        let column = 1 + marked.find('@').unwrap();
+        assert_eq!(
+            errors,
+            [format!(
+                "top.sv:7:{column}: the condition of the data event of `$setup` tests a value, \
+                 and {what}, which has none"
+            )]
+        );
+        assert!(held.is_empty(), "{condition}: {held:?}");
+    }
+    // An event of IEEE 1364-2005 has no value and is not compared.
+    for condition in ["@a", "@a == b", "!@a"] {
+        let marked = check(condition);
+        let found = plain(&format!(
+            "module top(input d, clk);\n  event a, b;\n  specify\n{};\n  endspecify\nendmodule\n",
+            marked.replace('@', "")
+        ));
+        let column = 1 + marked.find('@').unwrap();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.v:4:{column}: the condition of the data event of `$setup` tests a value, \
+                 and `a` is a named event, which has none"
+            )]
+        );
+        assert!(timing_checks(&found, "top").is_empty());
+    }
+}
+
+/// A limit and a threshold with an `x` or a `z` are held as they are written:
+/// a sign bit that is `1` beside one makes no negative number. A known value
+/// is negative by its sign, in any of the three of a `min:typ:max`.
+#[test]
+fn a_limit_of_a_timing_check_with_an_unknown_bit_is_not_negative() {
+    let (errors, held) = check_errors(&[
+        "$setup(d, posedge clk, 4'sb1xxx);",
+        "$setup(d, posedge clk, 4'sb0xxx);",
+        "$width(posedge clk, 1, 4'sb1zz0);",
+        "$setup(d, posedge clk, 4'sb1000);",
+        "$width(posedge clk, 1, 4'sb1000);",
+        "$setup(d, posedge clk, 1:4'sb1xxx:4'sb1000);",
+    ]);
+    let negative = "the limit of `$setup` must not be negative (IEEE 1800 §31.3.1)";
+    assert_eq!(
+        errors,
+        [
+            format!("9:24: {negative}"),
+            "10:24: the threshold of `$width` must not be negative (IEEE 1800 §31.4.4)".to_owned(),
+            format!("11:24: {negative}"),
+        ]
+    );
+    assert_eq!(
+        held,
+        [
+            "$setup(d, posedge clk, 4'sb1xxx)",
+            "$setup(d, posedge clk, 4'sb0xxx)",
+            "$width(posedge clk, 1, 4'sb1zz0)",
+        ]
+    );
+}
+
+/// The limit of a timing check is read in each instance, so a parameter that
+/// makes it negative in one of two instances is an error of the design, and
+/// the other instance holds its check.
+#[test]
+fn a_limit_of_a_timing_check_reads_the_constants_of_the_instance() {
+    let found = plain(concat!(
+        "module leaf(input d, clk);\n",
+        "  parameter T = 1;\n",
+        "  specify specparam t = T:T:T - 1; $setup(d, posedge clk, t); endspecify\n",
+        "endmodule\n",
+        "module top(input d, clk);\n",
+        "  leaf u (d, clk);\n",
+        "  leaf #(0) v (d, clk);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:3:59: the limit of `$setup` must not be negative (IEEE 1800 §31.3.1)"],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        timing_checks(&found, "top.u"),
+        ["$setup(d, posedge clk, t)"]
+    );
+    assert!(timing_checks(&found, "top.v").is_empty());
+}
+
+/// A timing check with a syntax error is the parser's to report: elaboration
+/// adds no error about the arguments the parser could not read, and reads
+/// the check after it. A name of a hierarchy is not read as the signal of an
+/// event yet, a port of an interface among them (IEEE 1800 A.7.3), and is
+/// reported where it stands.
+#[test]
+fn a_timing_check_elaboration_cannot_read_is_reported_once() {
+    for (check, errors) in [
+        ("$setup(posedge , posedge clk, 1);", 1),
+        ("$setup(d, posedge clk &&& , 1);", 1),
+        ("$setup d;", 1),
+        ("$setup(edge [02] d, posedge clk, 1);", 1),
+        ("$setup(u.d, posedge clk, 1);", 1),
+        // The parenthesis that closes the last argument does not close the list.
+        ("$setup(d, posedge clk, (1);", 1),
+        ("$setup d, posedge clk, (1));", 1),
+        ("$setup(d, posedge clk, 1));", 1),
+        ("$setup(d &&& (d, posedge clk, 1);", 1),
+        ("$setup(d &&& clk[0, posedge clk, 1);", 1),
+        ("$setup(d, posedge clk, {1);", 1),
+        ("$setup(d, posedge clk, 1+);", 1),
+        ("$width(posedge clk, 1, 0:1:1);", 1),
+    ] {
+        let found = systemverilog(&format!(
+            "module top(input d, clk);\n  specify\n    {check}\n    $hold(posedge clk, d, 1);\n  \
+             endspecify\nendmodule\n"
+        ));
+        let reported = problems(&found, Severity::Error);
+        assert_eq!(reported.len(), errors, "{check}\n{}", found.render());
+        assert!(reported[0].starts_with("top.sv:3:"), "{}", found.render());
+        assert!(!reported[0].contains("argument"), "{}", found.render());
+        assert_eq!(
+            timing_checks(&found, "top"),
+            ["$hold(posedge clk, d, 1)"],
+            "{check}"
+        );
+    }
+    // Without its `;` a check is reported at the one after it, which is held.
+    let found = systemverilog(
+        "module top(input d, clk);\n  specify\n    $setup(d, posedge clk, 1)\n    $hold(posedge clk, \
+         d, 1);\n  endspecify\nendmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:4:5: expected `;`, found `$hold`"]
+    );
+    assert_eq!(timing_checks(&found, "top"), ["$hold(posedge clk, d, 1)"]);
+}
+
 /// A specparam used in a path delay selects the same corner as the
 /// surrounding expression, including through another specparam.
 #[test]
@@ -10374,6 +12153,48 @@ fn module_path_delay_operands_round_trip() {
         panic!("expected multiplication at the root of the printed delay");
     };
     assert!(matches!(expr(&reparsed, lhs).kind, MinTypMax { .. }));
+}
+
+/// A system function called without arguments is written by its name alone.
+/// IEEE 1364-2005 A.8.2 gives the parentheses of a `system_function_call` at
+/// least one expression, and IEEE 1800 lets them be left out, so `$time` is
+/// the form both languages read. A call with arguments keeps its list, and a
+/// call of a task or a function of the design keeps its parentheses: the name
+/// of a function alone, inside its own body, is the variable it returns.
+#[test]
+fn a_system_call_without_arguments_is_written_without_parentheses() {
+    const CHECK: &str = "$setup(d &&& $time, posedge clk &&& $test$plusargs(\"t\"), 1)";
+    const PATH: &str = "if ($time) (a => y) = (1)";
+    const BODY: &str = "begin t = $time; t = -$time + $time * 2; r = {$random, 1'd1}; \
+                        if ($test$plusargs(\"t\")) r = 2; $display(\"%0t\", $time); $finish; end";
+    let program = |check: &str, path: &str, body: &str| {
+        format!(
+            "module top(input clk, d, a, output y);\n  time t; reg [1:0] r;\n\
+             \x20 specify\n    {check};\n    {path};\n  endspecify\n\
+             \x20 initial {body}\nendmodule\n"
+        )
+    };
+    // What the design writes takes the place of what it was read from.
+    let found = plain(&program(CHECK, PATH, BODY));
+    assert!(!found.has_errors(), "{}", found.render());
+    assert_eq!(timing_checks(&found, "top"), [CHECK]);
+    assert_eq!(paths(&found, "top"), [PATH]);
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(found.design.stmt_text(body), BODY);
+
+    let found = systemverilog(
+        "module top;\n  int i;\n\
+         \x20 function automatic int again(); if (i > 0) return again(); return $urandom(); \
+         endfunction\n\
+         \x20 task clear; i = 0; endtask\n\
+         \x20 initial begin clear; i = again() + $urandom(); end\nendmodule\n",
+    );
+    assert!(!found.has_errors(), "{}", found.render());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        found.design.stmt_text(body),
+        "begin clear(); i = again() + $urandom; end"
+    );
 }
 
 /// `ifnone` stands before a simple path, and a module path that has one
@@ -13298,6 +15119,72 @@ fn an_attribute_instance_keeps_a_macromodule_a_macromodule() {
             assert_leaf(&bare, kind, &context);
             assert_eq!(lines(&attributed), lines(&bare), "{context}");
         }
+    }
+}
+
+/// An attribute instance before a declaration at the start of the body of
+/// a task, a function or a named block belongs to that declaration (IEEE
+/// 1364-2005 A.2.6, A.2.7, A.2.8; IEEE 1800-2017 A.2.6, A.2.7, A.2.8):
+/// the declaration declares what it does without the instance, which is
+/// read and dropped, and an instance before the first statement of the
+/// body is the statement's (IEEE 1364-2005 A.6.4; IEEE 1800-2017 A.6.3).
+/// Icarus Verilog 13.0 reports a syntax error at each instance before a
+/// declaration and Verilator 5.054 reads each, which
+/// `tests/elaboration_differential.rs::an_attribute_instance_before_a_declaration_of_a_body_is_read_as_verilator_reads_it`
+/// records; the grammar decides.
+#[test]
+fn an_attribute_instance_before_a_declaration_of_a_body_belongs_to_the_declaration() {
+    for read in [plain, systemverilog] {
+        let found = read(concat!(
+            "module top;\n",
+            "  function [15:0] f;\n",
+            "    (* keep *) input [7:0] a;\n",
+            "    (* keep *) (* full_case *) reg [7:0] x;\n",
+            "    (* note *) x = a;\n",
+            "    f = x;\n",
+            "  endfunction\n",
+            "  task t;\n",
+            "    (* keep *) input [7:0] a;\n",
+            "    (* keep *) output [7:0] y;\n",
+            "    (* keep *) reg [7:0] x;\n",
+            "    begin (* note *) x = a + 1; y = x; end\n",
+            "  endtask\n",
+            "  reg [7:0] r;\n",
+            "  initial begin : b\n",
+            "    (* keep *) reg [7:0] x;\n",
+            "    (* note *) x = 3;\n",
+            "    r = x;\n",
+            "  end\n",
+            "  initial r = f(1) + r;\n",
+            "endmodule\n",
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        // The ports, the return variable and the local of each subroutine.
+        let (_, f) = subroutine(&found, "f");
+        assert_eq!(arguments(&found, f), ["input logic [7:0] top.f.a"]);
+        assert_eq!(
+            locals(&found, f),
+            ["top.f.f logic [15:0]", "top.f.x logic [7:0]"]
+        );
+        let (_, t) = subroutine(&found, "t");
+        assert_eq!(
+            arguments(&found, t),
+            ["input logic [7:0] top.t.a", "output logic [7:0] top.t.y"]
+        );
+        assert_eq!(locals(&found, t), ["top.t.x logic [7:0]"]);
+        // The variable of the named block.
+        let Some(Found::Scope(block)) = found.design.find("top.b") else {
+            panic!("the named block is a scope, {}", found.render())
+        };
+        let declared: Vec<&str> = found
+            .design
+            .scope(block)
+            .objects
+            .iter()
+            .map(|object| found.design.object(*object).name.as_str())
+            .collect();
+        assert_eq!(declared, ["x"]);
     }
 }
 
@@ -28258,7 +30145,10 @@ fn a_break_and_a_continue_read_as_verilog_2005_are_calls_of_a_task() {
 /// `wait` in a function, and a loop variable of a `foreach` named twice or
 /// with the name of its array. The statements the references read are
 /// accepted for either caller. What the references make of the first and
-/// the sixth form is in the differential test.
+/// the sixth form is in the differential test. A `fork ... join` or a
+/// `fork ... join_any` block of a function is an error at the block for a
+/// process caller, and a constant caller has the one error any fork-join
+/// block of a constant function is given.
 #[test]
 fn a_function_body_refuses_the_same_statements_for_a_constant_caller_and_a_process_caller() {
     fn source(statement: &str, declarations: &str, caller: &str) -> String {
@@ -28403,9 +30293,9 @@ fn a_function_body_refuses_the_same_statements_for_a_constant_caller_and_a_proce
         }
     }
     // What a `fork ... join_none` block of a function holds may wait, as in a
-    // task (IEEE 1800 §13.4.4), a `fork ... join` inside it too. A constant
-    // function may hold no fork-join block, so the constant-function reader
-    // refuses the block and not the control.
+    // task (IEEE 1800 §13.4.4), a `fork ... join` or a `fork ... join_any`
+    // block inside it too. A constant function may hold no fork-join block,
+    // so the constant-function reader refuses the block and not the control.
     let shared = "logic clk; int q;";
     for statement in [
         "fork forever @(clk) begin if (q == 0) q = 1; end join_none",
@@ -28413,6 +30303,7 @@ fn a_function_body_refuses_the_same_statements_for_a_constant_caller_and_a_proce
         "fork wait (clk) q = 1; join_none",
         "fork begin #1 q = 1; @(clk) q = 2; end join_none",
         "fork fork #1 q = 1; join join_none",
+        "fork begin fork q = 1; join fork q = 2; join_any end join_none",
         "if (n == 1) fork begin #1 q = 1; wait fork; end join_none",
     ] {
         let found = systemverilog(&source(statement, shared, PROCESS));
@@ -28433,23 +30324,125 @@ fn a_function_body_refuses_the_same_statements_for_a_constant_caller_and_a_proce
             found.render()
         );
     }
-    // The other two joins suspend the caller, and what follows a `join_none`
-    // block is a statement of the function again.
-    for (statement, column) in [
-        ("fork #1 q = 1; join", 10),
-        ("fork #1 q = 1; join_any", 10),
-        ("fork #1 q = 1; join_none #2 s = 1;", 30),
+    // The other two joins suspend the caller (IEEE 1800 §13.4): the block is
+    // an error at the `fork`, with the code `timing`, beside the error of a
+    // control in it, and each of two nested blocks is an error. What follows
+    // a `join_none` block is a statement of the function again. A constant
+    // function may hold no fork-join block, so the constant-function reader
+    // refuses each block alone, at the `fork`.
+    const JOINED: &str =
+        "a function shall not contain a `fork ... join` or a `fork ... join_any` block (IEEE 1800 \
+         §13.4)";
+    let block = |column: usize| format!("top.sv:5:{column}: {JOINED}");
+    let delay = |column: usize| {
+        format!("top.sv:5:{column}: a function shall not contain a delay control {TIMING}")
+    };
+    for (statement, column, lowered) in [
+        ("fork q = 1; join", 5, vec![block(5)]),
+        ("fork q = 1; join_any", 5, vec![block(5)]),
+        ("fork join", 5, vec![block(5)]),
+        ("if (n == 1) fork q = 1; join", 17, vec![block(17)]),
+        ("b : fork q = 1; join : b", 9, vec![block(9)]),
+        ("fork fork #1 q = 1; join_none join", 5, vec![block(5)]),
+        (
+            "fork fork q = 1; join q = 2; join",
+            5,
+            vec![block(5), block(10)],
+        ),
+        ("fork #1 q = 1; join", 5, vec![block(5), delay(10)]),
+        ("fork #1 q = 1; join_any", 5, vec![block(5), delay(10)]),
+        ("fork #1 q = 1; join_none #2 s = 1;", 5, vec![delay(30)]),
     ] {
         let found = systemverilog(&source(statement, shared, PROCESS));
         assert_eq!(
             problems(&found, Severity::Error),
-            [format!(
-                "top.sv:5:{column}: a function shall not contain a delay control {TIMING}"
-            )],
+            lowered,
             "{statement}: {}",
             found.render()
         );
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                .all(|diagnostic| diagnostic.code == Code::Timing),
+            "{statement}: {}",
+            found.render()
+        );
+        let found = systemverilog(&source(statement, shared, CONSTANT));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:5:{column}: a parallel block in a constant function"
+            )],
+            "{statement}, called by a constant expression: {}",
+            found.render()
+        );
     }
+    // A function declared `void` is refused the same way, and so is one a
+    // continuous assignment calls. A task, a process and what a `fork ...
+    // join_none` block holds are not.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int q;\n",
+        "  function automatic void f(input int n);\n",
+        "    fork q = 1; join\n",
+        "  endfunction\n",
+        "  initial f(1);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.sv:4:5: {JOINED}")]
+    );
+    let found = systemverilog(&source(
+        "fork q = 1; join",
+        shared,
+        "int r; assign r = f(1);",
+    ));
+    assert_eq!(problems(&found, Severity::Error), [block(5)]);
+    // A function both kinds of caller reach is refused by each reader.
+    let both = systemverilog(&source(
+        "fork q = 1; join",
+        shared,
+        "int r; localparam int P = f(1); initial r = f(1);",
+    ));
+    let mut found = problems(&both, Severity::Error);
+    found.sort();
+    let mut wanted = [
+        block(5),
+        "top.sv:5:5: a parallel block in a constant function".to_owned(),
+    ];
+    wanted.sort();
+    assert_eq!(found, wanted, "{}", both.render());
+    for text in [
+        "module top; int q; task automatic t(); fork q = 1; join endtask initial t(); endmodule",
+        "module top; int q; initial fork q = 1; join endmodule",
+        "module top; int q; initial fork q = 1; join_any endmodule",
+        "module top; int q; initial fork begin fork q = 1; join_any end join_none endmodule",
+    ] {
+        let found = systemverilog(text);
+        assert!(found.diagnostics.is_empty(), "{text}: {}", found.render());
+        assert!(found.design.is_complete(), "{text}");
+    }
+    // Read as Verilog-2005, the rule was not checked: the block is read as
+    // it was, as Icarus Verilog 13.0 reads it.
+    let found = plain(concat!(
+        "module top;\n",
+        "  integer q;\n",
+        "  integer r;\n",
+        "  function f;\n",
+        "    input n;\n",
+        "    begin\n",
+        "      fork q = 1; join\n",
+        "      f = n;\n",
+        "    end\n",
+        "  endfunction\n",
+        "  initial r = f(1);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
     // A control written inside an assignment is a form the references part
     // on: Icarus Verilog 13.0 reads it and Verilator 5.054 refuses it.
     // Elaboration lowers it, and the constant-function reader refuses it as
@@ -29389,10 +31382,10 @@ fn a_call_that_does_not_fit_its_subroutine_is_an_error_at_the_call() {
             "top.sv:18:5: the task `t` takes 2 arguments, and the call gives 3",
             "top.sv:19:5: the task `nop` takes no arguments, and the call gives 1",
             "top.sv:20:9: `r` names a variable and cannot be called",
-            "top.sv:21:5: `return` can only be used in the body of a task or a function (IEEE 1800 §13.4.1, §13.5.1)",
-            "top.sv:23:35: `return` cannot be used inside a fork-join block of the body of a task or a function (IEEE 1800 §9.2.3)",
+            "top.sv:21:5: `return` can only be used in the body of a task or a function (IEEE 1800 §12.8)",
+            "top.sv:23:35: `return` cannot be used inside a fork-join block of the body of a task or a function (IEEE 1800 §9.3.2)",
             "top.sv:24:34: a function returns a value: `return expression;` (IEEE 1800 §13.4.1)",
-            "top.sv:25:24: a task returns no value: `return;` stands alone in a task (IEEE 1800 §13.5.1)",
+            "top.sv:25:24: a task returns no value: `return;` stands alone in a task (IEEE 1800 §12.8)",
         ],
         "{}",
         found.render()
@@ -29542,6 +31535,284 @@ fn a_default_value_of_an_argument_is_read_in_the_scope_of_the_subroutine_and_use
     assert_eq!(design.expr_text(actuals[1]), "6");
     assert_eq!(design.stmt_text(stmts[4]), "r5 = f(1, 6, 3);");
     assert_eq!(design.stmt_text(stmts[7]), "r8 = f(5, 6, 3);");
+}
+
+/// A name in a default value that an argument declared before the default
+/// and the module both declare is the argument, for every reader of the
+/// default: a default is written in the subroutine, where the local item
+/// is the one used (IEEE 1800-2017 §23.9), and the names the subroutine
+/// does not declare are read where it was declared (§13.5.3). Lowering
+/// names the argument, a constant call reports its value read (§13.4.3),
+/// a call is typed by the type of the argument, and a call that
+/// is typed but not run checks the default among the arguments. An
+/// argument declared after the default is not declared yet where the
+/// default stands (§6.5), and the name is the module's for each reader.
+#[test]
+fn a_name_in_a_default_value_is_an_earlier_argument_before_a_name_of_the_module() {
+    let module = "module top;\n  localparam P = 6;\n  \
+                  function automatic int from_default(input int P = 2, input int b = P);\n    \
+                  return b;\n  endfunction";
+    let found = systemverilog(&format!(
+        "{module}\n  int r; initial r = from_default(7);\nendmodule"
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let (from_default, _) = subroutine(&found, "from_default");
+    assert_eq!(
+        path_of(&found, from_default.arguments[1].default.unwrap()),
+        "top.from_default.P"
+    );
+
+    let found = systemverilog(&format!(
+        "{module}\n  localparam int Q = from_default(7);\nendmodule"
+    ));
+    assert_eq!(problems(&found, Severity::Error), [
+        "top.sv:3:70: `P` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"
+    ]);
+    // The type: the module's `P` is an array, which is no value of an
+    // `int` argument, and each call is typed by the argument `P`: in a
+    // statement, and in the initializer of a variable of the module and of
+    // a task.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int P [0:7];\n",
+        "  function automatic int f(input int P = 2, input int b = P);\n",
+        "    return b;\n",
+        "  endfunction\n",
+        "  int x;\n",
+        "  int y = f(7);\n",
+        "  task automatic t();\n",
+        "    int z = f(7);\n",
+        "    x = z;\n",
+        "  endtask\n",
+        "  initial begin x = f(7); t(); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (f, _) = subroutine(&found, "f");
+    assert_eq!(path_of(&found, f.arguments[1].default.unwrap()), "top.f.P");
+
+    // A call in an operand that is not read holds its default to the same
+    // rule, and the name is the argument there too (§11.4.7, §13.4.3).
+    for (operator, left) in [("&&", 0), ("||", 1), ("->", 0)] {
+        let found = systemverilog(&format!(
+            "module top; localparam P = 6; \
+             function automatic int f(input int P = 2, input int b = P); return b; endfunction \
+             localparam S = {left} {operator} f(7); endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            !errors.is_empty()
+                && errors
+                    .iter()
+                    .all(|error| error.contains("`P` is a variable")),
+            "{operator}: {}",
+            found.render()
+        );
+        assert_eq!(top_parameter(&found, "S"), None, "{operator}");
+    }
+
+    // The value a call that is not run would have selects the arm of a
+    // conditional whose reads are checked: 7, the argument, so the arm
+    // that reads a variable is checked only against 6.
+    for (value, legal) in [(7, true), (6, false)] {
+        let found = systemverilog(&format!(
+            "module top; localparam P = 6; logic signal; \
+             function automatic int f(input int P = 2, input int b = $bits(P)); \
+               return P; endfunction \
+             localparam S = 0 && (f(7) == {value} ? 1 : signal); endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        if legal {
+            assert!(found.diagnostics.is_empty(), "{value}: {}", found.render());
+            assert_eq!(top_parameter(&found, "S"), Some(Const::int(0, 1, false)));
+        } else {
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("`signal` is a variable")),
+                "{value}: {}",
+                found.render()
+            );
+        }
+    }
+
+    // An argument hides a function of the module as well, so the default
+    // calls nothing: in a constant call, in one that is not run and in one
+    // a process makes.
+    for (call, reported) in [
+        (
+            "localparam int Q = f();",
+            "`g` is a value of type `int`, not a function",
+        ),
+        (
+            "localparam int Q = 0 && f();",
+            "`g` is a value of type `int`, not a function",
+        ),
+        (
+            "int r; initial r = f();",
+            "`g` names a variable and cannot be called",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; function automatic int g(input int x); return x + 1; endfunction \
+             function automatic int f(input int g = 1, input int b = g(2)); return b; endfunction \
+             {call} endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            !errors.is_empty() && errors.iter().all(|error| error.contains(reported)),
+            "{call}: {}",
+            found.render()
+        );
+    }
+
+    // An argument declared after the default: the name is the module's,
+    // in lowering and in a constant call.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam b = 9;\n",
+        "  function automatic int f(input int a = b, input int b = 1);\n",
+        "    return a;\n",
+        "  endfunction\n",
+        "  localparam int Q = f();\n",
+        "  int r;\n",
+        "  initial r = f();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let (f, _) = subroutine(&found, "f");
+    assert_eq!(path_of(&found, f.arguments[0].default.unwrap()), "top.b");
+    assert_eq!(top_parameter(&found, "Q"), Some(Const::int(9, 32, true)));
+}
+
+/// Two calls that are typed but not run are each checked with their own
+/// arguments: `f(0)` leaves the arm that calls `g` and `f(1)` reaches the
+/// default of `g`, which reads a variable. The read is an error whichever
+/// call comes first, and `f(0)` alone stays legal (IEEE 1800-2017 §11.4.7,
+/// §11.4.11, §13.4.3). A default that reads the argument itself is an error
+/// in each call: the name is the argument, not the module's `a` (§23.9).
+#[test]
+fn each_call_that_is_not_run_checks_a_default_with_its_own_arguments() {
+    let in_body = "function automatic int g(input int x = signal); return x; endfunction \
+                   function automatic int f(input int a); return a ? g() : 1; endfunction";
+    let in_default = "function automatic int f(input int a, input int b = a ? signal : 1); \
+                      return b; endfunction";
+    for (initializer, legal) in [
+        ("0 && f(0)", true),
+        ("0 && (f(0) + f(0))", true),
+        ("0 && f(1)", false),
+        ("f(0) + f(1)", false),
+        ("0 && (f(0) + f(1))", false),
+        ("0 && (f(1) + f(0))", false),
+    ] {
+        for (function, variable) in [
+            (in_body, (!legal).then_some("signal")),
+            (in_default, Some("a")),
+        ] {
+            let found = systemverilog(&format!(
+                "module top; localparam int a = 1; int signal; {function} \
+                 localparam int Q = {initializer}; endmodule"
+            ));
+            if let Some(variable) = variable {
+                let errors = problems(&found, Severity::Error);
+                assert!(
+                    !errors.is_empty()
+                        && errors
+                            .iter()
+                            .all(|error| error.contains(&format!("`{variable}` is a variable"))),
+                    "{initializer}: {}",
+                    found.render()
+                );
+            } else {
+                assert!(
+                    found.diagnostics.is_empty(),
+                    "{initializer}: {}",
+                    found.render()
+                );
+                assert_eq!(
+                    top_parameter(&found, "Q"),
+                    Some(Const::int(0, 32, true)),
+                    "{initializer}"
+                );
+            }
+        }
+    }
+}
+
+/// A call that a function body makes reads its default as the same call in
+/// the operand does, whether the body passes a literal or its own argument
+/// and however many functions stand between them. The default reads an
+/// argument, which is a variable, so in a skipped operand each call the
+/// operand reaches is an error (IEEE 1800-2017 §11.4.7, §13.4.3). A type
+/// query and an untaken arm read no value of the default at all.
+#[test]
+fn a_call_in_a_function_body_that_is_not_run_reads_a_default_as_a_direct_call_does() {
+    for arm in ["$bits(s)", "signal_value"] {
+        for (call, read) in [
+            ("f(1)", true),
+            ("f(0)", true),
+            ("one()", true),
+            ("zero()", true),
+            ("outer_one()", true),
+            ("outer_zero()", true),
+            ("forward(1)", true),
+            ("forward(0)", true),
+            ("by_default(1)", true),
+            ("by_default(0)", true),
+            // The body leaves the arm or the statement that makes the call.
+            ("untaken_arm()", false),
+            ("untaken_statement()", false),
+            ("(zero() + one())", true),
+            ("(one() + zero())", true),
+        ] {
+            for (initializer, illegal) in [
+                (format!("0 && {call}"), read),
+                (format!("$bits({call})"), false),
+                (format!("1 ? 9 : {call}"), false),
+                // A call nothing reads takes no read from one that is, on
+                // either side of it.
+                (format!("0 && $bits({call})"), false),
+                (format!("0 && (0 ? {call} : 1)"), false),
+                (format!("0 && ((0 ? {call} : 1) + {call})"), read),
+                (format!("0 && ({call} + (0 ? {call} : 1))"), read),
+            ] {
+                let found = systemverilog(&format!(
+                    "module top; int a; string s; int signal_value; \
+                     function automatic int f(input int a, input int b = a ? {arm} : 1); \
+                       return b; endfunction \
+                     function automatic int one(); return f(1); endfunction \
+                     function automatic int zero(); return f(0); endfunction \
+                     function automatic int outer_one(); return one(); endfunction \
+                     function automatic int outer_zero(); return zero(); endfunction \
+                     function automatic int forward(input int x); return f(x); endfunction \
+                     function automatic int by_default(input int x, input int y = f(x)); \
+                       return y; endfunction \
+                     function automatic int untaken_arm(); return 0 ? f(1) : 1; endfunction \
+                     function automatic int untaken_statement(); \
+                       if (0) return f(1); return 1; endfunction \
+                     localparam int Q = {initializer}; endmodule"
+                ));
+                let errors = problems(&found, Severity::Error);
+                if illegal {
+                    // The default of `by_default` reads its own argument.
+                    let variable = if call.starts_with("by_default") {
+                        "x"
+                    } else {
+                        "a"
+                    };
+                    let reported = format!("`{variable}` is a variable");
+                    assert!(
+                        !errors.is_empty() && errors.iter().all(|error| error.contains(&reported)),
+                        "{arm} {initializer}: {}",
+                        found.render()
+                    );
+                } else {
+                    assert!(errors.is_empty(), "{arm} {initializer}: {}", found.render());
+                }
+            }
+        }
+    }
 }
 
 /// A default is a subroutine's, and a subroutine is declared in each
@@ -30825,9 +33096,8 @@ fn a_port_type_reads_the_type_of_an_argument_before_it() {
 /// The ports of a non-ANSI declaration read the arguments before them too,
 /// each with the type the body gives it: `input a; integer a;` declares an
 /// integer (IEEE 1800-2017 §13.3, §13.4), and `$bits(a)` between the two
-/// is 32. A completing declaration that names something else the body
-/// declares cannot be read ahead of it, and the port that needs it is
-/// reported rather than given the width of the port declaration alone.
+/// is 32. A completing declaration reads the parameters the body declares
+/// above it, `localparam N = 2; reg [N-1:0] a;`, in a call that runs.
 #[test]
 fn a_non_ansi_port_type_reads_the_completed_type_of_an_argument_before_it() {
     let read = |ports: &str, constant: &str| {
@@ -30875,37 +33145,40 @@ fn a_non_ansi_port_type_reads_the_completed_type_of_an_argument_before_it() {
         assert_eq!(argument_types(&found, "f"), types, "{ports}");
     }
 
-    // `N` is the body's here, and the module's `N` would give another width.
+    // `N` is the body's here, and the module's `N` would give another
+    // width: the declaration that completes `a` reads the parameter the
+    // body declares above it, so `b` has the two bits Verilator gives it.
+    // A constant call reads the port with the evaluator's own reader.
     let found = read(
         "input a; input [$bits(a)-1:0] b; localparam N = 2; reg [N-1:0] a;",
         "",
     );
-    assert_eq!(
-        problems(&found, Severity::Error),
-        [
-            "top.sv:4:27: a port type that names an argument whose later declaration reads a name \
-             of the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet"
-                .to_owned()
-        ],
-        "{}",
-        found.render()
-    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(argument_types(&found, "f"), ["logic [1:0]", "logic [1:0]"]);
 }
 
 /// A port type waits for the declarations of the body only where it needs
 /// one. An argument no declaration completes has its type already, and one
 /// written with a range keeps that range, as the declaration that completes
-/// it writes the same one (IEEE 1800-2017 §13.3, §13.4). A type query in an
-/// operand the expression does not evaluate is an `int` whatever its
-/// argument is (§11.3.5, §11.4.11, §20.6.2).
+/// it writes the same one (IEEE 1800-2017 §13.3, §13.4). Where it needs the
+/// type, the completing declaration is read with the parameters the body
+/// declares above it, so the argument has its width in an operand the
+/// expression evaluates and in one it does not (§11.3.5, §11.4.11,
+/// §11.6.1). A type query in an operand the expression does not evaluate
+/// is an `int` whatever its argument is (§20.6.2). An argument a parameter
+/// above that declaration names is completed first, as one the declaration
+/// names is. The port waits where that declaration, or a parameter above it,
+/// names a port of the body that is not an argument yet, or a variable, a
+/// type or a member of an enum the body declares: none is read from the
+/// scope around, which declares the same name here.
 #[test]
 fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
     let read = |body: &str| {
         let arguments = vec!["1"; body.matches("input ").count()].join(", ");
         systemverilog(&format!(
-            "module top;\n  localparam int a = 0;\n  function automatic int f;\n    {body}\n    \
-             f = $bits(b);\n  endfunction\n  initial $display(\"%0d\", f({arguments}));\n\
-             endmodule\n"
+            "module top;\n  localparam int a = 0, c = 0, A = 3; localparam type T = int;\n  \
+             function automatic int f;\n    {body}\n    f = $bits(b);\n  endfunction\n  \
+             initial $display(\"%0d\", f({arguments}));\nendmodule\n"
         ))
     };
     let byte = "logic [7:0]";
@@ -30964,47 +33237,305 @@ fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
             "input a; input [(1 || $bits(a)) + 2:0] b; localparam N = 8; reg [N-1:0] a;",
             &[byte, nibble],
         ),
+        // The declaration that completes `a` reads the parameter the body
+        // declares above it, so `a` has its width where the port needs it.
+        // The arm a condition does not select still gives the expression
+        // its width (§11.6.1).
+        (
+            "input a; input [(0 ? 4 : $bits(a))-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, byte],
+        ),
+        (
+            "input a; input [($bits(a) > 1 ? 8 : 4)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, byte],
+        ),
+        (
+            "input a; input [(1 && $bits(a)) + 3:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, "logic [4:0]"],
+        ),
+        (
+            "input a; input [(1 ? 4 : a)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+        // The parameter above that declaration reads the type of `x`, which
+        // is completed before it, in either order, and through a parameter
+        // of its own.
+        (
+            "input x; input a; input [$bits(a)-1:0] b; reg [3:0] x; localparam N = $bits(x); \
+             reg [N-1:0] a;",
+            &[nibble, nibble, nibble],
+        ),
+        (
+            "input x; input a; input [$bits(a)-1:0] b; localparam N = $bits(x); reg [N-1:0] a; \
+             reg [3:0] x;",
+            &[nibble, nibble, nibble],
+        ),
+        (
+            "input x; input a; input [$bits(a)-1:0] b; localparam M = 4; reg [M-1:0] x; \
+             localparam N = $bits(x); reg [N-1:0] a;",
+            &[nibble, nibble, nibble],
+        ),
+        // A variable neither names, under a name of the module they read.
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] d; reg [A:0] a;",
+            &[nibble, nibble],
+        ),
     ] {
         let found = read(body);
         assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
         assert_eq!(argument_types(&found, "f"), types, "{body}");
     }
 
-    // Each of these needs the type of `a`, at the column given. The arm a
-    // condition does not select still gives the expression its width.
+    let refusal = "a port type that names an argument whose later declaration reads a name of \
+                  the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated \
+                  yet";
+    // A circular body: the type of `a` reads the type of `x`, which reads
+    // the type of `a`. Each names `a`, at the column given.
     for (body, column) in [
-        (
-            "input a; input [(0 ? 4 : $bits(a))-1:0] b; localparam N = 8; reg [N-1:0] a;",
-            36,
-        ),
-        (
-            "input a; input [($bits(a) > 1 ? 8 : 4)-1:0] b; localparam N = 8; reg [N-1:0] a;",
-            28,
-        ),
-        (
-            "input a; input [(1 && $bits(a)) + 3:0] b; localparam N = 8; reg [N-1:0] a;",
-            33,
-        ),
-        (
-            "input a; input [(1 ? 4 : a)-1:0] b; localparam N = 8; reg [N-1:0] a;",
-            30,
-        ),
         (
             "input x; input a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a; reg [$bits(a)-1:0] x;",
             36,
+        ),
+        // The declaration that completes `a`, and a parameter above it,
+        // read a port of the body the port being read comes before.
+        (
+            "input a; input [$bits(a)-1:0] b; input [7:0] c; reg [$bits(c)-1:0] a;",
+            27,
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; input [7:0] c; localparam N = $bits(c); \
+             reg [N-1:0] a;",
+            27,
+        ),
+        // Circular too: a parameter above the declaration of `a` reads `a`.
+        (
+            "input a; input [$bits(a)-1:0] b; localparam N = $bits(a) + 1; reg [N-1:0] a;",
+            27,
+        ),
+        // They read a variable of the body, wherever it stands: the `c` of
+        // the module is another one.
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] c; reg [$bits(c)-1:0] a;",
+            27,
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [3:0] c; reg [$bits(c)-1:0] a;",
+            27,
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [$bits(c)-1:0] a; reg [7:0] c;",
+            27,
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] c; localparam N = $bits(c); \
+             reg [N-1:0] a;",
+            27,
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; localparam N = $bits(c); reg [N-1:0] a; \
+             reg [7:0] c;",
+            27,
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] c; \
+             localparam type U = logic [$bits(c)-1:0]; U a;",
+            27,
+        ),
+        // One the module does not declare is reported at the port as well.
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] d; reg [$bits(d)-1:0] a;",
+            27,
         ),
     ] {
         let found = read(body);
         assert_eq!(
             problems(&found, Severity::Error),
-            [format!(
-                "top.sv:4:{column}: a port type that names an argument whose later declaration \
-                 reads a name of the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not \
-                 elaborated yet"
-            )],
+            [format!("top.sv:4:{column}: {refusal}")],
             "{body}: {}",
             found.render()
         );
+    }
+    // The second port of one declaration is a port of the body too.
+    let found = systemverilog(
+        "module top;\n  localparam int c = 0;\n  function automatic int f;\n    \
+         input a; input [$bits(a)-1:0] b; input [7:0] d, c; reg [$bits(c)-1:0] a;\n    \
+         f = $bits(b);\n  endfunction\n  initial $display(\"%0d\", f(1, 1, 1, 1));\nendmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.sv:4:27: {refusal}")],
+        "{}",
+        found.render()
+    );
+    // A member of an enum, a type and an event of the body, each reported
+    // where it stands or is read besides: none is the module's.
+    for declarations in [
+        "enum {A = 5, B} e; reg [A-1:0] a;",
+        "enum {A = 5, B} e; localparam N = A; reg [N-1:0] a;",
+        "typedef logic [7:0] T; T a;",
+        "event c; reg [$bits(c)-1:0] a;",
+    ] {
+        let found = read(&format!("input a; input [$bits(a)-1:0] b; {declarations}"));
+        let reported = problems(&found, Severity::Error);
+        assert_eq!(reported.len(), 2, "{declarations}: {}", found.render());
+        assert_eq!(
+            reported[0],
+            format!("top.sv:4:27: {refusal}"),
+            "{declarations}"
+        );
+    }
+}
+
+/// A declaration that completes an argument reads what the body declares
+/// above it, as the body reads its declarations in their order (IEEE
+/// 1800-2017 §13.3, §13.4, §6.20): a parameter the body declares, through
+/// other parameters, and a type the scope around declares, which is no
+/// declaration of the completing declaration's own. A parameter read ahead
+/// of a port is declared once, and what is wrong with it is reported once,
+/// without a call where a static initializer applies. The order is kept: a
+/// parameter the body declares below the completing declaration is not read
+/// by it, and a port read after the one that needed a parameter reads a
+/// name as it stood. A body that is circular is an error.
+#[test]
+fn a_completing_declaration_reads_what_the_body_declares_above_it() {
+    let read = |module: &str, body: &str, ports: &str, call: &str| {
+        systemverilog(&format!(
+            "module top;\n  {module}\n  function automatic int f;\n    {ports}\n    {body}\n    \
+             f = $bits(b);\n  endfunction\n  initial $display(\"%0d\", {call});\nendmodule\n"
+        ))
+    };
+    let ports = "input a;\n    input [$bits(a)-1:0] b;";
+    for (module, body, types) in [
+        // A type the scope around declares.
+        ("localparam type T = int;", "T a;", ["int", "logic [31:0]"]),
+        (
+            "parameter type T = logic [7:0];",
+            "T a;",
+            ["logic [7:0]", "logic [7:0]"],
+        ),
+        (
+            "localparam type T = byte;",
+            "T a;\n    localparam type U = int;",
+            ["byte", "logic [7:0]"],
+        ),
+        // A type and parameters the body declares above the declaration.
+        ("", "localparam type T = int;\n    T a;", ["int", "logic [31:0]"]),
+        (
+            "",
+            "localparam type T = logic [7:0];\n    T a;",
+            ["logic [7:0]", "logic [7:0]"],
+        ),
+        (
+            "",
+            "localparam N = 4;\n    localparam M = N * 2;\n    localparam type T = logic [M-1:0];\n    \
+             T a;",
+            ["logic [7:0]", "logic [7:0]"],
+        ),
+        (
+            "localparam int N = 3;",
+            "localparam N = 8;\n    localparam type T = logic [N-1:0];\n    T a;",
+            ["logic [7:0]", "logic [7:0]"],
+        ),
+        // The order is kept: `N` is the module's where `a` is declared.
+        (
+            "localparam int N = 3;",
+            "reg [N-1:0] a;\n    localparam N = 8;",
+            ["logic [2:0]", "logic [2:0]"],
+        ),
+    ] {
+        let found = read(module, body, ports, "f(1, 1)");
+        assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+        assert_eq!(argument_types(&found, "f"), types, "{body}");
+    }
+
+    // A port read after the one that needed the parameter `N` reads `N` as
+    // it stood there: the module's.
+    let found = read(
+        "localparam int N = 4;",
+        "localparam N = 2;\n    reg [N-1:0] a;",
+        "input a;\n    input [$bits(a)-1:0] b;\n    input [N-1:0] c;",
+        "f(1, 1, 1)",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        argument_types(&found, "f"),
+        ["logic [1:0]", "logic [1:0]", "logic [3:0]"]
+    );
+
+    // An attribute instance before a declaration of the body (IEEE
+    // 1800-2017 A.2.6, A.2.8) hides neither a port, a parameter nor the
+    // completing declaration, and the name it gives declares nothing.
+    for (module, body, types) in [
+        (
+            "",
+            "(* keep *) localparam N = 2;\n    (* keep *) reg [N-1:0] a;",
+            ["logic [1:0]", "logic [1:0]"],
+        ),
+        (
+            "localparam int N = 3;",
+            "(* N *) reg [N-1:0] a;",
+            ["logic [2:0]", "logic [2:0]"],
+        ),
+    ] {
+        let ports = "(* keep *) input a;\n    (* keep *) input [$bits(a)-1:0] b;";
+        let found = read(module, body, ports, "f(1, 1)");
+        assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+        assert_eq!(argument_types(&found, "f"), types, "{body}");
+    }
+
+    // A parameter read ahead of a port is declared once, and what is wrong
+    // with it is reported once: by a call that reaches the subroutine, and
+    // without one where a static initializer applies it.
+    let missing = "`MISSING` is not a name this scope knows";
+    for (lifetime, call) in [
+        ("automatic", "initial $display(\"%0d\", f(1, 1));"),
+        ("", "initial $display(\"done\");"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  function {lifetime} int f;\n    input a;\n    \
+             input [$bits(a)-1:0] b;\n    localparam N = 2 + MISSING;\n    reg [N-1:0] a;\n    \
+             int c = 1;\n    f = $bits(b);\n  endfunction\n  {call}\nendmodule\n"
+        ));
+        let reported = problems(&found, Severity::Error);
+        assert_eq!(
+            reported
+                .iter()
+                .filter(|problem| problem.contains(missing))
+                .count(),
+            1,
+            "{lifetime}: {}",
+            found.render()
+        );
+        assert!(
+            reported.iter().all(|problem| !problem.contains("twice")),
+            "{lifetime}: {}",
+            found.render()
+        );
+    }
+
+    // A body that is circular stays an error: `a` reads `b`, whose type
+    // reads the type of `a`, through a parameter and through a type.
+    let refusal = "a port type that names an argument whose later declaration reads a name of \
+                  the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated \
+                  yet";
+    for (body, rest) in [
+        (
+            "localparam N = $bits(b);\n    reg [N-1:0] a;",
+            &["top.sv:6:20: `$bits(b)` gave no value"][..],
+        ),
+        (
+            "localparam type T = logic [$bits(b)-1:0];\n    T a;",
+            &[
+                "top.sv:6:32: `$bits(b)-1` gave no value",
+                "top.sv:7:5: a struct, an enum, a union, a chandle or a type named by an \
+                 identifier (IEEE 1800 clause 6) is not elaborated yet",
+            ][..],
+        ),
+    ] {
+        let found = read("", body, ports, "f(1, 1)");
+        let mut expected = vec![format!("top.sv:5:18: {refusal}")];
+        expected.extend(rest.iter().map(|problem| (*problem).to_owned()));
+        assert_eq!(problems(&found, Severity::Error), expected, "{body}");
     }
 }
 
@@ -31057,14 +33588,15 @@ fn a_port_type_does_not_read_the_value_of_an_argument_before_it() {
 
 /// Where the declaring scope also knows the name, a port type reads the
 /// same declaration the default value of the port does, in a constant call
-/// and in one that runs. Which one it is, `docs/elaboration-coverage.md`
-/// records.
+/// and in one that runs: the argument, which is the local item (IEEE
+/// 1800-2017 §23.9). A bound that reads its value is refused, although the
+/// module's parameter of the name is a constant.
 #[test]
 fn a_port_type_reads_the_name_its_default_value_reads() {
     let found = systemverilog(
         "module top;\n  localparam byte a = 0;\n  \
          function automatic int f(input int a, input logic [$bits(a)-1:0] b = '1,\n                           \
-         input int c = $bits(a));\n    return $bits(b) == c;\n  endfunction\n  \
+         input int c = $bits(a));\n    return $bits(b) == 32 && c == 32;\n  endfunction\n  \
          localparam int Q = f(4);\n  \
          task automatic t(); int x; x = f(4); $display(\"%0d\", x); endtask\n  \
          initial t();\nendmodule\n",
@@ -31074,6 +33606,24 @@ fn a_port_type_reads_the_name_its_default_value_reads() {
     // Where the call runs, the default is lowered in the scope of the
     // subroutine, so it names the argument, and so does the port type.
     assert_eq!(argument_types(&found, "f"), ["int", "logic [31:0]", "int"]);
+
+    for call in ["f(4)", "f(4, 1)", "$bits(f(4))", "0 && f(4)"] {
+        let found = systemverilog(&format!(
+            "module top;\n  localparam int a = 8;\n  \
+             function automatic int f(input int a, input logic [a-1:0] b = 0); return b; \
+             endfunction\n  localparam int Q = {call};\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                "top.sv:3:54: `a` is a variable: a constant expression may only read \
+                 parameters, localparams, specparams, genvars and the members of enums"
+                    .to_owned()
+            ],
+            "{call}: {}",
+            found.render()
+        );
+    }
 }
 
 /// The value a parameter holds.
@@ -31097,12 +33647,11 @@ fn argument_types(found: &Elaborated, name: &str) -> Vec<String> {
         .collect()
 }
 
-/// A call that leaves an argument out reads a name of its default that
-/// the declaring scope does not know among the arguments bound before it,
-/// as lowering does: `b = a + 1` names the argument `a` (IEEE 1800-2017
-/// §13.5.3). The call in an initializer and in the width of an initializer
-/// slice read it so, and an argument the call supplies is still checked
-/// against its port.
+/// A call that leaves an argument out reads a name of its default among
+/// the arguments bound before it, as lowering does: `b = a + 1` names the
+/// argument `a` (IEEE 1800-2017 §13.5.3, §23.9). The call in an
+/// initializer and in the width of an initializer slice read it so, and
+/// an argument the call supplies is still checked against its port.
 #[test]
 fn an_initializer_call_reads_an_omitted_default_among_the_bound_arguments() {
     let read = |declarations: &str| {
@@ -31201,10 +33750,14 @@ fn a_constant_call_does_not_read_an_omitted_default_among_the_bound_arguments() 
                     endfunction";
     let query = "function automatic int f(input int a, input int b = $bits(a)); return b; \
                  endfunction";
+    // The module's K is 32 bits. The same name in this default is the byte formal.
+    let shadow = "function automatic int f(input byte K, input int b = $bits(K)); return b; \
+                  endfunction";
     for (functions, call, expected) in [
         (constant, "f(4)", 5),
         (constant, "f(.a(4))", 5),
         (query, "f(4)", 32),
+        (shadow, "f(4)", 8),
     ] {
         let found = read(functions, call);
         assert!(
@@ -31438,6 +33991,9 @@ fn short_circuit_calls_check_the_same_defaults_as_direct_calls() {
                 "f(4,9)",
                 "top.sv:3:51: the default value of the argument `b` of `f` is not a constant",
             ),
+            // The name is the argument before the parameter (§23.9).
+            (shadow, "f(4,9)", "top.sv:3:51: `a` is a variable"),
+            (shadow, "f(4)", "top.sv:3:51: `a` is a variable"),
         ] {
             let found = read(declarations, prefix, call);
             assert!(
@@ -31450,8 +34006,6 @@ fn short_circuit_calls_check_the_same_defaults_as_direct_calls() {
         for (declarations, call, direct_value) in [
             (untaken, "f(4)", 4),
             (untaken_statement, "f(4)", 4),
-            (shadow, "f(4,9)", 9),
-            (shadow, "f(4)", 8),
             (conditional, "f(9)", 9),
             (conditional, "f()", 3),
         ] {
@@ -32136,7 +34690,7 @@ fn a_return_under_a_loop_inside_a_fork_join_block_is_an_error() {
         "endmodule\n",
     ));
     let refused = "`return` cannot be used inside a fork-join block of the body of a task or a \
-                   function (IEEE 1800 §9.2.3)";
+                   function (IEEE 1800 §9.3.2)";
     assert_eq!(
         problems(&found, Severity::Error),
         [
@@ -32174,5 +34728,157 @@ fn read_as_verilog_2005_a_function_called_as_a_statement_is_an_error() {
     assert_eq!(
         read("return;"),
         ["top.v:2:17: nothing declares `return`".to_owned()]
+    );
+}
+
+// ---- a long expression ------------------------------------------------------
+
+fn with_long_binary_chain(stack_mib: usize, check: impl FnOnce(&str) + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(stack_mib << 20)
+        .spawn(move || check(&format!("d{}", "^d".repeat(40_000))))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn a_long_binary_chain_in_a_timing_check_keeps_its_condition_and_text() {
+    with_long_binary_chain(1, |chain| {
+        let found = systemverilog(&format!(
+            "module top(input logic d, clk); specify \
+             $setup(d, posedge clk &&& ({chain}), 1); endspecify endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let [check] = found.design.timing_checks() else {
+            panic!("expected one timing check");
+        };
+        let condition = check.reference.condition.expect("clock condition");
+        assert_eq!(found.design.expr_text(condition), chain.replace('^', " ^ "));
+    });
+}
+
+#[test]
+fn a_long_binary_chain_in_an_instance_array_actual_reports_the_connection() {
+    with_long_binary_chain(1, |chain| {
+        let found = systemverilog(&format!(
+            "module leaf(input a); endmodule \
+             module top(input d); leaf u[1:0](.a({chain})); endmodule"
+        ));
+        let [diagnostic] = &found.diagnostics[..] else {
+            panic!("expected one diagnostic");
+        };
+        assert_eq!(diagnostic.severity, Severity::Error);
+        assert!(diagnostic
+            .message
+            .contains("an actual of an instance array of another kind"));
+    });
+}
+
+#[test]
+fn a_long_binary_chain_in_an_assignment_or_initializer_reports_the_typing_limit() {
+    with_long_binary_chain(4, |chain| {
+        for assignment in ["logic q; initial q", "logic q"] {
+            let found = systemverilog(&format!(
+                "module top(input logic d); {assignment} = {chain}; endmodule"
+            ));
+            let [diagnostic] = &found.diagnostics[..] else {
+                panic!("expected one diagnostic for {assignment}");
+            };
+            assert_eq!(diagnostic.severity, Severity::Error);
+            assert_eq!(
+                diagnostic.message,
+                "the expression nests deeper than 200 levels"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_long_binary_chain_in_an_uncalled_function_initializer_elaborates() {
+    with_long_binary_chain(4, |chain| {
+        let found = systemverilog(&format!(
+            "module top; function automatic logic f(input logic d); \
+             logic q = {chain}; return q; endfunction endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+    });
+}
+
+/// Operators of one precedence group to the left (IEEE 1364-2005 §5.1.2;
+/// IEEE 1800 §11.3.2), so a chain of them is a tree as deep as it is long.
+/// Lowering read it by recursion, some frames of the stack per operator, and
+/// overflowed the 8 MiB main thread on a chain of a few thousand.
+#[test]
+fn a_continuous_assignment_of_a_long_binary_chain_elaborates_on_a_small_stack() {
+    const OPERATORS: usize = 100_000;
+    let elaborated = std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(|| {
+            let head = "module top(input d, output q); assign q = ";
+            let text = format!("{head}d{}; endmodule\n", "^d".repeat(OPERATORS));
+            let found = systemverilog(&text);
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+            assert!(found.design.is_complete());
+            let [(target, mut rest)] = assigns(&found, "top")[..] else {
+                panic!("one continuous assignment");
+            };
+            assert_eq!(refers(&found, target), "q");
+            // Each operator takes the chain before it on its left and one
+            // operand on its right, and ends where that operand does.
+            for operators in (1..=OPERATORS).rev() {
+                let chain = expr(&found, rest);
+                let Binary {
+                    op: BinaryOp::BitXor,
+                    lhs,
+                    rhs,
+                } = chain.kind
+                else {
+                    panic!("{operators} operators are left: {:?}", chain.kind);
+                };
+                let span = (chain.loc.start as usize, chain.loc.end as usize);
+                assert_eq!(span, (head.len(), head.len() + 1 + 2 * operators));
+                assert_eq!(refers(&found, rhs), "d");
+                rest = lhs;
+            }
+            assert_eq!(refers(&found, rest), "d");
+        })
+        .unwrap()
+        .join();
+    assert!(elaborated.is_ok(), "the chain did not elaborate");
+}
+
+/// A chain keeps the grouping it is written with, and what elaboration does
+/// not read in it is reported in the order it is written.
+#[test]
+fn a_binary_chain_keeps_its_grouping_and_reports_its_operands_in_order() {
+    let found = systemverilog(concat!(
+        "module top(input [3:0] a, b, c, output [3:0] q, r);\n",
+        "  assign q = a - b - (c - a - b) * c - a ** b ** c;\n",
+        "  assign r = u.x ^ a ^ u.y ^ (b ^ u.z) ^ c;\n",
+        "endmodule\n",
+    ));
+    let written: Vec<String> = assigns(&found, "top")
+        .into_iter()
+        .map(|(_, rhs)| found.design.expr_text(rhs))
+        .collect();
+    assert_eq!(
+        written,
+        [
+            "a - b - (c - a - b) * c - a ** b ** c",
+            "<unsupported> ^ a ^ <unsupported> ^ (b ^ <unsupported>) ^ c",
+        ]
+    );
+    let places: Vec<String> = problems(&found, Severity::Error)
+        .iter()
+        .filter(|line| line.contains("a hierarchical reference"))
+        .map(|line| line.split(": ").next().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(
+        places,
+        ["top.sv:3:14", "top.sv:3:24", "top.sv:3:35"],
+        "{}",
+        found.render()
     );
 }

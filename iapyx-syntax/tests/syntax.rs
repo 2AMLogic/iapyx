@@ -2141,6 +2141,503 @@ fn a_statement_list_without_its_closer_ends_at_the_next_description() {
     }
 }
 
+/// The names of the modules at the root of the tree, in source order, that
+/// close with their own `endmodule`.
+fn whole_modules(parse: &iapyx_syntax::Parse) -> Vec<String> {
+    parse
+        .syntax()
+        .children()
+        .filter_map(ast::ModuleDecl::cast)
+        .filter(|module| closes_with(module.syntax(), KW_endmodule))
+        .filter_map(|module| module.name().map(str::to_string))
+        .collect()
+}
+
+/// The attribute instances of each module at the root of the tree.
+fn module_attributes(parse: &iapyx_syntax::Parse) -> Vec<String> {
+    parse
+        .syntax()
+        .children()
+        .filter_map(ast::ModuleDecl::cast)
+        .map(|module| {
+            let attributes = module.syntax().children();
+            attributes
+                .filter(|node| node.kind() == ATTRIBUTE)
+                .map(|node| node.text().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+/// The text of each node at the root of the tree.
+fn root_texts(parse: &iapyx_syntax::Parse) -> Vec<String> {
+    let root = parse.syntax();
+    root.children()
+        .map(|node| node.text().to_string())
+        .collect()
+}
+
+/// The text of each node at the root of the tree, without the white space
+/// an unfinished expression keeps at its end.
+fn trimmed_root_texts(parse: &iapyx_syntax::Parse) -> Vec<String> {
+    let texts = root_texts(parse);
+    texts
+        .iter()
+        .map(|text| text.trim_end().to_string())
+        .collect()
+}
+
+#[test]
+fn an_item_body_without_a_closer_ends_at_the_next_description() {
+    // Each row is a body of items: what opens it and what closes it. The
+    // function in it lacks its `endfunction`, so it reads the closer of
+    // the body as a statement, with the name after it when there is one,
+    // and the body ends at the next description too (§A.1.2, §A.1.4,
+    // §A.1.9, §A.1.11 of IEEE 1800).
+    for (open, close, label) in [
+        ("class c;", "endclass", ""),
+        ("class c;", "endclass", " : c"),
+        ("package p;", "endpackage", ""),
+        ("package p;", "endpackage", " : p"),
+        ("interface i;", "endinterface", ""),
+        ("interface i;", "endinterface", " : i"),
+        ("program p;", "endprogram", ""),
+        ("program p;", "endprogram", " : p"),
+    ] {
+        let names = |following: usize| -> Vec<String> {
+            (1..=following).map(|index| format!("m{index}")).collect()
+        };
+        // The attributes before a module are part of it (§A.1.2), so the
+        // function and the body around it both end before them.
+        for attributes in ["", "(* keep *)", "(* a, b = 1 *) /* c */ (* keep *)"] {
+            let source = |closer: &str, following: usize| {
+                let mut source = format!(
+                    "{open}\n  function int f(input int n);\n    f = n;\n  {closer}\n{close}{label}\n"
+                );
+                for index in 1..=following {
+                    source.push_str(&format!(
+                        "{attributes} module m{index};\n  int y;\n  initial y = 1;\nendmodule\n"
+                    ));
+                }
+                source
+            };
+            let owned = |following: usize| vec![attributes.replace(" /* c */ ", ""); following];
+            let [one, ten] = [1, 10].map(|following| {
+                // The closer is all the source lacks.
+                let whole = iapyx_syntax::parse_systemverilog(&source("endfunction", following));
+                assert!(whole.is_ok(), "{}", whole.render("t.sv"));
+                assert_eq!(whole_modules(&whole), names(following), "{open}");
+                assert_eq!(module_attributes(&whole), owned(following), "{open}");
+
+                let source = source("", following);
+                let parse = iapyx_syntax::parse_systemverilog(&source);
+                let rendered = parse.render("t.sv");
+                assert_eq!(parse.syntax().text(), source);
+                assert_eq!(
+                    whole_modules(&parse),
+                    names(following),
+                    "{open}\n{rendered}"
+                );
+                assert_eq!(module_attributes(&parse), owned(following), "{open}");
+                rendered
+            });
+            assert_eq!(
+                one,
+                format!("t.sv:5:1: error: expected a statement, found `{close}`\n")
+            );
+            assert_eq!(one, ten, "{open} {close}{label} {attributes}");
+        }
+    }
+}
+
+#[test]
+fn a_module_item_without_its_closer_preserves_following_descriptions() {
+    use Language::{SystemVerilog, Verilog2005};
+    for (language, item, closer) in [
+        (
+            SystemVerilog,
+            "function int f(input int n); f = n;",
+            "endfunction",
+        ),
+        (
+            Verilog2005,
+            "function integer f(input integer n); f = n;",
+            "endfunction",
+        ),
+        (SystemVerilog, "generate wire w;", "endgenerate"),
+        (SystemVerilog, "if (1) begin : g wire w;", "end"),
+        (SystemVerilog, "specify specparam t = 1;", "endspecify"),
+    ] {
+        for (kind, keyword, body) in [
+            (PACKAGE_DECL, "package", "; int y; endpackage"),
+            (PACKAGE_DECL, "package automatic", "; int y; endpackage"),
+            (PACKAGE_DECL, "package static", "; int y; endpackage"),
+            (
+                UDP_DECL,
+                "primitive",
+                "(q, a); output q; input a; table 0 : 0; 1 : 1; endtable endprimitive",
+            ),
+            (CONFIG_DECL, "config", "; design a; endconfig"),
+            (MODULE_DECL, "module", "; wire y; endmodule"),
+        ] {
+            if kind == PACKAGE_DECL && !language.is_systemverilog() {
+                continue;
+            }
+            let [one, ten] = [1, 10].map(|count| {
+                let following: Vec<_> = (1..=count)
+                    .map(|n| format!("{keyword} x{n}{body}"))
+                    .collect();
+                let parse = |end: &str| {
+                    let source = format!(
+                        "module a;\n{item}\n{end}\nendmodule\n{}\n",
+                        following.join("\n")
+                    );
+                    let parse = language.parse(&source);
+                    assert_eq!(parse.syntax().text(), source);
+                    let roots: Vec<_> = parse
+                        .syntax()
+                        .children()
+                        .skip(1)
+                        .filter(|node| node.kind() == kind)
+                        .map(|node| node.text().to_string())
+                        .collect();
+                    if kind == MODULE_DECL && end.is_empty() {
+                        // A module may nest another module. Recovery can
+                        // consume the first one while its body is open.
+                        assert!(roots.ends_with(&following[1..]), "{source}\n{roots:?}");
+                    } else {
+                        assert_eq!(roots, following, "{source}\n{}", parse.render("t.sv"));
+                    }
+                    parse
+                };
+                let whole = parse(closer);
+                assert!(whole.is_ok(), "{}", whole.render("t.sv"));
+                let broken = parse("");
+                assert!(!broken.is_ok(), "{item} without `{closer}`");
+                broken.diagnostics().len()
+            });
+            assert_eq!(
+                one, ten,
+                "{language:?}: missing `{closer}` before {keyword}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_program_declaration_is_a_module_item_but_not_a_generate_item() {
+    let program = "program p; int y; endprogram";
+    let parse = iapyx_syntax::parse_systemverilog(&format!("module m; {program} endmodule"));
+    assert!(parse.is_ok(), "{}", parse.render("t.sv"));
+    let module = parse.syntax().child_node(MODULE_DECL).unwrap();
+    let item = module.child_node(MODULE_ITEM).unwrap();
+    assert_eq!(item.child_node(PROGRAM_DECL).unwrap().text(), program);
+
+    let source = format!("module m; generate {program} endgenerate endmodule");
+    let parse = iapyx_syntax::parse_systemverilog(&source);
+    assert!(!parse.is_ok(), "{source}");
+    assert_eq!(parse.syntax().text(), source);
+}
+
+#[test]
+fn a_statement_list_without_its_closer_leaves_the_next_description_whole() {
+    // The list ends at the first token of the description, which is its
+    // keyword, an attribute instance or the `extern` of a program declared
+    // elsewhere (§A.1.2 of IEEE 1800), and what closes the list does not
+    // read it. Nor does a statement that stops short, whatever it lacks:
+    // its `;`, its body, an operand, an argument or its `(`.
+    for list in [
+        "f = n;",
+        "begin f = n;",
+        "fork f = n;",
+        "case (n) 1: f = n;",
+        "randcase 1: f = n;",
+        "randsequence (main) main : { f = n; };",
+        "f = n",
+        "f = n +",
+        "f = n ?",
+        "f = !",
+        "f = '{n",
+        "f = q[",
+        "if",
+        "if (n)",
+        "if (n) f = n; else",
+        "do",
+        "forever",
+        "return",
+        "assert (n ->",
+        "g(",
+        "g(n,",
+        "$display(\"a\",",
+        "randsequence (main) main : a |",
+    ] {
+        for description in [
+            "module x; endmodule",
+            "macromodule x; endmodule",
+            "package x; int y; endpackage",
+            "interface x; int y; endinterface",
+            "program x; int y; endprogram",
+            "config x; design a; endconfig",
+            "extern program x;",
+            "extern module x;",
+            "extern macromodule x;",
+            "extern interface x;",
+            "(* keep *) module x; endmodule",
+            "(* a, b = 1 *) (* keep *) package x; int y; endpackage",
+            "(* keep *) extern program x;",
+            "(* keep *) extern module x;",
+            "(* keep *) extern macromodule x;",
+            "(* keep *) extern interface x;",
+        ] {
+            // The function is an item of a class, or of the compilation
+            // unit (§3.12.1).
+            for open in ["class c;\n", ""] {
+                let body = format!("{open}function int f(input int n);\n    {list}");
+                let source = format!("{body}\n{description}\nclass good; endclass\n");
+                let parse = iapyx_syntax::parse_systemverilog(&source);
+                assert_eq!(
+                    trimmed_root_texts(&parse),
+                    [&body[..], description, "class good; endclass"],
+                    "{}",
+                    parse.render("t.sv")
+                );
+                assert_eq!(
+                    reported_positions(&parse, &source),
+                    [position(&source, description)],
+                    "{source}{}",
+                    parse.render("t.sv")
+                );
+                assert_eq!(parse.syntax().text(), source);
+            }
+        }
+    }
+
+    // A statement that is reported before the description is skipped only
+    // up to it: tokens no statement reads, a parenthesized left-hand side,
+    // a block in the place of a production, and declarators and members
+    // that lack their names.
+    for list in [
+        "f = n; wire",
+        "(f) = n",
+        "(f) = (n",
+        "randsequence (main) main : begin f = n;",
+        "int",
+        "int k,",
+        "struct { int a; int",
+    ] {
+        for description in [
+            "module x; endmodule",
+            "extern program x;",
+            "(* a, b = 1 *) (* keep *) module x; endmodule",
+        ] {
+            let body = format!("function int f(input int n);\n    {list}");
+            let source = format!("{body}\n{description}\nclass good; endclass\n");
+            let parse = iapyx_syntax::parse_systemverilog(&source);
+            assert_eq!(
+                trimmed_root_texts(&parse),
+                [&body[..], description, "class good; endclass"],
+                "{}",
+                parse.render("t.sv")
+            );
+            assert_eq!(parse.syntax().text(), source);
+        }
+    }
+
+    // At the end of the file a `fork` lacks its `join`, as any list lacks
+    // its closer.
+    let parse = iapyx_syntax::parse_systemverilog("module m; initial fork x = 1;");
+    assert_eq!(
+        parse.render("t.sv"),
+        "t.sv:1:30: error: expected `join`, found the end of the file\n"
+    );
+}
+
+#[test]
+fn root_recovery_preserves_an_extern_header() {
+    let source = "@\n(* keep *) extern module x;\nmodule good; endmodule";
+    let parsed = iapyx_syntax::parse_systemverilog(source);
+    assert_eq!(reported_positions(&parsed, source), [position(source, "@")]);
+    assert_eq!(
+        trimmed_root_texts(&parsed),
+        ["@", "(* keep *) extern module x;", "module good; endmodule"]
+    );
+}
+
+#[test]
+fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
+    // A body that lacks its closer ends at a description that is no item
+    // of it, which keeps the attributes before it: one diagnostic, at the
+    // description.
+    const MODULE: &str = "(* keep *) module x; endmodule";
+    const MACROMODULE: &str = "macromodule x; endmodule";
+    const PRIMITIVE: &str =
+        "primitive x(q, a); output q; input a; table 0 : 0; 1 : 1; endtable endprimitive";
+    const CONFIG: &str = "config x; design a; endconfig";
+    const PACKAGE: &str = "package x; int y; endpackage";
+    const PACKAGE_AUTOMATIC: &str = "package automatic x; int y; endpackage";
+    const PACKAGE_STATIC: &str = "package static x; int y; endpackage";
+    const INTERFACE: &str = "interface x; int y; endinterface";
+    const PROGRAM: &str = "program automatic x; int y; endprogram";
+    const EXTERN_PROGRAM: &str = "extern program x;";
+    let nested_nowhere = [
+        MODULE,
+        MACROMODULE,
+        PRIMITIVE,
+        CONFIG,
+        PACKAGE,
+        PACKAGE_AUTOMATIC,
+        PACKAGE_STATIC,
+        "extern module x;",
+        "(* keep *) extern macromodule x;",
+    ];
+    let every = [
+        &nested_nowhere[..],
+        &[INTERFACE, PROGRAM, EXTERN_PROGRAM, "extern interface x;"],
+    ]
+    .concat();
+    for (open, close, outside) in [
+        (
+            "module m;",
+            "endmodule",
+            &[
+                PRIMITIVE,
+                CONFIG,
+                PACKAGE,
+                "(* keep *) package x; endpackage",
+            ][..],
+        ),
+        ("class c;", "endclass", &every[..]),
+        ("package p;", "endpackage", &every[..]),
+        ("program p;", "endprogram", &every[..]),
+        // An interface holds interfaces and programs (§A.1.6).
+        ("interface i;", "endinterface", &nested_nowhere[..]),
+    ] {
+        for description in outside {
+            let source = format!("{open} int z;\n{description}\nclass good; endclass\n");
+            let parse = iapyx_syntax::parse_systemverilog(&source);
+            let keyword = description
+                .trim_start_matches("(* keep *) ")
+                .split(' ')
+                .next()
+                .unwrap();
+            let found = if description.starts_with("(*") {
+                "("
+            } else {
+                keyword
+            };
+            assert_eq!(
+                parse.render("t.sv"),
+                format!("t.sv:2:1: error: expected `{close}`, found `{found}`\n"),
+                "{source}"
+            );
+            assert_eq!(
+                root_texts(&parse),
+                [
+                    &format!("{open} int z;")[..],
+                    description,
+                    "class good; endclass"
+                ]
+            );
+            assert_eq!(parse.syntax().text(), source);
+        }
+    }
+
+    // What a body may hold does not end it.
+    for source in [
+        "class c; interface class ic; endclass int z; endclass",
+        "class c; (* keep *) interface class ic; endclass int z; endclass",
+        "class c; extern function void f(); extern task t(); int z; endclass",
+        "package p; interface class ic; endclass int z; endpackage",
+        "program p; interface class ic; endclass int z; endprogram",
+        "interface i; interface class ic; endclass int z; endinterface",
+        "interface i; program p; endprogram int z; endinterface",
+        "interface i; program automatic p; endprogram int z; endinterface",
+    ] {
+        let parse = iapyx_syntax::parse_systemverilog(source);
+        assert!(parse.is_ok(), "{}", parse.render("t.sv"));
+        assert_eq!(root_texts(&parse), [source]);
+    }
+
+    // Nor does a keyword that names no description: it is reported, and
+    // the items after it are read.
+    let parse = iapyx_syntax::parse_systemverilog("class c; module int z; endclass");
+    assert_eq!(
+        parse.render("t.sv"),
+        "t.sv:1:10: error: expected a module item, found `module`\n"
+    );
+    assert_eq!(root_texts(&parse).len(), 1);
+
+    // An attribute instance that lacks its `*)` does not reach into the
+    // next one, whose description ends the body.
+    let source = "class c; (* a ; (* keep *) module x; endmodule";
+    let parse = iapyx_syntax::parse_systemverilog(source);
+    assert_eq!(
+        root_texts(&parse),
+        ["class c; (* a ;", "(* keep *) module x; endmodule"],
+        "{}",
+        parse.render("t.sv")
+    );
+
+    // An anonymous program is an item of a package (§A.1.11). It is not
+    // read yet, and the package goes on after it.
+    let parse = iapyx_syntax::parse_systemverilog(
+        "package p; program; class c; endclass endprogram int z; endpackage",
+    );
+    assert_eq!(
+        parse.render("t.sv"),
+        "t.sv:1:19: error: expected a module name\n"
+    );
+    assert_eq!(root_texts(&parse).len(), 1);
+}
+
+#[test]
+fn a_package_declaration_reads_a_lifetime_before_its_name() {
+    // `package_declaration` of IEEE 1800-2017 reads `package [ lifetime ]
+    // package_identifier ;`, with `lifetime ::= static | automatic`
+    // (§A.2.1.3). Icarus Verilog 13.0 (`-g2012`) and Verilator 5.054 accept
+    // both forms. The keyword is a token of the declaration itself, before
+    // its name, as a class's is.
+    for (lifetime, kind) in [("automatic", KW_automatic), ("static", KW_static)] {
+        for (attributes, label) in [("", ""), ("(* keep *) ", ""), ("", " : p")] {
+            let source = format!("{attributes}package {lifetime} p; int y; endpackage{label}");
+            let parse = iapyx_syntax::parse_systemverilog(&source);
+            assert!(parse.is_ok(), "{}", parse.render("t.sv"));
+            assert_eq!(parse.syntax().text(), source);
+            assert_eq!(root_texts(&parse), [source.as_str()], "{source}");
+            let package = parse.syntax().child_node(PACKAGE_DECL).unwrap();
+            let shape: Vec<_> = package
+                .children_with_tokens()
+                .filter(|element| !element.kind().is_trivia())
+                .map(|element| element.kind())
+                .collect();
+            let attribute: &[SyntaxKind] = if attributes.is_empty() {
+                &[]
+            } else {
+                &[ATTRIBUTE]
+            };
+            let end_label: &[SyntaxKind] = if label.is_empty() {
+                &[]
+            } else {
+                &[COLON, NAME]
+            };
+            let expected: Vec<SyntaxKind> = attribute
+                .iter()
+                .copied()
+                .chain([KW_package, kind, NAME, SEMI, MODULE_ITEM, KW_endpackage])
+                .chain(end_label.iter().copied())
+                .collect();
+            assert_eq!(shape, expected, "{source}\n{}", dump(&parse.syntax()));
+            let package = ast::PackageDecl::cast(package).unwrap();
+            assert_eq!(package.name(), Some("p"), "{source}");
+            let items: Vec<_> = package
+                .items()
+                .map(|item| item.syntax().text().to_string())
+                .collect();
+            assert_eq!(items, ["int y;"], "{source}");
+        }
+    }
+}
+
 #[test]
 fn a_stuck_item_is_reported_once_with_or_without_white_space_before_it() {
     // Each pair differs only in the white space before the offending
@@ -2583,10 +3080,12 @@ fn trivia_does_not_repeat_a_stuck_constraint_diagnostic() {
 
 #[test]
 fn body_item_recovery_reports_the_token_once_with_or_without_attributes() {
+    // Without a name, `package` and `primitive` do not start descriptions.
+    // The module's item loop still retries them after reading the attribute.
     for (language, attributed, token) in [
         (
             Language::SystemVerilog,
-            "module a;\n(* keep *) package p; endpackage\nendmodule",
+            "module a;\n(* keep *) package ; endpackage\nendmodule",
             "package",
         ),
         (
@@ -2601,7 +3100,7 @@ fn body_item_recovery_reports_the_token_once_with_or_without_attributes() {
         ),
         (
             Language::Verilog2005,
-            "module a;\n(* keep *) primitive p; endprimitive\nendmodule",
+            "module a;\n(* keep *) primitive ; endprimitive\nendmodule",
             "primitive",
         ),
     ] {
@@ -2641,6 +3140,28 @@ fn body_item_recovery_preserves_the_missing_semicolon_diagnostic() {
             TextRange::at(source.find("endgenerate").unwrap(), "endgenerate".len())
         );
         assert_eq!(parsed.syntax().text(), source);
+    }
+}
+
+#[test]
+fn a_modport_without_its_port_list_is_reported_once() {
+    for (open, close) in [
+        ("module a;", "endmodule"),
+        ("package p;", "endpackage"),
+        ("interface i;", "endinterface"),
+    ] {
+        // The white space before the `;` is not the token reported.
+        for declaration in ["modport m;", "(* keep *) modport m;", "modport m ;"] {
+            let source = format!("{open}\n{declaration}\n{close}");
+            let parsed = Language::SystemVerilog.parse(&source);
+            let [diagnostic] = parsed.diagnostics() else {
+                panic!("{source}\n{}", parsed.render("t.sv"));
+            };
+            assert_eq!(diagnostic.message, "expected `(`, found `;`", "{source}");
+            let semicolon = open.len() + "\n".len() + declaration.len() - ";".len();
+            assert_eq!(diagnostic.range, TextRange::at(semicolon, 1), "{source}");
+            assert_eq!(parsed.syntax().text(), source);
+        }
     }
 }
 
@@ -3176,6 +3697,104 @@ fn an_attribute_instance_before_an_operand_is_reported_and_the_operand_kept() {
     }
 }
 
+/// An attribute instance before a declaration at the start of a task, a
+/// function or a named block belongs to that declaration: the body port
+/// takes one (IEEE 1364-2005 A.2.6 `tf_input_declaration`, A.2.7
+/// `tf_output_declaration` and `tf_inout_declaration`), and so does each
+/// `block_item_declaration` (A.2.8). Icarus Verilog 13.0 (`-g2005`,
+/// `-g2012`) reports a syntax error at each instance below and Verilator
+/// 5.054 reads each, so the grammar decides. The instance is kept inside
+/// the `BLOCK_ITEM` of its declaration, and one before the first statement
+/// of a body stays with the statement (A.6.4).
+#[test]
+fn an_attribute_instance_before_a_declaration_of_a_body_belongs_to_the_declaration() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  function [15:0] f;\n",
+        "    (* keep *) input [7:0] a;\n",
+        "    (* keep *) (* full_case *) reg [7:0] x;\n",
+        "    (* note *) x = a;\n",
+        "    f = x;\n",
+        "  endfunction\n",
+        "  task t;\n",
+        "    (* keep *) input [7:0] a;\n",
+        "    (* keep *) output [7:0] y;\n",
+        "    (* keep *) integer i;\n",
+        "    begin : b\n",
+        "      (* keep *) reg [7:0] x;\n",
+        "      (* keep *) event e;\n",
+        "      (* keep *) parameter P = 1;\n",
+        "      (* keep *) localparam L = 2;\n",
+        "      (* note *) x = a;\n",
+        "    end\n",
+        "    y = x;\n",
+        "  endtask\n",
+        "endmodule\n",
+    ));
+    // For each item at the start of a body, the nodes it is made of: the
+    // attribute instances, then its declaration.
+    let opening = |items: Vec<SyntaxNode>| -> Vec<Vec<String>> {
+        items
+            .iter()
+            .map(|item| {
+                item.children()
+                    .map(|child| child.text().to_owned())
+                    .collect()
+            })
+            .collect()
+    };
+    let function =
+        ast::FunctionDecl::cast(parsed.syntax().descendant(FUNCTION_DECL).unwrap()).unwrap();
+    assert_eq!(
+        opening(function.items().collect()),
+        [
+            vec!["(* keep *)", "input [7:0] a"],
+            vec!["(* keep *)", "(* full_case *)", "reg [7:0] x;"],
+        ]
+    );
+    let statements: Vec<Stmt> = function.statements().collect();
+    let texts: Vec<&str> = statements.iter().map(|stmt| stmt.text()).collect();
+    assert_eq!(texts, ["(* note *) x = a;", "f = x;"]);
+    assert_eq!(
+        statements[0].syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* note *)"
+    );
+    assert!(statements[1].syntax().child_node(ATTRIBUTE).is_none());
+
+    let task = ast::TaskDecl::cast(parsed.syntax().descendant(TASK_DECL).unwrap()).unwrap();
+    assert_eq!(
+        opening(task.items().collect()),
+        [
+            vec!["(* keep *)", "input [7:0] a"],
+            vec!["(* keep *)", "output [7:0] y"],
+            vec!["(* keep *)", "integer i;"],
+        ]
+    );
+    let statements: Vec<Stmt> = task.statements().collect();
+    assert_eq!(statements.len(), 2);
+    assert_eq!(statements[1].text(), "y = x;");
+    let StmtKind::Seq(block) = statements[0].kind() else {
+        panic!("the body is a named block, {}", statements[0].text())
+    };
+    assert_eq!(block.name(), Some("b"));
+    assert_eq!(
+        opening(block.items().collect()),
+        [
+            vec!["(* keep *)", "reg [7:0] x;"],
+            vec!["(* keep *)", "event e;"],
+            vec!["(* keep *)", "parameter P = 1;"],
+            vec!["(* keep *)", "localparam L = 2;"],
+        ]
+    );
+    let statements: Vec<Stmt> = block.statements().collect();
+    assert_eq!(statements.len(), 1);
+    assert_eq!(statements[0].text(), "(* note *) x = a;");
+    assert_eq!(
+        statements[0].syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* note *)"
+    );
+}
+
 #[test]
 fn a_backslash_ending_a_string_at_the_end_of_the_file_round_trips() {
     for source in [
@@ -3685,6 +4304,279 @@ fn a_typed_declaration_with_an_unpacked_range_is_still_a_declaration() {
     }
 }
 
+/// The arguments of a system timing check by position (A.7.5.1): a null one
+/// is there without a node, the one after a last comma too, and an event
+/// gives its edge, its signal and its condition apart. An argument after the
+/// events may be a `min:typ:max`, which A.7.5.2 gives a condition, an offset
+/// and the remain-active flag; the limits read it too, as Icarus Verilog 13.0
+/// and Verilator 5.054 do.
+#[test]
+fn the_arguments_of_a_timing_check_are_read_by_position() {
+    let source = concat!(
+        "module m(input d, clk, en); reg n; wire dc, dd;\n",
+        "  specify\n",
+        "    $setuphold(posedge clk &&& en, edge [01, x1] d, 0:0:0, 1:2:3, n, , en ? 1 : 0, dc, dd);\n",
+        "    $nochange(negedge clk, d, -1:0:1, (1:2:3), );\n",
+        "    $width(posedge clk, 1 /* , */ , /* none */ );\n",
+        "    $setup();\n",
+        "  endspecify\n",
+        "endmodule\n",
+    );
+    let parsed = ok(source);
+    assert_eq!(parsed.syntax().text(), source);
+    let checks: Vec<ast::TimingCheck> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::TimingCheck::cast)
+        .collect();
+    let values = |check: &ast::TimingCheck| -> Vec<Option<String>> {
+        check
+            .args()
+            .expect("a closed list")
+            .iter()
+            .map(|arg| Some(arg.as_ref()?.value()?.text().to_owned()))
+            .collect()
+    };
+    let some = |text: &str| Some(text.to_owned());
+    assert_eq!(checks[0].name(), Some("$setuphold"));
+    assert_eq!(
+        values(&checks[0]),
+        [
+            some("clk"),
+            some("d"),
+            some("0:0:0"),
+            some("1:2:3"),
+            some("n"),
+            None,
+            some("en ? 1 : 0"),
+            some("dc"),
+            some("dd"),
+        ]
+    );
+    let events = checks[0].args().unwrap();
+    let (reference, data) = (events[0].as_ref().unwrap(), events[1].as_ref().unwrap());
+    assert_eq!(reference.edge(), Some("posedge"));
+    assert_eq!(reference.condition().unwrap().text(), "en");
+    assert!(reference.edge_specifier().is_none());
+    assert_eq!((data.edge(), data.condition()), (None, None));
+    assert_eq!(data.edge_specifier().unwrap().descriptors().count(), 2);
+    assert_eq!(
+        values(&checks[1]),
+        [
+            some("clk"),
+            some("d"),
+            some("-1:0:1"),
+            some("(1:2:3)"),
+            None
+        ]
+    );
+    assert_eq!(values(&checks[2]), [some("clk"), some("1"), None]);
+    assert!(values(&checks[3]).is_empty());
+
+    // A list without its end is the parser's to report, and has no arguments.
+    let broken = parse("module m; specify $setup(d, posedge clk; endspecify endmodule");
+    assert!(!broken.is_ok());
+    let check = broken
+        .syntax()
+        .descendants()
+        .find_map(ast::TimingCheck::cast)
+        .expect("a timing check");
+    assert!(check.args().is_none());
+}
+
+/// The threshold of `$width` and the event-based flag of `$timeskew` and
+/// `$fullskew` are each a `constant_expression` (A.7.5.2), so a `min:typ:max`
+/// there takes parentheses; the remain-active flag takes one without them. A
+/// bare one is one error at its first `:`, and the check after it is read.
+#[test]
+fn a_threshold_and_an_event_based_flag_take_a_triple_in_parentheses_alone() {
+    let program = |check: &str| {
+        format!(
+            "module m(input d, clk);\n  specify\n    {check};\n    $hold(posedge clk, d, 1);\n  \
+             endspecify\nendmodule\n"
+        )
+    };
+    for (check, place, value) in [
+        ("$width(posedge clk, 1, (0:1:1))", 2, "(0:1:1)"),
+        ("$width(posedge clk, 1:2:3, 1 ? 0 : 1)", 2, "1 ? 0 : 1"),
+        ("$timeskew(posedge clk, d, 1, , (0:1:1), 1)", 4, "(0:1:1)"),
+        ("$timeskew(posedge clk, d, 1, , 1, 0:1:1)", 5, "0:1:1"),
+        (
+            "$fullskew(posedge clk, d, 1, 1, , (0:1:1), 1)",
+            5,
+            "(0:1:1)",
+        ),
+        ("$fullskew(posedge clk, d, 1, 1, , 1, 0:1:1)", 6, "0:1:1"),
+    ] {
+        let parsed = ok(&program(check));
+        let found = parsed
+            .syntax()
+            .descendants()
+            .find_map(ast::TimingCheck::cast)
+            .expect("a timing check");
+        let args = found.args().expect("a closed list");
+        let written = args[place].as_ref().expect("an argument").value();
+        assert_eq!(written.expect("a value").text(), value, "{check}");
+    }
+    for (check, what) in [
+        (
+            "$width(posedge clk, 1, 0@:1:1)",
+            "the threshold of `$width`",
+        ),
+        (
+            "$timeskew(posedge clk, d, 1, , 0@:1:1, 1)",
+            "the event-based flag of `$timeskew`",
+        ),
+        (
+            "$fullskew(posedge clk, d, 1, 1, , 0@:1:1, 1)",
+            "the event-based flag of `$fullskew`",
+        ),
+    ] {
+        let source = program(&check.replace('@', ""));
+        let parsed = parse(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        let [error] = parsed.diagnostics() else {
+            panic!("{check}: {:?}", parsed.diagnostics())
+        };
+        let at = source.find("$").unwrap() + check.find('@').unwrap();
+        assert_eq!(error.range.start.as_usize(), at, "{check}");
+        assert_eq!(
+            error.message,
+            format!("{what} is one expression: a `min:typ:max` there takes parentheses, `(1:2:3)`")
+        );
+        let checks = parsed
+            .syntax()
+            .descendants()
+            .filter_map(ast::TimingCheck::cast);
+        assert_eq!(checks.count(), 2, "{check}");
+    }
+}
+
+/// The notifier of a timing check is a `variable_identifier` and a delayed
+/// signal a `terminal_identifier` (A.7.5.2), so neither takes a
+/// `min:typ:max`: a bare one is one error at its first `:` in either
+/// language, and the check after it is read.
+#[test]
+fn a_notifier_and_a_delayed_signal_of_a_timing_check_take_no_triple() {
+    let notifier = |check: &str| {
+        format!("the notifier of `{check}` is the name of a variable and takes no `min:typ:max`")
+    };
+    let delayed = |check: &str| {
+        format!("a delayed signal of `{check}` is the name of a signal and takes no `min:typ:max`")
+    };
+    for (check, message) in [
+        ("$setup(d, posedge clk, 1, n@:2:3)", notifier("$setup")),
+        ("$hold(posedge clk, d, 1, n@:2:3)", notifier("$hold")),
+        (
+            "$setuphold(posedge clk, d, 1, 1, n@:2:3)",
+            notifier("$setuphold"),
+        ),
+        (
+            "$recovery(posedge clk, d, 1, n@:2:3)",
+            notifier("$recovery"),
+        ),
+        ("$removal(posedge clk, d, 1, n@:2:3)", notifier("$removal")),
+        ("$recrem(posedge clk, d, 1, 1, n@:2:3)", notifier("$recrem")),
+        ("$skew(posedge clk, d, 1, n@:2:3)", notifier("$skew")),
+        (
+            "$timeskew(posedge clk, d, 1, n@:2:3, 1, 0)",
+            notifier("$timeskew"),
+        ),
+        (
+            "$fullskew(posedge clk, d, 1, 1, n@:2:3)",
+            notifier("$fullskew"),
+        ),
+        ("$period(posedge clk, 1, n@:2:3)", notifier("$period")),
+        ("$width(posedge clk, 1, 0, n@:2:3)", notifier("$width")),
+        (
+            "$nochange(posedge clk, d, 0, 0, n@:2:3)",
+            notifier("$nochange"),
+        ),
+        (
+            "$setuphold(posedge clk, d, 1, 1, , , , w@:2:3, w)",
+            delayed("$setuphold"),
+        ),
+        (
+            "$setuphold(posedge clk, d, 1, 1, , , , w, w@:2:3)",
+            delayed("$setuphold"),
+        ),
+        (
+            "$recrem(posedge clk, d, 1, 1, , , , w@:2:3, w)",
+            delayed("$recrem"),
+        ),
+        (
+            "$recrem(posedge clk, d, 1, 1, , , , w, w@:2:3)",
+            delayed("$recrem"),
+        ),
+        (
+            "$setup(d, posedge clk, 1, n, 1@:2:3)",
+            "argument 5 of `$setup` takes no `min:typ:max`".to_owned(),
+        ),
+    ] {
+        let source = format!(
+            "module m(input d, clk);\n  specify\n    {};\n    $hold(posedge clk, d, 1);\n  \
+             endspecify\nendmodule\n",
+            check.replace('@', "")
+        );
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            let parsed = language.parse(&source);
+            assert_eq!(parsed.syntax().text(), source);
+            let [error] = parsed.diagnostics() else {
+                panic!("{check}: {:?}", parsed.diagnostics())
+            };
+            let at = source.find('$').unwrap() + check.find('@').unwrap();
+            assert_eq!(error.range.start.as_usize(), at, "{check}");
+            assert_eq!(error.message, message);
+            let checks: Vec<_> = parsed
+                .syntax()
+                .descendants()
+                .filter_map(ast::TimingCheck::cast)
+                .collect();
+            assert_eq!(checks.len(), 2, "{check}");
+            assert_eq!(checks[1].name(), Some("$hold"));
+            assert!(checks[1].is_terminated(), "{check}");
+        }
+    }
+    // A limit, an offset, a condition and a remain-active flag take one.
+    for check in [
+        "$setup(d, posedge clk, 1:2:3, n)",
+        "$nochange(posedge clk, d, 0:1:2, 0:1:2, n)",
+        "$recrem(posedge clk, d, 1:2:3, 1:2:3, n, 0:1:1, 0:1:1, w, w)",
+        "$fullskew(posedge clk, d, 1:2:3, 1:2:3, n, 1, 0:1:1)",
+    ] {
+        ok(&format!(
+            "module m(input d, clk);\n  specify {check}; endspecify\nendmodule\n"
+        ));
+    }
+}
+
+/// A timing check has the delimiters of its own: a parenthesis of an
+/// expression at either end of its arguments does not stand for one of the
+/// list, and the `;` is the one after it.
+#[test]
+fn a_timing_check_is_closed_by_its_own_delimiters() {
+    for (check, args, terminated) in [
+        ("$setup((d), posedge clk, (1));", true, true),
+        ("$setup(d, posedge clk, (1);", false, true),
+        ("$setup d, posedge clk, (1));", false, true),
+        ("$setup(d, posedge clk, 1)", true, false),
+    ] {
+        let parsed = parse(&format!(
+            "module m; specify {check} $hold(posedge clk, d, 1); endspecify endmodule"
+        ));
+        assert_eq!(parsed.is_ok(), args && terminated, "{check}");
+        let checks: Vec<ast::TimingCheck> = parsed
+            .syntax()
+            .descendants()
+            .filter_map(ast::TimingCheck::cast)
+            .collect();
+        assert_eq!(checks.len(), 2, "{check}");
+        assert_eq!(checks[0].args().is_some(), args, "{check}");
+        assert_eq!(checks[0].is_terminated(), terminated, "{check}");
+        assert!(checks[1].args().is_some() && checks[1].is_terminated());
+    }
+}
+
 #[test]
 fn pulse_style_and_show_cancelled_declarations_are_specify_items() {
     let source = "module m (input a, output b, output [1:0] c);\n  specify\n    \
@@ -3710,6 +4602,36 @@ fn pulse_style_and_show_cancelled_declarations_are_specify_items() {
         "{kinds:?}"
     );
     assert!(matches!(kinds[4], ast::SpecifyKind::Path(_)), "{kinds:?}");
+    let written: Vec<(String, Vec<(String, bool)>)> = kinds[..4]
+        .iter()
+        .filter_map(|kind| match kind {
+            ast::SpecifyKind::Pulse(decl) => Some((
+                decl.keyword()?.to_owned(),
+                decl.outputs()
+                    .filter_map(|output| {
+                        Some((output.name()?.to_owned(), output.select().is_some()))
+                    })
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let list = |keyword: &str, outputs: &[(&str, bool)]| {
+        let outputs = outputs
+            .iter()
+            .map(|(name, select)| ((*name).to_owned(), *select))
+            .collect::<Vec<_>>();
+        (keyword.to_owned(), outputs)
+    };
+    assert_eq!(
+        written,
+        [
+            list("pulsestyle_onevent", &[("b", false)]),
+            list("pulsestyle_ondetect", &[("b", false), ("c", true)]),
+            list("showcancelled", &[("b", false)]),
+            list("noshowcancelled", &[("b", false), ("c", false)]),
+        ]
+    );
 }
 
 #[test]
@@ -3998,6 +4920,56 @@ fn a_pathpulse_specparam_takes_a_reject_limit_and_an_error_limit() {
     ] {
         assert!(!iapyx_syntax::parse(source).is_ok(), "{source}");
     }
+}
+
+/// Parentheses at the start of the value of a `PATHPULSE$` specparam hold
+/// its limits when they are the whole of it (IEEE 1800-2017 A.2.4), and are
+/// an operand of the one limit when an operator follows them. Icarus Verilog
+/// 13.0 reads `(3 + 1) * 2` under `-gspecify`.
+#[test]
+fn parentheses_that_start_a_pathpulse_value_may_be_an_operand_of_it() {
+    let assigned = |value: &str| {
+        let source = format!(
+            "module m; specify specparam PATHPULSE$ = {value}, s = 1; endspecify endmodule"
+        );
+        let parse = ok(&source);
+        assert_eq!(parse.syntax().text(), source);
+        let decl = parse
+            .syntax()
+            .descendants()
+            .find_map(ast::SpecparamDecl::cast)
+            .unwrap();
+        assert_eq!(decl.assignments().count(), 2, "{source}");
+        decl.assignments().next().unwrap()
+    };
+    for value in [
+        "(3 + 1) * 2",
+        "(1:2:3) + 1",
+        "(1) ? 2 : 3",
+        "(1):(2):(3)",
+        "({1'b1, 1'b0}) + 1",
+        "(f(1, 2)) - 1",
+    ] {
+        let assign = assigned(value);
+        assert_eq!(assign.pulse_control(), None, "{value}");
+        assert_eq!(assign.value().unwrap().text(), value);
+    }
+    for (value, reject, error) in [
+        ("(3 + 1)", "3 + 1", None),
+        ("({1'b1, 1'b0})", "{1'b1, 1'b0}", None),
+        ("((3 + 1) * 2, 9)", "(3 + 1) * 2", Some("9")),
+        ("(1, (3 + 1) * 2)", "1", Some("(3 + 1) * 2")),
+    ] {
+        let limits = assigned(value).pulse_control().expect(value);
+        assert_eq!(limits.reject_limit().unwrap().text(), reject);
+        assert_eq!(
+            limits.error_limit().map(|limit| limit.text().to_string()),
+            error.map(str::to_owned),
+            "{value}"
+        );
+    }
+    let list = "module m; specify specparam PATHPULSE$ = (3, 4) + 7; endspecify endmodule";
+    assert!(!iapyx_syntax::parse(list).is_ok());
 }
 
 #[test]

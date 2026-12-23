@@ -194,7 +194,7 @@ the file still parses.
   a declaration; the token after the balanced ranges decides.
 - `pulsestyle_onevent`, `pulsestyle_ondetect`, `showcancelled` and
   `noshowcancelled` are specify items (A.7.1) over a list of output
-  terminals.
+  terminals, which `PulseDecl::keyword` and `PulseDecl::outputs` give.
 - The polarity operator of an edge-sensitive path is read as the single
   `+:` or `-:` token (A.7.4). The grammar spells it as two tokens, but
   `+:` and `-:` are tokens of the language (A.8.3), so maximal munch makes
@@ -211,14 +211,28 @@ the file still parses.
   spelling and without an edge as well, and so does this parser.
 - `specparam PATHPULSE$ = ( reject , error )` is a
   `pulse_control_specparam` (A.2.4): a `specparam` whose simple name
-  begins `PATHPULSE$` and whose value stands in parentheses takes one or
+  begins `PATHPULSE$` and whose whole value stands in parentheses takes one or
   two limits, `PulseControl::reject_limit` and `PulseControl::error_limit`;
-  `PATHPULSE$ = 1` is an ordinary specparam, as the grammar reads it. A
+  `PATHPULSE$ = 1` and `PATHPULSE$ = (3 + 1) * 2` are ordinary specparams, as
+  the grammar reads them. A
   limit is a `constant_mintypmax_expression`, and here the references
   disagree: Icarus Verilog 13.0 reports a syntax error for
   `PATHPULSE$ = (1:2:3, 4:5:6);` and Verilator 5.054 accepts it. This
   parser accepts it, as the standard does, and records the disagreement
   here.
+- An attribute instance before a declaration at the start of the body of
+  a task, a function or a named block belongs to the declaration: IEEE
+  1364-2005 gives the port of a body and of a function's header an
+  instance (A.2.6, A.2.7) and each block item declaration one (A.2.8),
+  and so does IEEE 1800-2017 (A.2.6, A.2.7, A.2.8). The instance is kept
+  inside the `BLOCK_ITEM` of its declaration, as one before a module item
+  is kept inside its `MODULE_ITEM`, and one before the first statement of
+  a body stays with the statement (IEEE 1364-2005 A.6.4; IEEE 1800-2017
+  A.6.3). The references disagree: Icarus Verilog 13.0 reports a syntax
+  error at the instance under `-g2005` and under `-g2012`, and Verilator
+  5.054 reads it as 1364-2005 and as 1800-2017. This parser reads it, as
+  the grammar does, and records the disagreement here and in
+  [`elaboration-coverage.md`](elaboration-coverage.md).
 - A block comment on a compiler-directive line ends the directive's
   arguments for `` `timescale ``, `` `include ``, `` `ifdef `` and the rest
   (§19.3.1). The comment is its own trivia token, so it may span lines, an

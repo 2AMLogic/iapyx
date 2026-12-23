@@ -34,30 +34,6 @@ impl<'s> Parser<'s> {
         self.description(PROGRAM_DECL, KW_endprogram);
     }
 
-    /// `extern program name [ ( ports ) ] ;` (§A.1.2, §24.3): the header
-    /// of a program declared elsewhere, ended by its semicolon. The
-    /// definition that follows is a node of its own.
-    pub(super) fn extern_program_decl(&mut self) {
-        let mark = self.start(PROGRAM_DECL);
-        self.attributes();
-        self.bump(); // extern
-        self.bump(); // program
-        let header = self.start(MODULE_HEADER);
-        self.attributes();
-        self.opt_lifetime();
-        self.name();
-        self.opt_import_decls();
-        if self.at(HASH) {
-            self.param_list_paren();
-        }
-        if self.at(LPAREN) {
-            self.port_list();
-        }
-        self.expect(SEMI);
-        self.complete(header);
-        self.complete(mark);
-    }
-
     // ---- classes -------------------------------------------------------------
 
     /// `class_declaration` (§A.1.2, §8.1): `[virtual] class [lifetime] name
@@ -95,7 +71,7 @@ impl<'s> Parser<'s> {
             self.class_type_list();
         }
         self.expect(SEMI);
-        while !self.at_any(&[KW_endclass, EOF]) {
+        while !self.at_any(&[KW_endclass, EOF]) && !self.at_description_outside(CLASS_DECL) {
             let before = self.raw();
             self.begin_item();
             let item = self.start(CLASS_ITEM);
@@ -451,7 +427,7 @@ impl<'s> Parser<'s> {
         if self.is_sv() && (self.at(EQUIV) || (implication && self.at(ARROW))) {
             self.open_before(start, BINARY_EXPR);
             self.bump();
-            self.attributes();
+            self.operand_attributes();
             self.boolean_expr();
             self.complete(start);
         }
@@ -639,13 +615,13 @@ impl<'s> Parser<'s> {
     /// Skips a block of statements, `begin ... end` or `fork ... join ...`
     /// and the blocks inside it, inside an `ERROR` node: up to the keyword
     /// that closes it and the name after that keyword, or up to the
-    /// `endsequence` that closes the statement.
+    /// `endsequence` that closes the statement or the next description.
     fn skip_statement_block(&mut self) {
         let mark = self.start(ERROR);
         self.bump(); // begin or fork
         let mut blocks = 1usize;
         let mut sequences = 0usize;
-        while blocks > 0 && !self.at(EOF) {
+        while blocks > 0 && !self.at(EOF) && !self.at_end_of_description() {
             match self.kind() {
                 KW_endsequence if sequences == 0 => break,
                 KW_endsequence => sequences -= 1,

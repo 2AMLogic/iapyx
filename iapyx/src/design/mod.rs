@@ -42,7 +42,11 @@ use crate::typing::scope::identifier_key;
 pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
 pub use expr::{BinaryOp, Callee, Const, Expr, ExprKind, Select, UnaryOp};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
-pub use specify::{DataSource, ModulePath, PathCondition, PathConnection, Polarity};
+pub use specify::{
+    DataSource, EdgeTransition, ModulePath, PathCondition, PathConnection, Polarity, PulseLimits,
+    PulseStyle, PulseStyleDeclaration, TimingCheck, TimingCheckArgument, TimingCheckEdge,
+    TimingCheckEvent, TimingCheckKind,
+};
 pub use stmt::{
     CaseArm, CaseKind, Delay, Edge, EventControl, Join, LoopVariable, ProcdAssignKind, Qualifier,
     Sensitivity, Stmt, StmtKind, TimingControl,
@@ -114,6 +118,14 @@ index_type!(
 index_type!(
     /// A module path of a specify block.
     PathId
+);
+index_type!(
+    /// A pulse style or a showcancelled declaration of a specify block.
+    PulseStyleId
+);
+index_type!(
+    /// A system timing check of a specify block.
+    TimingCheckId
 );
 
 /// What a definition is.
@@ -389,6 +401,14 @@ pub struct Instance {
     /// the order they are written (IEEE 1364-2005 clause 14; IEEE 1800
     /// clause 30).
     pub paths: Vec<PathId>,
+    /// The pulse style and showcancelled declarations of the specify blocks
+    /// of the instance, in the order they are written (IEEE 1364-2005
+    /// §14.6.4; IEEE 1800 §30.7.4).
+    pub pulse_styles: Vec<PulseStyleId>,
+    /// The system timing checks the specify blocks of the instance hold, in
+    /// the order they are written (IEEE 1364-2005 clause 15; IEEE 1800
+    /// clause 31).
+    pub timing_checks: Vec<TimingCheckId>,
     pub connections: Vec<Connection>,
     pub params: Vec<Override>,
     pub time_scale: Option<TimeScale>,
@@ -556,6 +576,8 @@ pub struct Design {
     processes: Vec<Process>,
     subroutines: Vec<Subroutine>,
     paths: Vec<ModulePath>,
+    pulse_styles: Vec<PulseStyleDeclaration>,
+    timing_checks: Vec<TimingCheck>,
     roots: Vec<InstanceId>,
     /// Where the constructs elaboration could not read were, so a tool
     /// can tell a design nothing is missing from.
@@ -592,6 +614,8 @@ impl Builder {
                 processes: Vec::new(),
                 subroutines: Vec::new(),
                 paths: Vec::new(),
+                pulse_styles: Vec::new(),
+                timing_checks: Vec::new(),
                 roots: Vec::new(),
                 unread: Vec::new(),
                 names: HashMap::new(),
@@ -700,6 +724,32 @@ impl Builder {
         let id = PathId::from(self.design.paths.len() as u32);
         self.design.instances[path.instance.index()].paths.push(id);
         self.design.paths.push(path);
+        id
+    }
+
+    /// Gives a module path the limits of the `PATHPULSE$` specparam it takes.
+    pub fn set_pulse_limits(&mut self, path: PathId, limits: PulseLimits) {
+        self.design.paths[path.index()].pulse_limits = Some(limits);
+    }
+
+    /// Gives an instance a pulse style or a showcancelled declaration of one
+    /// of its specify blocks.
+    pub fn add_pulse_style(&mut self, declaration: PulseStyleDeclaration) -> PulseStyleId {
+        let id = PulseStyleId::from(self.design.pulse_styles.len() as u32);
+        self.design.instances[declaration.instance.index()]
+            .pulse_styles
+            .push(id);
+        self.design.pulse_styles.push(declaration);
+        id
+    }
+
+    /// Gives an instance a system timing check of one of its specify blocks.
+    pub fn add_timing_check(&mut self, check: TimingCheck) -> TimingCheckId {
+        let id = TimingCheckId::from(self.design.timing_checks.len() as u32);
+        self.design.instances[check.instance.index()]
+            .timing_checks
+            .push(id);
+        self.design.timing_checks.push(check);
         id
     }
 
@@ -868,6 +918,16 @@ impl Design {
         &self.exprs[id.index()]
     }
 
+    /// Visit an expression and then each operand's subtree in written order.
+    pub(crate) fn walk_expr(&self, root: ExprId) -> impl Iterator<Item = &Expr> {
+        let mut pending = vec![root];
+        std::iter::from_fn(move || {
+            let expr = self.expr(pending.pop()?);
+            pending.extend(expr.operands().into_iter().rev());
+            Some(expr)
+        })
+    }
+
     pub fn stmts(&self) -> &[Stmt] {
         &self.stmts
     }
@@ -917,6 +977,35 @@ impl Design {
     /// order they are written.
     pub fn paths_of(&self, instance: InstanceId) -> impl Iterator<Item = PathId> + '_ {
         self.instance(instance).paths.iter().copied()
+    }
+
+    pub fn pulse_style(&self, id: PulseStyleId) -> &PulseStyleDeclaration {
+        &self.pulse_styles[id.index()]
+    }
+
+    /// The pulse style and showcancelled declarations of the specify blocks
+    /// of an instance, in the order they are written.
+    pub fn pulse_styles_of(&self, instance: InstanceId) -> impl Iterator<Item = PulseStyleId> + '_ {
+        self.instance(instance).pulse_styles.iter().copied()
+    }
+
+    /// The system timing checks of the design, in the order they were
+    /// declared, an instance at a time.
+    pub fn timing_checks(&self) -> &[TimingCheck] {
+        &self.timing_checks
+    }
+
+    pub fn timing_check(&self, id: TimingCheckId) -> &TimingCheck {
+        &self.timing_checks[id.index()]
+    }
+
+    /// The system timing checks the specify blocks of an instance hold, in
+    /// the order they are written.
+    pub fn timing_checks_of(
+        &self,
+        instance: InstanceId,
+    ) -> impl Iterator<Item = TimingCheckId> + '_ {
+        self.instance(instance).timing_checks.iter().copied()
     }
 
     /// The top-level instances, in the order the design lists their
@@ -1191,6 +1280,114 @@ impl Design {
         out
     }
 
+    /// The pulse limits of a module path as a `PATHPULSE$` specparam gives
+    /// them, `(2, 9)`, or `(3)` for one limit that is both. `None` when no
+    /// specparam gives the path any.
+    pub fn pulse_limits_text(&self, id: PathId) -> Option<String> {
+        let limits = self.path(id).pulse_limits?;
+        let mut written = vec![limits.reject];
+        if limits.error != limits.reject {
+            written.push(limits.error);
+        }
+        let mut out = String::from("(");
+        self.write_list(&mut out, &written, 0);
+        out.push(')');
+        Some(out)
+    }
+
+    /// The pulse style or showcancelled declaration as Verilog writes it,
+    /// without its `;`: `pulsestyle_ondetect q, bus[3:0]`.
+    pub fn pulse_style_text(&self, id: PulseStyleId) -> String {
+        let declaration = self.pulse_style(id);
+        let mut out = format!("{} ", declaration.style.keyword());
+        self.write_list(&mut out, &declaration.outputs, 1);
+        out
+    }
+
+    /// The system timing check as Verilog writes it, without its `;`:
+    /// `$setup(d, posedge clk &&& en, 1, notifier)`. A null argument before
+    /// one that is given is written as nothing between its commas, and the
+    /// null arguments at the end are left out. A `min:typ:max` is written
+    /// without parentheses as a limit or an offset, and in parentheses
+    /// anywhere else: a threshold and an event-based flag take it in them
+    /// alone (IEEE 1800 A.7.5.2).
+    pub fn timing_check_text(&self, id: TimingCheckId) -> String {
+        use TimingCheckArgument as Argument;
+        let check = self.timing_check(id);
+        let mut limits = check.limits.iter().copied();
+        let mut arguments: Vec<String> = Vec::new();
+        for argument in check.kind.arguments() {
+            let value = match argument {
+                Argument::Reference => {
+                    arguments.push(self.timing_check_event_text(&check.reference));
+                    continue;
+                }
+                Argument::Data => {
+                    let event = check.data.as_ref();
+                    arguments.push(
+                        event.map_or_else(String::new, |event| self.timing_check_event_text(event)),
+                    );
+                    continue;
+                }
+                Argument::Notifier => {
+                    let name = check.notifier.map(|notifier| {
+                        let mut name = String::new();
+                        Self::write_identifier(&mut name, &self.object(notifier).name);
+                        name
+                    });
+                    arguments.push(name.unwrap_or_default());
+                    continue;
+                }
+                Argument::Limit | Argument::SignedLimit | Argument::Offset => limits.next(),
+                Argument::Threshold => check.threshold,
+                Argument::TimestampCondition => check.timestamp_condition,
+                Argument::TimecheckCondition => check.timecheck_condition,
+                Argument::DelayedReference => check.delayed_reference,
+                Argument::DelayedData => check.delayed_data,
+                Argument::EventBasedFlag => check.event_based,
+                Argument::RemainActiveFlag => check.remain_active,
+            };
+            let required = match argument {
+                Argument::Limit | Argument::SignedLimit | Argument::Offset => 0,
+                _ => 1,
+            };
+            let mut text = String::new();
+            if let Some(value) = value {
+                self.write_expr(&mut text, value, required);
+            }
+            arguments.push(text);
+        }
+        let given = arguments
+            .iter()
+            .rposition(|argument| !argument.is_empty())
+            .map_or(0, |last| last + 1);
+        format!("{}({})", check.kind.name(), arguments[..given].join(", "))
+    }
+
+    fn timing_check_event_text(&self, event: &TimingCheckEvent) -> String {
+        let mut out = String::new();
+        match &event.edge {
+            None => {}
+            Some(TimingCheckEdge::Edge(edge)) => {
+                out.push_str(edge.keyword());
+                out.push(' ');
+            }
+            Some(TimingCheckEdge::Transitions(transitions)) => {
+                let listed: Vec<String> = transitions
+                    .iter()
+                    .map(|transition| format!("{}{}", transition.from, transition.to))
+                    .collect();
+                out.push_str(&format!("edge [{}] ", listed.join(", ")));
+            }
+        }
+        self.write_expr(&mut out, event.signal, 1);
+        if let Some(condition) = event.condition {
+            out.push_str(" &&& ");
+            self.write_expr(&mut out, condition, 1);
+        }
+        out
+    }
+
     fn write_identifier(out: &mut String, name: &str) {
         out.push_str(name);
         // An escaped identifier ends at white space (IEEE 1364-2005 §2.7.1).
@@ -1258,13 +1455,25 @@ impl Design {
                 }
                 out.push_str(&text);
             }
-            ExprKind::Binary { op, lhs, rhs } => {
+            ExprKind::Binary { .. } => {
                 let level = self.precedence(id);
-                self.write_expr(out, *lhs, level);
-                out.push(' ');
-                out.push_str(op.symbol());
-                out.push(' ');
-                self.write_expr(out, *rhs, level + 1);
+                let mut left = id;
+                let mut rest = Vec::new();
+                // A left operand at the same precedence needs no parentheses.
+                while let ExprKind::Binary { op, lhs, rhs } = self.expr(left).kind {
+                    rest.push((op, rhs));
+                    left = lhs;
+                    if self.precedence(left) != level {
+                        break;
+                    }
+                }
+                self.write_expr(out, left, level);
+                for (op, rhs) in rest.into_iter().rev() {
+                    out.push(' ');
+                    out.push_str(op.symbol());
+                    out.push(' ');
+                    self.write_expr(out, rhs, level + 1);
+                }
             }
             ExprKind::Conditional {
                 cond,
@@ -1321,9 +1530,14 @@ impl Design {
                 Callee::System(name) => {
                     out.push('$');
                     out.push_str(name);
-                    out.push('(');
-                    self.write_list(out, args, 1);
-                    out.push(')');
+                    // Verilog-2005 has no empty list of arguments for a system
+                    // function (IEEE 1364-2005 A.8.2), and IEEE 1800 lets the
+                    // parentheses be left out.
+                    if !args.is_empty() {
+                        out.push('(');
+                        self.write_list(out, args, 1);
+                        out.push(')');
+                    }
                 }
                 Callee::Function(id) => {
                     Self::write_identifier(out, &self.subroutine(*id).name);

@@ -1,6 +1,6 @@
 //! Declaration checks that apply even when a constant call skips a statement.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
@@ -103,11 +103,12 @@ impl Access {
     }
 }
 
-/// A statically referenced call and the defaults it uses.
+/// A statically referenced call and the defaults it uses, each with the
+/// position of its port.
 struct ReferencedCall {
     function: ast::FunctionDecl,
     node: SyntaxNode,
-    defaults: Vec<SyntaxNode>,
+    defaults: Vec<(usize, SyntaxNode)>,
     access: Access,
     /// The call stands in the operand of a type query, or is reached from
     /// one that does. The query reads the type the function returns and runs
@@ -135,6 +136,11 @@ fn is_type_query(callee: &ast::PathExpr) -> bool {
 
 /// Each disable statement and the enclosing block it exits.
 pub(super) type DisableTargets = HashMap<TextRange, TextRange>;
+
+/// What a fork-join block of a constant function is refused as, met as a
+/// statement or as a rule the statements refuse: a constant function may
+/// hold none, whatever keyword ends the block.
+const PARALLEL_BLOCK: &str = "a parallel block in a constant function";
 
 pub(super) fn body(
     function: &ast::FunctionDecl,
@@ -226,11 +232,12 @@ pub(super) fn constant_expression(
 
 /// Check a constant expression's operand that is typed but not run. Its
 /// reads shall be constant, as in an evaluated one, and so shall the
-/// defaults of the calls in it, which are read in their declaration scope
-/// though no call runs (IEEE 1800-2017 §11.4.7, §13.5.3). An operand in the
-/// body of a constant function that runs may read the variables of the
-/// function, so only its calls are held to the rule. Returns the functions
-/// it references so the caller can check their bodies.
+/// defaults of the calls in it, which are read among the arguments before
+/// them and in their declaration scope though no call runs (IEEE 1800-2017
+/// §11.4.7, §13.5.3, §23.9). An operand in the body of a constant function
+/// that runs may read the variables of the function, so only its calls are
+/// held to the rule. Returns the functions it references so the caller can
+/// check their bodies.
 pub(super) fn skipped_operand(
     node: &SyntaxNode,
     site: &dyn Resolver,
@@ -426,7 +433,21 @@ fn referenced_bodies(
             // references it (IEEE 1800-2017 §23.9).
             calls.push((callee, lexical.declaring_scope(), caller, constant_context));
         };
-        for callee in callees.drain(..) {
+        // Before any predicate is folded, every body is typed at the root,
+        // so what a call in one reads in its defaults is recorded there.
+        let body = body.or_else(|| {
+            reads
+                .filter(|reads| !reads.fold_predicates)
+                .map(|reads| (reads, Vec::new()))
+        });
+        // A call whose value nothing reads leaves the calls in its body
+        // unread too. The first pass still checks their defaults: it walks a
+        // body once for all of its calls, and one of those may be read.
+        let body_unread = !needs_body_values && reads.is_none_or(|reads| reads.fold_predicates);
+        for mut callee in callees.drain(..) {
+            if body_unread && matches!(callee.access, Access::Read | Access::Index) {
+                callee.access = callee.access.untaken();
+            }
             reach(callee, body.clone(), constant_call && !ran);
         }
         // Constant defaults were checked together in their declaration scope.
@@ -439,35 +460,80 @@ fn referenced_bodies(
             || caller
                 .as_ref()
                 .is_some_and(|(reads, path)| !path.is_empty() && reads.probe_checked(path));
-        let access = if unreached {
-            Access::Names
-        } else {
-            call.access
+        let formals = caller
+            .as_ref()
+            .and_then(|(reads, path)| reads.default_formals(path, &call.node))
+            .unwrap_or_default();
+        // A default shall be constant whichever function makes the call, so
+        // a call in a body reads it as a call in the operand does. A call
+        // that no value is read of reads no value of its default.
+        let default_access = match call.access {
+            _ if unreached => Access::Names,
+            Access::Read => Access::Constant,
+            access => access,
         };
-        for default in call.defaults {
+        for (index, default) in call.defaults {
+            // Each call reads a default it uses with its own arguments, and
+            // typing recorded what it found there for this call alone. An
+            // arm one call leaves is read by another that binds the
+            // condition otherwise, so only the same use is checked once.
+            let frame = caller.as_ref().map(|(reads, path)| {
+                let path = SkippedReads::default_use(path, &default, &call.node);
+                (*reads, path)
+            });
             let key = (
                 default.clone(),
-                access,
-                caller.as_ref().map(|(_, path)| path.clone()),
+                default_access,
+                frame.as_ref().map(|(_, path)| path.clone()),
             );
             if !checked_defaults.contains(&key) {
                 checked_defaults.push(key);
-                walk(
-                    vec![Visit::Node(default, access)],
-                    Vec::new(),
-                    lexical.resolver(),
+                // Earlier arguments are local to a default (§23.9). A
+                // skipped constant operand also needs their resolved types
+                // to distinguish an enum query from a struct member read.
+                let mut earlier = Vec::new();
+                let mut bound = BTreeMap::new();
+                for (position, port) in call.function.ports().take(index).enumerate() {
+                    let Some(name) = port.name() else { continue };
+                    earlier.push((name.to_owned(), Local::Port));
+                    if let Some(Some(ty)) = formals.get(position) {
+                        bound.insert(
+                            identifier_key(name).to_owned(),
+                            Binding::variable(ty.clone()),
+                        );
+                    }
+                }
+                let default_scope = super::BoundArguments {
+                    parent: lexical.resolver(),
+                    bound: &bound,
+                    values: None,
+                    constant_call: false,
+                };
+                let checked = walk(
+                    vec![Visit::Node(default, default_access)],
+                    earlier,
+                    &default_scope,
                     WalkSite::FunctionBody(
-                        caller
+                        frame
                             .as_ref()
                             .map(|(reads, path)| (*reads, Some(path.as_slice()))),
                     ),
                     Some(&mut callees),
                     None,
-                )?;
+                );
+                if let (Err(_), Some((reads, path))) = (&checked, &frame) {
+                    // The body that makes the call has yet to be typed, so
+                    // the arms of the default are not known.
+                    if !reads.has_site(path) {
+                        reads.untyped_default.set(true);
+                    }
+                }
+                checked?;
+                // A call in the default is made by this use of it.
+                for callee in callees.drain(..) {
+                    reach(callee, frame.clone(), false);
+                }
             }
-        }
-        for callee in callees {
-            reach(callee, caller.clone(), constant_call);
         }
     }
     Ok(functions)
@@ -590,7 +656,7 @@ fn walk(
         }
         let message = match node.kind() {
             NONBLOCKING_ASSIGN => Some("a nonblocking assignment in a constant function"),
-            PAR_BLOCK => Some("a parallel block in a constant function"),
+            PAR_BLOCK => Some(PARALLEL_BLOCK),
             EVENT_TRIGGER => Some("an event trigger in a constant function"),
             PROCD_ASSIGN => Some("a procedural continuous assignment in a constant function"),
             _ => None,
@@ -916,6 +982,9 @@ fn refused(refusal: &Refusal, node: &SyntaxNode) -> BodyError {
         Rule::Timing(_) | Rule::TimingWithinStatement(_) => {
             "a timing control in a constant function".to_owned()
         }
+        // The rule of a function is met first, and says what a constant
+        // function refuses the block as.
+        Rule::JoinedFork => PARALLEL_BLOCK.to_owned(),
         Rule::LoopVariableOfArray => format!(
             "`{}` is a loop variable that hides the array name in this `foreach`",
             name()
@@ -1103,8 +1172,14 @@ fn record_call(
         let defaults = ports
             .iter()
             .zip(actuals)
-            .filter(|(_, actual)| actual.is_none())
-            .filter_map(|(port, _)| port.default_value())
+            .enumerate()
+            .filter_map(|(index, (port, actual))| {
+                if actual.is_none() {
+                    Some((index, port.default_value()?))
+                } else {
+                    None
+                }
+            })
             .collect();
         calls.push(ReferencedCall {
             function,

@@ -16,9 +16,11 @@ mod array;
 pub mod decl;
 pub mod expr;
 pub mod items;
+mod pulse;
 mod specify;
 pub mod stmt;
 pub(crate) mod subroutine;
+mod timing_check;
 
 pub(crate) mod plan;
 
@@ -260,6 +262,11 @@ pub(crate) struct Elaborator<'a> {
     error_attempts: usize,
     /// The syntax node each task and function was read from.
     subroutine_nodes: HashMap<SubroutineId, SyntaxNode>,
+    /// The scope of the subroutine whose ports and body are being read in
+    /// the order of the body's declarations. A parameter of it that the
+    /// type of an argument needed is declared ahead of its place there, and
+    /// a declaration before that place does not read it.
+    body_in_order: Option<ScopeId>,
 }
 
 /// Elaborates parsed compilation units into a syntax-free design.
@@ -312,6 +319,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         report_attempts: 0,
         error_attempts: 0,
         subroutine_nodes: HashMap::new(),
+        body_in_order: None,
     };
     elaborator.run();
     (
@@ -354,7 +362,7 @@ impl Elaborator<'_> {
                 self.report(diagnostic);
             }
             self.collect_directives(&root);
-            self.check_specparam_placement(&root);
+            self.check_design_declarations(&root);
             self.collect_definitions(&root);
             self.units.push(std::mem::take(&mut self.unit_directives));
         }
@@ -568,6 +576,7 @@ impl Elaborator<'_> {
     fn collect_definitions(&mut self, root: &SyntaxNode) {
         for node in root.children() {
             match node.kind() {
+                _ if ast::extern_header_keyword(&node).is_some() => continue,
                 MODULE_DECL => self.add_module(node),
                 UDP_DECL => self.add_primitive(node),
                 CONFIG_DECL => {
@@ -655,16 +664,24 @@ impl Elaborator<'_> {
         );
     }
 
-    /// Check each written body, including nested declarations and bodies
-    /// whose name was already registered by an extern declaration.
-    fn check_specparam_placement(&mut self, root: &SyntaxNode) {
+    /// Report external headers and check specparam placement in each
+    /// written body, including nested and uninstantiated declarations.
+    fn check_design_declarations(&mut self, root: &SyntaxNode) {
         for node in root.descendants() {
-            let outside = match node.kind() {
-                MODULE_DECL => None,
-                INTERFACE_DECL => Some("an interface"),
-                PROGRAM_DECL => Some("a program"),
+            let (section, outside) = match node.kind() {
+                MODULE_DECL => (Section::Hierarchy, None),
+                INTERFACE_DECL => (Section::Interfaces, Some("an interface")),
+                PROGRAM_DECL => (Section::Programs, Some("a program")),
                 _ => continue,
             };
+            if let Some(keyword) = ast::extern_header_keyword(&node) {
+                self.unsupported(
+                    section,
+                    self.loc(&node),
+                    &format!("an `extern {keyword}` header"),
+                );
+                continue;
+            }
             let definition = ModuleDecl::from_syntax(node);
             self.specparams_in_generate_blocks(&definition);
             if let Some(outside) = outside {
@@ -1273,6 +1290,8 @@ impl Elaborator<'_> {
                     scope: None,
                     processes: Vec::new(),
                     paths: Vec::new(),
+                    pulse_styles: Vec::new(),
+                    timing_checks: Vec::new(),
                     connections,
                     params,
                     time_scale: None,
@@ -1449,6 +1468,7 @@ impl Elaborator<'_> {
                 self.elaborate_item(ctx, item.clone(), &mut path_declarations);
             }
         }
+        self.give_pulse_limits(path_declarations);
         for child in children {
             self.lower_scope(hierarchy, child, Some(ctx));
             self.unit = unit;
@@ -1690,7 +1710,10 @@ impl Elaborator<'_> {
     }
 
     /// A later variable cannot hide an earlier, enclosing declaration at
-    /// the reference position in a procedural scope (IEEE 1800 §6.5).
+    /// the reference position in a procedural scope (IEEE 1800 §6.5). Nor
+    /// can a parameter of the subroutine whose body is being read in order
+    /// when a port's completing declaration has declared it ahead of its
+    /// place.
     fn visible_declaration(
         &self,
         ctx: Ctx,
@@ -1703,8 +1726,11 @@ impl Elaborator<'_> {
                 return true;
             };
             let object = self.design().object(id);
+            let later_variable = matches!(object.kind, ObjKind::Var | ObjKind::Net(_));
+            let later_parameter = matches!(object.kind, ObjKind::Param { .. })
+                && self.body_in_order == Some(object.scope);
             if ctx.in_process
-                && matches!(object.kind, ObjKind::Var | ObjKind::Net(_))
+                && (later_variable || later_parameter)
                 && object.loc.unit == loc.unit
                 && loc.start < object.loc.start
             {
@@ -1956,11 +1982,11 @@ impl Elaborator<'_> {
             | Item::GenerateConstruct(_)
             | Item::Genvar(_) => {}
             Item::Specify(block) => self.specify_block(ctx, &block, paths),
-            Item::Specparam(decl) => self.specparam_declaration(ctx, &decl),
+            Item::Specparam(decl) => self.specparam_declaration(ctx, &decl, paths),
             Item::Macro(_) => {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
             }
-            Item::Error(_) => {}
+            Item::ExternHeader(_) | Item::Error(_) => {}
             _ => self.unread_item(item, loc),
         }
     }
@@ -2032,11 +2058,17 @@ impl Elaborator<'_> {
     /// specparam is declared in the body of a module or in a specify block.
     /// Icarus also accepts one in a program, where we follow Verilator.
     /// The definition reported each already, so the same report here leaves one
-    /// diagnostic. The pulse limits of a `PATHPULSE$` specparam are not read
-    /// yet (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5).
-    fn specparam_declaration(&mut self, ctx: Ctx, decl: &ast::SpecparamDecl) {
+    /// diagnostic (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5). A `PATHPULSE$`
+    /// specparam is one the hierarchy pass leaves out: it gives pulse limits
+    /// to module paths ([`Self::pulse_specparam`]).
+    fn specparam_declaration(
+        &mut self,
+        ctx: Ctx,
+        decl: &ast::SpecparamDecl,
+        paths: &mut specify::PathDeclarations,
+    ) {
         let scope = &self.hierarchy.scopes[ctx.plan_scope];
-        let unread: Vec<(SyntaxNode, bool)> = decl
+        let unread: Vec<ast::SpecparamAssign> = decl
             .assignments()
             .filter(|assign| {
                 !scope
@@ -2044,7 +2076,6 @@ impl Elaborator<'_> {
                     .iter()
                     .any(|specparam| specparam.declared.decl == *assign.syntax())
             })
-            .map(|assign| (assign.syntax().clone(), assign.is_pulse_limit()))
             .collect();
         let in_generate = matches!(scope.kind, plan::ScopeKind::Generate { .. });
         let outside = if in_generate {
@@ -2052,14 +2083,14 @@ impl Elaborator<'_> {
         } else {
             self.specparam_outside_module(ctx)
         };
-        for (assign, pulse) in unread {
-            let loc = self.loc(&assign);
+        for assign in unread {
+            let loc = self.loc(assign.syntax());
             if in_generate {
                 self.specparam_in_generate_block(loc);
             } else if let Some(outside) = outside {
                 self.specparam_in_interface_or_program(loc, outside);
-            } else if pulse {
-                self.unsupported(Section::Specify, loc, "a `PATHPULSE$` specparam");
+            } else if assign.is_pulse_limit() {
+                self.pulse_specparam(ctx, decl, &assign, paths);
             }
         }
     }
@@ -2068,8 +2099,9 @@ impl Elaborator<'_> {
     /// clause 31). A specparam it declares is one of the instance, as a
     /// specparam of the body is (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5),
     /// and a path it declares is a module path of the instance
-    /// ([`Self::path_declaration`]). A system timing check and a pulse
-    /// style declaration are not read yet, each reported where it stands.
+    /// ([`Self::path_declaration`]). A system timing check it holds is one of
+    /// the instance ([`Self::timing_check`]), and so is a pulse style or a
+    /// showcancelled declaration ([`Self::pulse_style_declaration`]).
     /// Inside a generate block, in an interface and in a program the block
     /// is an error of the design, which the definition reported at its
     /// keyword; nothing it holds is reported again.
@@ -2083,16 +2115,11 @@ impl Elaborator<'_> {
             return;
         }
         for item in block.items() {
-            let loc = self.word_loc(item.syntax());
             match item.kind() {
-                ast::SpecifyKind::Specparam(decl) => self.specparam_declaration(ctx, &decl),
+                ast::SpecifyKind::Specparam(decl) => self.specparam_declaration(ctx, &decl, paths),
                 ast::SpecifyKind::Path(decl) => self.path_declaration(ctx, &item, &decl, paths),
-                ast::SpecifyKind::Pulse(_) => {
-                    self.unsupported(Section::Specify, loc, "a pulse style declaration")
-                }
-                ast::SpecifyKind::Check(_) => {
-                    self.unsupported(Section::Specify, loc, "a system timing check")
-                }
+                ast::SpecifyKind::Pulse(decl) => self.pulse_style_declaration(ctx, &decl, paths),
+                ast::SpecifyKind::Check(check) => self.timing_check(ctx, &check),
                 ast::SpecifyKind::Error(_) => {}
             }
         }

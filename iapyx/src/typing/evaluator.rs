@@ -90,7 +90,7 @@ pub(crate) struct Spendings {
     pub(crate) steps: Cell<u64>,
     pub(super) declaration_steps: Cell<u64>,
     pub(crate) calls: Cell<u32>,
-    checking_default: bool,
+    pub(super) checking_default: bool,
 }
 
 impl Spendings {
@@ -244,6 +244,14 @@ impl Evaluated {
     }
 }
 
+/// Why the evaluator is trying a value that the surrounding expression may
+/// not need. Only reachability in a skipped operand uses run-time defaults.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ValueProbe {
+    DeclarationConstant,
+    SkippedOperand,
+}
+
 /// A read of a syntax node within the two contexts of one mixed `inside`
 /// selector. Keep the context and the kind of scope/read in the key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -252,7 +260,7 @@ pub(super) struct SelectorRead {
     pub context: Context,
     pub want: bool,
     pub declaration_scope: bool,
-    pub probing_constant: bool,
+    pub value_probe: Option<ValueProbe>,
     pub in_type_reference: bool,
 }
 
@@ -302,6 +310,9 @@ pub(super) struct SkippedReads {
     /// A failed read may need a branch predicate's result. Try validating
     /// both arms before spending any calls to distinguish them.
     pub has_deferred_predicate: bool,
+    /// A read failed in a default of a call whose enclosing body was not
+    /// typed yet. A predicate of the default may leave the read out.
+    pub untyped_default: Cell<bool>,
     pub fold_predicates: bool,
     /// A default of a call in a body is no constant expression, so whether
     /// the body reaches the call decides whether the operand is legal.
@@ -310,6 +321,10 @@ pub(super) struct SkippedReads {
 
 #[derive(Default)]
 pub(super) struct SkippedSite {
+    /// The declared types preceding the last omitted argument, by port
+    /// position. Reuse them when checking reads so a function in a port
+    /// dimension runs only when resolving the signature.
+    default_formals: Vec<(SyntaxNode, Vec<Option<DataType>>)>,
     pub value_query_args: Vec<SyntaxNode>,
     /// Queries whose selector decides whether the first argument needs a value.
     pub deferred_query_args: Vec<SyntaxNode>,
@@ -342,6 +357,49 @@ impl SkippedReads {
             .iter()
             .find(|(at, _)| at == path)
             .map(|(_, site)| site)
+    }
+
+    /// The path of one use of a default: `call`, made at `path`, leaves an
+    /// argument out and reads `default` for it. Two calls of one function
+    /// share the syntax of its defaults and may bind the arguments before a
+    /// default to different values, so what typing finds in a default (an
+    /// arm its condition leaves, a query that needs a value) is found for
+    /// one call and recorded here, apart from the site of the caller and
+    /// from the body of the call.
+    pub fn default_use(
+        path: &[SyntaxNode],
+        default: &SyntaxNode,
+        call: &SyntaxNode,
+    ) -> Vec<SyntaxNode> {
+        let mut frame = path.to_vec();
+        frame.extend([default.clone(), call.clone()]);
+        frame
+    }
+
+    /// Record what follows for `call`'s use of `default`. Returns the path
+    /// to restore when the default has been read.
+    pub fn enter_default(&mut self, default: &SyntaxNode, call: &SyntaxNode) -> Vec<SyntaxNode> {
+        let frame = Self::default_use(&self.path, default, call);
+        std::mem::replace(&mut self.path, frame)
+    }
+
+    pub fn record_default_formals(&mut self, call: &SyntaxNode, types: &[Option<DataType>]) {
+        let formals = &mut self.site().default_formals;
+        if !formals.iter().any(|(node, _)| node == call) {
+            formals.push((call.clone(), types.to_vec()));
+        }
+    }
+
+    pub fn default_formals(
+        &self,
+        path: &[SyntaxNode],
+        call: &SyntaxNode,
+    ) -> Option<&[Option<DataType>]> {
+        self.at(path)?
+            .default_formals
+            .iter()
+            .find(|(node, _)| node == call)
+            .map(|(_, types)| types.as_slice())
     }
 
     pub fn has_site(&self, path: &[SyntaxNode]) -> bool {
@@ -392,10 +450,10 @@ impl SkippedReads {
     /// Bind function-local dimensions and fold selectors of queries that the
     /// enclosing expression reads. Resolve conditional reachability first.
     pub fn fold_deferred_dimensions(&mut self) -> bool {
+        // Before the fold every site is typed with no call bound: the
+        // skipped expression's own and the uses of defaults.
         if !self.fold_predicates
-            && (self
-                .at(&[])
-                .is_some_and(|site| !site.deferred_dimensions.is_empty())
+            && (self.has_deferred_dimensions()
                 || (self.has_deferred_predicate
                     && !self.pending_call_site_selectors.borrow().is_empty()))
         {
@@ -403,6 +461,12 @@ impl SkippedReads {
             return true;
         }
         self.fold_call_site_selectors()
+    }
+
+    fn has_deferred_dimensions(&self) -> bool {
+        self.sites
+            .iter()
+            .any(|(_, site)| !site.deferred_dimensions.is_empty())
     }
 
     fn fold_call_site_selectors(&mut self) -> bool {
@@ -417,8 +481,13 @@ impl SkippedReads {
 
     fn begin_predicate_fold(&mut self) {
         self.fold_predicates = true;
-        if let Some(index) = self.sites.iter().position(|(path, _)| path.is_empty()) {
-            self.unbound = self.sites.swap_remove(index).1;
+        // What typing found with no call bound, in the skipped expression
+        // and in each use of a default, is what a read with no frame has.
+        for (_, site) in self.sites.drain(..) {
+            self.unbound.value_query_args.extend(site.value_query_args);
+            self.unbound
+                .deferred_dimensions
+                .extend(site.deferred_dimensions);
         }
         self.clear_visits();
     }
@@ -495,7 +564,11 @@ impl SkippedReads {
     /// Resolve conditional reachability before evaluating any deferred
     /// query selector: the entire query may be in an untaken arm.
     pub fn retry(&mut self, range: TextRange) -> bool {
-        if self.has_deferred_predicate && !self.fold_predicates {
+        if !self.fold_predicates
+            && (self.has_deferred_predicate
+                || self.untyped_default.get()
+                || self.has_deferred_dimensions())
+        {
             self.begin_predicate_fold();
             return true;
         }
@@ -555,8 +628,8 @@ pub struct Evaluator<'a> {
     /// The same lexical scope with only declaration-time values visible.
     pub(crate) constant_scope: &'a dyn Resolver,
     /// An optional constant fold may encounter a runtime system call.
-    /// Expressions that require constants are checked with this flag clear.
-    pub(super) probing_constant: bool,
+    /// Expressions that require constants are checked without a probe.
+    pub(super) value_probe: Option<ValueProbe>,
     /// The value of a predicate is being folded to find the arm it takes,
     /// here and in the functions it calls. The checks of what a constant
     /// function skips are made where the function runs.
@@ -625,7 +698,7 @@ impl<'a> Evaluator<'a> {
             fixed_slices: &[],
             lowered_formals: &[],
             constant_scope: scope,
-            probing_constant: false,
+            value_probe: None,
             folding_value: false,
             checked_operands: Rc::default(),
             checked_unused_defaults: Rc::default(),
@@ -811,7 +884,7 @@ impl<'a> Evaluator<'a> {
             fixed_slices: &[],
             lowered_formals: &[],
             constant_scope: scope,
-            probing_constant: false,
+            value_probe: None,
             folding_value: self.folding_value,
             checked_operands: Rc::clone(&self.checked_operands),
             checked_unused_defaults: Rc::clone(&self.checked_unused_defaults),

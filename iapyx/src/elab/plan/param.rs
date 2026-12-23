@@ -189,9 +189,9 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
 
 /// Every specparam of one `specparam` declaration (IEEE 1364-2005 §3.12;
 /// IEEE 1800 §6.20.5). A range written before the names gives every value
-/// its type; without one a value takes the type of its expression. The
-/// pulse limits of a `PATHPULSE$` specparam are left to be reported where
-/// they stand.
+/// its type; without one a value takes the type of its expression. A
+/// `PATHPULSE$` specparam is no constant: its pulse limits belong to the
+/// module paths, which are read with the specify blocks.
 pub fn collect_specparam(decl: &ast::SpecparamDecl, in_specify: bool) -> Vec<Declared> {
     let node = decl.syntax();
     let ty = if node.child_node(DIMENSION).is_some() {

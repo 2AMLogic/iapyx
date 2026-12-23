@@ -73,20 +73,7 @@ impl Elaborator<'_> {
                     loc,
                 })
             }
-            BINARY_EXPR => {
-                let operands = self.operands(ctx, node, 2);
-                let binary = ast::BinaryExpr::from_syntax(node.clone());
-                let Some(op) = binary.op_token().and_then(|token| binary_op(token.kind())) else {
-                    self.unsupported(Section::SvExpressions, loc, "a binary operator");
-                    return self.unread_expr(loc);
-                };
-                let kind = ExprKind::Binary {
-                    op,
-                    lhs: operands[0],
-                    rhs: operands[1],
-                };
-                self.builder.add_expr(Expr { kind, loc })
-            }
+            BINARY_EXPR => self.binary(ctx, node),
             CONDITIONAL_EXPR => {
                 let operands = self.operands(ctx, node, 3);
                 let kind = ExprKind::Conditional {
@@ -150,9 +137,56 @@ impl Elaborator<'_> {
         })
     }
 
-    /// The `count` operands of a node, each lowered; a missing operand is
+    /// A binary operator with its operands, and the operators its left
+    /// operand is a chain of. Operators of one precedence group to the left
+    /// (IEEE 1364-2005 §5.1.2; IEEE 1800 §11.3.2), so `a + b + c + ...` is a
+    /// tree as deep as it is long, which the parser reads without a limit.
+    /// The operators still to lower sit in a list, not in one stack frame
+    /// each; every other nesting of expressions is bounded by the parser.
+    fn binary(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        // From the outermost operator inward, each with the operands after
+        // its left one.
+        let mut chain = Vec::new();
+        let mut node = node.clone();
+        let mut left = loop {
+            let mut written = self.written_operands(&node, 2).into_iter();
+            let first = written.next();
+            chain.push((node, written));
+            match first {
+                Some(Written::Node(ast::ExprKind::Binary(inner))) => {
+                    node = inner.syntax().clone();
+                }
+                first => break first.map(|first| self.written(ctx, &first)),
+            }
+        };
+        while let Some((node, written)) = chain.pop() {
+            let loc = self.loc(&node);
+            let mut operands: Vec<ExprId> = left.into_iter().collect();
+            operands.extend(written.map(|expr| self.written(ctx, &expr)));
+            while operands.len() < 2 {
+                operands.push(self.unread_expr(loc));
+            }
+            let binary = ast::BinaryExpr::from_syntax(node);
+            let op = binary.op_token().and_then(|token| binary_op(token.kind()));
+            let kind = match op {
+                Some(op) => ExprKind::Binary {
+                    op,
+                    lhs: operands[0],
+                    rhs: operands[1],
+                },
+                None => {
+                    self.unsupported(Section::SvExpressions, loc, "a binary operator");
+                    ExprKind::Unsupported
+                }
+            };
+            left = Some(self.builder.add_expr(Expr { kind, loc }));
+        }
+        left.expect("the chain holds the operator it starts from")
+    }
+
+    /// The operands of a node as written; a count other than `count` is
     /// reported.
-    fn operands(&mut self, ctx: Ctx, node: &SyntaxNode, count: usize) -> Vec<ExprId> {
+    fn written_operands(&mut self, node: &SyntaxNode, count: usize) -> Vec<Written> {
         let written: Vec<Written> = ast::all_exprs(node.clone()).collect();
         if written.len() != count {
             let loc = self.loc(node);
@@ -162,8 +196,17 @@ impl Elaborator<'_> {
                 "an expression with a missing operand",
             );
         }
-        let mut operands: Vec<ExprId> =
-            written.iter().map(|expr| self.written(ctx, expr)).collect();
+        written
+    }
+
+    /// The `count` operands of a node, each lowered; a missing operand is
+    /// reported.
+    fn operands(&mut self, ctx: Ctx, node: &SyntaxNode, count: usize) -> Vec<ExprId> {
+        let mut operands: Vec<ExprId> = self
+            .written_operands(node, count)
+            .iter()
+            .map(|expr| self.written(ctx, expr))
+            .collect();
         while operands.len() < count {
             operands.push(self.unread_expr(self.loc(node)));
         }
@@ -682,19 +725,13 @@ impl Elaborator<'_> {
     /// Whether the expression takes a slice of an unpacked array, which the
     /// typing evaluator does not read, or an operand of it does.
     fn has_array_slice(&self, expr: ExprId) -> bool {
-        let found = self.design().expr(expr);
-        let slice = match &found.kind {
+        self.design().walk_expr(expr).any(|expr| match expr.kind {
             ExprKind::Select {
                 base,
                 select: Select::Part { .. } | Select::Up { .. } | Select::Down { .. },
-            } => matches!(self.stored_type(*base), Some(DataType::Array(_))),
+            } => matches!(self.stored_type(base), Some(DataType::Array(_))),
             _ => false,
-        };
-        slice
-            || found
-                .operands()
-                .into_iter()
-                .any(|operand| self.has_array_slice(operand))
+        })
     }
 
     /// Whether an error was reported inside `loc`, held back for a call or

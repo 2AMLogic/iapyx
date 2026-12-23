@@ -83,6 +83,101 @@ fn a_design_without_an_error_is_accepted_and_nothing_is_printed() {
     );
 }
 
+/// The dimension of a query in an omitted default is the argument before it,
+/// and the module's `a` of the same name is not read. A call that is typed
+/// but not run gives the same answer whether the operand makes the call
+/// or a function it calls forwards the argument.
+#[test]
+fn an_array_query_in_an_omitted_default_uses_the_computed_dimension() {
+    let sources = Sources::new("default-dimension");
+    let not_positive = Some("the dimension shall be a positive constant");
+    let mut cases = Vec::new();
+    let (a_is_read, x_is_read) = (Some("`a` is a variable"), Some("`x` is a variable"));
+    for (call, evaluated) in [
+        ("f", a_is_read),
+        ("forward", a_is_read),
+        ("twice", a_is_read),
+        ("assigned", a_is_read),
+        ("nested", x_is_read),
+    ] {
+        cases.extend([
+            // A type query and an untaken arm need the type of the call,
+            // and the dimension an argument selects decides nothing in it.
+            (format!("$bits({call}(1 + 1))"), None),
+            (format!("$bits({call}(2 - 2))"), None),
+            (format!("1 ? 9 : {call}(1 + 1)"), None),
+            (format!("1 ? 9 : {call}(2 - 2)"), None),
+            // The default of a call in a skipped operand shall be a constant
+            // expression, as that of an evaluated call (§13.4.3).
+            (format!("0 && {call}(1 + 1)"), evaluated),
+            (format!("0 && {call}(2)"), evaluated),
+            (format!("{call}(1 + 1)"), evaluated),
+        ]);
+    }
+    for call in ["guarded", "forward_guarded"] {
+        cases.push((format!("0 && {call}(2 - 2)"), a_is_read));
+        cases.push((format!("$bits({call}(2 - 2))"), None));
+    }
+    // A skipped operand binds the argument to check what the body reads. An
+    // arm that the argument leaves reads no dimension.
+    for call in ["in_body", "forward_in_body"] {
+        cases.extend([
+            (format!("0 && {call}(1 + 1)"), None),
+            (format!("0 && {call}(2)"), None),
+            (format!("0 && {call}(2 - 2)"), not_positive),
+            (format!("0 && {call}(0)"), not_positive),
+        ]);
+    }
+    cases.push(("0 && guarded_in_body(2 - 2)".to_owned(), None));
+    for (initializer, diagnostic) in cases {
+        sources.write(
+            "top.sv",
+            &format!(
+                "module top; localparam int a = 1; int q[3][4];
+                 function automatic int f(input int a, input int b = $size(q, a));
+                   return b;
+                 endfunction
+                 function automatic int forward(input int x); return f(x); endfunction
+                 function automatic int twice(input int x); return forward(x); endfunction
+                 function automatic int assigned(input int x);
+                   int y; y = f(x); return y;
+                 endfunction
+                 function automatic int nested(input int x, input int y = f(x));
+                   return y;
+                 endfunction
+                 function automatic int guarded(input int a, input int b = a ? $size(q, a) : 1);
+                   return b;
+                 endfunction
+                 function automatic int forward_guarded(input int x);
+                   return guarded(x);
+                 endfunction
+                 function automatic int in_body(input int x); return $size(q, x); endfunction
+                 function automatic int forward_in_body(input int x); return in_body(x); endfunction
+                 function automatic int guarded_in_body(input int x);
+                   return x ? $size(q, x) : 1;
+                 endfunction
+                 localparam int Q = {initializer};
+                 endmodule"
+            ),
+        );
+        let run = sources.iapyx(&["--top", "top", "top.sv"]);
+        if let Some(message) = diagnostic {
+            assert_eq!(run.status, REJECTED, "{initializer}: {}", run.stderr);
+            assert!(
+                run.stderr.contains(message),
+                "{initializer}: {}",
+                run.stderr
+            );
+        } else {
+            assert_eq!(
+                (run.status, run.stderr.as_str()),
+                (ACCEPTED, ""),
+                "{initializer}"
+            );
+        }
+    }
+}
+
 #[test]
 fn an_error_in_the_source_is_rejected_at_its_file_line_and_column() {
     let sources = Sources::new("rejected");
