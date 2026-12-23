@@ -261,6 +261,11 @@ pub(crate) struct Elaborator<'a> {
     error_attempts: usize,
     /// The syntax node each task and function was read from.
     subroutine_nodes: HashMap<SubroutineId, SyntaxNode>,
+    /// The scope of the subroutine whose ports and body are being read in
+    /// the order of the body's declarations. A parameter of it that the
+    /// type of an argument needed is declared ahead of its place there, and
+    /// a declaration before that place does not read it.
+    body_in_order: Option<ScopeId>,
 }
 
 /// Elaborates parsed compilation units into a syntax-free design.
@@ -313,6 +318,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         report_attempts: 0,
         error_attempts: 0,
         subroutine_nodes: HashMap::new(),
+        body_in_order: None,
     };
     elaborator.run();
     (
@@ -1701,7 +1707,10 @@ impl Elaborator<'_> {
     }
 
     /// A later variable cannot hide an earlier, enclosing declaration at
-    /// the reference position in a procedural scope (IEEE 1800 §6.5).
+    /// the reference position in a procedural scope (IEEE 1800 §6.5). Nor
+    /// can a parameter of the subroutine whose body is being read in order
+    /// when a port's completing declaration has declared it ahead of its
+    /// place.
     fn visible_declaration(
         &self,
         ctx: Ctx,
@@ -1714,8 +1723,11 @@ impl Elaborator<'_> {
                 return true;
             };
             let object = self.design().object(id);
+            let later_variable = matches!(object.kind, ObjKind::Var | ObjKind::Net(_));
+            let later_parameter = matches!(object.kind, ObjKind::Param { .. })
+                && self.body_in_order == Some(object.scope);
             if ctx.in_process
-                && matches!(object.kind, ObjKind::Var | ObjKind::Net(_))
+                && (later_variable || later_parameter)
                 && object.loc.unit == loc.unit
                 && loc.start < object.loc.start
             {

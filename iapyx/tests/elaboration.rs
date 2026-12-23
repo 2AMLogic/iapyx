@@ -32247,9 +32247,8 @@ fn a_port_type_reads_the_type_of_an_argument_before_it() {
 /// The ports of a non-ANSI declaration read the arguments before them too,
 /// each with the type the body gives it: `input a; integer a;` declares an
 /// integer (IEEE 1800-2017 §13.3, §13.4), and `$bits(a)` between the two
-/// is 32. A completing declaration that names something else the body
-/// declares cannot be read ahead of it, and the port that needs it is
-/// reported rather than given the width of the port declaration alone.
+/// is 32. A completing declaration reads the parameters the body declares
+/// above it, `localparam N = 2; reg [N-1:0] a;`, in a call that runs.
 #[test]
 fn a_non_ansi_port_type_reads_the_completed_type_of_an_argument_before_it() {
     let read = |ports: &str, constant: &str| {
@@ -32297,37 +32296,40 @@ fn a_non_ansi_port_type_reads_the_completed_type_of_an_argument_before_it() {
         assert_eq!(argument_types(&found, "f"), types, "{ports}");
     }
 
-    // `N` is the body's here, and the module's `N` would give another width.
+    // `N` is the body's here, and the module's `N` would give another
+    // width: the declaration that completes `a` reads the parameter the
+    // body declares above it, so `b` has the two bits Verilator gives it.
+    // A constant call reads the port with the evaluator's own reader.
     let found = read(
         "input a; input [$bits(a)-1:0] b; localparam N = 2; reg [N-1:0] a;",
         "",
     );
-    assert_eq!(
-        problems(&found, Severity::Error),
-        [
-            "top.sv:4:27: a port type that names an argument whose later declaration reads a name \
-             of the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet"
-                .to_owned()
-        ],
-        "{}",
-        found.render()
-    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(argument_types(&found, "f"), ["logic [1:0]", "logic [1:0]"]);
 }
 
 /// A port type waits for the declarations of the body only where it needs
 /// one. An argument no declaration completes has its type already, and one
 /// written with a range keeps that range, as the declaration that completes
-/// it writes the same one (IEEE 1800-2017 §13.3, §13.4). A type query in an
-/// operand the expression does not evaluate is an `int` whatever its
-/// argument is (§11.3.5, §11.4.11, §20.6.2).
+/// it writes the same one (IEEE 1800-2017 §13.3, §13.4). Where it needs the
+/// type, the completing declaration is read with the parameters the body
+/// declares above it, so the argument has its width in an operand the
+/// expression evaluates and in one it does not (§11.3.5, §11.4.11,
+/// §11.6.1). A type query in an operand the expression does not evaluate
+/// is an `int` whatever its argument is (§20.6.2). An argument a parameter
+/// above that declaration names is completed first, as one the declaration
+/// names is. The port waits where that declaration, or a parameter above it,
+/// names a port of the body that is not an argument yet, or a variable, a
+/// type or a member of an enum the body declares: none is read from the
+/// scope around, which declares the same name here.
 #[test]
 fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
     let read = |body: &str| {
         let arguments = vec!["1"; body.matches("input ").count()].join(", ");
         systemverilog(&format!(
-            "module top;\n  localparam int a = 0;\n  function automatic int f;\n    {body}\n    \
-             f = $bits(b);\n  endfunction\n  initial $display(\"%0d\", f({arguments}));\n\
-             endmodule\n"
+            "module top;\n  localparam int a = 0, c = 0, A = 3; localparam type T = int;\n  \
+             function automatic int f;\n    {body}\n    f = $bits(b);\n  endfunction\n  \
+             initial $display(\"%0d\", f({arguments}));\nendmodule\n"
         ))
     };
     let byte = "logic [7:0]";
@@ -32386,47 +32388,305 @@ fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
             "input a; input [(1 || $bits(a)) + 2:0] b; localparam N = 8; reg [N-1:0] a;",
             &[byte, nibble],
         ),
+        // The declaration that completes `a` reads the parameter the body
+        // declares above it, so `a` has its width where the port needs it.
+        // The arm a condition does not select still gives the expression
+        // its width (§11.6.1).
+        (
+            "input a; input [(0 ? 4 : $bits(a))-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, byte],
+        ),
+        (
+            "input a; input [($bits(a) > 1 ? 8 : 4)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, byte],
+        ),
+        (
+            "input a; input [(1 && $bits(a)) + 3:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, "logic [4:0]"],
+        ),
+        (
+            "input a; input [(1 ? 4 : a)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+        // The parameter above that declaration reads the type of `x`, which
+        // is completed before it, in either order, and through a parameter
+        // of its own.
+        (
+            "input x; input a; input [$bits(a)-1:0] b; reg [3:0] x; localparam N = $bits(x); \
+             reg [N-1:0] a;",
+            &[nibble, nibble, nibble],
+        ),
+        (
+            "input x; input a; input [$bits(a)-1:0] b; localparam N = $bits(x); reg [N-1:0] a; \
+             reg [3:0] x;",
+            &[nibble, nibble, nibble],
+        ),
+        (
+            "input x; input a; input [$bits(a)-1:0] b; localparam M = 4; reg [M-1:0] x; \
+             localparam N = $bits(x); reg [N-1:0] a;",
+            &[nibble, nibble, nibble],
+        ),
+        // A variable neither names, under a name of the module they read.
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] d; reg [A:0] a;",
+            &[nibble, nibble],
+        ),
     ] {
         let found = read(body);
         assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
         assert_eq!(argument_types(&found, "f"), types, "{body}");
     }
 
-    // Each of these needs the type of `a`, at the column given. The arm a
-    // condition does not select still gives the expression its width.
+    let refusal = "a port type that names an argument whose later declaration reads a name of \
+                  the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated \
+                  yet";
+    // A circular body: the type of `a` reads the type of `x`, which reads
+    // the type of `a`. Each names `a`, at the column given.
     for (body, column) in [
-        (
-            "input a; input [(0 ? 4 : $bits(a))-1:0] b; localparam N = 8; reg [N-1:0] a;",
-            36,
-        ),
-        (
-            "input a; input [($bits(a) > 1 ? 8 : 4)-1:0] b; localparam N = 8; reg [N-1:0] a;",
-            28,
-        ),
-        (
-            "input a; input [(1 && $bits(a)) + 3:0] b; localparam N = 8; reg [N-1:0] a;",
-            33,
-        ),
-        (
-            "input a; input [(1 ? 4 : a)-1:0] b; localparam N = 8; reg [N-1:0] a;",
-            30,
-        ),
         (
             "input x; input a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a; reg [$bits(a)-1:0] x;",
             36,
+        ),
+        // The declaration that completes `a`, and a parameter above it,
+        // read a port of the body the port being read comes before.
+        (
+            "input a; input [$bits(a)-1:0] b; input [7:0] c; reg [$bits(c)-1:0] a;",
+            27,
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; input [7:0] c; localparam N = $bits(c); \
+             reg [N-1:0] a;",
+            27,
+        ),
+        // Circular too: a parameter above the declaration of `a` reads `a`.
+        (
+            "input a; input [$bits(a)-1:0] b; localparam N = $bits(a) + 1; reg [N-1:0] a;",
+            27,
+        ),
+        // They read a variable of the body, wherever it stands: the `c` of
+        // the module is another one.
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] c; reg [$bits(c)-1:0] a;",
+            27,
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [3:0] c; reg [$bits(c)-1:0] a;",
+            27,
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [$bits(c)-1:0] a; reg [7:0] c;",
+            27,
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] c; localparam N = $bits(c); \
+             reg [N-1:0] a;",
+            27,
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; localparam N = $bits(c); reg [N-1:0] a; \
+             reg [7:0] c;",
+            27,
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] c; \
+             localparam type U = logic [$bits(c)-1:0]; U a;",
+            27,
+        ),
+        // One the module does not declare is reported at the port as well.
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] d; reg [$bits(d)-1:0] a;",
+            27,
         ),
     ] {
         let found = read(body);
         assert_eq!(
             problems(&found, Severity::Error),
-            [format!(
-                "top.sv:4:{column}: a port type that names an argument whose later declaration \
-                 reads a name of the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not \
-                 elaborated yet"
-            )],
+            [format!("top.sv:4:{column}: {refusal}")],
             "{body}: {}",
             found.render()
         );
+    }
+    // The second port of one declaration is a port of the body too.
+    let found = systemverilog(
+        "module top;\n  localparam int c = 0;\n  function automatic int f;\n    \
+         input a; input [$bits(a)-1:0] b; input [7:0] d, c; reg [$bits(c)-1:0] a;\n    \
+         f = $bits(b);\n  endfunction\n  initial $display(\"%0d\", f(1, 1, 1, 1));\nendmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.sv:4:27: {refusal}")],
+        "{}",
+        found.render()
+    );
+    // A member of an enum, a type and an event of the body, each reported
+    // where it stands or is read besides: none is the module's.
+    for declarations in [
+        "enum {A = 5, B} e; reg [A-1:0] a;",
+        "enum {A = 5, B} e; localparam N = A; reg [N-1:0] a;",
+        "typedef logic [7:0] T; T a;",
+        "event c; reg [$bits(c)-1:0] a;",
+    ] {
+        let found = read(&format!("input a; input [$bits(a)-1:0] b; {declarations}"));
+        let reported = problems(&found, Severity::Error);
+        assert_eq!(reported.len(), 2, "{declarations}: {}", found.render());
+        assert_eq!(
+            reported[0],
+            format!("top.sv:4:27: {refusal}"),
+            "{declarations}"
+        );
+    }
+}
+
+/// A declaration that completes an argument reads what the body declares
+/// above it, as the body reads its declarations in their order (IEEE
+/// 1800-2017 §13.3, §13.4, §6.20): a parameter the body declares, through
+/// other parameters, and a type the scope around declares, which is no
+/// declaration of the completing declaration's own. A parameter read ahead
+/// of a port is declared once, and what is wrong with it is reported once,
+/// without a call where a static initializer applies. The order is kept: a
+/// parameter the body declares below the completing declaration is not read
+/// by it, and a port read after the one that needed a parameter reads a
+/// name as it stood. A body that is circular is an error.
+#[test]
+fn a_completing_declaration_reads_what_the_body_declares_above_it() {
+    let read = |module: &str, body: &str, ports: &str, call: &str| {
+        systemverilog(&format!(
+            "module top;\n  {module}\n  function automatic int f;\n    {ports}\n    {body}\n    \
+             f = $bits(b);\n  endfunction\n  initial $display(\"%0d\", {call});\nendmodule\n"
+        ))
+    };
+    let ports = "input a;\n    input [$bits(a)-1:0] b;";
+    for (module, body, types) in [
+        // A type the scope around declares.
+        ("localparam type T = int;", "T a;", ["int", "logic [31:0]"]),
+        (
+            "parameter type T = logic [7:0];",
+            "T a;",
+            ["logic [7:0]", "logic [7:0]"],
+        ),
+        (
+            "localparam type T = byte;",
+            "T a;\n    localparam type U = int;",
+            ["byte", "logic [7:0]"],
+        ),
+        // A type and parameters the body declares above the declaration.
+        ("", "localparam type T = int;\n    T a;", ["int", "logic [31:0]"]),
+        (
+            "",
+            "localparam type T = logic [7:0];\n    T a;",
+            ["logic [7:0]", "logic [7:0]"],
+        ),
+        (
+            "",
+            "localparam N = 4;\n    localparam M = N * 2;\n    localparam type T = logic [M-1:0];\n    \
+             T a;",
+            ["logic [7:0]", "logic [7:0]"],
+        ),
+        (
+            "localparam int N = 3;",
+            "localparam N = 8;\n    localparam type T = logic [N-1:0];\n    T a;",
+            ["logic [7:0]", "logic [7:0]"],
+        ),
+        // The order is kept: `N` is the module's where `a` is declared.
+        (
+            "localparam int N = 3;",
+            "reg [N-1:0] a;\n    localparam N = 8;",
+            ["logic [2:0]", "logic [2:0]"],
+        ),
+    ] {
+        let found = read(module, body, ports, "f(1, 1)");
+        assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+        assert_eq!(argument_types(&found, "f"), types, "{body}");
+    }
+
+    // A port read after the one that needed the parameter `N` reads `N` as
+    // it stood there: the module's.
+    let found = read(
+        "localparam int N = 4;",
+        "localparam N = 2;\n    reg [N-1:0] a;",
+        "input a;\n    input [$bits(a)-1:0] b;\n    input [N-1:0] c;",
+        "f(1, 1, 1)",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        argument_types(&found, "f"),
+        ["logic [1:0]", "logic [1:0]", "logic [3:0]"]
+    );
+
+    // An attribute instance before a declaration of the body (IEEE
+    // 1800-2017 A.2.6, A.2.8) hides neither a port, a parameter nor the
+    // completing declaration, and the name it gives declares nothing.
+    for (module, body, types) in [
+        (
+            "",
+            "(* keep *) localparam N = 2;\n    (* keep *) reg [N-1:0] a;",
+            ["logic [1:0]", "logic [1:0]"],
+        ),
+        (
+            "localparam int N = 3;",
+            "(* N *) reg [N-1:0] a;",
+            ["logic [2:0]", "logic [2:0]"],
+        ),
+    ] {
+        let ports = "(* keep *) input a;\n    (* keep *) input [$bits(a)-1:0] b;";
+        let found = read(module, body, ports, "f(1, 1)");
+        assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+        assert_eq!(argument_types(&found, "f"), types, "{body}");
+    }
+
+    // A parameter read ahead of a port is declared once, and what is wrong
+    // with it is reported once: by a call that reaches the subroutine, and
+    // without one where a static initializer applies it.
+    let missing = "`MISSING` is not a name this scope knows";
+    for (lifetime, call) in [
+        ("automatic", "initial $display(\"%0d\", f(1, 1));"),
+        ("", "initial $display(\"done\");"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  function {lifetime} int f;\n    input a;\n    \
+             input [$bits(a)-1:0] b;\n    localparam N = 2 + MISSING;\n    reg [N-1:0] a;\n    \
+             int c = 1;\n    f = $bits(b);\n  endfunction\n  {call}\nendmodule\n"
+        ));
+        let reported = problems(&found, Severity::Error);
+        assert_eq!(
+            reported
+                .iter()
+                .filter(|problem| problem.contains(missing))
+                .count(),
+            1,
+            "{lifetime}: {}",
+            found.render()
+        );
+        assert!(
+            reported.iter().all(|problem| !problem.contains("twice")),
+            "{lifetime}: {}",
+            found.render()
+        );
+    }
+
+    // A body that is circular stays an error: `a` reads `b`, whose type
+    // reads the type of `a`, through a parameter and through a type.
+    let refusal = "a port type that names an argument whose later declaration reads a name of \
+                  the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated \
+                  yet";
+    for (body, rest) in [
+        (
+            "localparam N = $bits(b);\n    reg [N-1:0] a;",
+            &["top.sv:6:20: `$bits(b)` gave no value"][..],
+        ),
+        (
+            "localparam type T = logic [$bits(b)-1:0];\n    T a;",
+            &[
+                "top.sv:6:32: `$bits(b)-1` gave no value",
+                "top.sv:7:5: a struct, an enum, a union, a chandle or a type named by an \
+                 identifier (IEEE 1800 clause 6) is not elaborated yet",
+            ][..],
+        ),
+    ] {
+        let found = read("", body, ports, "f(1, 1)");
+        let mut expected = vec![format!("top.sv:5:18: {refusal}")];
+        expected.extend(rest.iter().map(|problem| (*problem).to_owned()));
+        assert_eq!(problems(&found, Severity::Error), expected, "{body}");
     }
 }
 
