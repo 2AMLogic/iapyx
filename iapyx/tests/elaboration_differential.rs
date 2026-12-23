@@ -23453,6 +23453,214 @@ fn root_paths_are_targets_of_assignments_as_verilator_writes_them() {
     }
 }
 
+/// A name that opens with the `package_scope` of the compilation unit,
+/// `$unit ::` (IEEE 1800-2017 A.1.9, §3.12.1), is the target of each
+/// assignment and the event of a trigger as a path from `$root` is (A.8.5
+/// `variable_lvalue`, A.4.2 `net_lvalue`, A.6.5 `event_trigger`): Verilator
+/// 5.054 reads each form and writes the object of the compilation unit, and
+/// Icarus Verilog 13.0 refuses each with a syntax error, as it refuses
+/// `$unit::x = 1;`. The initialization of a `for` header (A.6.8) takes a
+/// `variable_lvalue` too, and there Verilator refuses as well. A `defparam`
+/// and a `disable` name a parameter or a block that no `package_scope`
+/// precedes, and each is a syntax error both references make. Elaboration
+/// reads no name through `$unit ::` yet: it reports each target as it
+/// reports `$unit::x = 1;`, once at each name, and the two errors at the
+/// `$unit`.
+#[test]
+fn unit_scope_targets_are_read_as_verilator_reads_them() {
+    type Read = Result<(), &'static str>;
+    // The declarations of the compilation unit: the first four lines of each program.
+    let unit = concat!("int x;\n", "wire [3:0] w;\n", "event e;\n", "int i;\n");
+    // What a name through `$unit ::` is in `top`, whether elaboration reads
+    // it, and what each reference does with it.
+    let rows: [(&str, &str, bool, Read, Read); 4] = [
+        (
+            "as the target of each assignment and as the event of a trigger",
+            concat!(
+                "  assign $unit::w = 1;\n",
+                "  initial begin\n",
+                "    $unit::x = 1; force $unit::x = 3; release $unit::x;\n",
+                "    assign $unit::x = 4; deassign $unit::x; ++$unit::x; --$unit::x;\n",
+                "    -> $unit::e; ->> $unit::e;\n",
+                "  end\n",
+            ),
+            true,
+            Err("syntax error"),
+            Ok(()),
+        ),
+        (
+            "in the initialization of a `for` header",
+            "  initial for ($unit::i = 0; $unit::i < 2; $unit::i++) ;\n",
+            true,
+            Err("syntax error"),
+            Err("syntax error, unexpected IDENTIFIER, expecting IDENTIFIER-for-type"),
+        ),
+        (
+            "as the target of a `defparam`",
+            "  leaf u(); defparam $unit::top.u.P = 3;\n",
+            false,
+            Err("syntax error"),
+            Err("syntax error, unexpected $unit"),
+        ),
+        (
+            "as the block or the task of a `disable`",
+            "  initial disable $unit::b;\n",
+            false,
+            Err("syntax error"),
+            Err("syntax error, unexpected $unit"),
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "unit-scope-targets");
+    let mut failures = Vec::new();
+    for (index, (form, items, read, icarus, verilator)) in rows.iter().enumerate() {
+        let program = format!(
+            "{unit}module leaf; parameter P = 1; endmodule\nmodule top;\n{items}endmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&program);
+        assert_eq!(parsed.is_ok(), *read, "{form}: {}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(!found.design.is_complete(), "{form}");
+        // Where each `$unit ::` of `top` stands, as a diagnostic names it.
+        // The declarations of the compilation unit are not elaborated yet
+        // either, and report the same in each program: left out.
+        let names: Vec<String> = program
+            .lines()
+            .enumerate()
+            .skip(5)
+            .flat_map(|(line, text)| {
+                text.match_indices("$unit::")
+                    .map(move |(at, _)| format!("{}:{}", line + 1, at + 1))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(!names.is_empty(), "{form}");
+        let reported: Vec<String> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| !diagnostic.message.starts_with("an item of IEEE 1800"))
+            .map(|diagnostic| {
+                let position = diagnostic
+                    .loc
+                    .and_then(|loc| found.design.position(loc))
+                    .expect("a position")
+                    .to_string();
+                format!("{position}: {}", diagnostic.message)
+            })
+            .collect();
+        let hierarchical = format!(
+            "a hierarchical reference ({}) is not elaborated yet",
+            Section::Names.citation()
+        );
+        if *read {
+            let wanted: Vec<String> = names
+                .iter()
+                .map(|at| format!("top.sv:{at}: {hierarchical}"))
+                .collect();
+            assert_eq!(reported, wanted, "{form}: {}", found.render());
+        } else {
+            let at_unit = format!("top.sv:{}: expected a name", names[0]);
+            assert!(
+                reported.contains(&at_unit),
+                "{form}: {at_unit} is not among {reported:?}\n{}",
+                found.render()
+            );
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        let model = work.path().join(format!("case{index}.vvp"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let expected = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            let as_recorded = match expected {
+                Ok(()) => accepted,
+                Err(message) => !accepted && printed.contains(message),
+            };
+            if !as_recorded {
+                failures.push(format!(
+                    "{simulator} {version} reads a name through `$unit ::` {form} otherwise than \
+                     recorded: {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // Verilator writes the objects of the compilation unit through each
+    // form: the net of a continuous assignment, the variable of a `force`,
+    // of a procedural `assign`, of `++` and `--`, and the events of a
+    // blocking and of a nonblocking trigger, each of which resumes the
+    // process waiting for it.
+    let program = concat!(
+        "int x;\n",
+        "wire [3:0] w;\n",
+        "event e, f;\n",
+        "int n = 0, m = 0;\n",
+        "module top;\n",
+        "  assign $unit::w = 1;\n",
+        "  always @($unit::e) $unit::n = $unit::n + 1;\n",
+        "  always @($unit::f) $unit::m = $unit::m + 1;\n",
+        "  initial begin\n",
+        "    $unit::x = 1;\n",
+        "    #1 $display(\"unit x=%0d w=%0d\", $unit::x, $unit::w);\n",
+        "    force $unit::x = 2;\n",
+        "    #1 $display(\"unit forced %0d\", $unit::x);\n",
+        "    release $unit::x;\n",
+        "    #1 $display(\"unit released %0d\", $unit::x);\n",
+        "    assign $unit::x = 3;\n",
+        "    #1 $display(\"unit assigned %0d\", $unit::x);\n",
+        "    deassign $unit::x;\n",
+        "    #1 $display(\"unit deassigned %0d\", $unit::x);\n",
+        "    ++$unit::x;\n",
+        "    --$unit::x;\n",
+        "    #1 $display(\"unit incdec %0d\", $unit::x);\n",
+        "    -> $unit::e;\n",
+        "    ->> $unit::f;\n",
+        "    #1 $display(\"unit events %0d %0d\", $unit::n, $unit::m);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let source = work.path().join("run.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in &references {
+        let ran = if *simulator == "iverilog" {
+            run_iverilog(&source, work.path(), 4)
+        } else {
+            run_verilator(&source, work.path(), 4)
+        };
+        if *simulator == "iverilog" {
+            let Err(refused) = ran else {
+                panic!("{simulator} {version} reads a program with `$unit ::`")
+            };
+            assert!(
+                refused.contains("syntax error"),
+                "{simulator} {version}: {refused}"
+            );
+        } else {
+            let ran = ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(
+                lines(&ran),
+                [
+                    "unit assigned 3",
+                    "unit deassigned 3",
+                    "unit events 1 1",
+                    "unit forced 2",
+                    "unit incdec 3",
+                    "unit released 2",
+                    "unit x=1 w=1",
+                ],
+                "{simulator} {version}"
+            );
+        }
+    }
+}
+
 /// "It is not possible to have two nested loop generate constructs that use
 /// the same genvar" (IEEE 1800-2017 §27.4): the index of a loop is an
 /// implicit localparam inside each block of it. The nesting is a property of

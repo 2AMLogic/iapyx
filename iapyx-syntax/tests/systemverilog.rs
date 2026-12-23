@@ -1876,6 +1876,267 @@ fn unit_scope_names_the_target_of_an_assignment_at_the_start_of_a_statement() {
     }
 }
 
+/// `$unit ::` is a `package_scope` (§A.1.9, §3.12.1), which the left-hand
+/// side of each assignment admits as it admits `$root .` (A.8.5
+/// `variable_lvalue`, A.4.2 `net_lvalue`): the target of a continuous
+/// assignment, of `force`, `release`, a procedural `assign` and `deassign`,
+/// of `++` and `--`, and of the initialization of a `for` header (A.6.8)
+/// reads the same path as at the start of a blocking assignment, and it
+/// names the event of `->` and `->>` (A.6.5). `disable` and `defparam` name
+/// a block or a parameter that no `package_scope` precedes, and each stays
+/// a syntax error.
+#[test]
+fn unit_scope_names_the_target_of_each_assignment_and_the_event_of_a_trigger() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  assign $unit::w = 1;\n",
+        "  assign $unit::w[2] = 1, $unit::w[1] = 0;\n",
+        "  initial begin\n",
+        "    force $unit::x = 3;\n",
+        "    release $unit::x;\n",
+        "    assign $unit::x = 4;\n",
+        "    deassign $unit::x;\n",
+        "    ++$unit::x;\n",
+        "    --$unit::x;\n",
+        "    -> $unit::e;\n",
+        "    ->> $unit::e;\n",
+        "    for ($unit::i = 0; $unit::i < 2; $unit::i++) ;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let statements = initial_statements(&parsed);
+    assert_eq!(
+        statements
+            .iter()
+            .map(|stmt| stmt.kind().name())
+            .collect::<Vec<_>>(),
+        [
+            "procd",
+            "procd",
+            "procd",
+            "procd",
+            "increment",
+            "increment",
+            "trigger",
+            "trigger",
+            "for"
+        ]
+    );
+    let lvalues = |parsed: &iapyx_syntax::Parse| -> Vec<String> {
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == LVALUE)
+            .map(|node| node.text().to_string())
+            .collect()
+    };
+    assert_eq!(
+        lvalues(&parsed),
+        [
+            "$unit::w",
+            "$unit::w[2]",
+            "$unit::w[1]",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::i",
+            "$unit::i",
+        ]
+    );
+    // Every path, as written: `$unit` is its first segment and a system
+    // identifier, as in `$unit::x = 1;`.
+    let paths: Vec<String> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == PATH_EXPR)
+        .filter_map(ast::PathExpr::cast)
+        .map(|path| {
+            assert_eq!(path.segments().next(), Some("$unit".to_string()));
+            assert_eq!(path.segments().count(), 2);
+            assert!(path.is_system());
+            path.syntax().text().to_string()
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "$unit::w",
+            "$unit::w[2]",
+            "$unit::w[1]",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::e",
+            "$unit::e",
+            "$unit::i",
+            "$unit::i",
+            "$unit::i",
+        ]
+    );
+    for (index, keyword, value) in [
+        (0, "force", Some("3")),
+        (1, "release", None),
+        (2, "assign", Some("4")),
+        (3, "deassign", None),
+    ] {
+        let StmtKind::ProcdAssign(assign) = statements[index].kind() else {
+            panic!("{:?}", statements[index].kind())
+        };
+        assert_eq!(assign.keyword(), Some(keyword));
+        assert_eq!(assign.lvalue().unwrap().text(), "$unit::x");
+        assert_eq!(
+            assign.value().map(|value| value.text().to_string()),
+            value.map(str::to_string)
+        );
+    }
+    for (index, operator) in [(4, "++"), (5, "--")] {
+        let StmtKind::IncDec(increment) = statements[index].kind() else {
+            panic!("{:?}", statements[index].kind())
+        };
+        assert!(increment.is_prefix());
+        assert_eq!(increment.operator(), Some(operator));
+        assert_eq!(increment.lvalue().unwrap().text(), "$unit::x");
+    }
+    for (index, nonblocking) in [(6, false), (7, true)] {
+        let StmtKind::Trigger(trigger) = statements[index].kind() else {
+            panic!("{:?}", statements[index].kind())
+        };
+        assert_eq!(trigger.is_nonblocking(), nonblocking);
+        let event = trigger.event().unwrap();
+        assert_eq!(event.segments().collect::<Vec<_>>(), ["$unit", "e"]);
+        assert!(event.is_system());
+        assert_eq!(event.selects().count(), 0);
+    }
+    let StmtKind::For(for_stmt) = statements[8].kind() else {
+        panic!("{:?}", statements[8].kind())
+    };
+    let spec = for_stmt.spec().unwrap();
+    assert_eq!(spec.text(), "$unit::i = 0; $unit::i < 2; $unit::i++");
+    let initialization = spec
+        .descendants()
+        .find(|node| node.kind() == BLOCKING_ASSIGN)
+        .unwrap();
+    let initialization = ast::BlockingAssign::cast(initialization).unwrap();
+    assert_eq!(initialization.lvalue().unwrap().text(), "$unit::i");
+    assert_eq!(initialization.value().unwrap().text(), "0");
+
+    // A concatenation, an increment of `$unit::i` as the step of a `for`
+    // header, an event control, a task called through `$unit`, a system
+    // task at the start of a statement and `$unit` alone are read as
+    // before; a compound assignment in a `for` step reads the same target.
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  assign {$unit::a, $unit::b} = 2;\n",
+        "  initial begin\n",
+        "    {$unit::a, $unit::b} = 2;\n",
+        "    for (i = 0; i < 2; $unit::i++) ;\n",
+        "    for (i = 0; i < 2; $unit::i += 1) ;\n",
+        "    @($unit::e) $display(\"x\", $unit::e);\n",
+        "    $unit::t(3);\n",
+        "    $finish;\n",
+        "    $unit;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let statements = initial_statements(&parsed);
+    assert_eq!(
+        statements
+            .iter()
+            .map(|stmt| stmt.kind().name())
+            .collect::<Vec<_>>(),
+        ["blocking", "for", "for", "event", "task", "task", "task"]
+    );
+    assert_eq!(
+        lvalues(&parsed),
+        [
+            "{$unit::a, $unit::b}",
+            "{$unit::a, $unit::b}",
+            "i",
+            "$unit::i",
+            "i",
+            "$unit::i",
+        ]
+    );
+    let calls: Vec<Vec<String>> = statements[4..]
+        .iter()
+        .map(|stmt| match stmt.kind() {
+            StmtKind::Task(task) => task
+                .call()
+                .expect("the task enable is a call")
+                .callee()
+                .unwrap()
+                .segments()
+                .collect(),
+            kind => panic!("{kind:?}"),
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            vec!["$unit".to_string(), "t".to_string()],
+            vec!["$finish".to_string()],
+            vec!["$unit".to_string()],
+        ]
+    );
+
+    // `disable` names a block or a task, `defparam` a parameter and a loop
+    // generate construct its genvar by an identifier no `package_scope`
+    // precedes (A.6.5, §12.2.1, A.4.2): each is refused at the `$unit`.
+    for (source, target) in [
+        ("module m; initial disable $unit::b; endmodule", "$unit::b"),
+        ("module m; defparam $unit::u.P = 1; endmodule", "$unit::u.P"),
+        (
+            "module m; for (genvar $unit::i = 0; $unit::i < 2; $unit::i++) begin : g end endmodule",
+            "$unit::i",
+        ),
+        (
+            "module m; genvar i; for (i = 0; i < 2; $unit::i++) begin : g end endmodule",
+            "$unit::i",
+        ),
+    ] {
+        let parsed = round_trip(source);
+        let [diagnostic, ..] = parsed.diagnostics() else {
+            panic!("{source}: one diagnostic\n{}", parsed.render("test.sv"))
+        };
+        assert_eq!(diagnostic.message, "expected a name", "{target}: {source}");
+        assert_eq!(
+            parsed.syntax().text_at(diagnostic.range),
+            "$unit",
+            "{source}"
+        );
+    }
+    // A trigger whose event is missing or unscoped is reported at the name.
+    for statement in ["-> $unit::;", "-> $unit;", "-> $unit e;"] {
+        let parsed = round_trip(&format!("module m; initial {statement} endmodule"));
+        assert!(
+            parsed.render("test.sv").contains("expected a name"),
+            "{statement}: {}",
+            parsed.render("test.sv")
+        );
+    }
+    // IEEE 1364-2005 has no `$unit`: read as Verilog-2005 each is a syntax error.
+    for item in [
+        "assign $unit::w = 1;",
+        "initial force $unit::x = 3;",
+        "initial release $unit::x;",
+        "initial assign $unit::x = 4;",
+        "initial deassign $unit::x;",
+        "initial ++$unit::x;",
+        "initial --$unit::x;",
+        "initial -> $unit::e;",
+        "initial for ($unit::i = 0; $unit::i < 2; $unit::i++) ;",
+    ] {
+        let source = format!("module m; {item} endmodule");
+        assert!(!Language::Verilog2005.parse(&source).is_ok(), "{item}");
+    }
+}
+
 /// A hierarchical name that starts at `$root` is read where one that
 /// starts with an identifier is the target of a write, or names an event,
 /// a block or a task (IEEE 1800-2017 A.9.3 `hierarchical_identifier`, in
