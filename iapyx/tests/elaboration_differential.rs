@@ -23447,16 +23447,18 @@ fn unit_scope_targets_are_read_as_verilator_reads_them() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     // Verilator writes the objects of the compilation unit through each
     // form: the net of a continuous assignment, the variable of a `force`,
-    // of a procedural `assign`, of `++` and `--`, and the event of a
-    // trigger, which resumes the process waiting for it.
+    // of a procedural `assign`, of `++` and `--`, and the events of a
+    // blocking and of a nonblocking trigger, each of which resumes the
+    // process waiting for it.
     let program = concat!(
         "int x;\n",
         "wire [3:0] w;\n",
-        "event e;\n",
-        "int n = 0;\n",
+        "event e, f;\n",
+        "int n = 0, m = 0;\n",
         "module top;\n",
         "  assign $unit::w = 1;\n",
         "  always @($unit::e) $unit::n = $unit::n + 1;\n",
+        "  always @($unit::f) $unit::m = $unit::m + 1;\n",
         "  initial begin\n",
         "    $unit::x = 1;\n",
         "    #1 $display(\"unit x=%0d w=%0d\", $unit::x, $unit::w);\n",
@@ -23472,7 +23474,8 @@ fn unit_scope_targets_are_read_as_verilator_reads_them() {
         "    --$unit::x;\n",
         "    #1 $display(\"unit incdec %0d\", $unit::x);\n",
         "    -> $unit::e;\n",
-        "    #1 $display(\"unit events %0d\", $unit::n);\n",
+        "    ->> $unit::f;\n",
+        "    #1 $display(\"unit events %0d %0d\", $unit::n, $unit::m);\n",
         "  end\n",
         "endmodule\n",
     );
@@ -23501,7 +23504,7 @@ fn unit_scope_targets_are_read_as_verilator_reads_them() {
                 [
                     "unit assigned 3",
                     "unit deassigned 3",
-                    "unit events 1",
+                    "unit events 1 1",
                     "unit forced 2",
                     "unit incdec 3",
                     "unit released 2",
