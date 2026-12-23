@@ -165,6 +165,7 @@ impl Elaborator<'_> {
     }
 
     fn declare_subroutine(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<PendingInitializers> {
+        self.refuse_body_ports_beside_a_list(node);
         self.refuse_verilog_2005_defaults(node);
         self.refuse_verilog_2005_initializers(node);
         // A diagnostic of the declaration waits until a call reaches the
@@ -192,6 +193,41 @@ impl Elaborator<'_> {
                 }
                 None
             }
+        }
+    }
+
+    /// A port declared in the body of a task or a function whose header
+    /// lists its ports is a syntax error at the declaration, in both
+    /// languages and when the list is empty: the production with a list in
+    /// parentheses is followed by block item declarations alone, and the
+    /// one a port declaration belongs to has no parentheses (IEEE 1800-2017
+    /// A.2.6, A.2.7). Icarus Verilog refuses it where Verilator adds the
+    /// port to the list. It is the program's error and not the call's, so
+    /// it is reported at once, whether or not a call reaches the
+    /// subroutine. The arguments are the ones the header lists.
+    fn refuse_body_ports_beside_a_list(&mut self, node: &SyntaxNode) {
+        if node.child_node(ARG_LIST).is_none() {
+            return;
+        }
+        let (what, clause) = if node.kind() == TASK_DECL {
+            ("task", "A.2.7")
+        } else {
+            ("function", "A.2.6")
+        };
+        // One declaration can name several ports, `input a, b;`.
+        for port in node
+            .child_nodes(BLOCK_ITEM)
+            .filter_map(|item| item.child_node(TF_PORT))
+        {
+            let at = self.loc(&port);
+            self.error(
+                Code::Syntax,
+                at,
+                format!(
+                    "a {what} whose header lists its ports in parentheses declares no port in \
+                     its body (IEEE 1800-2017 {clause})"
+                ),
+            );
         }
     }
 

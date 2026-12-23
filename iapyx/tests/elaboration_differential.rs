@@ -102,6 +102,11 @@
 //! elaboration follows the standard and Verilator in both languages; an
 //! instance before the first statement of a body, which both read, stays
 //! with the statement.
+//! Another pins a port the body of a task or a function declares when
+//! the header lists its ports in parentheses: Icarus Verilog 13.0 refuses
+//! it with a syntax error, Verilator 5.054 adds it to the listed ports,
+//! and elaboration follows the standard and Icarus Verilog, and reports
+//! the declaration.
 //! Another pins a select in a port of
 //! a non-ANSI header: Icarus Verilog 13.0 binds the selected bits, Verilator
 //! binds the whole object of a plain select port and refuses the alias form,
@@ -15194,6 +15199,150 @@ fn calls_that_do_not_fit_their_subroutine_are_refused_as_the_references_refuse_t
                     "case {index}, {simulator} {version}: printed {printed:?}, wanted `{wanted}`; \
                      make the record in docs/elaboration-coverage.md again"
                 ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A port the body of a task or a function declares when the header lists
+/// its ports in parentheses. The production with a list is followed by
+/// block item declarations alone (IEEE 1800-2017 A.2.6, A.2.7), so each
+/// program is a syntax error here at the body port, in both languages.
+/// Icarus Verilog 13.0 refuses each with a syntax error on that line.
+/// Verilator 5.054 adds the port to the ones the header lists: it refuses
+/// a call that leaves the port out, reads one that gives it a value, reads
+/// a function nothing calls, and refuses a body port with the name of a
+/// listed one. The disagreement is recorded in `elaboration-coverage.md`.
+#[test]
+fn a_port_declared_in_the_body_beside_a_port_list_is_refused_as_icarus_refuses_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "body-ports");
+    const MISSING: Option<&str> = Some("Missing argument on non-defaulted argument 'b'");
+    let both: &[Language] = &[Language::Verilog2005, Language::SystemVerilog];
+    let sv: &[Language] = &[Language::SystemVerilog];
+    // The items of the module, the line of the body port, the languages
+    // the program is read as, and the error Verilator gives, `None` where
+    // it reads the program.
+    type Case<'a> = (&'a str, u32, &'a [Language], Option<&'a str>);
+    let cases: [Case<'_>; 10] = [
+        (
+            "  function [7:0] f(input [3:0] a);\n    input [7:0] b;\n    f = a;\n  endfunction\n  \
+             initial r = f(3);\n",
+            4,
+            both,
+            MISSING,
+        ),
+        (
+            "  task t(input [3:0] a);\n    input [7:0] b;\n    r = a;\n  endtask\n  \
+             initial t(3);\n",
+            4,
+            both,
+            MISSING,
+        ),
+        // After a variable of the body.
+        (
+            "  function [7:0] f(input [3:0] a);\n    reg [7:0] c;\n    input [7:0] b;\n    \
+             f = a;\n  endfunction\n  initial r = f(3);\n",
+            5,
+            &[Language::Verilog2005],
+            MISSING,
+        ),
+        (
+            "  task t(input [3:0] a);\n    reg [7:0] c;\n    input [7:0] b;\n    r = a;\n  \
+             endtask\n  initial t(3);\n",
+            5,
+            &[Language::Verilog2005],
+            MISSING,
+        ),
+        // A list with no port in it.
+        (
+            "  task t();\n    input [7:0] b;\n    r = 1;\n  endtask\n  initial t();\n",
+            4,
+            sv,
+            MISSING,
+        ),
+        // The call gives the body port a value.
+        (
+            "  function [7:0] f(input [3:0] a);\n    input [7:0] b;\n    f = a + b;\n  \
+             endfunction\n  initial r = f(3, 4);\n",
+            4,
+            both,
+            None,
+        ),
+        // Nothing calls the function.
+        (
+            "  function [7:0] f(input [3:0] a);\n    input [7:0] b;\n    f = a;\n  \
+             endfunction\n",
+            4,
+            both,
+            None,
+        ),
+        // The body declares the name the header lists again.
+        (
+            "  function [7:0] f(input [3:0] a);\n    input [7:0] a;\n    f = a;\n  \
+             endfunction\n  initial r = f(3);\n",
+            4,
+            both,
+            Some("Duplicate declaration of signal: 'a'"),
+        ),
+        // A constant expression calls the function.
+        (
+            "  function [7:0] f(input [3:0] a);\n    input [7:0] b;\n    f = a;\n  \
+             endfunction\n  localparam P = f(3);\n",
+            4,
+            sv,
+            MISSING,
+        ),
+        (
+            "  function [7:0] f(input [3:0] a);\n    input [7:0] b;\n    f = a;\n  \
+             endfunction\n  localparam Q = f(3, 4);\n",
+            4,
+            sv,
+            None,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (index, (items, line, languages, verilator)) in cases.iter().enumerate() {
+        let source = format!("module top;\n  reg [7:0] r;\n{items}endmodule\n");
+        for language in *languages {
+            let at = format!("case {index}, read as {language:?}");
+            let parsed = language.parse(&source);
+            assert!(parsed.is_ok(), "{at}: {}", parsed.render("top.sv"));
+            let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+            let reported = found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == Code::Syntax)
+                .count();
+            let rendered = found.render();
+            if reported != 1 || !rendered.contains(&format!("top.sv:{line}:5: error: ")) {
+                failures.push(format!("{at}: iapyx reports {rendered:?}"));
+            }
+            let ending = match language {
+                Language::Verilog2005 => "v",
+                Language::SystemVerilog => "sv",
+            };
+            let path = work.path().join(format!("case{index}.{ending}"));
+            fs::write(&path, &source).expect("the source");
+            let model = work.path().join(format!("case{index}.vvp"));
+            for (simulator, _path, version) in &references {
+                let flags = reference_flags(simulator, *language);
+                let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
+                let as_recorded = if *simulator == "iverilog" {
+                    !accepted && printed.contains(&format!(":{line}: syntax error"))
+                } else {
+                    match verilator {
+                        Some(error) => !accepted && printed.contains(error),
+                        None => accepted,
+                    }
+                };
+                if !as_recorded {
+                    failures.push(format!(
+                        "{at}: {simulator} {version} accepted: {accepted}, printed {printed:?}; \
+                         make the record in docs/elaboration-coverage.md again"
+                    ));
+                }
             }
         }
     }

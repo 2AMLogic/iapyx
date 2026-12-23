@@ -2583,8 +2583,16 @@ fn functions_and_tasks_with_the_new_port_forms() {
     assert_eq!(functions[1].ports().count(), 0);
     let task = ast::TaskDecl::cast(node(&parsed, TASK_DECL)).unwrap();
     assert!(!task.is_automatic());
-    assert_eq!(task.ports().count(), 2);
-    assert_eq!(task.ports().nth(1).unwrap().direction(), Some("input"));
+    // The body declares `y` beside the list of the header, which is an item
+    // of the body and no port of the task (A.2.7).
+    let ports: Vec<_> = task.ports().collect();
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0].name(), Some("N"));
+    let items: Vec<_> = task.items().collect();
+    assert_eq!(items.len(), 1);
+    let declared = ast::TfPort::cast(items[0].child_node(TF_PORT).unwrap()).unwrap();
+    assert_eq!(declared.name(), Some("y"));
+    assert_eq!(declared.direction(), Some("input"));
 }
 
 #[test]

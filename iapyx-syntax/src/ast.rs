@@ -1733,6 +1733,22 @@ impl Initial {
     }
 }
 
+/// The ports of a task or a function: those of the list in its header, or
+/// those of the declarations of its body when the header has no list.
+fn subroutine_ports(node: &SyntaxNode) -> impl Iterator<Item = TfPort> + use<> {
+    let header = node.child_node(ARG_LIST);
+    let body = header
+        .is_none()
+        .then(|| node.child_nodes(BLOCK_ITEM))
+        .into_iter()
+        .flatten();
+    header
+        .into_iter()
+        .chain(body)
+        .flat_map(|list| list.child_nodes(TF_PORT))
+        .filter_map(TfPort::cast)
+}
+
 impl FunctionDecl {
     /// The function's name.
     pub fn name(&self) -> Option<&str> {
@@ -1755,9 +1771,12 @@ impl FunctionDecl {
             .map(|token| self.0.text_at(token.text_range()))
     }
 
-    /// The ports declared in the header or in the body.
+    /// The ports of the function: the ones its header lists, or the ones its
+    /// body declares when the header has no list. An empty list, `()`, is a
+    /// list. A port the body declares beside a list is illegal (IEEE
+    /// 1800-2017 A.2.6) and is not one of them.
     pub fn ports(&self) -> impl Iterator<Item = TfPort> + use<> {
-        self.0.descendants().filter_map(TfPort::cast)
+        subroutine_ports(&self.0)
     }
 
     /// The declarations at the start of the body.
@@ -1782,9 +1801,12 @@ impl TaskDecl {
         has_direct_token(&self.0, KW_automatic)
     }
 
-    /// The ports declared in the header or in the body.
+    /// The ports of the task: the ones its header lists, or the ones its
+    /// body declares when the header has no list. An empty list, `()`, is a
+    /// list. A port the body declares beside a list is illegal (IEEE
+    /// 1800-2017 A.2.7) and is not one of them.
     pub fn ports(&self) -> impl Iterator<Item = TfPort> + use<> {
-        self.0.descendants().filter_map(TfPort::cast)
+        subroutine_ports(&self.0)
     }
 
     /// The declarations at the start of the body.
