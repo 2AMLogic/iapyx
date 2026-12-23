@@ -2270,6 +2270,8 @@ fn a_module_item_without_its_closer_preserves_following_descriptions() {
     ] {
         for (kind, keyword, body) in [
             (PACKAGE_DECL, "package", "; int y; endpackage"),
+            (PACKAGE_DECL, "package automatic", "; int y; endpackage"),
+            (PACKAGE_DECL, "package static", "; int y; endpackage"),
             (
                 UDP_DECL,
                 "primitive",
@@ -2472,6 +2474,8 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
         "primitive x(q, a); output q; input a; table 0 : 0; 1 : 1; endtable endprimitive";
     const CONFIG: &str = "config x; design a; endconfig";
     const PACKAGE: &str = "package x; int y; endpackage";
+    const PACKAGE_AUTOMATIC: &str = "package automatic x; int y; endpackage";
+    const PACKAGE_STATIC: &str = "package static x; int y; endpackage";
     const INTERFACE: &str = "interface x; int y; endinterface";
     const PROGRAM: &str = "program automatic x; int y; endprogram";
     const EXTERN_PROGRAM: &str = "extern program x;";
@@ -2481,6 +2485,8 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
         PRIMITIVE,
         CONFIG,
         PACKAGE,
+        PACKAGE_AUTOMATIC,
+        PACKAGE_STATIC,
         "extern module x;",
         "(* keep *) extern macromodule x;",
     ];
@@ -2582,6 +2588,54 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
         "t.sv:1:19: error: expected a module name\n"
     );
     assert_eq!(root_texts(&parse).len(), 1);
+}
+
+#[test]
+fn a_package_declaration_reads_a_lifetime_before_its_name() {
+    // `package_declaration` of IEEE 1800-2017 reads `package [ lifetime ]
+    // package_identifier ;`, with `lifetime ::= static | automatic`
+    // (§A.2.1.3). Icarus Verilog 13.0 (`-g2012`) and Verilator 5.054 accept
+    // both forms. The keyword is a token of the declaration itself, before
+    // its name, as a class's is.
+    for (lifetime, kind) in [("automatic", KW_automatic), ("static", KW_static)] {
+        for (attributes, label) in [("", ""), ("(* keep *) ", ""), ("", " : p")] {
+            let source = format!("{attributes}package {lifetime} p; int y; endpackage{label}");
+            let parse = iapyx_syntax::parse_systemverilog(&source);
+            assert!(parse.is_ok(), "{}", parse.render("t.sv"));
+            assert_eq!(parse.syntax().text(), source);
+            assert_eq!(root_texts(&parse), [source.as_str()], "{source}");
+            let package = parse.syntax().child_node(PACKAGE_DECL).unwrap();
+            let shape: Vec<_> = package
+                .children_with_tokens()
+                .filter(|element| !element.kind().is_trivia())
+                .map(|element| element.kind())
+                .collect();
+            let attribute: &[SyntaxKind] = if attributes.is_empty() {
+                &[]
+            } else {
+                &[ATTRIBUTE]
+            };
+            let end_label: &[SyntaxKind] = if label.is_empty() {
+                &[]
+            } else {
+                &[COLON, NAME]
+            };
+            let expected: Vec<SyntaxKind> = attribute
+                .iter()
+                .copied()
+                .chain([KW_package, kind, NAME, SEMI, MODULE_ITEM, KW_endpackage])
+                .chain(end_label.iter().copied())
+                .collect();
+            assert_eq!(shape, expected, "{source}\n{}", dump(&parse.syntax()));
+            let package = ast::PackageDecl::cast(package).unwrap();
+            assert_eq!(package.name(), Some("p"), "{source}");
+            let items: Vec<_> = package
+                .items()
+                .map(|item| item.syntax().text().to_string())
+                .collect();
+            assert_eq!(items, ["int y;"], "{source}");
+        }
+    }
 }
 
 #[test]
