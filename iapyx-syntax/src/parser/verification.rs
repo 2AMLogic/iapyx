@@ -34,30 +34,6 @@ impl<'s> Parser<'s> {
         self.description(PROGRAM_DECL, KW_endprogram);
     }
 
-    /// `extern program name [ ( ports ) ] ;` (§A.1.2, §24.3): the header
-    /// of a program declared elsewhere, ended by its semicolon. The
-    /// definition that follows is a node of its own.
-    pub(super) fn extern_program_decl(&mut self) {
-        let mark = self.start(PROGRAM_DECL);
-        self.attributes();
-        self.bump(); // extern
-        self.bump(); // program
-        let header = self.start(MODULE_HEADER);
-        self.attributes();
-        self.opt_lifetime();
-        self.name();
-        self.opt_import_decls();
-        if self.at(HASH) {
-            self.param_list_paren();
-        }
-        if self.at(LPAREN) {
-            self.port_list();
-        }
-        self.expect(SEMI);
-        self.complete(header);
-        self.complete(mark);
-    }
-
     // ---- classes -------------------------------------------------------------
 
     /// `class_declaration` (§A.1.2, §8.1): `[virtual] class [lifetime] name
