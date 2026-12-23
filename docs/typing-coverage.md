@@ -441,7 +441,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - an index of a path in a statement the call does not run is checked for the names in it, and needs a constant value where the statement runs;
 - the name of a supported constant system function written in another case is reported in an index whether or not the statement runs, and a runtime system function in one is accepted where the statement does not run;
 - an index outside the declared range, or one with an `x` or a `z`, gives no element a value;
-- the rules of the body that need neither a type nor a scope, decided once for this reader and for elaboration: a `break` and a `continue` outside a loop and a `return` without a value are errors where they stand, in a statement that does not run and in a call that is not made
+- the rules of the body that need neither a type nor a scope, decided once for this reader and for elaboration: a `break` and a `continue` outside a loop and a `return` without a value are errors where they stand, in a statement that does not run and in a call that is not made;
+- a label before a statement names a block around it, and a `disable` of the name ends the statement, whatever its kind (IEEE 1800-2017 §9.3.5, §9.6.2);
+- the name of a block is declared in the scope the block stands in: a `begin ... end` without a name opens one only where it declares something (§9.3.4), and a `for` only where its header declares its variable, as elaboration reads them
 
 **Implemented by**
 
@@ -464,6 +466,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_misspelt_system_function_in_an_index_is_reported_whether_or_not_the_statement_runs`
 - `tests/typing_sv.rs::a_runtime_system_function_in_an_index_of_an_untaken_statement_is_accepted`
 - `tests/typing_sv.rs::a_constant_function_reports_a_name_declared_twice_in_one_scope`
+- `tests/typing_sv.rs::a_disable_in_a_constant_function_ends_the_statement_its_label_names`
+- `tests/typing_sv.rs::a_label_in_a_constant_function_declares_its_name_in_the_scope_it_stands_in`
+- `tests/typing_differential.rs::a_disable_of_a_labelled_statement_matches_verilator_at_runtime`
 
 ### 1364-2005 §17.11, §4.8.2
 

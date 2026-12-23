@@ -130,6 +130,22 @@ struct MatchedArguments {
     port_types: Vec<Option<DataType>>,
 }
 
+/// What is left to do after `statement` ran. A `disable` ends the statement
+/// that opens the block it names, whatever its kind, and the one after it
+/// runs next (IEEE 1800-2017 §9.3.5, §9.6.2).
+fn after_disable(statement: &ast::Stmt, ran: Ran) -> Ran {
+    match ran {
+        Ok(Flow::Disabled(target))
+            if statement
+                .block_scope()
+                .is_some_and(|(block, _)| block.text_range() == target) =>
+        {
+            Ok(Flow::Next)
+        }
+        ran => ran,
+    }
+}
+
 /// The bindings of a function body.
 struct Frame<'a> {
     declaring_scope: FunctionScope<'a>,
@@ -2543,7 +2559,9 @@ impl Frame<'_> {
                 }
             }
         }
-        match statement.kind() {
+        // A `disable` a statement inside this one ran is the value of its arm,
+        // not returned from it: this may be the statement it ends.
+        let ran = match statement.kind() {
             ast::StmtKind::Null => Ok(Flow::Next),
             ast::StmtKind::Unclassified => {
                 evaluator
@@ -2558,7 +2576,6 @@ impl Frame<'_> {
                 for inner in block.statements() {
                     match frame.execute(evaluator, &inner)? {
                         Flow::Next => {}
-                        Flow::Disabled(target) if block.syntax().text_range() == target => break,
                         other => return Ok(other),
                     }
                 }
@@ -2644,21 +2661,25 @@ impl Frame<'_> {
                         "the count of `repeat` shall be a known integer",
                     );
                 };
+                let mut flow = Flow::Next;
                 for _ in 0..count.max(0).min(i32::MAX as i128) {
                     self.step(evaluator, range)?;
                     match self.body(evaluator, statement.body())? {
                         Flow::Broken => break,
-                        exit @ (Flow::Returned | Flow::Disabled(_)) => return Ok(exit),
+                        exit @ (Flow::Returned | Flow::Disabled(_)) => {
+                            flow = exit;
+                            break;
+                        }
                         Flow::Next | Flow::Continued => {}
                     }
                 }
-                Ok(Flow::Next)
+                Ok(flow)
             }
             ast::StmtKind::Forever(statement) => loop {
                 self.step(evaluator, range)?;
                 match self.body(evaluator, statement.body())? {
                     Flow::Broken => break Ok(Flow::Next),
-                    exit @ (Flow::Returned | Flow::Disabled(_)) => return Ok(exit),
+                    exit @ (Flow::Returned | Flow::Disabled(_)) => break Ok(exit),
                     Flow::Next | Flow::Continued => {}
                 }
             },
@@ -2771,7 +2792,8 @@ impl Frame<'_> {
                 range,
                 "a verification statement in a constant function",
             ),
-        }
+        };
+        after_disable(statement, ran)
     }
 
     /// Runs the body of a loop.
