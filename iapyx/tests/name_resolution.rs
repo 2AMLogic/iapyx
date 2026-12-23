@@ -4279,6 +4279,23 @@ fn an_inline_constraint_through_a_type_parameter_is_read_in_each_specialization(
         "only_public",
         &["`h` is a variable and has no member `only_public`"],
     );
+    // An array method on a handle of the type of the parameter inside the
+    // constraint is read in each specialization, with its iterator.
+    let program = concat!(
+        "class Z; int v[3]; endclass\n",
+        "class Box #(type T = Z);\n",
+        "  T u;\n",
+        "  T h;\n",
+        "  function void g();\n",
+        "    void'(u.randomize() with { 1 > h.v.sum() with (item > 0); });\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; Box#(Z) b = new; initial b.g(); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(target(&design, "h.v.sum"), Target::Builtin);
+    assert_eq!(target(&design, "item"), Target::Builtin);
 }
 
 /// A static method has no object of its class (§8.10), so the methods built

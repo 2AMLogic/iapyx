@@ -12124,8 +12124,29 @@ impl Builder {
                 steps: last.to_vec(),
                 ..tail
             };
-            let (target, stepped) = self.read_result_steps(scope, file, receivers.clone(), last);
-            (target, receivers, stepped)
+            // The receiver is known in each specialization only (§8.25): the
+            // method follows the member held there in each, with its
+            // predicate, as the names after a held member of a path do.
+            let held = parsed.segments[..parsed.segments.len() - 1]
+                .iter()
+                .map(|segment| Use::at(file, &segment.node))
+                .find(|at| self.dependent_members.contains_key(at));
+            match held.and_then(|at| self.dependent_members.get_mut(&at)) {
+                Some(member) => {
+                    let mut after = member.tail.take().unwrap_or_else(|| ResultTail {
+                        steps: Vec::new(),
+                        ..last.clone()
+                    });
+                    after.steps.extend(last.steps);
+                    member.tail = Some(after);
+                    (None, Vec::new(), Vec::new())
+                }
+                None => {
+                    let (target, stepped) =
+                        self.read_result_steps(scope, file, receivers.clone(), last);
+                    (target, receivers, stepped)
+                }
+            }
         } else {
             let (target, stepped) = self.read_result_steps(scope, file, receivers.to_vec(), tail);
             let calls = stepped.clone();

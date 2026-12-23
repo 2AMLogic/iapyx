@@ -574,7 +574,30 @@ impl Builder {
             }
             // Nothing follows the held member where every specialization
             // read the path where the call is written instead.
+            let predicate = member
+                .tail
+                .as_ref()
+                .filter(|_| all_fallen)
+                .and_then(|tail| tail.steps.last())
+                .and_then(|step| step.filter.clone());
             let tail = member.tail.filter(|_| !all_fallen);
+            if let Some(predicate) = predicate {
+                // An array method whose path is read there keeps its
+                // predicate, which the read after the member held there
+                // walks in each specialization.
+                let after = member
+                    .constraint
+                    .as_ref()
+                    .and_then(|(node, _)| node.child_nodes(PATH_NAME).last())
+                    .map(|last| Use::at(member.file, &last))
+                    .and_then(|last| self.held_ending_at(&last))
+                    .and_then(|at| self.dependent_members.get_mut(&at))
+                    .and_then(|member| member.tail.as_mut())
+                    .and_then(|tail| tail.steps.last_mut());
+                if let Some(step) = after {
+                    step.filter = Some(predicate);
+                }
+            }
             if let Some(tail) = tail {
                 // The names a dotted path holds are read after the member
                 // in each specialization; the path is the one reference the
