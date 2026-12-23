@@ -1864,12 +1864,28 @@ impl TfPort {
 }
 
 impl GenerateRegion {
-    /// The items of the region.
+    /// The items of the region, with those of a region nested in it, which
+    /// the parser reports, in the place of that region.
     pub fn items(&self) -> impl Iterator<Item = GenerateItem> + use<> {
-        self.0
-            .child_nodes(GENERATE_ITEM)
-            .filter_map(GenerateItem::cast)
+        generate_items(&self.0).into_iter()
     }
+}
+
+/// The items a generate region or a generate block holds. A region there is
+/// a syntax error and opens no scope: its items are read where it stands, so
+/// that a name they declare is not reported as undeclared as well.
+fn generate_items(node: &SyntaxNode) -> Vec<GenerateItem> {
+    fn collect(node: &SyntaxNode, items: &mut Vec<GenerateItem>) {
+        for item in node.child_nodes(GENERATE_ITEM) {
+            match item.child_node(GENERATE_REGION) {
+                Some(region) => collect(&region, items),
+                None => items.extend(GenerateItem::cast(item)),
+            }
+        }
+    }
+    let mut items = Vec::new();
+    collect(node, &mut items);
+    items
 }
 
 impl GenerateIf {
@@ -1926,11 +1942,10 @@ impl GenerateBlock {
         name_of(&self.0)
     }
 
-    /// The items of the block.
+    /// The items of the block, with those of a region nested in it, which
+    /// the parser reports, in the place of that region.
     pub fn items(&self) -> impl Iterator<Item = GenerateItem> + use<> {
-        self.0
-            .child_nodes(GENERATE_ITEM)
-            .filter_map(GenerateItem::cast)
+        generate_items(&self.0).into_iter()
     }
 }
 
