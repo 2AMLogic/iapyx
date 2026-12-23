@@ -288,7 +288,7 @@ fn every_row_names_a_status_a_test_and_its_reader() {
     let table = coverage_table(&document, &COLUMNS, code_tables);
     let (problems, counts) = problems_of(&table);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
-    assert_eq!(counts, [15, 15, 1], "update the totals under the table");
+    assert_eq!(counts, [15, 16, 1], "update the totals under the table");
 
     let totals = format!(
         "{} rows: {} done, {} partial, {} not started.",
