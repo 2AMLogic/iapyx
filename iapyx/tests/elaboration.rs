@@ -16983,6 +16983,134 @@ fn expression_text_reparses_to_the_same_expression() {
     assert!(again.diagnostics.is_empty(), "{}", again.render());
 }
 
+/// A real literal that overflows reads as an infinity, as Icarus Verilog
+/// 13.0 and Verilator 5.054 read it, and prints as a literal again. No
+/// literal spells an infinity (IEEE 1364-2005 A.8.7), so the tree printed
+/// `inf`, which both references read as a name and refuse to bind. An
+/// infinite real prints as `1e999`. An infinite time literal prints in its
+/// digits, `10^309` and its unit, since an exponent before a unit is a
+/// syntax error in both references. A finite real and a finite time
+/// literal print as before.
+#[test]
+fn an_infinite_real_or_time_literal_prints_as_a_literal_that_overflows_to_it() {
+    let digits = format!("1{}", "0".repeat(309));
+    let found = systemverilog(&format!(
+        concat!(
+            "module top;\n",
+            "  real a = 1e999;\n",
+            "  real b = -1e999;\n",
+            "  real c = {0}s;\n",
+            "  real d = -{0}ns;\n",
+            "  real e;\n",
+            "  initial begin\n",
+            "    e = 1e999;\n",
+            "    e = -1e999;\n",
+            "    e = a + 1e999;\n",
+            "    e = -(-1e999);\n",
+            "    e = {0}us;\n",
+            "    e = -{0}ps;\n",
+            "    #1e999;\n",
+            "    #(-1e999);\n",
+            "    #{0}ms;\n",
+            "    e = 2.5;\n",
+            "    e = 1e3;\n",
+            "    e = 1.5ns;\n",
+            "    #1.5;\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        digits
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let initializers: Vec<(ExprId, String)> = (0..4)
+        .map(|index| {
+            let (construct, body) = procedural(&found, "top", index);
+            assert_eq!(construct, Construct::VariableInit);
+            (rhs_of(&found, body), found.design.stmt_text(body))
+        })
+        .collect();
+    let (_, block) = procedural(&found, "top", 4);
+    assert_eq!(
+        initializers
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "a = 1e999;",
+            "b = -1e999;",
+            &format!("c = {digits}s;"),
+            &format!("d = -{digits}ns;"),
+        ]
+    );
+    assert_eq!(
+        statements_of(&found, block),
+        [
+            "e = 1e999;".to_owned(),
+            "e = -1e999;".to_owned(),
+            "e = a + 1e999;".to_owned(),
+            "e = - -1e999;".to_owned(),
+            format!("e = {digits}us;"),
+            format!("e = -{digits}ps;"),
+            "#1e999;".to_owned(),
+            "#(-1e999);".to_owned(),
+            format!("#{digits}ms;"),
+            "e = 2.5;".to_owned(),
+            "e = 1000.0;".to_owned(),
+            "e = 1.5ns;".to_owned(),
+            "#1.5;".to_owned(),
+        ]
+    );
+
+    // The printed text, read back, holds the same constants: each
+    // initializer as the initializer of a declaration, and the block as
+    // the body of an `initial`.
+    let declarations: String = ["a", "b", "c", "d"]
+        .iter()
+        .zip(&initializers)
+        .map(|(name, (value, _))| format!("  real {name} = {};\n", found.design.expr_text(*value)))
+        .collect();
+    let again = systemverilog(&format!(
+        "module top;\n{declarations}  real e;\n  initial {}\nendmodule\n",
+        found.design.stmt_text(block)
+    ));
+    assert!(again.diagnostics.is_empty(), "{}", again.render());
+
+    /// The literals a statement tree holds, in the order it is written.
+    fn literals(found: &Elaborated, id: StmtId, out: &mut Vec<Const>) {
+        fn of_expression(found: &Elaborated, id: ExprId, out: &mut Vec<Const>) {
+            if let Const(value) = &expr(found, id).kind {
+                out.push(value.clone());
+            }
+            for operand in expr(found, id).operands() {
+                of_expression(found, operand, out);
+            }
+        }
+        for id in stmt(found, id).exprs() {
+            of_expression(found, id, out);
+        }
+        for child in stmt(found, id).children() {
+            literals(found, child, out);
+        }
+    }
+    let held = |found: &Elaborated| {
+        (0..5)
+            .flat_map(|index| {
+                let (_, body) = procedural(found, "top", index);
+                let mut out = Vec::new();
+                literals(found, body, &mut out);
+                out
+            })
+            .collect::<Vec<_>>()
+    };
+    let (written, reread) = (held(&found), held(&again));
+    assert_eq!(reread, written);
+    let infinite = |constant: &Const| matches!(constant, Const::Real(number) | Const::Time { value: number, .. } if number.is_infinite());
+    // Thirteen infinite literals, four in the initializers and nine in the
+    // block, then the four finite ones.
+    assert!(written[..13].iter().all(&infinite), "{written:?}");
+    assert!(written[13..].iter().all(|constant| !infinite(constant)));
+}
+
 /// A delay of one value prints as the grammar reads it (IEEE 1364-2005
 /// A.2.2.3 `delay_value`; IEEE 1800-2017 A.2.2.3, which adds the time
 /// literal): a name, a number and a `min:typ:max` as before, and any other

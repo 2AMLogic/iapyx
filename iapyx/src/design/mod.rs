@@ -1637,11 +1637,21 @@ impl Design {
                 out.push(bit.as_char());
             }
             Const::Real(value) => {
-                // A real keeps its decimal point, or `1.0` reads as an integer.
-                let text = value.to_string();
-                out.push_str(&text);
-                if text.chars().all(|c| c.is_ascii_digit() || c == '-') {
-                    out.push_str(".0");
+                if value.is_infinite() {
+                    // No literal spells an infinity (IEEE 1364-2005 A.8.7),
+                    // and `inf` is a name: it prints as the literal Icarus
+                    // Verilog 13.0 and Verilator 5.054 overflow to one.
+                    if value.is_sign_negative() {
+                        out.push('-');
+                    }
+                    out.push_str("1e999");
+                } else {
+                    // A real keeps its decimal point, or `1.0` reads as an integer.
+                    let text = value.to_string();
+                    out.push_str(&text);
+                    if text.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                        out.push_str(".0");
+                    }
                 }
             }
             Const::Str(bytes) => {
@@ -1658,7 +1668,18 @@ impl Design {
                 out.push('"');
             }
             Const::Time { value, unit } => {
-                out.push_str(&value.to_string());
+                if value.is_infinite() {
+                    // Icarus Verilog 13.0 and Verilator 5.054 refuse an
+                    // exponent before a unit, so the literal that overflows,
+                    // `10^309`, is written in its digits.
+                    if value.is_sign_negative() {
+                        out.push('-');
+                    }
+                    out.push('1');
+                    out.extend(std::iter::repeat_n('0', 309));
+                } else {
+                    out.push_str(&value.to_string());
+                }
                 out.push_str(unit.name());
             }
             Const::Type(ty) => out.push_str(&self.r#type(*ty).name()),
