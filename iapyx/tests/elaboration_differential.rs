@@ -15523,6 +15523,109 @@ fn a_completed_argument_reads_the_local_parameters_of_its_function() {
     }
 }
 
+/// Both inputs are in scope when the body queries the second one's type
+/// (IEEE 1800-2017 §13.4, §20.6.2), even while completing the first.
+#[test]
+fn a_completed_argument_can_use_the_width_of_a_later_argument() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "later-argument-width");
+    let path = work.path().join("top.sv");
+    for (index, (module, inputs, completion, result, expected, icarus_rejects)) in [
+        (
+            "",
+            "input [3:0] a; input [7:0] b;",
+            "reg [3:0] a;",
+            "100*$bits(a) + N",
+            408,
+            false,
+        ),
+        (
+            "localparam int b = 3;",
+            "input a; input [7:0] b;",
+            "reg [N-1:0] a;",
+            "$bits(a)",
+            8,
+            true,
+        ),
+        (
+            "",
+            "input [3:0] a; input b;",
+            "reg [3:0] a; integer b;",
+            "100*$bits(a) + N",
+            432,
+            false,
+        ),
+        (
+            "",
+            "input a; input [$bits(a)-1:0] b;",
+            "integer a;",
+            "N",
+            32,
+            false,
+        ),
+        (
+            "localparam int W = 3;",
+            "input a; input [$bits(a)-1:0] b; localparam W = 8;",
+            "reg [W-1:0] a;",
+            "N",
+            8,
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "module top;\n  {module}\n  function automatic int f;\n    {inputs}\n    \
+             localparam N = $bits(b);\n    {completion}\n    f = {result};\n  endfunction\n  \
+             localparam int Q = f(1, 1);\n  initial $display(\"out=%0d\", Q);\nendmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            !found.has_errors() && found.design.is_complete(),
+            "{}",
+            found.render()
+        );
+        let Some(Found::Object(q)) = found.design.find("top.Q") else {
+            panic!("missing top.Q");
+        };
+        let ObjKind::Param { value, .. } = &found.design.object(q).kind else {
+            panic!("top.Q is not a parameter");
+        };
+        assert_eq!(
+            value,
+            &Some(iapyx::design::Const::int(expected, 32, true)),
+            "{source}"
+        );
+
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            let outcome = if *simulator == "iverilog" {
+                run_iverilog(&path, work.path(), index)
+            } else {
+                run_verilator(&path, work.path(), index)
+            };
+            if *simulator == "iverilog" && icarus_rejects {
+                assert!(
+                    outcome
+                        .as_ref()
+                        .is_err_and(|e| e.contains("vectored net declaration")),
+                    "{simulator} {version}: {outcome:?}"
+                );
+            } else {
+                let printed = outcome.unwrap_or_else(|err| panic!("{simulator} {version}: {err}"));
+                assert_eq!(
+                    lines(&printed),
+                    [format!("out={expected}")],
+                    "{simulator} {version}"
+                );
+            }
+        }
+    }
+}
+
 /// A call in a local initializer reads the default and the return range of
 /// a function a generate block declares in the block (IEEE 1800 §13.4.1,
 /// §13.5.3, §27.2): `K` is a parameter of the block, which the module does
