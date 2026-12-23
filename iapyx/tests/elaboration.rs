@@ -480,7 +480,7 @@ fn every_statement_of_verilog_2005_lowers_to_a_tree() {
         "force r = 0;",
         "release r;",
         "$display(\"v=%0d\", r);",
-        "$finish();",
+        "$finish;",
         "mem[i] = r[i +: 2];",
         "r[2] = mem[3];",
         ";",
@@ -10879,7 +10879,7 @@ fn a_condition_of_a_timing_check_has_a_value() {
     assert_eq!(
         held,
         [
-            "$setup(d &&& $time(), posedge clk &&& $test$plusargs(\"t\"), 1)",
+            "$setup(d &&& $time, posedge clk &&& $test$plusargs(\"t\"), 1)",
             "$setup(d &&& $mine(e), posedge clk, 1)",
             "$setup(d &&& $sync$custom(d), posedge clk &&& $async$custom(d), 1)",
             "$setup(d &&& $sync$nor$plane$mine(d), posedge clk &&& $sync$nor(d), 1)",
@@ -11247,6 +11247,48 @@ fn module_path_delay_operands_round_trip() {
         panic!("expected multiplication at the root of the printed delay");
     };
     assert!(matches!(expr(&reparsed, lhs).kind, MinTypMax { .. }));
+}
+
+/// A system function called without arguments is written by its name alone.
+/// IEEE 1364-2005 A.8.2 gives the parentheses of a `system_function_call` at
+/// least one expression, and IEEE 1800 lets them be left out, so `$time` is
+/// the form both languages read. A call with arguments keeps its list, and a
+/// call of a task or a function of the design keeps its parentheses: the name
+/// of a function alone, inside its own body, is the variable it returns.
+#[test]
+fn a_system_call_without_arguments_is_written_without_parentheses() {
+    const CHECK: &str = "$setup(d &&& $time, posedge clk &&& $test$plusargs(\"t\"), 1)";
+    const PATH: &str = "if ($time) (a => y) = (1)";
+    const BODY: &str = "begin t = $time; t = -$time + $time * 2; r = {$random, 1'd1}; \
+                        if ($test$plusargs(\"t\")) r = 2; $display(\"%0t\", $time); $finish; end";
+    let program = |check: &str, path: &str, body: &str| {
+        format!(
+            "module top(input clk, d, a, output y);\n  time t; reg [1:0] r;\n\
+             \x20 specify\n    {check};\n    {path};\n  endspecify\n\
+             \x20 initial {body}\nendmodule\n"
+        )
+    };
+    // What the design writes takes the place of what it was read from.
+    let found = plain(&program(CHECK, PATH, BODY));
+    assert!(!found.has_errors(), "{}", found.render());
+    assert_eq!(timing_checks(&found, "top"), [CHECK]);
+    assert_eq!(paths(&found, "top"), [PATH]);
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(found.design.stmt_text(body), BODY);
+
+    let found = systemverilog(
+        "module top;\n  int i;\n\
+         \x20 function automatic int again(); if (i > 0) return again(); return $urandom(); \
+         endfunction\n\
+         \x20 task clear; i = 0; endtask\n\
+         \x20 initial begin clear; i = again() + $urandom(); end\nendmodule\n",
+    );
+    assert!(!found.has_errors(), "{}", found.render());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        found.design.stmt_text(body),
+        "begin clear(); i = again() + $urandom; end"
+    );
 }
 
 /// `ifnone` stands before a simple path, and a module path that has one

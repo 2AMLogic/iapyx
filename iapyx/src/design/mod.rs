@@ -1469,9 +1469,14 @@ impl Design {
                 Callee::System(name) => {
                     out.push('$');
                     out.push_str(name);
-                    out.push('(');
-                    self.write_list(out, args, 1);
-                    out.push(')');
+                    // Verilog-2005 has no empty list of arguments for a system
+                    // function (IEEE 1364-2005 A.8.2), and IEEE 1800 lets the
+                    // parentheses be left out.
+                    if !args.is_empty() {
+                        out.push('(');
+                        self.write_list(out, args, 1);
+                        out.push(')');
+                    }
                 }
                 Callee::Function(id) => {
                     Self::write_identifier(out, &self.subroutine(*id).name);

@@ -239,6 +239,10 @@
 //! program, ignoring the block with `SPECIFYIGN`. Where Icarus Verilog
 //! reads what clause 30 forbids, or refuses what Annex A.7.4 derives,
 //! elaboration follows the standard, and each such reading is pinned.
+//! Another gives Icarus Verilog 13.0 what the design writes for a system
+//! function without arguments: read as 1364-2005 it takes `$time` in a
+//! timing check, a module path and a statement and refuses `$time()` in
+//! each, which Verilator 5.054 reads.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -4949,6 +4953,87 @@ fn timing_checks_are_read_as_clause_31_gives_them_beside_the_references() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The design writes a system function without arguments by its name alone,
+/// which Verilog-2005 reads: IEEE 1364-2005 A.8.2 gives the parentheses of a
+/// `system_function_call` at least one expression. What it writes for a timing
+/// check, a module path and a statement is put back in the program each was
+/// read from. Icarus Verilog 13.0 reads that program under `-g2005` and
+/// refuses it with `$time()` in any one of the three places; Verilator 5.054,
+/// which ignores the specify block, reads all four as 1364-2005.
+#[test]
+fn a_system_function_without_arguments_is_written_as_verilog_2005_reads_it() {
+    const WRITTEN: [&str; 3] = [
+        "$setup(d &&& $time, posedge clk, 1)",
+        "if ($time) (a => y) = (1)",
+        "t = $time;",
+    ];
+    let program = |[check, path, statement]: [&str; 3]| {
+        format!(
+            "module top(input clk, d, a, output y);\n  time t;\n\
+             \x20 specify\n    {check};\n    {path};\n  endspecify\n\
+             \x20 initial {statement}\nendmodule\n"
+        )
+    };
+    let printed = specified(&program(WRITTEN), Language::Verilog2005, |design, top| {
+        let checks = design.timing_checks_of(top);
+        let paths = design.paths_of(top);
+        let statements =
+            design
+                .processes_of(top)
+                .filter_map(|process| match &design.process(process).kind {
+                    ProcessKind::Procedural { body, .. } => Some(design.stmt_text(*body)),
+                    _ => None,
+                });
+        checks
+            .map(|check| design.timing_check_text(check))
+            .chain(paths.map(|path| design.path_text(path)))
+            .chain(statements)
+            .collect()
+    })
+    .expect("the program elaborates");
+    let [check, path, statement] = &printed[..] else {
+        panic!("a timing check, a module path and a statement, found {printed:?}")
+    };
+    let printed = [check.as_str(), path.as_str(), statement.as_str()];
+    assert_eq!(printed, WRITTEN);
+
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "system-function-parentheses");
+    let mut failures = Vec::new();
+    // As the design writes them, then with `$time()` in one place at a time.
+    for index in 0..=printed.len() {
+        let mut parts = printed.map(str::to_owned);
+        let empty_list = index.checked_sub(1);
+        if let Some(place) = empty_list {
+            parts[place] = parts[place].replacen("$time", "$time()", 1);
+        }
+        let text = program([&parts[0], &parts[1], &parts[2]]);
+        let source = work.path().join(format!("case{index}.v"));
+        fs::write(&source, &text).expect("the source");
+        for (simulator, _path, version) in &references {
+            let mut flags = reference_flags(simulator, Language::Verilog2005);
+            let mut refusal = None;
+            if *simulator == "iverilog" {
+                flags.push("-gspecify");
+                refusal =
+                    empty_list.map(|_| "Empty function argument list requires SystemVerilog.");
+            }
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            if accepted != refusal.is_none() || !stderr.contains(refusal.unwrap_or_default()) {
+                failures.push(format!(
+                    "{simulator} {version} was to {}:\n{text}{stderr}",
+                    refusal.map_or_else(
+                        || "read this program".to_owned(),
+                        |message| format!("refuse this program with `{message}`")
+                    )
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// `edge [ descriptor {, descriptor} ]` before the event of a timing check
 /// argument is the `edge_control_specifier` of IEEE 1364-2005 A.7.5.3 and
 /// IEEE 1800 A.7.5.3, a form of `timing_check_event_control`
@@ -6256,7 +6341,7 @@ fn selected_do_loops_match_their_while_comparisons() {
     assert!(
         body.starts_with("begin x = 0; c = 0; do begin x = x + 1; c = c + 1; end while (x < 3); ")
     );
-    assert!(body.ends_with("$display(\"i c=%0d x=%0d t=%0t\", c, x, $time()); end"));
+    assert!(body.ends_with("$display(\"i c=%0d x=%0d t=%0t\", c, x, $time); end"));
     let mut after = 0;
     for (r#loop, _) in do_loop_forms() {
         let at = body[after..]
@@ -11292,9 +11377,9 @@ fn nonblocking_event_triggers_are_held_where_icarus_refuses_them() {
     assert!(
         lowered.iter().any(|body| body.contains(concat!(
             "->> ev; n = n + 1; ",
-            "$display(\"t=%0t n=%0d after ->>\", $time(), n); ",
+            "$display(\"t=%0t n=%0d after ->>\", $time, n); ",
             "->> #2 ev; n = n + 1; ",
-            "$display(\"t=%0t n=%0d after ->> #2\", $time(), n); ",
+            "$display(\"t=%0t n=%0d after ->> #2\", $time, n); ",
             "->> @(posedge clk) ready; n = n + 1; "
         ))),
         "elaboration does not hold the triggers as they are written: {lowered:?}"
@@ -11409,9 +11494,9 @@ fn nonblocking_event_triggers_are_held_where_icarus_refuses_them() {
             .iter()
             .any(|body| body.contains(concat!(
                 "-> ev; n = n + 1; ",
-                "$display(\"t=%0t n=%0d after ->\", $time(), n); ",
+                "$display(\"t=%0t n=%0d after ->\", $time, n); ",
                 "#1 -> ev; n = n + 1; ",
-                "$display(\"t=%0t n=%0d after #1 ->\", $time(), n); ",
+                "$display(\"t=%0t n=%0d after #1 ->\", $time, n); ",
                 "@(posedge clk) -> ready; n = n + 1; "
             ))),
         "elaboration does not hold the blocking triggers as they are written"
