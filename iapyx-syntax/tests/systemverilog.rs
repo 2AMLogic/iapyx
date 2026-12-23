@@ -9666,6 +9666,22 @@ fn a_case_generate_construct_takes_case_not_casez_or_casex() {
     }
 }
 
+#[test]
+fn ref_ports_can_follow_local_declarations() {
+    let parsed = ok(
+        "module m; task automatic t; const int N=4; (* keep *) const ref logic [N-1:0] a;
+        int x; ref int b; b = a; endtask endmodule",
+    );
+    let ports: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::TfPort::cast)
+        .collect();
+    assert_eq!(ports.len(), 2);
+    assert!(ports[0].is_const());
+    assert_eq!(ports[1].direction(), Some("ref"));
+}
+
 /// The delays of a tree, of nets, assignments, gates, statements and
 /// clocking skews.
 fn delays(parsed: &iapyx_syntax::Parse) -> Vec<String> {
