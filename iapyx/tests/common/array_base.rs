@@ -3,7 +3,10 @@
 //! §8.13, §8.26.2, A.1.2), and an array of class handles is not one
 //! (§7.4). Each form is one way such a clause is written, and reads its
 //! program with the typedef `Via` declared as an array or as the scalar
-//! typedef that does name the class.
+//! typedef that does name the class. Each parameter form is one way a
+//! design gives such a typedef, or another type that is no class, to a type
+//! parameter of a class header that the `extends` clause of that class
+//! names (§8.25).
 
 /// One way a clause names the typedef `Via`.
 pub struct Form {
@@ -223,3 +226,156 @@ pub const FORMS: [Form; 6] = [
     IMPLEMENTS,
     INTERFACE_CLASS_EXTENDS,
 ];
+
+/// One way a design uses a class whose `extends` clause names a type
+/// parameter of its own header, `class D #(type T) extends T` (IEEE
+/// 1800-2017 §8.25, §8.13): the parameter is given a type that is no class,
+/// or is given the class `K`.
+pub struct ParameterForm {
+    pub name: &'static str,
+    /// The program in which the parameter is given a type that is no class.
+    no_class: fn() -> String,
+    /// The same program in which the parameter is given the class `K`.
+    a_class: fn() -> String,
+    /// What the parameter is given, as the diagnostic names it.
+    what: &'static str,
+    /// The text that gives the parameter the type that is no class, and the
+    /// offset of its name in it.
+    #[allow(dead_code)] // the differential test alone reads where a reference reports
+    given: (&'static str, usize),
+    /// Whether `top` reads `d.k`, a member the class `K` declares.
+    pub reads_member: bool,
+}
+
+impl ParameterForm {
+    /// The program in which the parameter is given a type that is no class.
+    pub fn no_class(&self) -> String {
+        (self.no_class)()
+    }
+
+    /// The same program in which the parameter is given the class `K`.
+    pub fn a_class(&self) -> String {
+        (self.a_class)()
+    }
+
+    /// What name resolution reports of `program`, a program of this form in
+    /// which the parameter is given a type that is no class: the clause, at
+    /// the name of the parameter, and the member `top` reads through a
+    /// class the clause gives no base.
+    pub fn reported(&self, file: &str, program: &str) -> Vec<String> {
+        let mut reported = vec![format!(
+            "{file}:{}: error: `T` is given {}, which is not a class and cannot be extended",
+            position(program, "extends T", 8),
+            self.what
+        )];
+        reported.extend(self.member_read(file, program));
+        reported
+    }
+
+    /// What name resolution reports of `program`, a program of this form in
+    /// which the parameter is given a class: nothing at the clause, and the
+    /// member `top` reads as it does where no base is bound through a type
+    /// parameter.
+    pub fn scalar_reported(&self, file: &str, program: &str) -> Vec<String> {
+        self.member_read(file, program)
+    }
+
+    fn member_read(&self, file: &str, program: &str) -> Vec<String> {
+        self.reads_member
+            .then(|| {
+                format!(
+                    "{file}:{}: error: `d` is a variable and has no member `k` (d.k)",
+                    position(program, "d.k", 2)
+                )
+            })
+            .into_iter()
+            .collect()
+    }
+
+    /// The line and the column of the name that gives the parameter the
+    /// type that is no class: the pinned Verilator reports there, where name
+    /// resolution reports the clause.
+    #[allow(dead_code)] // the differential test alone reads where a reference reports
+    pub fn verilator_at(&self, program: &str) -> String {
+        position(program, self.given.0, self.given.1)
+    }
+}
+
+/// `class K`, the `typedefs`, the class whose clause names the parameter
+/// and whose default is `default`, and the `module`.
+fn parameter_base(typedefs: &str, default: &str, module: &str) -> String {
+    format!(
+        "class K; int k; endclass\n\
+         {typedefs}\
+         class D #(type T = {default}) extends T; endclass\n\
+         {module}"
+    )
+}
+
+/// `Via` declares a dimension.
+const ARRAY: &str = "typedef K Via[2];\n";
+/// `Via` names the class.
+const SCALAR: &str = "typedef K Via;\n";
+
+/// The module that uses the class by its default alone.
+const USES_DEFAULT: &str = "module top; D d = new; endmodule\n";
+
+/// The module whose use assigns `Via` to the parameter.
+const ASSIGNS: &str = "module top; D #(Via) d = new; int v = d.k; endmodule\n";
+
+/// The module one use of which keeps the default and the other of which
+/// assigns `Via`.
+const MIXED: &str = "module top; D a = new; D #(Via) b = new; endmodule\n";
+
+/// The array is the default of the parameter, and `top` reads `d.k`.
+const DEFAULT_READS: ParameterForm = ParameterForm {
+    name: "default_reads_member",
+    no_class: || parameter_base(ARRAY, "Via", READS_MEMBER),
+    a_class: || parameter_base(SCALAR, "Via", READS_MEMBER),
+    what: "an array type",
+    given: ("type T = Via", 9),
+    reads_member: true,
+};
+
+/// The array is the default of the parameter, and no member is read.
+const DEFAULT: ParameterForm = ParameterForm {
+    name: "default",
+    no_class: || parameter_base(ARRAY, "Via", USES_DEFAULT),
+    a_class: || parameter_base(SCALAR, "Via", USES_DEFAULT),
+    what: "an array type",
+    given: ("type T = Via", 9),
+    reads_member: false,
+};
+
+/// The assignment of a use gives the array.
+const OVERRIDE: ParameterForm = ParameterForm {
+    name: "override",
+    no_class: || parameter_base(ARRAY, "K", ASSIGNS),
+    a_class: || parameter_base(SCALAR, "K", ASSIGNS),
+    what: "an array type",
+    given: ("D #(Via)", 4),
+    reads_member: true,
+};
+
+/// One use gives the class and another the array.
+const TWO_USES: ParameterForm = ParameterForm {
+    name: "two_uses",
+    no_class: || parameter_base(ARRAY, "K", MIXED),
+    a_class: || parameter_base(SCALAR, "K", MIXED),
+    what: "an array type",
+    given: ("D #(Via)", 4),
+    reads_member: false,
+};
+
+/// The default of the parameter is a built-in type.
+const GIVEN_INT: ParameterForm = ParameterForm {
+    name: "given_int",
+    no_class: || parameter_base("", "int", READS_MEMBER),
+    a_class: || parameter_base("", "K", READS_MEMBER),
+    what: "`int`",
+    given: ("type T = int", 9),
+    reads_member: true,
+};
+
+pub const PARAMETER_FORMS: [ParameterForm; 5] =
+    [DEFAULT_READS, DEFAULT, OVERRIDE, TWO_USES, GIVEN_INT];
