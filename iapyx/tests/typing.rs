@@ -1361,6 +1361,57 @@ fn a_constant_function_reports_what_it_may_not_contain() {
     }
 }
 
+/// The name of a block is declared for the whole of the scope the block
+/// stands in, before the block as after it (IEEE 1364-2005 §4.1; IEEE
+/// 1800-2017 §3.13 f), §23.9). In a constant function a read of the name
+/// before the block is an error at the read, where a parameter of the module
+/// of the same name was read: in the body of the function, in a `begin ...
+/// end` without a name, in an arm that is not taken and in the index of a
+/// select. Icarus Verilog 13.0 and Verilator 5.054 refuse each program.
+#[test]
+fn a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function() {
+    for (statements, site) in [
+        (
+            "r = W; begin begin : W r = r + 1; end end",
+            "W; begin begin",
+        ),
+        ("r = W; begin : W r = r + 1; end", "W; begin : W"),
+        (
+            "if (n == 0) r = W; begin : W r = r + 1; end",
+            "W; begin : W",
+        ),
+        ("r = n[W]; begin : W r = 1; end", "W]; begin"),
+    ] {
+        let function = format!(
+            "function automatic integer f(input integer n); integer r; \
+             begin {statements} f = r; end endfunction"
+        );
+        let scope = scope_of(&format!("parameter W = 9; {function}"));
+        let node = expr("f(3)");
+        let mut diagnostics = Diagnostics::new();
+        let value = with_scope(&scope, &mut diagnostics, |evaluator| {
+            evaluator.evaluate(&node, None)
+        });
+        assert_eq!(value, None, "{statements}");
+        let [error] = diagnostics.errors() else {
+            panic!("{statements}: {:?}", diagnostics.messages())
+        };
+        assert_eq!(
+            error.message, "`W` names a block, not a value",
+            "{statements}"
+        );
+        let source = format!("module m;\nparameter W = 9; {function}\nendmodule\n");
+        let at = source.find(site).expect("the site");
+        assert_eq!(error.range.as_usize(), (at, at + 1), "{statements}");
+    }
+    // A block of an inner scope keeps the parameter of the module.
+    let scope = scope_of(
+        "parameter W = 9; function automatic integer f(input integer n); integer r; \
+         begin r = W; begin : a begin : W r = r + 1; end end f = r; end endfunction",
+    );
+    assert_eq!(eval(&scope, "f(3)").to_i128(), Some(10));
+}
+
 #[test]
 fn an_unclassified_statement_stops_constant_function_evaluation() {
     let source = "module m; function f; input a; begin f = a; (* k *) +; end endfunction endmodule";

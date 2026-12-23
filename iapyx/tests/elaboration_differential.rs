@@ -21399,8 +21399,14 @@ fn a_function_body_refuses_the_same_statements_whichever_the_caller() {
 /// §9.3.4), nor does a loop that declares no variable. A label before a
 /// statement names a block too (§9.3.5). So a function that reads the name as
 /// a value, or declares it twice, is refused whether a constant expression
-/// or a process calls it. Both references refuse each program; Icarus Verilog
-/// 13.0 has no syntax for a label before a statement.
+/// or a process calls it. The name is declared for the whole of that scope,
+/// before the block as after it (§3.13 f), §23.9): a read that stands before
+/// the block is refused the same, in the body of the function, in an arm
+/// that is not taken, in the index of a select, in a named block the name
+/// reaches through and in the body of a loop that opens a scope. Both
+/// references refuse each program; Icarus Verilog 13.0 has no syntax for a
+/// label before a statement, and it alone reads `$bits(W)`, which Verilator
+/// 5.054 refuses as it refuses a value read.
 #[test]
 fn a_block_name_of_a_function_is_declared_in_one_scope_whichever_the_caller() {
     use Language::{SystemVerilog, Verilog2005};
@@ -21455,6 +21461,50 @@ fn a_block_name_of_a_function_is_declared_in_one_scope_whichever_the_caller() {
             ARGUMENT,
         ),
         ("n: r = 1;", SV, "n", UNREAD, ARGUMENT),
+        // A read of the name that stands before the block.
+        (
+            "r = W; begin : W r = r + 1; end",
+            BOTH,
+            "W",
+            UNBOUND,
+            NO_VALUE,
+        ),
+        (
+            "if (n == 0) r = W; begin : W r = r + 1; end",
+            BOTH,
+            "W",
+            UNBOUND,
+            NO_VALUE,
+        ),
+        (
+            "r = n[W]; begin : W r = 1; end",
+            BOTH,
+            "W",
+            UNBOUND,
+            NO_VALUE,
+        ),
+        ("r = W; W: r = 1;", SV, "W", UNREAD, NO_VALUE),
+        (
+            "begin : a r = W; end begin : W r = r + 1; end",
+            BOTH,
+            "W",
+            "Unable to bind wire/reg/memory `W' in `top.f.a'",
+            NO_VALUE,
+        ),
+        (
+            "begin : b integer z; z = W; r = z; begin : W r = r + 1; end end",
+            BOTH,
+            "W",
+            "Unable to bind wire/reg/memory `W' in `top.f.b'",
+            NO_VALUE,
+        ),
+        (
+            "for (int i = 0; i < 1; i++) begin r = W; begin : W r = r + 1; end end",
+            SV,
+            "W",
+            "Unable to bind wire/reg/memory `W' in `top.f.$ivl_for_loop0'",
+            NO_VALUE,
+        ),
     ];
     // Each caller, with what iapyx says of a name read and of one declared
     // twice: the constant-function reader and elaboration word it apart.
@@ -21470,6 +21520,13 @@ fn a_block_name_of_a_function_is_declared_in_one_scope_whichever_the_caller() {
             "is declared twice in one scope",
         ),
     ];
+    let program = |body: &str, caller: &str| {
+        format!(
+            "module top;\n  localparam W = 9;\n  function automatic integer f(input integer n);\n    \
+             integer r, i, v;\n    begin\n      {body}\n      f = r;\n    end\n  endfunction\n  \
+             {caller}\nendmodule\n"
+        )
+    };
     let references = references();
     let work = Scratch::new("iapyx-elab", "block-name-scope");
     let mut failures = Vec::new();
@@ -21478,11 +21535,7 @@ fn a_block_name_of_a_function_is_declared_in_one_scope_whichever_the_caller() {
             .iter()
             .flat_map(|language| callers.iter().map(move |caller| (*language, *caller)))
         {
-            let source = format!(
-                "module top;\n  localparam W = 9;\n  function automatic integer f(input integer n);\n    \
-                 integer r, i, v;\n    begin\n      {body}\n      f = r;\n    end\n  endfunction\n  \
-                 {caller}\nendmodule\n"
-            );
+            let source = program(body, caller);
             let at = format!("case {index}, read as {language:?}, `{caller}`");
             let error = format!("`{name}` {}", if *name == "W" { read } else { twice });
             match ours(&source, language) {
@@ -21510,6 +21563,43 @@ fn a_block_name_of_a_function_is_declared_in_one_scope_whichever_the_caller() {
                          wanted `{wanted}`"
                     ));
                 }
+            }
+        }
+    }
+    // A type query of the name before the block: Icarus Verilog 13.0 reads
+    // the program, and Verilator 5.054 refuses it as a value read.
+    const BITS: &str = "r = $bits(W); begin : W r = r + 1; end";
+    for (language, (caller, read, _)) in BOTH
+        .iter()
+        .flat_map(|language| callers.iter().map(move |caller| (*language, *caller)))
+    {
+        let source = program(BITS, caller);
+        let at = format!("`$bits(W)` read as {language:?}, `{caller}`");
+        let error = format!("`W` {read}");
+        match ours(&source, language) {
+            Err(reported) if reported.contains(&error) => {}
+            outcome => failures.push(format!("{at}: wanted `{error}`, iapyx: {outcome:?}")),
+        }
+        let ending = match language {
+            Verilog2005 => "v",
+            SystemVerilog => "sv",
+        };
+        let path = work.path().join(format!("bits.{ending}"));
+        let model = work.path().join("bits.vvp");
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags = reference_flags(simulator, language);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
+            match (*simulator == "iverilog", accepted) {
+                (true, true) => {}
+                (true, false) => {
+                    failures.push(format!("{at}, {simulator} {version}: refused {printed:?}"))
+                }
+                _ if printed.contains(NO_VALUE) => {}
+                _ => failures.push(format!(
+                    "{at}, {simulator} {version}: accepted {accepted}, printed {printed:?}, \
+                     wanted `{NO_VALUE}`"
+                )),
             }
         }
     }
