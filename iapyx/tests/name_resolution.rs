@@ -2067,6 +2067,89 @@ fn a_path_that_reaches_a_structure_after_its_first_name_goes_no_further_up() {
     );
 }
 
+/// "Once a component of the item name matches the name of a structure,
+/// union, class or covergroup object, no further upwards steps shall occur,
+/// even if the item name does not find a match" (§23.8 b)). The rule holds
+/// wherever the path fails after the object, not only in the object itself.
+/// `user` reads `s.h.a.<member>.P`. In the nearest `s`, an instance of
+/// `near`, `h` is a class handle and `a` its virtual interface, whose
+/// modport, function and generate block have no `P`; in the `s` of `top`, an
+/// instance of `far`, `h`, `a` and the member are instances that reach the
+/// `P` of `leaf`. The path is reported at `P` from the nearest `s`, and
+/// reads the `P` of the `s` of `top` only when `mid` has no `s`.
+#[test]
+fn a_path_that_reached_a_class_object_goes_no_further_up_whatever_scope_it_fails_in() {
+    let program = |interface: &str, inner: &str, member: &str, near: &str| {
+        format!(
+            "interface bus; int n; modport mp(input n); {interface} endinterface\n\
+             class Box; virtual bus a; endclass\n\
+             module near; Box h = new; endmodule module leaf; int P = 3; endmodule\n\
+             module inner; leaf mp(); {inner} endmodule\n\
+             module outer; inner a(); endmodule module far; outer h(); endmodule\n\
+             module user; initial #1 $display(\"%0d\", s.h.a.{member}.P); endmodule\n\
+             module mid; {near} user u(); endmodule module top; mid m(); far s(); endmodule\n"
+        )
+    };
+    let cases = [
+        (
+            "a modport",
+            "",
+            "",
+            "mp",
+            "`mp` is a modport and has no member `P`",
+        ),
+        (
+            "a function",
+            "function void fn(); endfunction ",
+            "leaf fn(); ",
+            "fn",
+            "`P` is not declared in `fn`",
+        ),
+        (
+            "a generate block",
+            "if (1) begin : gb int q; end ",
+            "leaf gb(); ",
+            "gb",
+            "`P` is not declared in generate block `gb`",
+        ),
+    ];
+    for (what, interface, inner, member, reported) in cases {
+        let path = format!("s.h.a.{member}.P");
+        one_error_at(
+            &program(interface, inner, member, "near s();"),
+            6,
+            "P)",
+            &[format!("{reported} ({path})")],
+        );
+        // Without the instance that holds the class object, the nearest `s`
+        // is the one of `top`, which reads the whole path down to the `P`
+        // of the instance the member denotes there.
+        let design = resolve(&program(interface, inner, member, ""));
+        clean(&design);
+        let found = reference(&design, &path);
+        let read_in = instance_at(&design, &format!("top.s.h.a.{member}"));
+        assert_eq!(
+            (found.target, found.instance),
+            (
+                Some(Target::Symbol(
+                    *design.symbols_of(body(&design, "leaf")).get("P").unwrap()
+                )),
+                Some(read_in)
+            ),
+            "{what}: {path}"
+        );
+        assert_eq!(
+            found.sites,
+            [Site {
+                instance: instance_at(&design, "top.m.u"),
+                target: Some(target(&design, &path)),
+                descended: Some(read_in),
+            }],
+            "{what}: {path}"
+        );
+    }
+}
+
 #[test]
 fn a_path_no_enclosing_scope_completes_is_reported_where_the_nearest_scope_fails() {
     let design = resolve(concat!(
@@ -3578,6 +3661,181 @@ fn a_block_declaring_its_loop_index_by_name_is_reported_in_both_forms_of_the_loo
                 format!("the first declaration is at {first}"),
             ],
         );
+    }
+}
+
+/// "Within the generate block of a loop generate construct, the loop index
+/// variable is effectively a localparam", so "it is not possible to have
+/// two nested loop generate constructs that use the same genvar" (IEEE
+/// 1800-2017 §27.4). A loop nested in the block of another over the same
+/// genvar is reported at its index, for a genvar declared before the loop
+/// around it and for one the header of that loop declares, and the generate
+/// blocks and the conditionals between the two loops do not end the
+/// nesting. A loop whose header declares a genvar of its own declares
+/// another one, and two loops side by side over one genvar and two nested
+/// ones over two genvars are legal. The rule is read from the source: a
+/// loop of no iteration is reported as any other.
+#[test]
+fn nested_loop_generate_constructs_over_one_genvar_are_reported() {
+    const SAME: &str = "`i` is the index of an enclosing loop generate construct: two nested \
+                        loop generate constructs cannot use the same genvar";
+    // Elaboration refuses the loop around the nested one, so name resolution
+    // also says that its active scopes cannot be determined.
+    const OPEN: &str = ": error: cannot determine the active generate scopes for name lookup";
+    for (program, open, at) in [
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "t.sv:2:8",
+            "t.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 0; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "t.sv:2:8",
+            "t.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    if (1) begin : c\n",
+                "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "    end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "t.sv:2:8",
+            "t.sv:4:12",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1)\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "endmodule\n",
+            ),
+            "t.sv:2:8",
+            "t.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "t.sv:2:8",
+            "t.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  generate\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "    end\n",
+                "  endgenerate\n",
+                "endmodule\n",
+            ),
+            "t.sv:3:10",
+            "t.sv:4:12",
+        ),
+    ] {
+        reports(
+            &resolve(program),
+            &[&format!("{open}{OPEN}"), &format!("{at}: error: {SAME}")],
+        );
+    }
+    // Each loop nested in the block is reported, and so is one in a branch
+    // no condition selects, which elaboration does not read.
+    reports(
+        &resolve(concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "    for (i = 0; i < 2; i = i + 1) begin : k reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        )),
+        &[
+            &format!("t.sv:2:8{OPEN}"),
+            &format!("t.sv:3:10: error: {SAME}"),
+            &format!("t.sv:4:10: error: {SAME}"),
+        ],
+    );
+    one_error_at(
+        concat!(
+            "module top; genvar i;\n",
+            "  if (0) begin : dead\n",
+            "    for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "    end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        4,
+        "i = 0; i < 2; i = i + 1) begin : h",
+        &[SAME.to_owned()],
+    );
+    for program in [
+        // The header of the nested loop declares a genvar of its own.
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        // Two loops side by side over one genvar are not nested.
+        concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+            "  for (i = 2; i < 4; i = i + 1) begin : h reg q; end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "endmodule\n",
+        ),
+        // Nested loops over two genvars.
+        concat!(
+            "module top; genvar i, j;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (j = 0; j < 2; j = j + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar j = 0; j < 2; j = j + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    ] {
+        let design = resolve(program);
+        clean(&design);
     }
 }
 

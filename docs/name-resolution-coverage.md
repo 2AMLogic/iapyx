@@ -361,7 +361,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - Upward name referencing: the first name of a hierarchical name is searched where it is written, in the scopes that enclose the instance's declaration, then in each enclosing instance.
 - The search goes on through the enclosing scopes until every name of the path is matched: a scope that has the first name and not the rest of the path does not end it, nor does a net or a variable of the name, nor an index of an instance array that selects no element of the nearest one;
-- a path that reaches a structure, a union, a class or a covergroup after its first name takes no further upward step, and a path that no enclosing scope completes is reported where the nearest scope fails;
+- a path that reaches a structure, a union, a class or a covergroup after its first name takes no further upward step, wherever the path fails after it, in the object or in a scope the object leads to, and a path that no enclosing scope completes is reported where the nearest scope fails;
 - a first name found in the scopes of the module itself decides the path.
 - A name written in a class body, or in a method of one, is searched the same way: a class is a scope (§23.9) and not a design element (§3.2), so step a) of §23.8 leaves the classes that enclose the name at the design element that declares the outermost one, and the search goes on from each instance of that element.
 - A class of a package or of the compilation unit, which no instance encloses, starts from `$root`.
@@ -392,6 +392,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_upward_name_goes_on_past_the_module_it_is_written_in_to_an_instance_of_its_name`
 - `tests/name_resolution.rs::a_net_of_the_first_name_that_does_not_complete_the_path_does_not_end_the_upward_search`
 - `tests/name_resolution.rs::a_path_that_reaches_a_structure_after_its_first_name_goes_no_further_up`
+- `tests/name_resolution.rs::a_path_that_reached_a_class_object_goes_no_further_up_whatever_scope_it_fails_in`
 - `tests/name_resolution.rs::a_path_no_enclosing_scope_completes_is_reported_where_the_nearest_scope_fails`
 - `tests/name_resolution.rs::a_first_name_of_the_module_itself_decides_the_path`
 - `tests/name_resolution.rs::a_hierarchical_name_in_a_class_body_is_searched_from_the_instances_of_the_element_that_declares_the_class`
@@ -513,6 +514,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A loop generate label requires an index on descent.
 - The genvar in the loop header is visible in the header and body, including single-item bodies.
 - Each block of a loop generate construct declares an implicit localparam of the name of its loop index, which a hierarchical name reads, `g[1].i`, for a genvar declared in the loop header and for one declared before the loop: from the module, from a block of a nested loop, upward from a child instance and in two loops over one genvar (§27.4).
+- A loop generate construct nested in the block of another over the same genvar is reported at its index, as "it is not possible to have two nested loop generate constructs that use the same genvar" (§27.4): the generate blocks and the conditionals between the two loops do not end the nesting, a loop whose header declares a genvar of its own is another genvar, and the rule is read from the source, a loop of no iteration and a branch no condition selects included; elaboration refusing the loop around makes the resolver say as well that its active scopes cannot be determined.
 - The references disagree there, and the resolver follows the standard: Icarus Verilog 13.0 accepts each of those programs and Verilator 5.054 refuses the name. See the loop index probes below.
 - A block that declares its loop index by name declares it twice, and the declaration of the block is reported in both forms of the loop. Icarus Verilog 13.0 accepts both programs and Verilator 5.054 refuses each for a reason of its own.
 - Conditional alternatives may share a label, including directly nested conditional branches.
@@ -534,6 +536,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `declare_generate`
 - `declare_generate_item`
 - `loop_scope`
+- `enclosing_loop`
 
 **Tests**
 
@@ -546,6 +549,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::nested_loops_over_genvars_declared_before_them_read_each_index_in_its_block`
 - `tests/name_resolution.rs::a_child_reads_the_loop_index_of_its_block_upward`
 - `tests/name_resolution.rs::two_loops_over_one_genvar_declare_their_own_index`
+- `tests/name_resolution.rs::nested_loop_generate_constructs_over_one_genvar_are_reported`
 - `tests/name_resolution.rs::a_loop_block_over_a_genvar_declared_before_it_refuses_what_it_does_not_declare`
 - `tests/name_resolution.rs::a_block_declaring_its_loop_index_by_name_is_reported_in_both_forms_of_the_loop`
 - `tests/name_resolution.rs::conditional_alternatives_can_share_a_label`
@@ -2383,6 +2387,23 @@ A path that no enclosing scope completes is reported where the nearest
 scope fails, as before: `s.x` past an instance without `x` and a `top`
 without `s` reports `x` in `s`.
 
+A path that reaches a class object after its first name takes no further
+upward step wherever the path fails after it (§23.8 b)). In each probe
+below `mid` instantiates `near s()`, whose `h` is a class handle whose
+virtual interface `a` has a `member` without `P`; `top` instantiates `far
+s()`, whose `h`, `a` and `member` are instances that reach the `P` of
+`leaf`; and `user` reads `s.h.a.<member>.P`. Icarus Verilog 13.0 reads no
+virtual interface property of a class, so each program is a syntax error to
+it and it gives no verdict. Verilator 5.054 ran as above, and
+`iapyx/tests/name_resolution_differential.rs` runs the programs.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `member` is the modport `mp` of the interface | Reject. The path reached a class object after its first name: no further upwards step is taken, though the path fails in the modport and not in the object. | No verdict, syntax error | Reject, member `P` not found in interface `bus` |
+| `member` is the function `fn` of the interface | Reject, by the same rule. | No verdict, syntax error | Refused for another reason, a member of the result of a call; no verdict on the rule |
+| `member` is the generate block `gb` of the interface | Reject, by the same rule. | No verdict, syntax error | Internal error; no verdict |
+| `mid` has no `s` | Accept. The nearest `s` is the one of `top`, which reads the whole path. | No verdict, syntax error | Accept |
+
 A reference written `$root.top.l.q` (§23.6) is a syntax error to Icarus
 Verilog 13.0 and is accepted by Verilator 5.054. Icarus Verilog does not read
 the `$root` prefix in that position, so this is not a disagreement about the
@@ -2497,8 +2518,11 @@ top`). The first five probes are the ones the references disagree on, and
 the resolver follows the standard. `iapyx/tests/name_resolution_differential.rs`
 runs every program: the first five in
 `a_loop_index_read_through_a_hierarchical_name_matches_icarus_and_the_standard`,
-the next three among the programs both references refuse, and the last two
-in `a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_disagree`.
+the next three and the three nested loops both references refuse among the
+programs both references refuse, the loops of no iteration in
+`a_nested_loop_over_one_genvar_in_a_loop_of_no_iteration_is_refused_as_verilator_refuses_it`,
+the accepted loops among the programs both references accept, and the last
+two in `a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_disagree`.
 
 | Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
 |---|---|---|---|
@@ -2510,6 +2534,10 @@ in `a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_di
 | The nested loops above, then `g[1].h[0].i` | Reject. The inner block declares `j` alone. | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'i' in dotted variable/method` |
 | The first loop, then `g[1].nope` | Reject. The block declares nothing of that name. | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'nope' in dotted variable/method` |
 | The first loop, then `g[5].i` | Reject. The index selects no block (§23.6, §27.4). | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'i' in dotted variable/method` |
+| The first loop around a second one over the same `genvar i`, `for (i = 0; i < 2; i = i + 1) begin : h reg q; end` | Reject at the index of the nested loop. "It is not possible to have two nested loop generate constructs that use the same genvar": the index is an implicit localparam inside the block of the loop around (§27.4). | Reject at the nested loop, ``generate "loop" variable 'i' is not a genvar in this scope.``, once per iteration of the loop around | Reject at the loop around, `Unsupported: Can't unroll generate for; genvar assigned *inside* loop`, then `For loop doesn't have genvar index, or is malformed` |
+| The same, with `if (1) begin : c` between the two loops, and the same without the block `g` around the nested loop | Reject. A conditional between the two loops and a single item of the loop around do not end the nesting (§27.4). | Reject, the same message | Reject, the same two messages |
+| The first loop running no iteration, `i < 0`, and the loop around declaring its genvar, `for (genvar i = 0; i < 0; i = i + 1) begin : g` | Reject. The nesting is a property of the source (§27.4). | Accept: the loop around runs no iteration | Reject, the same two messages |
+| The nested loop declaring a genvar of its own, `for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end`, in a loop over `genvar i` and in `for (genvar i = 0; ...) begin : g`; two loops side by side over `genvar i`; two nested loops over `genvar i, j` | Accept. A loop whose header declares a genvar of its own uses another one, and two loops that are not nested do not share one (§27.4). | Accept | Accept |
 | The first loop, its block declaring `reg i;` | Reject. The block declares `i` twice: its implicit localparam and the `reg`. | Accept | Reject, `Non-genvar used in generate for: 'i'`, then `Unrolling generate loop took too long` |
 | The second loop, its block declaring `reg i;` | Reject, the same. | Accept | Reject, `Duplicate declaration of signal: 'i'`, then `Verilator internal fault` |
 
@@ -2518,6 +2546,11 @@ being the standard's. In the last it reports the duplicate and then ends in
 an internal fault, with exit status 139 on Linux x86-64. In the one before
 it reads the `i` of the loop header as the `reg` of the block. Icarus
 Verilog 13.0 accepts both.
+
+Of the nested loops over one genvar, the resolver reports each at its index
+and, as elaboration refuses the loop around, that the active generate scopes
+of that loop cannot be determined. Measured on 2026-12-23 with the pinned
+releases.
 
 The resolver judges no target of an assignment, so it accepts a loop index
 written as one, `initial g[1].i = 0;`, in either form of the loop, as it

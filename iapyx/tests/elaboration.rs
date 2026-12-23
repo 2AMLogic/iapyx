@@ -28667,6 +28667,213 @@ fn generate_loop_steps_read_their_compound_assignment_through_the_typing_layer()
     }
 }
 
+/// "Within the generate block of a loop generate construct, the loop index
+/// variable is effectively a localparam", so "it is not possible to have
+/// two nested loop generate constructs that use the same genvar" (IEEE
+/// 1800-2017 §27.4). A loop nested in the block of another over the same
+/// genvar is refused at the index of the nested one, for a genvar declared
+/// before the loop around it and for one the header of that loop declares,
+/// and the generate blocks and the conditionals between the two loops do
+/// not end the nesting. The nesting is a property of the source: the loop
+/// around is refused before it runs, so it makes no block when it would
+/// have run no iteration. A loop whose header declares a genvar of its own
+/// declares another one, and two loops side by side over one genvar and two
+/// nested ones over two genvars elaborate.
+#[test]
+fn nested_loop_generate_constructs_over_one_genvar_are_refused() {
+    const SAME: &str = "`i` is the index of an enclosing loop generate construct: two nested \
+                        loop generate constructs cannot use the same genvar (IEEE 1800 §27.4)";
+    for (program, at) in [
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 0; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    if (1) begin : c\n",
+                "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "    end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "top.sv:4:12",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    begin : b\n",
+                "      case (1) 1: for (i = 0; i < 2; i = i + 1) begin : h reg q; end endcase\n",
+                "    end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "top.sv:4:24",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1)\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:10",
+        ),
+        // A loop of the header-declared form around one of no iteration.
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 0; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:10",
+        ),
+    ] {
+        let found = systemverilog(program);
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{program}: {}", found.render());
+        assert_eq!(errors[0], format!("{at}: {SAME}"), "{program}");
+        assert_eq!(
+            found.diagnostics.len(),
+            1,
+            "one error and nothing else: {program}: {}",
+            found.render()
+        );
+        assert!(found.design.find("top.g[0]").is_none(), "{program}");
+        assert!(found.design.find("top.h[0]").is_none(), "{program}");
+    }
+    // Each loop nested in the block is refused.
+    let found = systemverilog(concat!(
+        "module top; genvar i;\n",
+        "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+        "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+        "    for (i = 0; i < 2; i = i + 1) begin : k reg q; end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        vec![
+            format!("top.sv:3:10: {SAME}"),
+            format!("top.sv:4:10: {SAME}")
+        ]
+    );
+    // The same in a generate region read as Verilog-2005.
+    let found = plain(concat!(
+        "module top; genvar i;\n",
+        "  generate\n",
+        "    for (i = 0; i < 2; i = i + 1) begin : g\n",
+        "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+        "    end\n",
+        "  endgenerate\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        vec![format!("top.v:4:12: {SAME}")]
+    );
+    for program in [
+        // The header of the nested loop declares a genvar of its own.
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar i = 0; i < 2; i = i + 1) begin : h initial $display(\"h %m\"); end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar i = 0; i < 2; i = i + 1) begin : h initial $display(\"h %m\"); end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        // Two loops side by side over one genvar are not nested.
+        concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g initial $display(\"g %m\"); end\n",
+            "  for (i = 2; i < 4; i = i + 1) begin : h initial $display(\"h %m\"); end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g initial $display(\"g %m\"); end\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : h initial $display(\"h %m\"); end\n",
+            "endmodule\n",
+        ),
+        // Nested loops over two genvars.
+        concat!(
+            "module top; genvar i, j;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (j = 0; j < 2; j = j + 1) begin : h initial $display(\"h %m\"); end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar j = 0; j < 2; j = j + 1) begin : h initial $display(\"h %m\"); end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    ] {
+        let found = systemverilog(program);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{program}: {}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "{program}");
+        assert!(found.design.find("top.g[1]").is_some(), "{program}");
+    }
+    // The last of them: the inner loop runs in each iteration of the outer.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+        "    for (genvar j = 0; j < 2; j = j + 1) begin : h wire w; end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    for path in [
+        "top.g[0].h[0]",
+        "top.g[0].h[1]",
+        "top.g[1].h[0]",
+        "top.g[1].h[1]",
+    ] {
+        assert!(found.design.find(path).is_some(), "{path}");
+    }
+}
+
 /// Every scope of elaboration that evaluates a constant has the typing
 /// layer's evaluator read an index of a string (#516): a parameter
 /// initializer, a declaration bound of the lowering pass and a `$display`
@@ -30974,6 +31181,144 @@ fn disable_fork_wait_fork_and_a_nonblocking_trigger_require_systemverilog() {
         }
     ));
     assert!(matches!(stmt(&found, stmts[2]).kind, StmtKind::Wait { .. }));
+}
+
+#[test]
+fn an_event_trigger_holds_the_element_of_an_event_array_or_an_instance_array_it_selects() {
+    let found = systemverilog(concat!(
+        "module sub; event e; endmodule\n",
+        "module top;\n",
+        "  event e[2];\n",
+        "  int i;\n",
+        "  sub u[2] ();\n",
+        "  initial begin\n",
+        "    -> e[0];\n",
+        "    -> e[1];\n",
+        "    -> e[i];\n",
+        "    ->> #2 e[1];\n",
+        "    -> u[1].e;\n",
+        "    -> $root.top.u[1].e;\n",
+        "    @(u[1].e) i = 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        found.design.stmt_text(body),
+        "begin -> e[0]; -> e[1]; -> e[i]; ->> #2 e[1]; -> u[1].e; -> $root.top.u[1].e; \
+         @(u[1].e) i = 1; end"
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    let element = |id: StmtId| {
+        let StmtKind::Trigger {
+            event,
+            nonblocking,
+            control,
+        } = &stmt(&found, id).kind
+        else {
+            panic!("`{}` is no trigger", found.design.stmt_text(id));
+        };
+        let ExprKind::Select {
+            base,
+            select: Select::Bit(index),
+        } = &expr(&found, *event).kind
+        else {
+            panic!("`{}` names no one element", found.design.expr_text(*event));
+        };
+        (
+            refers(&found, *base),
+            found.design.expr_text(*index),
+            *nonblocking,
+            control.is_some(),
+        )
+    };
+    assert_eq!(
+        element(stmts[0]),
+        ("e".to_owned(), "0".to_owned(), false, false)
+    );
+    assert_eq!(
+        element(stmts[1]),
+        ("e".to_owned(), "1".to_owned(), false, false)
+    );
+    assert_ne!(stmt(&found, stmts[0]).kind, stmt(&found, stmts[1]).kind);
+    assert_eq!(
+        element(stmts[2]),
+        ("e".to_owned(), "i".to_owned(), false, false)
+    );
+    let mut objects = Vec::new();
+    references(&found, stmts[2], &mut objects);
+    assert_eq!(
+        objects
+            .iter()
+            .map(|object| found.design.object_path(*object))
+            .collect::<Vec<_>>(),
+        ["top.e", "top.i"]
+    );
+    let StmtKind::Trigger {
+        event,
+        nonblocking: true,
+        control: Some(iapyx::design::TimingControl::Delay(delay)),
+    } = &stmt(&found, stmts[3]).kind
+    else {
+        panic!("`->> #2 e[1];` is a trigger with a delay control");
+    };
+    assert_eq!(found.design.expr_text(*event), "e[1]");
+    assert_eq!(
+        integer(&found, delay.values[0]),
+        (32, "00000000000000000000000000000010".to_owned(), true)
+    );
+    assert_eq!(
+        hierarchical_names(&found),
+        [
+            "u[1].e = top.u[1].e",
+            "$root.top.u[1].e = top.u[1].e",
+            "u[1].e = top.u[1].e",
+        ]
+    );
+    let StmtKind::Event { control, .. } = &stmt(&found, stmts[6]).kind else {
+        panic!("`@(u[1].e) i = 1;` is an event control");
+    };
+    let Ref(waited) = expr(&found, control.items[0].expr).kind else {
+        panic!("`@(u[1].e)` refers to no object");
+    };
+    for id in [stmts[4], stmts[5]] {
+        let StmtKind::Trigger {
+            event,
+            nonblocking: false,
+            control: None,
+        } = &stmt(&found, id).kind
+        else {
+            panic!("`{}` is no blocking trigger", found.design.stmt_text(id));
+        };
+        let Ref(triggered) = expr(&found, *event).kind else {
+            panic!("`{}` refers to no object", found.design.expr_text(*event));
+        };
+        assert_eq!(triggered, waited);
+    }
+
+    let verilog = concat!(
+        "module sub; event e; endmodule\n",
+        "module top;\n",
+        "  event e[2];\n",
+        "  sub u[1:0] ();\n",
+        "  initial begin -> e[1]; -> u[1].e; end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::Verilog2005.parse(verilog);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+    let found = plain(verilog);
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code == Code::Unsupported),
+        "{}",
+        found.render()
+    );
 }
 
 /// In the body of a constant function, `disable fork`, `wait fork` and `->>`
@@ -39219,5 +39564,34 @@ fn an_argument_that_cannot_be_completed_is_reported_at_its_cause() {
             .unwrap()
             .join()
             .unwrap();
+    }
+}
+
+/// The parser reads a drive strength and a delay after any instantiated
+/// name, for a primitive (Annex A `udp_instantiation`). An instance of a
+/// module takes neither, and a `#5` or a `#(1:2:3)` there is a parameter
+/// value the parser did not read as one: elaboration reports each, rather
+/// than leaving the parameter at its default.
+#[test]
+fn a_delay_or_a_strength_on_a_module_instance_is_reported() {
+    const BARE: &str = "a parameter value of an instance written without parentheses \
+                        (IEEE 1364-2005 §12.1; IEEE 1800 clause 23) is not elaborated yet";
+    const RANGE: &str = "a `min:typ:max` as a parameter value of an instance \
+                         (IEEE 1364-2005 §12.1; IEEE 1800 clause 23) is not elaborated yet";
+    const STRENGTH: &str = "`sub` is not a primitive: its instance takes no drive strength";
+
+    for (written, message) in [
+        ("#5", BARE),
+        ("#(1:2:3)", RANGE),
+        ("(strong0, strong1)", STRENGTH),
+        ("(strong0, strong1) #(1)", STRENGTH),
+    ] {
+        let found = systemverilog(&format!(
+            "module sub #(parameter P = 1) (input a); endmodule\n\
+             module top;\n  wire a;\n  sub {written} u1 (a);\nendmodule\n"
+        ));
+        let errors = errors_of(&found);
+        assert_eq!(errors.len(), 1, "{written}: {}", found.render());
+        assert!(errors[0].ends_with(message), "{written}: {errors:?}");
     }
 }

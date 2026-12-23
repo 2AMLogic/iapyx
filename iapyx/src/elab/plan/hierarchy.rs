@@ -410,6 +410,88 @@ fn lvalue_name(node: &SyntaxNode) -> Option<String> {
     names[0].first_token_text().map(str::to_owned)
 }
 
+/// What the header of the loop generate construct `node` names as its
+/// index: the name, the node it is written at, and whether the header
+/// declares it a genvar, `for (genvar i = 0; ...)`. `None` when the
+/// initial assignment names no single identifier.
+fn loop_index(node: &SyntaxNode) -> Option<(SyntaxNode, String, bool)> {
+    let init = ast::GenerateFor::from_syntax(node.clone())
+        .spec()?
+        .child_node(BLOCKING_ASSIGN)?;
+    let lvalue = ast::BlockingAssign::from_syntax(init.clone()).lvalue()?;
+    let name = lvalue_name(lvalue.syntax())?;
+    let at = lvalue
+        .syntax()
+        .child_node(PATH_EXPR)
+        .and_then(|path| path.child_node(PATH_NAME))?;
+    let declares = init
+        .descendant_tokens()
+        .any(|token| token.kind() == KW_genvar);
+    Some((at, name, declares))
+}
+
+/// The loop generate constructs nested in the body of a loop over `index`
+/// that use it too without declaring a genvar of their own, at the index of
+/// each, in the order of the source. Inside a block of a loop its index is
+/// an implicit localparam, so "it is not possible to have two nested loop
+/// generate constructs that use the same genvar" (IEEE 1800 §27.4). The
+/// generate blocks and the conditionals between the two loops do not end
+/// the nesting, and a module item ends it.
+fn nested_loops_over(body: &SyntaxNode, index: &str) -> Vec<SyntaxNode> {
+    fn items(body: &SyntaxNode) -> Vec<ast::GenerateItem> {
+        match body.kind() {
+            GENERATE_BLOCK => ast::GenerateBlock::from_syntax(body.clone())
+                .items()
+                .collect(),
+            _ => vec![ast::GenerateItem::from_syntax(body.clone())],
+        }
+    }
+    fn visit(item: ast::GenerateItem, index: &str, found: &mut Vec<SyntaxNode>) {
+        match item.kind() {
+            GenerateKind::Block(block) => {
+                for item in block.items() {
+                    visit(item, index, found);
+                }
+            }
+            GenerateKind::If(branch) => {
+                for item in [branch.then_item(), branch.else_item()]
+                    .into_iter()
+                    .flatten()
+                {
+                    visit(item, index, found);
+                }
+            }
+            GenerateKind::Case(branch) => {
+                for item in branch
+                    .arms()
+                    .flat_map(|arm| arm.child_nodes(GENERATE_ITEM))
+                    .filter_map(ast::GenerateItem::cast)
+                {
+                    visit(item, index, found);
+                }
+            }
+            GenerateKind::For(line) => {
+                if let Some((at, name, declares)) = loop_index(line.syntax()) {
+                    if !declares && name == index {
+                        found.push(at);
+                    }
+                }
+                if let Some(body) = line.body() {
+                    for item in items(&body) {
+                        visit(item, index, found);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for item in items(body) {
+        visit(item, index, &mut found);
+    }
+    found
+}
+
 struct Context<'a> {
     builder: &'a mut Builder,
     design: &'a super::Plan,
@@ -1692,6 +1774,28 @@ impl Builder {
             );
             return Err(spec.text_range());
         }
+        // The index is an implicit localparam inside each block of the loop,
+        // so a loop nested in the body cannot use it too, whatever the
+        // number of iterations: the nesting is a property of the source
+        // (IEEE 1800 §27.4).
+        let reused = generate
+            .body()
+            .map(|body| nested_loops_over(&body, &variable))
+            .unwrap_or_default();
+        if !reused.is_empty() {
+            for at in reused {
+                self.report(
+                    &at,
+                    file,
+                    format!(
+                        "`{variable}` is the index of an enclosing loop generate construct: two \
+                         nested loop generate constructs cannot use the same genvar (IEEE 1800 \
+                         §27.4)"
+                    ),
+                );
+            }
+            return Err(spec.text_range());
+        }
         let start = {
             let mut cx = Context {
                 builder: self,
@@ -2022,6 +2126,11 @@ impl Builder {
                 }
             }
         };
+        if let Some(definition) = definition {
+            if design.definitions[definition].kind != DefinitionKind::Primitive {
+                self.refuse_primitive_parts(file, inst, &target);
+            }
+        }
         let overrides = inst
             .params()
             .map(|params| self.parse_overrides(scope, &params))
@@ -2036,6 +2145,32 @@ impl Builder {
             if !duplicates.contains(&instance.syntax().text_range()) {
                 self.instance_array(design, scope, &instance, &target);
             }
+        }
+    }
+
+    /// Reports the drive strength or the delay of an instance of `target`,
+    /// which is no primitive. The parser reads both for a primitive without
+    /// knowing what the name is, so a `#5` or a `#(1:2:3)` here is a
+    /// parameter value it did not read as one; dropping it would leave the
+    /// parameter at its default without a word.
+    fn refuse_primitive_parts(&mut self, file: usize, inst: &ast::Instantiation, target: &str) {
+        if let Some(strength) = inst.drive_strength() {
+            self.diagnostics.push(Diagnostic::error(
+                Code::Definition,
+                loc(file, strength.text_range()),
+                format!("`{target}` is not a primitive: its instance takes no drive strength"),
+            ));
+        } else if let Some(delay) = inst.delay() {
+            let parenthesized = delay
+                .syntax()
+                .children_with_tokens()
+                .any(|part| part.kind() == LPAREN);
+            let what = if parenthesized {
+                "a `min:typ:max` as a parameter value of an instance"
+            } else {
+                "a parameter value of an instance written without parentheses"
+            };
+            self.unsupported(delay.syntax(), file, Section::Hierarchy, what);
         }
     }
 

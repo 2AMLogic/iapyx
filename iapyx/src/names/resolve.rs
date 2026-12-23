@@ -1276,9 +1276,9 @@ struct Resolved {
     /// parameters of its class (§8.25.1): the bindings a typedef or a
     /// static property read through `C#(D)::` is declared against.
     scope_arguments: ClassBindings,
-    /// A path that did not resolve stopped in a value it reached after its
+    /// A path that did not resolve after it reached a value past its
     /// first name, after which the upward search takes no further step
-    /// (§23.8).
+    /// wherever the path fails (§23.8).
     stopped: bool,
 }
 
@@ -12957,6 +12957,7 @@ impl Builder {
         let mut through = None;
         let mut array = None;
         let mut stopped = false;
+        let mut reached_object = false;
         let mut iterations: Vec<Iteration> = Vec::new();
         let specialized = (usage.retains_receiver() || upward_owner.is_some())
             && self.plan.is_some()
@@ -13359,9 +13360,10 @@ impl Builder {
             };
             // Once a name after the first matched an object, a structure, a
             // union, a class or a covergroup, no further upwards step is
-            // taken even if the next name finds no match (§23.8).
-            stopped =
-                stepped.is_none() && link == Link::Member && index > 1 && self.is_object(&current);
+            // taken even if the item name does not find a match (§23.8),
+            // in the object or in a scope the path reads on to through it.
+            reached_object |= link == Link::Member && index > 1 && self.is_object(&current);
+            stopped = stepped.is_none() && reached_object;
             // A member held for the specializations of a generic class, one
             // of a value whose type a type parameter gives, ends the read
             // of the path here: the names after it are read in each
@@ -13520,11 +13522,11 @@ impl Builder {
         }
     }
 
-    /// Whether a failed member of `cursor` ends the upward search of the
-    /// path (§23.8): the path reached an object after its first name, a
-    /// member of a value or a value itself. An instance, a subprogram, a
-    /// block and a view of an interface are scopes, which the search goes
-    /// on past.
+    /// Whether `cursor` is an object a path reached after its first name,
+    /// which ends its upward search wherever the path fails after it
+    /// (§23.8): a member of a value or a value itself. An instance, a
+    /// subprogram, a block and a view of an interface are scopes, which the
+    /// search goes on past.
     fn is_object(&self, cursor: &Cursor) -> bool {
         match cursor {
             Cursor::Member(_) => true,

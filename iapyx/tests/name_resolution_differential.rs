@@ -32,6 +32,20 @@
 //! and the index of the loop around it, all three refuse; those are in
 //! `REJECTED`.
 //!
+//! "It is not possible to have two nested loop generate constructs that use
+//! the same genvar" (§27.4): a loop nested in the block of another over the
+//! same genvar, declaring none of its own, is refused by both references,
+//! with the blocks and the conditionals between the two loops or without a
+//! block around the nested one; the resolver reports the index of the nested
+//! loop, and those programs are in `REJECTED` too. A nested loop whose
+//! header declares a genvar of its own, two loops side by side over one
+//! genvar and two nested ones over two genvars, both references accept, and
+//! they are in `ACCEPTED`. Around a loop of no iteration the nesting is
+//! still one: the resolver reports it, Verilator 5.054 refuses the program
+//! and Icarus Verilog 13.0 accepts it, which
+//! `a_nested_loop_over_one_genvar_in_a_loop_of_no_iteration_is_refused_as_verilator_refuses_it`
+//! records.
+//!
 //! The programs with an interface port are about what the expression
 //! connected to the port denotes (IEEE 1800 §25.3), about a generic
 //! interface port, which has the interface its connection names in each
@@ -901,6 +915,50 @@ const ACCEPTED: &[(&str, &str)] = &[
             "for (genvar i = 0; i < 2; i++) begin : g wire y = u[i].z; end endmodule\n",
         ),
     ),
+    // "It is not possible to have two nested loop generate constructs that
+    // use the same genvar" (§27.4): the index of the loop around is an
+    // implicit localparam inside its block. A nested loop whose header
+    // declares a genvar of its own uses another one, and two loops side by
+    // side over one genvar and two nested ones over two genvars are legal.
+    (
+        "nested_loops_each_declaring_their_genvar_in_their_header",
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "a_nested_loop_declaring_a_genvar_of_its_own_over_one_declared_before_the_loop",
+        concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "two_loops_side_by_side_over_one_genvar_declared_before_them",
+        concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+            "  for (i = 2; i < 4; i = i + 1) begin : h reg q; end\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "nested_loops_over_two_genvars_declared_before_them",
+        concat!(
+            "module top; genvar i, j;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (j = 0; j < 2; j = j + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    ),
     // An index after an index of a loop generate block selects from what
     // that iteration declares (§23.6, §27.4).
     (
@@ -1474,6 +1532,58 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "endmodule\n",
         ),
         &["`i` is not declared in loop generate block `h` (g[1].h[0].i)"],
+    ),
+    // Two nested loop generate constructs cannot use one genvar (§27.4): a
+    // loop nested in the block of another over the same genvar, declaring
+    // none of its own, is refused at its index. The generate blocks and the
+    // conditionals between the two loops do not end the nesting, nor does a
+    // single item of the loop around. Elaboration refuses that loop, so
+    // name resolution also says its active scopes cannot be determined.
+    (
+        "nested_loops_over_one_genvar",
+        concat!(
+            "module top;\n",
+            "  genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        &[
+            "cannot determine the active generate scopes for name lookup",
+            "`i` is the index of an enclosing loop generate construct",
+        ],
+    ),
+    (
+        "nested_loops_over_one_genvar_with_a_conditional_between_them",
+        concat!(
+            "module top;\n",
+            "  genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    if (1) begin : c\n",
+            "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "    end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        &[
+            "cannot determine the active generate scopes for name lookup",
+            "`i` is the index of an enclosing loop generate construct",
+        ],
+    ),
+    (
+        "nested_loops_over_one_genvar_without_a_block_around_the_inner_one",
+        concat!(
+            "module top;\n",
+            "  genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1)\n",
+            "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "endmodule\n",
+        ),
+        &[
+            "cannot determine the active generate scopes for name lookup",
+            "`i` is the index of an enclosing loop generate construct",
+        ],
     ),
     (
         "instance_array_in_a_loop_out_of_range_through_another_instance",
@@ -2220,6 +2330,75 @@ fn a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_dis
     }
 }
 
+/// "It is not possible to have two nested loop generate constructs that use
+/// the same genvar" (§27.4): the nesting is a property of the source, so
+/// name resolution reports a loop nested in a loop of no iteration as any
+/// other, for a genvar declared before the loop around it and for one the
+/// header of that loop declares. Elaboration refuses the loop around, so
+/// the resolver also says that its active scopes cannot be determined.
+/// Verilator 5.054 refuses each program at the loop around, after its
+/// `Unsupported` report, and Icarus Verilog 13.0 accepts each: the loop
+/// around runs no iteration, so it never reads the nested one.
+#[test]
+fn a_nested_loop_over_one_genvar_in_a_loop_of_no_iteration_is_refused_as_verilator_refuses_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-names", "nested-loop-no-iteration");
+    for (index, (program, expected)) in [
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i;\n",
+                "  for (i = 0; i < 0; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            &[
+                "top.sv:3:8: error: cannot determine the active generate scopes for name lookup",
+                "top.sv:4:10: error: `i` is the index of an enclosing loop generate construct: two \
+                 nested loop generate constructs cannot use the same genvar",
+            ][..],
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 0; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            &[
+                "top.sv:2:8: error: cannot determine the active generate scopes for name lookup",
+                "top.sv:3:10: error: `i` is the index of an enclosing loop generate construct: two \
+                 nested loop generate constructs cannot use the same genvar",
+            ][..],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ours = ours(program).unwrap();
+        assert_eq!(ours, expected, "case {index}");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in &references {
+            if *name == "iverilog" {
+                iverilog(&source, work.path(), index).unwrap_or_else(|error| {
+                    panic!(
+                        "Icarus Verilog {version} refuses a nested loop in a loop of no iteration: {error}"
+                    )
+                });
+            } else {
+                let error = verilator(&source).expect_err("Verilator refuses the nested loop");
+                assert!(
+                    error.contains("For loop doesn't have genvar index, or is malformed"),
+                    "{version}: {error}"
+                );
+            }
+        }
+    }
+}
+
 /// The enclosing instance gives x a struct type (§6.20.3, §23.8). Neither
 /// reference binds the upward name, even when every reader has the field.
 #[test]
@@ -2513,6 +2692,116 @@ fn an_upward_name_goes_on_past_a_scope_that_lacks_the_rest_of_the_path_follows_t
                 verdict_as_expected(&verdict, expected),
                 "{name}: {simulator} {version} says {verdict:?}, not {expected:?}; \
                  update docs/name-resolution-coverage.md if the reference changed"
+            );
+        }
+    }
+}
+
+/// A path that reached a class object after its first name takes no further
+/// upward step, whatever scope the path fails in behind the object (§23.8
+/// b)). In each program `user`, under `mid` under `top`, reads
+/// `s.h.a.<member>.P`: `mid` instantiates `near s()`, whose `h` is a class
+/// handle whose virtual interface `a` has a `member` without `P`, and `top`
+/// instantiates `far s()`, whose `h`, `a` and `member` are instances that
+/// reach the `P` of `leaf`. Verilator 5.054 refuses the modport at `P`, as
+/// the resolver does. It reads the function as a call and refuses a member
+/// of its result, and it stops with an internal error on the generate
+/// block: neither is a verdict on the rule, which the standard decides.
+/// Icarus Verilog 13.0 reads no virtual interface property of a class, so
+/// it gives no verdict. Without `near s()` in `mid` the path is read from
+/// the `s` of `top`: the resolver and Verilator accept it.
+#[test]
+fn a_path_that_reached_a_class_object_takes_no_further_upward_step_follows_the_standard() {
+    fn program(interface: &str, inner: &str, member: &str, near: bool) -> String {
+        format!(
+            "interface bus; int n; modport mp(input n); {interface} endinterface\n\
+             class Box; virtual bus a; endclass\n\
+             module near; Box h = new; endmodule module leaf; int P = 3; endmodule\n\
+             module inner; leaf mp(); {inner} endmodule\n\
+             module outer; inner a(); endmodule module far; outer h(); endmodule\n\
+             module user; initial #1 $display(\"%0d\", s.h.a.{member}.P); endmodule\n\
+             module mid; {} user u(); endmodule module top; mid m(); far s(); endmodule\n",
+            if near { "near s();" } else { "" }
+        )
+    }
+    let cases = [
+        (
+            "a modport of the interface",
+            "",
+            "",
+            "mp",
+            "Member 'P' not found in interface 'bus'",
+            "`mp` is a modport and has no member `P` (s.h.a.mp.P)",
+        ),
+        (
+            "a function of the interface",
+            "function void fn(); endfunction ",
+            "leaf fn(); ",
+            "fn",
+            "Member selection of non-struct/union object 'METHODCALL 'fn''",
+            "`P` is not declared in `fn` (s.h.a.fn.P)",
+        ),
+        (
+            "a generate block of the interface",
+            "if (1) begin : gb int q; end ",
+            "leaf gb(); ",
+            "gb",
+            "Internal Error",
+            "`P` is not declared in generate block `gb` (s.h.a.gb.P)",
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "class-object-upward");
+    for (index, (name, interface, inner, member, verilator_says, reported)) in
+        cases.iter().enumerate()
+    {
+        let nearest = program(interface, inner, member, true);
+        assert!(
+            ours_as_expected(&ours(&nearest), &[reported]),
+            "{name}: {:?}",
+            ours(&nearest)
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &nearest).unwrap();
+        for (simulator, _, version) in references() {
+            let verdict = if simulator == "iverilog" {
+                iverilog(&source, work.path(), index)
+            } else {
+                verilator(&source)
+            };
+            let expected: &[&str] = if simulator == "iverilog" {
+                &["syntax error"]
+            } else {
+                &[verilator_says]
+            };
+            assert!(
+                verdict_as_expected(&verdict, expected),
+                "{name}: {simulator} {version} says {verdict:?}, not {expected:?}; \
+                 update docs/name-resolution-coverage.md if the reference changed"
+            );
+        }
+        // Without the instance that holds the class object, the nearest `s`
+        // is the one of `top`, which reads the whole path.
+        let far = program(interface, inner, member, false);
+        assert_eq!(
+            ours(&far).unwrap(),
+            Vec::<String>::new(),
+            "{name}: without `near s()`"
+        );
+        fs::write(&source, &far).unwrap();
+        for (simulator, _, version) in references() {
+            let verdict = if simulator == "iverilog" {
+                iverilog(&source, work.path(), index)
+            } else {
+                verilator(&source)
+            };
+            let expected: &[&str] = if simulator == "iverilog" {
+                &["syntax error"]
+            } else {
+                &[]
+            };
+            assert!(
+                verdict_as_expected(&verdict, expected),
+                "{name}: without `near s()`: {simulator} {version} says {verdict:?}"
             );
         }
     }
