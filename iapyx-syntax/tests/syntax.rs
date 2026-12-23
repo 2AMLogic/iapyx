@@ -4062,3 +4062,30 @@ fn task_and_function_ports_of_verilog_2005_take_a_type_keyword() {
     assert_eq!(task.items().count(), 2);
     assert_eq!(task.statements().count(), 1);
 }
+
+#[test]
+fn subroutine_body_ports_can_follow_block_items() {
+    let declarations = "parameter N = 4; input [N-1:0] a; reg b; input c; event e; input d;";
+    for (open, close, statement) in [
+        ("function f", "endfunction", "f = a;"),
+        ("task t", "endtask", "b = c;"),
+    ] {
+        let source = format!("module top; {open}; {declarations} {statement} {close} endmodule");
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            let parsed = language.parse(&source);
+            assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+            let items: Vec<_> = parsed
+                .syntax()
+                .descendants()
+                .filter(|n| n.kind() == BLOCK_ITEM)
+                .map(|n| n.children().next().unwrap().kind())
+                .collect();
+            assert_eq!(
+                items,
+                [PARAM_DECL, TF_PORT, VAR_DECL, TF_PORT, EVENT_DECL, TF_PORT]
+            );
+            let late = source.replace(close, &format!("input late; {close}"));
+            assert!(!language.parse(&late).is_ok(), "{late}");
+        }
+    }
+}

@@ -14455,3 +14455,106 @@ fn assignment_types_agree_with_the_references() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// The packed widths are observable through truncation of 21 (10101).
+/// Group independent calls in a single model per language and reference.
+#[test]
+fn subroutine_body_ports_match_the_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "mixed-subroutine-declarations");
+    let path = work.path().join("top.v");
+    let common = r#"
+module top;
+    localparam K = 2;
+    function [7:0] first; parameter N=8; input [N-1:0] a; first=a; endfunction
+    task t; reg [7:0] x; input [7:0] a; begin x=a; $display("task=%0d", x); end endtask
+    function [7:0] last; input [7:0] a; parameter N=8; reg [N-1:0] x;
+        begin x=a; last=x; end endfunction
+    function [15:0] f1; parameter N=4; input [N-1:0] a; f1=a; endfunction
+    function [15:0] f2; parameter K=4; input [K-1:0] a; f2=a; endfunction
+    function [15:0] f3; parameter N=2; localparam M=N*2; input [M-1:0] a; f3=a; endfunction
+    task narrow; parameter N=4; input [N-1:0] a; $display("narrow=%0d",a); endtask
+    function [K-1:0] ret; parameter K=4; input [7:0] a; ret=a; endfunction
+    function [15:0] later; input [K-1:0] a; parameter K=4; later=a; endfunction
+    localparam C1=f1(21), C2=f2(21);
+    initial begin
+        $display("constant=%0d,%0d",C1,C2);
+        $display("original=%0d,%0d",first(5),last(5)); t(5); narrow(21);
+        $display("ports=%0d,%0d,%0d",f1(21),f2(21),f3(21));
+        $display("order=%0d,%0d",ret(21),later(21));
+    end
+endmodule"#;
+    let sizes = r#"
+module top;
+    function [15:0] f4; input [3:0] a; localparam N=$bits(a); input [N-1:0] b; f4=b; endfunction
+    function [15:0] f5; input a; integer a; localparam N=$bits(a)/8; input [N-1:0] b; f5=b; endfunction
+    function [15:0] f6; input a; localparam N=$bits(a)+3; integer a; input [N-1:0] b; f6=b; endfunction
+    function [15:0] f7; reg [3:0] x; localparam N=$bits(x); input [N-1:0] a; f7=a; endfunction
+    function [15:0] f8; input a; localparam N=$bits(a)+3; integer a; reg [N-1:0] x;
+        begin x=21; f8=x; end endfunction
+    localparam C7=f7(21);
+    initial $display("sizes=%0d,%0d,%0d,%0d,%0d constant=%0d",f4(1,21),f5(1,21),f6(1,21),f7(21),f8(1),C7);
+endmodule"#;
+    let duplicate = r#"module top; function [15:0] f; parameter a=4; input [3:0] a;
+        f=a; endfunction initial $display("f=%0d", f(21)); endmodule"#;
+    for (index, source) in [common, sizes, duplicate].into_iter().enumerate() {
+        fs::write(&path, source).unwrap();
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            let parsed = language.parse(source);
+            assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+            let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+            if source == duplicate {
+                assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+                assert!(found.render().contains("`a` is declared twice"));
+            } else {
+                assert!(found.diagnostics.is_empty(), "{}", found.render());
+            }
+            let sv = language.is_systemverilog();
+            for (simulator, _, version) in &references {
+                let icarus = *simulator == "iverilog";
+                if !icarus && !sv && source == sizes {
+                    continue;
+                } // Verilator requires SV for $bits.
+                let output = if icarus {
+                    run_iverilog_as(
+                        if sv { "-g2012" } else { "-g2005" },
+                        &path,
+                        work.path(),
+                        index,
+                    )
+                } else {
+                    run_verilator_as(
+                        Some(if sv { "1800-2023" } else { "1364-2005" }),
+                        &path,
+                        work.path(),
+                        index,
+                    )
+                };
+                if icarus && source == duplicate {
+                    let error = output.unwrap_err();
+                    assert!(error.contains("'a' has already been declared"), "{error}");
+                    continue;
+                }
+                let printed = output
+                    .unwrap_or_else(|error| panic!("{simulator} {version}, {language:?}: {error}"));
+                let expected = match index {
+                    0 => vec![
+                        "constant=5,5",
+                        "narrow=5",
+                        if icarus { "order=1,1" } else { "order=5,5" },
+                        "original=5,5",
+                        "ports=5,5,5",
+                        "task=5",
+                    ],
+                    1 => vec!["sizes=5,5,21,5,21 constant=5"],
+                    _ => vec!["f=5"],
+                };
+                assert_eq!(
+                    lines(&printed),
+                    expected,
+                    "{simulator} {version}, {language:?}"
+                );
+            }
+        }
+    }
+}

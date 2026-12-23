@@ -31425,3 +31425,187 @@ fn read_as_verilog_2005_a_function_called_as_a_statement_is_an_error() {
         ["top.v:2:17: nothing declares `return`".to_owned()]
     );
 }
+
+#[test]
+fn subroutine_body_ports_read_the_declarations_before_them() {
+    for read in [plain, systemverilog] {
+        for (outer, declarations, arguments, name, width) in [
+            ("", "parameter N = 4; input [N-1:0] a;", "21", "a", 4),
+            ("", "parameter N=8; input [N-1:0] a;", "5", "a", 8),
+            (
+                "",
+                "input [7:0] a; parameter N=8; reg [N-1:0] x;",
+                "5",
+                "a",
+                8,
+            ),
+            (
+                "",
+                "integer a; localparam N=$bits(a); input a; input [N-1:0] b;",
+                "1,21",
+                "b",
+                32,
+            ),
+            (
+                "localparam N = 2;",
+                "parameter N = 4; input [N-1:0] a;",
+                "21",
+                "a",
+                4,
+            ),
+            (
+                "",
+                "parameter N = 2; localparam M = N * 2; input [M-1:0] a;",
+                "21",
+                "a",
+                4,
+            ),
+            (
+                "",
+                "input [3:0] a; localparam N = $bits(a); input [N-1:0] b;",
+                "1,21",
+                "b",
+                4,
+            ),
+            (
+                "",
+                "input a; integer a; localparam N = $bits(a)/8; input [N-1:0] b;",
+                "1,21",
+                "b",
+                4,
+            ),
+            (
+                "",
+                "input a; localparam N = $bits(a)+3; integer a; input [N-1:0] b;",
+                "1,21",
+                "b",
+                35,
+            ),
+            (
+                "",
+                "reg [3:0] x; localparam N = $bits(x); input [N-1:0] a;",
+                "21",
+                "a",
+                4,
+            ),
+            (
+                "",
+                "input a; localparam N = $bits(a)+3; integer a; reg [N-1:0] x;",
+                "1",
+                "x",
+                35,
+            ),
+            (
+                "localparam N = 2;",
+                "input [N-1:0] a; parameter N = 4;",
+                "21",
+                "a",
+                2,
+            ),
+            ("", "integer a; input a;", "21", "a", 32),
+            ("", "reg [3:0] a; input [3:0] a;", "21", "a", 4),
+            (
+                "",
+                "input a; reg [$bits(a)-1:0] x; localparam N=$bits(x); integer a; input [N-1:0] b;",
+                "1,21",
+                "b",
+                32,
+            ),
+        ] {
+            let found = read(&format!(
+                "module top; {outer} function [15:0] f; {declarations}
+                f = {name}; endfunction initial $display(f({arguments})); endmodule"
+            ));
+            assert!(
+                found.diagnostics.is_empty(),
+                "{declarations}: {}",
+                found.render()
+            );
+            let (routine, _) = subroutine(&found, "f");
+            let id = found.design.lookup(routine.own, name).unwrap();
+            assert_eq!(
+                found.design.r#type(found.design.object(id).ty).width(),
+                Some(width),
+                "{declarations}"
+            );
+        }
+        let found = read(
+            "module top; task t; reg [7:0] x; input [7:0] a; x=a; endtask initial t(5); endmodule",
+        );
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(argument_types(&found, "t"), ["logic [7:0]"]);
+        let found = read(
+            "module top; localparam N=2; function [N-1:0] f; parameter N=4;
+            input [7:0] a; f=a; endfunction task t; parameter N=4; input [N-1:0] a;
+            $display(f(a)); endtask initial t(21); endmodule",
+        );
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(argument_types(&found, "t"), ["logic [3:0]"]);
+        let (f, _) = subroutine(&found, "f");
+        let result = found.design.lookup(f.own, "f").unwrap();
+        assert_eq!(
+            found.design.r#type(found.design.object(result).ty).width(),
+            Some(2)
+        );
+    }
+}
+
+#[test]
+fn subroutine_body_ports_size_constant_calls() {
+    for read in [plain, systemverilog] {
+        for (outer, declarations) in [
+            ("", "parameter N = 4; input [N-1:0] a;"),
+            ("localparam N = 2;", "parameter N = 4; input [N-1:0] a;"),
+            ("", "reg [3:0] x; localparam N = $bits(x); input [N-1:0] a;"),
+            (
+                "localparam N = 4;",
+                "reg [N-1:0] a; parameter N = 2; input [3:0] a;",
+            ),
+        ] {
+            let found = read(&format!(
+                "module top; {outer} function [15:0] f; {declarations}
+                f = a; endfunction wire [f(21)-1:0] w; endmodule"
+            ));
+            assert!(
+                found.diagnostics.is_empty(),
+                "{declarations}: {}",
+                found.render()
+            );
+            let w = found.design.object(object(&found, "top.w"));
+            assert_eq!(found.design.r#type(w.ty).width(), Some(5));
+        }
+        let recursive = read(
+            "module top; function [7:0] f; parameter N=f(1);
+            input [N-1:0] a; f=a; endfunction wire [f(21):0] w; endmodule",
+        );
+        assert!(recursive.has_errors(), "{}", recursive.render());
+    }
+}
+
+#[test]
+fn subroutine_body_ports_report_conflicts_and_invalid_parameters_once() {
+    for read in [plain, systemverilog] {
+        for (declarations, diagnostic) in [
+            ("parameter a=4; input [3:0] a;", "`a` is declared twice"),
+            ("parameter N=missing; input [N-1:0] a;", "missing"),
+        ] {
+            let found = read(&format!(
+                "module top; function f; {declarations} f=a; endfunction
+                initial $display(f(5)); endmodule"
+            ));
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(
+                errors.iter().filter(|e| e.contains(diagnostic)).count(),
+                1,
+                "{errors:?}"
+            );
+            assert!(
+                errors.iter().all(|e| !e.contains("takes no arguments")),
+                "{errors:?}"
+            );
+            if declarations.starts_with("parameter a") {
+                assert_eq!(errors.len(), 1, "{errors:?}");
+            }
+        }
+    }
+}

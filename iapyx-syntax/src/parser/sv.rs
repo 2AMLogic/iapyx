@@ -1106,38 +1106,17 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// The declarations at the start of a task or function body (§9.8.1
-    /// `block_item_declaration`), after the ports declared as statements
-    /// when the header named none (§13.3, §13.4).
-    pub(super) fn sv_tf_items(&mut self) {
-        while self.at_any(&[KW_input, KW_output, KW_inout, KW_ref]) {
-            let before = self.raw();
-            self.reset_suppress();
-            let item = self.start(BLOCK_ITEM);
-            self.sv_tf_port(false);
-            // Each name after the first continues the direction and the
-            // type of the port before it (§13.3, §13.4).
-            while self.eat(COMMA) {
-                self.sv_tf_port(true);
-            }
-            self.expect(SEMI);
-            self.complete(item);
-            if self.raw() == before {
-                break;
-            }
-        }
-        self.sv_block_items();
-    }
-
     /// The declarations at the start of a block (§9.8.1): a parameter, a
     /// localparam, a data declaration, a typedef, an import or a `let`.
     /// A name that begins a statement is not one.
-    pub(super) fn sv_block_items(&mut self) {
+    pub(super) fn sv_block_declarations(&mut self, allow_ports: bool) {
         loop {
             let before = self.raw();
             self.reset_suppress();
             let item = self.start(BLOCK_ITEM);
             match self.kind() {
+                KW_input | KW_output | KW_inout | KW_ref if allow_ports => self.tf_body_ports(),
+                KW_const if allow_ports && self.nth(1) == KW_ref => self.tf_body_ports(),
                 KW_parameter | KW_localparam => self.param_decl(),
                 KW_typedef => self.typedef_decl(),
                 KW_import => self.import_decl(),

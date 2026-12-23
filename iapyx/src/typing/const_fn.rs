@@ -663,6 +663,21 @@ impl<'a> Evaluator<'a> {
         self.call_constant_body(range, function, variables, return_type)
     }
 
+    fn call_depth_exhausted(&mut self, range: TextRange) -> bool {
+        if self.spendings.calls.get() < self.options.max_call_depth {
+            return false;
+        }
+        self.diags.evaluation_limited = true;
+        self.error(
+            range,
+            format!(
+                "constant functions call one another deeper than {} levels",
+                self.options.max_call_depth
+            ),
+        );
+        true
+    }
+
     fn call_constant_body(
         &mut self,
         range: TextRange,
@@ -680,15 +695,8 @@ impl<'a> Evaluator<'a> {
         }) {
             return self.error(range, "the skipped call's value depends on recursion");
         }
-        if self.spendings.calls.get() >= self.options.max_call_depth {
-            self.diags.evaluation_limited = true;
-            return self.error(
-                range,
-                format!(
-                    "constant functions call one another deeper than {} levels",
-                    self.options.max_call_depth
-                ),
-            );
+        if self.call_depth_exhausted(range) {
+            return Self::poison();
         }
         if let Err(message) = self.scope.enter_constant_function(function) {
             return self.error(range, message);
@@ -1025,17 +1033,44 @@ impl<'a> Evaluator<'a> {
         let mut implicit = true;
         let mut types = Vec::with_capacity(ports.len());
         let mut earlier = BTreeMap::new();
+        let mut frame = Frame::declarations(self.scope, function);
+        let mut items = function
+            .items()
+            .filter(|item| {
+                item.child_node(SyntaxKind::PARAM_DECL).is_some()
+                    || item.child_node(SyntaxKind::VAR_DECL).is_some()
+            })
+            .peekable();
         for port in ports {
             let Some(port_name) = port.name() else {
                 types.push(None);
                 continue;
             };
+            while let Some(item) =
+                items.next_if(|item| item.text_range().end <= port.syntax().text_range().start)
+            {
+                // A parameter initializer can itself call a constant function.
+                let depth = self.spendings.calls.get();
+                if self.call_depth_exhausted(item.text_range()) {
+                    return None;
+                }
+                self.spendings.calls.set(depth + 1);
+                let read = frame.signature_item(self, ast::Item::from_node(item));
+                self.spendings.calls.set(depth);
+                read?;
+            }
             let scope = BoundArguments {
                 parent: declaring_scope,
                 bound: &earlier,
                 constant_call: true,
             };
-            let mut signature = self.in_scope(&scope);
+            let body = Locals {
+                parent: declaring_scope,
+                bindings: &frame.bindings,
+                read_values: false,
+                constant_function: true,
+            };
+            let mut signature = self.in_scope(if header.is_none() { &body } else { &scope });
             // Inherit the base type only. Each ANSI declarator supplies its
             // own unpacked dimensions. A separate body declaration already
             // includes the dimensions of its declarator.
@@ -1059,6 +1094,7 @@ impl<'a> Evaluator<'a> {
                     implicit && !in_header && !array_port,
                     decl,
                     variable,
+                    frame.declared(port_name),
                 )?
             } else if let Some(item) = item {
                 signature.with_dimensions(&previous, &item)
@@ -1068,10 +1104,12 @@ impl<'a> Evaluator<'a> {
             if port_type == DataType::Error {
                 return None;
             }
-            earlier.insert(
-                identifier_key(port_name).to_owned(),
-                Binding::variable(port_type.clone()),
-            );
+            let binding = Binding::variable(port_type.clone());
+            if header.is_some() {
+                earlier.insert(identifier_key(port_name).to_owned(), binding);
+            } else {
+                frame.bind(port_name, Local::Variable(binding, None));
+            }
             types.push(Some(port_type));
         }
         Some(types)
@@ -1085,10 +1123,13 @@ impl<'a> Evaluator<'a> {
         can_complete: bool,
         decl: &ast::VarDecl,
         variable: &ast::DeclItem,
+        preceding: Option<DataType>,
     ) -> Option<DataType> {
         if can_complete {
-            let base = self.type_in(decl.syntax()).unwrap_or_else(DataType::logic);
-            let body = self.with_dimensions(&base, variable);
+            let body = preceding.unwrap_or_else(|| {
+                let base = self.type_in(decl.syntax()).unwrap_or_else(DataType::logic);
+                self.with_dimensions(&base, variable)
+            });
             if body == DataType::Error || *port == DataType::Error {
                 return None;
             }
@@ -1134,21 +1175,17 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        let mut frame = Frame {
-            declaring_scope: FunctionScope::new(self.scope, function),
-            name: name.to_owned(),
-            bindings: RefCell::new(
-                variables
-                    .into_iter()
-                    .map(|(name, binding)| (name, Local::Variable(binding, None)))
-                    .collect(),
-            ),
-            shadowed: Vec::new(),
-            parameters,
-            disable_targets,
-            constant_function: mode != FrameMode::CheckRuntime,
-            modified_locals,
-        };
+        let mut frame = Frame::declarations(self.scope, function);
+        frame.bindings = RefCell::new(
+            variables
+                .into_iter()
+                .map(|(name, binding)| (name, Local::Variable(binding, None)))
+                .collect(),
+        );
+        frame.parameters = parameters;
+        frame.disable_targets = disable_targets;
+        frame.constant_function = mode != FrameMode::CheckRuntime;
+        frame.modified_locals = modified_locals;
         frame.bind(
             name,
             Local::FunctionResult(
@@ -1174,17 +1211,7 @@ impl<'a> Evaluator<'a> {
                 }
                 _ => continue,
             };
-            let ty = frame
-                .read_declarations(self, |inner| inner.type_in(decl.syntax()))
-                .unwrap_or_else(DataType::logic);
-            if ty == DataType::Error {
-                return None;
-            }
-            // The names of an enum written as the type of the variables are
-            // the function's before an initializer reads them (§6.19).
-            if declares_enum(decl.syntax()).is_some() {
-                frame.bind_enum(&ty);
-            }
+            let ty = frame.variable_type(self, &decl)?;
             for declared in decl.names() {
                 let Some(declared_name) = declared.name() else {
                     continue;
@@ -1300,7 +1327,63 @@ fn modified_locals(function: &ast::FunctionDecl) -> HashSet<String> {
         .collect()
 }
 
+impl<'a> Frame<'a> {
+    fn declarations(scope: &'a dyn Resolver, function: &ast::FunctionDecl) -> Self {
+        Self {
+            declaring_scope: FunctionScope::new(scope, function),
+            name: function.name().unwrap_or_default().to_owned(),
+            bindings: RefCell::default(),
+            shadowed: Vec::new(),
+            parameters: ResolvedParameters::default(),
+            disable_targets: validate::DisableTargets::new(),
+            constant_function: true,
+            modified_locals: None,
+        }
+    }
+}
+
 impl Frame<'_> {
+    fn variable_type(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        decl: &ast::VarDecl,
+    ) -> Option<DataType> {
+        let ty = self
+            .read_declarations(evaluator, |inner| inner.type_in(decl.syntax()))
+            .unwrap_or_else(DataType::logic);
+        if ty == DataType::Error {
+            return None;
+        }
+        if declares_enum(decl.syntax()).is_some() {
+            self.bind_enum(&ty);
+        }
+        Some(ty)
+    }
+
+    /// Bind only what a later port type can read: parameter values and
+    /// variable types. Variable declaration assignments run with the body.
+    fn signature_item(&mut self, evaluator: &mut Evaluator<'_>, item: ast::Item) -> Option<()> {
+        match item {
+            ast::Item::Param(decl) => self
+                .declare_parameters(evaluator, &decl, FrameMode::CheckConstant)
+                .ok()?,
+            ast::Item::Var(decl) => {
+                let ty = self.variable_type(evaluator, &decl)?;
+                for item in decl.names() {
+                    let Some(name) = item.name() else { continue };
+                    if self.declared(name).is_none() {
+                        let ty = self.read_declarations(evaluator, |inner| {
+                            inner.with_dimensions(&ty, &item)
+                        });
+                        self.bind(name, Local::Variable(Binding::variable(ty), None));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Some(())
+    }
+
     fn knows_initial_value(&self, name: &str) -> bool {
         self.modified_locals
             .as_ref()

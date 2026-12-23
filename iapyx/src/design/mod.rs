@@ -637,6 +637,13 @@ impl Builder {
         self.design.objects[id.index()].ty = ty;
     }
 
+    /// A variable declared before its port direction is visible from this declaration.
+    pub(crate) fn set_object_declaration(&mut self, id: ObjectId, ty: TypeId, loc: Loc) {
+        let object = &mut self.design.objects[id.index()];
+        object.ty = ty;
+        object.loc = loc;
+    }
+
     pub fn add_expr(&mut self, expr: Expr) -> ExprId {
         let id = ExprId::from(self.design.exprs.len() as u32);
         self.design.exprs.push(expr);
