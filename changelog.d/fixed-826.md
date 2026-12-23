@@ -13,9 +13,13 @@
   operand an omitted default that names an argument is refused as a
   variable, where it was refused as a name the scope does not know. A
   default that names a parameter, `b = K + 1`, is read, and so is one that
-  reads the type of an argument and not its value. A call in an arm a
-  known condition does not take, one read for its type alone, and one that
-  runs are read as before. Icarus Verilog 13.0 refuses each of these
+  reads the type of an argument and not its value. A call in the body of a
+  constant function is held to the rule where the body reaches it, in the
+  index of a select and in an operand the body itself skips,
+  `return 0 && g(a);`, with the same answer for `f(1)` and `0 && f(1)`. A
+  call in an arm a known condition does not take, one after a `return` or
+  a `break` the function has taken, one read for its type alone, and one
+  that runs are read as before. Icarus Verilog 13.0 refuses each of these
   calls. Verilator 5.054 refuses those a parameter initializer evaluates
   whose default names a variable of the module, and reads the others;
   `docs/elaboration-coverage.md` records where the references part.

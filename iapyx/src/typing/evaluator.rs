@@ -285,6 +285,9 @@ pub(super) struct SkippedReads {
     /// both arms before spending any calls to distinguish them.
     pub has_deferred_predicate: bool,
     pub fold_predicates: bool,
+    /// A default of a call in a body is no constant expression, so whether
+    /// the body reaches the call decides whether the operand is legal.
+    probe_bodies: bool,
 }
 
 #[derive(Default)]
@@ -327,7 +330,34 @@ impl SkippedReads {
         self.at(path).is_some()
     }
 
-    pub fn has_body_queries(&self) -> bool {
+    /// Ask for the control flow of the bodies: a default was refused at a
+    /// call that a return, a loop or a branch before it may leave unreached.
+    pub fn probe_reachability(&mut self) {
+        self.has_deferred_predicate = true;
+        self.probe_bodies = true;
+    }
+
+    /// Whether the checks so far depend on the values bound to the calls or
+    /// to the variables of the enclosing body.
+    pub fn used_values(&self) -> bool {
+        self.fold_predicates
+            || !self.required_query_args.is_empty()
+            || !self.call_site_selectors.is_empty()
+            || self.sites.iter().any(|(_, site)| {
+                !site.untaken_arms.is_empty()
+                    || !site.value_query_args.is_empty()
+                    || !site.deferred_query_args.is_empty()
+                    || !site.call_site_query_args.is_empty()
+                    || !site.deferred_dimensions.is_empty()
+            })
+    }
+
+    /// Whether the body of a call has to run for its control flow.
+    pub fn needs_reachability(&self) -> bool {
+        self.probe_bodies || self.has_body_queries()
+    }
+
+    fn has_body_queries(&self) -> bool {
         self.sites.iter().any(|(path, site)| {
             path.starts_with(&self.path)
                 && !site.checked_body_reads
@@ -487,6 +517,13 @@ pub struct Evaluator<'a> {
     /// An optional constant fold may encounter a runtime system call.
     /// Expressions that require constants are checked with this flag clear.
     pub(super) probing_constant: bool,
+    /// The value of a predicate is being folded to find the arm it takes,
+    /// here and in the functions it calls. The checks of what a constant
+    /// function skips are made where the function runs.
+    pub(super) folding_value: bool,
+    /// Skipped operands in the bodies of constant functions that passed
+    /// their checks whatever the values of the variables they name.
+    pub(super) checked_operands: Rc<RefCell<Vec<SyntaxNode>>>,
     /// A constant expression delegated by elaboration records functions
     /// used only in type queries.
     pub(super) in_elaboration_constant: bool,
@@ -545,6 +582,8 @@ impl<'a> Evaluator<'a> {
             lowered_formals: &[],
             constant_scope: scope,
             probing_constant: false,
+            folding_value: false,
+            checked_operands: Rc::default(),
             in_elaboration_constant: false,
             skipped_reads: None,
             skipped_call_probe: None,
@@ -694,6 +733,8 @@ impl<'a> Evaluator<'a> {
             lowered_formals: &[],
             constant_scope: scope,
             probing_constant: false,
+            folding_value: self.folding_value,
+            checked_operands: Rc::clone(&self.checked_operands),
             in_elaboration_constant: false,
             skipped_reads: self.skipped_reads.clone(),
             skipped_call_probe: self.skipped_call_probe,

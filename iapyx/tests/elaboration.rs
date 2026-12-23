@@ -29782,6 +29782,139 @@ fn short_circuit_calls_check_the_same_defaults_as_direct_calls() {
     }
 }
 
+/// A call in the body of a constant function checks the defaults of its
+/// function where the body reaches it, and the answer is the same whether
+/// the constant expression reads the outer call or skips it (§13.4.3): the
+/// index of a select is computed as any operand is, an operand that `&&`,
+/// `||` or `->` skips is checked as one at the top of a constant expression
+/// is, and a statement that a `return`, a `break`, a `continue`, a `disable`
+/// or a branch leaves out calls nothing.
+#[test]
+fn a_call_in_a_constant_function_body_checks_defaults_where_the_body_reaches_it() {
+    let read = |helper: &str, body: &str, prefix: &str| {
+        systemverilog(&format!(
+            "module top;\nint v;\n\
+             function automatic int g(input int x = v); return x; endfunction\n\
+             {helper}\nfunction automatic int f(input int a);\n{body}\nendfunction\n\
+             localparam int Q = {prefix}f(1);\nendmodule\n"
+        ))
+    };
+    let indexes = "function automatic int h(input int y); return y[g(0)]; endfunction";
+    let calls = "function automatic int h(input int y); return g(y); endfunction";
+    let returns = "function automatic int h(input int y); if (y) return 3; return g(y); \
+                   endfunction";
+    let prefixes = [
+        ("", None),
+        ("0 && ", Some(0)),
+        ("1 || ", Some(1)),
+        ("0 -> ", Some(1)),
+    ];
+    for (prefix, skipped_value) in prefixes {
+        for (helper, body) in [
+            // The index of a select, of a part-select, of a target and in a
+            // function the body calls.
+            ("", "return a[g(0)];"),
+            ("", "return a[g(0) +: 1];"),
+            ("", "int r; r = 0; r[g(0)] = 1; return r;"),
+            (indexes, "return a[h(0)];"),
+            // The operand a logical operator of the body skips.
+            ("", "return 0 && g(a);"),
+            ("", "return 1 || g(a);"),
+            ("", "return 0 -> g(a);"),
+            ("", "int i; i = a; return 0 && g(i);"),
+            ("", "return 0 && a[g(0)];"),
+            ("", "return 0 && (a ? g(a) : 1);"),
+            (calls, "return 0 && h(a);"),
+            // A return the call does not take leaves the next one reached.
+            ("", "if (!a) return 3; return g(a);"),
+        ] {
+            let found = read(helper, body, prefix);
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [
+                    "top.sv:3:40: `v` is a variable: a constant expression may only read \
+                     parameters, localparams, specparams, genvars and the members of enums"
+                ],
+                "{prefix}f(1), {helper} {body}: {}",
+                found.render()
+            );
+        }
+        for (helper, body, direct_value) in [
+            ("", "if (a) return 3; return g(a);", 3),
+            ("", "if (a) return 3; else return g(a);", 3),
+            ("", "return 3; return g(a);", 3),
+            ("", "if (a) return 3; return g();", 3),
+            ("", "if (a) return 3; else return g();", 3),
+            ("", "if (a) return 3; return a[g(0)];", 3),
+            ("", "if (a) return 3; return 0 && g(a);", 3),
+            ("", "int i; i = a; if (i) return 3; return g(a);", 3),
+            ("", "int i; i = a; return i ? 3 : g(a);", 3),
+            (
+                "",
+                "for (int i = 0; i < 4; i++) if (i == 2) return i; return g(a);",
+                2,
+            ),
+            (
+                "",
+                "int r; r = 1; for (int i = 0; i < 4; i++) begin if (i == 0) break; \
+                 r = g(a); end return r;",
+                1,
+            ),
+            (
+                "",
+                "int r; r = 1; for (int i = 0; i < 4; i++) begin continue; r = g(a); end \
+                 return r;",
+                1,
+            ),
+            (
+                "",
+                "int r; r = 1; begin : b disable b; r = g(a); end return r;",
+                1,
+            ),
+            ("", "case (a) 1: return 3; default: return g(a); endcase", 3),
+            (calls, "if (a) return 3; return h(a);", 3),
+            (returns, "return h(a);", 3),
+            (returns, "return 0 && h(a);", 0),
+            // An index in an arm that is not taken is not computed.
+            ("", "return 1 ? 3 : a[g(0)];", 3),
+            ("", "return a[0 ? g(0) : 0];", 1),
+            ("", "return 0 && (a ? 1 : g(a));", 0),
+            // A type query runs no call.
+            ("", "return 0 && $bits(g(a));", 0),
+        ] {
+            let found = read(helper, body, prefix);
+            assert!(
+                found.diagnostics.is_empty(),
+                "{prefix}f(1), {helper} {body}: {}",
+                found.render()
+            );
+            assert_eq!(
+                top_parameter(&found, "Q"),
+                Some(int_const(skipped_value.unwrap_or(direct_value))),
+                "{prefix}f(1), {helper} {body}"
+            );
+        }
+        // A skipped operand that calls its own function is not followed for
+        // ever, with a default the recursion may reach or without one.
+        let recursive = "function automatic int h(input int n); return n != 0 && h(n - 1); \
+                         endfunction";
+        let found = read(recursive, "return h(a);", prefix);
+        assert!(found.diagnostics.is_empty(), "{prefix}: {}", found.render());
+        let endless = "function automatic int k(input int n); return 0 && h(n + 1); endfunction\n\
+                       function automatic int h(input int n); if (k(n)) return g(n); return 0; \
+                       endfunction";
+        let found = read(endless, "return h(a);", prefix);
+        assert!(
+            has(
+                &problems(&found, Severity::Error),
+                "top.sv:3:40: `v` is a variable"
+            ),
+            "{prefix}: {}",
+            found.render()
+        );
+    }
+}
+
 /// A call in an initializer reads the default and the return type of its
 /// function where the function was declared (IEEE 1800-2017 §13.4.1,
 /// §13.5.3): one a generate block declares names a parameter of the block

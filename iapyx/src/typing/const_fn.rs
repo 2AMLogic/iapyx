@@ -357,6 +357,9 @@ pub(super) struct SkippedCallProbe {
     functions: RefCell<Vec<(ast::FunctionDecl, Vec<Binding>)>>,
     statements: RefCell<HashSet<TextRange>>,
     returned: Cell<bool>,
+    /// The functions of this probe and of the probes it runs inside. A
+    /// skipped operand that a probe reaches starts no second probe of one.
+    probed: Vec<ast::FunctionDecl>,
     /// A reached array query rejected its dimension during the probe.
     pub(super) invalid_dimension: Cell<bool>,
 }
@@ -396,14 +399,24 @@ impl<'a> Evaluator<'a> {
 
     /// Type a skipped logical operand, then check the reads its value would
     /// require. A string expression under `$bits` needs a value even though
-    /// the query and any referenced functions are never run.
+    /// the query and any referenced functions are never run. An operand in
+    /// the body of a constant function that runs is held to the same rule:
+    /// the functions it calls are constant functions too (§13.4.3).
     pub(super) fn skipped_logical_operand(&mut self, operand: &SyntaxElement) -> Evaluated {
-        if self.probing_constant || self.scope.is_constant_function() {
-            return self.eval_element(operand, SELF, false);
-        }
         let SyntaxElement::Node(node) = operand else {
             return self.eval_element(operand, SELF, false);
         };
+        let in_body = self.scope.is_constant_function();
+        if self.probing_constant
+            || in_body
+                && (self.folding_value
+                    || self.checked_operands.borrow().contains(node)
+                    || !std::iter::once(node.clone())
+                        .chain(node.descendants())
+                        .any(|node| node.kind() == SyntaxKind::CALL))
+        {
+            return self.eval_element(operand, SELF, false);
+        }
         self.skipped_expression(node, None, &mut Vec::new())
     }
 
@@ -426,6 +439,11 @@ impl<'a> Evaluator<'a> {
             match self.check_skipped_reads(node, &reads, active_defaults) {
                 Ok(true) => {
                     if !reads.borrow_mut().fold_deferred_dimensions() {
+                        // A loop reads an operand of a body many times. One
+                        // that passed on types alone passes on any values.
+                        if self.scope.is_constant_function() && !reads.borrow().used_values() {
+                            self.checked_operands.borrow_mut().push(node.clone());
+                        }
                         break typed;
                     }
                 }
@@ -459,14 +477,21 @@ impl<'a> Evaluator<'a> {
                 return Ok(false);
             }
         }
+        let mut invalid_default = false;
         let bodies = validate::skipped_operand(
             node,
             self.scope,
             &reads.borrow(),
             Some(&mut |function, scope| {
-                self.check_skipped_defaults(function, scope, active_defaults)
+                let checked = self.check_skipped_defaults(function, scope, active_defaults);
+                invalid_default |= checked.is_err();
+                checked
             }),
-        )?;
+        );
+        if invalid_default {
+            reads.borrow_mut().probe_reachability();
+        }
+        let bodies = bodies?;
         if !fold_predicates {
             return Ok(true);
         }
@@ -559,6 +584,7 @@ impl<'a> Evaluator<'a> {
         let mut diagnostics = Diagnostics::new();
         let mut probe = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
         probe.probing_constant = true;
+        probe.folding_value = true;
         let value = read(&mut probe);
         if diagnostics.is_empty() {
             value
@@ -915,7 +941,7 @@ impl<'a> Evaluator<'a> {
             )
             .is_some_and(|mut frame| frame.check_statement_types(self, function, mode).is_ok());
         let valid = valid && self.diags.error_count() == errors;
-        if valid && reads.borrow().has_body_queries() {
+        if valid && reads.borrow().needs_reachability() {
             self.check_body_reachability(call, function, variables, return_type, &reads);
         }
         let mut reads = reads.borrow_mut();
@@ -925,7 +951,9 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Use the ordinary statement interpreter in a private frame when typing
-    /// found a value-dependent query. Keep the static checks for every arm.
+    /// found a value-dependent query, or when a call the body may not reach
+    /// has a default that is no constant expression. Keep the static checks
+    /// for every arm.
     fn check_body_reachability(
         &self,
         call: &SyntaxNode,
@@ -940,7 +968,18 @@ impl<'a> Evaluator<'a> {
         {
             return;
         }
-        let probe = SkippedCallProbe::default();
+        let mut probed = self
+            .skipped_call_probe
+            .map(|outer| outer.probed.clone())
+            .unwrap_or_default();
+        if probed.contains(function) {
+            return;
+        }
+        probed.push(function.clone());
+        let probe = SkippedCallProbe {
+            probed,
+            ..SkippedCallProbe::default()
+        };
         let mut diagnostics = Diagnostics::new();
         let mut evaluator = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
         evaluator.skipped_call_probe = Some(&probe);

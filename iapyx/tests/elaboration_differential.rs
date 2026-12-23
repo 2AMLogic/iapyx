@@ -13235,7 +13235,10 @@ fn a_constant_call_does_not_read_a_default_that_names_an_argument() {
 /// Both print `q=9` for a default that names a parameter, `K + 1`. A call
 /// that is typed and not run, in an arm a known condition does not take or
 /// read for its type alone, keeps its unread default in all three, where
-/// Icarus Verilog refuses still. Where the call runs, `int x = f(4, 9);`
+/// Icarus Verilog refuses still, and so does one after a `return` the
+/// function takes. In the index of a select and in an operand the function
+/// skips, Icarus Verilog refuses the default and Verilator refuses only the
+/// index it computes. Where the call runs, `int x = f(4, 9);`
 /// in a task, both references read it whatever its default reads.
 #[test]
 fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
@@ -13253,6 +13256,15 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
                   function automatic int f(input int x); return g(x, 9); endfunction";
     let constant = "function automatic int f(input int a, input int b = K + 1); return b; \
                     endfunction";
+    let with_g = |body: &str| {
+        format!(
+            "int v; function automatic int g(input int x = v); return x; endfunction\n  \
+             function automatic int f(input int a); {body} endfunction"
+        )
+    };
+    let indexed = &with_g("return a[g(0)];");
+    let skipped = &with_g("return 0 && g(a);");
+    let returned = &with_g("if (a) return 3; return g(a);");
     // What a reference printed, `Err` where it refused the program, against
     // what `docs/elaboration-coverage.md` records for it.
     let as_recorded =
@@ -13273,6 +13285,10 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
         (later, "f(4, 5, 6)", None, Some("q=6")),
         (nested, "f(4)", None, None),
         (nested, "0 && f(4)", None, Some("q=0")),
+        (indexed, "f(1)", None, None),
+        (indexed, "0 && f(1)", None, Some("q=0")),
+        (skipped, "f(1)", None, Some("q=0")),
+        (skipped, "0 && f(1)", None, Some("q=0")),
         (module_variable, "0 && f(4, 9)", None, Some("q=0")),
         (module_variable, "0 && f(4)", None, None),
         (argument, "0 && f(4, 9)", None, Some("q=0")),
@@ -13325,13 +13341,16 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
         index += 1;
     }
     // A call that is typed and not run is read as before: in an arm a
-    // known condition does not take, and read for its type alone. Icarus
-    // Verilog refuses there too, and Verilator reads it.
+    // known condition does not take, read for its type alone, and after a
+    // `return` the function has taken. Icarus Verilog refuses there too,
+    // and Verilator reads it.
     for (functions, call, verilator) in [
         (module_variable, "P ? f(4, 9) : 1", "q=1"),
         (argument, "P ? f(4, 9) : 1", "q=1"),
         (module_variable, "$bits(f(4, 9))", "q=32"),
         (argument, "$bits(f(4, 9))", "q=32"),
+        (returned, "f(1)", "q=3"),
+        (returned, "0 && f(1)", "q=0"),
     ] {
         let source = format!(
             "module top;\n  {functions}\n  localparam int P = 0;\n  localparam int Q = {call};\n  \
