@@ -987,9 +987,8 @@ impl<'s> Parser<'s> {
     }
 
     /// Whether the items of a `body` that lacks its closer end here: at a
-    /// description that IEEE 1800 does not nest in the body. The body is a
-    /// class, a package, a program or an interface, named by its node; the
-    /// grammar nests a module in a module, whose items do not end here.
+    /// description that IEEE 1800 does not nest in the body. Generate
+    /// and specify items (§A.4.2, §A.7.1) cannot be descriptions.
     ///
     /// The keyword opens a description when a name follows it, after an
     /// optional lifetime. `interface class` (§A.1.2) and the anonymous
@@ -1000,10 +999,14 @@ impl<'s> Parser<'s> {
             return false;
         };
         let nests = match body {
-            CLASS_DECL | PACKAGE_DECL | PROGRAM_DECL => false,
+            // §A.1.4 `non_port_module_item`.
+            MODULE_DECL => matches!(
+                self.tokens[keyword].kind,
+                KW_module | KW_macromodule | KW_interface | KW_program
+            ),
             // §A.1.6 `non_port_interface_item`.
             INTERFACE_DECL => matches!(self.tokens[keyword].kind, KW_interface | KW_program),
-            _ => true,
+            _ => false,
         };
         if nests {
             return false;
@@ -2414,6 +2417,7 @@ impl<'s> Parser<'s> {
         self.bump();
         while !self.at_any(&[KW_endgenerate, EOF])
             && !(context == GenerateContext::Checker && self.at_checker_end())
+            && !self.at_description_outside(GENERATE_REGION)
         {
             let before = self.raw();
             self.begin_item();
@@ -2557,6 +2561,7 @@ impl<'s> Parser<'s> {
         }
         while !self.at_any(&[KW_end, EOF])
             && !(context == GenerateContext::Checker && self.at_checker_end())
+            && !self.at_description_outside(GENERATE_BLOCK)
         {
             let before = self.raw();
             self.begin_item();
@@ -2576,7 +2581,7 @@ impl<'s> Parser<'s> {
     fn specify_block(&mut self) {
         let mark = self.start(SPECIFY_BLOCK);
         self.bump();
-        while !self.at_any(&[KW_endspecify, EOF]) {
+        while !self.at_any(&[KW_endspecify, EOF]) && !self.at_description_outside(SPECIFY_BLOCK) {
             let before = self.raw();
             self.begin_item();
             let item = self.start(SPECIFY_ITEM);
