@@ -7071,6 +7071,56 @@ fn nonblocking_event_triggers_include_their_optional_timing_control() {
 }
 
 #[test]
+fn an_event_trigger_names_a_selected_event() {
+    let sub = "module sub; event e; endmodule\n";
+    for (statement, event, segments) in [
+        ("-> e[1];", "e[1]", &["e"][..]),
+        ("->> e[1];", "e[1]", &["e"][..]),
+        ("->> #2 e[1];", "e[1]", &["e"][..]),
+        ("-> e[i];", "e[i]", &["e"][..]),
+        ("-> u[1].e;", "u[1].e", &["u", "e"][..]),
+        (
+            "-> $root.top.u[1].e;",
+            "$root.top.u[1].e",
+            &["$root", "top", "u", "e"][..],
+        ),
+    ] {
+        let parsed = ok(&format!(
+            "{sub}module top;\n  event e[2];\n  int i;\n  sub u[2] ();\n  initial {statement}\nendmodule\n"
+        ));
+        let trigger = ast::EventTrigger::cast(node(&parsed, EVENT_TRIGGER)).unwrap();
+        assert_eq!(trigger.text(), statement);
+        let named = trigger.event().unwrap();
+        assert_eq!(named.text(), event, "{statement}");
+        assert_eq!(named.selects().count(), 1, "{statement}");
+        assert_eq!(
+            named.segments().collect::<Vec<_>>(),
+            segments,
+            "{statement}"
+        );
+    }
+
+    for statement in ["-> e[1];", "-> e[i];", "-> u[1].e;"] {
+        let text = format!(
+            "{sub}module top;\n  event e[2];\n  integer i;\n  sub u[1:0] ();\n  initial {statement}\nendmodule\n"
+        );
+        let parsed = Language::Verilog2005.parse(&text);
+        assert!(
+            parsed.is_ok(),
+            "{statement} read as Verilog-2005: {}",
+            parsed.render("top.v")
+        );
+        let trigger = ast::EventTrigger::cast(node(&parsed, EVENT_TRIGGER)).unwrap();
+        assert_eq!(trigger.event().unwrap().selects().count(), 1, "{statement}");
+    }
+    let nonblocking = format!("{sub}module top;\n  event e[2];\n  initial ->> e[1];\nendmodule\n");
+    assert!(
+        !Language::Verilog2005.parse(&nonblocking).is_ok(),
+        "{nonblocking}"
+    );
+}
+
+#[test]
 fn classes_accept_explicit_lifetimes() {
     for lifetime in ["automatic", "static"] {
         let parsed = ok(&format!(
@@ -9614,6 +9664,22 @@ fn a_case_generate_construct_takes_case_not_casez_or_casex() {
     ] {
         ok(source);
     }
+}
+
+#[test]
+fn ref_ports_can_follow_local_declarations() {
+    let parsed = ok(
+        "module m; task automatic t; const int N=4; (* keep *) const ref logic [N-1:0] a;
+        int x; ref int b; b = a; endtask endmodule",
+    );
+    let ports: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::TfPort::cast)
+        .collect();
+    assert_eq!(ports.len(), 2);
+    assert!(ports[0].is_const());
+    assert_eq!(ports[1].direction(), Some("ref"));
 }
 
 /// The delays of a tree, of nets, assignments, gates, statements and

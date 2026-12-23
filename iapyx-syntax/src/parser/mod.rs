@@ -2501,49 +2501,26 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// The declarations at the start of a task or function body: `input`
-    /// and `output` ports, then block items (§10.1.1); in IEEE 1800 the
-    /// block item declarations of any block (§A.6.4). An attribute
-    /// instance belongs to the declaration it precedes (A.2.6, A.2.7,
-    /// A.2.8), which keeps it; one before the first statement stays with
-    /// the statement (A.6.4).
+    /// Task/function ports and block items may be interleaved before the
+    /// first statement (IEEE 1364-2005 clause 10; IEEE 1800 clause 13).
     fn tf_items(&mut self) {
+        self.block_declarations(true);
+    }
+
+    /// One direction declaration, including the names that inherit its type.
+    fn tf_body_ports(&mut self) {
         if self.is_sv() {
-            self.sv_tf_items();
-            return;
-        }
-        loop {
-            let before = self.raw();
-            self.reset_suppress();
-            match self.kind_after_attributes() {
-                KW_input | KW_output | KW_inout => {
-                    let item = self.start(BLOCK_ITEM);
-                    self.attributes();
-                    self.tf_port(false);
-                    // Each name after the first continues the direction and
-                    // the type of the port before it (`list_of_port_identifiers`).
-                    while self.eat(COMMA) {
-                        self.tf_port(true);
-                    }
-                    self.expect(SEMI);
-                    self.complete(item);
-                }
-                KW_reg | KW_integer | KW_real | KW_time | KW_realtime | KW_event => {
-                    let item = self.start(BLOCK_ITEM);
-                    self.attributes();
-                    if self.at(KW_event) {
-                        self.simple_decl(EVENT_DECL);
-                    } else {
-                        self.var_decl();
-                    }
-                    self.complete(item);
-                }
-                _ => break,
+            self.sv_tf_port(false);
+            while self.eat(COMMA) {
+                self.sv_tf_port(true);
             }
-            if self.raw() == before {
-                break;
+        } else {
+            self.tf_port(false);
+            while self.eat(COMMA) {
+                self.tf_port(true);
             }
         }
+        self.expect(SEMI);
     }
 
     // ---- generate ------------------------------------------------------------
@@ -3642,7 +3619,7 @@ impl<'s> Parser<'s> {
                 if self.is_sv() && self.eat(GT) {
                     self.delay_or_event_control(DelayBefore::Other);
                 }
-                self.hier_name();
+                self.event_path();
                 self.expect(SEMI);
                 self.complete(mark);
             }
@@ -3836,32 +3813,27 @@ impl<'s> Parser<'s> {
     /// belongs to the declaration it precedes (A.2.8), which keeps it; one
     /// before the first statement stays with the statement (A.6.4).
     fn block_items(&mut self) {
+        self.block_declarations(false);
+    }
+
+    fn block_declarations(&mut self, allow_ports: bool) {
         if self.is_sv() {
-            self.sv_block_items();
+            self.sv_block_declarations(allow_ports);
             return;
         }
-        while matches!(
-            self.kind_after_attributes(),
-            KW_reg
-                | KW_integer
-                | KW_real
-                | KW_time
-                | KW_realtime
-                | KW_event
-                | KW_parameter
-                | KW_localparam
-        ) {
+        loop {
             let before = self.raw();
             self.reset_suppress();
+            let parse: fn(&mut Self) = match self.kind_after_attributes() {
+                KW_input | KW_output | KW_inout if allow_ports => Self::tf_body_ports,
+                KW_event => |parser| parser.simple_decl(EVENT_DECL),
+                KW_parameter | KW_localparam => Self::param_decl,
+                KW_reg | KW_integer | KW_real | KW_time | KW_realtime => Self::var_decl,
+                _ => break,
+            };
             let item = self.start(BLOCK_ITEM);
             self.attributes();
-            if self.at(KW_event) {
-                self.simple_decl(EVENT_DECL);
-            } else if self.at_any(&[KW_parameter, KW_localparam]) {
-                self.param_decl();
-            } else {
-                self.var_decl();
-            }
+            parse(self);
             self.complete(item);
             if self.raw() == before {
                 break;
