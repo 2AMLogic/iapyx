@@ -1209,12 +1209,10 @@ impl Elaborator<'_> {
         }
     }
 
-    /// A delay: one value, or the rise, fall and turn-off values, each
-    /// possibly a `min:typ:max` (Annex A A.2.2.4).
+    /// A delay: one value, or the rise, fall and turn-off values, each an
+    /// expression of any kind or a `min:typ:max` (Annex A A.2.2.3).
     pub(crate) fn delay(&mut self, ctx: Ctx, node: &SyntaxNode) -> Delay {
-        let values: Vec<ExprId> = node
-            .children()
-            .filter(|child| matches!(child.kind(), EXPR | MIN_TYP_MAX))
+        let values: Vec<ExprId> = ast::exprs(node)
             .map(|value| self.lower_expr(ctx, &value))
             .collect();
         if values.is_empty() || values.len() > 3 {

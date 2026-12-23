@@ -1516,6 +1516,114 @@ fn rhs_of(found: &Elaborated, id: StmtId) -> ExprId {
     }
 }
 
+/// The text of the values of every delay an instance holds, in the order
+/// they are written: those of its nets, its continuous assignments and its
+/// gates, and those of the statement each procedural process runs.
+fn delay_values(found: &Elaborated, path: &str) -> Vec<Vec<String>> {
+    use iapyx::design::TimingControl;
+
+    let design = &found.design;
+    let nets = design
+        .objects_of(instance(found, path))
+        .iter()
+        .filter_map(|&id| design.object(id).net.as_ref()?.delay.as_ref());
+    let processes = design.processes_of(instance(found, path)).filter_map(|id| {
+        match &design.process(id).kind {
+            ProcessKind::Continuous { delay, .. } | ProcessKind::Gate { delay, .. } => {
+                delay.as_ref()
+            }
+            ProcessKind::Procedural { body, .. } => match &stmt(found, *body).kind {
+                StmtKind::Delay { delay, .. }
+                | StmtKind::Assign {
+                    control: Some(TimingControl::Delay(delay)),
+                    ..
+                } => Some(delay),
+                _ => None,
+            },
+        }
+    });
+    let value = |&id: &ExprId| match &expr(found, id).kind {
+        MinTypMax { min, typ, max } => [min, typ, max]
+            .map(|&corner| design.expr_text(corner))
+            .join(":"),
+        _ => design.expr_text(id),
+    };
+    nets.chain(processes)
+        .map(|delay| delay.values.iter().map(value).collect())
+        .collect()
+}
+
+/// Every value of a delay is held, in the order the list writes them,
+/// whatever its outermost operator is: each is a `mintypmax_expression`
+/// (IEEE 1800-2017 A.2.2.3), so a conditional, and the implication and the
+/// equivalence of §11.4.7, need no parentheses of their own.
+#[test]
+fn a_delay_holds_every_value_its_list_writes() {
+    let verilog: &[(&str, &[&str])] = &[
+        ("assign #(1, 3) w = b;", &["1", "3"]),
+        ("assign #(r ? 1 : 2) w = b;", &["r ? 1 : 2"]),
+        ("assign #(r ? 1 : 2, 3) w = b;", &["r ? 1 : 2", "3"]),
+        ("assign #(3, r ? 1 : 2) w = b;", &["3", "r ? 1 : 2"]),
+        ("assign #((r ? 1 : 2), 3) w = b;", &["r ? 1 : 2", "3"]),
+        ("assign #(1:2:3, r ? 1 : 2) w = b;", &["1:2:3", "r ? 1 : 2"]),
+        ("not #(r ? 1 : 2) g (w, b);", &["r ? 1 : 2"]),
+        ("not #(r ? 1 : 2, 3) g (w, b);", &["r ? 1 : 2", "3"]),
+        (
+            "bufif1 #(1, r ? 2 : 3, 4) g (w, b, r);",
+            &["1", "r ? 2 : 3", "4"],
+        ),
+        (
+            "bufif1 #(1, 4, r ? 2 : 3) g (w, b, r);",
+            &["1", "4", "r ? 2 : 3"],
+        ),
+        ("wire #(r ? 1 : 2) n = b;", &["r ? 1 : 2"]),
+        ("wire #(r ? 1 : 2, 3) n = b;", &["r ? 1 : 2", "3"]),
+        ("wire #(3, r ? 1 : 2) n = b;", &["3", "r ? 1 : 2"]),
+        ("initial #(r ? 1 : 2) r = 1;", &["r ? 1 : 2"]),
+        ("initial #((r ? 1 : 2)) r = 1;", &["r ? 1 : 2"]),
+        ("initial r = #(r ? 1 : 2) b;", &["r ? 1 : 2"]),
+        ("initial r <= #(r ? 1 : 2) b;", &["r ? 1 : 2"]),
+    ];
+    let implications: &[(&str, &[&str])] = &[
+        ("assign #(r -> b, 3) w = b;", &["r -> b", "3"]),
+        ("assign #(3, r <-> b) w = b;", &["3", "r <-> b"]),
+        ("not #(r <-> b, 3) g (w, b);", &["r <-> b", "3"]),
+        ("wire #(3, r -> b) n = b;", &["3", "r -> b"]),
+        ("initial #(r -> b) r = 1;", &["r -> b"]),
+        ("initial r = #(r <-> b) b;", &["r <-> b"]),
+    ];
+    let module = |item: &str| format!("module top; reg r, b; wire w; {item} endmodule\n");
+    let holds = |found: &Elaborated, item: &str, wanted: &[&str]| {
+        assert!(
+            found.diagnostics.is_empty(),
+            "`{item}`:\n{}",
+            found.render()
+        );
+        assert_eq!(delay_values(found, "top"), [wanted], "`{item}`");
+    };
+    for (item, wanted) in verilog {
+        holds(&plain(&module(item)), item, wanted);
+        holds(&systemverilog(&module(item)), item, wanted);
+    }
+    for (item, wanted) in implications {
+        holds(&systemverilog(&module(item)), item, wanted);
+    }
+
+    // A value elaboration does not read is reported and keeps its place.
+    for (item, wanted) in [
+        ("assign #(u.x, 3) w = b;", ["<unsupported>", "3"]),
+        ("not #(3, u.x) g (w, b);", ["3", "<unsupported>"]),
+        (
+            "wire #(u.x ? 1 : 2, 3) n = b;",
+            ["<unsupported> ? 1 : 2", "3"],
+        ),
+    ] {
+        let found = systemverilog(&module(item));
+        assert!(found.has_errors(), "`{item}` is not reported");
+        assert_eq!(delay_values(&found, "top"), [wanted], "`{item}`");
+    }
+}
+
 #[test]
 fn an_escape_sequence_the_standard_does_not_define_is_reported() {
     let found = plain(concat!(
