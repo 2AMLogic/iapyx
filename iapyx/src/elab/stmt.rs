@@ -476,7 +476,7 @@ impl Elaborator<'_> {
     /// declare in the scope of the block; a typedef, an import and a `let`
     /// are reported where they stand.
     fn block_item(&mut self, ctx: Ctx, item: &SyntaxNode) {
-        let Some(decl) = item.children().next() else {
+        let Some(decl) = item.child_after_attributes() else {
             return;
         };
         let loc = self.loc(item);

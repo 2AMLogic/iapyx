@@ -7155,6 +7155,121 @@ fn attributes_follow_the_operators_of_ieee_1800_and_stand_before_the_arguments_o
     }
 }
 
+/// An attribute instance before a declaration at the start of a task, a
+/// function or a named block belongs to that declaration in IEEE 1800 as
+/// well: `tf_port_declaration` takes one (§A.2.6, §A.2.7) and so does each
+/// `block_item_declaration` (§A.2.8). Icarus Verilog 13.0 (`-g2012`)
+/// reports a syntax error at each instance below and Verilator 5.054
+/// reads each, so the grammar decides. The instance is kept inside the
+/// `BLOCK_ITEM` of its declaration, and one before the first statement of
+/// a body stays with the statement (§A.6.4).
+#[test]
+fn an_attribute_instance_before_a_declaration_of_a_body_belongs_to_the_declaration() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  function automatic int f((* keep *) input int a);\n",
+        "    (* keep *) int x;\n",
+        "    (* keep *) (* full_case *) const logic [7:0] c = 1;\n",
+        "    (* keep *) type (x) t;\n",
+        "    (* keep *) (* note *) typedef int byte_t;\n",
+        "    (* keep *) byte_t b;\n",
+        "    (* keep *) import p::*;\n",
+        "    (* keep *) let big = a > 2;\n",
+        "    (* note *) x = a;\n",
+        "    return x;\n",
+        "  endfunction\n",
+        "  task t;\n",
+        "    (* keep *) input int a;\n",
+        "    (* keep *) output int y;\n",
+        "    (* keep *) ref int r;\n",
+        "    (* keep *) static int s;\n",
+        "    begin : b\n",
+        "      (* keep *) parameter P = 1;\n",
+        "      (* keep *) localparam L = 2;\n",
+        "      (* keep *) event e;\n",
+        "      (* keep *) var logic v;\n",
+        "      (* keep *) enum { A, B } choice;\n",
+        "      lbl: (* note *) v = a;\n",
+        "    end\n",
+        "  endtask\n",
+        "endmodule\n",
+    ));
+    // For each item at the start of a body, the nodes it is made of: the
+    // attribute instances, then its declaration.
+    let opening = |items: Vec<SyntaxNode>| -> Vec<Vec<String>> {
+        items
+            .iter()
+            .map(|item| {
+                item.children()
+                    .map(|child| child.text().to_owned())
+                    .collect()
+            })
+            .collect()
+    };
+    // The attribute of a header port stays inside the `TF_PORT`.
+    let function = ast::FunctionDecl::cast(node(&parsed, FUNCTION_DECL)).unwrap();
+    let port = function.ports().next().unwrap();
+    assert_eq!(port.text(), "(* keep *) input int a");
+    assert_eq!(
+        port.syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* keep *)"
+    );
+    assert_eq!(
+        opening(function.items().collect()),
+        [
+            vec!["(* keep *)", "int x;"],
+            vec!["(* keep *)", "(* full_case *)", "const logic [7:0] c = 1;"],
+            vec!["(* keep *)", "type (x) t;"],
+            vec!["(* keep *)", "(* note *)", "typedef int byte_t;"],
+            vec!["(* keep *)", "byte_t b;"],
+            vec!["(* keep *)", "import p::*;"],
+            vec!["(* keep *)", "let big = a > 2;"],
+        ]
+    );
+    let statements: Vec<Stmt> = function.statements().collect();
+    let texts: Vec<&str> = statements.iter().map(|stmt| stmt.text()).collect();
+    assert_eq!(texts, ["(* note *) x = a;", "return x;"]);
+    assert_eq!(
+        statements[0].syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* note *)"
+    );
+    assert!(statements[1].syntax().child_node(ATTRIBUTE).is_none());
+
+    let task = ast::TaskDecl::cast(node(&parsed, TASK_DECL)).unwrap();
+    assert_eq!(
+        opening(task.items().collect()),
+        [
+            vec!["(* keep *)", "input int a"],
+            vec!["(* keep *)", "output int y"],
+            vec!["(* keep *)", "ref int r"],
+            vec!["(* keep *)", "static int s;"],
+        ]
+    );
+    let statements: Vec<Stmt> = task.statements().collect();
+    assert_eq!(statements.len(), 1);
+    let StmtKind::Seq(block) = statements[0].kind() else {
+        panic!("the body is a named block, {}", statements[0].text())
+    };
+    assert_eq!(block.name(), Some("b"));
+    assert_eq!(
+        opening(block.items().collect()),
+        [
+            vec!["(* keep *)", "parameter P = 1;"],
+            vec!["(* keep *)", "localparam L = 2;"],
+            vec!["(* keep *)", "event e;"],
+            vec!["(* keep *)", "var logic v;"],
+            vec!["(* keep *)", "enum { A, B } choice;"],
+        ]
+    );
+    let statements: Vec<Stmt> = block.statements().collect();
+    assert_eq!(statements.len(), 1);
+    assert_eq!(statements[0].text(), "lbl: (* note *) v = a;");
+    assert_eq!(
+        statements[0].syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* note *)"
+    );
+}
+
 #[test]
 fn qualified_constraints_keep_their_qualifiers() {
     let parsed = ok(concat!(
