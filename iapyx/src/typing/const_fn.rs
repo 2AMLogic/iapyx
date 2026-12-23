@@ -240,6 +240,10 @@ impl Resolver for Locals<'_> {
 /// value (`constant_call`): `$bits(a)` is read, and `a + 1` is refused at
 /// the name. A call read for its type alone, or lowered to run, reads the
 /// default with what it bound.
+///
+/// The type of a port is read in the same scope (`port_types`), above the
+/// arguments declared before it and with their types alone, whatever the
+/// call, so a port type and a default value agree on what a name is.
 struct BoundArguments<'a> {
     parent: &'a dyn Resolver,
     bound: &'a BTreeMap<String, Binding>,
@@ -1038,6 +1042,11 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The type of each port, by position: `None` for a port with no name.
+    /// The type of a port can name an argument declared before it, as a
+    /// default value can: the formals are declared in the scope of the
+    /// function (IEEE 1800-2017 §13.4). `$bits(a)` reads the type of the
+    /// argument (§20.6.2); its value is no operand of the constant
+    /// expression a range bound is (§6.9.1, §11.2.1), so none is bound.
     fn port_types(
         &mut self,
         function: &ast::FunctionDecl,
@@ -1082,12 +1091,18 @@ impl<'a> Evaluator<'a> {
         let mut previous = DataType::logic();
         let mut implicit = true;
         let mut types = Vec::with_capacity(ports.len());
+        let mut earlier = BTreeMap::new();
         for port in ports {
             let Some(port_name) = port.name() else {
                 types.push(None);
                 continue;
             };
-            let mut signature = self.in_scope(declaring_scope);
+            let scope = BoundArguments {
+                parent: declaring_scope,
+                bound: &earlier,
+                constant_call: true,
+            };
+            let mut signature = self.in_scope(&scope);
             // Inherit the base type only. Each ANSI declarator supplies its
             // own unpacked dimensions. A separate body declaration already
             // includes the dimensions of its declarator.
@@ -1120,6 +1135,10 @@ impl<'a> Evaluator<'a> {
             if port_type == DataType::Error {
                 return None;
             }
+            earlier.insert(
+                identifier_key(port_name).to_owned(),
+                Binding::variable(port_type.clone()),
+            );
             types.push(Some(port_type));
         }
         Some(types)
