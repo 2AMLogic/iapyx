@@ -2763,9 +2763,10 @@ impl<'s> Parser<'s> {
     /// `$setup(...) ;` and the other system timing checks (§13.5).
     fn timing_check(&mut self) {
         let mark = self.start(TIMING_CHECK);
+        let name = String::from(self.text());
         // IEEE 1800 A.7.5.1 lists the event arguments first. Only they
         // take a timing condition; the limits can be conditional expressions.
-        let event_count = match self.text() {
+        let event_count = match name.as_str() {
             "$period" | "$width" => 1,
             "$setup" | "$hold" | "$setuphold" | "$recovery" | "$removal" | "$recrem" | "$skew"
             | "$timeskew" | "$fullskew" | "$nochange" => 2,
@@ -2817,8 +2818,18 @@ impl<'s> Parser<'s> {
                     self.expr();
                     self.complete(condition);
                 }
-            } else {
+            } else if let Some(refusal) = Self::timing_check_refuses_triple(&name, index) {
                 self.expr();
+                if self.at(COLON) {
+                    self.error(refusal);
+                    let rest = self.start(ERROR);
+                    while self.eat(COLON) {
+                        self.expr();
+                    }
+                    self.complete(rest);
+                }
+            } else {
+                self.mintypmax();
             }
             self.complete(arg);
             if !self.eat(COMMA) {
@@ -2829,6 +2840,50 @@ impl<'s> Parser<'s> {
         self.complete(list);
         self.expect(SEMI);
         self.complete(mark);
+    }
+
+    /// Why the argument of a timing check at `index`, one after its events,
+    /// takes no `min:typ:max` without parentheses; `None` for one that does.
+    /// A.7.5.2 gives a condition, an offset of `$nochange` and the
+    /// remain-active flag a `min:typ:max`, and a limit an expression alone,
+    /// where the references read the three values too. The threshold and the
+    /// event-based flag are a `constant_expression`, where three values take
+    /// parentheses, and the notifier and the delayed signals are names.
+    fn timing_check_refuses_triple(name: &str, index: usize) -> Option<String> {
+        let what = match (name, index) {
+            ("$setup" | "$hold" | "$recovery" | "$removal" | "$skew" | "$timeskew", 2)
+            | ("$setuphold" | "$recrem", 2 | 3 | 5 | 6)
+            | ("$fullskew", 2 | 3 | 6)
+            | ("$timeskew", 5)
+            | ("$nochange", 2 | 3)
+            | ("$period" | "$width", 1) => return None,
+            ("$width", 2) => "threshold",
+            ("$timeskew", 4) | ("$fullskew", 5) => "event-based flag",
+            ("$setup" | "$hold" | "$recovery" | "$removal" | "$skew" | "$timeskew", 3)
+            | ("$setuphold" | "$recrem" | "$fullskew" | "$nochange", 4)
+            | ("$period", 2)
+            | ("$width", 3) => {
+                return Some(format!(
+                    "the notifier of `{name}` is the name of a variable and takes no `min:typ:max`"
+                ))
+            }
+            ("$setuphold" | "$recrem", 7 | 8) => {
+                return Some(format!(
+                    "a delayed signal of `{name}` is the name of a signal and takes no \
+                     `min:typ:max`"
+                ))
+            }
+            _ => {
+                return Some(format!(
+                    "argument {} of `{name}` takes no `min:typ:max`",
+                    index + 1
+                ))
+            }
+        };
+        Some(format!(
+            "the {what} of `{name}` is one expression: a `min:typ:max` there takes parentheses, \
+             `(1:2:3)`"
+        ))
     }
 
     /// `edge [ descriptor {, descriptor} ]`, the edge control specifier

@@ -230,6 +230,10 @@ node_type!(
     TimingCheck = TIMING_CHECK
 );
 node_type!(
+    /// One argument of a system timing check.
+    TimingCheckArg = ARG
+);
+node_type!(
     /// The `edge [ descriptor {, descriptor} ]` before the event of a
     /// timing check argument.
     EdgeControlSpecifier = EDGE_CONTROL_SPECIFIER
@@ -2095,13 +2099,62 @@ impl TimingCheck {
         first_text(&self.0)
     }
 
-    /// The arguments of the check.
-    pub fn args(&self) -> impl Iterator<Item = Expr> + use<> {
+    /// Whether the parser found the `;` that ends the check.
+    pub fn is_terminated(&self) -> bool {
+        has_direct_token(&self.0, SEMI)
+    }
+
+    /// The arguments of the check by position, `None` for one that is null:
+    /// nothing before its comma, or nothing after the last comma. `None` for
+    /// a list the parser did not find both parentheses of.
+    pub fn args(&self) -> Option<Vec<Option<TimingCheckArg>>> {
+        let list = self.0.child_node(ARG_LIST)?;
+        // The list's own, not one of an expression at either end of it.
+        if !has_direct_token(&list, LPAREN) || !has_direct_token(&list, RPAREN) {
+            return None;
+        }
+        let mut args = Vec::new();
+        let mut after_comma = false;
+        for element in list.children_with_tokens() {
+            match element {
+                SyntaxElement::Node(node) => {
+                    if let Some(arg) = TimingCheckArg::cast(node) {
+                        args.push((!arg.0.text().is_empty()).then_some(arg));
+                        after_comma = false;
+                    }
+                }
+                SyntaxElement::Token(token) => after_comma |= token.kind() == COMMA,
+            }
+        }
+        if after_comma {
+            args.push(None);
+        }
+        Some(args)
+    }
+}
+
+impl TimingCheckArg {
+    /// The `posedge`, `negedge` or bare `edge` before the event.
+    pub fn edge(&self) -> Option<&str> {
+        direct_token_text(&self.0, &[KW_posedge, KW_negedge, KW_edge])
+    }
+
+    /// The `edge [ ... ]` list before the event.
+    pub fn edge_specifier(&self) -> Option<EdgeControlSpecifier> {
+        EdgeControlSpecifier::cast(self.0.child_node(EDGE_CONTROL_SPECIFIER)?)
+    }
+
+    /// The value of the argument, or the signal of an event: an expression,
+    /// or a `min:typ:max` of three.
+    pub fn value(&self) -> Option<SyntaxNode> {
         self.0
-            .descendants()
-            .find(|node| node.kind() == ARG_LIST)
-            .into_iter()
-            .flat_map(all_exprs)
+            .children()
+            .find(|node| node.kind() == MIN_TYP_MAX || is_expr(node))
+    }
+
+    /// The expression after the `&&&` of an event.
+    pub fn condition(&self) -> Option<SyntaxNode> {
+        exprs(&self.0.child_node(TIMING_CONDITION)?).next()
     }
 }
 

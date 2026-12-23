@@ -80,6 +80,12 @@ pub enum Code {
     /// parallel connection of ends of different sizes, a delay that is no
     /// constant, or a number of delays the language gives no meaning.
     Path,
+    /// A system timing check of a specify block that breaks a rule of the
+    /// language: a name that is no timing check, an argument that is
+    /// missing or one too many, an event that is not on a port or lacks the
+    /// edge its check needs, a limit that is no constant or is negative
+    /// where the check takes none, or a notifier that is no variable.
+    TimingCheck,
 }
 
 impl Code {
@@ -105,6 +111,7 @@ impl Code {
             Code::Gate => "gate",
             Code::TimeScale => "time_scale",
             Code::Path => "path",
+            Code::TimingCheck => "timing_check",
         }
     }
 }

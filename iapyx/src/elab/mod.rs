@@ -19,6 +19,7 @@ pub mod items;
 mod specify;
 pub mod stmt;
 pub(crate) mod subroutine;
+mod timing_check;
 
 pub(crate) mod plan;
 
@@ -1273,6 +1274,7 @@ impl Elaborator<'_> {
                     scope: None,
                     processes: Vec::new(),
                     paths: Vec::new(),
+                    timing_checks: Vec::new(),
                     connections,
                     params,
                     time_scale: None,
@@ -2071,8 +2073,9 @@ impl Elaborator<'_> {
     /// clause 31). A specparam it declares is one of the instance, as a
     /// specparam of the body is (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5),
     /// and a path it declares is a module path of the instance
-    /// ([`Self::path_declaration`]). A system timing check and a pulse
-    /// style declaration are not read yet, each reported where it stands.
+    /// ([`Self::path_declaration`]). A system timing check it holds is one of
+    /// the instance ([`Self::timing_check`]). A pulse style declaration is not
+    /// read yet and is reported where it stands.
     /// Inside a generate block, in an interface and in a program the block
     /// is an error of the design, which the definition reported at its
     /// keyword; nothing it holds is reported again.
@@ -2093,9 +2096,7 @@ impl Elaborator<'_> {
                 ast::SpecifyKind::Pulse(_) => {
                     self.unsupported(Section::Specify, loc, "a pulse style declaration")
                 }
-                ast::SpecifyKind::Check(_) => {
-                    self.unsupported(Section::Specify, loc, "a system timing check")
-                }
+                ast::SpecifyKind::Check(check) => self.timing_check(ctx, &check),
                 ast::SpecifyKind::Error(_) => {}
             }
         }
