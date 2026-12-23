@@ -12,6 +12,16 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #1001**: fix: report an illegal generate case as an error of the program
+- **PR #1017**: fix: read an instance path in an inactive block in no instance
+- **PR #1018**: test: pin an underscore in a time literal the references read apart
+- **PR #982**: fix(names): read constraint foreach variables and randomize arguments
+- **PR #887**: fix: resolve interleaved task and function declarations in source order
+- **Issue #986** (closed): fix(elab): report an illegal generate case as an error, not an unsupported construct
+- **Issue #1003** (closed): names: a name read through an instance in a generate block that is not elaborated is refused
+- **Issue #978** (closed): The underscore in a time literal, `1_000ns`, is a reference disagreement that `elaboration-coverage.md` does not record
+- **Issue #959** (closed): Name resolution: declare the loop variables of a foreach in a constraint, and read q.randomize(d) and std::randomize
+- **Issue #877** (closed): A port after another declaration in a task or function body is refused, and so is a body `parameter` in Verilog-2005
 - **PR #991**: fix(names): resolve upward names written in a class body
 - **PR #998**: test: pin a void operand the references read apart in a type query
 - **PR #1004**: fix: compare type references by case equality and in a case
