@@ -13633,8 +13633,17 @@ fn a_port_type_that_reads_the_type_of_an_argument_is_read_as_the_references_read
              return $bits(b);
            endfunction";
     let constant = format!(
-        "module top;
+        "module shadow;
+           localparam byte a = 0;
+           function automatic int w(input int a, input logic [$bits(a)-1:0] b = '1);
+             return $bits(b);
+           endfunction
+           localparam int W = w(4);
+           initial $display(\"%m w=%0d\", W);
+         endmodule
+         module top;
            {functions}
+           shadow s();
            localparam int F1 = f(4);
            localparam int F2 = f(4, 1);
            localparam int W = w(4);
@@ -13672,14 +13681,21 @@ fn a_port_type_that_reads_the_type_of_an_argument_is_read_as_the_references_read
     );
     assert_eq!(
         ours(&constant, Language::SystemVerilog),
-        Ok(vec!["top f=0,1".to_owned(), "top w=32 n=1 c=32".to_owned()])
+        Ok(vec![
+            "top f=0,1".to_owned(),
+            "top w=32 n=1 c=32".to_owned(),
+            "top.s w=32".to_owned()
+        ])
     );
     let parsed = Language::SystemVerilog.parse(&running);
     assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
     let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     for (index, (source, expected)) in [
-        (&constant, &["top f=0,1", "top w=32 n=1 c=32"][..]),
+        (
+            &constant,
+            &["top f=0,1", "top w=32 n=1 c=32", "top.s w=32"][..],
+        ),
         (
             &running,
             &["b=0 bits=32", "shadow=32,32", "w=32 n=1 c=32", "x=0 y=1"],
@@ -13809,7 +13825,8 @@ fn a_port_type_that_does_not_need_a_later_declaration_is_read_as_the_references_
 /// A port type that reads the value of an argument before it is refused in
 /// a constant call, in a call that runs and in a task alike: a range bound
 /// is a constant expression (IEEE 1800 §6.9.1), and an argument is a
-/// variable (§11.2.1). The references part where the bound does not
+/// variable (§11.2.1), also where the module declares a parameter of the
+/// name. The references part where the bound does not
 /// evaluate the argument, `1 ? 8 : a`, which Verilator reads as iapyx reads
 /// any range, and where the argument is completed by a declaration that
 /// names a parameter of the body, which iapyx does not read yet.
@@ -13820,6 +13837,8 @@ fn a_port_type_that_reads_the_value_of_an_argument_is_refused_as_the_references_
     let path = work.path().join("top.sv");
     let value = "function automatic int f(input int a, input logic [a-1:0] b = 0); return b; \
                  endfunction";
+    let shadowed = "localparam int a = 8; function automatic int f(input int a, \
+                    input logic [a-1:0] b = 0); return b; endfunction";
     let task = "task automatic t(input int a, input logic [a-1:0] b = 0); $display(b); endtask";
     let untaken = "function automatic int f(input int a, input logic [(1 ? 8 : a)-1:0] b = '1); \
                    return $bits(b); endfunction";
@@ -13845,6 +13864,13 @@ fn a_port_type_that_reads_the_value_of_an_argument_is_refused_as_the_references_
         (
             value,
             "int x; initial begin x = f(4); $display(\"q=%0d\", x); end",
+            Some(variable),
+            not_constant,
+            not_const,
+        ),
+        (
+            shadowed,
+            "localparam int Q = f(4); initial $display(\"q=%0d\", Q);",
             Some(variable),
             not_constant,
             not_const,

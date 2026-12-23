@@ -30844,14 +30844,15 @@ fn a_port_type_does_not_read_the_value_of_an_argument_before_it() {
 
 /// Where the declaring scope also knows the name, a port type reads the
 /// same declaration the default value of the port does, in a constant call
-/// and in one that runs. Which one it is, `docs/elaboration-coverage.md`
-/// records.
+/// and in one that runs: the argument, which is the local item (IEEE
+/// 1800-2017 §23.9). A bound that reads its value is refused, although the
+/// module's parameter of the name is a constant.
 #[test]
 fn a_port_type_reads_the_name_its_default_value_reads() {
     let found = systemverilog(
         "module top;\n  localparam byte a = 0;\n  \
          function automatic int f(input int a, input logic [$bits(a)-1:0] b = '1,\n                           \
-         input int c = $bits(a));\n    return $bits(b) == c;\n  endfunction\n  \
+         input int c = $bits(a));\n    return $bits(b) == 32 && c == 32;\n  endfunction\n  \
          localparam int Q = f(4);\n  \
          task automatic t(); int x; x = f(4); $display(\"%0d\", x); endtask\n  \
          initial t();\nendmodule\n",
@@ -30861,6 +30862,24 @@ fn a_port_type_reads_the_name_its_default_value_reads() {
     // Where the call runs, the default is lowered in the scope of the
     // subroutine, so it names the argument, and so does the port type.
     assert_eq!(argument_types(&found, "f"), ["int", "logic [31:0]", "int"]);
+
+    for call in ["f(4)", "f(4, 1)", "$bits(f(4))", "0 && f(4)"] {
+        let found = systemverilog(&format!(
+            "module top;\n  localparam int a = 8;\n  \
+             function automatic int f(input int a, input logic [a-1:0] b = 0); return b; \
+             endfunction\n  localparam int Q = {call};\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                "top.sv:3:54: `a` is a variable: a constant expression may only read \
+                 parameters, localparams, specparams, genvars and the members of enums"
+                    .to_owned()
+            ],
+            "{call}: {}",
+            found.render()
+        );
+    }
 }
 
 /// The value a parameter holds.
