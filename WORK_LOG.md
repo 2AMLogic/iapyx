@@ -12,6 +12,16 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #1027**: fix: refuse nested loop generate constructs over one genvar
+- **PR #1023**: fix(names): end an upward name search at an object the path reached
+- **PR #1005**: fix: read the drive strength and the delay of a primitive instance
+- **PR #1024**: fix(syntax): read a selected event in an event trigger
+- **PR #1012**: fix: report super in an inline constraint of a class with no base once
+- **Issue #1011** (closed): names, elab: nested loop generate constructs over one genvar are accepted (§27.4)
+- **Issue #1000** (closed): names: an upward search goes on past a class object when the path fails in a scope behind it (`s.h.a.mp.P`)
+- **Issue #985** (closed): syntax: a user-defined primitive with a bare delay, `ud #1 u1 (o, x, y);`, is refused and both references read it
+- **Issue #1008** (closed): Parser: an event trigger on an element of an event array, -> e[1];, is a syntax error
+- **Issue #1009** (closed): Name resolution: super in an inline constraint of a class with no base is reported twice
 - **PR #1001**: fix: report an illegal generate case as an error of the program
 - **PR #1017**: fix: read an instance path in an inactive block in no instance
 - **PR #1018**: test: pin an underscore in a time literal the references read apart
