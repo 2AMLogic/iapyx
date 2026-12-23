@@ -2067,6 +2067,10 @@ struct EnumScope<'a> {
 }
 
 impl Resolver for EnumScope<'_> {
+    fn enclosing(&self) -> Option<&dyn Resolver> {
+        Some(self.outer)
+    }
+
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
         if self.members.get(name).is_some() {
             None
@@ -2083,34 +2087,6 @@ impl Resolver for EnumScope<'_> {
 
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
         self.outer.function(path)
-    }
-
-    fn enter_constant_function(&self, function: &ast::FunctionDecl) -> Result<(), &'static str> {
-        self.outer.enter_constant_function(function)
-    }
-
-    fn enter_queried_function(&self, function: &ast::FunctionDecl) {
-        self.outer.enter_queried_function(function);
-    }
-
-    fn time_scale(&self) -> TimeScale {
-        self.outer.time_scale()
-    }
-
-    fn is_constant_function(&self) -> bool {
-        self.outer.is_constant_function()
-    }
-
-    fn declaring_scope(&self) -> Option<&dyn Resolver> {
-        Some(self.outer.declaring_scope().unwrap_or(self.outer))
-    }
-
-    fn declaring_scope_of(&self, function: &ast::FunctionDecl) -> Option<&dyn Resolver> {
-        Some(
-            self.outer
-                .declaring_scope_of(function)
-                .unwrap_or(self.outer),
-        )
     }
 }
 
