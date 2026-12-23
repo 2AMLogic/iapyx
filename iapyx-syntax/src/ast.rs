@@ -758,6 +758,20 @@ impl Description {
     }
 }
 
+/// The design-unit keyword of an external header (§A.1.2). Only direct
+/// tokens belong to the declaration itself; attributes and body items can
+/// contain keywords of their own.
+pub fn extern_header_keyword(node: &SyntaxNode) -> Option<&str> {
+    if !matches!(node.kind(), MODULE_DECL | INTERFACE_DECL | PROGRAM_DECL) {
+        return None;
+    }
+    let mut tokens = direct_tokens(node).filter(|token| !token.kind().is_trivia());
+    if tokens.next()?.kind() != KW_extern {
+        return None;
+    }
+    Some(node.text_at(tokens.next()?.text_range()))
+}
+
 /// An item of a module body, of an interface, of a package or of a
 /// generate region (§A.1.4, §A.4.2).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -813,6 +827,8 @@ pub enum Item {
     Assertion(SyntaxNode),
     /// An `import "DPI-C"` or `export "DPI-C"` declaration (§35).
     Dpi(SyntaxNode),
+    /// An external design-unit header nested in a module or interface.
+    ExternHeader(SyntaxNode),
     /// The parser could not read this item.
     Error(SyntaxNode),
 }
@@ -861,6 +877,7 @@ impl Item {
             CHECKER_DECL => Item::Checker(CheckerDecl::from_syntax(inner)),
             CONCURRENT_ASSERTION | IMMEDIATE_ASSERTION => Item::Assertion(inner),
             DPI_IMPORT_DECL | DPI_EXPORT_DECL => Item::Dpi(inner),
+            _ if extern_header_keyword(&inner).is_some() => Item::ExternHeader(inner),
             _ => Item::Error(node),
         }
     }
@@ -898,7 +915,7 @@ impl Item {
             Item::Covergroup(node) => node.syntax(),
             Item::Checker(node) => node.syntax(),
             Item::Assertion(node) => node,
-            Item::Dpi(node) => node,
+            Item::Dpi(node) | Item::ExternHeader(node) => node,
             Item::Error(node) => node,
         }
     }
@@ -940,7 +957,7 @@ impl Item {
             Item::Covergroup(_) => COVERGROUP_DECL,
             Item::Checker(_) => CHECKER_DECL,
             Item::Assertion(node) => node.kind(),
-            Item::Dpi(node) => node.kind(),
+            Item::Dpi(node) | Item::ExternHeader(node) => node.kind(),
             Item::Error(_) => ERROR,
         }
     }
@@ -1183,6 +1200,12 @@ impl SpecifyItem {
 }
 
 impl SourceFile {
+    /// The file's definitions, excluding external design-unit headers (§23.5).
+    pub fn definitions(&self) -> impl Iterator<Item = Description> + use<> {
+        self.descriptions()
+            .filter(|decl| extern_header_keyword(decl.syntax()).is_none())
+    }
+
     /// The descriptions of the file, in order.
     pub fn descriptions(&self) -> impl Iterator<Item = Description> + use<> {
         self.0.children().filter_map(|node| match node.kind() {
