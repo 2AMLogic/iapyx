@@ -9,8 +9,9 @@ use std::sync::Arc;
 use iapyx::design::{
     BinaryOp, CaseKind, Code, Const, Construct, DefKind, Dim, Direction, Edge, Element, ExprId,
     ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, PathCondition, PathConnection,
-    Polarity, ProcessKind, Qualifier, Section, Select, Severity, SourceUnit, StmtId, StmtKind,
-    Strength, SubroutineKind, TimeUnit, TimingCheckEdge, TimingCheckKind, UnaryOp, VectorKind,
+    Polarity, ProcessKind, PulseStyle, Qualifier, Section, Select, Severity, SourceUnit, StmtId,
+    StmtKind, Strength, SubroutineKind, TimeUnit, TimingCheckEdge, TimingCheckKind, UnaryOp,
+    VectorKind,
 };
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
@@ -1513,6 +1514,114 @@ fn rhs_of(found: &Elaborated, id: StmtId) -> ExprId {
     match &stmt(found, id).kind {
         StmtKind::Assign { rhs, .. } => *rhs,
         kind => panic!("{kind:?}"),
+    }
+}
+
+/// The text of the values of every delay an instance holds, in the order
+/// they are written: those of its nets, its continuous assignments and its
+/// gates, and those of the statement each procedural process runs.
+fn delay_values(found: &Elaborated, path: &str) -> Vec<Vec<String>> {
+    use iapyx::design::TimingControl;
+
+    let design = &found.design;
+    let nets = design
+        .objects_of(instance(found, path))
+        .iter()
+        .filter_map(|&id| design.object(id).net.as_ref()?.delay.as_ref());
+    let processes = design.processes_of(instance(found, path)).filter_map(|id| {
+        match &design.process(id).kind {
+            ProcessKind::Continuous { delay, .. } | ProcessKind::Gate { delay, .. } => {
+                delay.as_ref()
+            }
+            ProcessKind::Procedural { body, .. } => match &stmt(found, *body).kind {
+                StmtKind::Delay { delay, .. }
+                | StmtKind::Assign {
+                    control: Some(TimingControl::Delay(delay)),
+                    ..
+                } => Some(delay),
+                _ => None,
+            },
+        }
+    });
+    let value = |&id: &ExprId| match &expr(found, id).kind {
+        MinTypMax { min, typ, max } => [min, typ, max]
+            .map(|&corner| design.expr_text(corner))
+            .join(":"),
+        _ => design.expr_text(id),
+    };
+    nets.chain(processes)
+        .map(|delay| delay.values.iter().map(value).collect())
+        .collect()
+}
+
+/// Every value of a delay is held, in the order the list writes them,
+/// whatever its outermost operator is: each is a `mintypmax_expression`
+/// (IEEE 1800-2017 A.2.2.3), so a conditional, and the implication and the
+/// equivalence of §11.4.7, need no parentheses of their own.
+#[test]
+fn a_delay_holds_every_value_its_list_writes() {
+    let verilog: &[(&str, &[&str])] = &[
+        ("assign #(1, 3) w = b;", &["1", "3"]),
+        ("assign #(r ? 1 : 2) w = b;", &["r ? 1 : 2"]),
+        ("assign #(r ? 1 : 2, 3) w = b;", &["r ? 1 : 2", "3"]),
+        ("assign #(3, r ? 1 : 2) w = b;", &["3", "r ? 1 : 2"]),
+        ("assign #((r ? 1 : 2), 3) w = b;", &["r ? 1 : 2", "3"]),
+        ("assign #(1:2:3, r ? 1 : 2) w = b;", &["1:2:3", "r ? 1 : 2"]),
+        ("not #(r ? 1 : 2) g (w, b);", &["r ? 1 : 2"]),
+        ("not #(r ? 1 : 2, 3) g (w, b);", &["r ? 1 : 2", "3"]),
+        (
+            "bufif1 #(1, r ? 2 : 3, 4) g (w, b, r);",
+            &["1", "r ? 2 : 3", "4"],
+        ),
+        (
+            "bufif1 #(1, 4, r ? 2 : 3) g (w, b, r);",
+            &["1", "4", "r ? 2 : 3"],
+        ),
+        ("wire #(r ? 1 : 2) n = b;", &["r ? 1 : 2"]),
+        ("wire #(r ? 1 : 2, 3) n = b;", &["r ? 1 : 2", "3"]),
+        ("wire #(3, r ? 1 : 2) n = b;", &["3", "r ? 1 : 2"]),
+        ("initial #(r ? 1 : 2) r = 1;", &["r ? 1 : 2"]),
+        ("initial #((r ? 1 : 2)) r = 1;", &["r ? 1 : 2"]),
+        ("initial r = #(r ? 1 : 2) b;", &["r ? 1 : 2"]),
+        ("initial r <= #(r ? 1 : 2) b;", &["r ? 1 : 2"]),
+    ];
+    let implications: &[(&str, &[&str])] = &[
+        ("assign #(r -> b, 3) w = b;", &["r -> b", "3"]),
+        ("assign #(3, r <-> b) w = b;", &["3", "r <-> b"]),
+        ("not #(r <-> b, 3) g (w, b);", &["r <-> b", "3"]),
+        ("wire #(3, r -> b) n = b;", &["3", "r -> b"]),
+        ("initial #(r -> b) r = 1;", &["r -> b"]),
+        ("initial r = #(r <-> b) b;", &["r <-> b"]),
+    ];
+    let module = |item: &str| format!("module top; reg r, b; wire w; {item} endmodule\n");
+    let holds = |found: &Elaborated, item: &str, wanted: &[&str]| {
+        assert!(
+            found.diagnostics.is_empty(),
+            "`{item}`:\n{}",
+            found.render()
+        );
+        assert_eq!(delay_values(found, "top"), [wanted], "`{item}`");
+    };
+    for (item, wanted) in verilog {
+        holds(&plain(&module(item)), item, wanted);
+        holds(&systemverilog(&module(item)), item, wanted);
+    }
+    for (item, wanted) in implications {
+        holds(&systemverilog(&module(item)), item, wanted);
+    }
+
+    // A value elaboration does not read is reported and keeps its place.
+    for (item, wanted) in [
+        ("assign #(u.x, 3) w = b;", ["<unsupported>", "3"]),
+        ("not #(3, u.x) g (w, b);", ["3", "<unsupported>"]),
+        (
+            "wire #(u.x ? 1 : 2, 3) n = b;",
+            ["<unsupported> ? 1 : 2", "3"],
+        ),
+    ] {
+        let found = systemverilog(&module(item));
+        assert!(found.has_errors(), "`{item}` is not reported");
+        assert_eq!(delay_values(&found, "top"), [wanted], "`{item}`");
     }
 }
 
@@ -8066,7 +8175,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  import \"DPI-C\" function void f();\n",
         "  constraint other::c { x > 0; }\n",
         "  wire [3:0] r [0:$shortrealtobits(4)];\n",
-        "  specify specparam t = 1; pulsestyle_onevent y; endspecify\n",
+        "  specify specparam [1:0] PATHPULSE$ = 1; endspecify\n",
         "  parameter struct packed { logic a; } S = 1;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
         "  task tsk; input a; $display(a); endtask\n",
@@ -9058,57 +9167,6 @@ fn a_cycle_among_specparams_and_a_repeated_name_are_reported() {
     );
 }
 
-/// A specparam declaration elaboration does not read is reported where it
-/// stands, under its section: the pulse limits of a `PATHPULSE$` specparam,
-/// which both references accept and no path here reads. A specparam inside
-/// a generate block, and one in an interface or a program, are errors of
-/// the design, not unread constructs:
-/// `a_specparam_inside_a_generate_block_is_rejected_as_an_invalid_placement`
-/// and `a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`.
-#[test]
-fn a_specparam_that_is_not_read_is_reported_where_it_stands() {
-    let program = concat!(
-        "module top;\n",
-        "  specparam rise = 1, PATHPULSE$ = (1, 2);\n",
-        "  specparam PATHPULSE$out$in = (1);\n",
-        "  wire w;\n",
-        "  assign #rise w = 1;\n",
-        "endmodule\n",
-    );
-    let unread = |what: &str| {
-        format!(
-            "{what} ({}) is not elaborated yet",
-            Section::Specify.citation()
-        )
-    };
-    let expected = [
-        format!("top.sv:2:23: {}", unread("a `PATHPULSE$` specparam")),
-        format!("top.sv:3:13: {}", unread("a `PATHPULSE$` specparam")),
-    ];
-    let found = systemverilog(program);
-    let errors = problems(&found, Severity::Error);
-    let mine: Vec<&String> = errors
-        .iter()
-        .filter(|error| error.contains("is not elaborated yet") && error.contains("specparam"))
-        .collect();
-    assert_eq!(
-        mine,
-        expected.iter().collect::<Vec<_>>(),
-        "{program}\n{}",
-        found.render()
-    );
-    assert_eq!(
-        found
-            .unsupported()
-            .filter(|section| *section == Section::Specify)
-            .count(),
-        expected.len(),
-        "{program}\n{}",
-        found.render()
-    );
-    assert!(!found.design.is_complete(), "{program}");
-}
-
 /// A specparam is declared in the body of a module or in a specify block
 /// (IEEE 1800 §6.20.5 and its Table 6-11), and Annex A.1.6 and A.1.7 give
 /// no item of an interface or of a program a specparam declaration. So a
@@ -9498,24 +9556,25 @@ fn a_specparam_of_a_specify_block_is_declared_in_each_instance() {
     }
 }
 
-/// A specify block declares more than specparams, paths and timing checks.
-/// A pulse style declaration is not read yet, and is reported where it
-/// stands, as a `PATHPULSE$` specparam is, with the section of the specify
-/// blocks; the rest of the block and of the design is read, its paths and
-/// its timing checks among it.
+/// What elaboration does not read of a specify block is reported where it
+/// stands, with the section of the specify blocks: the range of a
+/// `PATHPULSE$` specparam and a hierarchical name as the signal of a timing
+/// check. The rest of the block and of the design is read, its paths, its
+/// timing checks and its pulse styles among it.
 #[test]
 fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
     let found = systemverilog(concat!(
         "module top(input a, b, output wire y);\n",
         "  specify\n",
-        "    specparam t = 1, PATHPULSE$a$b = (1, 2);\n",
+        "    specparam t = 1;\n",
+        "    specparam [3:0] PATHPULSE$a$y = (1, 2);\n",
+        "    pulsestyle_onevent y;\n",
         "    (a => y) = t;\n",
         "    if (b) (a => y) = t;\n",
         "    (b *> y) = (1, 2);\n",
         "    $setup(a, posedge b, t);\n",
         "    $hold(posedge b, a, t);\n",
-        "    pulsestyle_onevent y;\n",
-        "    showcancelled y;\n",
+        "    $setup(u.a, posedge b, t);\n",
         "  endspecify\n",
         "  assign y = a & b;\n",
         "endmodule\n",
@@ -9538,9 +9597,8 @@ fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
     assert_eq!(
         unread,
         [
-            "top.sv:3:22: a `PATHPULSE$` specparam",
-            "top.sv:9:5: a pulse style declaration",
-            "top.sv:10:5: a pulse style declaration",
+            "top.sv:4:15: the range of a `PATHPULSE$` specparam",
+            "top.sv:11:12: a hierarchical name as a signal of a timing check",
         ]
         .map(str::to_owned),
         "{}",
@@ -9988,39 +10046,837 @@ fn a_specparam_of_a_specify_block_may_be_read_before_the_block() {
     );
 }
 
-/// The scalar `PATHPULSE$` specparam is the global pulse limit (IEEE
-/// 1800-2017 §30.7.1): it is reported at its name, alone and beside a path.
+/// A `PATHPULSE$` specparam gives pulse limits to the module paths, of one
+/// name or of the whole module (IEEE 1800-2017 §30.7.1), in the body of the
+/// module or in a specify block, before the paths or after them. It is no
+/// constant of the module: the scope declares nothing under its name, and
+/// an expression that reads one is an error.
 #[test]
-fn a_scalar_pathpulse_specparam_is_reported_where_it_stands() {
-    for (program, expected) in [
+fn a_pathpulse_specparam_is_read_and_declares_no_name() {
+    for program in [
+        "module top; specify specparam PATHPULSE$ = 3; endspecify endmodule\n",
+        "module top(input a, output y); specparam PATHPULSE$ = (1, 2); endmodule\n",
+        "module top(input a, output y); specparam PATHPULSE$a$y = 2; specify (a => y) = 1; endspecify endmodule\n",
+        "module top(input a, output y); specify specparam PATHPULSE$ = 3; (a => y) = 1; endspecify endmodule\n",
+        "module top(input a, output y); specify (a => y) = 5; specparam PATHPULSE$a$y = (1, 2), t = 1; endspecify endmodule\n",
+        "module top(input a, output y); generate specparam PATHPULSE$ = (1:2:3, 4:5:6); endgenerate specify (a => y) = 5; endspecify endmodule\n",
+    ] {
+        for found in [plain(program), systemverilog(program)] {
+            assert!(found.diagnostics.is_empty(), "{program}\n{}", found.render());
+            assert!(found.design.is_complete(), "{program}");
+            assert!(
+                found
+                    .design
+                    .objects()
+                    .iter()
+                    .all(|object| !object.name.starts_with("PATHPULSE$")),
+                "{program}"
+            );
+        }
+    }
+    let found = systemverilog(
+        "module top(input a, output y); specify specparam PATHPULSE$ = 3; (a => y) = PATHPULSE$; endspecify endmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:1:77: `PATHPULSE$` is not a name this scope knows"],
+        "{}",
+        found.render()
+    );
+}
+
+/// The pulse limits of a `PATHPULSE$` specparam are held by the module
+/// paths they are for (IEEE 1800-2017 §30.7.1): the specparam that names the
+/// first input and the first output terminal of a declaration gives them to
+/// all its paths, and to every declaration that starts with the same two,
+/// and the one that names no path gives them to the rest. One limit is both.
+/// They are found wherever the specparam stands in the module, and read the
+/// parameters and the specparams of the instance.
+#[test]
+fn the_pulse_limits_of_a_module_are_held_by_the_paths_they_name() {
+    let limits = |found: &Elaborated, path: &str| -> Vec<(String, Option<String>)> {
+        let design = &found.design;
+        design
+            .paths_of(instance(found, path))
+            .map(|id| (design.path_text(id), design.pulse_limits_text(id)))
+            .collect()
+    };
+    let held = |paths: &[(&str, Option<&str>)]| -> Vec<(String, Option<String>)> {
+        paths
+            .iter()
+            .map(|(path, limits)| ((*path).to_owned(), limits.map(str::to_owned)))
+            .collect()
+    };
+    let found = plain(concat!(
+        "module leaf(ck, d, r, s, q, n);\n",
+        "  parameter P = 2;\n",
+        "  input ck, d, r, s; output q, n;\n",
+        "  specify\n",
+        "    (ck => q) = 12;\n",
+        "    (d => q) = 10;\n",
+        "    (r, s *> q, n) = 4;\n",
+        "    if (d) (ck => q) = 11;\n",
+        "    (s => n) = 3;\n",
+        "    specparam PATHPULSE$ck$q = (t, P * 3), t = 1, PATHPULSE$r$q = (0, 4), PATHPULSE$ = 3;\n",
+        "  endspecify\n",
+        "endmodule\n",
+        "module bare(input a, b, output y);\n",
+        "  specify (a => y) = 1; endspecify\n",
+        "  specify (b => y) = 1; endspecify\n",
+        "  specparam PATHPULSE$b$y = (1:2:3, 4:5:6);\n",
+        "endmodule\n",
+        "module top; wire [5:0] w; leaf u(w[0], w[1], w[2], w[3], w[4], w[5]);\n",
+        "  leaf #(5) v(w[0], w[1], w[2], w[3], , );\n",
+        "  bare b(w[0], w[1], );\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for path in ["top.u", "top.v"] {
+        assert_eq!(
+            limits(&found, path),
+            held(&[
+                ("(ck => q) = (12)", Some("(t, P * 3)")),
+                ("(d => q) = (10)", Some("(3)")),
+                ("(r, s *> q, n) = (4)", Some("(0, 4)")),
+                ("if (d) (ck => q) = (11)", Some("(t, P * 3)")),
+                ("(s => n) = (3)", Some("(3)")),
+            ])
+        );
+    }
+    assert_eq!(
+        limits(&found, "top.b"),
+        held(&[
+            ("(a => y) = (1)", None),
+            ("(b => y) = (1)", Some("(1:2:3, 4:5:6)")),
+        ])
+    );
+    let design = &found.design;
+    let of = |instance_path: &str, index: usize| {
+        let id = design
+            .paths_of(instance(&found, instance_path))
+            .nth(index)
+            .unwrap();
+        design.path(id).pulse_limits
+    };
+    // One limit is both, and the names are those of the instance.
+    let both = of("top.u", 1).unwrap();
+    assert_eq!(both.reject, both.error);
+    let apart = of("top.u", 0).unwrap();
+    assert_ne!(apart.reject, apart.error);
+    assert_eq!(
+        expr(&found, apart.reject).kind,
+        Ref(object(&found, "top.u.t"))
+    );
+    assert_eq!(
+        expr(&found, of("top.v", 0).unwrap().reject).kind,
+        Ref(object(&found, "top.v.t"))
+    );
+    assert_eq!(of("top.b", 0), None);
+}
+
+/// A port may have a `$` in its name, so the `$` between the two names of a
+/// `PATHPULSE$` specparam is any that leaves an input and an output port on
+/// its sides. When two readings name paths of the module, nothing says which is
+/// meant, and the specparam is an error.
+#[test]
+fn a_dollar_sign_in_a_port_name_is_part_of_the_name_a_pulse_limit_gives() {
+    let program = |paths: &str| {
+        format!(
+            "module top(input a, a$b, output c, b$c);\n  specify\n    {paths}\n    \
+             specparam PATHPULSE$a$b$c = (1, 2);\n  endspecify\nendmodule\n"
+        )
+    };
+    for (paths, limited) in [
+        ("(a$b => c) = 5; (a => c) = 6;", [true, false]),
+        ("(a => c) = 5; (a => b$c) = 6;", [false, true]),
+    ] {
+        let found = plain(&program(paths));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let design = &found.design;
+        let given: Vec<bool> = design
+            .paths_of(instance(&found, "top"))
+            .map(|id| design.pulse_limits_text(id).as_deref() == Some("(1, 2)"))
+            .collect();
+        assert_eq!(given, limited, "{paths}");
+    }
+    let found = plain(&program("(a$b => c) = 5; (a => b$c) = 6;"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:4:15: `PATHPULSE$a$b$c` names more than one module path of the module: from \
+             `a` to `b$c` and from `a$b` to `c` (IEEE 1800 §30.7.1)"
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// The range of a specparam declaration gives its values their type (IEEE
+/// 1800-2017 §6.20.5); what it does to the limits of a `PATHPULSE$`
+/// specparam is not read yet, and is reported at the range.
+#[test]
+fn the_range_of_a_pathpulse_specparam_is_reported_as_not_read() {
+    let found = plain(
+        "module top(input a, output y); specify specparam [3:0] PATHPULSE$ = (1, 2); (a => y) = 5; endspecify endmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!(
+            "top.v:1:50: the range of a `PATHPULSE$` specparam ({}) is not elaborated yet",
+            Section::Specify.citation()
+        )],
+        "{}",
+        found.render()
+    );
+    assert!(!found.design.is_complete());
+}
+
+/// A pulse style and a showcancelled declaration (IEEE 1800-2017 §30.7.4)
+/// are held by each instance in the order they are written, with their
+/// outputs as references to its ports or as constant selects of them, which
+/// read the parameters of the instance.
+#[test]
+fn the_pulse_styles_of_a_specify_block_are_held_by_each_instance() {
+    let found = plain(concat!(
+        "module leaf(a, y, q, bus);\n",
+        "  parameter W = 4;\n",
+        "  input a; output y; output reg q; inout [W-1:0] bus;\n",
+        "  specify\n",
+        "    showcancelled y, q;\n",
+        "    pulsestyle_ondetect y;\n",
+        "    (a => y) = (2, 3);\n",
+        "    pulsestyle_onevent q, bus[W-1:1], bus[0];\n",
+        "    noshowcancelled bus;\n",
+        "    (a *> bus) = 1;\n",
+        "  endspecify\n",
+        "endmodule\n",
+        "module top; wire y, q; wire [3:0] m; wire [1:0] n;\n",
+        "  leaf u(1'b0, y, q, m); leaf #(2) v(1'b0, , , n);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let styles = |path: &str| -> Vec<String> {
+        design
+            .pulse_styles_of(instance(&found, path))
+            .map(|id| design.pulse_style_text(id))
+            .collect()
+    };
+    let with = |select: &str| {
+        [
+            "showcancelled y, q".to_owned(),
+            "pulsestyle_ondetect y".to_owned(),
+            format!("pulsestyle_onevent q, bus[{select}], bus[0]"),
+            "noshowcancelled bus".to_owned(),
+        ]
+    };
+    assert_eq!(styles("top.u"), with("3:1"));
+    assert_eq!(styles("top.v"), with("1:1"));
+    assert_eq!(styles("top"), Vec::<String>::new());
+    let u = instance(&found, "top.u");
+    let first = design.pulse_style(design.pulse_styles_of(u).next().unwrap());
+    assert_eq!(first.style, PulseStyle::ShowCancelled);
+    assert_eq!(first.instance, u);
+    assert_eq!(Some(first.scope), design.instance(u).scope);
+    assert_eq!(design.position(first.loc).unwrap().to_string(), "top.v:5:5");
+    assert_eq!(
+        expr(&found, first.outputs[0]).kind,
+        Ref(object(&found, "top.u.y"))
+    );
+    for style in PulseStyle::ALL {
+        assert_eq!(PulseStyle::from_keyword(style.keyword()), Some(style));
+    }
+    assert_eq!(PulseStyle::from_keyword("specparam"), None);
+}
+
+/// The two terminals a `PATHPULSE$` specparam names follow the rules of the
+/// ends of a module path (IEEE 1800-2017 §30.7.1, §30.4.1): each a port of
+/// the right direction. One that names no two terminals is an error too.
+#[test]
+fn a_pathpulse_specparam_names_an_input_and_an_output_of_the_module() {
+    const SOURCE: &str = "the source of a module path is a net of an input or an inout port \
+                          (IEEE 1800 §30.4.1)";
+    const DESTINATION: &str = "the destination of a module path is a net or a variable of an \
+                               output or an inout port (IEEE 1800 §30.4.1)";
+    const FORM: &str = "a pulse limit is written `PATHPULSE$input$output` for one path, or \
+                        `PATHPULSE$` for every path of the module (IEEE 1800 §30.7.1)";
+    for (name, expected) in [
         (
-            "module top; specify specparam PATHPULSE$ = 3; endspecify endmodule\n",
-            vec!["top.sv:1:31: a `PATHPULSE$` specparam"],
+            "PATHPULSE$a$nope",
+            vec!["nothing declares `nope`".to_owned()],
         ),
         (
-            "module top(input a, output y);\nspecify\nspecparam PATHPULSE$ = 3;\n(a => y) = 1;\nendspecify\nendmodule\n",
-            vec!["top.sv:3:11: a `PATHPULSE$` specparam"],
+            "PATHPULSE$no$nope",
+            vec![
+                "nothing declares `no`".to_owned(),
+                "nothing declares `nope`".to_owned(),
+            ],
         ),
         (
-            "module top; specparam PATHPULSE$a$b = 3; endmodule\n",
-            vec!["top.sv:1:23: a `PATHPULSE$` specparam"],
+            "PATHPULSE$y$a",
+            vec![
+                format!("{SOURCE}: `y` is an output port"),
+                format!("{DESTINATION}: `a` is an input port"),
+            ],
+        ),
+        (
+            "PATHPULSE$w$y",
+            vec![format!("{SOURCE}: `w` is no port of the module")],
+        ),
+        (
+            "PATHPULSE$y",
+            vec![format!("`PATHPULSE$y` names no module path: {FORM}")],
+        ),
+        (
+            "PATHPULSE$a$b$c",
+            vec![format!("`PATHPULSE$a$b$c` names no module path: {FORM}")],
         ),
     ] {
-        let found = systemverilog(program);
-        let section =
-            " (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31) is not elaborated yet";
-        let reported: Vec<String> = problems(&found, Severity::Error)
+        for value in ["(1, 2)", "(1)", "3"] {
+            let program = format!(
+                "module top(input a, output y); wire w;\n  specify\n    (a => y) = 5;\n    \
+                 specparam {name} = {value};\n  endspecify\nendmodule\n"
+            );
+            let found = systemverilog(&program);
+            let expected: Vec<String> = expected
+                .iter()
+                .map(|message| format!("top.sv:4:15: {message}"))
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                expected,
+                "{program}\n{}",
+                found.render()
+            );
+            assert_eq!(problems(&found, Severity::Warning), Vec::<String>::new());
+        }
+    }
+}
+
+/// A pulse limit names the first input and the first output terminal of a
+/// path declaration, and one that names anything else is ignored (IEEE
+/// 1800-2017 §30.7.1): elaboration says so with a warning at the name. A
+/// terminal with a select is no terminal a pulse limit can name. A path
+/// that is itself reported may be the one it names, so nothing is added to
+/// that report.
+#[test]
+fn a_pathpulse_specparam_that_names_no_first_terminals_is_ignored_with_a_warning() {
+    let ignored = |name: &str| {
+        format!(
+            "`{name}` names no module path of the module and is ignored: a pulse limit names \
+             the first input and the first output terminal of a path declaration (IEEE 1800 \
+             §30.7.1)"
+        )
+    };
+    for (paths, name, warned) in [
+        ("(a, b *> y, z) = 5;", "PATHPULSE$a$y", false),
+        ("(a, b *> y, z) = 5;", "PATHPULSE$b$y", true),
+        ("(a, b *> y, z) = 5;", "PATHPULSE$a$z", true),
+        ("(a, b *> y, z) = 5; (b => y) = 1;", "PATHPULSE$b$y", false),
+        ("if (b) (a => y) = 5;", "PATHPULSE$a$y", false),
+        ("(posedge a => (y : b)) = 5;", "PATHPULSE$a$y", false),
+        ("(v[0] => y) = 5;", "PATHPULSE$v$y", true),
+        ("(v[1:0] *> y) = 5;", "PATHPULSE$v$y", true),
+        ("(v *> y) = 5;", "PATHPULSE$v$y", false),
+        ("", "PATHPULSE$a$y", true),
+    ] {
+        let program = format!(
+            "module top(input a, b, input [1:0] v, output y, z);\n  specify\n    {paths}\n    \
+             specparam {name} = (1, 2);\n  endspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            Vec::<String>::new(),
+            "{program}\n{}",
+            found.render()
+        );
+        let expected: Vec<String> = warned
+            .then(|| format!("top.v:4:15: {}", ignored(name)))
             .into_iter()
-            .map(|error| error.replace(section, ""))
             .collect();
-        assert_eq!(reported, expected, "{program}\n{}", found.render());
+        assert_eq!(
+            problems(&found, Severity::Warning),
+            expected,
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "{program}");
+    }
+    for path in [
+        "(a => nope) = 5;",
+        "(nope => y) = 5;",
+        "(a => y) = b;",
+        "(a => ) = 5;",
+    ] {
+        let program = format!(
+            "module top(input a, b, output y);\n  specify\n    {path}\n    \
+             specparam PATHPULSE$a$y = 1;\n  endspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        assert_eq!(
+            problems(&found, Severity::Warning),
+            Vec::<String>::new(),
+            "{program}\n{}",
+            found.render()
+        );
+        assert_eq!(
+            problems(&found, Severity::Error).len(),
+            1,
+            "{program}\n{}",
+            found.render()
+        );
+    }
+}
+
+/// A pulse limit is a constant expression (IEEE 1800-2017 A.2.4
+/// `limit_value`), and the error limit is at least as large as the reject
+/// limit (§30.7), under each selection of a `min:typ:max`. A limit with an
+/// `x` or a `z` has no order to go by.
+#[test]
+fn the_error_limit_of_a_pathpulse_specparam_is_not_below_its_reject_limit() {
+    let below = "the error limit of `PATHPULSE$a$y` is below its reject limit: it is at least as \
+                 large (IEEE 1800 §30.7)";
+    for (limits, column, fails) in [
+        ("(4, 2)", 35, Some(below)),
+        ("(2.5, 2)", 37, Some(below)),
+        ("(3, 2.999)", 35, Some(below)),
+        ("(1, -1)", 35, Some(below)),
+        ("(P, P - 1)", 35, Some(below)),
+        ("(1:2:3, 1:1:3)", 39, Some(below)),
+        ("(1:2:3, 2)", 39, Some(below)),
+        ("(128'd2 ** 100 + 1, 128'd2 ** 100)", 51, Some(below)),
+        ("(200'd2 ** 150 + 1, 200'd2 ** 150)", 51, Some(below)),
+        ("(2, 2)", 0, None),
+        ("(0, 4)", 0, None),
+        ("(2.5, 3)", 0, None),
+        ("(1:2:3, 1:2:3)", 0, None),
+        ("(4'd9, 5'd16)", 0, None),
+        ("(-2, 4'hF)", 0, None),
+        ("(1'bx, 0)", 0, None),
+        ("(s, s + 1)", 0, None),
+    ] {
+        let program = format!(
+            "module top(input a, output y);\n  parameter P = 2;\n  specify\n    specparam s = 1;\n    \
+             (a => y) = 5;\n    specparam PATHPULSE$a$y = {limits};\n  endspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        let expected: Vec<String> = fails
+            .map(|message| format!("top.v:6:{column}: {message}"))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            expected,
+            "{program}\n{}",
+            found.render()
+        );
+    }
+    for limits in ["(a, 2)", "(1, a)", "a"] {
+        let program = format!(
+            "module top(input a, output y);\n  specify\n    (a => y) = 5;\n    \
+             specparam PATHPULSE$a$y = {limits};\n  endspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{program}\n{}", found.render());
+        assert!(errors[0].contains("`a`"), "{program}\n{errors:?}");
+        assert!(found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code == Code::Path));
+    }
+}
+
+/// A limit is read under each selection of a `min:typ:max` through the
+/// constants it names (IEEE 1800-2017 §11.11, §30.7): a parameter and a
+/// localparam as a specparam, whichever expression gives them their value,
+/// the default, an override of the instance or a `defparam`.
+#[test]
+fn the_limits_of_a_pathpulse_specparam_read_a_constant_at_each_corner() {
+    let below = "the error limit of `PATHPULSE$` is below its reject limit: it is at least as \
+                 large (IEEE 1800 §30.7)";
+    // The constants of the module, the limits, the instantiation in `top`,
+    // and whether the error limit is below the reject limit at a corner.
+    for (constants, limits, top, fails) in [
+        ("parameter P = (1:2:9);", "(P, 3)", "leaf u(a, y);", true),
+        ("parameter P = (9:2:1);", "(P, 3)", "leaf u(a, y);", true),
+        ("localparam P = (1:2:9);", "(P, 3)", "leaf u(a, y);", true),
+        ("specparam P = (1:2:9);", "(P, 3)", "leaf u(a, y);", true),
+        ("parameter P = (1:2:9);", "(4, P)", "leaf u(a, y);", true),
+        ("parameter P = (1:2:3);", "(P, 3)", "leaf u(a, y);", false),
+        ("parameter P = (1:2:9);", "(P, P)", "leaf u(a, y);", false),
+        (
+            "parameter P = (1:2:9), Q = (3:4:9);",
+            "(P, Q)",
+            "leaf u(a, y);",
+            false,
+        ),
+        (
+            "parameter P = (1:2:9); localparam [7:0] Q = P + 1; specparam s = Q;",
+            "(s, 4)",
+            "leaf u(a, y);",
+            true,
+        ),
+        (
+            "parameter P = (1:2:9); function integer f; input integer x; f = P + x; endfunction",
+            "(f(0), 3)",
+            "leaf u(a, y);",
+            true,
+        ),
+        // An override takes the place of the default at every corner.
+        (
+            "parameter P = (1:2:9);",
+            "(P, 3)",
+            "leaf #(.P(2)) u(a, y);",
+            false,
+        ),
+        (
+            "parameter P = (1:2:9);",
+            "(P, 3)",
+            "leaf u(a, y); defparam u.P = 2;",
+            false,
+        ),
+        (
+            "parameter P = 1;",
+            "(P, 3)",
+            "localparam T = (1:2:9); leaf #(.P(T)) u(a, y);",
+            true,
+        ),
+        (
+            "parameter [7:0] P = 1;",
+            "(P, 3)",
+            "localparam T = (1:2:9); leaf u(a, y); defparam u.P = T;",
+            true,
+        ),
+    ] {
+        let program = format!(
+            "module leaf(input a, output y);\n  {constants}\n  specify\n    (a => y) = 5;\n    \
+             specparam PATHPULSE$ = {limits};\n  endspecify\nendmodule\n\
+             module top(input a, output y);\n  {top}\nendmodule\n"
+        );
+        let found = plain(&program);
+        // The report stands at the error limit.
+        let column = 28 + limits.rfind(", ").unwrap() + 2;
+        let expected: Vec<String> = fails
+            .then(|| format!("top.v:5:{column}: {below}"))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            expected,
+            "{program}\n{}",
+            found.render()
+        );
+        let design = &found.design;
+        let held: Vec<Option<String>> = design
+            .paths_of(instance(&found, "top.u"))
+            .map(|path| design.pulse_limits_text(path))
+            .collect();
+        assert_eq!(
+            held,
+            [(!fails).then(|| limits.to_owned())],
+            "{program}\n{}",
+            found.render()
+        );
+    }
+}
+
+/// The one limit of a `PATHPULSE$` specparam is the whole of its value, also
+/// when the value starts with parentheses.
+#[test]
+fn a_scalar_pulse_limit_that_starts_with_parentheses_is_held_whole() {
+    for (value, held) in [
+        ("(3 + 1) * 2", "((3 + 1) * 2)"),
+        ("(1:2:3) + 1", "((1:2:3) + 1)"),
+        ("(3 + 1)", "(3 + 1)"),
+        ("((3 + 1) * 2, 9)", "((3 + 1) * 2, 9)"),
+    ] {
+        let program = format!(
+            "module top(input a, output y);\n  specify\n    (a => y) = 10;\n    \
+             specparam PATHPULSE$ = {value};\n  endspecify\nendmodule\n"
+        );
+        for found in [plain(&program), systemverilog(&program)] {
+            assert!(
+                found.diagnostics.is_empty(),
+                "{program}\n{}",
+                found.render()
+            );
+            let design = &found.design;
+            let limits: Vec<Option<String>> = design
+                .paths_of(instance(&found, "top"))
+                .map(|path| design.pulse_limits_text(path))
+                .collect();
+            assert_eq!(limits, [Some(held.to_owned())], "{program}");
+        }
+    }
+}
+
+/// The name of a pulse limit shares the namespace of the module (IEEE
+/// 1800-2017 §3.13), with its objects and with the names that are no value.
+/// The later of two declarations is the error, whichever it is, and a pulse
+/// limit declared first keeps its paths.
+#[test]
+fn a_pathpulse_name_is_declared_once_among_all_the_names_of_its_module() {
+    // A declaration of the name, and where in it the name stands.
+    for (declaration, position) in [
+        ("wire \\PATHPULSE$ ;", 5),
+        ("parameter \\PATHPULSE$ = 1;", 10),
+        ("specparam \\PATHPULSE$ = 1;", 10),
+        ("event \\PATHPULSE$ ;", 6),
+        ("leaf \\PATHPULSE$ ();", 5),
+        ("initial begin : \\PATHPULSE$ end", 16),
+        ("generate if (0) begin : \\PATHPULSE$ end endgenerate", 24),
+        ("genvar \\PATHPULSE$ ;", 7),
+        ("task \\PATHPULSE$ ; begin end endtask", 5),
+        (
+            "function \\PATHPULSE$ ; input x; \\PATHPULSE$ = x; endfunction",
+            9,
+        ),
+    ] {
+        const LIMIT: &str = "specparam PATHPULSE$ = 1;";
+        for limit_first in [true, false] {
+            let (first, second) = if limit_first {
+                ((LIMIT, 10), (declaration, position))
+            } else {
+                ((declaration, position), (LIMIT, 10))
+            };
+            let program = format!(
+                "module leaf; endmodule\nmodule top(input a, output y);\n  {}\n  {}\n  \
+                 specify (a => y) = 5; endspecify\nendmodule\n",
+                first.0, second.0
+            );
+            let found = plain(&program);
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!(
+                    "top.v:4:{}: `PATHPULSE$` is declared twice in one scope",
+                    second.1 + 3
+                )],
+                "{program}\n{}",
+                found.render()
+            );
+            assert_eq!(found.diagnostics[0].code, Code::Duplicate);
+            let note = format!("top.v:3:{}: note: it was declared here", first.1 + 3);
+            assert!(
+                found.render().contains(&note),
+                "{program}\n{}",
+                found.render()
+            );
+            let design = &found.design;
+            let limits: Vec<Option<String>> = design
+                .paths_of(instance(&found, "top"))
+                .map(|path| design.pulse_limits_text(path))
+                .collect();
+            assert_eq!(limits, [limit_first.then(|| "(1)".to_owned())], "{program}");
+        }
+    }
+}
+
+/// A `PATHPULSE$` name is declared once in a module, as any other specparam
+/// is: a second declaration is an error at the later one.
+#[test]
+fn a_pathpulse_specparam_is_declared_once() {
+    for (first, second, name) in [
+        ("PATHPULSE$ = (1, 2)", "PATHPULSE$ = 3", "PATHPULSE$"),
+        (
+            "PATHPULSE$a$y = 1",
+            "PATHPULSE$a$y = (1, 2)",
+            "PATHPULSE$a$y",
+        ),
+    ] {
+        let program = format!(
+            "module top(input a, output y);\n  specparam {first};\n  specify\n    specparam {second};\n    \
+             (a => y) = 5;\n  endspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.v:4:15: `{name}` is declared twice in one scope"
+            )],
+            "{program}\n{}",
+            found.render()
+        );
         assert!(
             found
-                .design
-                .objects()
+                .render()
+                .contains("top.v:2:13: note: it was declared here"),
+            "{}",
+            found.render()
+        );
+    }
+    let found = plain(
+        "module top(input a, b, output y); specify (a => y) = 1; (b => y) = 1; \
+         specparam PATHPULSE$a$y = 1, PATHPULSE$b$y = 1, PATHPULSE$ = 1; endspecify endmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// A `PATHPULSE$` specparam with a syntax error is the parser's to report,
+/// alone, and gives no path a limit: what the parser read of its list is not
+/// what the text says.
+#[test]
+fn a_pathpulse_specparam_with_a_syntax_error_gives_no_limits() {
+    for limits in [
+        "(1, 2, 3)",
+        "(1, 2",
+        "(1, )",
+        "()",
+        "",
+        "(3, 4) + 7",
+        "(3, 4) 7",
+        "(3 + ) * 2",
+        "3 4",
+    ] {
+        let program = format!(
+            "module top(input a, output y);\n  specify\n    (a => y) = 5;\n    \
+             specparam PATHPULSE$a$y = {limits};\n  endspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        assert!(!found.diagnostics.is_empty(), "{program}");
+        assert!(
+            found
+                .diagnostics
                 .iter()
-                .all(|object| !object.name.starts_with("PATHPULSE$")),
+                .all(|diagnostic| diagnostic.code == Code::Syntax),
+            "{program}\n{}",
+            found.render()
+        );
+        let design = &found.design;
+        assert!(
+            design
+                .paths_of(instance(&found, "top"))
+                .all(|path| design.pulse_limits_text(path).is_none()),
             "{program}"
+        );
+    }
+}
+
+/// A pulse style declaration and a showcancelled declaration come before
+/// every path declaration to the output they name (IEEE 1800-2017
+/// §30.7.4.1, §30.7.4.2), whatever specify block of the module each stands
+/// in: the output would behave in one way from one input and in another from
+/// the next. The bits decide: another bit of a vector is another output,
+/// and an inout port that is a source alone has been no output yet.
+#[test]
+fn a_pulse_style_declared_after_a_path_to_its_output_is_rejected() {
+    for (keyword, clause) in [
+        ("pulsestyle_onevent", "§30.7.4.1"),
+        ("pulsestyle_ondetect", "§30.7.4.1"),
+        ("showcancelled", "§30.7.4.2"),
+        ("noshowcancelled", "§30.7.4.2"),
+    ] {
+        for (before, outputs, late) in [
+            ("(a => y) = 1;", "y", vec![("y", 0)]),
+            ("if (b) (a => y) = 1;", "y", vec![("y", 0)]),
+            ("(posedge a *> (y, z : b)) = 1;", "z", vec![("z", 0)]),
+            ("(a => y) = 1; endspecify specify", "y", vec![("y", 0)]),
+            ("(a *> v) = 1;", "v[1]", vec![("v[1]", 0)]),
+            ("(a => v[1]) = 1;", "v", vec![("v", 0)]),
+            ("(a *> y, z) = 1;", "z, io, y", vec![("z", 0), ("y", 7)]),
+            ("(a => y) = 1;", "z", vec![]),
+            ("(a => v[1]) = 1;", "v[0]", vec![]),
+            ("(io => y) = 1;", "io", vec![]),
+            ("", "y, z, io, v", vec![]),
+        ] {
+            let program = format!(
+                "module top(input a, b, output y, z, output [1:0] v, inout io);\nspecify {before}\n\
+                 {keyword} {outputs};\n(b => y) = 2; endspecify\nendmodule\n"
+            );
+            let found = plain(&program);
+            let expected: Vec<String> = late
+                .iter()
+                .map(|(name, offset)| {
+                    format!(
+                        "top.v:3:{}: `{keyword}` names the output `{name}` after a module path \
+                         declaration does: it comes before every path to the output (IEEE 1800 \
+                         {clause})",
+                        keyword.len() + 2 + offset
+                    )
+                })
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                expected,
+                "{program}\n{}",
+                found.render()
+            );
+            assert_eq!(
+                found
+                    .render()
+                    .matches("top.v:2:9: note: the path is declared here")
+                    .count(),
+                late.len(),
+                "{program}\n{}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// The outputs a pulse style or a showcancelled declaration lists are those
+/// of a module path (IEEE 1800-2017 A.7.1 `list_of_path_outputs`): output
+/// and inout ports of the module, or constant selects of them.
+#[test]
+fn the_outputs_of_a_pulse_style_declaration_are_output_ports() {
+    const RULE: &str = "an output of a pulse style or a showcancelled declaration is a net or a \
+                        variable of an output or an inout port (IEEE 1800 §30.7.4, §30.4.1)";
+    for (output, column, message) in [
+        ("a", 21, format!("{RULE}: `a` is an input port")),
+        ("w", 21, format!("{RULE}: `w` is no port of the module")),
+        ("nope", 21, "nothing declares `nope`".to_owned()),
+        (
+            "v[4]",
+            22,
+            "the terminal `v[4]` of a pulse style or a showcancelled declaration is out of \
+             range: `v` is declared `1:0`"
+                .to_owned(),
+        ),
+        (
+            "y[0]",
+            22,
+            "the terminal of a pulse style or a showcancelled declaration selects a bit of `y`, \
+             which its declaration gives no range (IEEE 1800 §11.5.1)"
+                .to_owned(),
+        ),
+    ] {
+        let program = format!(
+            "module top(input a, output y, output [1:0] v); wire w;\nspecify\n\
+             pulsestyle_ondetect {output};\nendspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.v:3:{column}: {message}")],
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| matches!(diagnostic.code, Code::Path | Code::Undeclared)));
+    }
+    // A list the parser could not read is the parser's to report, alone.
+    for text in [
+        "pulsestyle_ondetect ;",
+        "showcancelled y,;",
+        "showcancelled y v;",
+    ] {
+        let program = format!(
+            "module top(input a, output y, output [1:0] v);\nspecify\n{text}\nendspecify\nendmodule\n"
+        );
+        let found = plain(&program);
+        assert!(!found.diagnostics.is_empty(), "{program}");
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.code == Code::Syntax),
+            "{program}\n{}",
+            found.render()
         );
     }
 }
@@ -10830,6 +11686,56 @@ fn an_event_of_a_timing_check_is_a_transition_of_a_port() {
             "$setup(v[2:1], posedge clk, 1)"
         ]
     );
+}
+
+/// A limit of a timing check reads a parameter and a localparam at each
+/// corner of a `min:typ:max`, as it reads a specparam (IEEE 1800-2017
+/// §11.11, §31.2).
+#[test]
+fn the_limit_of_a_timing_check_reads_a_parameter_at_each_corner() {
+    for keyword in ["parameter", "localparam", "specparam"] {
+        for (value, fails) in [("(-1:2:3)", true), ("(1:2:-3)", true), ("(1:2:3)", false)] {
+            let program = format!(
+                "module top(input clk);\n  {keyword} N = {value};\n  \
+                 specify $width(posedge clk, N); endspecify\nendmodule\n"
+            );
+            let found = plain(&program);
+            let expected: Vec<String> = fails
+                .then(|| {
+                    "top.v:3:31: the limit of `$width` must not be negative (IEEE 1800 §31.4.4)"
+                        .to_owned()
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                expected,
+                "{program}\n{}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// The diagnostic code says which rule a pulse control breaks: a name
+/// nothing declares is `undeclared`, as it is elsewhere, and a rule of clause
+/// 30 is `path`.
+#[test]
+fn a_pulse_control_that_names_nothing_declared_is_reported_as_undeclared() {
+    for (item, code) in [
+        ("specparam PATHPULSE$a$nope = 1;", Code::Undeclared),
+        ("pulsestyle_onevent nope;", Code::Undeclared),
+        ("specparam PATHPULSE$a = 1;", Code::Path),
+        ("specparam PATHPULSE$ = (2, 1);", Code::Path),
+        ("showcancelled a;", Code::Path),
+    ] {
+        let program = format!(
+            "module top(input a, output y); specify {item} (a => y) = 5; endspecify endmodule\n"
+        );
+        let found = plain(&program);
+        let codes: Vec<Code> = found.diagnostics.iter().map(|found| found.code).collect();
+        assert_eq!(codes, [code], "{program}\n{}", found.render());
+    }
 }
 
 /// A limit of a timing check is a constant expression that may read a

@@ -218,7 +218,8 @@ node_type!(
     PathDesc = PATH_DESC
 );
 node_type!(
-    /// One end of a path: a name with an optional select.
+    /// One end of a path, or an output of a [`PulseDecl`]: a name with an
+    /// optional select.
     PathTerminal = PATH_TERMINAL
 );
 node_type!(
@@ -2128,6 +2129,21 @@ impl PathTerminal {
     /// The select after the name, `[a]` or `[a:b]`, when there is one.
     pub fn select(&self) -> Option<SyntaxNode> {
         self.0.child_node(SELECT)
+    }
+}
+
+impl PulseDecl {
+    /// The keyword: `pulsestyle_onevent`, `pulsestyle_ondetect`,
+    /// `showcancelled` or `noshowcancelled`.
+    pub fn keyword(&self) -> Option<&str> {
+        first_text(&self.0)
+    }
+
+    /// The outputs the declaration names (A.7.1 `list_of_path_outputs`).
+    pub fn outputs(&self) -> impl Iterator<Item = PathTerminal> + use<> {
+        self.0
+            .child_nodes(PATH_TERMINAL)
+            .filter_map(PathTerminal::cast)
     }
 }
 
