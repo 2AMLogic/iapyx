@@ -6328,7 +6328,12 @@ fn operator_assignment_program(written_out: bool) -> String {
 /// The statement of each procedural process of a design read as IEEE 1800
 /// and elaborated whole.
 fn lowered_statements(source: &str) -> Vec<String> {
-    let parsed = Language::SystemVerilog.parse(source);
+    lowered_statements_as(Language::SystemVerilog, source)
+}
+
+/// `lowered_statements` of a design read as `language`.
+fn lowered_statements_as(language: Language, source: &str) -> Vec<String> {
+    let parsed = language.parse(source);
     if !parsed.is_ok() {
         panic!("the parser reports: {}", parsed.render("top.sv"));
     }
@@ -12176,6 +12181,245 @@ fn a_delay_that_is_an_expression_is_printed_in_parentheses_as_the_references_rea
             );
         }
     }
+}
+
+/// A program whose delays stand without parentheses, or, `written_out`, with
+/// the delay each reference reads there in its parentheses.
+fn bare_delay_program(language: Language, written_out: bool) -> String {
+    let mut statements = vec![
+        ("q <= #8'd5;", "q <= #(8) 'd5;"),
+        ("q <= #D (x & y);", "q <= #(D) (x & y);"),
+        ("q <= #D -x;", "q <= #(D) (-x);"),
+        ("q <= #1 'b0;", "q <= #(1) 'b0;"),
+        ("q = #D (x);", "q = #(D) (x);"),
+        ("q <= #D ~^z;", "q <= #(D) (~^z);"),
+        ("q <= #1.5 -x;", "q <= #(1.5) (-x);"),
+        ("#D {q, z} = 9'd6;", "#(D) {q, z} = 9'd6;"),
+        ("#D -> e;", "#(D) -> e;"),
+    ];
+    if language.is_systemverilog() {
+        statements.extend([
+            ("q <= #3ns -x;", "q <= #(3ns) (-x);"),
+            ("#D ++q;", "#(D) ++q;"),
+            ("q <= #D '1;", "q <= #(D) '1;"),
+            ("#1 --q;", "#(1) --q;"),
+        ]);
+    }
+    let mut text = String::from(concat!(
+        "`timescale 1ns/1ns\n",
+        "module top;\n",
+        "  parameter D = 2;\n",
+        "  reg x, y, z;\n",
+        "  reg [7:0] q;\n",
+        "  event e;\n",
+        "  wire w, g;\n",
+    ));
+    text.push_str(if written_out {
+        "  assign #(D) w = -x;\n  and #(D) (g, x, y);\n"
+    } else {
+        "  assign #D w = -x;\n  and #D (g, x, y);\n"
+    });
+    text.push_str(concat!(
+        "  always @(q) if ($time > 0) $display(\"q %0d %0d\", $time, q);\n",
+        "  always @(w) if ($time > 0) $display(\"w %0d %b\", $time, w);\n",
+        "  always @(g) if ($time > 0) $display(\"g %0d %b\", $time, g);\n",
+        "  always @(e) $display(\"e %0d\", $time);\n",
+        "  initial begin\n",
+        "    x = 1;\n    y = 1;\n    z = 1;\n",
+    ));
+    for (bare, parenthesized) in statements {
+        let statement = if written_out { parenthesized } else { bare };
+        // Each statement ends before the next starts.
+        text.push_str(&format!("    {statement}\n    #20;\n"));
+    }
+    text.push_str("    $finish(0);\n  end\nendmodule\n");
+    text
+}
+
+/// A delay without parentheses is a `delay_value`, a number or a name that is
+/// complete by itself (IEEE 1364-2005 A.2.2.3; IEEE 1800-2017 A.2.2.3), so
+/// what follows it is the value, the terminals or the statement: `q <= #D -x;`
+/// assigns `-x`, and `q <= #8'd5;` assigns `'d5` after 8. Both references run
+/// each form so, and elaboration reads it as it reads the delay in its
+/// parentheses.
+#[test]
+fn an_operand_after_a_bare_delay_is_read_as_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "bare-delay");
+    // What each statement prints, the statements 20 apart after the time the
+    // one before took itself: the first at 0, `q = #D (x);` at 80.
+    let verilog = [
+        "w 2 1",
+        "g 2 1",
+        "q 8 5",
+        "q 22 1",
+        "q 42 255",
+        "q 61 0",
+        "q 82 1",
+        "q 104 0",
+        "q 124 255",
+        "q 144 3",
+        "e 166",
+    ];
+    let systemverilog = ["q 189 255", "q 208 0", "q 230 255", "q 249 254"];
+    for (index, language, more) in [
+        (0, Language::Verilog2005, &[][..]),
+        (1, Language::SystemVerilog, &systemverilog[..]),
+    ] {
+        let source = bare_delay_program(language, false);
+        assert_eq!(
+            lowered_statements_as(language, &source),
+            lowered_statements_as(language, &bare_delay_program(language, true)),
+            "read as {language:?}"
+        );
+        let expected = lines(&[&verilog[..], more].concat().join("\n"));
+        let path = work.path().join(format!("case{index}.sv"));
+        fs::write(&path, &source).expect("the source");
+        let (icarus, verilator) = if language.is_systemverilog() {
+            ("-g2012", None)
+        } else {
+            ("-g2005", Some("1364-2005"))
+        };
+        let path = path.as_path();
+        for (simulator, _path, version) in &references {
+            let ran = if *simulator == "iverilog" {
+                run_iverilog_as(icarus, path, work.path(), index)
+            } else {
+                run_verilator_as(verilator, path, work.path(), index)
+            };
+            let printed = ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), expected, "{simulator} {version}: {source}");
+        }
+    }
+}
+
+/// An expression is a delay only in parentheses (IEEE 1364-2005 A.2.2.3;
+/// IEEE 1800-2017 A.2.2.3). Both references refuse each form of the first
+/// list and the parser reports it. They part on an unsized number and a
+/// hierarchical name, which `delay_value` does not hold: Icarus Verilog 13.0
+/// refuses them, as the parser does, and Verilator 5.054 reads them. A name
+/// in a package is a `ps_identifier`, which `delay_value` holds, and the
+/// parser reads it where both references refuse it. `docs/syntax.md` records
+/// the disagreements.
+#[test]
+fn a_bare_delay_that_is_no_delay_value_is_refused_as_the_references_refuse_it() {
+    use Language::{SystemVerilog, Verilog2005};
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "refused-delay");
+    let module = |language: Language, item: &str| {
+        let package = if language.is_systemverilog() {
+            "package pk;\n  parameter P = 3;\nendpackage\n"
+        } else {
+            ""
+        };
+        format!(
+            "{package}module top;\n  parameter D = 2;\n  reg q, x, y, clk;\n  \
+             reg [3:0] a;\n  integer t;\n  event e;\n  wire o;\n  \
+             function [7:0] f;\n    input [7:0] v;\n    f = v;\n  endfunction\n  \
+             {item}\nendmodule\n"
+        )
+    };
+    // The item, whether the parser reads it, and whether Icarus Verilog and
+    // Verilator do.
+    let mut forms: Vec<(Language, String, bool, bool, bool)> = Vec::new();
+    for delay in [
+        "#x + y",
+        "#1 + 2",
+        "#-1",
+        "#!x",
+        "#\"a\"",
+        "#a[0]",
+        "#a[3:0]",
+        "#{x, y}",
+        "#f(2)",
+        "#$time",
+        "#x ? 1 : 2",
+        "#8'd5",
+        "#4'b1x",
+    ] {
+        for item in [
+            format!("initial {delay} q = 1;"),
+            format!("initial q <= {delay} x;"),
+        ] {
+            forms.push((Verilog2005, item, false, false, false));
+        }
+    }
+    for item in [
+        "wire #D + 1 w;",
+        "wire #8'd5 w;",
+        "wire #1:2:3 w;",
+        "assign #D + 1 o = x;",
+        "assign #8'd5 o = x;",
+        "and #D + 1 g (o, x, y);",
+        "and #8'd5 g (o, x, y);",
+        "and #1:2:3 g (o, x, y);",
+    ] {
+        forms.push((Verilog2005, item.to_owned(), false, false, false));
+    }
+    // Icarus Verilog 13.0 refuses every `->>` and every clocking block, so
+    // Verilator alone answers for the delay in these.
+    for item in [
+        "initial ->> #D + 1 e;",
+        "initial ->> #8'd5 e;",
+        "clocking cb @(posedge clk); input #D + 1 x; endclocking",
+        "clocking cb @(posedge clk); input #8'd5 x; endclocking",
+        "clocking cb @(posedge clk); input #-1 x; endclocking",
+    ] {
+        forms.push((SystemVerilog, item.to_owned(), false, false, false));
+    }
+    forms.push((
+        SystemVerilog,
+        "clocking cb @(posedge clk); input #1step x; output #D q; endclocking".to_owned(),
+        true,
+        false,
+        true,
+    ));
+    for (language, item) in [
+        (Verilog2005, "initial #'d5 q = 1;"),
+        (Verilog2005, "initial #top.t q = 1;"),
+        (SystemVerilog, "initial #'1 q = 1;"),
+    ] {
+        forms.push((language, item.to_owned(), false, false, true));
+    }
+    forms.push((
+        SystemVerilog,
+        "initial #pk::P q = 1;".to_owned(),
+        true,
+        false,
+        false,
+    ));
+
+    let mut failures = Vec::new();
+    for (index, (language, item, here, icarus, verilator)) in forms.iter().enumerate() {
+        let source = module(*language, item);
+        let parsed = language.parse(&source);
+        if parsed.is_ok() != *here {
+            failures.push(format!(
+                "`{item}`: the parser {} it: {}",
+                if *here { "refuses" } else { "reads" },
+                parsed.render("top.sv")
+            ));
+        }
+        let path = work.path().join(format!("form{index}.sv"));
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _path, version) in &references {
+            let flags = reference_flags(simulator, *language);
+            let model = work.path().join("form.vvp");
+            let (accepted, output) = reference_stderr(simulator, &flags, &path, &model);
+            let reads = if *simulator == "iverilog" {
+                *icarus
+            } else {
+                *verilator
+            };
+            if accepted != reads || !reads && !output.contains("syntax error") {
+                failures.push(format!(
+                    "`{item}`: {simulator} {version} was recorded to {} it: {output}",
+                    if reads { "read" } else { "refuse" }
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// Each fixture pairs a loop with a `break` or a `continue` (IEEE 1800
