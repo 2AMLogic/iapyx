@@ -877,7 +877,7 @@ impl<'s> Parser<'s> {
         }
         let instantiation = self.start(INSTANTIATION);
         self.instantiated_name();
-        self.instantiation_body();
+        self.instantiation_body(false);
         self.complete(instantiation);
         self.expect(SEMI);
         self.complete(mark);

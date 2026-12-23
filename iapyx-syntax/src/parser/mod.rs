@@ -2185,7 +2185,7 @@ impl<'s> Parser<'s> {
         if self.at(HASH) {
             self.delay();
         }
-        self.instances();
+        self.instances(false);
         self.expect(SEMI);
         self.complete(mark);
     }
@@ -2195,7 +2195,9 @@ impl<'s> Parser<'s> {
     /// user-defined primitive (Annex A `udp_instantiation`), which takes a
     /// drive strength and a `delay2` where a module takes its parameter
     /// values. The parser does not know which the name is, so
-    /// `at_instance_delay` decides by what follows.
+    /// `at_instance_delay` decides by what follows. A drive strength is the
+    /// one mark a module instance cannot carry, so under one the terminals
+    /// of each instance are counted as a primitive's ([`Self::instance`]).
     fn instantiation(&mut self) {
         let mark = self.start(INSTANTIATION);
         self.instantiated_name();
@@ -2208,19 +2210,21 @@ impl<'s> Parser<'s> {
         if self.at(HASH) && self.at_instance_delay(strength) {
             self.delay();
         }
-        self.instantiation_body();
+        self.instantiation_body(strength);
         self.expect(SEMI);
         self.complete(mark);
     }
 
     /// The `[#(params)] instance {, instance }` of an instantiation,
     /// without its `;`: what follows the name of a module instance, or of
-    /// the `bind_instantiation` of a `bind` directive (§23.11).
-    fn instantiation_body(&mut self) {
+    /// the `bind_instantiation` of a `bind` directive (§23.11). Each
+    /// instance's terminals are counted as a primitive's when
+    /// `primitive` is set, which a drive strength before them sets.
+    fn instantiation_body(&mut self, primitive: bool) {
         if self.at(HASH) {
             self.param_value_assignment();
         }
-        self.instances();
+        self.instances(primitive);
     }
 
     /// Whether the `#` ahead opens the `delay2` of a primitive instance
@@ -2350,10 +2354,10 @@ impl<'s> Parser<'s> {
     }
 
     /// `instance {, instance}`, each `[name [range]] ( connections )`.
-    fn instances(&mut self) {
+    fn instances(&mut self, primitive: bool) {
         loop {
             let before = self.raw();
-            self.instance(Self::expr);
+            self.instance(Self::expr, primitive);
             if !self.eat(COMMA) {
                 break;
             }
@@ -2363,7 +2367,11 @@ impl<'s> Parser<'s> {
         }
     }
 
-    fn instance(&mut self, actual: fn(&mut Self)) {
+    /// One instance, `[name [range]] ( connections )`. A `udp_instance`
+    /// takes an `output_terminal` and at least one `input_terminal` (A.5.4),
+    /// so with `primitive` set fewer than two are reported, at the `(` of
+    /// the list: a terminal is an expression, and an empty slot is none.
+    fn instance(&mut self, actual: fn(&mut Self), primitive: bool) {
         let mark = self.start(INSTANCE);
         self.attributes();
         if self.at_any(&[IDENT, ESCAPED_IDENT]) {
@@ -2375,7 +2383,17 @@ impl<'s> Parser<'s> {
             }
         }
         if self.at_paren_expr() {
-            self.port_connections(actual);
+            let open = self.range();
+            let terminals = self.port_connections(actual);
+            if primitive && terminals < 2 {
+                self.error_at(
+                    open,
+                    format!(
+                        "an instance of a user-defined primitive takes at least 2 terminals, \
+                         and has {terminals}"
+                    ),
+                );
+            }
         } else {
             self.error("expected `(` after the instance name");
         }
@@ -2383,10 +2401,12 @@ impl<'s> Parser<'s> {
     }
 
     /// `( [connections] )`: ordered expressions, which may be empty, or
-    /// `.name(expr)` (§12.2.2). Gates take terminals only.
-    fn port_connections(&mut self, actual: fn(&mut Self)) {
+    /// `.name(expr)` (§12.2.2). Gates take terminals only. Returns how many
+    /// terminals were read, an expression each.
+    fn port_connections(&mut self, actual: fn(&mut Self)) -> usize {
         let mark = self.start(PORT_CONNECTIONS);
         self.expect(LPAREN);
+        let mut terminals = 0;
         if !self.at_any(&[RPAREN, EOF]) {
             loop {
                 // Keep an empty slot even when the comma is followed by the closing parenthesis.
@@ -2402,6 +2422,7 @@ impl<'s> Parser<'s> {
                         self.bump();
                         if !self.at(RPAREN) {
                             let arg = self.start(ARG);
+                            terminals += 1;
                             actual(self);
                             self.complete(arg);
                         }
@@ -2409,6 +2430,7 @@ impl<'s> Parser<'s> {
                         self.complete(args);
                     }
                 } else if !self.at_any(&[COMMA, RPAREN]) {
+                    terminals += 1;
                     actual(self);
                 }
                 self.complete(connection);
@@ -2419,6 +2441,7 @@ impl<'s> Parser<'s> {
         }
         self.expect(RPAREN);
         self.complete(mark);
+        terminals
     }
 
     // ---- tasks and functions ------------------------------------------------

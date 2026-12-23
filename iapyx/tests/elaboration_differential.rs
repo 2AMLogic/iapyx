@@ -14580,6 +14580,144 @@ fn the_delay_and_the_strength_of_a_primitive_instance_are_read_as_the_references
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A `udp_instance` takes an `output_terminal` and at least one
+/// `input_terminal` (IEEE 1364-2005 A.5.4; IEEE 1800-2017 A.5.4 the same).
+/// The parser counts the terminals of an instantiation only under a drive
+/// strength, which a module instance cannot carry; a bare `#` may hold the
+/// parameter values of a module, so `p #1 u1 (o);` is not counted. The
+/// references are no oracle for the count, read as Verilog-2005: both
+/// refuse a drive strength with a syntax error, whatever the number of
+/// terminals. An instance of a primitive with one terminal and no
+/// strength, `p #1 u1 (o);`, Icarus Verilog 13.0 parses and refuses at
+/// elaboration, and Verilator 5.054 reads with a `PINMISSING` warning. A
+/// deferred assertion written at the level of a module,
+/// `assert #0 (a != 0);`, Icarus Verilog reads as an instance of a module
+/// `assert` and refuses for the unknown module, and Verilator refuses with
+/// a syntax error; the parser reads it, as it reads any instantiation of
+/// one connection. `docs/syntax.md` records the disagreements.
+#[test]
+fn the_terminals_of_a_primitive_instance_are_counted_only_under_a_drive_strength() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "primitive-terminals");
+    /// What a reference does with a program.
+    #[derive(Clone, Copy)]
+    enum Verdict {
+        /// Accepts it, with this text on its stderr.
+        Warns(&'static str),
+        /// Refuses it with a syntax error.
+        SyntaxError,
+        /// Parses it, and a later stage refuses it with this text on its
+        /// stderr.
+        RefusesLater(&'static str),
+    }
+    let primitive = |item: &str| {
+        format!(
+            "primitive p (o, i);\n  output o;\n  input i;\n  table\n    \
+             0 : 0;\n    1 : 1;\n  endtable\nendprimitive\nmodule top;\n  \
+             wire o, i;\n  {item}\n  wire tail;\nendmodule\n"
+        )
+    };
+    // The item, whether the parser reads it, and what Icarus Verilog and
+    // Verilator do with the program, read as Verilog-2005.
+    let forms = [
+        (
+            "p u1 (o);",
+            true,
+            Verdict::RefusesLater("Wrong number of ports. Expecting 2, got 1."),
+            Verdict::Warns("PINMISSING"),
+        ),
+        (
+            "p #1 u1 (o);",
+            true,
+            Verdict::RefusesLater("Wrong number of ports. Expecting 2, got 1."),
+            Verdict::Warns("PINMISSING"),
+        ),
+        (
+            "p (strong0, strong1) u1 (o);",
+            false,
+            Verdict::SyntaxError,
+            Verdict::SyntaxError,
+        ),
+        (
+            "p (strong0, strong1) (o);",
+            false,
+            Verdict::SyntaxError,
+            Verdict::SyntaxError,
+        ),
+        (
+            "p (strong0, strong1) u1 (o, i);",
+            true,
+            Verdict::SyntaxError,
+            Verdict::SyntaxError,
+        ),
+    ];
+    let mut programs: Vec<(String, String, bool, Verdict, Verdict)> = forms
+        .iter()
+        .map(|(item, here, icarus, verilator)| {
+            (
+                (*item).to_owned(),
+                primitive(item),
+                *here,
+                *icarus,
+                *verilator,
+            )
+        })
+        .collect();
+    programs.push((
+        "assert #0 (a != 0);".to_owned(),
+        "module top;\n  wire a;\n  assert #0 (a != 0);\n  wire tail;\nendmodule\n".to_owned(),
+        true,
+        Verdict::RefusesLater("Unknown module type: assert"),
+        Verdict::SyntaxError,
+    ));
+
+    // What was recorded of a reference, when it did something else.
+    let recorded = |accepted: bool, output: &str, verdict: Verdict| -> Result<(), &str> {
+        match verdict {
+            Verdict::Warns(warning) => (accepted && output.contains(warning))
+                .then_some(())
+                .ok_or("read it with a warning on its stderr"),
+            Verdict::SyntaxError => (!accepted && output.contains("syntax error"))
+                .then_some(())
+                .ok_or("refuse it with a syntax error"),
+            Verdict::RefusesLater(line) => {
+                (!accepted && !output.contains("syntax error") && output.contains(line))
+                    .then_some(())
+                    .ok_or("parse it and refuse it at elaboration")
+            }
+        }
+    };
+    let mut failures = Vec::new();
+    for (index, (item, source, here, icarus, verilator)) in programs.iter().enumerate() {
+        let parsed = Language::Verilog2005.parse(source);
+        if parsed.is_ok() != *here {
+            failures.push(format!(
+                "`{item}`: the parser {} it: {}",
+                if *here { "refuses" } else { "reads" },
+                parsed.render("top.v")
+            ));
+        }
+        let path = work.path().join(format!("form{index}.v"));
+        fs::write(&path, source).expect("the source");
+        for (simulator, _path, version) in &references {
+            let flags = reference_flags(simulator, Language::Verilog2005);
+            let model = work.path().join("form.vvp");
+            let (accepted, output) = reference_stderr(simulator, &flags, &path, &model);
+            let verdict = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            if let Err(expected) = recorded(accepted, &output, *verdict) {
+                failures.push(format!(
+                    "`{item}`: {simulator} {version} was recorded to {expected}: {output}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A unary operator applies to a primary (IEEE 1364-2005 A.8.3, A.8.4;
 /// IEEE 1800-2017 A.8.3, A.8.4), so a unary expression as the operand of
 /// a unary operator prints in parentheses: `q = -(-1);`. Before, the tree

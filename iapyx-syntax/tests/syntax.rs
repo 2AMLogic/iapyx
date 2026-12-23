@@ -6051,3 +6051,86 @@ fn a_bare_delay_of_a_primitive_instance_that_is_an_expression_requires_parenthes
     assert_eq!(parsed.syntax().text(), source);
     assert!(ends_with_tail(&parsed));
 }
+
+/// A `udp_instance` takes an `output_terminal` and at least one
+/// `input_terminal` (IEEE 1364-2005 A.5.4; IEEE 1800-2017 A.5.4 the same),
+/// so an instance of a primitive with fewer than two terminals is not
+/// derivable. The parser knows the name for a primitive's only by a drive
+/// strength, which a module instance cannot carry, so it counts the
+/// terminals only there: fewer than two is reported once, at the `(` of the
+/// list, and the item after the instantiation is still read. A `#` alone is
+/// no such mark, since it may hold the parameter values of a module,
+/// `sub #1 u1 (a);`, so an instantiation without a strength is not counted.
+#[test]
+fn a_primitive_instance_with_a_drive_strength_and_fewer_than_two_terminals_is_reported() {
+    const MESSAGE: &str =
+        "an instance of a user-defined primitive takes at least 2 terminals, and has";
+    // The terminals of one instance, and how many the report counts: a
+    // terminal is an expression, and an empty slot is none. The instance
+    // with and without a name, and with and without a delay.
+    for (terminals, count) in [("()", 0), ("(o)", 1), ("(, )", 0), ("(o, )", 1)] {
+        for (name, delay) in [("u1", ""), ("", ""), ("u1", "#1 "), ("u1", "#(1, 2) ")] {
+            let item = format!("p (strong0, strong1) {delay}{name}{terminals};");
+            let source = format!("module m;\n  {item}\n  wire tail;\nendmodule\n");
+            let (line, column) = position(&source, terminals);
+            for language in [Language::Verilog2005, Language::SystemVerilog] {
+                let parsed = language.parse(&source);
+                assert_eq!(
+                    parsed.render("m.v"),
+                    format!("m.v:{line}:{column}: error: {MESSAGE} {count}\n"),
+                    "{item} ({language:?})"
+                );
+                assert_eq!(parsed.syntax().text(), source, "{item}");
+                assert!(ends_with_tail(&parsed), "{item}");
+            }
+        }
+    }
+
+    // Several instances under the one strength: the first with too few
+    // terminals is reported once, and the instances after it are still read.
+    for (instances, short, count) in [
+        ("u1 (o), u2 (o, i)", "u1 (o)", 1),
+        ("u1 (o, i), u2 (o)", "u2 (o)", 1),
+        ("u1 (), u2 ()", "u1 ()", 0),
+    ] {
+        let item = format!("p (strong0, strong1) {instances};");
+        let source = format!("module m;\n  {item}\n  wire tail;\nendmodule\n");
+        let parsed = parse(&source);
+        let (line, column) = position(&source, short);
+        let column = column + short.find('(').unwrap() as u32;
+        assert_eq!(
+            parsed.render("m.v"),
+            format!("m.v:{line}:{column}: error: {MESSAGE} {count}\n"),
+            "{item}"
+        );
+        let instantiation =
+            ast::Instantiation::cast(parsed.syntax().descendant(INSTANTIATION).unwrap()).unwrap();
+        assert_eq!(instantiation.instances().count(), 2, "{item}");
+        assert_eq!(parsed.syntax().text(), source, "{item}");
+        assert!(ends_with_tail(&parsed), "{item}");
+    }
+
+    // Two or more terminals are read, an empty slot among them or not, and
+    // nothing is counted without a drive strength: a module instance takes
+    // one connection, and its `#` may hold its parameter values.
+    for item in [
+        "p (strong0, strong1) u1 (o, i);",
+        "p (strong0, strong1) (o, i);",
+        "p (strong0, strong1) #1 u1 (o, i, i);",
+        "p (strong0, strong1) #(1, 2) u1 (o, i), u2 (o2, i);",
+        "p (strong0, strong1) u1 (, o, i);",
+        "p (strong0, strong1) u1 (o, , i);",
+        "sub u1 (a);",
+        "sub #1 u1 (a);",
+        "sub #(1:2:3) u1 (a);",
+        "sub #1 ();",
+        "ud #1 u1 (o);",
+        "ud #(1:2:3) u1 (o);",
+        "pullup (strong1) u1 (o);",
+    ] {
+        let source = format!("module m; {item} endmodule");
+        ok(&source);
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{item}: {}", parsed.render("m.sv"));
+    }
+}
