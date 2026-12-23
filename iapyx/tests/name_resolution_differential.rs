@@ -522,6 +522,22 @@
 //! holds each to its own on the rest, among them a mailbox with no type
 //! argument and a user package that exports a class `mailbox`.
 //!
+//! The programs with a hierarchical name whose first name is an instance
+//! found where the name is written (IEEE 1800 §23.8, §27.5) read it in a
+//! block that is elaborated and in one that is not: through a condition, a
+//! loop of no iteration, a condition no instantiation makes true, an
+//! element instantiated only in such blocks, an instance array and an
+//! instance of an interface. The seven are among `ACCEPTED`, both
+//! references elaborating them. In a block that is not elaborated the name
+//! is in no instance and nothing of its path is checked, as it is for the
+//! upward reference of the same block. A member that does not exist,
+//! `foo.nosuch`, is where the references part: Icarus Verilog 13.0 accepts
+//! it there and Verilator 5.054 refuses it, reading the member against the
+//! module; in a block that is elaborated both refuse it.
+//! `a_member_through_an_instance_in_an_inactive_block_follows_icarus` holds
+//! each reference to its own verdict on each program, and the resolver
+//! reads as Icarus Verilog does.
+//!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there, and the version each simulator
@@ -612,6 +628,62 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module leaf; wire q; endmodule\n",
             "module child; wire z = l.q; endmodule\n",
             "module top; if (0) begin : gone leaf l(); child c(); end endmodule\n",
+        ),
+    ),
+    // A hierarchical name whose first name is an instance found where the
+    // name is written is read in the instance of the block that is
+    // elaborated. In a block that is not elaborated, or in an element
+    // instantiated only in such blocks, it is in no instance and nothing
+    // of its path is checked (IEEE 1800 §23.8, §27.5).
+    (
+        "instance_in_the_module_read_in_an_inactive_block",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); if (0) begin : g int w = foo.y; end endmodule\n",
+        ),
+    ),
+    (
+        "instance_and_read_in_an_inactive_block",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; if (0) begin : g leaf foo(); int w = foo.y; end endmodule\n",
+        ),
+    ),
+    (
+        "instance_and_read_in_a_loop_of_no_iteration",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; for (genvar i = 0; i < 0; i++) begin : g leaf foo(); int w = foo.y; end endmodule\n",
+        ),
+    ),
+    (
+        "read_in_a_branch_no_instantiation_selects",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid #(int P = 0); if (P) begin : g leaf foo(); assign foo.y = 1; end endmodule\n",
+            "module top; mid m(); endmodule\n",
+        ),
+    ),
+    (
+        "module_instantiated_only_in_an_inactive_block",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module child; leaf foo(); int w = foo.y; endmodule\n",
+            "module top; if (0) begin : g child c(); end endmodule\n",
+        ),
+    ),
+    (
+        "instance_array_read_in_an_inactive_block",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo[2](); if (0) begin : g int w = foo[0].y; end endmodule\n",
+        ),
+    ),
+    (
+        "interface_instance_read_in_an_inactive_block",
+        concat!(
+            "interface bus; int y = 5; endinterface\n",
+            "module top; bus b(); if (0) begin : g int w = b.y; end endmodule\n",
         ),
     ),
     (
@@ -1677,6 +1749,79 @@ fn upward_lookup_from_a_live_generate_block_matches_icarus() {
         } else {
             let error = verilator(&source).expect_err("Verilator rejects the upward reference");
             assert!(error.contains("scope/variable: 'l'"), "{version}: {error}");
+        }
+    }
+}
+
+/// A hierarchical name whose first name is an instance is read in the
+/// instance of the block it is written in (IEEE 1800 §27.5). In a block
+/// that is not elaborated it is in no instance and nothing of its path is
+/// checked, as for the upward reference of the same block. Icarus Verilog
+/// 13.0 reads it so and accepts `foo.nosuch` there, through an instance
+/// the lexical scopes find and through one an upward search finds; Verilator
+/// 5.054 reads the member against the module and refuses it. In a block
+/// that is elaborated both refuse it.
+#[test]
+fn a_member_through_an_instance_in_an_inactive_block_follows_icarus() {
+    let in_the_block = concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module top; if (0) begin : g leaf foo(); int w = foo.nosuch; end endmodule\n",
+    );
+    let elaborated = in_the_block.replace("if (0)", "if (1)");
+    let programs = [
+        (in_the_block, false),
+        (
+            concat!(
+                "module leaf; int y = 5; endmodule\n",
+                "module top; leaf foo(); if (0) begin : g int w = foo.nosuch; end endmodule\n",
+            ),
+            false,
+        ),
+        (
+            concat!(
+                "module leaf; int y = 5; endmodule\n",
+                "module mid; int w = foo.nosuch; endmodule\n",
+                "module top; leaf foo(); if (0) begin : g mid m(); end endmodule\n",
+            ),
+            false,
+        ),
+        (elaborated.as_str(), true),
+    ];
+    let work = Scratch::new("iapyx-names", "inactive-block-member");
+    for (index, (program, elaborated)) in programs.iter().enumerate() {
+        let ours = ours(program).unwrap();
+        if *elaborated {
+            assert_eq!(ours.len(), 1, "case {index}: {ours:?}");
+            assert!(
+                ours[0].contains("`nosuch` is not declared in `foo`"),
+                "case {index}: {ours:?}"
+            );
+        } else {
+            assert!(ours.is_empty(), "case {index}: {ours:?}");
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in references() {
+            if name == "iverilog" {
+                let read = iverilog(&source, work.path(), index);
+                if *elaborated {
+                    let error = read.expect_err(
+                        "Icarus Verilog refuses the member in a block that is elaborated",
+                    );
+                    assert!(error.contains("Unable to bind"), "{version}: {error}");
+                } else {
+                    read.unwrap_or_else(|error| {
+                        panic!("Icarus Verilog {version} refuses the name in a block that is not elaborated: {error}")
+                    });
+                }
+            } else {
+                let error =
+                    verilator(&source).expect_err("Verilator reads the member against the module");
+                assert!(
+                    error.contains("Can't find definition of 'nosuch' in dotted variable/method"),
+                    "{version}: {error}"
+                );
+            }
         }
     }
 }
