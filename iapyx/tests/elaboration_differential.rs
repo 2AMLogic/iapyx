@@ -517,6 +517,39 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
         ),
         Language::SystemVerilog,
     ),
+    // An escaped identifier whose characters are those of a simple one is
+    // that identifier (IEEE 1800-2017 §5.6.1): a loop generate construct
+    // reads `\i` and `i` as one genvar in its header, for a genvar declared
+    // before it and for one the header declares, and in the block of the
+    // loop, where the index is read under either spelling.
+    (
+        "an escaped and a plain spelling of one genvar in loop generate constructs",
+        concat!(
+            "module top;\n",
+            "  genvar i, j;\n",
+            "  genvar \\k ;\n",
+            "  for (\\i = 0; i < 2; i = i + 1) begin : a\n",
+            "    initial $display(\"a %m %0d\", \\i );\n",
+            "  end\n",
+            "  for (j = 0; j < 2; \\j = j + 1) begin : b\n",
+            "    initial $display(\"b %m %0d\", j);\n",
+            "  end\n",
+            "  for (\\k = 0; \\k < 2; \\k = \\k + 1) begin : c\n",
+            "    initial $display(\"c %m %0d %0d\", k, \\k );\n",
+            "  end\n",
+            "  for (genvar \\m = 0; m < 2; m = \\m + 1) begin : d\n",
+            "    initial $display(\"d %m %0d\", m);\n",
+            "  end\n",
+            "  for (i = 2; i < 4; i = i + 1) begin : e\n",
+            "    initial $display(\"e %m %0d\", \\i );\n",
+            "    for (genvar \\i = 0; \\i < 2; \\i = \\i + 1) begin : f\n",
+            "      initial $display(\"f %m %0d\", i);\n",
+            "    end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
     (
         "packed parameter contexts and selects",
         concat!(
@@ -1828,6 +1861,32 @@ const REJECTED: &[&str] = &[
     concat!(
         "module top;\n",
         "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+        "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+        "  end\n",
+        "endmodule\n",
+    ),
+    // The same with the genvar escaped (IEEE 1800-2017 §5.6.1), in the
+    // header of the loop around, in that of the nested loop, and in that of
+    // a loop declaring it.
+    concat!(
+        "module top;\n",
+        "  genvar i;\n",
+        "  for (\\i = 0; \\i < 2; \\i = \\i + 1) begin : g\n",
+        "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+        "  end\n",
+        "endmodule\n",
+    ),
+    concat!(
+        "module top;\n",
+        "  genvar \\i ;\n",
+        "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+        "    for (\\i = 0; \\i < 2; \\i = \\i + 1) begin : h reg q; end\n",
+        "  end\n",
+        "endmodule\n",
+    ),
+    concat!(
+        "module top;\n",
+        "  for (genvar \\i = 0; \\i < 2; \\i = \\i + 1) begin : g\n",
         "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
         "  end\n",
         "endmodule\n",
