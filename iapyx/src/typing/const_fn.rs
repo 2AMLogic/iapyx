@@ -712,6 +712,7 @@ impl<'a> Evaluator<'a> {
                 Ok(false) => break Self::poison(),
                 Err(error) => {
                     let (validate::BodyError::Invalid(range, _)
+                    | validate::BodyError::DeclaredTwice(range, _)
                     | validate::BodyError::VariableRead(range, _)) = &error;
                     if !reads.borrow_mut().retry(*range) {
                         break self.invalid_function_body(error);
@@ -831,7 +832,9 @@ impl<'a> Evaluator<'a> {
         }
         active.pop();
         if let Some(error) = diagnostics.all().first() {
-            return Err(if diagnostics.failed_constant_probe() {
+            return Err(if diagnostics.is_declared_twice(error) {
+                validate::BodyError::DeclaredTwice(error.range, error.message.clone())
+            } else if diagnostics.failed_constant_probe() {
                 validate::BodyError::Invalid(error.range, error.message.clone())
             } else {
                 validate::BodyError::VariableRead(error.range, error.message.clone())
@@ -1047,6 +1050,10 @@ impl<'a> Evaluator<'a> {
     fn invalid_function_body(&mut self, error: validate::BodyError) -> Evaluated {
         match error {
             validate::BodyError::Invalid(range, message) => self.error(range, message),
+            validate::BodyError::DeclaredTwice(range, message) => {
+                self.diags.declared_twice_error(range, message);
+                Self::poison()
+            }
             validate::BodyError::VariableRead(range, message) => {
                 self.diags.runtime_value_error(range, message);
                 Self::poison()

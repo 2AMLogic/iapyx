@@ -225,7 +225,10 @@ impl Elaborator<'_> {
         array_actual: bool,
     ) -> (Vec<Connection>, Vec<Override>) {
         let instance = ast::Instance::from_syntax(node.clone());
-        let connections = if self.design().def(def).kind == DefKind::Udp {
+        // The instance of a primitive takes a delay where the others take
+        // their parameter values.
+        let takes_delay = self.design().def(def).kind == DefKind::Udp;
+        let connections = if takes_delay {
             let array_with_actuals = instance.array().filter(|_| {
                 instance
                     .connections()
@@ -244,7 +247,7 @@ impl Elaborator<'_> {
         } else {
             self.connections(ctx.connection(array_actual), &instance, def)
         };
-        (connections, self.overrides(ctx, instantiation))
+        (connections, self.overrides(ctx, instantiation, takes_delay))
     }
 
     /// A bare name in a connection can declare an implicit net. Literal
@@ -330,20 +333,20 @@ impl Elaborator<'_> {
     }
 
     /// The written parameter overrides (IEEE 1364-2005 §12.2): the values
-    /// of the instantiation's own list. A list nested in one of them, the
-    /// `#(8)` of `.T(C#(8))` or of `.W(C#(8)::P)`, holds the values of the
-    /// class it specializes (IEEE 1800-2017 §8.25) and no override of the
-    /// instance.
-    fn overrides(&mut self, ctx: Ctx, inst: &ast::Instantiation) -> Vec<Override> {
+    /// of the instantiation's own list, or of the bare `#value`, a number
+    /// that the parser reads as a delay and that is the first ordered value
+    /// of what takes none. A list nested in one of them, the `#(8)` of
+    /// `.T(C#(8))` or of `.W(C#(8)::P)`, holds the values of the class it
+    /// specializes (IEEE 1800-2017 §8.25) and no override of the instance.
+    fn overrides(
+        &mut self,
+        ctx: Ctx,
+        inst: &ast::Instantiation,
+        takes_delay: bool,
+    ) -> Vec<Override> {
         let mut overrides = Vec::new();
-        let Some(list) = inst
-            .params()
-            .and_then(|params| params.child_node(PARAM_VALUE_LIST))
-        else {
-            return overrides;
-        };
         let ctx = ctx.with_names(HierarchicalNames::Refused(Code::Parameter));
-        for value in list.child_nodes(PARAM_VALUE) {
+        for value in inst.param_values(takes_delay) {
             let loc = self.loc(&value);
             let name = value.child_text(NAME).map(str::to_owned);
             // A positional override is the expression itself; a named one

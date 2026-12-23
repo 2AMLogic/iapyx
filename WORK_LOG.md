@@ -12,6 +12,26 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #1041**: fix: read a bare number after a module name as a parameter value
+- **PR #1040**: fix: report a name a function declares twice once, however called
+- **PR #1037**: fix: match escaped and plain spellings of a genvar in generate loops
+- **PR #1020**: fix: read a member of an untyped formal of a let or an assertion
+- **Issue #1016** (closed): elab: read `#5` and `#(1:2:3)` after a module name as parameter values
+- **Issue #995** (closed): A parameter that collides with an argument is reported twice when a function is both constant-called and called
+- **Issue #1034** (closed): Elaboration refuses an escaped identifier as the genvar in a loop generate header
+- **Issue #993** (closed): names: a member read on an untyped formal of a let, property, sequence or checker is refused
+- **PR #1035**: fix: declare a block name for its whole scope in constant functions
+- **PR #1033**: test(syntax): pin a const ref port declared in a subroutine body
+- **PR #1025**: fix(syntax): read a `$root` path as the target of an assignment
+- **PR #1015**: fix: add no false circle after an erroneous constant declaration
+- **PR #1014**: fix(names): read an instance beside a class from the class body
+- **PR #1022**: fix: report an event trigger whose operand is not a named event
+- **Issue #997** (closed): A constant function reads a block's name standing before the block as the enclosing scope's name
+- **Issue #894** (closed): syntax: cover a const ref body port and record the reference disagreement
+- **Issue #942** (closed): Parser: read a $root path as the target of an assignment
+- **Issue #996** (closed): A declaration erroneous for another reason makes a constant call report a circle that is not there
+- **Issue #989** (closed): names: an instance declared beside a class is not read by its name from the class body
+- **Issue #1006** (closed): Elaboration: report an event trigger whose operand is not a named event
 - **PR #1027**: fix: refuse nested loop generate constructs over one genvar
 - **PR #1023**: fix(names): end an upward name search at an object the path reached
 - **PR #1005**: fix: read the drive strength and the delay of a primitive instance
