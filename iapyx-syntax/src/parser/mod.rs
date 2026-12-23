@@ -168,7 +168,8 @@ enum ConcatContext {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PathStart {
     Name,
-    /// A `$unit::` statement target or task name takes ordinary call arguments.
+    /// A `$unit::` target of an assignment or task name takes ordinary call
+    /// arguments.
     UnitScope,
     /// A `$root.` statement target or task name takes ordinary call arguments.
     RootPath,
@@ -1974,15 +1975,35 @@ impl<'s> Parser<'s> {
 
     /// A left-hand side: a hierarchical identifier with selects, or a
     /// concatenation (§A.4.2... §5.1). In IEEE 1800 the identifier may
-    /// start at `$root.` (§A.9.3).
+    /// open with the `package_scope` of the compilation unit, `$unit ::`
+    /// (§A.1.9, §3.12.1), or start at `$root.` (§A.9.3).
     fn lvalue(&mut self) {
-        let target = self.range();
-        let mark = self.start(LVALUE);
-        let start = if self.at_root_path() {
+        let start = if self.at_unit_scope() {
+            PathStart::UnitScope
+        } else if self.at_root_path() {
             PathStart::RootPath
         } else {
             PathStart::Name
         };
+        self.lvalue_from(start);
+    }
+
+    /// A left-hand side whose target the grammar names by an identifier no
+    /// `package_scope` precedes: the parameter of a `defparam` (§12.2.1)
+    /// and the genvar of a loop generate construct (§A.4.2). `$root .` is
+    /// read as in any left-hand side, and `$unit ::` is a syntax error.
+    fn lvalue_without_unit_scope(&mut self) {
+        self.lvalue_from(if self.at_root_path() {
+            PathStart::RootPath
+        } else {
+            PathStart::Name
+        });
+    }
+
+    /// A left-hand side whose hierarchical identifier starts as `start` says.
+    fn lvalue_from(&mut self, start: PathStart) {
+        let target = self.range();
+        let mark = self.start(LVALUE);
         self.lvalue_expr(start);
         self.check_write_target(mark + 1, target);
         self.complete(mark);
@@ -1994,7 +2015,7 @@ impl<'s> Parser<'s> {
         self.bump();
         loop {
             let item = self.start(DEFPARAM_ITEM);
-            self.lvalue();
+            self.lvalue_without_unit_scope();
             self.expect(EQ);
             self.mintypmax();
             self.complete(item);
@@ -2717,7 +2738,7 @@ impl<'s> Parser<'s> {
         self.expr();
         self.expect(SEMI);
         if self.is_sv() {
-            self.for_header_assignment(sv::ForClause::Step);
+            self.for_header_assignment(sv::ForClause::Step, Self::lvalue_without_unit_scope);
         } else {
             self.for_assignment();
         }

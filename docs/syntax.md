@@ -456,8 +456,10 @@ the file still parses.
   branch of an `if` is, and it ends the statement: in
   `if (en) wait_order(a, b); else x = 1;` the `else` is the `if`'s. An
   event path may start at `$root` and select an instance, as in
-  `$root.top.u[0].ready`. Verilator 5.054 reports `wait_order`
-  unsupported. Icarus Verilog 13.0 reports a syntax error.
+  `$root.top.u[0].ready`, or open with the `package_scope` of the
+  compilation unit, as in `-> $unit::e;` (§3.12.1). Verilator 5.054
+  reports `wait_order` unsupported. Icarus Verilog 13.0 reports a syntax
+  error.
 - The key of an assignment pattern's element is found by a bounded look
   ahead: a `:` before the next `,` or `}` at the element's depth that is
   not the `:` of a conditional operator. The look ahead stops after 256
