@@ -2177,17 +2177,32 @@ fn root_texts(parse: &iapyx_syntax::Parse) -> Vec<String> {
         .collect()
 }
 
+/// The text of each node at the root of the tree, without the white space
+/// an unfinished expression keeps at its end.
+fn trimmed_root_texts(parse: &iapyx_syntax::Parse) -> Vec<String> {
+    let texts = root_texts(parse);
+    texts
+        .iter()
+        .map(|text| text.trim_end().to_string())
+        .collect()
+}
+
 #[test]
 fn an_item_body_without_a_closer_ends_at_the_next_description() {
     // Each row is a body of items: what opens it and what closes it. The
     // function in it lacks its `endfunction`, so it reads the closer of
-    // the body as a statement, and the body ends at the next description
-    // too (§A.1.2, §A.1.4, §A.1.9, §A.1.11 of IEEE 1800).
-    for (open, close) in [
-        ("class c;", "endclass"),
-        ("package p;", "endpackage"),
-        ("interface i;", "endinterface"),
-        ("program p;", "endprogram"),
+    // the body as a statement, with the name after it when there is one,
+    // and the body ends at the next description too (§A.1.2, §A.1.4,
+    // §A.1.9, §A.1.11 of IEEE 1800).
+    for (open, close, label) in [
+        ("class c;", "endclass", ""),
+        ("class c;", "endclass", " : c"),
+        ("package p;", "endpackage", ""),
+        ("package p;", "endpackage", " : p"),
+        ("interface i;", "endinterface", ""),
+        ("interface i;", "endinterface", " : i"),
+        ("program p;", "endprogram", ""),
+        ("program p;", "endprogram", " : p"),
     ] {
         let names = |following: usize| -> Vec<String> {
             (1..=following).map(|index| format!("m{index}")).collect()
@@ -2197,7 +2212,7 @@ fn an_item_body_without_a_closer_ends_at_the_next_description() {
         for attributes in ["", "(* keep *)", "(* a, b = 1 *) /* c */ (* keep *)"] {
             let source = |closer: &str, following: usize| {
                 let mut source = format!(
-                    "{open}\n  function int f(input int n);\n    f = n;\n  {closer}\n{close}\n"
+                    "{open}\n  function int f(input int n);\n    f = n;\n  {closer}\n{close}{label}\n"
                 );
                 for index in 1..=following {
                     source.push_str(&format!(
@@ -2230,16 +2245,18 @@ fn an_item_body_without_a_closer_ends_at_the_next_description() {
                 one,
                 format!("t.sv:5:1: error: expected a statement, found `{close}`\n")
             );
-            assert_eq!(one, ten, "{open} {attributes}");
+            assert_eq!(one, ten, "{open} {close}{label} {attributes}");
         }
     }
 }
 
 #[test]
 fn a_statement_list_without_its_closer_leaves_the_next_description_whole() {
-    // The list ends at the first token of the description, which is an
-    // attribute instance or the `extern` of a program declared elsewhere
-    // (§A.1.2 of IEEE 1800), and what closes the list does not read it.
+    // The list ends at the first token of the description, which is its
+    // keyword, an attribute instance or the `extern` of a program declared
+    // elsewhere (§A.1.2 of IEEE 1800), and what closes the list does not
+    // read it. Nor does a statement that stops short, whatever it lacks:
+    // its `;`, its body, an operand, an argument or its `(`.
     for list in [
         "f = n;",
         "begin f = n;",
@@ -2247,24 +2264,83 @@ fn a_statement_list_without_its_closer_leaves_the_next_description_whole() {
         "case (n) 1: f = n;",
         "randcase 1: f = n;",
         "randsequence (main) main : { f = n; };",
+        "f = n",
+        "f = n +",
+        "f = n ?",
+        "f = !",
+        "f = '{n",
+        "f = q[",
+        "if",
+        "if (n)",
+        "if (n) f = n; else",
+        "do",
+        "forever",
+        "return",
+        "assert (n ->",
+        "g(",
+        "g(n,",
+        "$display(\"a\",",
+        "randsequence (main) main : a |",
     ] {
         for description in [
+            "module x; endmodule",
+            "macromodule x; endmodule",
+            "package x; int y; endpackage",
+            "interface x; int y; endinterface",
+            "program x; int y; endprogram",
+            "config x; design a; endconfig",
+            "extern program x;",
             "(* keep *) module x; endmodule",
-            "(* keep *) package x; int y; endpackage",
+            "(* a, b = 1 *) (* keep *) package x; int y; endpackage",
             "(* keep *) extern program x;",
         ] {
-            let body = format!("class c;\n  function int f(input int n);\n    {list}");
+            // The function is an item of a class, or of the compilation
+            // unit (§3.12.1).
+            for open in ["class c;\n", ""] {
+                let body = format!("{open}function int f(input int n);\n    {list}");
+                let source = format!("{body}\n{description}\nclass good; endclass\n");
+                let parse = iapyx_syntax::parse_systemverilog(&source);
+                assert_eq!(
+                    trimmed_root_texts(&parse),
+                    [&body[..], description, "class good; endclass"],
+                    "{}",
+                    parse.render("t.sv")
+                );
+                assert_eq!(
+                    reported_positions(&parse, &source),
+                    [position(&source, description)],
+                    "{source}{}",
+                    parse.render("t.sv")
+                );
+                assert_eq!(parse.syntax().text(), source);
+            }
+        }
+    }
+
+    // A statement that is reported before the description is skipped only
+    // up to it: tokens no statement reads, a parenthesized left-hand side,
+    // a block in the place of a production, and declarators and members
+    // that lack their names.
+    for list in [
+        "f = n; wire",
+        "(f) = n",
+        "(f) = (n",
+        "randsequence (main) main : begin f = n;",
+        "int",
+        "int k,",
+        "struct { int a; int",
+    ] {
+        for description in [
+            "module x; endmodule",
+            "extern program x;",
+            "(* a, b = 1 *) (* keep *) module x; endmodule",
+        ] {
+            let body = format!("function int f(input int n);\n    {list}");
             let source = format!("{body}\n{description}\nclass good; endclass\n");
             let parse = iapyx_syntax::parse_systemverilog(&source);
             assert_eq!(
-                root_texts(&parse),
+                trimmed_root_texts(&parse),
                 [&body[..], description, "class good; endclass"],
-                "{}",
-                parse.render("t.sv")
-            );
-            assert_eq!(
-                reported_positions(&parse, &source),
-                [position(&source, "(* keep")],
                 "{}",
                 parse.render("t.sv")
             );

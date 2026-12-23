@@ -319,9 +319,11 @@ impl<'s> Parser<'s> {
     }
 
     /// Consumes the current token when it is `kind`; otherwise records a
-    /// diagnostic and leaves the token.
+    /// diagnostic and leaves the token. The `(` of an attribute instance
+    /// that opens the next description is no `(` of the construct before.
     fn expect(&mut self, kind: SyntaxKind) -> bool {
-        if self.eat(kind) {
+        let opens_description = self.at_attribute() && self.at_end_of_description();
+        if !opens_description && self.eat(kind) {
             return true;
         }
         let expected = if kind.is_keyword() {
@@ -443,15 +445,29 @@ impl<'s> Parser<'s> {
     /// The raw token index where recovery stops. Semicolons and `else`
     /// inside a delimited group (such as an inline constraint) belong to
     /// that group. If its closer is missing, recover at the first such
-    /// boundary so the next statement can still be parsed.
+    /// boundary so the next statement can still be parsed. No construct
+    /// skipped here holds a description, so the scan ends at the next one,
+    /// whatever is still open.
     fn nested_construct_end(&self) -> usize {
         let mut blocks = 0usize;
         let mut delimiters = 0usize;
         let mut fallback = None;
+        // The first of the attribute instances that end at `index`.
+        let mut attributes = None;
         let mut index = self.raw();
         loop {
+            if let Some(end) = self.attribute_end(index) {
+                attributes.get_or_insert(index);
+                index = end;
+                continue;
+            }
+            let attributes = attributes.take();
             let kind = self.tokens[index].kind;
             match kind {
+                _ if self.description_keyword_from(index).is_some() => {
+                    index = attributes.unwrap_or(index);
+                    break;
+                }
                 kind if kind.is_block_start() || kind.is_case_keyword() => blocks += 1,
                 kind if kind.is_block_end() || kind == KW_endcase => {
                     if blocks == 0 {
@@ -543,7 +559,8 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// Whether the current token ends a statement or starts the next one.
+    /// Whether the current token ends a statement or starts the next one,
+    /// or starts the next description, which no statement holds.
     fn at_stmt_boundary(&self) -> bool {
         matches!(
             self.kind(),
@@ -587,6 +604,7 @@ impl<'s> Parser<'s> {
                 | MACRO_CALL
                 | EOF
         ) || (self.is_sv() && self.sv_at_stmt_boundary())
+            || self.at_end_of_description()
     }
 
     /// Skips to the next statement boundary inside an `ERROR` node, eating
@@ -832,41 +850,51 @@ impl<'s> Parser<'s> {
     }
 
     /// The index of the first token after any attribute instances that
-    /// open at the current token; the `EOF` sentinel when one is
+    /// open at the current token.
+    fn index_after_attributes(&self) -> usize {
+        self.index_after_attributes_from(self.raw())
+    }
+
+    /// The index of the first token after any attribute instances that
+    /// open at the token at `index`; the `EOF` sentinel when one is
+    /// unterminated.
+    fn index_after_attributes_from(&self, mut index: usize) -> usize {
+        while self.attribute_opens_at(index) {
+            let Some(end) = self.attribute_end(index) else {
+                return self.tokens.len() - 1;
+            };
+            index = end;
+        }
+        index
+    }
+
+    /// Whether an attribute instance opens at the token at `index`.
+    fn attribute_opens_at(&self, index: usize) -> bool {
+        self.tokens[index].kind == LPAREN
+            && self.tokens.get(index + 1).is_some_and(|t| t.kind == STAR)
+    }
+
+    /// The index of the first token after the attribute instance that opens
+    /// at the token at `index`; `None` when none opens there or it is
     /// unterminated. An attribute instance holds no other (§5.12 of
     /// IEEE 1800), so the scan for its `*)` ends at the next `(*` too, and
     /// a file of unterminated ones is not scanned to its end at each.
-    fn index_after_attributes(&self) -> usize {
+    fn attribute_end(&self, index: usize) -> Option<usize> {
+        if !self.attribute_opens_at(index) {
+            return None;
+        }
         // The last token is the `EOF` sentinel; no scan may step past it.
         let last = self.tokens.len() - 1;
-        let opens = |index: usize| {
-            self.tokens[index].kind == LPAREN
-                && self.tokens.get(index + 1).is_some_and(|t| t.kind == STAR)
-        };
-        let mut index = self.raw();
-        loop {
-            if opens(index) {
-                index += 2;
-                while index < last
-                    && !(self.tokens[index].kind == STAR && self.tokens[index + 1].kind == RPAREN)
-                {
-                    if opens(index) {
-                        return last;
-                    }
-                    index += 1;
-                }
-                if index >= last {
-                    // An unterminated attribute instance runs to the end.
-                    return last;
-                }
-                index += 2;
-                while index < last && self.tokens[index].kind.is_trivia() {
-                    index += 1;
-                }
-            } else {
-                return index;
+        let mut end = index + 2;
+        while end < last && !(self.tokens[end].kind == STAR && self.tokens[end + 1].kind == RPAREN)
+        {
+            if self.attribute_opens_at(end) {
+                return None;
             }
+            end += 1;
         }
+        // An unterminated attribute instance runs to the end.
+        (end < last).then(|| self.index_after(end + 1))
     }
 
     /// `attribute_instance* module_keyword [name] [#(params)] [(ports)] ;`
@@ -923,13 +951,19 @@ impl<'s> Parser<'s> {
     }
 
     /// The index of the keyword of the description that opens at the
-    /// current token. The attribute instances before the keyword are part
+    /// current token.
+    fn description_keyword(&self) -> Option<usize> {
+        self.description_keyword_from(self.raw())
+    }
+
+    /// The index of the keyword of the description that opens at the token
+    /// at `index`. The attribute instances before the keyword are part
     /// of the description, and so is the `extern` of a program declared
     /// elsewhere (§A.1.2 of IEEE 1800), the one `extern` header
     /// `source_text` reads: a list that ends at the description leaves
     /// them to it.
-    fn description_keyword(&self) -> Option<usize> {
-        let start = self.index_after_attributes();
+    fn description_keyword_from(&self, index: usize) -> Option<usize> {
+        let start = self.index_after_attributes_from(index);
         if self.tokens[start].kind == KW_extern {
             let keyword = self.index_after(start);
             return (self.tokens[keyword].kind == KW_program).then_some(keyword);
@@ -1289,7 +1323,7 @@ impl<'s> Parser<'s> {
                     break;
                 }
                 let arg = self.start(ARG);
-                self.attributes();
+                self.operand_attributes();
                 self.expr();
                 self.complete(arg);
                 if !self.at(COMMA) {
@@ -1313,6 +1347,15 @@ impl<'s> Parser<'s> {
             self.bump();
         }
         self.complete(mark);
+    }
+
+    /// The attribute instances of an operand, an argument, a declarator or
+    /// a structure member. When it is missing, those that open the next
+    /// description are left to the description, which they are part of.
+    fn operand_attributes(&mut self) {
+        if !self.at_end_of_description() {
+            self.attributes();
+        }
     }
 
     /// `attribute_instance*`, kept as nodes of the tree.
@@ -1700,7 +1743,7 @@ impl<'s> Parser<'s> {
         loop {
             let before = self.raw();
             let item = self.start(DECL_ITEM);
-            self.attributes();
+            self.operand_attributes();
             if self.at_any(&[IDENT, ESCAPED_IDENT]) {
                 self.name();
                 if self.is_sv() {
@@ -3263,6 +3306,13 @@ impl<'s> Parser<'s> {
         } else {
             None
         };
+        if self.at_end_of_description() {
+            // The statement is missing, and the attributes here belong to
+            // the description.
+            self.error(format!("expected a statement, found {}", self.found()));
+            self.complete(mark);
+            return;
+        }
         self.attributes();
         if self.enter_nest() {
             // A qualifier belongs at the start of the entire chain (§12.4.2).
@@ -3599,7 +3649,12 @@ impl<'s> Parser<'s> {
             self.recover_stmts();
             if self.raw() == before {
                 let error = self.start(ERROR);
+                let closer = self.kind().takes_end_label();
                 self.bump();
+                if closer && self.is_sv() {
+                    // The closer of a body around the list keeps its name.
+                    self.end_label();
+                }
                 self.complete(error);
             }
         }
@@ -3960,7 +4015,7 @@ impl<'s> Parser<'s> {
         if self.is_sv() && self.at_any(&[ARROW, EQUIV]) {
             self.open_before(start, BINARY_EXPR);
             self.bump();
-            self.attributes();
+            self.operand_attributes();
             if context == ExprContext::PredicateTerm {
                 self.boolean_expr_in(context);
             } else {
@@ -4010,7 +4065,7 @@ impl<'s> Parser<'s> {
         if context != ExprContext::PredicateTerm && self.at(QUESTION) {
             self.retype(mark, CONDITIONAL_EXPR);
             self.bump();
-            self.attributes();
+            self.operand_attributes();
             self.expr();
             self.expect(COLON);
             // Right-associative (§5.1.13): the false branch is itself an
@@ -4056,7 +4111,7 @@ impl<'s> Parser<'s> {
             } else {
                 self.events.insert(lhs_start, Event::Start(BINARY_EXPR));
                 self.bump();
-                self.attributes();
+                self.operand_attributes();
                 self.expr_bp(bp + 1);
                 self.events.push(Event::Finish);
             }
@@ -4118,7 +4173,7 @@ impl<'s> Parser<'s> {
             let mark = self.start(UNARY_EXPR);
             let increment = self.at_any(&[PLUS2, DASH2]).then(|| self.range());
             self.bump();
-            self.attributes();
+            self.operand_attributes();
             let operand = self.events.len();
             self.operand();
             if let Some(operator) = increment {
@@ -4174,7 +4229,7 @@ impl<'s> Parser<'s> {
             LBRACE => self.concat(ConcatContext::Primary),
             // `expression` takes an attribute instance only after an
             // operator (A.8.3).
-            LPAREN if self.at_attribute() => {
+            LPAREN if self.at_attribute() && !self.at_end_of_description() => {
                 self.error(
                     "an attribute instance may stand before an operand only after a unary \
                      operator, a binary operator or the `?` of a conditional",
@@ -4528,7 +4583,7 @@ impl<'s> Parser<'s> {
         let mut first = true;
         while !self.at_any(&[RPAREN, EOF]) {
             let arg = self.start(ARG);
-            self.attributes();
+            self.operand_attributes();
             let system_operand = system && first;
             first = false;
             if empty && self.at(COMMA) {
