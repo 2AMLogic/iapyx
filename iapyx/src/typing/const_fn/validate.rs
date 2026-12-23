@@ -65,6 +65,10 @@ enum Access {
     /// value, as with `Names`, but a method in it that writes still writes,
     /// where the statement runs, so a `const` variable it names is an error.
     Index,
+    /// An [`Access::Index`] of a constant function that a skipped operand
+    /// calls. The call reads the index where the statement runs, so a
+    /// variable of the scope is an error there, as it is for a call that runs.
+    ConstantIndex,
     /// A select in an arm that is not taken.
     UntakenIndex,
     /// A value is assigned.
@@ -73,7 +77,8 @@ enum Access {
 
 impl Access {
     fn reads_value(self) -> bool {
-        matches!(self, Self::Read | Self::UntakenRead) || self.requires_constant()
+        matches!(self, Self::Read | Self::UntakenRead | Self::ConstantIndex)
+            || self.requires_constant()
     }
 
     fn requires_constant(self) -> bool {
@@ -83,14 +88,14 @@ impl Access {
     /// Whether a call read this way runs where the statement does. The index
     /// of a select is computed there as any other operand is.
     fn runs_call(self) -> bool {
-        matches!(self, Self::Read | Self::Index) || self.requires_constant()
+        matches!(self, Self::Read | Self::Index | Self::ConstantIndex) || self.requires_constant()
     }
 
     /// The access of an arm that is not taken.
     fn untaken(self) -> Self {
         match self {
             Self::Read => Self::UntakenRead,
-            Self::Index => Self::UntakenIndex,
+            Self::Index | Self::ConstantIndex => Self::UntakenIndex,
             Self::Constant => Self::Names,
             other => other,
         }
@@ -134,7 +139,7 @@ pub(super) fn body(
     function: &ast::FunctionDecl,
     scope: &dyn Resolver,
 ) -> Result<DisableTargets, BodyError> {
-    function_body(function, scope, None, None)
+    function_body(function, scope, None, None, false)
 }
 
 /// Omitted directions default to input or inherit the preceding port.
@@ -158,6 +163,9 @@ type ReadSite<'a> = (&'a SkippedReads, Option<&'a [SyntaxNode]>);
 enum WalkSite<'a> {
     Expression(Option<ReadSite<'a>>),
     FunctionBody(Option<ReadSite<'a>>),
+    /// The body of a constant function that a skipped operand calls, which
+    /// computes the indexes of its selects where their statements run.
+    ConstantBody(Option<ReadSite<'a>>),
     /// An operand of a body that is running. [`body`] checked its names in
     /// their scopes, so only the calls in it are followed.
     RunningBody(ReadSite<'a>),
@@ -166,13 +174,29 @@ enum WalkSite<'a> {
 impl<'a> WalkSite<'a> {
     fn skipped_reads(self) -> Option<ReadSite<'a>> {
         match self {
-            Self::Expression(reads) | Self::FunctionBody(reads) => reads,
+            Self::Expression(reads) | Self::FunctionBody(reads) | Self::ConstantBody(reads) => {
+                reads
+            }
             Self::RunningBody(reads) => Some(reads),
         }
     }
 
     fn names_checked(self) -> bool {
         matches!(self, Self::RunningBody(_))
+    }
+
+    /// The access of a path's select. A type query needs no value, a
+    /// constant expression requires a constant index, and a statement
+    /// evaluates the index when it runs.
+    fn select_access(self, path: Access) -> Access {
+        match path {
+            Access::Names | Access::Constant | Access::EvaluatedConstant => path,
+            Access::UntakenRead | Access::UntakenIndex => Access::UntakenIndex,
+            Access::Read | Access::Index | Access::ConstantIndex | Access::Write => match self {
+                Self::ConstantBody(_) => Access::ConstantIndex,
+                _ => Access::Index,
+            },
+        }
     }
 }
 
@@ -347,6 +371,12 @@ fn referenced_bodies(
                 }
             }
         }
+        // The probe ran this call to its end. It checked the defaults of
+        // each call it reached and each index it computed, and the others
+        // are not used.
+        let ran = body
+            .as_ref()
+            .is_some_and(|(reads, path)| reads.probe_checked(path));
         if body.is_some() || !checked.contains(&(call.function.syntax().clone(), constant_call)) {
             if in_query {
                 scope.enter_queried_function(&call.function);
@@ -377,13 +407,9 @@ fn referenced_bodies(
                 } else {
                     None
                 },
+                check_defaults.is_some() && constant_call && !ran,
             )?;
         }
-        // The probe ran this call to its end. It checked the defaults of
-        // each call it reached, and the others are not used.
-        let ran = body
-            .as_ref()
-            .is_some_and(|(reads, path)| reads.probe_checked(path));
         // Nothing a type query reaches runs: neither the body of the function
         // it names nor a default of the call.
         let mut reach = |mut callee: ReferencedCall, caller, constant_context| {
@@ -448,6 +474,7 @@ fn function_body(
     scope: &dyn Resolver,
     calls: Option<&mut Vec<ReferencedCall>>,
     reads: Option<ReadSite<'_>>,
+    computes_indexes: bool,
 ) -> Result<DisableTargets, BodyError> {
     let mut locals: Vec<(String, Local)> = Vec::new();
     for port in function.ports() {
@@ -476,7 +503,12 @@ fn function_body(
         .map(|node| Visit::Node(node, Access::Read))
         .collect();
     pending.reverse();
-    walk(pending, locals, scope, WalkSite::FunctionBody(reads), calls)
+    let site = if computes_indexes {
+        WalkSite::ConstantBody(reads)
+    } else {
+        WalkSite::FunctionBody(reads)
+    };
+    walk(pending, locals, scope, site, calls)
 }
 
 fn walk(
@@ -516,10 +548,12 @@ fn walk(
                 continue;
             }
         };
-        if matches!(access, Access::Read | Access::Index | Access::Constant)
-            && site
-                .skipped_reads()
-                .is_some_and(|(reads, path)| path.is_some_and(|path| reads.is_untaken(path, &node)))
+        if matches!(
+            access,
+            Access::Read | Access::Index | Access::ConstantIndex | Access::Constant
+        ) && site
+            .skipped_reads()
+            .is_some_and(|(reads, path)| path.is_some_and(|path| reads.is_untaken(path, &node)))
         {
             access = access.untaken();
         }
@@ -635,7 +669,7 @@ fn walk(
             }
             PATH_EXPR => pending.extend(node.children().map(|child| {
                 let access = if child.kind() == SELECT {
-                    select_access(access)
+                    site.select_access(access)
                 } else {
                     access
                 };
@@ -793,17 +827,6 @@ fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<Te
     Some(target)
 }
 
-/// The access of a path's select. A type query needs no value, a constant
-/// expression requires a constant index, and a statement evaluates the
-/// index when it runs.
-fn select_access(path: Access) -> Access {
-    match path {
-        Access::Names | Access::Constant | Access::EvaluatedConstant => path,
-        Access::UntakenRead | Access::UntakenIndex => Access::UntakenIndex,
-        Access::Read | Access::Index | Access::Write => Access::Index,
-    }
-}
-
 /// An enum query reads its receiver and any selects only for their type.
 fn path_access(node: &SyntaxNode, access: Access, scope: &dyn Resolver) -> Access {
     if access.requires_constant()
@@ -903,9 +926,9 @@ fn call_children(
         // The operand of a type query is not evaluated, so a writing method
         // named there stays a names-only lookup.
         let (access, select) = match access {
-            _ if !writes || access == Access::Names => (access, select_access(access)),
+            _ if !writes || access == Access::Names => (access, site.select_access(access)),
             Access::UntakenRead | Access::UntakenIndex => (Access::Write, Access::UntakenIndex),
-            _ => (Access::Write, Access::Index),
+            _ => (Access::Write, site.select_access(Access::Write)),
         };
         if !site.names_checked() {
             check_path(

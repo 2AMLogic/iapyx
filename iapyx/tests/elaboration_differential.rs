@@ -13739,6 +13739,15 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
     let indexed = &with_g("return a[g(0)];");
     let skipped = &with_g("return 0 && g(a);");
     let returned = &with_g("if (a) return 3; return g(a);");
+    let recursive = &with_g("if (a == 0) return 1; if (a < 0) return g(a); return 0 && f(a - 1);");
+    let with_h = |body: &str| {
+        format!(
+            "int v; function automatic int h(); {body} endfunction\n  \
+             function automatic int f(input int a = h()); return a; endfunction"
+        )
+    };
+    let computed_index = &with_h("return K[v];");
+    let unreached_index = &with_h("if (1) return 1; return K[v];");
     // What a reference printed, `Err` where it refused the program, against
     // what `docs/elaboration-coverage.md` records for it.
     let as_recorded =
@@ -13749,6 +13758,17 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
             (Err(error), None) => error.contains(refusal),
             _ => false,
         };
+    // What Icarus Verilog says of a default a constant expression reads, and
+    // of a name the body of a constant function reads.
+    let in_expression = "is not allowed in a constant expression";
+    let in_function = "is not allowed in a constant function";
+    let icarus_refusal = |functions: &str| {
+        if functions.contains("K[v]") {
+            in_function
+        } else {
+            in_expression
+        }
+    };
     // What each of Icarus Verilog and Verilator prints, `None` where it
     // refuses the program. Elaboration refuses where Icarus Verilog does.
     let programs = [
@@ -13763,6 +13783,9 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
         (indexed, "0 && f(1)", None, Some("q=0")),
         (skipped, "f(1)", None, Some("q=0")),
         (skipped, "0 && f(1)", None, Some("q=0")),
+        (recursive, "0 && f(-1)", None, Some("q=0")),
+        (computed_index, "f(9)", None, None),
+        (computed_index, "0 && f(9)", None, Some("q=0")),
         (module_variable, "0 && f(4, 9)", None, Some("q=0")),
         (module_variable, "0 && f(4)", None, None),
         (argument, "0 && f(4, 9)", None, Some("q=0")),
@@ -13798,7 +13821,7 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
                 "iverilog" => (
                     run_iverilog(&path, work.path(), index),
                     *icarus,
-                    "is not allowed in a constant expression",
+                    icarus_refusal(functions),
                 ),
                 _ => (
                     run_verilator(&path, work.path(), index),
@@ -13825,9 +13848,14 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
         (argument, "$bits(f(4, 9))", "q=32"),
         (returned, "f(1)", "q=3"),
         (returned, "0 && f(1)", "q=0"),
+        (recursive, "f(1)", "q=0"),
+        (recursive, "0 && f(1)", "q=0"),
+        (unreached_index, "f(9)", "q=9"),
+        (unreached_index, "0 && f(9)", "q=0"),
     ] {
         let source = format!(
-            "module top;\n  {functions}\n  localparam int P = 0;\n  localparam int Q = {call};\n  \
+            "module top;\n  localparam int K = 4;\n  {functions}\n  localparam int P = 0;\n  \
+             localparam int Q = {call};\n  \
              initial $display(\"q=%0d\", Q);\nendmodule\n"
         );
         let parsed = Language::SystemVerilog.parse(&source);
@@ -13845,7 +13873,7 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
                 "iverilog" => (
                     run_iverilog(&path, work.path(), index),
                     None,
-                    "is not allowed in a constant expression",
+                    icarus_refusal(functions),
                 ),
                 _ => (
                     run_verilator(&path, work.path(), index),
@@ -13860,6 +13888,45 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
             );
         }
         index += 1;
+    }
+    // A function declared `void` gives a default no value, in a branch of a
+    // conditional and in a cast, whether or not the call is read.
+    for value in ["1 ? h() : 0", "int'(h())"] {
+        for call in ["f(9)", "0 && f(9)"] {
+            let source = format!(
+                "module top;\n  function automatic void h(); endfunction\n  \
+                 function automatic int f(input int a = {value}); return a; endfunction\n  \
+                 localparam int Q = {call};\n  initial $display(\"q=%0d\", Q);\nendmodule\n"
+            );
+            let parsed = Language::SystemVerilog.parse(&source);
+            assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+            let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+            assert!(
+                found.has_errors() && found.render().contains("void"),
+                "{value}, {call}: {}",
+                found.render()
+            );
+
+            fs::write(&path, source).expect("the source");
+            for (simulator, _, version) in &references {
+                let (outcome, refusal) = match *simulator {
+                    "iverilog" => (
+                        run_iverilog(&path, work.path(), index),
+                        "void function `h` can not be called in an expression",
+                    ),
+                    _ => (
+                        run_verilator(&path, work.path(), index),
+                        "Cannot call a task/void-function as a function: 'h'",
+                    ),
+                };
+                assert!(
+                    as_recorded(&outcome, None, refusal),
+                    "{simulator} {version} reads `{call}` with the default `{value}` otherwise \
+                     than docs/elaboration-coverage.md records; make the record again: {outcome:?}"
+                );
+            }
+            index += 1;
+        }
     }
     // Where the call runs, neither reference reads a default the call does
     // not use, and neither does elaboration.

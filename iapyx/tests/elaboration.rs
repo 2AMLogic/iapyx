@@ -30693,6 +30693,135 @@ fn a_call_in_a_constant_function_body_checks_defaults_where_the_body_reaches_it(
     }
 }
 
+/// What the functions of a skipped call read is checked as a call that runs
+/// checks it (§13.4.3): a variable of the module in the index of a select
+/// is an error where the body computes the index, a function declared
+/// `void` gives no value to a branch of a conditional or to a cast
+/// (§13.4.1), and a recursion is followed with the arguments of each call.
+#[test]
+fn a_skipped_call_checks_what_its_functions_read_as_a_direct_call_does() {
+    let read = |declarations: &str, prefix: &str, call: &str| {
+        systemverilog(&format!(
+            "module top;\nint v; localparam int K = 5; localparam int L[2] = '{{1, 2}};\n\
+             {declarations}\nlocalparam int Q = {prefix}{call};\nendmodule\n"
+        ))
+    };
+    let helper = |body: &str| {
+        format!(
+            "function automatic int h(); {body} endfunction\n\
+             function automatic int f(input int a = h()); return a; endfunction"
+        )
+    };
+    let body = |statements: &str| {
+        format!("function automatic int f(input int a); {statements} endfunction")
+    };
+    let default = |value: &str| {
+        format!(
+            "function automatic void h(); endfunction\n\
+             function automatic int f(input int a = {value}); return a; endfunction"
+        )
+    };
+    // `f` reaches the default of `g`, which names `v`, for some arguments.
+    let recursive = |statements: &str| {
+        format!(
+            "function automatic int g(input int x = v); return x; endfunction\n\
+             function automatic int f(input int n); {statements} endfunction"
+        )
+    };
+    let ends = &recursive("if (n == 0) return 1; if (n < 0) return g(n); return 0 && f(n - 1);");
+    let twice = &recursive(
+        "if (n == 0) return 1; if (n < 0) return g(n); return 0 && (f(n - 1) + f(n - 1));",
+    );
+    let repeats = &recursive("if (n < 0) return g(n); return 0 && f(n);");
+    let endless = &recursive("if (n < 0) return g(n); return 0 && f(n + 1);");
+    let spreads = &recursive("if (n < 0) return g(n); return 0 && (f(2 * n) + f(2 * n + 1));");
+    let prefixes = [
+        ("", None),
+        ("0 && ", Some(0)),
+        ("1 || ", Some(1)),
+        ("0 -> ", Some(1)),
+    ];
+    for (prefix, skipped_value) in prefixes {
+        for (declarations, call, position) in [
+            (&helper("return K[v];"), "f(9)", "3:38"),
+            (&helper("return K[v +: 2];"), "f(9)", "3:38"),
+            (&helper("return L[v];"), "f(9)", "3:38"),
+            (&helper("int r; r[v] = 1; return r;"), "f(9)", "3:38"),
+            (&helper("if (!K) return 1; return K[v];"), "f(9)", "3:56"),
+            (&body("return a[v];"), "f(9)", "3:49"),
+            (&body("if (a[v]) return 1; return 2;"), "f(9)", "3:46"),
+            (ends, "f(-1)", "3:40"),
+            (endless, "f(1)", "3:40"),
+            (spreads, "f(1)", "3:40"),
+        ] {
+            let found = read(declarations, prefix, call);
+            // A direct call also reports that the default gives no value.
+            assert_eq!(
+                problems(&found, Severity::Error).first(),
+                Some(&format!(
+                    "top.sv:{position}: `v` is a variable: a constant expression may only read \
+                     parameters, localparams, specparams, genvars and the members of enums"
+                )),
+                "{prefix}{call}, {declarations}"
+            );
+        }
+        for (value, diagnostic) in [
+            (
+                "1 ? h() : 0",
+                "4:40: the branches of `?:` are `void` and `logic signed [31:0]`",
+            ),
+            (
+                "0 ? h() : 0",
+                "4:40: the branches of `?:` are `void` and `logic signed [31:0]`",
+            ),
+            (
+                "int'(h())",
+                "4:45: the operand of a cast to `int` shall be an integral value, a real or a \
+                 string, and this is a void",
+            ),
+            (
+                "8'(h())",
+                "4:43: the operand of a cast to `logic [7:0]` shall be an integral value, a real \
+                 or a string, and this is a void",
+            ),
+        ] {
+            let found = read(&default(value), prefix, "f(9)");
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!("top.sv:{diagnostic}")],
+                "{prefix}f(9), {value}"
+            );
+        }
+        for (declarations, call, direct_value) in [
+            // An index that reads a local, one the body does not reach, and
+            // one read for its type alone.
+            (&helper("int i; i = 0; return K[i];"), "f(9)", 9),
+            (&helper("if (K) return 1; return K[v];"), "f(9)", 9),
+            (&helper("if (!K) return K[v]; return 1;"), "f(9)", 9),
+            (&helper("return K ? 1 : K[v];"), "f(9)", 9),
+            (&helper("return K[K ? 0 : v];"), "f(9)", 9),
+            (&helper("return $bits(K[v]);"), "f(9)", 9),
+            (&body("if (a) return 3; return a[v];"), "f(9)", 3),
+            (ends, "f(1)", 0),
+            (ends, "f(20)", 0),
+            (twice, "f(20)", 0),
+            (repeats, "f(1)", 0),
+        ] {
+            let found = read(declarations, prefix, call);
+            assert!(
+                found.diagnostics.is_empty(),
+                "{prefix}{call}, {declarations}: {}",
+                found.render()
+            );
+            assert_eq!(
+                top_parameter(&found, "Q"),
+                Some(int_const(skipped_value.unwrap_or(direct_value))),
+                "{prefix}{call}, {declarations}"
+            );
+        }
+    }
+}
+
 /// A call in an initializer reads the default and the return type of its
 /// function where the function was declared (IEEE 1800-2017 §13.4.1,
 /// §13.5.3): one a generate block declares names a parameter of the block

@@ -366,12 +366,49 @@ pub(super) struct SkippedCallProbe {
     functions: RefCell<Vec<(ast::FunctionDecl, Vec<Binding>)>>,
     statements: RefCell<HashSet<TextRange>>,
     returned: Cell<bool>,
-    /// The functions of this probe and of the probes it runs inside. A
-    /// skipped operand that a probe reaches starts no second probe of one.
-    probed: Vec<ast::FunctionDecl>,
+    /// The calls that this probe, the probes it runs inside and those they
+    /// ran have followed, with what each found.
+    probed: Rc<RefCell<Vec<ProbedCall>>>,
+    /// How many probes this one runs inside.
+    depth: usize,
     /// A reached array query rejected its dimension during the probe.
     pub(super) invalid_dimension: Cell<bool>,
 }
+
+/// A call a probe followed: the function and the values of its arguments.
+struct ProbedCall {
+    function: ast::FunctionDecl,
+    arguments: Vec<Binding>,
+    found: Probed,
+}
+
+/// What a probe of a skipped call found.
+#[derive(Clone)]
+enum Probed {
+    /// The call ran to its end, and each read it reached is legal. A call
+    /// met again while it is still followed has this too: what it reaches
+    /// is what the probe in progress checks.
+    Checked,
+    /// The call reached an invalid read of a value.
+    Invalid(Diagnostics),
+    /// The call returned a value the probe could not read, and never
+    /// reached these statements.
+    Returned(Vec<SyntaxNode>),
+    /// The probe stopped at a limit or at another error. Every statement
+    /// is held to the static checks.
+    Unknown,
+}
+
+/// How deep a skipped operand of a call that a probe follows may lead to
+/// another. It ends a recursion that never does. A level takes more stack
+/// than a call that runs, so this is less than
+/// [`Options::max_call_depth`](crate::typing::Options::max_call_depth).
+const MAX_PROBE_DEPTH: usize = 32;
+
+/// How many calls the probes inside one skipped call may follow. It ends a
+/// recursion that calls itself more than once at each level, with other
+/// arguments each time.
+const MAX_PROBED_CALLS: usize = 1024;
 
 /// Reports and fails.
 fn fail(evaluator: &mut Evaluator<'_>, range: TextRange, message: impl Into<String>) -> Ran {
@@ -486,18 +523,17 @@ impl<'a> Evaluator<'a> {
                 return Ok(false);
             }
         }
-        let mut invalid_default = false;
+        // This walk adds the defaults of the calls and the indexes the
+        // bodies compute. Both matter only where a body reaches them.
         let bodies = validate::skipped_operand(
             node,
             self.scope,
             &reads.borrow(),
             Some(&mut |function, scope| {
-                let checked = self.check_skipped_defaults(function, scope, active_defaults);
-                invalid_default |= checked.is_err();
-                checked
+                self.check_skipped_defaults(function, scope, active_defaults)
             }),
         );
-        if invalid_default {
+        if bodies.is_err() {
             reads.borrow_mut().probe_reachability();
         }
         let bodies = bodies?;
@@ -977,29 +1013,66 @@ impl<'a> Evaluator<'a> {
         {
             return;
         }
-        let mut probed = self
+        let (probed, depth) = self
             .skipped_call_probe
-            .map(|outer| outer.probed.clone())
+            .map(|outer| (Rc::clone(&outer.probed), outer.depth + 1))
             .unwrap_or_default();
-        if probed.contains(function) {
-            return;
+        let known = probed
+            .borrow()
+            .iter()
+            .find(|call| call.function == *function && call.arguments.iter().eq(variables.values()))
+            .map(|call| call.found.clone());
+        let found = known.unwrap_or_else(|| {
+            let index = probed.borrow().len();
+            if index >= MAX_PROBED_CALLS || depth >= MAX_PROBE_DEPTH {
+                return Probed::Unknown;
+            }
+            probed.borrow_mut().push(ProbedCall {
+                function: function.clone(),
+                arguments: variables.values().cloned().collect(),
+                found: Probed::Checked,
+            });
+            let probe = SkippedCallProbe {
+                probed: Rc::clone(&probed),
+                depth,
+                ..SkippedCallProbe::default()
+            };
+            let found = self.probe_call(&probe, call, function, variables, return_type);
+            probed.borrow_mut()[index].found = found.clone();
+            found
+        });
+        let mut reads = reads.borrow_mut();
+        let site = reads.site();
+        match found {
+            Probed::Checked => site.checked_body_reads = true,
+            Probed::Invalid(diagnostics) => site.probe_diagnostics = Some(diagnostics),
+            Probed::Returned(unreached) => site.untaken_arms.extend(unreached),
+            Probed::Unknown => {}
         }
-        probed.push(function.clone());
-        let probe = SkippedCallProbe {
-            probed,
-            ..SkippedCallProbe::default()
-        };
+    }
+
+    /// Run a skipped call in a private frame. A probe inside another shares
+    /// its allowance of statements and of nested calls.
+    fn probe_call(
+        &self,
+        probe: &SkippedCallProbe,
+        call: &SyntaxNode,
+        function: &ast::FunctionDecl,
+        variables: BTreeMap<String, Binding>,
+        return_type: &DataType,
+    ) -> Probed {
         let mut diagnostics = Diagnostics::new();
         let mut evaluator = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
-        evaluator.skipped_call_probe = Some(&probe);
+        evaluator.skipped_call_probe = Some(probe);
+        if self.skipped_call_probe.is_some() {
+            evaluator.spendings = Rc::clone(&self.spendings);
+        }
         let result = evaluator.call_constant_body(
             call.text_range(),
             function,
             variables,
             return_type.clone(),
         );
-        let mut reads = reads.borrow_mut();
-        let site = reads.site();
         // Keep value-read errors from the bound call, including those from
         // recursive helpers without their own declaration-walk frame. The
         // caller's reachability check decides whether this call is taken.
@@ -1008,17 +1081,19 @@ impl<'a> Evaluator<'a> {
         if diagnostics.has_errors()
             && (!diagnostics.failed_constant_probe() || probe.invalid_dimension.get())
         {
-            site.probe_diagnostics = Some(diagnostics);
+            Probed::Invalid(diagnostics)
         } else if result.value.is_some() && diagnostics.is_empty() {
-            site.checked_body_reads = true;
+            Probed::Checked
         } else if probe.returned.get() {
             // Even when a reached return's value cannot be read, control
             // reaches no subsequent statement in this invocation.
             let statements = probe.statements.borrow();
-            site.untaken_arms
-                .extend(function.syntax().descendants().filter(|node| {
-                    node.kind() == SyntaxKind::STMT && !statements.contains(&node.text_range())
-                }));
+            let unreached = function.syntax().descendants().filter(|node| {
+                node.kind() == SyntaxKind::STMT && !statements.contains(&node.text_range())
+            });
+            Probed::Returned(unreached.collect())
+        } else {
+            Probed::Unknown
         }
     }
 
