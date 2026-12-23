@@ -1166,12 +1166,17 @@ impl Evaluator<'_> {
                     self.unsupported(node.text_range(), "a name in another scope")
                 }
             } else {
+                // The body of a constant function refuses a name that is no
+                // value to read, as a genvar outside its loop, as what it is.
+                let name = names.first().copied().unwrap_or_default();
+                let non_value = self
+                    .scope
+                    .is_constant_function()
+                    .then(|| self.scope.non_value_error(name))
+                    .flatten();
                 self.error(
                     node.text_range(),
-                    format!(
-                        "`{}` is not a name this scope knows",
-                        names.first().copied().unwrap_or_default()
-                    ),
+                    non_value.unwrap_or_else(|| format!("`{name}` is not a name this scope knows")),
                 )
             };
         };
