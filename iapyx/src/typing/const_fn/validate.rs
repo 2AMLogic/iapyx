@@ -584,9 +584,9 @@ fn walk(
         match node.kind() {
             MIN_TYP_MAX => {
                 let values = crate::typing::expr::operands(&node);
-                let typical = values.get(1).or_else(|| values.first());
+                let selected = scope.delay_corner().select(&values);
                 for child in node.children() {
-                    if matches!(typical, Some(SyntaxElement::Node(value)) if value == &child) {
+                    if matches!(selected, Some(SyntaxElement::Node(value)) if value == &child) {
                         pending.push(Visit::Node(child, access));
                     } else if access != Access::EvaluatedConstant {
                         // The evaluator has already checked the types of

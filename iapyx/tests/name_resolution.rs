@@ -12310,6 +12310,57 @@ fn a_wildcard_port_connection_binds_each_port_to_the_same_name_in_scope() {
     clean(&design);
 }
 
+/// A `.*` connection is an implicit `.name` connection for every port the
+/// instantiation does not name, with one exception (IEEE 1800 §23.3.2.4):
+/// where the name does not exist in the instantiating scope, an input with
+/// a default takes the default and nothing is reported. Without the default
+/// the name is reported, and an explicit `.name` reports it with the default.
+#[test]
+fn a_wildcard_leaves_a_defaulted_input_to_its_default_where_the_scope_has_no_name() {
+    let child = "module child(input logic x, input logic y = 1'b0); endmodule ";
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.*); endmodule"
+    ));
+    clean(&design);
+    let bound = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == ".*")
+        .filter(|reference| matches!(reference.target, Some(Target::Symbol(_))))
+        .count();
+    assert_eq!(bound, 1, "{}", design.render());
+    let x = design.symbols_of(body(&design, "top"))["x"];
+    assert!(design.references().iter().any(|reference| {
+        reference.node.text() == ".*" && reference.target == Some(Target::Symbol(x))
+    }));
+    let design = resolve(&format!(
+        "{child}module top; logic x, y; child u(.*); endmodule"
+    ));
+    clean(&design);
+    let design = resolve(
+        "module child(input logic x, input logic y); endmodule module top; logic x; child u(.*); endmodule",
+    );
+    one_error(&design, &["`.*` finds no `y` in scope"]);
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.x, .y); endmodule"
+    ));
+    one_error(&design, &["`y` is not declared"]);
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.*); logic y; endmodule"
+    ));
+    one_error(&design, &["`y` is used before its declaration"]);
+    // A non-ANSI port declaration takes no initializer (A.2.1.2), so one
+    // written in the body is no default and the missing name is reported,
+    // with a data type on the declaration and without one.
+    for declaration in ["input logic y = 1'b0", "input y = 1'b0"] {
+        let design = resolve(&format!(
+            "module child(x, y); input logic x; {declaration}; endmodule \
+             module top; logic x; child u(.*); endmodule"
+        ));
+        one_error(&design, &["`.*` finds no `y` in scope"]);
+    }
+}
+
 #[test]
 fn a_named_port_connection_the_element_does_not_declare_is_reported() {
     let design = resolve(
@@ -19155,6 +19206,188 @@ fn a_base_named_by_a_class_header_type_parameter_depends_on_the_specialization()
 }
 
 #[test]
+fn a_base_named_by_a_class_header_type_parameter_is_reported_where_given_no_class() {
+    use array_base::PARAMETER_FORMS;
+
+    // The base a header type parameter names is read in each specialization
+    // the design uses (§8.25). One that gives the parameter a type that is
+    // no class, an array of class handles (§6.18, §7.4) or a built-in type,
+    // is reported at the name of the parameter in the clause: the clause
+    // takes a class type (§8.13, §8.26.2, A.1.2). It gives the class no base
+    // there, so a member of the class of an element is not read. A use
+    // that gives a class is not reported, and what two uses give alike is
+    // said once. Verilator 5.054 refuses the same programs at the argument
+    // that gives the type.
+    for form in &PARAMETER_FORMS {
+        let program = form.no_class();
+        assert_eq!(
+            rendered(&resolve(&program)),
+            form.reported("t.sv", &program),
+            "{}: {program}",
+            form.name
+        );
+        let program = form.a_class();
+        assert_eq!(
+            rendered(&resolve(&program)),
+            form.scalar_reported("t.sv", &program),
+            "{}: {program}",
+            form.name
+        );
+    }
+}
+
+#[test]
+fn a_header_type_parameter_given_an_interface_class_cannot_be_extended() {
+    for case in array_base::interface_base_cases() {
+        assert_eq!(
+            rendered(&resolve(&case.interface)),
+            [format!("t.sv:{}: error: `T` is given interface class `IC`, which a class or virtual class cannot extend (§8.26.2)", case.at)],
+            "{}: {}", case.name, case.interface
+        );
+        clean(&resolve(&case.ordinary));
+    }
+
+    for declaration in ["interface class", "class"] {
+        clean(&resolve(&format!(
+            "{declaration} IC; endclass\nclass D #(type T = IC) extends T; endclass\nmodule top; endmodule\n"
+        )));
+    }
+}
+
+#[test]
+fn a_base_named_by_a_class_header_type_parameter_is_read_where_the_specialization_is_used() {
+    let given =
+        |what: &str| format!("`T` is given {what}, which is not a class and cannot be extended");
+    let array = given("an array type");
+    let base = |typedefs: &str, default: &str, uses: &str| {
+        format!(
+            "class K; int k; endclass\n\
+             {typedefs}\
+             class D #(type T = {default}) extends T; endclass\n\
+             {uses}"
+        )
+    };
+    // A generic class no specialization of which is used is not read, as a
+    // member read in it is not.
+    clean(&resolve(&base(
+        "typedef K Via[2];\n",
+        "Via",
+        "module top; endmodule\n",
+    )));
+    // Each kind of array, and more than one dimension.
+    for dimension in ["[$]", "[]", "[int]", "[2][3]"] {
+        error_at(
+            &base(
+                &format!("typedef K Via{dimension};\n"),
+                "Via",
+                "module top; D d = new; endmodule\n",
+            ),
+            3,
+            "T;",
+            &[&array],
+        );
+    }
+    // Another type that is no class: a packed vector, an aggregate written
+    // in place, and a typedef of a built-in type, of a struct and of an enum.
+    for (typedefs, default, what) in [
+        ("", "bit [3:0]", "an array type"),
+        ("", "struct { int q; }", "`struct { int q; }`"),
+        ("typedef int TI;\n", "TI", "`TI`"),
+        ("typedef struct { int q; } S;\n", "S", "`S`"),
+        ("typedef enum { A, B } E;\n", "E", "`E`"),
+    ] {
+        error_at(
+            &base(typedefs, default, "module top; D d = new; endmodule\n"),
+            2 + typedefs.lines().count(),
+            "T;",
+            &[&given(what)],
+        );
+    }
+    // What two uses give, each is said.
+    let said = rendered(&resolve(&base(
+        "typedef K Via[2];\n",
+        "int",
+        "module top; D a = new; D #(Via) b = new; endmodule\n",
+    )));
+    assert_eq!(said.len(), 2, "{said:?}");
+    for expected in [given("`int`"), array.clone()] {
+        let expected = format!("t.sv:3:33: error: {expected}");
+        assert!(said.contains(&expected), "{said:?} lacks {expected:?}");
+    }
+    // The specialization is read where the class is used: through another
+    // generic class that forwards its own parameter, by the clause of a
+    // derived class, through a package, through a typedef, as a type
+    // argument and in a module instantiated more than once.
+    let forwarded = format!(
+        "{}\
+         class E #(type U = K) extends D #(U); endclass\n",
+        base("typedef K Via[2];\n", "K", "")
+    );
+    error_at(
+        &format!("{forwarded}module top; E #(Via) e = new; endmodule\n"),
+        3,
+        "T;",
+        &[&array],
+    );
+    for uses in [
+        "module top; E e = new; endmodule\n",
+        "module top; E #(K) e = new; endmodule\n",
+        "module top; endmodule\n",
+    ] {
+        clean(&resolve(&format!("{forwarded}{uses}")));
+    }
+    error_at(
+        &format!(
+            "{}class F extends D #(Via); endclass\nmodule top; endmodule\n",
+            base("typedef K Via[2];\n", "K", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
+    error_at(
+        "class K; int k; endclass\n\
+         package p; typedef K Via[2]; class D #(type T = Via) extends T; endclass; endpackage\n\
+         module top; p::D d = new; endmodule\n",
+        2,
+        "T;",
+        &[&array],
+    );
+    clean(&resolve(
+        "class K; int k; endclass\n\
+         package p; typedef K Via; class D #(type T = Via) extends T; endclass; endpackage\n\
+         module top; p::D d = new; endmodule\n",
+    ));
+    error_at(
+        &format!(
+            "{}typedef D TD;\nmodule top; TD d = new; endmodule\n",
+            base("typedef K Via[2];\n", "Via", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
+    error_at(
+        &format!(
+            "{}class Box #(type X); endclass\nmodule top; Box #(D #(Via)) b; endmodule\n",
+            base("typedef K Via[2];\n", "Via", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
+    error_at(
+        &format!(
+            "{}module m; D d = new; endmodule\nmodule top; m u1(); m u2(); endmodule\n",
+            base("typedef K Via[2];\n", "Via", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
+}
+
+#[test]
 fn a_value_parameter_in_the_class_header_cannot_name_a_base_class() {
     error_at(
         concat!(
@@ -24785,7 +25018,7 @@ fn a_virtual_interface_is_read_as_a_class_property_and_a_subprogram_argument() {
             "$display(arr[1].x, pick().y);",
             20,
             "pick().y",
-            "`pick()` returns `bus`, which has no member `y` (pick().y)",
+            "`y` is not declared in modport `m` of interface `bus`, the type of `pick()` names (pick().y)",
         ),
     ] {
         assert!(program.contains(read), "{read}");

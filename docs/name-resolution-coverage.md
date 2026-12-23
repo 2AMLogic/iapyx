@@ -471,7 +471,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - the first connection written in the other form is reported.
 - `.*` is written at most once in the connections of an instance (§23.3.2.4; Annex A, footnote 29): each one after the first is reported where it is written, and the first binds the ports.
 - The connections of an instantiation are matched to the ports of its header once, by `matched`, which name resolution shares with elaboration.
-- For each remaining named port, `.*` looks up its external name in the caller.
+- For each remaining named port, `.*` looks up its external name in the caller, where an input with a default keeps its default if the caller has no name of it (§23.3.2.4).
 - Named parameter overrides bind to the declared parameter.
 - A named override of a type parameter checks the type name and resolves its dimension expressions in the caller.
 - A non-ANSI header name backed by a variable with an ordinary named type requires a direction declaration.
@@ -482,9 +482,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A port left unconnected is not reported, and the compatibility of a connected expression with a data port is not checked;
 - the expression connected to an interface port is, by position as by name (the §25.3 rows).
 - A `.*` reference is recorded at the `.*` token.
-- Two probes differ between the references: a `.*` that finds no match for a defaulted input and a repeated named parameter override are accepted by Icarus Verilog 13.0 and rejected by Verilator 5.054.
-- The resolver rejects the first and accepts the second;
-- the standard's rules on them are not yet settled here.
+- One probe differs between the references: a repeated named parameter override is accepted by Icarus Verilog 13.0 and rejected by Verilator 5.054.
+- The resolver accepts it, and the standard's rule on it is not yet settled here.
+- A `.*` that finds no name of a defaulted input takes the default (§23.3.2.4): Icarus Verilog 13.0 accepts the program and Verilator 5.054 rejects the missing name.
+- The resolver follows the standard and reports nothing, where it reports a port with no default and a `.name` connection whose name is missing, the default written or not.
+- Only a declaration in the port list gives a default: an initializer on a non-ANSI port declaration in the body is not one (A.2.1.2), and the `.*` miss on that port is reported.
 - A third that differs, a repeated `.*`, is settled by the standard and recorded with the wildcard connection probes below.
 - A header name with no port declaration in the body is not a port.
 
@@ -501,6 +503,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **Tests**
 
 - `tests/name_resolution.rs::a_wildcard_port_connection_binds_each_port_to_the_same_name_in_scope`
+- `tests/name_resolution.rs::a_wildcard_leaves_a_defaulted_input_to_its_default_where_the_scope_has_no_name`
 - `tests/name_resolution.rs::a_named_port_connection_the_element_does_not_declare_is_reported`
 - `tests/name_resolution.rs::a_named_parameter_override_the_element_does_not_declare_is_reported`
 - `tests/name_resolution.rs::an_implicit_named_port_connection_reads_the_signal_in_the_instantiating_scope`
@@ -842,8 +845,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A virtual interface is a variable that represents an interface instance, declared `virtual [interface] bus [. m] name`: the declaration makes no instance of the interface, and the components of the interface are reached through it by name, a parameter included, as they are through an instance;
 - a name the interface does not declare is reported at the member, naming the interface.
 - It is read the same way in a module, in a package, in a class property, as an argument of a subprogram, as the result of a function, through a typedef (§6.18) and as an element of an array.
-- The modport its type selects is part of its type, so a member is reached through it as through an interface port that names the modport (§25.5): a net, a variable or a port the modport lists, a task or a function it imports or exports, a clocking block it names, an alias it declares, and any other member of the interface;
-- one outside it is reported at the member, naming the modport.
+- The modport its type selects is part of its type, so a member is reached through it as through an interface port that names the modport (§25.5): a net, a variable or a port the modport lists, a task or a function it imports or exports, a clocking block it names, an alias it declares, and any other member of the interface.
+- For both a variable and a function result of type `virtual bus.m`, reading a member that `bus` declares outside `m` reports the error at the member and names `m`.
 - A modport the interface does not declare is reported at the modport.
 - The name a virtual interface type writes shall be an interface's (A.2.2.1): a module, a program, a class, a typedef or a type parameter is reported at the name.
 - A virtual interface shall not be used as a port, as an interface item or as a member of a union, which is reported at the declaration;
@@ -1168,6 +1171,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - The base is bound before the types of the derived class are read, so a type the base declares is one the derived class declares with, and a typedef the base declares names a base class in its turn.
 - A typedef of a type that is no class is reported at the `extends` clause.
 - A typedef of an array of a class type names no class either (§6.18, §7.4): a fixed-size array, a queue, a dynamic array or an associative array of class handles, declared by the typedef the clause names or by a typedef on the way from it to the class, is reported at the `extends` or the `implements` clause, by the simple name of the typedef and through a class, a package or a specialization, and the clause gives the class no base (§8.13, §8.26.2, A.1.2).
+- A base named by a type parameter of the header of the class that writes the clause, `class D #(type T = Via) extends T;`, is read in each specialization of the class the design uses (§8.25, §8.13): one that gives the parameter a type that is no class is reported at the name of the parameter in the clause, an array of class handles, fixed-size, a queue, a dynamic array or an associative array (§6.18, §7.4), a built-in type and a typedef of one included;
+- the type is read where the class is used, as the default of the parameter or the assignment at a use, through a generic class that forwards its own parameter, by the clause of a derived class, through a package, as a type argument and in each instance of a module, and what two uses give is each said once;
+- If a used specialization gives `T` an interface class, even through a typedef, a package or a forwarded parameter, a class or virtual class that declares `extends T` is reported at `T` (§8.26.2).
+- A use that gives an ordinary class is accepted, and a class with no used specialization is not read.
 - Outside the class and the declarations of its methods outside it, the unadorned name of a parameterized class is not a prefix of `::`: `C#()::p` and `C#(3)::p` are (§8.25.1).
 - That holds wherever the name is written outside the class, by a first name, after a package, after `$unit` or after the class that declares it as a nested class, `Outer::Inner::q`;
 - a typedef of the class names its default specialization.
@@ -1236,8 +1243,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A base named by a class header type parameter (`extends T`) resolves to the parameter.
 - Member lookup and cycle detection do not follow that base through individual specializations.
 - A typedef of a type parameter (`extends B` for `typedef T B`) is still reported as no class.
-- An array given to a header type parameter that is the base, `class D #(type T = Via) extends T;` for `typedef K Via[2];`, is not reported at the clause, the base not being followed through the parameter;
-- Verilator 5.054 refuses it, `Attempting to extend using non-class`.
 - A parameter assignment written on a typedef base, `extends B#(D)`, is not read, as one written on a typedef in a declaration is not.
 - A cycle of base classes is reached only where the base is bound: a class of the compilation unit cannot extend a class declared after it, which is reported as used before its declaration, and a forward declaration `typedef class B;` that `class B` follows is reported as a declaration made twice, so a cycle written through a forward reference is not reached as one.
 - A method or a parameter and a type inherited from two interface classes an interface class extends, or a class implements, is not compared with the others (§8.26.6), and an interface class is not reported when it is implemented or extended before it is declared (§8.26.4).
@@ -1379,6 +1384,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::every_walk_of_the_base_classes_terminates_on_a_cycle`
 - `tests/name_resolution.rs::an_interface_class_checks_every_extends_target_for_cycles`
 - `tests/name_resolution.rs::a_base_named_by_a_class_header_type_parameter_depends_on_the_specialization`
+- `tests/name_resolution.rs::a_base_named_by_a_class_header_type_parameter_is_reported_where_given_no_class`
+- `tests/name_resolution.rs::a_header_type_parameter_given_an_interface_class_cannot_be_extended`
+- `tests/name_resolution.rs::a_base_named_by_a_class_header_type_parameter_is_read_where_the_specialization_is_used`
 - `tests/name_resolution.rs::a_value_parameter_in_the_class_header_cannot_name_a_base_class`
 - `tests/name_resolution.rs::a_diamond_of_specialized_interface_bases_is_legal`
 - `tests/name_resolution.rs::overlapping_interface_extends_cycles_are_reported_once`
@@ -3411,9 +3419,9 @@ virtual interface used as a port was an interface port.
 | Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
 |---|---|---|
 | `virtual bus vif;`, `virtual interface bus vif;` and `vif.x`, `vif.W`; a class property, a subprogram argument, an element of an array, a package variable and the result of a function; through a typedef without a modport; an instance the interface declares, `vo.sub.x` | The components of the interface are reached through the virtual interface, a parameter and a nested instance included. | Accept |
-| `vif.zz` | A name the interface does not declare is reported at the member, naming the interface. | Reject, `Member 'zz' not found in interface 'bus'` |
+| `vif.zz` and `f().zz` | A name the interface does not declare is reported at the member, naming the interface. | Reject, `Member 'zz' not found in interface 'bus'` |
 | `virtual bus.m vif;` and `vif.x`; a task and a function `m` imports, called; a clocking block `m` names | A member the modport reaches is read. | Accept |
-| `vif.y` for `y` outside `m`, by the same spellings as the first row | A member outside the modport is reported at the member, naming the modport. | Reject, `Member 'y' found in interface 'bus' but not in modport 'm' (IEEE 1800-2023 25.5)` |
+| `vif.y` and `f().y` for `y` outside `m`, also through a class property, a subprogram argument, an array element and a package variable | A member outside the modport is reported at the member, naming the modport. | Reject, `Member 'y' found in interface 'bus' but not in modport 'm' (IEEE 1800-2023 25.5)` |
 | `virtual bus.nobody vif;` | A modport the interface does not declare is reported at the modport. | Reject, `Modport not found under interface 'bus': 'nobody'` |
 | `module top(virtual bus vif);`, `module top(input virtual bus vif);` and `module top(virtual bus.m vif);` | A virtual interface shall not be used as a port, reported at the declaration. | Reject, `Unsupported: Cannot detect changes on expression of complex type 'virtual interface bus'` |
 | `leaf u(.p(vif))` for `leaf(bus p)` and `virtual bus vif;` | A virtual interface is a variable and is not connected to an interface port (§25.3). | Reject, `Illegal port connection 'p', interface port connected to a virtual interface (IEEE 1800-2023 23.3.3.4)` |
@@ -3950,4 +3958,13 @@ holds the resolver and both references to these verdicts.
   array typedef scope probes are checked against both, Icarus Verilog 13.0
   stopping at syntax on each,
   `a_typedef_of_an_array_of_a_class_before_the_scope_operator_follows_the_standard`;
-  the other rules rest on the standard and on the probes.
+  a type that is no class given to a header type parameter that is the base
+  is checked against Verilator alone, Icarus Verilog 13.0 stopping at syntax
+  on each row, `a_base_that_is_a_header_type_parameter_given_no_class_matches_the_references`.
+  For an interface class given to the parameter,
+  `a_header_type_parameter_given_an_interface_class_matches_the_references`
+  checks Verilator 5.054's diagnostic at `extends T` and its acceptance of
+  the ordinary-class controls. For a package-qualified default, Verilator
+  reports a lookup error for both bases. Icarus Verilog 13.0 stops at
+  syntax for every pair.
+  The other rules rest on the standard and on the probes.

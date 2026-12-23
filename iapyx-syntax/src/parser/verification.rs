@@ -548,7 +548,7 @@ impl<'s> Parser<'s> {
             self.error(format!("expected a production, found {}", self.found()));
         }
         self.production += 1;
-        while !self.at_any(&[KW_endsequence, EOF]) {
+        while !self.at_any(&[KW_endsequence, EOF]) && !self.at_end_of_description() {
             let before = self.raw();
             self.begin_item();
             self.production_decl();
@@ -602,17 +602,7 @@ impl<'s> Parser<'s> {
         }
         if self.at(LBRACE) {
             self.bump();
-            while !self.at_any(&[RBRACE, EOF]) {
-                let before = self.raw();
-                self.begin_item();
-                self.statement();
-                self.recover_stmts();
-                if self.raw() == before {
-                    let error = self.start(ERROR);
-                    self.bump();
-                    self.complete(error);
-                }
-            }
+            self.block_statements(&[RBRACE]);
             self.expect(RBRACE);
         }
         // Productions may follow the block: `{ ... } fourth ;`.
@@ -1878,17 +1868,7 @@ impl<'s> Parser<'s> {
         self.bump(); // clocking
         self.name();
         self.expect(SEMI);
-        while !self.at_any(&[KW_endclocking, EOF]) && !self.at_end_of_description() {
-            let before = self.raw();
-            self.begin_item();
-            self.statement();
-            self.recover_stmts();
-            if self.raw() == before {
-                let error = self.start(ERROR);
-                self.bump();
-                self.complete(error);
-            }
-        }
+        self.block_statements(&[KW_endclocking]);
         self.expect(KW_endclocking);
         self.complete(mark);
     }

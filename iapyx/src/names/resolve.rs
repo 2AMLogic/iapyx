@@ -16,7 +16,9 @@ use std::rc::Rc;
 
 mod specialization;
 use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
-pub(super) use specialization::{DependentMember, DependentNew, DependentScope, ScopedMember};
+pub(super) use specialization::{
+    DependentBase, DependentMember, DependentNew, DependentScope, ScopedMember,
+};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode, SyntaxNodeChildren};
@@ -6641,6 +6643,16 @@ impl Builder {
                             parsed.text()
                         ),
                     );
+                } else if let Some(parameter) = parameter {
+                    let held = DependentBase {
+                        element,
+                        parameter,
+                        file,
+                        range,
+                    };
+                    if !self.dependent_bases.contains(&held) {
+                        self.dependent_bases.push(held);
+                    }
                 }
                 return None;
             }
@@ -8334,7 +8346,11 @@ impl Builder {
             Ok(cursor) => return Some(cursor),
             Err(members) => members,
         };
-        let message = if let Some(enumeration) =
+        let message = if let Some(message) =
+            self.virtual_interface_problem(&ty, selects.indices, name, &called, text)
+        {
+            message
+        } else if let Some(enumeration) =
             members.filter(|&members| self.scopes[members].kind == ScopeKind::Enum)
         {
             let guidance =
@@ -9570,9 +9586,10 @@ impl Builder {
     /// parameter the element does not declare is an error, positional and
     /// named port connections are not mixed in one instantiation, `.*`
     /// binds each port the instantiation does not name to the same name in
-    /// the instantiating scope and is written at most once in the
-    /// connections of an instance (§23.3.2.4; Annex A, footnote 29), the
-    /// first binding the ports, and an ordered connection reaches the port
+    /// the instantiating scope, where an input with a default keeps it
+    /// (§23.3.2.4), and is written at most once in the connections of an
+    /// instance (§23.3.2.4; Annex A, footnote 29), the first binding the
+    /// ports, and an ordered connection reaches the port
     /// at its position in the header (§23.3.2.1), while one past the last
     /// position is an error. What is connected to an interface port is
     /// checked, by name and by position; the compatibility of the other
@@ -9698,6 +9715,9 @@ impl Builder {
                 let selected = matches.by_port[position] == Some(wildcard.index);
                 let wildcard = matches.connections[wildcard.index].connection.syntax();
                 let used = self.used(file, wildcard);
+                // A defaulted input takes its default where the scope has
+                // no name of the port, and nothing is reported (§23.3.2.4).
+                let defaulted = self.defaulted_ports.contains(&symbol);
                 let target = match self.lookup(scope, &port, used) {
                     Ok(symbol) => Some(symbol),
                     Err(Miss::DeclaredLater(symbol)) => {
@@ -9708,7 +9728,7 @@ impl Builder {
                         None
                     }
                     Err(_) => {
-                        if !generic {
+                        if !generic && !defaulted {
                             self.error(
                                 file,
                                 wildcard.text_range(),
@@ -16090,18 +16110,9 @@ impl Builder {
             Err(members) => members,
         };
         let name = &segment.text;
-        // A virtual interface gives the components of its interface that
-        // the modport its type selects reaches (§25.9, §25.5): one it does
-        // not declare and one the modport does not reach are named so. A
-        // range of an array of them is a subarray, which has no member.
-        let interface_message = if selects.indices < ty.unpacked_rank {
-            None
-        } else {
-            ty.virtual_interface.as_ref().map(|virtual_interface| {
-                self.virtual_interface_problem(virtual_interface, name, &owner, text)
-            })
-        };
-        let message = if let Some(message) = interface_message {
+        let message = if let Some(message) =
+            self.virtual_interface_problem(&ty, selects.indices, name, &owner, text)
+        {
             message
         } else if let Some(enumeration) =
             members.filter(|&id| self.scopes[id].kind == ScopeKind::Enum)
@@ -16119,19 +16130,24 @@ impl Builder {
         None
     }
 
-    /// Why `name` is not read through the virtual interface `owner` is
-    /// (IEEE 1800 §25.9, §25.5): the interface does not declare it, or the
-    /// modport its type selects does not reach it.
+    /// A failed member lookup on a virtual interface names the interface or
+    /// the modport that excludes the member (IEEE 1800 §25.9, §25.5).
+    /// A whole array or subarray has its own members.
     fn virtual_interface_problem(
         &self,
-        virtual_interface: &VirtualInterface,
+        ty: &ValueMembers,
+        receiver_indices: usize,
         name: &str,
         owner: &str,
         text: &str,
-    ) -> String {
+    ) -> Option<String> {
+        if receiver_indices < ty.unpacked_rank {
+            return None;
+        }
+        let virtual_interface = ty.virtual_interface.as_ref()?;
         let interface = &self.elements[virtual_interface.interface];
         let declared = self.scopes[interface.scope].symbols.contains_key(name);
-        match (&virtual_interface.modport, declared) {
+        Some(match (&virtual_interface.modport, declared) {
             (Some(modport), true) => format!(
                 "`{name}` is not declared in modport `{modport}` of interface `{}`, the type of `{owner}` names ({text})",
                 interface.name
@@ -16140,7 +16156,7 @@ impl Builder {
                 "`{name}` is not declared in interface `{}`, of which `{owner}` is a virtual interface ({text})",
                 interface.name
             ),
-        }
+        })
     }
 
     /// A member read after a range select of the bits of its receiver (IEEE

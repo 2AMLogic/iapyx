@@ -2068,6 +2068,80 @@ fn a_function_or_task_statement_stopped_at_the_token_it_reported_is_reported_onc
 }
 
 #[test]
+fn a_statement_list_without_its_closer_ends_at_the_next_description() {
+    // Each row is a list of statements in a module, or the productions
+    // around one: the text before what closes it, the closer, and the
+    // text after. Without the closer the list ends where the next
+    // description starts, so the number of errors does not depend on how
+    // much follows the mistake.
+    let cases: [(&str, &str, &str); 7] = [
+        ("initial begin y = 1;", "end", ""),
+        ("function int f(input int n); f = n;", "endfunction", ""),
+        ("task t(input int n); y = n;", "endtask", ""),
+        (
+            "initial randsequence (main) main : { y = 1;",
+            "}",
+            "; endsequence",
+        ),
+        (
+            "initial randsequence (main) main : { y = 1;",
+            "}; endsequence",
+            "",
+        ),
+        (
+            "initial randsequence (main) main : { y = 1; };",
+            "endsequence",
+            "",
+        ),
+        ("initial clocking cb; y = 1;", "endclocking", ""),
+    ];
+    for (before, closer, after) in cases {
+        let source = |closer: &str, following: usize| {
+            let mut source =
+                format!("module a;\n  int y;\n  {before}\n  {closer}{after}\nendmodule\n");
+            for index in 1..=following {
+                source.push_str(&format!(
+                    "module m{index};\n  int y;\n  initial y = 1;\nendmodule\n"
+                ));
+            }
+            source
+        };
+        // The closer is all the source lacks.
+        let whole = iapyx_syntax::parse_systemverilog(&source(closer, 1));
+        assert!(whole.is_ok(), "{}", whole.render("t.sv"));
+        let [one, ten] = [1, 10].map(|following| {
+            let source = source("", following);
+            let parse = iapyx_syntax::parse_systemverilog(&source);
+            assert_eq!(parse.syntax().text(), source);
+            parse
+        });
+        assert!(!one.is_ok(), "no `{closer}` after `{before}`");
+        assert_eq!(
+            one.diagnostics().len(),
+            ten.diagnostics().len(),
+            "no `{closer}` after `{before}`\n{}\n{}",
+            one.render("one.sv"),
+            ten.render("ten.sv")
+        );
+        // Recovery reads the header of the module after the mistake; each
+        // later one is a description of its own.
+        let modules: Vec<_> = ten
+            .syntax()
+            .children()
+            .filter_map(ast::ModuleDecl::cast)
+            .filter(|module| closes_with(module.syntax(), KW_endmodule))
+            .filter_map(|module| module.name().map(str::to_string))
+            .collect();
+        for index in 2..=10 {
+            assert!(
+                modules.contains(&format!("m{index}")),
+                "no `{closer}` after `{before}`: {modules:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_stuck_item_is_reported_once_with_or_without_white_space_before_it() {
     // Each pair differs only in the white space before the offending
     // token, which the item's node emits before it reads anything.
@@ -3683,6 +3757,116 @@ fn an_edge_sensitive_path_takes_a_parenthesised_list_of_outputs() {
                 .contains("expected `:` and a data source"),
             "{source}"
         );
+    }
+}
+
+#[test]
+fn a_state_dependent_path_holds_its_condition_beside_its_declaration() {
+    // The `if ( expression )` and the `ifnone` stand before the path
+    // declaration, in the specify item (A.7.4), and the polarity operator
+    // of a path before its `=>` or `*>` is not the one of its data source.
+    let source = "module m (input a, b, output y);\n  specify\n    \
+        if (a & b) (a => y) = 1;\n    \
+        ifnone (a => y) = 2;\n    \
+        (b +=> y) = 3;\n    \
+        (b -*> y) = 3;\n    \
+        (posedge a *> (y -: b)) = 3;\n  endspecify\nendmodule\n";
+    let parse = ok(source);
+    let items: Vec<ast::SpecifyItem> = parse
+        .syntax()
+        .descendants()
+        .filter_map(ast::SpecifyItem::cast)
+        .collect();
+    assert_eq!(items.len(), 5);
+    assert!(items
+        .iter()
+        .all(|item| matches!(item.kind(), ast::SpecifyKind::Path(_))));
+    assert_eq!(items[0].condition().unwrap().text(), "a & b");
+    assert!(!items[0].is_ifnone());
+    assert_eq!(items[1].condition(), None);
+    assert!(items[1].is_ifnone());
+    assert_eq!(items[1].path_condition().unwrap().text(), "ifnone");
+    assert_eq!(items[2].path_condition(), None);
+    assert!(!items[2].is_ifnone());
+
+    let paths: Vec<ast::PathDesc> = parse
+        .syntax()
+        .descendants()
+        .filter_map(ast::PathDesc::cast)
+        .collect();
+    let polarity: Vec<Option<String>> = paths
+        .iter()
+        .map(|path| path.polarity().map(|token| token.text().to_string()))
+        .collect();
+    assert_eq!(
+        polarity,
+        [
+            None,
+            None,
+            Some("+".to_string()),
+            Some("-".to_string()),
+            None
+        ]
+    );
+    assert_eq!(paths[4].data_source_polarity(), Some("-"));
+    assert_eq!(
+        paths
+            .iter()
+            .map(ast::PathDesc::has_parenthesized_destinations)
+            .collect::<Vec<_>>(),
+        [false, false, false, false, true]
+    );
+    assert_eq!(paths[3].edge_node(), None);
+    assert_eq!(paths[4].edge_node().unwrap().text(), "posedge");
+}
+
+#[test]
+fn the_delays_of_a_path_are_a_list_with_or_without_parentheses() {
+    // A.7.4 `path_delay_value` is a `list_of_path_delay_expressions`, in
+    // parentheses or not. A parenthesis at the start opens the list unless
+    // it opens the first value alone.
+    let source = "module m (input a, b, output y);\n  specify\n    \
+        (a => y) = 1;\n    \
+        (a => y) = (1);\n    \
+        (a => y) = 1, 2;\n    \
+        (a => y) = (1, 2, 3);\n    \
+        (a => y) = 1:2:3, 4:5:6;\n    \
+        (a => y) = (1:2:3, 4:5:6);\n    \
+        (a => y) = (1 + 2) * 3, (4);\n    \
+        (a => y) = (1:2:3), (4:5:6);\n    \
+        (a => y) = (1) ? 2 : 3;\n  endspecify\nendmodule\n";
+    let parse = ok(source);
+    assert_eq!(parse.syntax().text(), source);
+    let delays: Vec<Vec<String>> = parse
+        .syntax()
+        .descendants()
+        .filter_map(ast::PathDecl::cast)
+        .map(|path| {
+            path.delays()
+                .map(|delay| delay.text().to_string())
+                .collect()
+        })
+        .collect();
+    let expected: [&[&str]; 9] = [
+        &["1"],
+        &["1"],
+        &["1", "2"],
+        &["1", "2", "3"],
+        &["1:2:3", "4:5:6"],
+        &["1:2:3", "4:5:6"],
+        &["(1 + 2) * 3", "(4)"],
+        &["(1:2:3)", "(4:5:6)"],
+        &["(1) ? 2 : 3"],
+    ];
+    assert_eq!(delays, expected);
+
+    // A list in parentheses is the whole value: nothing follows it.
+    for source in [
+        "module m (input a, output y); specify (a => y) = (1, 2), 3; endspecify endmodule",
+        "module m (input a, output y); specify (a => y) = ((1, 2)); endspecify endmodule",
+        "module m (input a, output y); specify (a => y) = (); endspecify endmodule",
+    ] {
+        assert!(!iapyx_syntax::parse(source).is_ok(), "{source}");
     }
 }
 

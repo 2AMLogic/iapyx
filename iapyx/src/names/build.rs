@@ -485,6 +485,10 @@ pub(crate) struct Builder {
     /// definition the directive is bound into, whose own type parameter it
     /// names there (§23.11).
     pub(super) dependent_scopes: BTreeMap<ReadAt, resolve::DependentScope>,
+    /// `extends` clauses that name a type parameter of the header of the
+    /// class they are written in, `extends T` (§8.25, §8.13), checked in
+    /// each specialization of the class the design uses.
+    pub(super) dependent_bases: Vec<resolve::DependentBase>,
     /// The declaration reached by a path in each instance and the parameters
     /// in which to read its type when the path is assigned a `new` (§8.7).
     pub(super) member_bindings: BTreeMap<resolve::Use, Vec<(SymbolId, ClassBindings)>>,
@@ -494,6 +498,11 @@ pub(crate) struct Builder {
     pub(super) variable_lifetimes: BTreeMap<SymbolId, bool>,
     /// Non-ANSI ports whose net or variable declaration may appear separately.
     split_ports: BTreeSet<SymbolId>,
+    /// The input ports whose header declaration gives them a default value,
+    /// `input logic a = 1'b0` (IEEE 1800 §23.2.2.4). A `.*` that finds no
+    /// name of such a port in the instantiating scope reports nothing and
+    /// the port takes its default (§23.3.2.4).
+    pub(super) defaulted_ports: BTreeSet<SymbolId>,
     /// The type names the third pass has read, so that the walk of names
     /// does not read them again.
     pub(super) typed: Vec<SyntaxNode>,
@@ -653,6 +662,7 @@ impl Builder {
             dependent_news: BTreeMap::new(),
             held_news: Vec::new(),
             dependent_scopes: BTreeMap::new(),
+            dependent_bases: Vec::new(),
             member_bindings: BTreeMap::new(),
             class_type_uses: BTreeMap::new(),
             module_type_actuals: BTreeMap::new(),
@@ -663,6 +673,7 @@ impl Builder {
             static_property_ranges: BTreeMap::new(),
             variable_lifetimes: BTreeMap::new(),
             split_ports: BTreeSet::new(),
+            defaulted_ports: BTreeSet::new(),
             typed: Vec::new(),
             binding_ports: false,
             implicit_ports: Vec::new(),
@@ -1377,6 +1388,19 @@ impl Builder {
             if let Some(ty) = &data_type {
                 self.symbols[symbol].members = *members
                     .get_or_insert_with(|| self.inline_members(scope, file, Some(symbol), ty));
+            }
+            // Only a header declaration gives a default: a non-ANSI
+            // declaration in the body takes no initializer (A.2.1.2).
+            if item.value().is_some()
+                && !body_declaration
+                && matches!(
+                    kind,
+                    SymbolKind::Port {
+                        direction: Direction::Input
+                    }
+                )
+            {
+                self.defaulted_ports.insert(symbol);
             }
             symbols.push(symbol);
         }
