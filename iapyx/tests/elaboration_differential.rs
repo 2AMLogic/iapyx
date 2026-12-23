@@ -163,6 +163,12 @@
 //! gives it. Both references read each delay of a statement and of an
 //! assignment as printed and refuse it without the parentheses; the delay
 //! of a `->>` prints the same way, which Verilator 5.054 alone reads.
+//! Another pins the text an infinite real and an infinite time literal
+//! print as: `1e999` for a real, and `10^309` and its unit for a time
+//! literal, since both references refuse an exponent before a unit. Both
+//! read each as printed, in the initializer of a declaration, as an
+//! operand, under a unary minus and as a delay, and refuse the `inf` and
+//! the `infs` the tree printed before.
 //! Another pins the `edge [ descriptor {, descriptor} ]` list before
 //! the event of a timing check argument (IEEE 1364-2005 A.7.5.3; IEEE 1800
 //! A.7.5.3): both references read the list alike, read as IEEE 1800 and as
@@ -270,6 +276,13 @@
 //! function without arguments: read as 1364-2005 it takes `$time` in a
 //! timing check, a module path and a statement and refuses `$time()` in
 //! each, which Verilator 5.054 reads.
+//! Another holds a generate `if`, `case` and `for` directly in the body
+//! of a module read as Verilog-2005 (IEEE 1364-2005 §12.4): both references
+//! print the same scopes for them, and elaboration names the same with a
+//! generate region around them and without one. Another pins an attribute
+//! instance before each of them, which Icarus Verilog 13.0 refuses with a
+//! syntax error and Verilator 5.054 reads, in a region and directly in a
+//! body: elaboration reads it, as the standard does.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -281,8 +294,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use iapyx::design::{
-    Code, Design, Dim, Direction, Element, Found, InstanceId, ObjKind, ProcessKind, Severity,
-    StmtKind,
+    Code, Construct, Design, Dim, Direction, Element, Found, InstanceId, ObjKind, ProcessKind,
+    Severity, StmtKind,
 };
 use iapyx::elab::{elaborate, probe, Elaborated, SourceFile};
 use iapyx_syntax::Language;
@@ -8271,12 +8284,12 @@ fn a_second_assignment_in_a_loop_generate_header_is_a_syntax_error_as_the_refere
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A case generate construct takes `case` alone (IEEE 1364-2005 §12.4.3
+/// A case generate construct takes `case` alone (IEEE 1364-2005 §12.4.2
 /// and Annex A.4.2; IEEE 1800 §27.5 and Annex A.4.2); `casez` and `casex`
 /// belong to the `case` statement. Icarus Verilog 13.0 and Verilator 5.054
-/// each refuse them in a generate construct with a syntax error, in IEEE
-/// 1800 and in a Verilog-2005 generate region, and the parser refuses them
-/// at the keyword.
+/// each refuse them in a generate construct with a syntax error, in the
+/// body of a module read as either language and in a Verilog-2005 generate
+/// region, and the parser refuses them at the keyword.
 #[test]
 fn a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it() {
     let references = references();
@@ -8317,6 +8330,26 @@ fn a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it() {
             ),
             Language::Verilog2005,
             "casez",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  @casez (1) 1: wire w; endcase\n",
+                "  wire x;\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            "casez",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  @casex (1) 1: wire w; endcase\n",
+                "  wire x;\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            "casex",
         ),
     ];
     for (index, (marked, language, keyword)) in programs.into_iter().enumerate() {
@@ -8362,6 +8395,149 @@ fn a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it() {
                      otherwise than docs/elaboration-coverage.md records, which expects \
                      `{expected}`; make the record again: {printed}"
                 ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A generate `if`, `case` and `for` directly in the body of a module read
+/// as Verilog-2005: `module_or_generate_item` derives them (IEEE 1364-2005
+/// A.1.4), and a generate region around them is optional and changes
+/// nothing (§12.4). Both references print the same scopes for the direct
+/// form, and elaboration gives them with a region around the constructs
+/// and without one. An unnamed block takes its number from the place of
+/// its construct in the module, in a region or not (§12.4.3).
+#[test]
+fn a_generate_construct_directly_in_a_body_of_verilog_2005_elaborates_as_the_references_do() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "generate-without-region");
+    // Each program with its constructs between `[[` and `]]`, which are
+    // dropped or become the keywords of a region, and what it prints.
+    let programs: [(&str, &str, &[&str]); 2] = [
+        (
+            "the three constructs",
+            concat!(
+                "module top;\n",
+                "  parameter P = 1;\n",
+                "  genvar i, j;\n",
+                "  [[\n",
+                "  if (P) begin : named initial $display(\"%m\"); end\n",
+                "  if (P == 2) initial $display(\"%m\");\n",
+                "  else if (P) begin initial $display(\"%m\"); end\n",
+                "  else begin : never initial $display(\"%m\"); end\n",
+                "  case (P)\n",
+                "    0: begin : zero initial $display(\"%m\"); end\n",
+                "    1, 2: begin : one initial $display(\"%m\"); end\n",
+                "    default: begin : other initial $display(\"%m\"); end\n",
+                "  endcase\n",
+                "  case (P) 3: initial $display(\"%m\"); default: initial $display(\"%m\"); endcase\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : outer\n",
+                "    initial $display(\"%m\");\n",
+                "    for (j = 0; j < 2; j = j + 1) begin : inner\n",
+                "      if (i == j) begin : same initial $display(\"%m\"); end\n",
+                "    end\n",
+                "  end\n",
+                "  for (i = 0; i < 1; i = i + 1) initial $display(\"%m\");\n",
+                "  ]]\n",
+                "endmodule\n",
+            ),
+            &[
+                "top.genblk2",
+                "top.genblk4",
+                "top.genblk6[0]",
+                "top.named",
+                "top.one",
+                "top.outer[0]",
+                "top.outer[0].inner[0].same",
+                "top.outer[1]",
+                "top.outer[1].inner[1].same",
+            ],
+        ),
+        (
+            "unnamed blocks in a region and beside it",
+            concat!(
+                "module top;\n",
+                "  [[ if (1) begin initial $display(\"%m first\"); end ]]\n",
+                "  generate if (1) begin initial $display(\"%m second\"); end endgenerate\n",
+                "  [[ if (1) begin initial $display(\"%m third\"); end ]]\n",
+                "endmodule\n",
+            ),
+            &[
+                "top.genblk1 first",
+                "top.genblk2 second",
+                "top.genblk3 third",
+            ],
+        ),
+    ];
+    for (index, (name, program, expected)) in programs.into_iter().enumerate() {
+        let form = |open: &str, close: &str| program.replace("[[", open).replace("]]", close);
+        let direct = form("", "");
+        for source in [&direct, &form("generate", "endgenerate")] {
+            let found = ours(source, Language::Verilog2005)
+                .unwrap_or_else(|error| panic!("{name}: iapyx: {error}\n{source}"));
+            assert_eq!(found, expected, "{name}: iapyx\n{source}");
+        }
+        let source = work.path().join(format!("case{index}.v"));
+        fs::write(&source, &direct).expect("the source");
+        for (simulator, _path, version) in &references {
+            let printed = if *simulator == "iverilog" {
+                run_iverilog_as("-g2005", &source, work.path(), index)
+            } else {
+                run_verilator_as(Some("1364-2005"), &source, work.path(), index)
+            }
+            .unwrap_or_else(|error| panic!("{name}: {simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), expected, "{name}: {simulator} {version}");
+        }
+    }
+}
+
+/// An attribute instance before a generate construct (IEEE 1364-2005 A.1.4
+/// and IEEE 1800-2017 A.1.4: each item `module_or_generate_item` derives
+/// takes one): Icarus Verilog 13.0 reports a syntax error for each
+/// construct, and Verilator 5.054 reads it, in either language, in a
+/// region and directly in a body. The standard is with Verilator, so
+/// elaboration reads each, without a diagnostic.
+#[test]
+fn an_attribute_instance_before_a_generate_construct_is_read_as_verilator_reads_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "generate-attributes");
+    let mut failures = Vec::new();
+    let constructs = [
+        ("if", "if (1) begin : g wire w; end"),
+        ("case", "case (1) 1: begin : g wire w; end endcase"),
+        ("for", "for (i = 0; i < 2; i = i + 1) begin : g wire w; end"),
+    ];
+    for (name, construct) in constructs {
+        for (place, open, close) in [("body", "", ""), ("region", "generate", "endgenerate")] {
+            let program = format!(
+                "module top;\n  genvar i;\n  {open}\n  (* keep *) {construct}\n  {close}\nendmodule\n"
+            );
+            for language in [Language::Verilog2005, Language::SystemVerilog] {
+                let case = format!("`{name}` in a {place}, {language:?}");
+                let parsed = language.parse(&program);
+                let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+                if !found.diagnostics.is_empty() {
+                    failures.push(format!("{case}: iapyx reports: {}", found.render()));
+                }
+                let source = work.path().join(format!("{name}-{place}-{language:?}.v"));
+                fs::write(&source, &program).expect("the source");
+                let model = source.with_extension("vvp");
+                for (simulator, _path, version) in &references {
+                    let flags = reference_flags(simulator, language);
+                    let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+                    let as_recorded = if *simulator == "iverilog" {
+                        !accepted && printed.contains("syntax error")
+                    } else {
+                        accepted
+                    };
+                    if !as_recorded {
+                        failures.push(format!(
+                            "{case}: {simulator} {version} reads the program otherwise than \
+                             docs/elaboration-coverage.md records; make the record again: {printed}"
+                        ));
+                    }
+                }
             }
         }
     }
@@ -12406,6 +12582,156 @@ fn a_delay_that_is_an_expression_is_printed_in_parentheses_as_the_references_rea
                 !accepted && output.contains("syntax error"),
                 "`{statement}`: {simulator} {version} reads a delay of an expression without \
                  its parentheses, where both refuse it: {output}"
+            );
+        }
+    }
+}
+
+/// A real literal that overflows reads as an infinity in both references,
+/// and the tree printed it `inf`, a name neither reference binds: no
+/// literal spells an infinity (IEEE 1364-2005 A.8.7). An infinite real
+/// prints as `1e999`, and an infinite time literal in its digits, `10^309`
+/// and its unit, since an exponent before a unit is a syntax error in both
+/// references. Each prints as it is written here, and both references read
+/// it: in the initializer of a declaration, as an operand, under a unary
+/// minus, and as the delay of a statement and inside an assignment. The
+/// text printed before, `inf` and `infs`, is refused by both.
+#[test]
+fn an_infinite_real_or_time_literal_is_printed_as_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "infinite-text");
+    let digits = format!("1{}", "0".repeat(309));
+    // A module of the initializers of its declarations `v0`, `v1`, ... and
+    // the statements of its `initial` block.
+    let module = |initializers: &[String], statements: &[String]| {
+        let mut text = String::from("module top;\n  real r;\n");
+        for (index, initializer) in initializers.iter().enumerate() {
+            text.push_str(&format!("  real v{index} = {initializer};\n"));
+        }
+        text.push_str("  initial begin\n");
+        for statement in statements {
+            text.push_str(&format!("    {statement}\n"));
+        }
+        text.push_str("  end\nendmodule\n");
+        text
+    };
+    // What elaboration prints for `source`: the initializer of each of its
+    // declarations and each statement of its block.
+    let printed = |language: Language, source: &str| {
+        let parsed = language.parse(source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let top = found.design.roots()[0];
+        let mut initializers = Vec::new();
+        let mut statements = Vec::new();
+        for process in found.design.processes_of(top) {
+            match &found.design.process(process).kind {
+                ProcessKind::Procedural {
+                    construct: Construct::VariableInit,
+                    body,
+                } => {
+                    let StmtKind::Assign { rhs, .. } = &found.design.stmt(*body).kind else {
+                        panic!("a variable initializer is an assignment");
+                    };
+                    initializers.push(found.design.expr_text(*rhs));
+                }
+                ProcessKind::Procedural { body, .. } => {
+                    let StmtKind::Block { stmts, .. } = &found.design.stmt(*body).kind else {
+                        panic!("the body of an `initial` is a block");
+                    };
+                    statements.extend(stmts.iter().map(|stmt| found.design.stmt_text(*stmt)));
+                }
+                _ => {}
+            }
+        }
+        (initializers, statements)
+    };
+    // Where a reference reads `source` as `language`, and whether it does.
+    let read = |name: &str, language: Language, source: &str| {
+        let path = work.path().join(format!(
+            "{name}.{}",
+            if language.is_systemverilog() {
+                "sv"
+            } else {
+                "v"
+            }
+        ));
+        fs::write(&path, source).expect("the source");
+        references
+            .iter()
+            .map(|(simulator, _path, version)| {
+                let model = work.path().join(format!("{name}.vvp"));
+                let flags = reference_flags(simulator, language);
+                let (accepted, output) = reference_stderr(simulator, &flags, &path, &model);
+                (*simulator, version, accepted, output)
+            })
+            .collect::<Vec<_>>()
+    };
+    let reals: Vec<String> = ["1e999", "-1e999"].map(String::from).into();
+    let times: Vec<String> = [format!("{digits}s"), format!("-{digits}ns")].into();
+    let real_statements: Vec<String> = [
+        "r = 1e999;",
+        "r = -1e999;",
+        "r = v0 + 1e999;",
+        "#1e999;",
+        "#(-1e999) r = 1;",
+        "r = #1e999 1;",
+    ]
+    .map(String::from)
+    .into();
+    let time_statements: Vec<String> = [
+        format!("r = {digits}us;"),
+        format!("r = -{digits}ps;"),
+        format!("#{digits}ms;"),
+        format!("#{digits}fs r = 1;"),
+    ]
+    .into();
+    for (name, language, initializers, statements) in [
+        (
+            "verilog",
+            Language::Verilog2005,
+            reals.clone(),
+            real_statements.clone(),
+        ),
+        (
+            "systemverilog",
+            Language::SystemVerilog,
+            [reals.clone(), times].concat(),
+            [real_statements.clone(), time_statements].concat(),
+        ),
+    ] {
+        let source = module(&initializers, &statements);
+        assert_eq!(
+            printed(language, &source),
+            (initializers.clone(), statements.clone()),
+            "elaboration prints an infinite literal otherwise than as pinned, read as {language:?}"
+        );
+        for (simulator, version, accepted, output) in read(name, language, &source) {
+            assert!(
+                accepted,
+                "{simulator} {version} refuses an infinite literal as printed:\n{source}{output}"
+            );
+        }
+    }
+
+    // As the tree printed each before: a name neither reference binds.
+    for (index, (language, initializer, statement)) in [
+        (Language::Verilog2005, "inf", "r = inf;"),
+        (Language::SystemVerilog, "infs", "#infns r = 1;"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = module(&[initializer.to_owned()], &[statement.to_owned()]);
+        for (simulator, version, accepted, output) in
+            read(&format!("name{index}"), language, &source)
+        {
+            assert!(
+                !accepted,
+                "`{statement}`: {simulator} {version} reads a name `inf`, which both refuse: \
+                 {output}"
             );
         }
     }
