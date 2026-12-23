@@ -194,7 +194,7 @@ the file still parses.
   a declaration; the token after the balanced ranges decides.
 - `pulsestyle_onevent`, `pulsestyle_ondetect`, `showcancelled` and
   `noshowcancelled` are specify items (A.7.1) over a list of output
-  terminals.
+  terminals, which `PulseDecl::keyword` and `PulseDecl::outputs` give.
 - The polarity operator of an edge-sensitive path is read as the single
   `+:` or `-:` token (A.7.4). The grammar spells it as two tokens, but
   `+:` and `-:` are tokens of the language (A.8.3), so maximal munch makes

@@ -43,8 +43,9 @@ pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
 pub use expr::{BinaryOp, Callee, Const, Expr, ExprKind, Select, UnaryOp};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
 pub use specify::{
-    DataSource, EdgeTransition, ModulePath, PathCondition, PathConnection, Polarity, TimingCheck,
-    TimingCheckArgument, TimingCheckEdge, TimingCheckEvent, TimingCheckKind,
+    DataSource, EdgeTransition, ModulePath, PathCondition, PathConnection, Polarity, PulseLimits,
+    PulseStyle, PulseStyleDeclaration, TimingCheck, TimingCheckArgument, TimingCheckEdge,
+    TimingCheckEvent, TimingCheckKind,
 };
 pub use stmt::{
     CaseArm, CaseKind, Delay, Edge, EventControl, Join, LoopVariable, ProcdAssignKind, Qualifier,
@@ -117,6 +118,10 @@ index_type!(
 index_type!(
     /// A module path of a specify block.
     PathId
+);
+index_type!(
+    /// A pulse style or a showcancelled declaration of a specify block.
+    PulseStyleId
 );
 index_type!(
     /// A system timing check of a specify block.
@@ -396,6 +401,10 @@ pub struct Instance {
     /// the order they are written (IEEE 1364-2005 clause 14; IEEE 1800
     /// clause 30).
     pub paths: Vec<PathId>,
+    /// The pulse style and showcancelled declarations of the specify blocks
+    /// of the instance, in the order they are written (IEEE 1364-2005
+    /// §14.6.4; IEEE 1800 §30.7.4).
+    pub pulse_styles: Vec<PulseStyleId>,
     /// The system timing checks the specify blocks of the instance hold, in
     /// the order they are written (IEEE 1364-2005 clause 15; IEEE 1800
     /// clause 31).
@@ -567,6 +576,7 @@ pub struct Design {
     processes: Vec<Process>,
     subroutines: Vec<Subroutine>,
     paths: Vec<ModulePath>,
+    pulse_styles: Vec<PulseStyleDeclaration>,
     timing_checks: Vec<TimingCheck>,
     roots: Vec<InstanceId>,
     /// Where the constructs elaboration could not read were, so a tool
@@ -604,6 +614,7 @@ impl Builder {
                 processes: Vec::new(),
                 subroutines: Vec::new(),
                 paths: Vec::new(),
+                pulse_styles: Vec::new(),
                 timing_checks: Vec::new(),
                 roots: Vec::new(),
                 unread: Vec::new(),
@@ -713,6 +724,22 @@ impl Builder {
         let id = PathId::from(self.design.paths.len() as u32);
         self.design.instances[path.instance.index()].paths.push(id);
         self.design.paths.push(path);
+        id
+    }
+
+    /// Gives a module path the limits of the `PATHPULSE$` specparam it takes.
+    pub fn set_pulse_limits(&mut self, path: PathId, limits: PulseLimits) {
+        self.design.paths[path.index()].pulse_limits = Some(limits);
+    }
+
+    /// Gives an instance a pulse style or a showcancelled declaration of one
+    /// of its specify blocks.
+    pub fn add_pulse_style(&mut self, declaration: PulseStyleDeclaration) -> PulseStyleId {
+        let id = PulseStyleId::from(self.design.pulse_styles.len() as u32);
+        self.design.instances[declaration.instance.index()]
+            .pulse_styles
+            .push(id);
+        self.design.pulse_styles.push(declaration);
         id
     }
 
@@ -940,6 +967,16 @@ impl Design {
     /// order they are written.
     pub fn paths_of(&self, instance: InstanceId) -> impl Iterator<Item = PathId> + '_ {
         self.instance(instance).paths.iter().copied()
+    }
+
+    pub fn pulse_style(&self, id: PulseStyleId) -> &PulseStyleDeclaration {
+        &self.pulse_styles[id.index()]
+    }
+
+    /// The pulse style and showcancelled declarations of the specify blocks
+    /// of an instance, in the order they are written.
+    pub fn pulse_styles_of(&self, instance: InstanceId) -> impl Iterator<Item = PulseStyleId> + '_ {
+        self.instance(instance).pulse_styles.iter().copied()
     }
 
     /// The system timing checks of the design, in the order they were
@@ -1230,6 +1267,30 @@ impl Design {
         out.push_str(") = (");
         self.write_list(&mut out, &path.delays, 0);
         out.push(')');
+        out
+    }
+
+    /// The pulse limits of a module path as a `PATHPULSE$` specparam gives
+    /// them, `(2, 9)`, or `(3)` for one limit that is both. `None` when no
+    /// specparam gives the path any.
+    pub fn pulse_limits_text(&self, id: PathId) -> Option<String> {
+        let limits = self.path(id).pulse_limits?;
+        let mut written = vec![limits.reject];
+        if limits.error != limits.reject {
+            written.push(limits.error);
+        }
+        let mut out = String::from("(");
+        self.write_list(&mut out, &written, 0);
+        out.push(')');
+        Some(out)
+    }
+
+    /// The pulse style or showcancelled declaration as Verilog writes it,
+    /// without its `;`: `pulsestyle_ondetect q, bus[3:0]`.
+    pub fn pulse_style_text(&self, id: PulseStyleId) -> String {
+        let declaration = self.pulse_style(id);
+        let mut out = format!("{} ", declaration.style.keyword());
+        self.write_list(&mut out, &declaration.outputs, 1);
         out
     }
 

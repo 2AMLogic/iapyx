@@ -2612,14 +2612,9 @@ impl<'s> Parser<'s> {
     fn pulse_declaration(&mut self) {
         let mark = self.start(PULSE_DECL);
         self.bump();
-        loop {
-            self.name();
-            if self.at(LBRACKET) {
-                self.select();
-            }
-            if !self.eat(COMMA) {
-                break;
-            }
+        self.path_terminal();
+        while self.eat(COMMA) {
+            self.path_terminal();
         }
         self.expect(SEMI);
         self.complete(mark);

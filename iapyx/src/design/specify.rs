@@ -1,6 +1,6 @@
-//! The module paths and the system timing checks of an elaborated design:
-//! what the specify blocks of a module declare between and at its ports,
-//! by index into the design.
+//! The module paths, the pulse styles and the system timing checks of an
+//! elaborated design: what the specify blocks of a module declare between
+//! and at its ports, by index into the design.
 
 use iapyx_value::Bit;
 
@@ -77,6 +77,89 @@ pub struct DataSource {
     pub expr: ExprId,
 }
 
+/// The pulse limits a `PATHPULSE$` specparam gives a module path (IEEE 1800
+/// §30.7, §30.7.1): a pulse at the destination that is narrower than the
+/// reject limit is rejected, one that is not and is narrower than the error
+/// limit becomes an `x`, and any other passes. Each is a constant expression
+/// of the instance as it is written, possibly a `min:typ:max`, in the time
+/// unit of its module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PulseLimits {
+    pub reject: ExprId,
+    /// The same expression as [`Self::reject`] when the specparam gives one
+    /// limit, which is then both.
+    pub error: ExprId,
+}
+
+/// What a pulse style or a showcancelled declaration has the outputs it
+/// names do (IEEE 1800 §30.7.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PulseStyle {
+    /// `pulsestyle_onevent`: a pulse filtered to `x` is an `x` from the time
+    /// its leading edge is scheduled for. The default.
+    OnEvent,
+    /// `pulsestyle_ondetect`: the `x` starts when the pulse is detected.
+    OnDetect,
+    /// `showcancelled`: a pulse whose trailing edge is scheduled before its
+    /// leading one is an `x`.
+    ShowCancelled,
+    /// `noshowcancelled`: such a pulse leaves nothing. The default.
+    NoShowCancelled,
+}
+
+impl PulseStyle {
+    pub const ALL: [PulseStyle; 4] = [
+        PulseStyle::OnEvent,
+        PulseStyle::OnDetect,
+        PulseStyle::ShowCancelled,
+        PulseStyle::NoShowCancelled,
+    ];
+
+    /// The keyword of the declaration.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            PulseStyle::OnEvent => "pulsestyle_onevent",
+            PulseStyle::OnDetect => "pulsestyle_ondetect",
+            PulseStyle::ShowCancelled => "showcancelled",
+            PulseStyle::NoShowCancelled => "noshowcancelled",
+        }
+    }
+
+    /// The subclause of IEEE 1800 that defines the declaration.
+    pub fn clause(self) -> &'static str {
+        match self {
+            PulseStyle::OnEvent | PulseStyle::OnDetect => "§30.7.4.1",
+            PulseStyle::ShowCancelled | PulseStyle::NoShowCancelled => "§30.7.4.2",
+        }
+    }
+
+    /// The style a keyword declares.
+    pub fn from_keyword(keyword: &str) -> Option<PulseStyle> {
+        Self::ALL
+            .into_iter()
+            .find(|style| style.keyword() == keyword)
+    }
+}
+
+/// A pulse style or a showcancelled declaration of a specify block (IEEE
+/// 1800 §30.7.4.1, §30.7.4.2). It comes before every module path to an
+/// output it names. The standard does not say what two declarations of one
+/// output that contradict each other mean; the instance holds both, in the
+/// order they are written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PulseStyleDeclaration {
+    pub instance: InstanceId,
+    /// The scope its names are resolved in: the instance's own.
+    pub scope: ScopeId,
+    pub style: PulseStyle,
+    /// The outputs, in the order they are written: each a reference to the
+    /// net or the variable of an output or inout port, or a bit or part
+    /// select of it whose index or bounds are constants of the instance.
+    pub outputs: Box<[ExprId]>,
+    /// From the keyword to the `;`.
+    pub loc: Loc,
+}
+
 /// A module path of a specify block (IEEE 1364-2005 clause 14; IEEE 1800
 /// clause 30): the ports of the instance it connects and the delays it
 /// gives a transition at a destination. A simple path has no data source;
@@ -109,6 +192,10 @@ pub struct ModulePath {
     /// transitions. A negative value is treated as zero when the path is
     /// used.
     pub delays: Box<[ExprId]>,
+    /// The pulse limits of the `PATHPULSE$` specparam that names the path,
+    /// or of the one that names every path of the module; `None` when there
+    /// is neither, and each limit is then the delay (IEEE 1800 §30.7).
+    pub pulse_limits: Option<PulseLimits>,
     /// From the `if` or the `ifnone`, or from the parenthesis that opens
     /// the path description, to the `;`.
     pub loc: Loc,

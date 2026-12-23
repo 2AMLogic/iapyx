@@ -14,6 +14,7 @@ use iapyx_syntax::SyntaxNode;
 use iapyx_value::Bit;
 
 use super::decl::ConstantSite;
+use super::plan::Value;
 use super::specify::{End, SpecifyConstant, Written};
 use super::{expr, Ctx, Elaborator};
 use crate::design::{
@@ -401,7 +402,7 @@ impl Elaborator<'_> {
     ) -> Option<ExprId> {
         let what = format!("the {} of `{}`", argument.name(), kind.name());
         let clause = format!("IEEE 1800 {}", kind.clause());
-        let (constant, negative) = self.specify_constant(
+        let (constant, values) = self.specify_constant(
             ctx,
             value,
             SpecifyConstant {
@@ -410,7 +411,10 @@ impl Elaborator<'_> {
                 site: ConstantSite::CheckConstant,
             },
         )?;
-        if negative && matches!(argument, Argument::Limit | Argument::Threshold) {
+        let zero = Value::integer(0);
+        if values.iter().any(|value| value.is_below(&zero))
+            && matches!(argument, Argument::Limit | Argument::Threshold)
+        {
             self.error(
                 Code::TimingCheck,
                 self.loc(value),
@@ -683,7 +687,7 @@ impl Elaborator<'_> {
     /// Whether the parser reported an error inside a node. One at its first
     /// token is about what stands before it, `$setup(d, posedge clk, 1)`
     /// without its `;` before a `$hold`.
-    fn has_syntax_error(&self, node: &SyntaxNode) -> bool {
+    pub(super) fn has_syntax_error(&self, node: &SyntaxNode) -> bool {
         let range = node.text_range();
         self.hierarchy.files[self.unit as usize]
             .parse

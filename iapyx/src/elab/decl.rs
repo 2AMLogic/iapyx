@@ -1456,8 +1456,8 @@ pub(super) enum ConstantSite {
     /// The index or a bound of the select of a terminal of a module path
     /// (IEEE 1800 A.7.3 `constant_range_expression`).
     PathTerminal,
-    /// A delay of a module path (IEEE 1800 A.7.4
-    /// `constant_mintypmax_expression`).
+    /// A delay of a module path, or a pulse limit of one (IEEE 1800 A.7.4,
+    /// A.2.4 `constant_mintypmax_expression`).
     PathDelay(DelayCorner),
     /// The index or a bound of the select of a signal of a system timing
     /// check (IEEE 1800 A.7.3 `constant_range_expression`).

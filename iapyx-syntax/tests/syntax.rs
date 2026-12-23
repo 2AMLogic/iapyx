@@ -4519,6 +4519,36 @@ fn pulse_style_and_show_cancelled_declarations_are_specify_items() {
         "{kinds:?}"
     );
     assert!(matches!(kinds[4], ast::SpecifyKind::Path(_)), "{kinds:?}");
+    let written: Vec<(String, Vec<(String, bool)>)> = kinds[..4]
+        .iter()
+        .filter_map(|kind| match kind {
+            ast::SpecifyKind::Pulse(decl) => Some((
+                decl.keyword()?.to_owned(),
+                decl.outputs()
+                    .filter_map(|output| {
+                        Some((output.name()?.to_owned(), output.select().is_some()))
+                    })
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let list = |keyword: &str, outputs: &[(&str, bool)]| {
+        let outputs = outputs
+            .iter()
+            .map(|(name, select)| ((*name).to_owned(), *select))
+            .collect::<Vec<_>>();
+        (keyword.to_owned(), outputs)
+    };
+    assert_eq!(
+        written,
+        [
+            list("pulsestyle_onevent", &[("b", false)]),
+            list("pulsestyle_ondetect", &[("b", false), ("c", true)]),
+            list("showcancelled", &[("b", false)]),
+            list("noshowcancelled", &[("b", false), ("c", false)]),
+        ]
+    );
 }
 
 #[test]
