@@ -7591,6 +7591,9 @@ fn a_for_initialization_with_an_operator_assignment_is_a_syntax_error_as_the_ref
 /// with a syntax error.
 #[test]
 fn subroutine_calls_in_for_steps_keep_their_position() {
+    /// A program, its statements as lowered, the lines Icarus Verilog
+    /// refuses and what Verilator prints, sorted.
+    type Case<'a> = (&'a str, &'a [&'a str], &'a [usize], &'a [&'a str]);
     let functions = r#"module top;
         integer i;
         initial begin
@@ -7611,9 +7614,7 @@ fn subroutine_calls_in_for_steps_keep_their_position() {
             $display("final %0d", i);
         end
     endmodule"#;
-    // The program, its statements as lowered, the lines Icarus Verilog
-    // refuses and what Verilator prints, sorted.
-    let cases: [(&str, &[&str], &[usize], &[&str]); 2] = [
+    let cases: [Case; 2] = [
         (
             functions,
             &[
