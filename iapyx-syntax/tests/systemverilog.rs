@@ -2441,6 +2441,199 @@ fn root_names_the_target_of_an_assignment_at_the_start_of_a_statement() {
     }
 }
 
+/// The block or the task a `disable` statement names is a
+/// `hierarchical_identifier` (IEEE 1800-2017 A.6.5, A.9.3; IEEE 1364-2005
+/// A.6.5, A.9.3): every name but the last takes a `constant_bit_select`,
+/// so `disable a[1].b;` names the block `b` of one element of an array of
+/// instances, from `$root` in IEEE 1800. The select is a node of the path,
+/// after the name it selects. No select follows the last name: it is
+/// reported where it is written and kept in the tree, and the statement
+/// after is read on its own. `$unit ::` opens no such name, which the test
+/// of the compilation-unit scope pins.
+#[test]
+fn a_disable_names_an_element_of_an_array_of_instances_through_its_select() {
+    // The target of each `disable` in the tree, in order.
+    let targets = |parsed: &iapyx_syntax::Parse| -> Vec<ast::PathExpr> {
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == DISABLE_STMT)
+            .filter_map(ast::DisableStmt::cast)
+            .map(|disable| disable.target().expect("the `disable` names a target"))
+            .collect()
+    };
+    let segments = |parsed: &iapyx_syntax::Parse| -> Vec<Vec<String>> {
+        targets(parsed)
+            .iter()
+            .map(|target| target.segments().collect())
+            .collect()
+    };
+    let selects = |parsed: &iapyx_syntax::Parse| -> Vec<Vec<String>> {
+        targets(parsed)
+            .iter()
+            .map(|target| {
+                target
+                    .selects()
+                    .map(|select| select.text().to_string())
+                    .collect()
+            })
+            .collect()
+    };
+    let parsed = ok(concat!(
+        "module leaf; integer c; initial begin : b forever begin c = c + 1; #5; end end endmodule\n",
+        "module mid; leaf a[1:0](); initial begin : b c = 1; end endmodule\n",
+        "module top; leaf a[1:0](); mid m[1:0]();\n",
+        "  initial begin\n",
+        "    disable a[1].b;\n",
+        "    disable $root.a[1].b;\n",
+        "    disable m[2 * 1].a[0].b;\n",
+        "    disable a[1].b ;\n",
+        "    disable b;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        targets(&parsed)
+            .iter()
+            .map(|target| target.syntax().text())
+            .collect::<Vec<_>>(),
+        ["a[1].b", "$root.a[1].b", "m[2 * 1].a[0].b", "a[1].b", "b"]
+    );
+    assert_eq!(
+        segments(&parsed),
+        [
+            vec!["a", "b"],
+            vec!["$root", "a", "b"],
+            vec!["m", "a", "b"],
+            vec!["a", "b"],
+            vec!["b"],
+        ]
+    );
+    assert_eq!(
+        selects(&parsed),
+        [
+            vec!["[1]"],
+            vec!["[1]"],
+            vec!["[2 * 1]", "[0]"],
+            vec!["[1]"],
+            vec![],
+        ]
+    );
+    let kinds = |node: &SyntaxNode| -> Vec<SyntaxKind> {
+        node.children_with_tokens()
+            .map(|element| element.kind())
+            .filter(|kind| !kind.is_trivia())
+            .collect()
+    };
+    let paths = targets(&parsed);
+    assert_eq!(
+        kinds(paths[0].syntax()),
+        [PATH_NAME, SELECT, DOT, PATH_NAME]
+    );
+    assert_eq!(
+        kinds(paths[2].syntax()),
+        [PATH_NAME, SELECT, DOT, PATH_NAME, SELECT, DOT, PATH_NAME]
+    );
+    assert!(paths[1].is_system());
+    assert!(!paths[0].is_system());
+
+    // Read as Verilog-2005 the select is read the same way; `$root` is of
+    // IEEE 1800 alone.
+    let verilog = concat!(
+        "module leaf; integer c; endmodule\n",
+        "module top; leaf a[1:0](); initial disable a[1].b; endmodule\n",
+    );
+    let parsed = Language::Verilog2005.parse(verilog);
+    assert!(parsed.is_ok(), "{}", parsed.render("test.v"));
+    assert_eq!(
+        parsed.syntax().text(),
+        verilog,
+        "the tree does not round-trip"
+    );
+    assert_eq!(segments(&parsed), [vec!["a", "b"]]);
+    assert_eq!(selects(&parsed), [vec!["[1]"]]);
+    assert!(!Language::Verilog2005
+        .parse("module top; leaf a[1:0](); initial disable $root.a[1].b; endmodule")
+        .is_ok());
+
+    // A select after the last name is reported once, at its `[`, and stays
+    // in the tree: the name before it is not read as the block.
+    let refused = |statement: &str| {
+        format!(
+            concat!(
+                "module leaf; integer c; endmodule\n",
+                "module top; leaf a[1:0]();\n",
+                "  initial begin\n",
+                "    {statement}\n",
+                "    c = 1;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            statement = statement
+        )
+    };
+    let reported = |source: &str| {
+        let (line, column) = position(source, "[0]");
+        format!(
+            "test.sv:{line}:{column}: error: the name of a block or a task a `disable` \
+             names takes no select after it\n"
+        )
+    };
+    for (statement, target) in [
+        ("disable b[0];", "b[0]"),
+        ("disable a[1].b[0];", "a[1].b[0]"),
+        ("disable b[0][1];", "b[0][1]"),
+        ("disable $root.a[1].b[0];", "$root.a[1].b[0]"),
+    ] {
+        let source = refused(statement);
+        let parsed = round_trip(&source);
+        assert_eq!(parsed.render("test.sv"), reported(&source), "{statement}");
+        let statements = initial_statements(&parsed);
+        assert_eq!(
+            statements
+                .iter()
+                .map(|stmt| stmt.kind().name())
+                .collect::<Vec<_>>(),
+            ["disable", "blocking"],
+            "{statement}"
+        );
+        assert!(
+            statements[0].syntax().child_node(ERROR).is_none(),
+            "{statement}"
+        );
+        let paths = targets(&parsed);
+        assert_eq!(paths.len(), 1, "{statement}");
+        assert_eq!(paths[0].syntax().text(), target, "{statement}");
+        // The select reported is the first after the last name.
+        let [diagnostic, ..] = parsed.diagnostics() else {
+            panic!("{statement}: one diagnostic\n{}", parsed.render("test.sv"))
+        };
+        assert_eq!(
+            parsed.syntax().text_at(diagnostic.range),
+            "[",
+            "{statement}"
+        );
+        let names = paths[0]
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == PATH_NAME);
+        let last_name = names.last().expect("a name").text_range().end;
+        let after = paths[0]
+            .selects()
+            .find(|select| select.text_range().start >= last_name)
+            .unwrap_or_else(|| panic!("{statement}: a select after the last name"));
+        assert_eq!(
+            after.text_range().start,
+            diagnostic.range.start,
+            "{statement}"
+        );
+    }
+    // Read as Verilog-2005, the same.
+    let source = refused("disable a[1].b[0];");
+    let parsed = Language::Verilog2005.parse(&source);
+    assert_eq!(parsed.render("test.sv"), reported(&source));
+}
+
 #[test]
 fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
     // A.8.5 gives no left-hand side in parentheses, and no member of one:
