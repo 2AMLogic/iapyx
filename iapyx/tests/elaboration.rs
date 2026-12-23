@@ -40442,29 +40442,316 @@ fn an_argument_that_cannot_be_completed_is_reported_at_its_cause() {
 
 /// The parser reads a drive strength and a delay after any instantiated
 /// name, for a primitive (Annex A `udp_instantiation`). An instance of a
-/// module takes neither, and a `#5` or a `#(1:2:3)` there is a parameter
-/// value the parser did not read as one: elaboration reports each, rather
-/// than leaving the parameter at its default.
+/// module takes no drive strength, and its delay in parentheses holds a
+/// `min:typ:max`, which IEEE 1800 also derives as an ordered value of a
+/// module and which Icarus Verilog 13.0 and Verilator 5.054 refuse. Neither
+/// is a construct left to read: each is reported where it stands, an error
+/// of the language, rather than leaving the parameter at its default.
 #[test]
 fn a_delay_or_a_strength_on_a_module_instance_is_reported() {
-    const BARE: &str = "a parameter value of an instance written without parentheses \
-                        (IEEE 1364-2005 §12.1; IEEE 1800 clause 23) is not elaborated yet";
-    const RANGE: &str = "a `min:typ:max` as a parameter value of an instance \
-                         (IEEE 1364-2005 §12.1; IEEE 1800 clause 23) is not elaborated yet";
+    const RANGE: &str = "a `min:typ:max` is not read as the parameter value of an instance: \
+                         Icarus Verilog and Verilator refuse it";
     const STRENGTH: &str = "`sub` is not a primitive: its instance takes no drive strength";
 
-    for (written, message) in [
-        ("#5", BARE),
-        ("#(1:2:3)", RANGE),
-        ("(strong0, strong1)", STRENGTH),
-        ("(strong0, strong1) #(1)", STRENGTH),
+    for (written, code, message) in [
+        ("#(1:2:3)", Code::Parameter, RANGE),
+        ("(strong0, strong1)", Code::Definition, STRENGTH),
+        ("(strong0, strong1) #(1)", Code::Definition, STRENGTH),
+        ("(strong0, strong1) #1", Code::Definition, STRENGTH),
     ] {
         let found = systemverilog(&format!(
             "module sub #(parameter P = 1) (input a); endmodule\n\
              module top;\n  wire a;\n  sub {written} u1 (a);\nendmodule\n"
         ));
-        let errors = errors_of(&found);
-        assert_eq!(errors.len(), 1, "{written}: {}", found.render());
-        assert!(errors[0].ends_with(message), "{written}: {errors:?}");
+        assert_eq!(
+            errors_of(&found),
+            [format!("top.sv:4:7: {message}")],
+            "{written}: {}",
+            found.render()
+        );
+        assert_eq!(found.diagnostics[0].code, code, "{written}");
     }
+}
+
+/// A `#value` after the name of a module is the first ordered parameter
+/// value of each instance, where the parser reads it as the delay of an
+/// instance of a primitive (Annex A `udp_instantiation`). A number alone is
+/// read, a real as `#( ... )` gives it to an integer parameter: Icarus
+/// Verilog 13.0 and Verilator 5.054 print the same lines for `sub #5`,
+/// `sub #1.5`, `sub #5.5`, `sub #0.5` and `sub #1.5e0`, in IEEE 1364-2005
+/// and in IEEE 1800 alike, with several instances and an instance array
+/// under the one value. The instance records the value as it records an
+/// ordered override.
+#[test]
+fn a_bare_number_after_the_name_of_a_module_is_the_first_parameter_value() {
+    use iapyx::design::ParameterOrigin;
+
+    // The number written after the name, what `%0d` prints for it in an
+    // integer parameter, and what the design holds for that parameter.
+    let values = [
+        ("5", "5", Const::int(5, 32, true)),
+        ("1.5", "2", Const::Real(1.5)),
+        ("5.5", "6", Const::Real(5.5)),
+        ("0.5", "1", Const::Real(0.5)),
+        ("1.5e0", "2", Const::Real(1.5)),
+    ];
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        for (number, printed, held) in &values {
+            // The value after the name, and the text the instance records.
+            for (value, recorded) in [
+                (format!("#{number}"), format!("#{number}")),
+                (format!("#({number})"), number.to_string()),
+            ] {
+                let text = format!(
+                    "module sub #(parameter P = 1, parameter Q = 2) ();\n\
+                     \x20 initial $display(\"%m P=%0d Q=%0d\", P, Q);\n\
+                     endmodule\n\
+                     module top;\n\
+                     \x20 sub {value} u ();\n\
+                     \x20 sub {value} v (), w ();\n\
+                     \x20 sub {value} a [1:0] ();\n\
+                     endmodule\n"
+                );
+                assert_eq!(
+                    probes(&text, language),
+                    [
+                        format!("top.a[0] P={printed} Q=2"),
+                        format!("top.a[1] P={printed} Q=2"),
+                        format!("top.u P={printed} Q=2"),
+                        format!("top.v P={printed} Q=2"),
+                        format!("top.w P={printed} Q=2"),
+                    ],
+                    "{language:?}: `{value}`"
+                );
+                let found = elaborate(
+                    vec![SourceFile::with_source(
+                        language.parse(&text),
+                        SourceUnit::file("top.sv", Arc::from(text.as_str())),
+                    )],
+                    None,
+                );
+                assert!(
+                    found.diagnostics.is_empty(),
+                    "{language:?}: `{value}`: {}",
+                    found.render()
+                );
+                assert!(found.design.is_complete(), "{language:?}: `{value}`");
+                let design = &found.design;
+                for path in ["top.a[0]", "top.a[1]", "top.u", "top.v", "top.w"] {
+                    for (name, given, origin) in [
+                        ("P", held, ParameterOrigin::Positional),
+                        ("Q", &Const::int(2, 32, true), ParameterOrigin::Default),
+                    ] {
+                        let ObjKind::Param {
+                            value: parameter,
+                            origin: read,
+                            ..
+                        } = &design
+                            .object(object(&found, &format!("{path}.{name}")))
+                            .kind
+                        else {
+                            panic!("{language:?}: `{value}`: `{path}.{name}` is a parameter");
+                        };
+                        assert_eq!(
+                            parameter,
+                            &Some(given.clone()),
+                            "{language:?}: `{value}`: {path}.{name}"
+                        );
+                        assert_eq!(*read, origin, "{language:?}: `{value}`: {path}.{name}");
+                    }
+                    let overrides = &design.instance(instance(&found, path)).params;
+                    assert_eq!(overrides.len(), 1, "{language:?}: `{value}`: {path}");
+                    assert_eq!(overrides[0].name, None, "{language:?}: `{value}`: {path}");
+                    let at = &text[overrides[0].loc.start as usize..overrides[0].loc.end as usize];
+                    assert_eq!(at, recorded, "{language:?}: `{value}`: {path}");
+                    assert_eq!(
+                        design.expr(overrides[0].value.expect("an expression")).kind,
+                        ExprKind::Const(held.clone()),
+                        "{language:?}: `{value}`: {path}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A bare value is an ordered one where one is read, and is reported where
+/// an ordered override of `#( ... )` is: as one too many for a module
+/// without parameters, and as a value given to a type parameter. A name, a
+/// time literal and a package scope are not read without parentheses:
+/// Icarus Verilog 13.0 refuses each and Verilator 5.054 reads the first
+/// two.
+#[test]
+fn a_bare_value_of_an_instance_is_ordered_and_one_that_is_no_number_is_reported() {
+    use iapyx::design::ParameterOrigin;
+
+    const NOT_READ: &str = "is not read as the parameter value of an instance \
+                            (IEEE 1364-2005 A.4.1.1; IEEE 1800-2017 A.4.1.1): without \
+                            parentheses a number alone is read, `#5`; write";
+
+    for (written, repaired) in [("#W", "#(W)"), ("#1ns", "#(1ns)"), ("#pk::P", "#(pk::P)")] {
+        let found = systemverilog(&format!(
+            "package pk; parameter P = 4; endpackage\n\
+             module sub #(parameter P = 1) ();\n\
+             endmodule\n\
+             module top;\n\
+             \x20 parameter W = 7;\n\
+             \x20 sub {written} u1 ();\n\
+             endmodule\n"
+        ));
+        let mut expected = vec![
+            "top.sv:1:1: a package declaration (IEEE 1800 clause 26) is not elaborated yet"
+                .to_owned(),
+        ];
+        expected.push(format!("top.sv:6:7: `{written}` {NOT_READ} `{repaired}`"));
+        assert_eq!(errors_of(&found), expected, "{written}: {}", found.render());
+        // An error of the language, not a construct left to read.
+        assert_eq!(found.diagnostics[1].code, Code::Parameter, "{written}");
+    }
+
+    // A module without a parameter, and a type parameter given a value:
+    // the same reports as `#( ... )`, at the value.
+    let found = systemverilog(concat!(
+        "module nop ();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  nop #5 u1 ();\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        errors_of(&found),
+        ["top.sv:4:7: too many parameter overrides: `nop` takes at most 0"],
+        "{}",
+        found.render()
+    );
+    let found = systemverilog(concat!(
+        "module tp #(type T = int, parameter P = 1) ();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  tp #5 u1 ();\n",
+        "  tp #(5) u2 ();\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        errors_of(&found),
+        [
+            "top.sv:4:7: `5` is not a type: the type parameter `T` of `tp` takes a data type",
+            "top.sv:5:8: `5` is not a type: the type parameter `T` of `tp` takes a data type",
+        ],
+        "{}",
+        found.render()
+    );
+
+    // A real parameter takes the number as a real.
+    let found = systemverilog(concat!(
+        "module sub #(parameter real R = 1.0, parameter P = 1) ();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  sub #1.5 u1 ();\n",
+        "  sub #5 u2 ();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, real) in [("top.u1.R", 1.5), ("top.u2.R", 5.0)] {
+        let ObjKind::Param { value, origin, .. } = &found.design.object(object(&found, path)).kind
+        else {
+            panic!("`{path}` is a parameter");
+        };
+        assert_eq!(value, &Some(Const::Real(real)), "{path}");
+        assert_eq!(*origin, ParameterOrigin::Positional, "{path}");
+    }
+}
+
+/// The bare number is the first ordered value of an instance of an
+/// interface and of a program too: Icarus Verilog 13.0 and Verilator 5.054
+/// read `#5` and `#1.5` after the name of either as they do after a
+/// module's. The semantics of the two are not elaborated yet, and their
+/// instances take their parameters all the same.
+#[test]
+fn a_bare_number_after_the_name_of_an_interface_and_of_a_program_is_read() {
+    use iapyx::design::ParameterOrigin;
+
+    let found = systemverilog(concat!(
+        "interface ifc #(parameter P = 1, parameter Q = 2) ();\n",
+        "endinterface\n",
+        "program prog #(parameter P = 1) ();\n",
+        "endprogram\n",
+        "module top;\n",
+        "  ifc #5 i1 ();\n",
+        "  ifc #6 i2 [1:0] ();\n",
+        "  prog #7 p1 ();\n",
+        "  prog #1.5 p2 ();\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        errors_of(&found),
+        [
+            "top.sv:1:1: the full semantics of an interface declaration (IEEE 1800 \
+             clause 25) is not elaborated yet",
+            "top.sv:3:1: the scheduling of a program block (IEEE 1800 clause 24) \
+             is not elaborated yet",
+        ],
+        "{}",
+        found.render()
+    );
+    for (path, expected) in [
+        ("top.i1.P", Const::int(5, 32, true)),
+        ("top.i1.Q", Const::int(2, 32, true)),
+        ("top.i2[0].P", Const::int(6, 32, true)),
+        ("top.i2[1].P", Const::int(6, 32, true)),
+        ("top.p1.P", Const::int(7, 32, true)),
+        ("top.p2.P", Const::Real(1.5)),
+    ] {
+        let ObjKind::Param { value, origin, .. } = &found.design.object(object(&found, path)).kind
+        else {
+            panic!("`{path}` is a parameter");
+        };
+        assert_eq!(value, &Some(expected), "{path}");
+        assert_eq!(
+            *origin,
+            if path.ends_with(".Q") {
+                ParameterOrigin::Default
+            } else {
+                ParameterOrigin::Positional
+            },
+            "{path}"
+        );
+    }
+}
+
+/// The instance of a primitive keeps its delay, a `delay_value` without
+/// parentheses or a `min:typ:max` in them: neither is read as a parameter
+/// value, and the primitive alone is reported as not elaborated yet. A
+/// gate's bare delay stays its delay.
+#[test]
+fn a_delay_of_an_instance_of_a_primitive_is_no_parameter_value() {
+    let found = plain(concat!(
+        "primitive ud (o, x, y);\n",
+        "  output o;\n",
+        "  input x, y;\n",
+        "  table\n",
+        "    0 0 : 0;\n",
+        "    1 1 : 1;\n",
+        "  endtable\n",
+        "endprimitive\n",
+        "module top;\n",
+        "  wire a;\n",
+        "  ud #1 u1 (a, a, a);\n",
+        "  ud #1.5 u2 (a, a, a);\n",
+        "  ud #(1:2:3) u3 (a, a, a);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        errors_of(&found),
+        [
+            "top.v:1:1: the user-defined primitive `ud` (IEEE 1364-2005 clause 8; IEEE 1800 \
+             clause 29) is not elaborated yet"
+        ],
+        "{}",
+        found.render()
+    );
+
+    let found = plain("module top; wire o, x, y; and #5 g1 (o, x, y); endmodule\n");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(delay_values(&found, "top"), [vec!["5".to_owned()]]);
 }
