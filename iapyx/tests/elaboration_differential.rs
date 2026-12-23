@@ -266,7 +266,8 @@
 //! reports it at the literal, where all three read the one digit the
 //! grammar writes.
 //! Another pins an underscore in the number of a time literal, `1_000ns`
-//! (IEEE 1800-2017 §5.8, A.8.4; §5.7.1, A.8.7): Icarus Verilog 13.0 refuses
+//! (IEEE 1800-2017 §5.8, A.8.4; §5.7.1, A.8.7) and in the unit of a
+//! `timeunit` declaration, `1_0ns` (§3.14.2.2): Icarus Verilog 13.0 refuses
 //! it with `Invalid timeunit constant ('_' is not supported).`, Verilator
 //! 5.054 reads it as the number without the underscore, and elaboration
 //! reads it as Verilator does, where all three read the number written
@@ -2725,11 +2726,13 @@ fn a_decimal_number_with_a_second_x_or_z_digit_is_refused_as_icarus_refuses_it()
 /// (IEEE 1800-2017 §5.8, A.8.4; §5.7.1, A.8.7): `time_literal` writes
 /// `unsigned_number time_unit` or `fixed_point_number time_unit`, and each
 /// of the numbers is decimal digits with an underscore between two of them.
-/// Icarus Verilog 13.0 refuses each with `Invalid timeunit constant ('_' is
-/// not supported).` and Verilator 5.054 reads it. Elaboration follows the
-/// standard and Verilator: the underscore is ignored, and all three print
-/// the same for the numbers written without it. `elaboration-coverage.md`
-/// records the disagreement.
+/// A `timeunit` declaration gives its unit as a time literal (§3.14.2.2),
+/// so `timeunit 1_0ns;` declares `10ns`, as `timeunit 10_ns;` does. Icarus
+/// Verilog 13.0 refuses each with `Invalid timeunit constant ('_' is not
+/// supported).` and Verilator 5.054 reads it. Elaboration follows the
+/// standard and Verilator: the underscore is ignored, and all three read
+/// each as it is written without the underscore.
+/// `elaboration-coverage.md` records the disagreement.
 #[test]
 fn an_underscore_in_the_number_of_a_time_literal_is_read_as_verilator_reads_it() {
     let references = references();
@@ -2737,7 +2740,9 @@ fn an_underscore_in_the_number_of_a_time_literal_is_read_as_verilator_reads_it()
     let changed = "reads an underscore in the number of a time literal otherwise than \
                    docs/elaboration-coverage.md records; make the record again";
     let refusal = "Invalid timeunit constant ('_' is not supported).";
-    let printed = ["top P=1000 Q=1025"];
+    let literal = ["top P=1000 Q=1025"];
+    // `1000ns` is `100` in a scope whose unit is `10ns`.
+    let declared = ["top P=100"];
     let module = |p: &str, q: &str| {
         format!(
             "module top;\n  timeunit 1ns; timeprecision 1ps;\n  \
@@ -2745,13 +2750,29 @@ fn an_underscore_in_the_number_of_a_time_literal_is_read_as_verilator_reads_it()
              initial $display(\"%m P=%0d Q=%0d\", P, Q * 100);\nendmodule\n"
         )
     };
-    // Each program, and whether Icarus Verilog 13.0 reads it.
+    // The precision is declared too, since Verilator 5.054 reads a `timeunit`
+    // declaration alone as `10ns / 1ps`, its default precision, where
+    // elaboration reads `10ns / 10ns`.
+    let declaration = |unit: &str| {
+        format!(
+            "module top;\n  timeunit {unit}; timeprecision 1ps;\n  \
+             localparam real P = 1000ns;\n  \
+             initial $display(\"%m P=%0d\", P);\nendmodule\n"
+        )
+    };
+    // Each program, what it prints, and whether Icarus Verilog 13.0 reads it.
+    // `10_ns` has its underscore after the last digit, which Annex A.8.7
+    // writes too: `unsigned_number` is a digit and any number of digits and
+    // underscores after it.
     let programs = [
-        (module("1_000ns", "1_0.2_5ns"), false),
-        (module("1000ns", "10.25ns"), true),
+        (module("1_000ns", "1_0.2_5ns"), &literal[..], false),
+        (module("1000ns", "10.25ns"), &literal[..], true),
+        (declaration("1_0ns"), &declared[..], false),
+        (declaration("10_ns"), &declared[..], false),
+        (declaration("10ns"), &declared[..], true),
     ];
     let mut failures = Vec::new();
-    for (index, (program, icarus_reads)) in programs.into_iter().enumerate() {
+    for (index, (program, printed, icarus_reads)) in programs.into_iter().enumerate() {
         match ours(&program, Language::SystemVerilog) {
             Ok(found) if found == printed => {}
             found => failures.push(format!("iapyx {changed}: {found:?}")),

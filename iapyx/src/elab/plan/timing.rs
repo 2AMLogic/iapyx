@@ -101,7 +101,7 @@ fn apply_time_decl(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<TimeScale> {
     let mut read = |text: &str| {
-        let scale = Scale::parse(text);
+        let scale = parse_time_literal(text);
         if scale.is_none() {
             let range = decl
                 .syntax()
@@ -134,4 +134,18 @@ fn apply_time_decl(
         scale.precision = first;
     }
     Some(scale)
+}
+
+/// The time literal of a `timeunit` or a `timeprecision` declaration as a
+/// scale. An underscore may separate the digits of the number (IEEE 1800
+/// §5.7.1), but may not be its first character: `1_0ns` reads as `10ns`.
+fn parse_time_literal(text: &str) -> Option<Scale> {
+    if !text.starts_with(|c: char| c.is_ascii_digit()) {
+        return Scale::parse(text);
+    }
+    let end = text
+        .find(|c: char| !c.is_ascii_digit() && c != '_')
+        .unwrap_or(text.len());
+    let digits: String = text[..end].chars().filter(|&c| c != '_').collect();
+    Scale::parse(&format!("{digits}{}", &text[end..]))
 }
