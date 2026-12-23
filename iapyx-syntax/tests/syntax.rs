@@ -1001,7 +1001,12 @@ endmodule";
     let Item::Task(task) = &items[21] else {
         panic!("a task")
     };
-    assert_eq!(task.ports().count(), 2);
+    // The body declares `y` beside the list of the header, which is an item
+    // of the body and no port of the task.
+    let ports: Vec<_> = task.ports().collect();
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0].name(), Some("x"));
+    assert_eq!(task.items().count(), 1);
     let Item::Specify(specify) = &items[22] else {
         panic!("a specify block")
     };
@@ -2337,6 +2342,145 @@ fn a_program_declaration_is_a_module_item_but_not_a_generate_item() {
     let parse = iapyx_syntax::parse_systemverilog(&source);
     assert!(!parse.is_ok(), "{source}");
     assert_eq!(parse.syntax().text(), source);
+}
+
+/// A program written with an `@` before each generate region that is nested:
+/// the program without its marks, and what the parser reports of it.
+fn nested_regions(marked: &str) -> (String, String) {
+    let mut source = String::new();
+    let mut expected = String::new();
+    for (index, piece) in marked.split('@').enumerate() {
+        if index > 0 {
+            let line = source.matches('\n').count() + 1;
+            let column = source.len() - source.rfind('\n').map_or(0, |newline| newline + 1) + 1;
+            expected.push_str(&format!(
+                "t:{line}:{column}: error: a generate region may not stand inside another \
+                 generate region or a generate block\n"
+            ));
+        }
+        source.push_str(piece);
+    }
+    (source, expected)
+}
+
+/// A generate region is an item of a body and not a `generate_item`: a
+/// region or a generate block of a module or an interface holds none (IEEE
+/// 1364-2005 A.1.4, A.4.2; IEEE 1800 A.1.4, A.1.6, A.4.2), and one of a
+/// program is read alike. Each nested one is one error at its `generate`,
+/// and the text is read on.
+#[test]
+fn a_generate_region_inside_a_region_or_a_generate_block_is_reported_once_at_its_keyword() {
+    use Language::{SystemVerilog, Verilog2005};
+    let both: &[Language] = &[Verilog2005, SystemVerilog];
+    let later: &[Language] = &[SystemVerilog];
+    for (languages, marked) in [
+        // In a region, beside other items, after an attribute, empty, and at
+        // each depth.
+        (both, "module m;\n  generate @generate wire t; endgenerate endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate wire a; @generate wire t; endgenerate wire b; endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate (* keep = 1 *) @generate wire t; endgenerate endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate @generate endgenerate @generate endgenerate endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate @generate @generate wire t; endgenerate endgenerate endgenerate\nendmodule\n"),
+        // In a block that stands in a region: of a conditional, of a case, of
+        // a loop and of no construct, and as a branch without `begin`.
+        (both, "module m;\n  generate if (1) begin : g @generate wire t; endgenerate end endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate case (1) 1: begin : g @generate wire t; endgenerate end endcase endgenerate\nendmodule\n"),
+        (both, "module m;\n  genvar i;\n  generate for (i = 0; i < 2; i = i + 1) begin : g @generate wire t; endgenerate end endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate begin : g @generate wire t; endgenerate end endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate if (1) @generate wire t; endgenerate else @generate wire u; endgenerate endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate if (0) @generate endgenerate else @generate endgenerate endgenerate\nendmodule\n"),
+        // In a block or a branch with no region around it.
+        (later, "module m;\n  if (1) begin : g @generate wire t; endgenerate wire u; end\nendmodule\n"),
+        (later, "module m;\n  if (0) begin : g end else begin : h @generate wire t; endgenerate end\nendmodule\n"),
+        (later, "module m;\n  case (1) 0: @generate wire a; endgenerate default: begin @generate wire b; endgenerate end endcase\nendmodule\n"),
+        (later, "module m;\n  for (genvar i = 0; i < 2; i++) begin : g @generate wire t; endgenerate end\nendmodule\n"),
+        (later, "module m;\n  for (genvar i = 0; i < 2; i++) @generate wire t; endgenerate\nendmodule\n"),
+        // In the other bodies a region is an item of.
+        (later, "interface i;\n  generate @generate wire t; endgenerate endgenerate\nendinterface\n"),
+        (later, "interface i;\n  if (1) begin : g @generate wire t; endgenerate end\nendinterface\n"),
+        (later, "program p;\n  generate @generate wire t; endgenerate endgenerate\nendprogram\n"),
+        (later, "program p;\n  if (1) begin : g @generate wire t; endgenerate end\nendprogram\n"),
+        // What stays accepted: a region of a body, two side by side, and a
+        // region nested in a checker, whose `generate_item` is a
+        // `checker_or_generate_item`, which derives one (IEEE 1800 A.1.8).
+        (both, "module m;\n  generate wire t; endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate wire t; endgenerate generate wire u; endgenerate\nendmodule\n"),
+        (later, "interface i;\n  generate wire t; endgenerate\nendinterface\n"),
+        (later, "program p;\n  generate wire t; endgenerate\nendprogram\n"),
+        (later, "checker c;\n  generate logic t; endgenerate\nendchecker\n"),
+        (later, "checker c;\n  generate generate logic t; endgenerate endgenerate\nendchecker\n"),
+        (later, "checker c;\n  if (1) begin : g generate logic t; endgenerate end\nendchecker\n"),
+        (later, "module m;\n  checker c; generate generate logic t; endgenerate endgenerate endchecker\nendmodule\n"),
+    ] {
+        let (source, expected) = nested_regions(marked);
+        for language in languages {
+            let parsed = language.parse(&source);
+            assert_eq!(parsed.render("t"), expected, "{language:?}: {source}");
+            assert_eq!(parsed.syntax().text(), source, "the tree does not round-trip");
+        }
+    }
+}
+
+/// The view reads the items of a nested generate region where the region
+/// stands, at any depth, so nothing that names one of them is reported for
+/// the nesting.
+#[test]
+fn the_items_of_a_nested_generate_region_are_read_where_the_region_stands() {
+    fn wires(items: impl Iterator<Item = ast::GenerateItem>) -> Vec<String> {
+        items
+            .map(|item| match item.kind() {
+                ast::GenerateKind::Item(Item::Net(net)) => net
+                    .syntax()
+                    .child_node(DECL_ITEM)
+                    .and_then(ast::DeclItem::cast)
+                    .and_then(|declared| declared.name().map(str::to_owned))
+                    .expect("a name"),
+                kind => panic!("not a net: {kind:?}"),
+            })
+            .collect()
+    }
+    const ITEMS: &str = "wire a; generate wire b; generate wire c; endgenerate wire d; \
+                         endgenerate generate endgenerate wire e;";
+    for (source, kind) in [
+        (
+            format!("module m; generate {ITEMS} endgenerate endmodule"),
+            GENERATE_REGION,
+        ),
+        (
+            format!("module m; generate if (1) begin : g {ITEMS} end endgenerate endmodule"),
+            GENERATE_BLOCK,
+        ),
+    ] {
+        let parsed = parse(&source);
+        let node = parsed
+            .syntax()
+            .descendants()
+            .find(|node| node.kind() == kind)
+            .expect("the construct");
+        let found = if kind == GENERATE_BLOCK {
+            wires(ast::GenerateBlock::cast(node).unwrap().items())
+        } else {
+            wires(ast::GenerateRegion::cast(node).unwrap().items())
+        };
+        assert_eq!(found, ["a", "b", "c", "d", "e"], "{source}");
+    }
+}
+
+/// A region that lacks its `endgenerate` leaves the next one inside it: the
+/// nesting and the missing keyword are both reported.
+#[test]
+fn a_generate_region_after_one_without_its_closer_is_reported_with_the_missing_closer() {
+    for body in ["wire b;", ""] {
+        let source =
+            format!("module m;\n  generate wire a;\n  generate {body} endgenerate\nendmodule\n");
+        let parsed = parse(&source);
+        assert_eq!(
+            reported_positions(&parsed, &source),
+            [(3, 3), (4, 1)],
+            "{source}\n{}",
+            parsed.render("t")
+        );
+    }
 }
 
 #[test]
@@ -4919,6 +5063,35 @@ fn a_pathpulse_specparam_takes_a_reject_limit_and_an_error_limit() {
         "module m; specify specparam pathpulse$ = (1, 2); endspecify endmodule",
     ] {
         assert!(!iapyx_syntax::parse(source).is_ok(), "{source}");
+    }
+}
+
+/// The ports of a task or a function are those its header lists in
+/// parentheses, and those its body declares when the header has no list
+/// (IEEE 1800-2017 A.2.6, A.2.7). The body keeps a port declared beside a
+/// list as an item.
+#[test]
+fn the_ports_of_a_subroutine_are_those_of_its_header_or_of_its_body() {
+    for (header, ports) in [
+        ("(input a, input b)", &["a", "b"][..]),
+        ("()", &[]),
+        ("", &["c", "d"]),
+    ] {
+        let parsed = ok(&format!(
+            "module m;\n  function f{header}; input c; input d; f = 1; endfunction\n  \
+             task t{header}; input c; input d; ; endtask\nendmodule\n"
+        ));
+        let function =
+            ast::FunctionDecl::cast(parsed.syntax().descendant(FUNCTION_DECL).unwrap()).unwrap();
+        let task = ast::TaskDecl::cast(parsed.syntax().descendant(TASK_DECL).unwrap()).unwrap();
+        let of_function: Vec<_> = function.ports().collect();
+        let of_task: Vec<_> = task.ports().collect();
+        for found in [of_function, of_task] {
+            let names: Vec<_> = found.iter().filter_map(ast::TfPort::name).collect();
+            assert_eq!(names, ports, "{header}");
+        }
+        assert_eq!(function.items().count(), 2, "{header}");
+        assert_eq!(task.items().count(), 2, "{header}");
     }
 }
 
