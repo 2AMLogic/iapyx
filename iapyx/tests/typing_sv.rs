@@ -27493,3 +27493,20 @@ fn a_case_inside_traverses_an_array_item_and_rejects_an_aggregate_selector() {
         "the selector of `case ... inside` shall be integral or a string",
     );
 }
+
+/// A declaration of the body that is no argument is read on the way to the
+/// one that completes `a`. The argument has its type all the same, and each
+/// call reports the declaration that has none.
+#[test]
+fn each_call_reports_a_bad_declaration_above_a_completed_argument() {
+    let scope = scope_of_sv(
+        "function automatic int f; input a; reg x [missing:0]; \
+         localparam N = 8; reg [N-1:0] a; f = 1; endfunction",
+    );
+    let missing = "`missing` is not a name this scope knows";
+    for (text, count) in [("$bits(f(1))", 1), ("$bits(f(1)) + $bits(f(2))", 2)] {
+        let mut diagnostics = Diagnostics::new();
+        let _ = typed_diags(&scope, text, &mut diagnostics);
+        assert_eq!(diagnostics.messages(), vec![missing; count], "{text}");
+    }
+}
