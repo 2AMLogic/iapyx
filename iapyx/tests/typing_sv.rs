@@ -19219,13 +19219,17 @@ fn calls_bind_actuals_to_formals_in_both_typing_modes() {
         ("pick(4, .b(8))", 48),
         ("pick(,8)", 28),
         ("pick(.b())", 23),
-        // The default of `b` names the argument `P` declared before it,
-        // not the parameter of the scope (IEEE 1800-2017 §23.9).
-        ("from_default(7)", 7),
     ] {
         assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
         assert_eq!(eval_sv(&scope, call).to_i128(), Some(result), "{call}");
     }
+    assert_eq!(typed_sv(&scope, "from_default(7)"), DataType::int());
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "from_default(7)", &mut diagnostics).is_none());
+    assert!(
+        matches!(diagnostics.messages().as_slice(), [message] if message.starts_with("`P` is a variable:")),
+        "{diagnostics:?}"
+    );
     assert_eq!(typed_sv(&scope, "pick(.b(v))"), DataType::int());
     for call in [
         "need(3)",
@@ -19259,8 +19263,8 @@ fn calls_bind_actuals_to_formals_in_both_typing_modes() {
 /// an array, a type or a function. The other names are read where the
 /// function was declared (§13.5.3). An argument declared after the default
 /// is not declared yet where the default stands (§6.5), so there the name is
-/// the scope's. A call that is typed and a call that is evaluated read the
-/// default alike.
+/// the scope's. In a constant call a default may query the type of the
+/// argument, but reading its value is an error (§13.4.3).
 #[test]
 fn a_default_reads_an_earlier_argument_before_a_name_of_the_declaring_scope() {
     let scope = scope_of_sv(
@@ -19273,15 +19277,24 @@ fn a_default_reads_an_earlier_argument_before_a_name_of_the_declaring_scope() {
          function automatic int over_function(input int G=2, input int b=G(1)); return b; endfunction \
          function automatic int later(input int a=L, input int L=1); return a; endfunction",
     );
+    for (call, formal) in [
+        ("over_parameter(7)", "P"),
+        ("over_parameter()", "P"),
+        ("over_parameter(.P(7))", "P"),
+        ("over_variable(7)", "V"),
+        ("over_array(7)", "A"),
+    ] {
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, call, &mut diagnostics).is_none());
+        let messages = diagnostics.messages();
+        assert!(
+            matches!(messages.as_slice(), [message] if message.starts_with(&format!("`{formal}` is a variable:"))),
+            "{call}: {messages:?}"
+        );
+    }
     for (call, result) in [
-        ("over_parameter(7)", 7),
-        ("over_parameter()", 2),
-        ("over_parameter(.P(7))", 7),
         ("over_parameter(7, 3)", 3),
-        // The scope's `V` has no constant value and its `A` is no `int`:
-        // read for the default, each would refuse the call.
-        ("over_variable(7)", 7),
-        ("over_array(7)", 7),
         // The type of the scope is a byte, and the argument an `int`.
         ("over_type(7)", 32),
         ("later()", 9),
@@ -19329,8 +19342,8 @@ fn enum_queries_in_a_default_use_the_type_of_the_earlier_argument() {
             let scope = scope_of_sv(&format!(
                 "typedef enum {{ A=2, B=4, C=7 }} e_t; int i; {outer} \
                  localparam e_t aa[2] = '{{A, B}}; \
-                 function automatic int f(input e_t a[2], input int b=a[i].{method}, c=b); \
-                   return c; endfunction"
+                 function automatic int f(input e_t a[2], input int b=a[i].{method}, c=$bits(b)); \
+                   return b; endfunction"
             ));
             for (call, expected) in [("f(aa)", result), ("0 && f(aa)", 0)] {
                 let mut diagnostics = Diagnostics::new();
@@ -19354,7 +19367,7 @@ fn a_struct_member_in_a_default_requires_a_constant_index_of_the_earlier_argumen
              function automatic int f(input s_t a[2], input int b=a[i].num, input int i=0); \
                return b; endfunction"
         ));
-        for call in ["f(aa)", "0 && f(aa)"] {
+        for (call, variable) in [("f(aa)", "a"), ("0 && f(aa)", "i")] {
             let mut diagnostics = Diagnostics::new();
             assert!(
                 eval_sv_diags(&scope, call, &mut diagnostics).is_none(),
@@ -19364,7 +19377,7 @@ fn a_struct_member_in_a_default_requires_a_constant_index_of_the_earlier_argumen
                 diagnostics
                     .messages()
                     .iter()
-                    .any(|message| message.contains("`i` is a variable")),
+                    .any(|message| message.contains(&format!("`{variable}` is a variable"))),
                 "{outer} {call}: {diagnostics:?}"
             );
         }

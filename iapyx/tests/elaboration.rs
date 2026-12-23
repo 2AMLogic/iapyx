@@ -28250,40 +28250,32 @@ fn a_default_value_of_an_argument_is_read_in_the_scope_of_the_subroutine_and_use
 /// default: a default is written in the subroutine, where the local item
 /// is the one used (IEEE 1800-2017 §23.9), and the names the subroutine
 /// does not declare are read where it was declared (§13.5.3). Lowering
-/// names the argument, a constant call has the value the call gave that
-/// argument, a call is typed by the type of the argument, and a call that
+/// names the argument, a constant call reports its value read (§13.4.3),
+/// a call is typed by the type of the argument, and a call that
 /// is typed but not run checks the default among the arguments. An
 /// argument declared after the default is not declared yet where the
 /// default stands (§6.5), and the name is the module's for each reader.
 #[test]
 fn a_name_in_a_default_value_is_an_earlier_argument_before_a_name_of_the_module() {
-    // The value: `Q` is 7, the argument the call gave, and the default
-    // lowering holds for `b` names that argument.
-    let found = systemverilog(concat!(
-        "module leaf; endmodule\n",
-        "module top;\n",
-        "  localparam P = 6;\n",
-        "  function automatic int from_default(input int P = 2, input int b = P);\n",
-        "    return b;\n",
-        "  endfunction\n",
-        "  localparam int Q = from_default(7);\n",
-        "  if (Q == 7) begin : reads_argument leaf u(); end\n",
-        "  if (Q == 6) begin : reads_module leaf u(); end\n",
-        "  int r;\n",
-        "  initial r = from_default(7);\n",
-        "endmodule\n",
+    let module = "module top;\n  localparam P = 6;\n  \
+                  function automatic int from_default(input int P = 2, input int b = P);\n    \
+                  return b;\n  endfunction";
+    let found = systemverilog(&format!(
+        "{module}\n  int r; initial r = from_default(7);\nendmodule"
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
-    assert!(found.design.is_complete());
     let (from_default, _) = subroutine(&found, "from_default");
     assert_eq!(
         path_of(&found, from_default.arguments[1].default.unwrap()),
         "top.from_default.P"
     );
-    assert_eq!(top_parameter(&found, "Q"), Some(Const::int(7, 32, true)));
-    assert!(found.design.find("top.reads_argument.u").is_some());
-    assert!(found.design.find("top.reads_module.u").is_none());
 
+    let found = systemverilog(&format!(
+        "{module}\n  localparam int Q = from_default(7);\nendmodule"
+    ));
+    assert_eq!(problems(&found, Severity::Error), [
+        "top.sv:3:70: `P` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"
+    ]);
     // The type: the module's `P` is an array, which is no value of an
     // `int` argument, and each call is typed by the argument `P`: in a
     // statement, and in the initializer of a variable of the module and of
@@ -28412,13 +28404,13 @@ fn a_name_in_a_default_value_is_an_earlier_argument_before_a_name_of_the_module(
 /// The module's `a` is 1, and the default reads the argument (§23.9).
 #[test]
 fn each_call_that_is_not_run_checks_a_default_with_its_own_arguments() {
-    for (initializer, legal) in [
-        ("0 && f(0)", true),
-        ("0 && (f(0) + f(0))", true),
-        ("0 && f(1)", false),
-        ("f(0) + f(1)", false),
-        ("0 && (f(0) + f(1))", false),
-        ("0 && (f(1) + f(0))", false),
+    for (initializer, variable) in [
+        ("0 && f(0)", None),
+        ("0 && (f(0) + f(0))", None),
+        ("0 && f(1)", Some("signal")),
+        ("f(0) + f(1)", Some("a")),
+        ("0 && (f(0) + f(1))", Some("signal")),
+        ("0 && (f(1) + f(0))", Some("signal")),
     ] {
         let found = systemverilog(&format!(
             "module top; localparam int a = 1; int signal; \
@@ -28426,7 +28418,17 @@ fn each_call_that_is_not_run_checks_a_default_with_its_own_arguments() {
                return b; endfunction \
              localparam int Q = {initializer}; endmodule"
         ));
-        if legal {
+        if let Some(variable) = variable {
+            let errors = problems(&found, Severity::Error);
+            assert!(
+                !errors.is_empty()
+                    && errors
+                        .iter()
+                        .all(|error| error.contains(&format!("`{variable}` is a variable"))),
+                "{initializer}: {}",
+                found.render()
+            );
+        } else {
             assert!(
                 found.diagnostics.is_empty(),
                 "{initializer}: {}",
@@ -28436,16 +28438,6 @@ fn each_call_that_is_not_run_checks_a_default_with_its_own_arguments() {
                 top_parameter(&found, "Q"),
                 Some(Const::int(0, 32, true)),
                 "{initializer}"
-            );
-        } else {
-            let errors = problems(&found, Severity::Error);
-            assert!(
-                !errors.is_empty()
-                    && errors
-                        .iter()
-                        .all(|error| error.contains("`signal` is a variable")),
-                "{initializer}: {}",
-                found.render()
             );
         }
     }
@@ -29719,28 +29711,83 @@ fn an_initializer_call_reads_an_omitted_default_among_the_bound_arguments() {
     }
 }
 
-/// A constant call reads an omitted default among the bound arguments
-/// too, and with their values: `f(4)` is 5, the size of the array the
-/// initializer copies (IEEE 1800-2017 §13.5.3, §7.6).
+/// A constant call does not read an omitted default among the bound
+/// arguments. A default of a constant function shall be a constant
+/// expression (IEEE 1800-2017 §13.4.3), and an argument is a variable of
+/// the function, none of the operands §11.2.1 gives a constant expression,
+/// whatever constant the call bound to it: `f(4)` with `b = a + 1` is
+/// refused at the `a` of the default, as Icarus Verilog 13.0 and Verilator
+/// 5.054 refuse it. An argument the call supplies is a variable to a later
+/// default as well, and so is the argument of a function a constant
+/// function calls, which is held to the rules of a constant function too.
+/// A default that reads a parameter of the module is a constant expression,
+/// and so is one that reads the type of an argument and not its value,
+/// `$bits(a)` (§20.6.2).
 #[test]
-fn a_constant_call_reads_an_omitted_default_among_the_bound_arguments() {
-    for (size, expected) in [(5, None), (4, Some(Code::Assignment))] {
-        let found = systemverilog(&format!(
-            "module top;
-               function automatic int f(input int a, input int b = a + 1, input int c = b);
-                 return c;
-               endfunction
-               localparam int P = f(4);
-               task automatic t();
-                 int q[{size}];
-                 int r[P] = q;
-                 $display(r[0]);
-               endtask
-               initial t();
-             endmodule"
-        ));
-        let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
-        assert_eq!(codes, expected.as_slice(), "{size}: {}", found.render());
+fn a_constant_call_does_not_read_an_omitted_default_among_the_bound_arguments() {
+    let read = |functions: &str, call: &str| {
+        systemverilog(&format!(
+            "module top;\n  localparam int K = 4;\n  {functions}\n  localparam int Q = {call};\n\
+             endmodule\n"
+        ))
+    };
+    let variable = |position: &str, name: &str| {
+        format!(
+            "top.sv:{position}: `{name}` is a variable: a constant expression may only read \
+             parameters, localparams, specparams, genvars and the members of enums"
+        )
+    };
+    let two = "function automatic int f(input int a, input int b = a + 1); return b; endfunction";
+    let three = "function automatic int f(input int a, input int b = a + 1, input int c = b); \
+                 return c; endfunction";
+    let nested = "function automatic int g(input int a, input int b = a + 1); return b; \
+                  endfunction\n  \
+                  function automatic int f(input int x); return g(x); endfunction";
+    // An operand the default does not evaluate is an operand of it still,
+    // as one that names a variable of the module is.
+    let skipped = "function automatic int f(input int a, input int b = 0 && a); return b; \
+                   endfunction";
+    for (functions, call, position, name) in [
+        (two, "f(4)", "3:55", "a"),
+        (two, "f(.a(4))", "3:55", "a"),
+        (three, "f(4)", "3:55", "a"),
+        (three, "f(4, 5)", "3:76", "b"),
+        (nested, "f(4)", "3:55", "a"),
+        (skipped, "f(4)", "3:60", "a"),
+    ] {
+        let found = read(functions, call);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [variable(position, name)],
+            "{functions}, {call}: {}",
+            found.render()
+        );
+    }
+    let constant = "function automatic int f(input int a, input int b = K + 1); return b; \
+                    endfunction";
+    let query = "function automatic int f(input int a, input int b = $bits(a)); return b; \
+                 endfunction";
+    // The module's K is 32 bits. The same name in this default is the byte formal.
+    let shadow = "function automatic int f(input byte K, input int b = $bits(K)); return b; \
+                  endfunction";
+    for (functions, call, expected) in [
+        (constant, "f(4)", 5),
+        (constant, "f(.a(4))", 5),
+        (query, "f(4)", 32),
+        (shadow, "f(4)", 8),
+    ] {
+        let found = read(functions, call);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{functions}, {call}: {}",
+            found.render()
+        );
+        match &found.design.object(object(&found, "top.Q")).kind {
+            ObjKind::Param { value, .. } => {
+                assert_eq!(*value, Some(int_const(expected)), "{functions}, {call}");
+            }
+            other => panic!("top.Q is {other:?}"),
+        }
     }
 }
 

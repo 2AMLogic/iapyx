@@ -226,6 +226,14 @@ impl Evaluated {
     }
 }
 
+/// Why the evaluator is trying a value that the surrounding expression may
+/// not need. Only reachability in a skipped operand uses run-time defaults.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ValueProbe {
+    DeclarationConstant,
+    SkippedOperand,
+}
+
 /// A read of a syntax node within the two contexts of one mixed `inside`
 /// selector. Keep the context and the kind of scope/read in the key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -234,7 +242,7 @@ pub(super) struct SelectorRead {
     pub context: Context,
     pub want: bool,
     pub declaration_scope: bool,
-    pub probing_constant: bool,
+    pub value_probe: Option<ValueProbe>,
     pub in_type_reference: bool,
 }
 
@@ -540,8 +548,8 @@ pub struct Evaluator<'a> {
     /// The same lexical scope with only declaration-time values visible.
     pub(crate) constant_scope: &'a dyn Resolver,
     /// An optional constant fold may encounter a runtime system call.
-    /// Expressions that require constants are checked with this flag clear.
-    pub(super) probing_constant: bool,
+    /// Expressions that require constants are checked without a probe.
+    pub(super) value_probe: Option<ValueProbe>,
     /// A constant expression delegated by elaboration records functions
     /// used only in type queries.
     pub(super) in_elaboration_constant: bool,
@@ -599,7 +607,7 @@ impl<'a> Evaluator<'a> {
             fixed_slices: &[],
             lowered_formals: &[],
             constant_scope: scope,
-            probing_constant: false,
+            value_probe: None,
             in_elaboration_constant: false,
             skipped_reads: None,
             skipped_call_probe: None,
@@ -748,7 +756,7 @@ impl<'a> Evaluator<'a> {
             fixed_slices: &[],
             lowered_formals: &[],
             constant_scope: scope,
-            probing_constant: false,
+            value_probe: None,
             in_elaboration_constant: false,
             skipped_reads: self.skipped_reads.clone(),
             skipped_call_probe: self.skipped_call_probe,

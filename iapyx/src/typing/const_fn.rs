@@ -22,7 +22,9 @@ use iapyx_value::{Bit, Sign, Vec4};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
 use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum, name_range};
 use crate::typing::diagnostics::Diagnostics;
-use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF};
+use crate::typing::evaluator::{
+    checked_total, Context, Evaluated, Evaluator, Unwrapped, ValueProbe, SELF,
+};
 use crate::typing::expr::{
     integral_bits, signs_together, value_selections, variable_read, Bound, ReadPath, Selected,
     Selection,
@@ -227,9 +229,19 @@ impl Resolver for Locals<'_> {
 /// is read where the function was declared and never where it is called
 /// (§13.5.3). Lowering reads a default the same way, in the scope of the
 /// subroutine.
+///
+/// An argument is a variable of the function, whatever the call bound to
+/// it. The default of a constant function shall be a constant expression
+/// (§13.4.3), and a variable is no operand of one (§11.2.1), so a call read
+/// for its value gives the default the type of an argument and not its
+/// value (`constant_call`): `$bits(a)` is read, and `a + 1` is refused at
+/// the name. A call read for its type alone, or lowered to run, reads the
+/// default with what it bound.
 struct BoundArguments<'a> {
     parent: &'a dyn Resolver,
     bound: &'a BTreeMap<String, Binding>,
+    /// The call is read for its value, as a constant function call.
+    constant_call: bool,
 }
 
 impl BoundArguments<'_> {
@@ -253,6 +265,7 @@ impl Resolver for BoundArguments<'_> {
         let (name, rest) = path.split_first()?;
         match self.argument(name) {
             Some(_) if !rest.is_empty() => None,
+            Some(binding) if self.constant_call => binding.ty().cloned().map(Binding::variable),
             Some(binding) => Some(binding.clone()),
             None => self.parent.lookup(path),
         }
@@ -267,6 +280,7 @@ impl Resolver for BoundArguments<'_> {
 
     fn constant_name(&self, name: &str) -> ConstantName {
         match self.argument(name) {
+            Some(Binding::Value { .. }) if self.constant_call => ConstantName::Variable,
             Some(Binding::Value { value: None, .. }) => ConstantName::Variable,
             Some(Binding::Value { .. } | Binding::Type(_)) => ConstantName::ConstantOrType,
             Some(Binding::Function(_)) => ConstantName::Other,
@@ -388,7 +402,7 @@ impl<'a> Evaluator<'a> {
     /// require. A string expression under `$bits` needs a value even though
     /// the query and any referenced functions are never run.
     pub(super) fn skipped_logical_operand(&mut self, operand: &SyntaxElement) -> Evaluated {
-        if self.probing_constant || self.scope.is_constant_function() {
+        if self.value_probe.is_some() || self.scope.is_constant_function() {
             return self.eval_element(operand, SELF, false);
         }
         let SyntaxElement::Node(node) = operand else {
@@ -452,7 +466,7 @@ impl<'a> Evaluator<'a> {
     ) -> Option<Value> {
         let mut diagnostics = Diagnostics::new();
         let mut probe = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
-        probe.probing_constant = true;
+        probe.value_probe = Some(ValueProbe::SkippedOperand);
         let value = read(&mut probe);
         if diagnostics.is_empty() {
             value
@@ -951,11 +965,15 @@ impl<'a> Evaluator<'a> {
             let default_scope = BoundArguments {
                 parent: declaring_scope,
                 bound: &variables,
+                // A skipped operand may need the run-time result to determine
+                // which arm it would read. Its probe never supplies a constant
+                // expression value.
+                constant_call: want && self.value_probe != Some(ValueProbe::SkippedOperand),
             };
             let read_default = |evaluator: &mut Self, default: &SyntaxNode| -> Evaluated {
-                let probing_constant = evaluator.probing_constant;
+                let value_probe = evaluator.value_probe;
                 let mut default_in = evaluator.in_scope(&default_scope);
-                default_in.probing_constant = probing_constant;
+                default_in.value_probe = value_probe;
                 default_in
                     .assignment_pattern(default, Some(&port_type), want)
                     .unwrap_or_else(|| default_in.value_of_node(default, ctx, want))
@@ -1519,10 +1537,10 @@ impl Frame<'_> {
             read_values: false,
             ..locals
         };
-        let probing_constant = evaluator.probing_constant;
+        let value_probe = evaluator.value_probe;
         let mut inner = evaluator.in_scope(&locals);
         inner.constant_scope = &declarations;
-        inner.probing_constant = probing_constant;
+        inner.value_probe = value_probe;
         // A pop written as an operand of a larger expression writes the
         // queue while the expression is read (`pop_operand`), and `first`,
         // `last`, `next` and `prev` of an associative array write the key

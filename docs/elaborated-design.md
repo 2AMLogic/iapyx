@@ -545,17 +545,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   containing the subroutine declaration each time a call using the
   default is made", read here as placing the names the subroutine does
   not declare where it is declared and not where it is called, as the
-  example of that clause shows, and as giving the argument the value the
-  call bound. Taken alone, that sentence would give the name of the
-  scope, which neither pinned reference reads;
+  example of that clause shows. Lowering binds the default of `b` to
+  `top.f.P`, so the run-time call `f(7)` passes 7 for `b`. A constant
+  call reports a variable read at `P` in the default (§13.4.3, §11.2.1).
+  A default of `$bits(P)` reads only the formal's type and gives 32.
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
-  records what each does. Every reader of a default follows the rule:
-  lowering, the constant evaluator for a call it runs and for one it
-  only types, and its check of a call that is typed but not run. So
-  `f(7)` is 7 in a constant expression and names `top.f.P` in the
-  design, and a call is typed by the type of the argument whatever the
-  scope declares by the name; an argument hides a function of its name
-  too.
+  records how the pinned references handle each call.
   A default on an `output`, an `inout` or a `ref` argument is not read. A
   variable or an event the body declares is an object of the scope of the
   subroutine, `top.f.c` for a `c` declared in `f`. An initializer of a

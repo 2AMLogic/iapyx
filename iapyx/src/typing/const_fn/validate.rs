@@ -377,6 +377,7 @@ fn referenced_bodies(
                 let default_scope = super::BoundArguments {
                     parent: lexical.resolver(),
                     bound: &bound,
+                    constant_call: false,
                 };
                 walk(
                     vec![Visit::Node(default, call.access)],
