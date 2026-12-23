@@ -440,7 +440,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - Constant functions: arguments, local variables, assignments, a whole array, an element of a fixed-size array at the index the declared range names, with a select inside the element, by a compound assignment or `++`, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain;
 - an index of a path in a statement the call does not run is checked for the names in it, and needs a constant value where the statement runs;
 - the name of a supported constant system function written in another case is reported in an index whether or not the statement runs, and a runtime system function in one is accepted where the statement does not run;
-- an index outside the declared range, or one with an `x` or a `z`, gives no element a value
+- an index outside the declared range, or one with an `x` or a `z`, gives no element a value;
+- the rules of the body that need neither a type nor a scope, decided once for this reader and for elaboration: a `break` and a `continue` outside a loop and a `return` without a value are errors where they stand, in a statement that does not run and in a call that is not made
 
 **Implemented by**
 
@@ -451,6 +452,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`
 - `tests/typing.rs::a_constant_function_local_keeps_its_unpacked_range`
 - `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`
+- `tests/typing_sv.rs::a_constant_function_reports_a_jump_outside_a_loop_and_a_return_without_a_value`
 - `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`
 - `tests/typing.rs::a_constant_function_that_does_not_end_is_reported`
 - `tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`
@@ -1665,6 +1667,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_foreach_iterates_the_elements_of_a_dynamic_array_and_a_queue`
 - `tests/typing_sv.rs::a_foreach_iterates_a_dynamic_array_or_a_queue_nested_in_another_dimension`
 - `tests/typing_sv.rs::foreach_headers_are_checked_without_executing_the_loop_or_call`
+- `tests/typing_sv.rs::a_constant_function_reports_a_jump_outside_a_loop_and_a_return_without_a_value`
 - `tests/typing_differential.rs::foreach_over_nested_dynamic_arrays_and_queues_match_verilator_at_runtime`
 - `tests/typing_sv.rs::a_foreach_iterates_an_associative_array_nested_in_another_dimension`
 - `tests/typing_differential.rs::foreach_over_nested_associative_arrays_match_verilator_at_runtime`

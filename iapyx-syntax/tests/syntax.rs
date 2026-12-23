@@ -2582,6 +2582,69 @@ fn trivia_does_not_repeat_a_stuck_constraint_diagnostic() {
 }
 
 #[test]
+fn body_item_recovery_reports_the_token_once_with_or_without_attributes() {
+    for (language, attributed, token) in [
+        (
+            Language::SystemVerilog,
+            "module a;\n(* keep *) package p; endpackage\nendmodule",
+            "package",
+        ),
+        (
+            Language::SystemVerilog,
+            "package p;\n(* keep *) endgenerate\nendpackage",
+            "endgenerate",
+        ),
+        (
+            Language::SystemVerilog,
+            "(* keep *) extern int y;",
+            "extern",
+        ),
+        (
+            Language::Verilog2005,
+            "module a;\n(* keep *) primitive p; endprimitive\nendmodule",
+            "primitive",
+        ),
+    ] {
+        let plain = attributed.replace("(* keep *) ", "");
+        for source in [attributed, &plain] {
+            let parsed = language.parse(source);
+            let start = TextSize::of(source.find(token).unwrap());
+            let messages: Vec<_> = parsed
+                .diagnostics()
+                .iter()
+                .filter(|diagnostic| diagnostic.range.start == start)
+                .map(|diagnostic| diagnostic.message.as_str())
+                .collect();
+            assert_eq!(
+                messages,
+                [format!("expected a module item, found `{token}`")],
+                "{source}"
+            );
+            assert_eq!(parsed.syntax().text(), source);
+        }
+    }
+}
+
+#[test]
+fn body_item_recovery_preserves_the_missing_semicolon_diagnostic() {
+    for source in [
+        "module a;\nwire w endgenerate\nendmodule",
+        "package p;\nint w endgenerate\nendpackage",
+    ] {
+        let parsed = Language::SystemVerilog.parse(source);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!("{source}\n{}", parsed.render("t.sv"));
+        };
+        assert_eq!(diagnostic.message, "expected `;`, found `endgenerate`");
+        assert_eq!(
+            diagnostic.range,
+            TextRange::at(source.find("endgenerate").unwrap(), "endgenerate".len())
+        );
+        assert_eq!(parsed.syntax().text(), source);
+    }
+}
+
+#[test]
 fn a_token_no_item_reads_is_reported_once_after_a_good_item_of_a_module_body() {
     // Each pair differs only in the white space before the offending
     // token, which the recovery's error node emits before it skips.
