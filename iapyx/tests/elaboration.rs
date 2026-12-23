@@ -2026,6 +2026,58 @@ fn timeunit_and_timeprecision_override_the_directive() {
     assert_eq!(scale("s"), Some("10ns/10ns".to_owned()));
 }
 
+/// A `timeunit` or `timeprecision` declaration gives its unit, and its
+/// precision, as time literals (IEEE 1800-2017 §3.14.2.2), and an underscore
+/// may separate the digits of the number of a time literal (§5.7.1), but
+/// may not be its first character: `1_0ns` reads as `10ns`, where `_10ns`
+/// does not read. A number that is not 1, 10 or 100 once its underscores
+/// are removed is reported, quoting the literal as written. The `timescale`
+/// directive is read as it was.
+#[test]
+fn a_timeunit_declaration_reads_an_underscore_in_its_number() {
+    let found = systemverilog(concat!(
+        "`timescale 1us / 1ps\n",
+        "module a; timeunit 1_0ns; wire w; endmodule\n",
+        "module b; timeunit 10ns; wire w; endmodule\n",
+        "module c; timeunit 1us / 1_0ns; wire w; endmodule\n",
+        "module d; timeprecision 1_0ns; wire w; endmodule\n",
+        "module e; timeunit 10_ns; wire w; endmodule\n",
+        "module f; timeunit 2_0ns; wire w; endmodule\n",
+        "module g; timeunit _10ns; wire w; endmodule\n",
+        "`timescale 1_0ns / 1ps\n",
+        "module h; wire w; endmodule\n",
+        "`timescale 10ns / 1ps\n",
+        "module i; wire w; endmodule\n",
+    ));
+    let design = &found.design;
+    let scale = |path: &str| {
+        design
+            .instance(instance(&found, path))
+            .time_scale
+            .map(|scale| scale.to_string())
+    };
+    assert_eq!(scale("a"), Some("10ns/1ps".to_owned()));
+    assert_eq!(scale("b"), scale("a"));
+    assert_eq!(scale("c"), Some("1us/10ns".to_owned()));
+    assert_eq!(scale("d"), Some("1us/10ns".to_owned()));
+    assert_eq!(scale("e"), scale("a"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:9:1: `timescale` reads `1_0ns / 1ps`, which is not a time unit with an \
+             optional precision"
+                .to_owned(),
+            "top.sv:7:11: `2_0ns` does not read as a time unit".to_owned(),
+            "top.sv:8:11: `_10ns` does not read as a time unit".to_owned(),
+        ]
+    );
+    // What does not read leaves the scale it started from: the directive's.
+    assert_eq!(scale("f"), Some("1us/1ps".to_owned()));
+    assert_eq!(scale("g"), Some("1us/1ps".to_owned()));
+    assert_eq!(scale("h"), Some("1us/1ps".to_owned()));
+    assert_eq!(scale("i"), Some("10ns/1ps".to_owned()));
+}
+
 // ---- what the kernel reads --------------------------------------------------
 
 #[test]
