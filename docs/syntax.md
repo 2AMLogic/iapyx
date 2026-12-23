@@ -254,6 +254,20 @@ the file still parses.
   5.054 reads it as 1364-2005 and as 1800-2017. This parser reads it, as
   the grammar does, and records the disagreement here and in
   [`elaboration-coverage.md`](elaboration-coverage.md).
+- A `const ref` port is declared in the body of a task or a function as
+  `input`, `output`, `inout` and `ref` are, after any attribute instances:
+  `tf_port_direction ::= port_direction | const ref`, and
+  `tf_port_declaration ::= { attribute_instance } tf_port_direction [ var ]
+  data_type_or_implicit list_of_tf_variable_identifiers ;` (IEEE 1800-2017
+  A.2.7). So `const ref int r;` there is a `TF_PORT` whose `is_const` is
+  set and whose direction is `ref`, and the declarations after it are read.
+  A `begin`/`end` block takes block item declarations alone, and none of
+  them declares a port (A.2.8, A.6.3 `seq_block`), so the same line there
+  is still an error, `expected a data type` at the `ref`; both references
+  refuse it with a syntax error. They disagree on the port of a subroutine:
+  Icarus Verilog 13.0 reports a syntax error at the declaration under
+  `-g2012`, and Verilator 5.054 reads it. This parser reads it, as the
+  grammar does, and records the disagreement here.
 - A block comment on a compiler-directive line ends the directive's
   arguments for `` `timescale ``, `` `include ``, `` `ifdef `` and the rest
   (§19.3.1). The comment is its own trivia token, so it may span lines, an
