@@ -148,8 +148,17 @@ struct Frame<'a> {
     /// Names whose initial values could change before a predicate. Populated
     /// when a skipped call needs to fold its predicates.
     modified_locals: Option<HashSet<String>>,
+    /// Whether the two logs below are kept, as the argument types of a
+    /// constant call are resolved ([`super::formals`]).
+    recording: Cell<bool>,
+    /// The names read through the frame whose binding is unread, since the
+    /// last read began.
+    unread: RefCell<Vec<String>>,
+    /// Each name bound since the last read began, with what it held before.
+    bound: RefCell<Vec<(String, Option<Local>)>>,
 }
 
+#[derive(Clone)]
 enum Local {
     FunctionResult(Binding, Option<AggregateSize>),
     Variable(Binding, Option<AggregateSize>),
@@ -179,6 +188,25 @@ struct Locals<'a> {
     bindings: &'a RefCell<BTreeMap<String, Local>>,
     read_values: bool,
     constant_function: bool,
+    recording: &'a Cell<bool>,
+    unread: &'a RefCell<Vec<String>>,
+}
+
+/// A binding the frame holds only to hide the name around the function
+/// until what it declares can be read. The error type is the whole test,
+/// so a name that has it for another reason, as `reg w [zz-1:0];` gives
+/// `w`, reads as unread too, and a declaration that names it waits with
+/// the diagnostics of its reading dropped. That loses no report: the error
+/// that gave the name its type is reported where the name is bound, and a
+/// declaration that waits is read again, once what it named is complete or
+/// by the walk of the body the call makes once every argument has its
+/// type. An argument completed from such a name never has one, and is
+/// reported as completed from a circle, after that error.
+fn unread(local: &Local) -> bool {
+    match local.binding() {
+        Binding::Type(ty) => *ty == DataType::Error,
+        binding => binding.ty() == Some(&DataType::Error),
+    }
 }
 
 impl Resolver for Locals<'_> {
@@ -205,7 +233,13 @@ impl Resolver for Locals<'_> {
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         let (name, rest) = path.split_first()?;
         let bindings = self.bindings.borrow();
-        match bindings.get(identifier_key(name)) {
+        let found = bindings.get(identifier_key(name));
+        if self.recording.get() && found.is_some_and(unread) {
+            self.unread
+                .borrow_mut()
+                .push(identifier_key(name).to_owned());
+        }
+        match found {
             Some(_) if !rest.is_empty() => None,
             Some(
                 Local::Variable(binding, _)
@@ -1822,6 +1856,9 @@ impl<'a> Frame<'a> {
             disable_targets: validate::DisableTargets::new(),
             constant_function: false,
             modified_locals: None,
+            recording: Cell::new(false),
+            unread: RefCell::new(Vec::new()),
+            bound: RefCell::new(Vec::new()),
         }
     }
 }
@@ -1931,6 +1968,11 @@ impl Frame<'_> {
     fn bind(&mut self, name: &str, local: Local) {
         let name = identifier_key(name).to_owned();
         let previous = self.bindings.borrow_mut().insert(name.clone(), local);
+        if self.recording.get() {
+            self.bound
+                .borrow_mut()
+                .push((name.clone(), previous.clone()));
+        }
         if let Some(block) = self.shadowed.last_mut() {
             block.push((name, previous));
         }
@@ -2034,6 +2076,8 @@ impl Frame<'_> {
             bindings: &self.bindings,
             read_values: true,
             constant_function: self.constant_function,
+            recording: &self.recording,
+            unread: &self.unread,
         };
         // A pattern key may use a local's type, but its current value is
         // available only to expressions executed by this call (§10.9.1).
@@ -4953,6 +4997,7 @@ impl Frame<'_> {
 }
 
 /// The width reserved for an aggregate and its stored payload.
+#[derive(Clone)]
 struct AggregateSize {
     bits: u128,
     /// Whether a declared width was reserved.

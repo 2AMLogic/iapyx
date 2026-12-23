@@ -31813,6 +31813,164 @@ fn locals(found: &Elaborated, id: iapyx::design::SubroutineId) -> Vec<String> {
         .collect()
 }
 
+/// An argument that writes neither a direction nor a type takes both from
+/// the argument before it (IEEE 1800-2017 §13.3, §13.4), whether the header
+/// or the body declares it, in either language. Read as Verilog-2005 the
+/// name of an argument is a node of its own, and the header lowered the `b`
+/// of `f(input [7:0] a, b)` as one bit.
+#[test]
+fn an_argument_that_writes_only_its_name_inherits_the_type_in_both_languages() {
+    let text = concat!(
+        "module top;\n",
+        "  function [15:0] f(input [7:0] a, b); f = b; endfunction\n",
+        "  function [15:0] g; input [7:0] a, b; g = b; endfunction\n",
+        "  task t(input [7:0] a, b, output integer c, d); d = b; endtask\n",
+        "  task u(input real a, b, input signed [3:0] c, d, input e, g); ; endtask\n",
+        "  integer x, y;\n",
+        "  initial begin t(1, 200, x, y); $display(\"%0d %0d %0d\", f(1, 200), g(1, 200), y); end\n",
+        "endmodule\n",
+    );
+    for found in [plain(text), systemverilog(text)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let read = |name| arguments(&found, subroutine(&found, name).1);
+        assert_eq!(
+            read("f"),
+            ["input logic [7:0] top.f.a", "input logic [7:0] top.f.b"]
+        );
+        assert_eq!(
+            read("g"),
+            ["input logic [7:0] top.g.a", "input logic [7:0] top.g.b"]
+        );
+        assert_eq!(
+            read("t"),
+            [
+                "input logic [7:0] top.t.a",
+                "input logic [7:0] top.t.b",
+                "output integer top.t.c",
+                "output integer top.t.d"
+            ]
+        );
+        assert_eq!(
+            read("u"),
+            [
+                "input real top.u.a",
+                "input real top.u.b",
+                "input signed logic [3:0] top.u.c",
+                "input signed logic [3:0] top.u.d",
+                "input logic top.u.e",
+                "input logic top.u.g"
+            ]
+        );
+    }
+}
+
+/// An attribute instance stands apart from the type of an argument (IEEE
+/// 1800-2017 A.2.7 `tf_port_item`), so an argument that writes one before
+/// its name still inherits the type before it, in the header and in the
+/// list of a body declaration. One that writes a direction or a type after
+/// the instance starts a type of its own.
+#[test]
+fn an_argument_after_an_attribute_instance_inherits_the_type() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  function int f(input logic [7:0] a, (* keep *) b); return b; endfunction\n",
+        "  task t(output real a, (* keep *) b); a = 1; b = 2; endtask\n",
+        "  task automatic swap(ref int a, (* keep *) (* note = 1 *) b); a = b; endtask\n",
+        "  task body; input byte a, (* keep *) b; ; endtask\n",
+        "  task own(input byte a, (* keep *) output b, (* keep *) shortint c); ; endtask\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let read = |name| arguments(&found, subroutine(&found, name).1);
+    assert_eq!(
+        read("f"),
+        ["input logic [7:0] top.f.a", "input logic [7:0] top.f.b"]
+    );
+    assert_eq!(read("t"), ["output real top.t.a", "output real top.t.b"]);
+    assert_eq!(read("swap"), ["ref int top.swap.a", "ref int top.swap.b"]);
+    assert_eq!(
+        read("body"),
+        ["input byte top.body.a", "input byte top.body.b"]
+    );
+    assert_eq!(
+        read("own"),
+        [
+            "input byte top.own.a",
+            "output logic top.own.b",
+            "output shortint top.own.c"
+        ]
+    );
+
+    let found = plain(concat!(
+        "module top;\n",
+        "  task t((* keep *) input [7:0] a, (* keep *) b); ; endtask\n",
+        "  task u; input [7:0] a, (* keep *) b; ; endtask\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let read = |name| arguments(&found, subroutine(&found, name).1);
+    assert_eq!(
+        read("t"),
+        ["input logic [7:0] top.t.a", "input logic [7:0] top.t.b"]
+    );
+    assert_eq!(
+        read("u"),
+        ["input logic [7:0] top.u.a", "input logic [7:0] top.u.b"]
+    );
+}
+
+/// The first argument of a header has nothing to inherit: with neither a
+/// direction nor a type it is an `input` of type `logic` (IEEE 1800-2017
+/// §13.3, §13.4), and the arguments after it inherit that. The header was
+/// reported as not elaborated yet.
+#[test]
+fn a_first_argument_that_writes_only_its_name_is_an_input_of_type_logic() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  function int f(a, b); return b; endfunction\n",
+        "  task t((* keep *) a, b, output byte c, d); d = b; endtask\n",
+        "  int r;\n",
+        "  byte x, y;\n",
+        "  initial begin t(1, 1, x, y); r = f(1, 0); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let read = |name| arguments(&found, subroutine(&found, name).1);
+    assert_eq!(read("f"), ["input logic top.f.a", "input logic top.f.b"]);
+    assert_eq!(
+        read("t"),
+        [
+            "input logic top.t.a",
+            "input logic top.t.b",
+            "output byte top.t.c",
+            "output byte top.t.d"
+        ]
+    );
+}
+
+/// A constant call binds an argument to the type the function is lowered
+/// with. The two disagreed about an argument after an attribute instance:
+/// `$bits(b)` was 8 in the call, and `b` was one bit in the function.
+#[test]
+fn a_constant_call_and_the_lowered_function_give_an_argument_one_type() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  function int f(input logic [7:0] a, (* keep *) b); return $bits(b); endfunction\n",
+        "  if (f(1, 2) == 8) begin : wide end else begin : narrow end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(matches!(
+        found.design.find("top.wide"),
+        Some(Found::Scope(_))
+    ));
+    assert_eq!(
+        arguments(&found, subroutine(&found, "f").1),
+        ["input logic [7:0] top.f.a", "input logic [7:0] top.f.b"]
+    );
+}
+
 /// The task or the function a call names, with its arguments.
 fn callee_of(found: &Elaborated, id: ExprId) -> (iapyx::design::SubroutineId, Vec<ExprId>) {
     match &expr(found, id).kind {
@@ -32071,6 +32229,131 @@ fn a_call_that_does_not_fit_its_subroutine_is_an_error_at_the_call() {
         found.render()
     );
     assert!(found.design.is_complete());
+}
+
+/// An actual of an output or an inout argument is written when the call
+/// returns (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5), so a name that cannot
+/// be written is refused there as an assignment to it is: one error, at the
+/// name, for a task and for a function, by position and by name, in a
+/// select and in a concatenation. A name an index reads is not written, and
+/// an input argument writes nothing.
+#[test]
+fn an_actual_that_cannot_be_written_is_refused_as_an_assignment_to_it_is() {
+    const DECLARATIONS: &str = concat!(
+        "  reg [7:0] y; int arr [2]; genvar g;\n",
+        "  parameter P = 2; localparam Q = 3; localparam [7:0] W = 5;\n",
+        "  specparam D = 4;\n",
+        "  task o(output [7:0] v); v = 1; endtask\n",
+        "  task io(inout [7:0] v); v = v + 1; endtask\n",
+        "  task i(input [7:0] v); y = v; endtask\n",
+        "  task oi(output int v); v = 1; endtask\n",
+        "  function void f(output [7:0] v); v = 1; endfunction\n",
+        "  function int fi(output [7:0] v); v = 1; return 1; endfunction\n",
+    );
+    // The statement, the name refused in it and what the name is.
+    for (statement, name, kind) in [
+        ("o(P);", "P", "parameter"),
+        ("o(Q);", "Q", "localparam"),
+        ("io(P);", "P", "parameter"),
+        ("io(Q);", "Q", "localparam"),
+        ("f(Q);", "Q", "localparam"),
+        ("y = fi(Q);", "Q", "localparam"),
+        ("o(.v(Q));", "Q", "localparam"),
+        ("o(W[0]);", "W", "localparam"),
+        ("o(W[3:0]);", "W", "localparam"),
+        ("o({y[3:0], W[3:0]});", "W", "localparam"),
+        // Wrong in both ways, and one error.
+        ("o({W[3:0], 4'd1});", "W", "localparam"),
+        ("o(D);", "D", "specparam"),
+        ("io(D);", "D", "specparam"),
+        (
+            "foreach (arr[j]) oi(j);",
+            "j",
+            "loop variable of a `foreach`",
+        ),
+    ] {
+        let program = format!(
+            "module top;\n{DECLARATIONS}  initial begin\n    {statement}\n  end\nendmodule\n"
+        );
+        let found = systemverilog(&program);
+        let column = statement.rfind(name).unwrap() + 5;
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:12:{column}: `{name}` is a {kind} and cannot be written"
+            )],
+            "{statement}\n{}",
+            found.render()
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Assignment, "{statement}");
+    }
+    // Inside its generate loop a genvar is a localparam (IEEE 1800 §27.4).
+    let found = systemverilog(&format!(
+        "module top;\n{DECLARATIONS}  for (g = 0; g < 2; g++) begin : b\n    initial o(g);\n  end\nendmodule\n"
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:12:15: `g` is a localparam and cannot be written"],
+        "{}",
+        found.render()
+    );
+    // Nothing here writes a name that cannot be written.
+    for statement in [
+        "o(y[Q]);",
+        "io(y[Q +: 1]);",
+        "foreach (arr[j]) oi(arr[j]);",
+        "i(P);",
+        "i(Q);",
+        "i(W[3:0]);",
+        "i(D);",
+        "foreach (arr[j]) i(j);",
+    ] {
+        let program = format!(
+            "module top;\n{DECLARATIONS}  initial begin\n    {statement}\n  end\nendmodule\n"
+        );
+        let found = systemverilog(&program);
+        assert!(
+            problems(&found, Severity::Error).is_empty(),
+            "{statement}\n{}",
+            found.render()
+        );
+    }
+}
+
+/// The same in Verilog-2005, where the body of the task declares its ports
+/// (IEEE 1364-2005 §10.2.1).
+#[test]
+fn an_actual_that_cannot_be_written_is_refused_in_verilog_2005() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [7:0] y;\n",
+        "  parameter P = 2;\n",
+        "  localparam Q = 3;\n",
+        "  task o; output [7:0] v; v = 1; endtask\n",
+        "  task io; inout [7:0] v; v = v + 1; endtask\n",
+        "  task i; input [7:0] v; y = v; endtask\n",
+        "  initial begin\n",
+        "    o(P);\n",
+        "    o(Q);\n",
+        "    io(P);\n",
+        "    io(Q);\n",
+        "    o(y[Q]);\n",
+        "    i(P);\n",
+        "    i(Q);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:9:7: `P` is a parameter and cannot be written",
+            "top.v:10:7: `Q` is a localparam and cannot be written",
+            "top.v:11:8: `P` is a parameter and cannot be written",
+            "top.v:12:8: `Q` is a localparam and cannot be written",
+        ],
+        "{}",
+        found.render()
+    );
 }
 
 /// A system task is a statement and returns no value (IEEE 1364-2005

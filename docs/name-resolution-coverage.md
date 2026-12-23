@@ -359,12 +359,18 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **Rules**
 
 - Upward name referencing: the first name of a hierarchical name is searched where it is written, in the scopes that enclose the instance's declaration, then in each enclosing instance.
+- The search goes on through the enclosing scopes until every name of the path is matched: a scope that has the first name and not the rest of the path does not end it, nor does a net or a variable of the name, nor an index of an instance array that selects no element of the nearest one;
+- a path that reaches a structure, a union, a class or a covergroup after its first name takes no further upward step, and a path that no enclosing scope completes is reported where the nearest scope fails;
+- a first name found in the scopes of the module itself decides the path.
 - A value found there has the type supplied by that instance (§6.20.3);
 - a simple name does not leave its element
 
 **Read by**
 
 - `upward`
+- `search_upward`
+- `choose`
+- `is_object`
 - `head`
 
 **Tests**
@@ -375,6 +381,14 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_name_of_an_enclosing_module_is_not_reachable_by_its_simple_name`
 - `tests/name_resolution.rs::a_definition_name_only_reaches_an_enclosing_or_top_instance`
 - `tests/name_resolution.rs::an_upward_value_uses_the_type_of_each_enclosing_instance`
+- `tests/name_resolution.rs::the_upward_search_goes_on_past_a_scope_that_lacks_the_rest_of_the_path`
+- `tests/name_resolution.rs::the_upward_search_goes_on_past_an_instance_array_index_out_of_range`
+- `tests/name_resolution.rs::an_upward_task_call_goes_on_to_the_task_of_an_enclosing_instance`
+- `tests/name_resolution.rs::an_upward_name_goes_on_past_the_module_it_is_written_in_to_an_instance_of_its_name`
+- `tests/name_resolution.rs::a_net_of_the_first_name_that_does_not_complete_the_path_does_not_end_the_upward_search`
+- `tests/name_resolution.rs::a_path_that_reaches_a_structure_after_its_first_name_goes_no_further_up`
+- `tests/name_resolution.rs::a_path_no_enclosing_scope_completes_is_reported_where_the_nearest_scope_fails`
+- `tests/name_resolution.rs::a_first_name_of_the_module_itself_decides_the_path`
 
 ### §23.8
 
@@ -382,6 +396,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - Upward name referencing through every instance of an element instantiated more than once, including through the generate scopes that enclose each instance's declaration.
 - Each instance resolves the name through the instances that enclose it, so one name may denote a different declaration in each;
+- each goes on past a scope of its own that lacks the rest of the path, from a generate block to the module around it and to a top-level instance, on its own;
 - a name that resolves in one instance and not in another is reported in each instance that does not find it, and one no instance finds is reported once.
 - When those instances give different types to the same declaration, each reader selects the member in its enclosing instance’s type, including a type forwarded through another instantiation (§6.20.3).
 - Lookup uses the active generate branches and nonempty loops in each instantiation, and skips references whose enclosing scope has no sites.
@@ -393,6 +408,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `upward`
 - `search_upward`
 - `follow_each`
+- `choose`
 
 **Tests**
 
@@ -415,6 +431,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_inactive_reference_and_an_uninstantiated_module_have_no_lookup_sites`
 - `tests/name_resolution.rs::an_unnamed_generate_block_identifies_the_failing_instance`
 - `tests/name_resolution.rs::an_upward_value_uses_the_type_forwarded_to_the_declaring_instance`
+- `tests/name_resolution.rs::each_instance_goes_on_through_its_own_enclosing_instances`
+- `tests/name_resolution.rs::the_upward_search_goes_on_from_a_generate_block_and_to_a_top_level_instance`
 
 ### §23.6
 
@@ -1251,6 +1269,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `randomize` and `get_randstate` take no argument (§18.6.1, §18.13.4), so by name too they are called without parentheses (§13.5.5), as a statement, as a value and with a member of the result after them, `get_randstate.len()`;
 - a name that is assigned, triggered, disabled, iterated over by a `foreach` or written as the key of an assignment pattern is no call and is reported as declared nowhere.
 - A constraint, an inline one included, does not call `rand_mode` or `constraint_mode` on the object, as a function in a constraint does not change the constraints (§18.5.12): both are reported at the name.
+- By name, a top-level instance of the name is read before the built-in method (§23.8), and one without the rest of the path, as in `get_randstate.len()`, is reported at the first name it lacks, as both references do.
 - The `foreach` of a constraint declares its loop variables for its body, one for each dimension it names (§18.5.8.1), in a constraint block and in an inline constraint, as the statement does: they hide a property of the class of the same name, are not visible after the loop, and one written twice is reported as declared twice, once, also where a wildcard import has the names read a second time.
 - Each argument of the `randomize` built into every object names a variable of the object, so it is read in the class of the object and not where the call is written (§18.11): a property the class inherits included, through a handle, an element of an array of handles, a member, an interface instance, the result of a function and a handle in parentheses; a property of the class is bound before a variable of the caller and an argument of the method of the same name, and in a generic class each specialization the design uses reads them in the class its type parameter gives.
 - A name the class declares no variable as, a member that is not a variable and an argument that is no name are reported once, at the argument; a property that is `local` or `protected` is reported as hidden (§8.18); `null` names none, and a member after `this` is read where it is written.
@@ -2194,6 +2213,30 @@ reports a name every instance fails to find once.
 | A child occurs only in an inactive branch | Accept. The upward reference has no instance in which to bind (§23.8, §27.5). | Accept | Accept |
 | A generate case matches `4'shf` to `4'hf`, selecting a child with no enclosing `l` | Reject. Case equality selects the arm with the missing name (§27.5, §23.8). | Reject | Reject |
 | No parent declares `l` | The name is not declared in any enclosing instance. | Reject | Reject |
+
+The search of the first name goes on through the enclosing scopes until
+every name of the path is matched (§23.8 b), c)). Each probe below has the
+one top `top`; `user` reads the path under `mid`, or under one of two
+parents, the parent has an `s` without what the path reads after it, and a
+scope around has one with it. Both references stop at the first scope that
+has the name. Icarus Verilog 13.0 and Verilator 5.054 ran as above, and
+`iapyx/tests/name_resolution_differential.rs` runs the programs.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `mid` instantiates `none s()`, `user` reads `s.x`, `top` instantiates `leaf s()` | Accept. The search goes on past the `s` of `mid` to the `s` of `top`, until all name components are matched. | Reject, cannot bind `s.x` in `top.m.u` | Reject, cannot find `x` in `s.x` |
+| `mid` instantiates `leaf s [0:1] ()`, `user` reads `s[3].x`, `top` instantiates `leaf s [0:3] ()` | Accept. An index that selects no element of the nearest array does not end the search. | Accept | Accept |
+| `mid` instantiates `none s()`, `user` calls `s.t` | Accept, by the same rule. | Accept | Reject, cannot find `t` in `s.t` |
+| `mid` declares `wire s`, `user` reads `s.x`, `top` instantiates `leaf s()` | Accept. A net or a variable that has the first name and does not complete the path does not end the search. | Accept | Reject, cannot find `s` |
+| `mid` instantiates `leafa s()`, whose struct `q` has no `b`; `top` instantiates `leafb s()`, whose `q` has one; `user` reads `s.q.b` | Reject. The path reached a structure after its first name: no further upwards step is taken. | Reject, `b` is not a member of the struct `q` | Reject, member `b` not found in the structure |
+| `user` itself instantiates `none s()` and reads `s.x`, `top` instantiates `leaf s()` | Reject. The first name is found in the scopes of the module itself, which decide the path. | Reject | Reject |
+| `user` is in the generate block `g` of `mid`, which instantiates `none s()`; `top` instantiates `leaf s()` | Accept. The search goes on from the generate block to the module around it, then to `top`. | Reject, cannot bind `s.x` in `top.m.g.u` | Reject |
+| No enclosing instance declares `s`, and `s` is a top-level module | Accept. The search goes on to the top-level instance. | Reject | Reject |
+| `user` is under `p1`, which instantiates `leaf s()`, and under `p2`, which instantiates `none s()`; `top` instantiates `leaf s()` | Accept. Each instance searches through its own enclosing instances: the first reads its own `s.x`, the second goes on to the one of `top`. | Reject, cannot bind `s.x` in `top.b.u` | Reject |
+
+A path that no enclosing scope completes is reported where the nearest
+scope fails, as before: `s.x` past an instance without `x` and a `top`
+without `s` reports `x` in `s`.
 
 A reference written `$root.top.l.q` (§23.6) is a syntax error to Icarus
 Verilog 13.0 and is accepted by Verilator 5.054. Icarus Verilog does not read
