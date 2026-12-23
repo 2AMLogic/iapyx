@@ -38,6 +38,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::typing::scope::identifier_key;
+use iapyx_value::Vec4;
 
 pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
 pub use expr::{BinaryOp, Callee, Const, Expr, ExprKind, Select, UnaryOp};
@@ -1568,6 +1569,13 @@ impl Design {
         }
     }
 
+    /// Whether an integer literal is written as a plain decimal, `5`: it has
+    /// the width and the sign of an unsized literal and holds no more than an
+    /// `int`.
+    fn is_plain_decimal(value: &Vec4, signed: bool) -> bool {
+        value.width() == 32 && signed && value.to_u64().is_some_and(|bits| bits <= i32::MAX as u64)
+    }
+
     fn write_const(&self, out: &mut String, value: &Const) {
         match value {
             Const::Int { value, signed } => {
@@ -1578,7 +1586,7 @@ impl Design {
                     Some(bits) => {
                         // A sized decimal carries the unsigned magnitude of its
                         // bit pattern; signedness is encoded by 's in the base.
-                        if width != 32 || !signed || bits > i32::MAX as u64 {
+                        if !Self::is_plain_decimal(value, *signed) {
                             out.push_str(&width.to_string());
                             out.push('\'');
                             if *signed {
@@ -1604,11 +1612,21 @@ impl Design {
                 out.push(bit.as_char());
             }
             Const::Real(value) => {
-                // A real keeps its decimal point, or `1.0` reads as an integer.
-                let text = value.to_string();
-                out.push_str(&text);
-                if text.chars().all(|c| c.is_ascii_digit() || c == '-') {
-                    out.push_str(".0");
+                if value.is_infinite() {
+                    // No literal spells an infinity (IEEE 1364-2005 A.8.7),
+                    // and `inf` is a name: it prints as the literal Icarus
+                    // Verilog 13.0 and Verilator 5.054 overflow to one.
+                    if value.is_sign_negative() {
+                        out.push('-');
+                    }
+                    out.push_str("1e999");
+                } else {
+                    // A real keeps its decimal point, or `1.0` reads as an integer.
+                    let text = value.to_string();
+                    out.push_str(&text);
+                    if text.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                        out.push_str(".0");
+                    }
                 }
             }
             Const::Str(bytes) => {
@@ -1625,7 +1643,18 @@ impl Design {
                 out.push('"');
             }
             Const::Time { value, unit } => {
-                out.push_str(&value.to_string());
+                if value.is_infinite() {
+                    // Icarus Verilog 13.0 and Verilator 5.054 refuse an
+                    // exponent before a unit, so the literal that overflows,
+                    // `10^309`, is written in its digits.
+                    if value.is_sign_negative() {
+                        out.push('-');
+                    }
+                    out.push('1');
+                    out.extend(std::iter::repeat_n('0', 309));
+                } else {
+                    out.push_str(&value.to_string());
+                }
                 out.push_str(unit.name());
             }
             Const::Type(ty) => out.push_str(&self.r#type(*ty).name()),
@@ -1885,9 +1914,35 @@ impl Design {
         }
     }
 
+    /// Whether a delay of one value is written as `expr_text` gives it, with
+    /// no parentheses around it: `delay_value` is a name, a number or a
+    /// `min:typ:max`, which takes its own from `expr_text` (IEEE 1364-2005
+    /// A.2.2.3; IEEE 1800 A.2.2.3 adds the time literal). Any other
+    /// expression delays only in parentheses.
+    fn is_delay_value(&self, id: ExprId) -> bool {
+        match &self.expr(id).kind {
+            ExprKind::Ref(_) | ExprKind::MinTypMax { .. } => true,
+            ExprKind::Const(constant) => match constant {
+                Const::Int { value, signed } => Self::is_plain_decimal(value, *signed),
+                Const::Real(number) | Const::Time { value: number, .. } => {
+                    number.is_sign_positive()
+                }
+                Const::Fill(_) | Const::Str(_) | Const::Type(_) | Const::Array(_) => false,
+            },
+            ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Conditional { .. }
+            | ExprKind::Concat(_)
+            | ExprKind::Replicate { .. }
+            | ExprKind::Select { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::Unsupported => false,
+        }
+    }
+
     fn write_delay(&self, out: &mut String, delay: &Delay) {
         out.push('#');
-        if delay.values.len() == 1 {
+        if delay.values.len() == 1 && self.is_delay_value(delay.values[0]) {
             out.push_str(&self.expr_text(delay.values[0]));
         } else {
             out.push('(');

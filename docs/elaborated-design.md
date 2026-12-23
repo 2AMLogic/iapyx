@@ -556,10 +556,13 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   A call read only for its type, in a type query or an untaken arm, binds
   no values, so a dimension an argument selects there decides nothing. A
   call in a skipped operand, as in `0 && f(1)`, binds its arguments to
-  find which reads its defaults would make, and a call a function body
-  makes is checked as the same call written in the operand is. In a constant
-  initializer, iapyx accepts `$bits(f(7))`, `1 ? 9 : f(7)` and `0 && f(7)`.
-  Both pinned references diagnose the variable read at `P` in all three.
+  find which statements and arms of its body it would reach. Its defaults
+  are held to the rule of an evaluated call, one the call does not use
+  included, so `0 && f(7)` reports the read of `P` too. A call a function
+  body makes is checked as the same call written in the operand is. In a
+  constant initializer, iapyx accepts `$bits(f(7))` and `1 ? 9 : f(7)`,
+  which type the call alone. Both pinned references diagnose the variable
+  read at `P` in all three.
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records how the pinned references handle each call.
   A default on an `output`, an `inout` or a `ref` argument is not read. A
@@ -633,13 +636,42 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   be an lvalue, of a `ref` argument a variable, for a task and for a
   function alike, where Icarus Verilog 13.0 refuses an output, an inout
   or a `ref` argument of a function and Verilator 5.054 reads it. A task
-  and a function declared `void` cannot be called in an expression. A
-  `return` is held in the body it stands in, a function returning the
-  value written and a task and a `void` function none; outside a body, in
-  a fork-join block of one, or with a value the subroutine does not
-  return, it is an error at the keyword. Read as Verilog-2005, a function
-  cannot be called as a statement (A.6.3), as Icarus Verilog refuses it
-  where Verilator reads it, and `return` names a task nothing declares.
+  and a function declared `void` cannot be called in an expression, and
+  neither can a system task (IEEE 1364-2005 clause 17; IEEE 1800 clauses
+  20 and 21) nor a system timing check (clause 31): each is reported once
+  at the call, wherever an expression is read, in Verilog-2005 and in
+  SystemVerilog. Called as a statement, with or without its parentheses, a
+  task of the design, a function declared `void` and a system task are
+  read, and so are they in the step of a `for` header, alone or in a list,
+  in SystemVerilog (IEEE 1800 §12.7.1 and A.6.8), which Verilator 5.054
+  runs and Icarus Verilog 13.0 refuses with a syntax error. A function
+  calls no task (§13.4), so in the body of a function a task of the design
+  in that step is an error at the call, but for a step in a
+  `fork ... join_none` block (§13.4.4); Verilator 5.054 refuses the one and
+  reads the other. A system function in an expression is read; a system
+  name the standard does not have may be a function of the user's and is
+  held. A system name in a port connection is a call and declares no
+  implicit net. Where a constant expression reads the call, the constant
+  evaluator reports it, and the call stays one error when a process reads
+  it too, as in the body of a function both call. Nor is an actual that
+  holds the call reported as a whole, for its share of an instance array,
+  for the index of a select or as what an output cannot write. The
+  regressions are
+  `tests/elaboration.rs::a_system_task_called_in_an_expression_is_reported_at_the_call`,
+  `tests/elaboration.rs::a_call_of_a_system_task_is_one_error_whoever_reads_it`
+  and
+  `tests/elaboration.rs::a_task_in_the_step_of_a_for_header_is_refused_in_a_function`.
+  Icarus Verilog 13.0 refuses the call in a continuous assignment and
+  reads it in a procedural statement without a diagnostic, and Verilator
+  5.054 refuses it with a syntax error, as
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records. A `return` is held in the body it stands in, a function
+  returning the value written and a task and a `void` function none;
+  outside a body, in a fork-join block of one, or with a value the
+  subroutine does not return, it is an error at the keyword. Read as
+  Verilog-2005, a function cannot be called as a statement (A.6.3), as
+  Icarus Verilog refuses it where Verilator reads it, and `return` names a
+  task nothing declares.
   Whether a call copies its actuals back and what a `static` subroutine
   keeps between calls is the kernel's. The regressions are
   `tests/elaboration.rs::a_task_and_a_function_are_held_in_the_design_and_their_calls_name_them`
@@ -835,7 +867,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   (A.7.5.3, A.7.3, §31.8), and its condition is an expression of the
   instance, lowered as any other. That condition and those `$setuphold` and
   `$recrem` take are tested, so none calls a system task, which returns no
-  value, or computes with a named event, which has none. SystemVerilog
+  value and is reported where it is called, as anywhere an expression is
+  read, or computes with a named event, which has none. SystemVerilog
   compares two events and tests one for true or false (IEEE 1800-2017
   §15.5.5.3), so `a == b` and `a` are conditions there and `$clog2(a)` is
   not. The reference event of `$width` and of
@@ -1067,7 +1100,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `genvar_initialization`, `genvar_iteration`): a second assignment is a
   syntax error at its comma, which both references make too. A case
   generate construct takes `case` alone, and `casez` or `casex` there is a
-  syntax error at the keyword, which both references make too. In a generate
+  syntax error at the keyword, which both references make too. A generate
+  region is an item of a body: one inside another region or inside a
+  generate block is a syntax error at its `generate` (A.1.4, A.4.2), and its
+  items are read where it stands. The references part on some of these
+  shapes, and a checker may nest regions (A.1.8). In a generate
   case, a real selector or item makes every numeric comparison real. Item
   values are evaluated in source order until the first match. An integral
   operand converts by its own signedness with each X or Z bit read as zero,
