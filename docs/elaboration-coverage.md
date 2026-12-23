@@ -621,6 +621,7 @@ table, under a heading that names the row: `What is not elaborated` and
 **What is not elaborated**
 
 - A `disable` or a call through a hierarchy.
+- A `disable` through the select of an element of an array of instances, `disable a[1].b;`, is parsed as Verilog-2005 as IEEE 1800 (IEEE 1364-2005 A.6.5, A.9.3; IEEE 1800-2017 A.6.5, A.9.3) and reported as the one through a hierarchy is; a select after the last name, `disable b[0];`, is a syntax error at the select, and the name before it never names the block around the statement, in a constant function too. Icarus Verilog 13.0 reads the first and Verilator 5.054 refuses it, as the row of the disagreements records.
 - A hierarchical name in the connection of an instance array or of a gate array, as the actual of a `ref` port, as the array of a `foreach` and in a specify block, each reported under the section of the construct.
 - A member of a structure, a class or an interface, and a method of a string, an array or an event, `s.f`.
 - A name through what is not elaborated: a package or a class scope, a port of an interface, a modport, a clocking block, an instance of a module nothing defines, and a block of a task or a function no call reaches.
@@ -658,6 +659,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::root_paths_are_targets_of_assignments_as_verilator_writes_them`
 - `tests/elaboration.rs::a_unit_scope_name_is_the_target_of_each_assignment_as_of_a_blocking_one`
 - `tests/elaboration_differential.rs::unit_scope_targets_are_read_as_verilator_reads_them`
+- `tests/elaboration.rs::a_disable_through_the_select_of_an_instance_array_is_reported_as_hierarchical`
+- `tests/elaboration_differential/a_disable_through_an_instance_select.rs::a_disable_through_an_instance_select_is_read_by_icarus_and_refused_by_verilator`
 
 ### Continuous assignments and net declaration assignments
 

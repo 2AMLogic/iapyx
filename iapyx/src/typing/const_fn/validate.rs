@@ -943,8 +943,13 @@ fn declare_block_names(
 }
 
 /// Resolve the first name lexically. Any remaining names must descend
-/// through named blocks enclosing this statement in the same function.
+/// through named blocks enclosing this statement in the same function. A
+/// select, `disable work[0];`, names no block: the parser reports the one
+/// after the last name.
 fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<TextRange> {
+    if path.selects().next().is_some() {
+        return None;
+    }
     let mut segments = path.segments();
     let first = segments.next()?;
     let index = locals

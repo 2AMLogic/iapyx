@@ -14117,6 +14117,48 @@ endmodule"
     }
 }
 
+/// A select in the name a `disable` of a constant function writes names
+/// no block (IEEE 1800-2017 A.6.5, A.9.3): the parser reports the one
+/// after the last name, and the validator refuses the statement as it
+/// refuses a name of another kind, on a path that is not taken too.
+#[test]
+fn a_selected_name_is_no_block_a_constant_function_disables() {
+    for (target, column) in [("work[0]", 33), ("work.inner[0]", 39)] {
+        let found = systemverilog(&format!(
+            "module top;
+  function automatic int f(input int x);
+    begin : work
+      repeat (1) begin : inner
+        if (x == 0) disable {target};
+        f += 1;
+      end
+      f += 1;
+    end
+    f += 10;
+  endfunction
+  localparam N = f(4);
+endmodule"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                format!(
+                    "top.sv:5:{column}: the name of a block or a task a `disable` names takes no \
+                     select after it"
+                ),
+                "top.sv:5:21: `disable` in a constant function must target an enclosing named block"
+                    .to_owned(),
+            ],
+            "{target}: {}",
+            found.render()
+        );
+        assert!(matches!(
+            &found.design.object(object(&found, "top.N")).kind,
+            ObjKind::Param { value: None, .. }
+        ));
+    }
+}
+
 #[test]
 fn checking_untaken_paths_respects_local_scopes_and_does_not_evaluate_them() {
     // A default the call does not use is read where the call is constant
@@ -40378,6 +40420,92 @@ fn a_root_path_is_the_target_of_an_assignment_and_refers_to_its_object() {
         let program = root_path_design(&format!("  {item}"));
         assert!(!Language::Verilog2005.parse(&program).is_ok(), "{item}");
     }
+}
+
+/// The block a `disable` names through the select of an element of an
+/// array of instances, `disable a[1].b;`, is a `hierarchical_identifier`
+/// (IEEE 1364-2005 A.6.5, A.9.3; IEEE 1800-2017 A.6.5, A.9.3), which the
+/// parser reads as Verilog-2005 as IEEE 1800, from `$root` in IEEE 1800
+/// alone. Elaboration reads no `disable` through a hierarchy and reports
+/// that one alone, as it does a path of two names. A select after the last
+/// name names no block: it is a syntax error at the select, and the name
+/// before it never binds to the block of that name.
+#[test]
+fn a_disable_through_the_select_of_an_instance_array_is_reported_as_hierarchical() {
+    let leaf =
+        "module leaf; integer c = 0; initial begin : b forever begin c = c + 1; #5; end end \
+                endmodule\n";
+    let hierarchical = format!(
+        "a hierarchical reference in a disable ({}) is not elaborated yet",
+        Section::Names.citation()
+    );
+    let verilog =
+        format!("{leaf}module top; leaf a[1:0]();\n  initial #12 disable a[1].b;\nendmodule\n");
+    let systemverilog_source = format!(
+        "{leaf}module top; leaf a[1:0]();\n  initial #12 disable a[1].b;\n  initial #13 disable \
+         $root.a[1].b;\nendmodule\n"
+    );
+    let designs = [
+        (plain(&verilog), "top.v", vec!["3:15"]),
+        (
+            systemverilog(&systemverilog_source),
+            "top.sv",
+            vec!["3:15", "4:15"],
+        ),
+    ];
+    for (found, file, at) in designs {
+        assert!(!found.design.is_complete(), "{}", found.render());
+        let expected: Vec<String> = at
+            .iter()
+            .map(|at| format!("{file}:{at}: {hierarchical}"))
+            .collect();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            expected,
+            "{}",
+            found.render()
+        );
+    }
+    let found = systemverilog(&systemverilog_source);
+    for index in 0..2 {
+        let (_, body) = procedural(&found, "top", index);
+        let StmtKind::Delay {
+            body: statement, ..
+        } = &stmt(&found, body).kind
+        else {
+            panic!("a delay control")
+        };
+        assert!(
+            matches!(statement, Some(id) if matches!(stmt(&found, *id).kind, StmtKind::Unsupported)),
+            "the `disable` is not elaborated"
+        );
+    }
+
+    // A select after the last name is a syntax error, and the name before
+    // it never names the block around the statement.
+    let found = systemverilog(
+        "module top;\n  integer c;\n  initial begin : b\n    disable b[0];\n    c = 1;\n  end\n\
+         endmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:4:14: the name of a block or a task a `disable` names takes no select after it"],
+        "{}",
+        found.render()
+    );
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("the block `b`")
+    };
+    assert_eq!(stmts.len(), 2);
+    assert!(
+        matches!(stmt(&found, stmts[0]).kind, StmtKind::Unsupported),
+        "`b[0]` names the block `b`"
+    );
+    assert!(
+        matches!(stmt(&found, stmts[1]).kind, StmtKind::Assign { .. }),
+        "the statement after is elaborated"
+    );
 }
 
 /// A path from `$root` that leads nowhere is an error at the name that is

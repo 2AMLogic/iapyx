@@ -894,6 +894,11 @@ impl Elaborator<'_> {
             self.unsupported(Section::Names, loc, "a hierarchical reference in a disable");
             return StmtKind::Unsupported;
         }
+        // A select after the name, `disable b[0];`, is a syntax error the
+        // parser reports: the name does not name the block without it.
+        if target.selects().next().is_some() {
+            return StmtKind::Unsupported;
+        }
         let name = segments[0].clone();
         let (declaration, _) = self.visible_declaration(ctx, &name, loc);
         let target = match declaration {
