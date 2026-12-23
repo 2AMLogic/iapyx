@@ -555,26 +555,7 @@ impl Elaborator<'_> {
                 UnaryOp::LogicalNot => self.tested(*operand, systemverilog)?,
                 _ => self.computed(*operand, systemverilog)?,
             },
-            ExprKind::Binary { op, lhs, rhs } => match op {
-                BinaryOp::LogicalAnd
-                | BinaryOp::LogicalOr
-                | BinaryOp::Implies
-                | BinaryOp::Equiv => {
-                    self.tested(*lhs, systemverilog)?;
-                    self.tested(*rhs, systemverilog)?;
-                }
-                // SystemVerilog compares two events, which gives a value
-                // (IEEE 1800-2017 §15.5.5.3).
-                BinaryOp::Eq | BinaryOp::Ne | BinaryOp::CaseEq | BinaryOp::CaseNe
-                    if systemverilog =>
-                {
-                    self.alike(*lhs, *rhs, systemverilog)?;
-                }
-                _ => {
-                    self.computed(*lhs, systemverilog)?;
-                    self.computed(*rhs, systemverilog)?;
-                }
-            },
+            ExprKind::Binary { .. } => self.check_binary_operands(expr, systemverilog)?,
             ExprKind::Conditional {
                 cond,
                 then,
@@ -612,6 +593,47 @@ impl Elaborator<'_> {
             }
         }
         Ok(Gives::Value)
+    }
+
+    /// Each binary operation gives a value. Follow the left operands of the
+    /// chain, then check the pending operands in written order so the first
+    /// error keeps its location.
+    fn check_binary_operands(&self, mut expr: ExprId, systemverilog: bool) -> Result<(), NoValue> {
+        let design = self.design();
+        let mut pending = Vec::new();
+        while let ExprKind::Binary { op, lhs, rhs } = design.expr(expr).kind {
+            let binary_lhs = matches!(design.expr(lhs).kind, ExprKind::Binary { .. });
+            // SystemVerilog also compares two events (§15.5.5.3). Only the
+            // innermost pair can have an event on the left of the comparison.
+            if !binary_lhs
+                && systemverilog
+                && matches!(
+                    op,
+                    BinaryOp::Eq | BinaryOp::Ne | BinaryOp::CaseEq | BinaryOp::CaseNe
+                )
+            {
+                self.alike(lhs, rhs, systemverilog)?;
+                break;
+            }
+            let logical = matches!(
+                op,
+                BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::Implies | BinaryOp::Equiv
+            );
+            pending.push((rhs, logical));
+            if !binary_lhs {
+                pending.push((lhs, logical));
+                break;
+            }
+            expr = lhs;
+        }
+        for (operand, logical) in pending.into_iter().rev() {
+            if logical {
+                self.tested(operand, systemverilog)?;
+            } else {
+                self.computed(operand, systemverilog)?;
+            }
+        }
+        Ok(())
     }
 
     /// What a call gives, with an event as an argument only where the

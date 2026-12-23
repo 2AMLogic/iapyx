@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T02:50:53Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T05:06:11Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -50,17 +50,18 @@ Issues currently being built (`loom:building`).
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#678**: Read a parameter's assignment pattern through the typing Evaluator and retire the elaborator's own pattern reader
 - **#687**: preproc: `include "/dev/null"` is refused as not found, where both references read an empty file
 - **#791**: A default argument that names an earlier argument reads a module name of the same spelling instead
 - **#826**: A constant call accepts a default argument value it does not use, where the default is no constant expression
-- **#847**: A port type that reads an earlier argument is refused, where both references read it
-- **#852**: Check the statement rules of a function body with one function shared by elaboration and the constant-function reader
-- **#861**: Use the trailing comma token directly when elaborating task and function calls
-- **#862**: A constant call refuses an argument whose body declaration reads a localparam of the function
-- **#863**: Let the typing layer's wrapper scopes inherit name-independent Resolver answers: 21 hand-written forwards, and an enum initializer that loses the delay corner
-- **#864**: syntax: a class, package, interface or program item that lacks its closer runs to the end of the file
-- **#866**: Let one function own the reference flags in elaboration_differential.rs, where 45 Verilator flag lists are written out and 29 are the same
+- **#869**: syntax: a module item that lacks its closer runs through the packages, primitives and configurations after it
+- **#875**: A port type cannot read an argument completed by a declaration that reads a name of the body
+- **#876**: Take string and enum method names from the typing layer in name resolution, and stop accepting them on a class or struct that lacks them
+- **#877**: A port after another declaration in a task or function body is refused, and so is a body `parameter` in Verilog-2005
+- **#880**: syntax: `extern module` and `extern interface` headers are refused, and so is `extern program` inside a module or an interface
+- **#883**: Diagnostics of a return cite IEEE 1800 §9.2.3 and §13.5.1 where §9.3.2 and §12.8 hold the rule
+- **#884**: Elaboration accepts a fork-join and a fork-join_any block in a function
+- **#889**: syntax: a modport declaration missing its port list reports the token twice
+- **#893**: elab: a long binary chain overflows the stack in expression lowering
 
 ## PRs Awaiting Review
 
@@ -68,10 +69,10 @@ PRs waiting on Judge (`loom:review-requested`).
 
 - **#819**: fix(typing): read an earlier argument in a default before a name of the declaring scope
 - **#842**: fix: check a default a constant call does not use
-- **#855**: fix: read the type of an earlier argument in the type of a port
-- **#865**: refactor(elab): take the omitted argument's comma from the AST
-- **#867**: fix(typing): read an enum initializer at the corner of the path delay
-- **#870**: fix(syntax): end an unclosed item body at the next description
+- **#860**: feat(elab): read system timing checks into the design
+- **#886**: fix(elab): cite the governing clauses in return diagnostics
+- **#890**: fix(syntax): report a modport's missing port list once
+- **#897**: fix(elab): lower a long binary chain without overflowing the stack
 
 ## Approved (Awaiting Merge)
 
@@ -90,9 +91,14 @@ Issues carrying `loom:curated`.
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
 - **#791**: A default argument that names an earlier argument reads a module name of the same spelling instead *(curated)*
 - **#826**: A constant call accepts a default argument value it does not use, where the default is no constant expression *(curated)*
-- **#847**: A port type that reads an earlier argument is refused, where both references read it *(curated)*
-- **#862**: A constant call refuses an argument whose body declaration reads a localparam of the function *(curated)*
-- **#864**: syntax: a class, package, interface or program item that lacks its closer runs to the end of the file *(curated)*
+- **#869**: syntax: a module item that lacks its closer runs through the packages, primitives and configurations after it *(curated)*
+- **#875**: A port type cannot read an argument completed by a declaration that reads a name of the body *(curated)*
+- **#877**: A port after another declaration in a task or function body is refused, and so is a body `parameter` in Verilog-2005 *(curated)*
+- **#880**: syntax: `extern module` and `extern interface` headers are refused, and so is `extern program` inside a module or an interface *(curated)*
+- **#883**: Diagnostics of a return cite IEEE 1800 §9.2.3 and §13.5.1 where §9.3.2 and §12.8 hold the rule *(curated)*
+- **#884**: Elaboration accepts a fork-join and a fork-join_any block in a function *(curated)*
+- **#889**: syntax: a modport declaration missing its port list reports the token twice *(curated)*
+- **#893**: elab: a long binary chain overflows the stack in expression lowering *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -118,11 +124,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 17 |
-| Held, no other bucket | 4 |
+| In Progress (`loom:building`) | 18 |
+| Held, no other bucket | 8 |
 | PRs awaiting review | 6 |
 | Approved PRs awaiting merge | 3 |
-| Curated | 8 |
+| Curated | 13 |
 | Architect / Hermit proposals | 5 |
 | Active epics | 5 |
 <!-- guide:plan-body:end -->
