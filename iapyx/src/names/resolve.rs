@@ -23,6 +23,7 @@ pub(super) use specialization::{
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode, SyntaxNodeChildren};
 use iapyx_syntax::text::TextSize;
+use iapyx_syntax::Language;
 use iapyx_syntax::SyntaxKind::*;
 
 use super::build::{
@@ -37,8 +38,8 @@ use super::symbol::{
     SymbolKind, WildcardImport,
 };
 use super::{
-    opens_scope, path, Design, ElementId, FileId, InstanceId, Reference, ScopeId, Site, SymbolId,
-    Target, TextRange, ROOT,
+    builtin, opens_scope, path, Design, ElementId, FileId, InstanceId, Reference, ScopeId, Site,
+    SymbolId, Target, TextRange, ROOT,
 };
 use crate::connections::{match_connections, Matches, Reached, Wildcard};
 use crate::typing::methods::{EnumMethod, Method, StringMethod};
@@ -2246,7 +2247,11 @@ impl Builder {
             }
         }
         let mut bases = vec![BaseList::new(); self.elements.len()];
-        for (element, mut scopes) in package_scopes.into_iter().enumerate() {
+        // Any package can use the classes of `std`, so it comes first (§26.7).
+        let std = self.std;
+        let packages = (0..package_scopes.len()).filter(|&id| Some(id) != std);
+        for element in std.into_iter().chain(packages) {
+            let mut scopes = std::mem::take(&mut package_scopes[element]);
             if scopes.is_empty() {
                 continue;
             }
@@ -2379,7 +2384,7 @@ impl Builder {
         };
         let parsed = path::parse(&path);
         let reported = self.diagnostics.len();
-        let resolved = self.resolve_path(scope, file, &path, &parsed, PathUse::Value, None);
+        let resolved = self.resolve_path(scope, file, &path, &parsed, PathUse::TypeQuery, None);
         // The walk reports what does not resolve; only the kind is wanted.
         self.diagnostics.truncate(reported);
         resolved
@@ -2568,7 +2573,9 @@ impl Builder {
         };
         let class_file = self.elements[element].file;
         let class_end = self.elements[element].node.text_range().end;
-        if (class_file, class_end) > (file, start) {
+        // The file of `std` is read last and its classes are declared before
+        // every file (§26.7).
+        if (class_file, class_end) > (file, start) && self.std_file() != Some(class_file) {
             let before = chain
                 .iter()
                 .copied()
@@ -2830,6 +2837,72 @@ impl Builder {
             self.record_wildcard(name, used.map(|at| (at, at)), symbol, binding);
         }
         Ok(symbol)
+    }
+
+    /// The class of the built-in package `std` that `name` is, where `miss`
+    /// says nothing else is, in a file `file` whose language has the
+    /// package. The package is imported by wildcard into every compilation
+    /// unit, and its names are available "unless they are redefined by user
+    /// code" (§26.7): it is no wildcard import of `$unit`, so that no name a
+    /// user package exports is ambiguous with it (§26.3), and it is searched
+    /// where the grammar has a type or a name before `::`, so that a variable
+    /// left undeclared is reported and not taken for the class of its name.
+    ///
+    /// A declaration or an import of the name in `$unit` that follows the use
+    /// is illegal once the use has made the name of `std` visible there
+    /// (§26.3), and stays reported as it is with no `std`. A `bind` directive
+    /// sees nothing "present or imported into $unit" (§23.11).
+    fn std_class(&self, file: FileId, name: &str, miss: &Miss) -> Option<SymbolId> {
+        if matches!(miss, Miss::Ambiguous(_))
+            || self.in_bind != InBind::None
+            || !self.has_std(file)
+            || self.scopes[self.unit].symbols.contains_key(name)
+        {
+            return None;
+        }
+        exported(&self.tables(), self.std?, name)
+    }
+
+    /// Whether the language of a file has the package `std`: IEEE 1364 has
+    /// no packages.
+    fn has_std(&self, file: FileId) -> bool {
+        self.files[file].parse.syntax().language() == Language::SystemVerilog
+    }
+
+    /// [`Self::lookup`] for a name written as a type, which can be a class
+    /// of `std` (§26.7).
+    fn lookup_type(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        name: &str,
+        used: Option<Use>,
+    ) -> Result<SymbolId, Miss> {
+        self.lookup(scope, name, used)
+            .or_else(|miss| self.std_class(file, name, &miss).ok_or(miss))
+    }
+
+    /// Whether the path `node` is written where the grammar has a type: a
+    /// data type, a class type, as after `extends`, or the type of a cast
+    /// (A.2.2.1, A.8.4). A node does not know the one it is in, so it is
+    /// found from the root of its file.
+    fn is_written_as_type(&self, file: FileId, node: &SyntaxNode) -> bool {
+        let start = node.text_range().start;
+        let mut parent = self.files[file].parse.syntax();
+        while let Some(child) = parent
+            .children()
+            .find(|child| child.text_range().contains(start))
+        {
+            if child == *node {
+                return match parent.kind() {
+                    DATA_TYPE | CLASS_TYPE => true,
+                    CAST_EXPR => parent.children().next().as_ref() == Some(node),
+                    _ => false,
+                };
+            }
+            parent = child;
+        }
+        false
     }
 
     fn record_wildcard(
@@ -3167,7 +3240,7 @@ impl Builder {
                 // A package is in a name space of its own (§3.13): it is
                 // no declaration of `$unit`, and where nothing else has
                 // the name, the report says what the name is.
-                let package = self.package_named(name).map(|_| {
+                let package = self.package_seen(file, name).map(|_| {
                     format!(
                         "`{name}` is a package, which a simple name does not refer to: its names are read with `::` or through an import (§3.13, §26.3)"
                     )
@@ -3274,6 +3347,13 @@ impl Builder {
         }
     }
 
+    /// [`Self::package_named`] as a file sees it: one read as Verilog-2005
+    /// has no built-in package.
+    fn package_seen(&self, file: FileId, name: &str) -> Option<ElementId> {
+        self.package_named(name)
+            .filter(|&package| Some(package) != self.std || self.has_std(file))
+    }
+
     /// The name before `::` as seen from `scope` (IEEE 1800 §23.7.1): "If
     /// the prefix name can be resolved using the normal scope resolution
     /// rules, the `::` shall denote the class scope resolution operator.
@@ -3282,7 +3362,8 @@ impl Builder {
     /// declares; a name they do not resolve, as one declared after its use
     /// is not (§6.5), is the package of that name. A name two wildcard
     /// imports export is ambiguous to those rules, which is not a name
-    /// they do not find.
+    /// they do not find. A class of `std` is found after the packages, as a
+    /// package of its name is a declaration of the user (§26.7).
     fn lookup_prefix(
         &mut self,
         scope: ScopeId,
@@ -3292,7 +3373,10 @@ impl Builder {
         let found = self.lookup(scope, name, used);
         match (&found, self.packages.get(name)) {
             (Err(Miss::NotFound | Miss::DeclaredLater(_)), Some(&package)) => Ok(package),
-            _ => found,
+            _ => found.or_else(|miss| {
+                let file = used.map_or(self.scopes[scope].file, |used| used.file);
+                self.std_class(file, name, &miss).ok_or(miss)
+            }),
         }
     }
 
@@ -3474,7 +3558,7 @@ impl Builder {
             matches!(self.symbols[symbol].kind, SymbolKind::Element(element)
                 if self.elements[element].kind == ElementKind::Interface)
         }) else {
-            return lexical;
+            return lexical.or_else(|miss| self.std_type(pending, name, miss));
         };
         let is_port = pending
             .symbols
@@ -3498,7 +3582,22 @@ impl Builder {
         {
             Ok((interface, None))
         } else {
-            lexical
+            lexical.or_else(|miss| self.std_type(pending, name, miss))
+        }
+    }
+
+    /// The class of `std` a declaration names as its type (§26.7), or `miss`
+    /// when it names none.
+    fn std_type(
+        &self,
+        pending: &PendingType,
+        name: &str,
+        miss: Miss,
+    ) -> Result<(SymbolId, Option<WildcardBinding>), Miss> {
+        let file = self.symbols[pending.symbols[0]].file;
+        match self.std_class(file, name, &miss) {
+            Some(class) => Ok((class, None)),
+            None => Err(miss),
         }
     }
 
@@ -6943,7 +7042,7 @@ impl Builder {
                 .flatten();
             let symbol = match inherited {
                 Some(symbol) => symbol,
-                None => match self.lookup(scope, name, self.used(file, path.syntax())) {
+                None => match self.lookup_type(scope, file, name, self.used(file, path.syntax())) {
                     Ok(symbol) => symbol,
                     Err(miss) => {
                         let reported = self.diagnostics.len();
@@ -7002,6 +7101,19 @@ impl Builder {
                 );
                 self.error(file, range, message);
             }
+        }
+        if clause == Clause::Extends
+            && self.elements[target].name == builtin::PROCESS
+            && self.std_file() == Some(self.elements[target].file)
+        {
+            self.error(
+                file,
+                range,
+                format!(
+                    "`{}` is the built-in class `process`, which cannot be extended (§9.7)",
+                    parsed.text()
+                ),
+            );
         }
         let (what, rule) = match (clause, interface, target_interface) {
             (Clause::Extends, true, false) => (
@@ -11188,7 +11300,7 @@ impl Builder {
             sites,
             scope_arguments,
             ..
-        } = self.resolve_path(scope, file, actual, &parsed, PathUse::Value, None);
+        } = self.resolve_path(scope, file, actual, &parsed, PathUse::TypeQuery, None);
         if let Some(kind) = target.and_then(|target| self.require_type(target).err()) {
             let name = parsed.text();
             let range = parsed
@@ -11863,6 +11975,12 @@ impl Builder {
                                 self.scope_randomize.insert(Use::at(file, &first.node));
                                 return Resolved::single(Some(Target::Builtin), None);
                             }
+                        }
+                        let class = self.std_class(file, &first.text, &miss).filter(|_| {
+                            usage == PathUse::TypeQuery || self.is_written_as_type(file, node)
+                        });
+                        if let Some(class) = class {
+                            return Resolved::single(Some(Target::Symbol(class)), site);
                         }
                         self.miss(file, node, &first.text, miss);
                         Resolved::single(None, None)
@@ -14694,7 +14812,7 @@ impl Builder {
             // name searches (§3.13, §23.6); a package is read with `::`.
             _ if missing.len() == sites.len()
                 && self.in_bind != InBind::Instance
-                && self.package_named(name).is_some() =>
+                && self.package_seen(file, name).is_some() =>
             {
                 Some(format!(
                     "`{name}` is a package; its names are read with `::` ({text})"
@@ -15889,6 +16007,14 @@ impl Builder {
             }
             Cursor::Package(package) => match exported(&self.tables(), package, &segment.text) {
                 Some(symbol) => self.cursor_of(symbol, None),
+                None if Some(package) == self.std && segment.text == builtin::RANDOMIZE => {
+                    let message = format!(
+                        "`{}` of the built-in package `std` is not supported yet (§18.12) ({path})",
+                        segment.text
+                    );
+                    self.error(file, segment.node.text_range(), message);
+                    None
+                }
                 None => {
                     let name = self.elements[package].name.clone();
                     self.error(
@@ -15903,7 +16029,8 @@ impl Builder {
                 }
             },
             Cursor::Scope(scope, _) if scope == self.unit => {
-                match self.lookup(scope, &segment.text, self.used(file, &segment.node)) {
+                let used = self.used(file, &segment.node);
+                match self.lookup_type(scope, file, &segment.text, used) {
                     Ok(symbol) => self.cursor_of(symbol, None),
                     Err(miss) => {
                         self.miss(file, &segment.node, &segment.text, miss);
@@ -17627,7 +17754,24 @@ pub(crate) fn lookup_lexical(
     scope: ScopeId,
     name: &str,
 ) -> Result<SymbolId, Miss> {
-    lookup(&design.tables(), scope, name, None).map(|(symbol, _)| symbol)
+    lookup(&design.tables(), scope, name, None)
+        .map(|(symbol, _)| symbol)
+        .or_else(|miss| match miss {
+            Miss::NotFound => std_class_seen(design, scope, name).ok_or(miss),
+            _ => Err(miss),
+        })
+}
+
+/// The class `name` of the built-in package `std` (IEEE 1800 §26.7) as
+/// `scope` sees it where nothing else has the name: a scope of a file read
+/// as Verilog-2005 has no package.
+fn std_class_seen(design: &Design, scope: ScopeId, name: &str) -> Option<SymbolId> {
+    let read_in = &design.scopes[scope];
+    let language = design.files[read_in.file].parse.syntax().language();
+    if read_in.kind != ScopeKind::Unit && language != Language::SystemVerilog {
+        return None;
+    }
+    exported(&design.tables(), design.std?, name)
 }
 
 /// The packages whose wildcard import, in the scopes from `scope` out to

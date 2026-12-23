@@ -24,7 +24,7 @@ use super::symbol::{
     SymbolKind, WildcardImport,
 };
 use super::{
-    path, resolve, Design, Diagnostic, ElementId, FileId, InstanceId, Reference, ScopeId,
+    builtin, path, resolve, Design, Diagnostic, ElementId, FileId, InstanceId, Reference, ScopeId,
     SourceFile, SymbolId, TextRange,
 };
 use crate::connections::Matches;
@@ -403,7 +403,10 @@ fn named_range(declaration: &SyntaxNode) -> TextRange {
 }
 
 pub(crate) struct Builder {
+    /// The files of the design, then that of `std` when it is read.
     pub files: Vec<File>,
+    /// The built-in package `std` (IEEE 1800 §26.7), when a file names it.
+    pub(super) std: Option<ElementId>,
     pub unit: ScopeId,
     pub elements: Vec<Element>,
     pub scopes: Vec<Scope>,
@@ -677,6 +680,7 @@ impl Builder {
             .collect();
         let mut builder = Self {
             files,
+            std: None,
             unit: 0,
             elements: Vec::new(),
             scopes: Vec::new(),
@@ -760,6 +764,7 @@ impl Builder {
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();
+        builder.declare_std();
         builder.declare_unit();
         builder.declare_std();
         // A package is built before what imports it.
@@ -789,8 +794,13 @@ impl Builder {
         builder.diagnostics.sort_by(|a, b| {
             (a.file, a.range.start, a.range.end).cmp(&(b.file, b.range.start, b.range.end))
         });
+        // The names of `std` are none of the files'.
+        if let Some(std) = builder.std_file() {
+            builder.references.retain(|name| name.file != std);
+        }
         let Builder {
             files,
+            std,
             unit,
             elements,
             scopes,
@@ -802,6 +812,7 @@ impl Builder {
         } = builder;
         Design {
             files,
+            std,
             unit,
             elements,
             scopes,
@@ -1071,6 +1082,36 @@ impl Builder {
                 self.new_element(kind, &name, self.unit, description.syntax().clone(), file);
             }
         }
+    }
+
+    /// Reads the built-in package `std` (IEEE 1800 §26.7) when a file names
+    /// it, as a file after the others. A package of that name the files
+    /// declare is the one `std::` reads.
+    fn declare_std(&mut self) {
+        if !self.files.iter().any(|file| builtin::is_named(&file.parse)) {
+            return;
+        }
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(builtin::SOURCE);
+        let node = parse
+            .syntax()
+            .child_node(PACKAGE_DECL)
+            .expect("the source of `std` is one package");
+        let file = self.files.len();
+        self.files.push(File {
+            name: builtin::PACKAGE.to_owned(),
+            parse,
+        });
+        let declared = self.packages.remove(builtin::PACKAGE);
+        let kind = ElementKind::Package;
+        self.std = Some(self.new_element(kind, builtin::PACKAGE, self.unit, node, file));
+        if let Some(declared) = declared {
+            self.packages.insert(builtin::PACKAGE.to_owned(), declared);
+        }
+    }
+
+    /// The file of the built-in package `std`, when it is read.
+    pub(super) fn std_file(&self) -> Option<FileId> {
+        self.std.map(|package| self.elements[package].file)
     }
 
     /// Declares what the files declare outside every description.

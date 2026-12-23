@@ -6481,7 +6481,12 @@ fn operator_assignment_program(written_out: bool) -> String {
 /// The statement of each procedural process of a design read as IEEE 1800
 /// and elaborated whole.
 fn lowered_statements(source: &str) -> Vec<String> {
-    let parsed = Language::SystemVerilog.parse(source);
+    lowered_statements_as(Language::SystemVerilog, source)
+}
+
+/// `lowered_statements` of a design read as `language`.
+fn lowered_statements_as(language: Language, source: &str) -> Vec<String> {
+    let parsed = language.parse(source);
     if !parsed.is_ok() {
         panic!("the parser reports: {}", parsed.render("top.sv"));
     }
@@ -8104,6 +8109,289 @@ fn a_generate_case_with_a_later_real_item_uses_real_comparisons() {
             } else {
                 let output = run_verilator(&source, work.path(), 0).unwrap();
                 assert_eq!(lines(&output), [expected], "{program}");
+            }
+        }
+    }
+}
+
+/// A `case` by its selector and its items, with the arm iapyx selects in
+/// both forms, and the arms Icarus Verilog and Verilator select, each as
+/// (generate construct, constant function).
+type CaseArms<'a> = (&'a str, &'a [&'a str], u32, (u32, u32), (u32, u32));
+
+/// The constants the headers of the `case` programs below name.
+const CASE_CONSTANTS: &str = "localparam [3:0] A = 4'hF, B = 4'h1;
+    localparam signed [3:0] SN = -1;
+    localparam signed [7:0] S8 = -3;
+    localparam [7:0] X = 8'hx5;
+    localparam real R = 5.0, H = 2.5, N = -3.0;
+    localparam string S = \"AB\", SB = \"B\";";
+
+/// The `case` of index `index` as a generate construct, with a block named
+/// for that index and the number of its item, 0 for the default, which
+/// prints its own path.
+fn generated_case(index: usize, selector: &str, items: &[&str]) -> String {
+    let arms: String = (1..)
+        .zip(items)
+        .map(|(arm, item)| {
+            format!("{item}: begin : g{index}_{arm} initial $display(\"%m\"); end\n")
+        })
+        .collect();
+    format!("case ({selector})\n{arms}default: begin : g{index}_0 initial $display(\"%m\"); end\nendcase\n")
+}
+
+/// The same `case` in a constant function, with a line for the number of
+/// the item the function returns.
+fn called_case(index: usize, keyword: &str, selector: &str, items: &[&str]) -> String {
+    let arms: String = (1..)
+        .zip(items)
+        .map(|(arm, item)| format!("{item}: return {arm};\n"))
+        .collect();
+    format!(
+        "function automatic int f{index}();
+           {keyword} ({selector})\n{arms}default: return 0;\nendcase
+         endfunction
+         localparam int F{index} = f{index}();
+         initial $display(\"%m f{index}=%0d\", F{index});\n"
+    )
+}
+
+/// The lines of a program of [`generated_case`] and [`called_case`], by the
+/// arm each form selects, sorted.
+fn case_lines(arms: impl IntoIterator<Item = (char, usize, u32)>) -> Vec<String> {
+    let mut lines: Vec<_> = arms
+        .into_iter()
+        .map(|(form, index, arm)| match form {
+            'g' => format!("top.g{index}_{arm}"),
+            _ => format!("top {form}{index}={arm}"),
+        })
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// The selector and the items of a `case` are made as long as the longest of
+/// them, and unsigned when one is unsigned (IEEE 1800-2017 §12.5), and §27.5
+/// gives the generate construct no other rule. Icarus Verilog 13.0 reads each
+/// expression of a generate `case` on its own and extends a pair by the signs
+/// of the two, and so selects another arm there than in a constant function.
+/// Beside a string the references differ in the constant function too: where
+/// two integral values equal one string and not each other, Icarus Verilog
+/// takes the default and Verilator 5.054 the first item.
+#[test]
+fn a_generate_case_reads_its_expressions_at_one_width_and_sign_as_verilator_does() {
+    let cases: [CaseArms<'_>; 18] = [
+        ("A + B", &["8'h10"], 1, (0, 1), (1, 1)),
+        ("8'h10", &["A + B"], 1, (0, 1), (1, 1)),
+        ("A + B", &["5'h10", "4'h0"], 1, (2, 1), (1, 1)),
+        ("~A", &["8'hF0", "8'h00"], 1, (2, 1), (1, 1)),
+        ("-B", &["8'hFF", "8'h0F"], 1, (2, 1), (1, 1)),
+        ("A << 1", &["8'h1E", "4'hE"], 1, (2, 1), (1, 1)),
+        ("'1", &["8'hFF"], 1, (0, 1), (1, 1)),
+        ("8'hFF", &["'1"], 1, (0, 1), (1, 1)),
+        ("SN", &["8'shFF", "8'h00"], 0, (1, 0), (0, 0)),
+        ("SN", &["-1", "4'hF"], 2, (1, 2), (2, 2)),
+        ("SN >>> 1", &["8'shFF", "8'h0F"], 0, (1, 0), (0, 0)),
+        ("SN", &["8'shFF", "8'sh00"], 1, (1, 1), (1, 1)),
+        ("SN", &["8'hFF", "8'h0F"], 2, (2, 2), (2, 2)),
+        ("A", &["4'hF", "8'h0F"], 1, (1, 1), (1, 1)),
+        ("S", &["16'h4142"], 1, (1, 1), (1, 1)),
+        ("SN", &["8'shFF", "S"], 0, (1, 0), (0, 0)),
+        ("16'h0042", &["8'h42", "S"], 1, (1, 1), (1, 1)),
+        ("24'h410042", &["16'h4142", "S"], 2, (0, 0), (1, 1)),
+    ];
+    let items: String = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (selector, items, ..))| {
+            generated_case(index, selector, items) + &called_case(index, "case", selector, items)
+        })
+        .collect();
+    let program = format!("module top;\n{CASE_CONSTANTS}\n{items}endmodule\n");
+    let expected = |arms: fn(&CaseArms<'_>) -> (u32, u32)| {
+        case_lines(cases.iter().enumerate().flat_map(|(index, case)| {
+            let (generated, called) = arms(case);
+            [('g', index, generated), ('f', index, called)]
+        }))
+    };
+    assert_eq!(
+        ours(&program, Language::SystemVerilog).unwrap(),
+        expected(|case| (case.2, case.2))
+    );
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "case-width-sign");
+    let source = work.path().join("top.sv");
+    fs::write(&source, &program).unwrap();
+    for (simulator, _, _) in &references {
+        if *simulator == "iverilog" {
+            let output = run_iverilog(&source, work.path(), 0).unwrap();
+            assert_eq!(lines(&output), expected(|case| case.3), "{simulator}");
+        } else {
+            let output = run_verilator(&source, work.path(), 0).unwrap();
+            assert_eq!(lines(&output), expected(|case| case.4), "{simulator}");
+        }
+    }
+}
+
+/// A `case`, a `casez` and a `casex` with a real among the expressions
+/// compare them as reals in a constant function (IEEE 1364-2005 §9.5; IEEE
+/// 1800-2017 §12.5), as the generate construct does: an integral expression
+/// is read on its own and by its own sign, an unknown bit as 0, and a real
+/// has no do-not-care bit.
+#[test]
+fn a_case_of_reals_in_a_constant_function_matches_both_references() {
+    let cases: [(&str, &str, &[&str], u32); 17] = [
+        ("case", "R", &["5.0"], 1),
+        ("case", "R", &["4", "5"], 2),
+        ("case", "H", &["5 / 2", "2.5"], 2),
+        ("case", "5", &["R"], 1),
+        ("case", "N", &["S8"], 1),
+        ("case", "S8", &["8'hFD", "-3.0"], 2),
+        ("case", "A + B", &["16.0", "0.0"], 2),
+        ("case", "R", &["X"], 1),
+        ("case", "X", &["5.0"], 1),
+        ("case", "0.0 / 0.0", &["0.0 / 0.0"], 0),
+        ("case", "65.0", &["\"A\""], 1),
+        ("casez", "R", &["5.0"], 1),
+        ("casex", "R", &["5.0"], 1),
+        ("casez", "R", &["8'b0000z101"], 1),
+        ("casez", "8'b0000z101", &["R"], 1),
+        ("casez", "8'h15", &["2.5", "8'hz5"], 0),
+        ("casex", "8'h15", &["2.5", "8'hx5"], 0),
+    ];
+    let items: String = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (keyword, selector, items, _))| called_case(index, keyword, selector, items))
+        .collect();
+    let program = format!("module top;\n{CASE_CONSTANTS}\n{items}endmodule\n");
+    let expected = case_lines(
+        cases
+            .iter()
+            .enumerate()
+            .map(|(index, case)| ('f', index, case.3)),
+    );
+    assert_eq!(ours(&program, Language::SystemVerilog).unwrap(), expected);
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "case-real-function");
+    let source = work.path().join("top.sv");
+    fs::write(&source, &program).unwrap();
+    for (simulator, _, _) in &references {
+        let output = if *simulator == "iverilog" {
+            run_iverilog(&source, work.path(), 0)
+        } else {
+            run_verilator(&source, work.path(), 0)
+        };
+        assert_eq!(lines(&output.unwrap()), expected, "{simulator}");
+    }
+}
+
+/// An `x` or a `z` bit of an integral expression equals no bit of a string,
+/// so a `case` does not match the two (IEEE 1800-2017 §12.5, §6.16), and a
+/// `casez` and a `casex` pass over the bits that are do-not-cares to them
+/// (§12.5.1). Icarus Verilog 13.0 agrees; Verilator 5.054 stops with an
+/// internal error on each function, and rejects the digits in a generate
+/// construct.
+#[test]
+fn unknown_bits_beside_a_string_in_a_case_match_as_icarus_matches_them() {
+    let cases: [(&str, &str, &[&str], u32); 9] = [
+        ("case", "SB", &["16'hxx42"], 0),
+        ("case", "SB", &["16'hxx42", "8'h42"], 2),
+        ("case", "16'hxx42", &["SB"], 0),
+        ("case", "16'hzz42", &["S", "16'hzz42"], 2),
+        ("casez", "SB", &["16'hzz42"], 1),
+        ("casex", "SB", &["16'hxx42"], 1),
+        ("casez", "16'h4z42", &["S"], 1),
+        ("casez", "8'h15", &["S", "8'hz5"], 2),
+        ("casex", "8'h15", &["S", "8'hx5"], 2),
+    ];
+    let program_of = |chosen: &[(usize, char)]| {
+        let items: String = chosen
+            .iter()
+            .map(|&(index, form)| {
+                let (keyword, selector, items, _) = cases[index];
+                if form == 'g' {
+                    generated_case(index, selector, items)
+                } else {
+                    called_case(index, keyword, selector, items)
+                }
+            })
+            .collect();
+        format!("module top;\n{CASE_CONSTANTS}\n{items}endmodule\n")
+    };
+    // `casez` and `casex` are no generate construct.
+    let forms: Vec<_> = (0..cases.len())
+        .flat_map(|index| {
+            let generated = (cases[index].0 == "case").then_some((index, 'g'));
+            generated.into_iter().chain([(index, 'f')])
+        })
+        .collect();
+    let program = program_of(&forms);
+    let expected = case_lines(
+        forms
+            .iter()
+            .map(|&(index, form)| (form, index, cases[index].3)),
+    );
+    assert_eq!(ours(&program, Language::SystemVerilog).unwrap(), expected);
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "case-string-unknown");
+    let source = work.path().join("top.sv");
+    for (simulator, _, _) in &references {
+        if *simulator == "iverilog" {
+            fs::write(&source, &program).unwrap();
+            let output = run_iverilog(&source, work.path(), 0).unwrap();
+            assert_eq!(lines(&output), expected, "{simulator}");
+            continue;
+        }
+        for &form in &forms {
+            fs::write(&source, program_of(&[form])).unwrap();
+            let error = run_verilator(&source, work.path(), 0).unwrap_err();
+            let message = if form.1 == 'g' {
+                "Use of x/? constant in generate case statement"
+            } else {
+                "Internal Error"
+            };
+            assert!(error.contains(message), "{form:?}: {error}");
+        }
+    }
+}
+
+/// No comparison reads a string beside a real, and the types of all the
+/// expressions of a `case` determine how it compares them, so iapyx reports
+/// the pair wherever the two stand, in both forms. Verilator 5.054 stops with
+/// an internal error on each program. Icarus Verilog 13.0 looks no further
+/// than the item that matches, and accepts them.
+#[test]
+fn a_string_beside_a_real_in_a_case_is_reported_where_verilator_stops() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "case-string-real");
+    let source = work.path().join("top.sv");
+    let cases: [(&str, &[&str]); 2] = [("S", &["\"AB\"", "1.5"]), ("5", &["5", "R", "S"])];
+    for (selector, items) in cases {
+        for (case, form, reported) in [
+            (
+                generated_case(0, selector, items),
+                "top.g0_1",
+                "comparing different types in a generate case",
+            ),
+            (
+                called_case(0, "case", selector, items),
+                "top f0=1",
+                "an arm of a `case` beside a string shall be a string or an integral value",
+            ),
+        ] {
+            let program = format!("module top;\n{CASE_CONSTANTS}\n{case}endmodule\n");
+            let error = ours(&program, Language::SystemVerilog).unwrap_err();
+            assert!(error.contains(reported), "{program}: {error}");
+            fs::write(&source, &program).unwrap();
+            for (simulator, _, _) in &references {
+                if *simulator == "iverilog" {
+                    let output = run_iverilog(&source, work.path(), 0).unwrap();
+                    assert_eq!(lines(&output), [form], "{program}");
+                } else {
+                    let error = run_verilator(&source, work.path(), 0).unwrap_err();
+                    assert!(error.contains("Internal Error"), "{program}: {error}");
+                }
             }
         }
     }
@@ -12756,6 +13044,245 @@ fn a_delay_that_is_an_expression_is_printed_in_parentheses_as_the_references_rea
     }
 }
 
+/// A program whose delays stand without parentheses, or, `written_out`, with
+/// the delay each reference reads there in its parentheses.
+fn bare_delay_program(language: Language, written_out: bool) -> String {
+    let mut statements = vec![
+        ("q <= #8'd5;", "q <= #(8) 'd5;"),
+        ("q <= #D (x & y);", "q <= #(D) (x & y);"),
+        ("q <= #D -x;", "q <= #(D) (-x);"),
+        ("q <= #1 'b0;", "q <= #(1) 'b0;"),
+        ("q = #D (x);", "q = #(D) (x);"),
+        ("q <= #D ~^z;", "q <= #(D) (~^z);"),
+        ("q <= #1.5 -x;", "q <= #(1.5) (-x);"),
+        ("#D {q, z} = 9'd6;", "#(D) {q, z} = 9'd6;"),
+        ("#D -> e;", "#(D) -> e;"),
+    ];
+    if language.is_systemverilog() {
+        statements.extend([
+            ("q <= #3ns -x;", "q <= #(3ns) (-x);"),
+            ("#D ++q;", "#(D) ++q;"),
+            ("q <= #D '1;", "q <= #(D) '1;"),
+            ("#1 --q;", "#(1) --q;"),
+        ]);
+    }
+    let mut text = String::from(concat!(
+        "`timescale 1ns/1ns\n",
+        "module top;\n",
+        "  parameter D = 2;\n",
+        "  reg x, y, z;\n",
+        "  reg [7:0] q;\n",
+        "  event e;\n",
+        "  wire w, g;\n",
+    ));
+    text.push_str(if written_out {
+        "  assign #(D) w = -x;\n  and #(D) (g, x, y);\n"
+    } else {
+        "  assign #D w = -x;\n  and #D (g, x, y);\n"
+    });
+    text.push_str(concat!(
+        "  always @(q) if ($time > 0) $display(\"q %0d %0d\", $time, q);\n",
+        "  always @(w) if ($time > 0) $display(\"w %0d %b\", $time, w);\n",
+        "  always @(g) if ($time > 0) $display(\"g %0d %b\", $time, g);\n",
+        "  always @(e) $display(\"e %0d\", $time);\n",
+        "  initial begin\n",
+        "    x = 1;\n    y = 1;\n    z = 1;\n",
+    ));
+    for (bare, parenthesized) in statements {
+        let statement = if written_out { parenthesized } else { bare };
+        // Each statement ends before the next starts.
+        text.push_str(&format!("    {statement}\n    #20;\n"));
+    }
+    text.push_str("    $finish(0);\n  end\nendmodule\n");
+    text
+}
+
+/// A delay without parentheses is a `delay_value`, a number or a name that is
+/// complete by itself (IEEE 1364-2005 A.2.2.3; IEEE 1800-2017 A.2.2.3), so
+/// what follows it is the value, the terminals or the statement: `q <= #D -x;`
+/// assigns `-x`, and `q <= #8'd5;` assigns `'d5` after 8. Both references run
+/// each form so, and elaboration reads it as it reads the delay in its
+/// parentheses.
+#[test]
+fn an_operand_after_a_bare_delay_is_read_as_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "bare-delay");
+    // What each statement prints, the statements 20 apart after the time the
+    // one before took itself: the first at 0, `q = #D (x);` at 80.
+    let verilog = [
+        "w 2 1",
+        "g 2 1",
+        "q 8 5",
+        "q 22 1",
+        "q 42 255",
+        "q 61 0",
+        "q 82 1",
+        "q 104 0",
+        "q 124 255",
+        "q 144 3",
+        "e 166",
+    ];
+    let systemverilog = ["q 189 255", "q 208 0", "q 230 255", "q 249 254"];
+    for (index, language, more) in [
+        (0, Language::Verilog2005, &[][..]),
+        (1, Language::SystemVerilog, &systemverilog[..]),
+    ] {
+        let source = bare_delay_program(language, false);
+        assert_eq!(
+            lowered_statements_as(language, &source),
+            lowered_statements_as(language, &bare_delay_program(language, true)),
+            "read as {language:?}"
+        );
+        let expected = lines(&[&verilog[..], more].concat().join("\n"));
+        let path = work.path().join(format!("case{index}.sv"));
+        fs::write(&path, &source).expect("the source");
+        let (icarus, verilator) = if language.is_systemverilog() {
+            ("-g2012", None)
+        } else {
+            ("-g2005", Some("1364-2005"))
+        };
+        let path = path.as_path();
+        for (simulator, _path, version) in &references {
+            let ran = if *simulator == "iverilog" {
+                run_iverilog_as(icarus, path, work.path(), index)
+            } else {
+                run_verilator_as(verilator, path, work.path(), index)
+            };
+            let printed = ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), expected, "{simulator} {version}: {source}");
+        }
+    }
+}
+
+/// An expression is a delay only in parentheses (IEEE 1364-2005 A.2.2.3;
+/// IEEE 1800-2017 A.2.2.3). Both references refuse each form of the first
+/// list and the parser reports it. They part on an unsized number and a
+/// hierarchical name, which `delay_value` does not hold: Icarus Verilog 13.0
+/// refuses them, as the parser does, and Verilator 5.054 reads them. A name
+/// in a package is a `ps_identifier`, which `delay_value` holds, and the
+/// parser reads it where both references refuse it. `docs/syntax.md` records
+/// the disagreements.
+#[test]
+fn a_bare_delay_that_is_no_delay_value_is_refused_as_the_references_refuse_it() {
+    use Language::{SystemVerilog, Verilog2005};
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "refused-delay");
+    let module = |language: Language, item: &str| {
+        let package = if language.is_systemverilog() {
+            "package pk;\n  parameter P = 3;\nendpackage\n"
+        } else {
+            ""
+        };
+        format!(
+            "{package}module top;\n  parameter D = 2;\n  reg q, x, y, clk;\n  \
+             reg [3:0] a;\n  integer t;\n  event e;\n  wire o;\n  \
+             function [7:0] f;\n    input [7:0] v;\n    f = v;\n  endfunction\n  \
+             {item}\nendmodule\n"
+        )
+    };
+    // The item, whether the parser reads it, and whether Icarus Verilog and
+    // Verilator do.
+    let mut forms: Vec<(Language, String, bool, bool, bool)> = Vec::new();
+    for delay in [
+        "#x + y",
+        "#1 + 2",
+        "#-1",
+        "#!x",
+        "#\"a\"",
+        "#a[0]",
+        "#a[3:0]",
+        "#{x, y}",
+        "#f(2)",
+        "#$time",
+        "#x ? 1 : 2",
+        "#8'd5",
+        "#4'b1x",
+    ] {
+        for item in [
+            format!("initial {delay} q = 1;"),
+            format!("initial q <= {delay} x;"),
+        ] {
+            forms.push((Verilog2005, item, false, false, false));
+        }
+    }
+    for item in [
+        "wire #D + 1 w;",
+        "wire #8'd5 w;",
+        "wire #1:2:3 w;",
+        "assign #D + 1 o = x;",
+        "assign #8'd5 o = x;",
+        "and #D + 1 g (o, x, y);",
+        "and #8'd5 g (o, x, y);",
+        "and #1:2:3 g (o, x, y);",
+    ] {
+        forms.push((Verilog2005, item.to_owned(), false, false, false));
+    }
+    // Icarus Verilog 13.0 refuses every `->>` and every clocking block, so
+    // Verilator alone answers for the delay in these.
+    for item in [
+        "initial ->> #D + 1 e;",
+        "initial ->> #8'd5 e;",
+        "clocking cb @(posedge clk); input #D + 1 x; endclocking",
+        "clocking cb @(posedge clk); input #8'd5 x; endclocking",
+        "clocking cb @(posedge clk); input #-1 x; endclocking",
+    ] {
+        forms.push((SystemVerilog, item.to_owned(), false, false, false));
+    }
+    forms.push((
+        SystemVerilog,
+        "clocking cb @(posedge clk); input #1step x; output #D q; endclocking".to_owned(),
+        true,
+        false,
+        true,
+    ));
+    for (language, item) in [
+        (Verilog2005, "initial #'d5 q = 1;"),
+        (Verilog2005, "initial #top.t q = 1;"),
+        (SystemVerilog, "initial #'1 q = 1;"),
+    ] {
+        forms.push((language, item.to_owned(), false, false, true));
+    }
+    forms.push((
+        SystemVerilog,
+        "initial #pk::P q = 1;".to_owned(),
+        true,
+        false,
+        false,
+    ));
+
+    let mut failures = Vec::new();
+    for (index, (language, item, here, icarus, verilator)) in forms.iter().enumerate() {
+        let source = module(*language, item);
+        let parsed = language.parse(&source);
+        if parsed.is_ok() != *here {
+            failures.push(format!(
+                "`{item}`: the parser {} it: {}",
+                if *here { "refuses" } else { "reads" },
+                parsed.render("top.sv")
+            ));
+        }
+        let path = work.path().join(format!("form{index}.sv"));
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _path, version) in &references {
+            let flags = reference_flags(simulator, *language);
+            let model = work.path().join("form.vvp");
+            let (accepted, output) = reference_stderr(simulator, &flags, &path, &model);
+            let reads = if *simulator == "iverilog" {
+                *icarus
+            } else {
+                *verilator
+            };
+            if accepted != reads || !reads && !output.contains("syntax error") {
+                failures.push(format!(
+                    "`{item}`: {simulator} {version} was recorded to {} it: {output}",
+                    if reads { "read" } else { "refuse" }
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A unary operator applies to a primary (IEEE 1364-2005 A.8.3, A.8.4;
 /// IEEE 1800-2017 A.8.3, A.8.4), so a unary expression as the operand of
 /// a unary operator prints in parentheses: `q = -(-1);`. Before, the tree
@@ -15575,6 +16102,77 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Read as Verilog-2005, a default value of an argument and a variable
+/// declaration assignment in a task, a function or a named block are refused
+/// by Icarus Verilog 13.0 wherever the declaration stands: in the module, in
+/// a branch of a generate construct the design does not take and in a module
+/// only such a branch instantiates, called or not. Verilator reads each. The
+/// disagreements are recorded in `elaboration-coverage.md`.
+#[test]
+fn verilog_2005_defaults_and_initializers_are_refused_wherever_icarus_refuses_them() {
+    const ASSIGNMENT: &str =
+        "Variable declaration assignments are only allowed at the module level";
+    let forms = [
+        (
+            "function f(input a, input b = 1); f = a; endfunction",
+            "a default value of an argument requires SystemVerilog",
+            "Task/function default argument requires SystemVerilog",
+        ),
+        (
+            "task t; input a; integer c = 0; ; endtask",
+            "a variable declaration assignment inside a task or a function requires SystemVerilog",
+            ASSIGNMENT,
+        ),
+        (
+            "task t; input a; begin : k integer c = 0; c = 1; end endtask",
+            "a variable declaration assignment inside a block requires SystemVerilog",
+            ASSIGNMENT,
+        ),
+        (
+            "initial begin : k integer c = 0; c = 1; end",
+            "a variable declaration assignment inside a block requires SystemVerilog",
+            ASSIGNMENT,
+        ),
+    ];
+    let places = [
+        "module top;\nFORM\nendmodule\n",
+        "module top;\ngenerate if (0) begin : g\nFORM\nend endgenerate\nendmodule\n",
+        "module leaf;\nFORM\nendmodule\nmodule top;\n\
+         generate if (0) begin : g leaf u(); end endgenerate\nendmodule\n",
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "verilog-2005-placement");
+    for (row, (form, message, refusal)) in forms.iter().enumerate() {
+        for (column, around) in places.iter().enumerate() {
+            let program = around.replace("FORM", form);
+            let error = ours(&program, Language::Verilog2005).unwrap_err();
+            assert_eq!(error.matches(message).count(), 1, "{program}\n{error}");
+            let source = work.path().join(format!("case{row}{column}.v"));
+            fs::write(&source, &program).expect("the source");
+            let model = work.path().join(format!("case{row}{column}.vvp"));
+            for (simulator, _, version) in &references {
+                let flags = reference_flags(simulator, Language::Verilog2005);
+                let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+                if *simulator == "iverilog" {
+                    assert!(
+                        !accepted && printed.contains(refusal),
+                        "Icarus Verilog {version} reads this as Verilog-2005 otherwise than \
+                         docs/elaboration-coverage.md records; make the record again:\n\
+                         {program}\n{printed}"
+                    );
+                } else {
+                    assert!(
+                        accepted,
+                        "Verilator {version} reads this as 1364-2005 otherwise than \
+                         docs/elaboration-coverage.md records; make the record again:\n\
+                         {program}\n{printed}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Fixed unpacked slices in initializer expressions (IEEE 1800 §7.4.6,

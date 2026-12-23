@@ -720,8 +720,10 @@ impl Elaborator<'_> {
     /// ([`Self::no_place_for_specparams`]) and reports none again. Where
     /// each task and function declares its ports is checked in the same
     /// walk, in a package, a checker and a class too, whose other items it
-    /// does not read. The stack is explicit: the walk passes through
-    /// expressions, which nest as deep as an operator chain is long.
+    /// does not read. The walk also refuses the defaults and the
+    /// initializers Verilog-2005 does not give a task, a function or a
+    /// block. The stack is explicit: it passes through expressions, which
+    /// nest as deep as an operator chain is long.
     fn check_design_declarations(&mut self, root: &SyntaxNode) {
         let mut pending: Vec<(SyntaxNode, Option<Place>)> = vec![(root.clone(), None)];
         while let Some((node, place)) = pending.pop() {
@@ -748,7 +750,8 @@ impl Elaborator<'_> {
                 }
                 // Not elaborated yet, and reported whole: the placement rule
                 // is not applied in one, and the grammar of a task or of a
-                // function still is.
+                // function still is. Verilog-2005 has none of the three, so
+                // the checks of what it refuses have nothing to read here.
                 PACKAGE_DECL | CHECKER_DECL | CLASS_DECL => {
                     for inner in node.descendants() {
                         if matches!(inner.kind(), FUNCTION_DECL | TASK_DECL) {
@@ -759,6 +762,12 @@ impl Elaborator<'_> {
                 }
                 FUNCTION_DECL | TASK_DECL => {
                     self.refuse_body_ports_beside_a_list(&node);
+                    self.refuse_verilog_2005_defaults(&node);
+                    self.refuse_verilog_2005_initializers(&node);
+                    place
+                }
+                SEQ_BLOCK | PAR_BLOCK => {
+                    self.refuse_verilog_2005_initializers(&node);
                     place
                 }
                 GENERATE_IF | GENERATE_CASE | GENERATE_FOR | GENERATE_BLOCK => {

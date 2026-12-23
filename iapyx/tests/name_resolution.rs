@@ -11611,6 +11611,382 @@ fn a_package_is_named_before_the_scope_operator_and_in_an_import() {
     );
 }
 
+/// The package that declares the class the first name written as `text`
+/// denotes; `None` for a class no package declares.
+fn package_of_class(design: &Design, text: &str) -> Option<String> {
+    let (Target::Symbol(id) | Target::Member(id)) = target(design, text) else {
+        panic!("{text:?} names no declaration");
+    };
+    let symbol = design.symbol(id);
+    assert!(
+        matches!(symbol.kind, SymbolKind::Element(class)
+            if design.element_by_id(class).kind == ElementKind::Class),
+        "{text:?} is {}",
+        symbol.kind.as_str()
+    );
+    let scope = design.scope(symbol.scope);
+    (scope.kind == ScopeKind::Package).then(|| scope.name.clone().unwrap())
+}
+
+/// The built-in package `std` is imported into every compilation unit (IEEE
+/// 1800-2017 §26.7), so its classes are types and names before `::` with no
+/// declaration of the user, and `std` is a package an import names.
+#[test]
+fn the_classes_of_std_are_found_without_a_declaration() {
+    for program in [
+        "module top; process p; mailbox #(int) m; semaphore s; endmodule",
+        "module top; std::mailbox #(int) m = new; std::semaphore s = new(1); endmodule",
+        "module top; initial begin process p; p = process::self(); end endmodule",
+        "module top; import std::*; endmodule",
+        "module top; import std::process; process p; endmodule",
+        "module top; $unit::mailbox #(int) m; initial $unit::process::self().kill(); endmodule",
+        // With no type argument a mailbox takes a message of any type (§15.4.9).
+        "module top; mailbox m = new; initial begin int i; string s; m.put(i); m.get(s); end endmodule",
+        // A type wherever the grammar has one.
+        "module top; typedef mailbox #(string) box; box b = new; initial b.put(\"\"); endmodule",
+        "module top; process p = process'(null); int a[process]; initial $display($bits(process)); endmodule",
+        "class C #(type T = process); T t; endclass module top; C c; C #(semaphore) d; C #(.T(mailbox #(int))) e; initial c.t.kill(); endmodule",
+        "module sub #(type T = int); T t; endmodule module top; sub #(process) a(); sub #(.T(std::semaphore)) b(); endmodule",
+        "module sub #(type T = int); mailbox #(T) m = new; T t; initial m.get(t); endmodule module top; sub #(byte) a(); endmodule",
+        "class C; extern function process get(); endclass function process C::get(); return process::self(); endfunction module top; C c; initial c.get().kill(); endmodule",
+        // A class of `std` is a base class (§15.2).
+        "class S extends semaphore; function new(); super.new(1); endfunction endclass class M extends std::mailbox #(int); endclass module top; S s = new; M m = new; initial begin s.get(); m.put(1); end endmodule",
+        // A package reads and exports the names as those of any package.
+        "package p; import std::*; export std::*; semaphore s; endpackage module top; import p::*; semaphore s; endmodule",
+        "package p; class J; process p; mailbox #(J) all = new; endclass endpackage module top; p::J j; initial begin j.p.kill(); j.all.put(j); end endmodule",
+        // The module of the name is in another name space (§3.13).
+        "module process; endmodule module top; process u(); process p; initial p = process::self(); endmodule",
+    ] {
+        clean(&resolve(program));
+    }
+    let design = resolve("module top; process p; std::process q; endmodule");
+    assert_eq!(package_of_class(&design, "process").as_deref(), Some("std"));
+    assert_eq!(target(&design, "process"), target(&design, "std::process"));
+}
+
+/// The methods §15.3, §15.4 and §9.7 give the classes of `std`, with the
+/// three of `process` that Annex G leaves out, and the states of a process.
+/// Another name is reported once, where it is written.
+#[test]
+fn the_members_of_the_classes_of_std_are_read_and_no_other_name_is() {
+    let program = "\
+module top;
+  semaphore s = new(1);
+  mailbox #(int) m = new(4);
+  process p;
+  process::state q;
+  int i;
+  string r;
+  initial begin
+    s.put(); s.put(2); s.get(); s.get(2); i = s.try_get(); i = s.try_get(2);
+    m.put(1); i = m.try_put(1); m.get(i); i = m.try_get(i); m.peek(i); i = m.try_peek(i); i = m.num();
+    p = process::self(); q = p.status(); p.kill(); p.await(); p.suspend(); p.resume();
+    p.srandom(1); r = p.get_randstate(); p.set_randstate(r);
+    if (q == process::FINISHED || q == process::RUNNING || q == process::WAITING) $display(q.name());
+    if (p.status() inside {process::SUSPENDED, process::KILLED}) q = process::state'(0);
+  end
+endmodule
+";
+    clean(&resolve(program));
+    for (body, at, message) in [
+        (
+            "semaphore s; initial s.peek(1);",
+            "peek",
+            "has no member `peek` (s.peek)",
+        ),
+        (
+            "mailbox #(int) m; initial m.size();",
+            "size",
+            "has no member `size` (m.size)",
+        ),
+        (
+            "mailbox m; initial m.size();",
+            "size",
+            "has no member `size` (m.size)",
+        ),
+        (
+            "process p; initial p.stop();",
+            "stop",
+            "has no member `stop` (p.stop)",
+        ),
+        (
+            "initial process::stop();",
+            "stop",
+            "`stop` is not declared in class `process` (process::stop)",
+        ),
+        (
+            "int i = process::STOPPED;",
+            "STOPPED",
+            "`STOPPED` is not declared in class `process`",
+        ),
+        (
+            "int a; initial std::nosuch(a);",
+            "nosuch",
+            "`nosuch` is not exported by package `std` (std::nosuch)",
+        ),
+        (
+            "int a; initial void'(std::randomize(a));",
+            "randomize",
+            "`randomize` of the built-in package `std` is not supported yet (§18.12)",
+        ),
+        (
+            "std::nosuch a;",
+            "nosuch",
+            "`nosuch` is not exported by package `std` (std::nosuch)",
+        ),
+        (
+            "import std::nosuch;",
+            "std::nosuch",
+            "`nosuch` is not exported by package `std`",
+        ),
+        (
+            "int a = std;",
+            "std",
+            "`std` is a package, which a simple name does not refer to",
+        ),
+    ] {
+        let program = format!("module top; {body} endmodule");
+        one_error_at(&program, 1, at, &[message.to_owned()]);
+    }
+}
+
+/// The names of `std` are available "unless they are redefined by user code"
+/// (IEEE 1800-2017 §26.7): a declaration of the scope, of `$unit` or of a
+/// user package, imported by name or by wildcard, comes first, and `std::`
+/// still names the built-in class.
+#[test]
+fn a_user_declaration_comes_before_the_class_of_std() {
+    const P: &str = "package p; class mailbox; int k; endclass endpackage ";
+    let body = "mailbox m = new; std::mailbox #(int) b = new; initial begin m.k = 1; b.put(1); end";
+    for (program, package) in [
+        (format!("module top; class mailbox; int k; endclass {body} endmodule"), None),
+        (format!("module top; {body} class mailbox; int k; endclass endmodule"), None),
+        (format!("class mailbox; int k; endclass module top; {body} endmodule"), None),
+        (format!("typedef class mailbox; module top; {body} endmodule class mailbox; int k; endclass"), None),
+        (format!("{P}module top; import p::*; {body} endmodule"), Some("p")),
+        (format!("{P}module top; import p::mailbox; {body} endmodule"), Some("p")),
+        (format!("{P}import p::*; module top; {body} endmodule"), Some("p")),
+        (format!("{P}import p::mailbox; module top; {body} endmodule"), Some("p")),
+        // An import of `std` in an outer scope is no nearer than it was.
+        (format!("{P}import std::*; module top; import p::*; {body} endmodule"), Some("p")),
+    ] {
+        let design = resolve(&program);
+        clean(&design);
+        let read = package_of_class(&design, "mailbox");
+        assert_eq!(read.as_deref(), package, "{program}");
+        let built_in = package_of_class(&design, "std::mailbox");
+        assert_eq!(built_in.as_deref(), Some("std"), "{program}");
+    }
+    for program in [
+        "module top; int process; initial process = 1; std::process p; endmodule",
+        "module top; typedef int semaphore; semaphore a; initial a = 1; endmodule",
+        "module top; event process; initial -> process; endmodule",
+        "module process(input a); endmodule module top; wire a; process process(a); endmodule",
+        "module sub; initial process.k = 1; endmodule module process; int k; sub s(); endmodule",
+        "interface mailbox; logic d; endinterface module sub(mailbox m); initial m.d = 1; endmodule module top; mailbox m(); sub s(m); endmodule",
+        "package process; int k; endpackage module top; initial process::k = 1; endmodule",
+        "package std; int k; endpackage module top; initial std::k = 1; semaphore s; endmodule",
+        // The name of `std` is read before the later declaration of the
+        // module, which is of another scope than the import (§26.3, §26.7).
+        "module top; mailbox #(int) m; int mailbox; initial begin mailbox = 1; m.put(mailbox); end endmodule",
+    ] {
+        clean(&resolve(program));
+    }
+}
+
+/// `std` is no wildcard import that makes a name of a user package
+/// ambiguous, and it is not listed where two user packages do (§26.3).
+#[test]
+fn std_is_not_among_the_packages_of_an_ambiguous_name() {
+    one_error(
+        &resolve(
+            "package p; class mailbox; endclass endpackage package q; class mailbox; endclass endpackage import p::*; import q::*; module top; mailbox m; endmodule",
+        ),
+        &["`mailbox` is ambiguous: it is exported by `p` and `q`"],
+    );
+}
+
+/// A declaration or an import of the compilation unit that follows a use is
+/// illegal where the use read the name of `std` there (IEEE 1800-2017
+/// §26.3), so the use is reported and no class of `std` is read in silence.
+#[test]
+fn a_class_of_the_unit_declared_after_its_use_is_not_read_as_that_of_std() {
+    for (program, message) in [
+        (
+            "module top; mailbox m; endmodule class mailbox; endclass",
+            "`mailbox` is used before its declaration",
+        ),
+        (
+            "package p; class mailbox; endclass endpackage mailbox m; import p::mailbox; module top; endmodule",
+            "`mailbox` is not declared",
+        ),
+    ] {
+        one_error(&resolve(program), &[message]);
+    }
+}
+
+/// A class of `std` is read where the grammar has a type or a name before
+/// `::`. A variable, a net or a subroutine left undeclared, or declared
+/// after its use, is reported though `std` has a class of its name.
+#[test]
+fn an_undeclared_variable_is_not_taken_for_a_class_of_std() {
+    for (program, message) in [
+        (
+            "module top; int x; initial x = process; endmodule",
+            "`process` is not declared",
+        ),
+        (
+            "module top; initial process = 1; endmodule",
+            "`process` is not declared",
+        ),
+        (
+            "module top; initial process(1); endmodule",
+            "`process` is not declared",
+        ),
+        (
+            "module top; initial disable process; endmodule",
+            "`process` is not declared",
+        ),
+        (
+            "module top; initial mailbox.put(1); endmodule",
+            "`mailbox` is not declared",
+        ),
+        (
+            "module top; wire a; assign process = a; endmodule",
+            "`process` is not declared",
+        ),
+        (
+            "module top; initial process = 1; int process; endmodule",
+            "`process` is used before its declaration",
+        ),
+        (
+            "module sub(input process); endmodule module top; sub s(.*); endmodule",
+            "`.*` finds no `process` in scope",
+        ),
+        (
+            "module sub(input process); endmodule module top; sub s(.process); endmodule",
+            "`process` is not declared",
+        ),
+        (
+            "module top; mailbox m(); endmodule",
+            "unknown module type `mailbox`",
+        ),
+    ] {
+        one_error(&resolve(program), &[message]);
+    }
+}
+
+/// IEEE 1364 has no packages, so a file read as Verilog-2005 has no `std`,
+/// and `process` is a name like another there, also beside a file read as
+/// IEEE 1800 that uses the package.
+#[test]
+fn a_verilog_2005_file_has_no_package_std() {
+    let verilog = "module v; process p; initial $display(std, $bits(process)); endmodule";
+    let system = "module top; v u(); process p; initial p = process::self(); endmodule";
+    let expected = [
+        "v.v:1:11: error: `process` is not declared: no declaration in this scope",
+        "v.v:1:39: error: `std` is not declared: no declaration in this scope",
+        "v.v:1:50: error: `process` is not declared: no declaration in this scope",
+    ];
+    let alone = Design::resolve(vec![SourceFile::verilog2005("v.v", verilog)]);
+    let mixed = Design::resolve(vec![
+        SourceFile::systemverilog("top.sv", system),
+        SourceFile::verilog2005("v.v", verilog),
+    ]);
+    for design in [&alone, &mixed] {
+        let found = rendered(design);
+        assert_eq!(found.len(), expected.len(), "{}", found.join("\n"));
+        for (found, expected) in found.iter().zip(expected) {
+            assert!(found.starts_with(expected), "{found}");
+        }
+    }
+    assert_eq!(mixed.lookup(body(&mixed, "v"), "process"), None);
+    assert!(mixed.lookup(body(&mixed, "top"), "process").is_some());
+}
+
+/// An object of `process` is created with its process: a call of `new` is
+/// an error, and so is a class that extends it (IEEE 1800-2017 §9.7).
+#[test]
+fn a_process_is_neither_constructed_nor_extended() {
+    one_error_at(
+        "module top; process p = new; endmodule",
+        1,
+        "new",
+        &["`new` is `local` in the class `process`".to_owned()],
+    );
+    for (declared, base) in [
+        ("", "process"),
+        ("", "std::process"),
+        ("typedef process pt; ", "pt"),
+    ] {
+        one_error(
+            &resolve(&format!(
+                "{declared}class C extends {base}; endclass module top; C c; endmodule"
+            )),
+            &[&format!(
+                "`{base}` is the built-in class `process`, which cannot be extended (§9.7)"
+            )],
+        );
+    }
+    clean(&resolve(
+        "class process; endclass class C extends process; endclass module top; C c = new; endmodule",
+    ));
+}
+
+/// "Declarations present or imported into $unit are not visible in the bind
+/// statement" (IEEE 1800-2017 §23.11), and `std` is imported there (§26.7);
+/// a name after `std::` is searched in no scope.
+#[test]
+fn a_bind_directive_sees_a_class_of_std_after_its_package_alone() {
+    let program = |actual: &str| {
+        format!("module sub #(type T = int); endmodule module m; endmodule module top; m a(); bind m sub #(.T({actual})) s(); endmodule")
+    };
+    clean(&resolve(&program("std::process")));
+    one_error(
+        &resolve(&program("process")),
+        &["`process` is not declared: a `bind` directive reads its names in its target scope"],
+    );
+}
+
+/// The declaration of a method outside its class is in the scope of the
+/// class (IEEE 1800 §8.24), which for a class of `std` no file is.
+#[test]
+fn a_method_of_a_class_of_std_is_not_declared_by_the_design() {
+    for name in ["semaphore::put", "std::semaphore::put", "mailbox::nosuch"] {
+        one_error(
+            &resolve(&format!(
+                "function void {name}(int k); endfunction module top; endmodule"
+            )),
+            &[&format!(
+                "`{name}` is declared in another scope than the class"
+            )],
+        );
+    }
+}
+
+/// `Design::lookup` finds a class of `std` last, and what a design says of
+/// its files has none of the names of the package.
+#[test]
+fn a_design_lists_the_names_of_its_files_and_not_those_of_std() {
+    let design = resolve("module top; process p; endmodule");
+    let class = design.lookup(body(&design, "top"), "process").unwrap();
+    assert_eq!(target(&design, "process"), Target::Symbol(class));
+    assert_eq!(design.lookup(design.unit(), "process"), Some(class));
+    let names: Vec<_> = design
+        .references()
+        .iter()
+        .map(|name| name.node.text())
+        .collect();
+    assert_eq!(names, ["process"]);
+    assert!(design.to_string().starts_with("1 files, "), "{design}");
+    // A design that names nothing of the package does not hold it.
+    let design = resolve("module top; int x; endmodule");
+    assert_eq!(design.element("std").map(|package| &package.name), None);
+    let design = resolve("class process; endclass module top; process p; endmodule");
+    let class = design.symbols_of(design.unit())["process"];
+    assert_eq!(design.lookup(body(&design, "top"), "process"), Some(class));
+}
+
 #[test]
 fn a_single_item_generate_loop_has_its_own_genvar_and_body_scope() {
     let design = resolve(concat!(
