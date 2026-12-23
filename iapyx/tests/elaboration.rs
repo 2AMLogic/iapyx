@@ -3952,6 +3952,50 @@ fn a_generate_case_stops_evaluating_items_at_the_first_match() {
     }
 }
 
+/// A null branch of a conditional generate construct that is taken makes the
+/// scope its construct is numbered for, `genblk<n>` (IEEE 1364-2005 §12.4.3;
+/// IEEE 1800 §27.6), with nothing in it, in either language. One that is not
+/// taken makes none.
+#[test]
+fn a_null_generate_branch_that_is_taken_is_an_empty_scope() {
+    let source = concat!(
+        "module top;\n",
+        "  generate\n",
+        "    if (1) ;\n",
+        "    if (0) ; else begin : g wire w; end\n",
+        "    case (1) 0: begin : p wire w; end default: ; endcase\n",
+        "    case (2) 1, 2: ; default: begin : q wire w; end endcase\n",
+        "    if (1) if (0) begin : r wire w; end else ;\n",
+        "    if (0) ;\n",
+        "    if (1) wire w;\n",
+        "  endgenerate\n",
+        "endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let design = &found.design;
+        assert!(design.is_complete());
+        let mut blocks: Vec<_> = design
+            .scopes()
+            .iter()
+            .filter(|scope| scope.parent.is_some())
+            .map(|scope| (scope.name.as_str(), scope.objects.len()))
+            .collect();
+        blocks.sort_unstable();
+        assert_eq!(
+            blocks,
+            [
+                ("g", 1),
+                ("genblk1", 0),
+                ("genblk3", 0),
+                ("genblk4", 0),
+                ("genblk5", 0),
+                ("genblk7", 1),
+            ]
+        );
+    }
+}
+
 #[test]
 fn a_generate_case_selects_by_a_real_selector() {
     let found = systemverilog(concat!(
