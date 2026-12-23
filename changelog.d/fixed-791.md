@@ -7,6 +7,6 @@
   `$bits(P)` reads the formal's type and is valid in either context.
   The type of a port follows the same rule in a constant call, which read
   the module's declaration there.
-  Each call in a skipped operand checks its defaults with its own arguments,
-  whether the operand or a function body makes the call. Typing a function
+  Each call in a skipped operand is checked with its own arguments, whether
+  the operand or a function body makes the call. Typing a function
   body accepts a query such as `$size(q, x)` whose dimension is an argument.

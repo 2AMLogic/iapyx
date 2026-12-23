@@ -128,6 +128,10 @@ pub(crate) struct Ctx {
     initializer: Option<SubroutineId>,
     /// What a hierarchical name of the expression being lowered stands for.
     names: HierarchicalNames,
+    /// The statements are of the body of a function, outside a
+    /// `fork ... join_none` block, which may hold any statement a task may
+    /// (IEEE 1800 §13.4, §13.4.4).
+    in_function: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -241,6 +245,13 @@ pub(crate) struct Elaborator<'a> {
     /// The diagnostics already reported, by severity, code, position and
     /// message.
     reported: std::collections::HashSet<(Severity, Code, Option<Loc>, String)>,
+    /// Where each error reported begins, by unit.
+    errors_at: std::collections::HashSet<(u32, u32)>,
+    /// Where each call of a task that stands where a task cannot begins
+    /// ([`Self::refuse_call`]): it is one error, from the constant
+    /// evaluator, which can report the name alone, or from the lowering,
+    /// whichever reads the call first.
+    refused_calls: std::collections::HashSet<(u32, u32)>,
     /// The tasks and functions whose bodies are being lowered, innermost
     /// last: the subroutine a `return` stands in.
     bodies: Vec<SubroutineId>,
@@ -323,6 +334,8 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         block_scopes: std::collections::HashSet::new(),
         procedural_blocks: HashMap::new(),
         reported: std::collections::HashSet::new(),
+        errors_at: std::collections::HashSet::new(),
+        refused_calls: std::collections::HashSet::new(),
         bodies: Vec::new(),
         called: std::collections::HashSet::new(),
         deferred: HashMap::new(),
@@ -468,6 +481,24 @@ impl Elaborator<'_> {
         self.report(Diagnostic::error(code, loc, message));
     }
 
+    /// Reports a call of a task that stands where a task cannot, once: a
+    /// constant expression that reads the same call, in a parameter or in
+    /// the body of a function both a parameter and a process call, can
+    /// report it as well, before or after.
+    pub(crate) fn refuse_call(&mut self, loc: Loc, message: String) {
+        self.refused_calls.insert((loc.unit, loc.start));
+        self.error(Code::Call, loc, message);
+    }
+
+    /// Reports what is wrong with an actual as a whole, unless it holds a
+    /// call of a system task: the lowering of the call reported it, and the
+    /// call is the one error of the actual.
+    pub(crate) fn actual_error(&mut self, actual: ExprId, code: Code, message: String) {
+        if !self.calls_a_system_task(actual) {
+            self.error(code, self.design().expr(actual).loc, message);
+        }
+    }
+
     /// A construct elaboration does not read yet.
     pub(crate) fn unsupported(&mut self, section: Section, loc: Loc, what: &str) {
         self.report(Diagnostic::unsupported(section, loc, what));
@@ -497,6 +528,12 @@ impl Elaborator<'_> {
             // Reported once when a call reaches the subroutine.
             deferred.push(diagnostic);
             return true;
+        }
+        if let (Severity::Error, Some(loc)) = (diagnostic.severity, diagnostic.loc) {
+            let at = (loc.unit, loc.start);
+            if !self.errors_at.insert(at) && self.refused_calls.contains(&at) {
+                return false;
+            }
         }
         let key = (
             diagnostic.severity,
@@ -1248,6 +1285,7 @@ impl Elaborator<'_> {
                         array_actual: false,
                         initializer: None,
                         names: HierarchicalNames::Read,
+                        in_function: false,
                     },
                     None,
                 )
@@ -1337,6 +1375,7 @@ impl Elaborator<'_> {
                     array_actual: false,
                     initializer: None,
                     names: HierarchicalNames::Read,
+                    in_function: false,
                 };
                 self.builder.set_scope(instance, own_scope);
                 self.builder.set_time_scale(instance, definition.time_scale);
@@ -1895,12 +1934,14 @@ impl Elaborator<'_> {
 
     /// The expression on the left of an assignment or in a port
     /// connection. A simple name nothing declares there is an implicit
-    /// net.
+    /// net, but for the name of a system task or function, which is a call.
     pub(crate) fn lvalue(&mut self, ctx: Ctx, node: &SyntaxNode, implicit: bool) -> ExprId {
         let loc = self.loc(node);
         let simple = expr::simple_name(node);
         if implicit
-            && simple.is_some_and(|name| self.declarations_named(ctx, name).next().is_none())
+            && simple.is_some_and(|name| {
+                !name.starts_with('$') && self.declarations_named(ctx, name).next().is_none()
+            })
         {
             let name = simple.unwrap_or_default();
             return match self.implicit_net(ctx, name, loc) {

@@ -1602,6 +1602,7 @@ impl Elaborator<'_> {
         let inner = Ctx {
             scope: own,
             in_process: true,
+            in_function: self.design().subroutine(id).kind != SubroutineKind::Task,
             ..ctx
         };
         let body_kind = match self.design().subroutine(id).kind {
@@ -1935,7 +1936,7 @@ impl Elaborator<'_> {
                 );
                 continue;
             };
-            if let Some(at) = supplied.map(|expr| self.design().expr(expr).loc) {
+            if supplied.is_some() {
                 let takes = match direction {
                     Direction::Output => "an output argument",
                     Direction::Inout => "an inout argument",
@@ -1945,9 +1946,9 @@ impl Elaborator<'_> {
                 match direction {
                     Direction::Output | Direction::Inout if !self.is_lvalue(expr) => {
                         valid = false;
-                        self.error(
+                        self.actual_error(
+                            expr,
                             Code::Call,
-                            at,
                             format!(
                                 "the actual of {takes} `{formal}` of the {the} `{name}` shall be an \
                                  lvalue (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5.2)"
@@ -1956,9 +1957,9 @@ impl Elaborator<'_> {
                     }
                     Direction::Ref if !self.names_object(expr) => {
                         valid = false;
-                        self.error(
+                        self.actual_error(
+                            expr,
                             Code::Call,
-                            at,
                             format!(
                                 "the actual of {takes} `{formal}` of the {the} `{name}` shall be a \
                                  variable (IEEE 1800 §13.5.2)"

@@ -90,6 +90,24 @@ pub(crate) struct Spendings {
     pub(crate) steps: Cell<u64>,
     pub(super) declaration_steps: Cell<u64>,
     pub(crate) calls: Cell<u32>,
+    pub(super) checking_default: bool,
+}
+
+impl Spendings {
+    /// Typing an unused default can need values, e.g. a replication count.
+    /// Give this check its own statement allowance, shared by its nested
+    /// checks, while retaining the actual expression and call stack depth.
+    pub(super) fn for_default_check(self: &Rc<Self>) -> Rc<Self> {
+        if self.checking_default {
+            return Rc::clone(self);
+        }
+        Rc::new(Self {
+            depth: self.depth.clone(),
+            calls: self.calls.clone(),
+            checking_default: true,
+            ..Self::default()
+        })
+    }
 }
 
 /// The width and the signedness an expression takes from its context.
@@ -296,6 +314,9 @@ pub(super) struct SkippedReads {
     /// typed yet. A predicate of the default may leave the read out.
     pub untyped_default: Cell<bool>,
     pub fold_predicates: bool,
+    /// A default of a call in a body is no constant expression, so whether
+    /// the body reaches the call decides whether the operand is legal.
+    probe_bodies: bool,
 }
 
 #[derive(Default)]
@@ -385,7 +406,34 @@ impl SkippedReads {
         self.at(path).is_some()
     }
 
-    pub fn has_body_queries(&self) -> bool {
+    /// Ask for the control flow of the bodies: a default was refused at a
+    /// call that a return, a loop or a branch before it may leave unreached.
+    pub fn probe_reachability(&mut self) {
+        self.has_deferred_predicate = true;
+        self.probe_bodies = true;
+    }
+
+    /// Whether the checks so far depend on the values bound to the calls or
+    /// to the variables of the enclosing body.
+    pub fn used_values(&self) -> bool {
+        self.fold_predicates
+            || !self.required_query_args.is_empty()
+            || !self.call_site_selectors.is_empty()
+            || self.sites.iter().any(|(_, site)| {
+                !site.untaken_arms.is_empty()
+                    || !site.value_query_args.is_empty()
+                    || !site.deferred_query_args.is_empty()
+                    || !site.call_site_query_args.is_empty()
+                    || !site.deferred_dimensions.is_empty()
+            })
+    }
+
+    /// Whether the body of a call has to run for its control flow.
+    pub fn needs_reachability(&self) -> bool {
+        self.probe_bodies || self.has_body_queries()
+    }
+
+    fn has_body_queries(&self) -> bool {
         self.sites.iter().any(|(path, site)| {
             path.starts_with(&self.path)
                 && !site.checked_body_reads
@@ -582,6 +630,16 @@ pub struct Evaluator<'a> {
     /// An optional constant fold may encounter a runtime system call.
     /// Expressions that require constants are checked without a probe.
     pub(super) value_probe: Option<ValueProbe>,
+    /// The value of a predicate is being folded to find the arm it takes,
+    /// here and in the functions it calls. The checks of what a constant
+    /// function skips are made where the function runs.
+    pub(super) folding_value: bool,
+    /// Skipped operands in the bodies of constant functions that passed
+    /// their checks whatever the values of the variables they name.
+    pub(super) checked_operands: Rc<RefCell<Vec<SyntaxNode>>>,
+    /// Defaults validated for a supplied argument in this evaluator's instance.
+    /// An optional constant fold can skip checks required by a constant expression.
+    pub(super) checked_unused_defaults: Rc<RefCell<Vec<(SyntaxNode, bool)>>>,
     /// A constant expression delegated by elaboration records functions
     /// used only in type queries.
     pub(super) in_elaboration_constant: bool,
@@ -641,6 +699,9 @@ impl<'a> Evaluator<'a> {
             lowered_formals: &[],
             constant_scope: scope,
             value_probe: None,
+            folding_value: false,
+            checked_operands: Rc::default(),
+            checked_unused_defaults: Rc::default(),
             in_elaboration_constant: false,
             pattern_origin: PatternOrigin::Expression,
             skipped_reads: None,
@@ -824,6 +885,9 @@ impl<'a> Evaluator<'a> {
             lowered_formals: &[],
             constant_scope: scope,
             value_probe: None,
+            folding_value: self.folding_value,
+            checked_operands: Rc::clone(&self.checked_operands),
+            checked_unused_defaults: Rc::clone(&self.checked_unused_defaults),
             in_elaboration_constant: false,
             pattern_origin: PatternOrigin::Expression,
             skipped_reads: self.skipped_reads.clone(),
