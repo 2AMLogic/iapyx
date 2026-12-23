@@ -1801,13 +1801,17 @@ impl Builder {
     }
 
     /// A class has no elaborated scope of its own. Its enclosing module or
-    /// generate block provides the instance context for a hierarchical select.
+    /// generate block provides the instance context for a hierarchical select
+    /// when nothing else says which instance reads the name. A reader that
+    /// is given is the one the select is read in: the index is a constant
+    /// expression of that instance, and is compared with what the name
+    /// denotes there (§23.6).
     pub(super) fn select_sites<'a>(
         &'a self,
         read_in: super::ReadIn<'a>,
     ) -> (ScopeId, &'a [InstanceId]) {
         let written = self.scope_outside_classes(read_in.scope);
-        let sites = if written != read_in.scope {
+        let sites = if written != read_in.scope && read_in.sites == [crate::names::ROOT] {
             self.sites(written)
         } else {
             read_in.sites

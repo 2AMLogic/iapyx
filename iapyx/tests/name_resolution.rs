@@ -1813,6 +1813,220 @@ fn an_instance_array_is_indexed_and_a_scalar_instance_is_not() {
     );
 }
 
+// ---- a downward name written in a class body (§23.8 step a, §23.6)
+//
+// A name found in an enclosing scope is a downward reference from the scope
+// it is found in. A class has no instance of its own, so the instance, the
+// generate block or the interface port declared beside it is read in each
+// instance of the module or generate block that declares the class.
+
+/// The `y` of `leaf`.
+fn y_of_leaf(design: &Design) -> Target {
+    Target::Symbol(*design.symbols_of(body(design, "leaf")).get("y").unwrap())
+}
+
+#[test]
+fn an_instance_beside_a_class_is_read_by_its_name_from_the_class_body() {
+    let leaf = "module leaf; int y = 5; endmodule\n";
+    let class = "class C; function int f(); return foo.y; endfunction endclass";
+    // As a block of the element reads it, and in each instance of the element.
+    for (reader, instances) in [
+        (class, "mid a(); mid b();"),
+        ("initial begin int w = foo.y; end", "mid a(); mid b();"),
+    ] {
+        let design = resolve(&format!(
+            "{leaf}module mid; leaf foo(); {reader} endmodule module top; {instances} endmodule"
+        ));
+        clean(&design);
+        assert_eq!(target(&design, "foo.y"), y_of_leaf(&design), "{reader}");
+        assert_eq!(
+            reference(&design, "foo.y").instance,
+            Some(instance_at(&design, "top.a.foo")),
+            "{reader}"
+        );
+    }
+    // The program of the issue, with one instance of the element.
+    let design = resolve(concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module top; leaf foo(); class C; function int f(); return foo.y; endfunction endclass endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "foo.y"), y_of_leaf(&design));
+    assert_eq!(
+        reference(&design, "foo.y").instance,
+        Some(instance_at(&design, "top.foo"))
+    );
+}
+
+#[test]
+fn a_downward_name_from_a_class_declared_in_a_generate_block_reaches_the_block() {
+    // The class and `foo` in the block `g` of `top`.
+    for name in ["foo.y", "g.foo.y"] {
+        let design = resolve(&format!(
+            "{}module top; if (1) begin : g leaf foo(); class C; function int f(); return {name}; endfunction endclass end endmodule",
+            "module leaf; int y = 5; endmodule\n",
+        ));
+        clean(&design);
+        assert_eq!(target(&design, name), y_of_leaf(&design), "{name}");
+        // A generate block is a scope, not an instance: `foo` is under `top`.
+        assert_eq!(
+            reference(&design, name).instance,
+            Some(instance_at(&design, "top.foo")),
+            "{name}"
+        );
+    }
+    // A class of `top` reads `g` of `top`, by name and by index.
+    let design = resolve(concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module top; if (1) begin : g leaf foo(); end\n",
+        "  class C; function int f(); return g.foo.y; endfunction endclass endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "g.foo.y"), y_of_leaf(&design));
+    assert_eq!(
+        reference(&design, "g.foo.y").instance,
+        Some(instance_at(&design, "top.foo"))
+    );
+    let design = resolve(concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module top; for (genvar i = 0; i < 2; i++) begin : g leaf foo(); end\n",
+        "  class C; function int f(); return g[1].foo.y; endfunction endclass endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "g[1].foo.y"), y_of_leaf(&design));
+    assert!(reference(&design, "g[1].foo.y").instance.is_some());
+}
+
+#[test]
+fn a_downward_name_through_an_instance_beside_a_class_follows_the_port_of_each_instance() {
+    let design = resolve(concat!(
+        "module pl(interface p); int k = p.x; endmodule\n",
+        "interface ia; int x = 1; endinterface\n",
+        "interface ib; int x = 2; endinterface\n",
+        "module mid(interface ip); pl foo(ip); class C; function int f(); return foo.p.x; endfunction endclass endmodule\n",
+        "module top; ia a(); ib b(); mid ma(a); mid mb(b); endmodule\n",
+    ));
+    clean(&design);
+    // Each instance of `mid` connects another interface to `foo`, so `p.x`
+    // is another declaration in each: the target tells the instances apart.
+    let x_of = |interface: &str| {
+        Some(Target::Symbol(
+            *design
+                .symbols_of(body(&design, interface))
+                .get("x")
+                .unwrap(),
+        ))
+    };
+    let sites = &reference(&design, "foo.p.x").sites;
+    assert_eq!(sites.len(), 2);
+    for (reader, x) in [("top.ma", x_of("ia")), ("top.mb", x_of("ib"))] {
+        assert!(
+            sites
+                .iter()
+                .any(|site| site.instance == instance_at(&design, reader) && site.target == x),
+            "{reader}: {sites:?}"
+        );
+    }
+}
+
+#[test]
+fn an_index_written_in_a_class_body_is_read_in_the_instance_that_reads_the_name() {
+    let source = concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module mid #(int N = 1, int S = 2); leaf foo[S](); ",
+        "class C; function int f(); return foo[N].y; endfunction endclass endmodule\n",
+    );
+    // The index and the array are read in the same instance.
+    let design = resolve(&format!(
+        "{source}module top; mid #(1, 2) a(); mid #(4, 5) b(); endmodule"
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "foo[N].y"), y_of_leaf(&design));
+    // Out of range in one instance alone, which is named alone.
+    let design = resolve(&format!(
+        "{source}module top; mid #(1, 2) a(); mid #(4, 3) b(); endmodule"
+    ));
+    one_error(
+        &design,
+        &[
+            "index 4 of instance array `foo` is out of range",
+            "(foo[N].y in the instance `top.b`)",
+        ],
+    );
+}
+
+#[test]
+fn a_loop_generate_block_indexed_in_a_class_body_is_read_in_the_instance_that_reads_the_name() {
+    let design = resolve(concat!(
+        "module mid #(int N = 1, int S = 2); genvar i;\n",
+        "  for (i = 0; i < S; i++) begin : g int v = i; end\n",
+        "  class C; function int f(); return g[N].v; endfunction endclass endmodule\n",
+        "module top; mid #(1, 2) a(); mid #(4, 5) b(); endmodule\n",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "g[N].v"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_member_an_instance_beside_a_class_does_not_declare_is_reported_at_the_member() {
+    one_error_at(
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); class C; function int f(); return foo.nosuch; endfunction endclass endmodule\n",
+        ),
+        2,
+        "nosuch",
+        &["`nosuch` is not declared in `foo` (foo.nosuch)".to_owned()],
+    );
+}
+
+#[test]
+fn a_downward_name_is_read_from_each_scope_of_a_class_body() {
+    let leaf = "module leaf; int y = 5; endmodule\n";
+    for reader in [
+        // A nested class.
+        "class C; class D; function int f(); return foo.y; endfunction endclass endclass",
+        // A method declared outside its class.
+        "class C; extern function int f(); endclass; function int C::f(); return foo.y; endfunction",
+        // A parameterized class.
+        "class C#(int W = 1); function int f(); return foo.y; endfunction endclass",
+        // A constraint.
+        "class C; constraint c { foo.y == 5; } endclass",
+        // A property initializer.
+        "class C; int q = foo.y; endclass",
+    ] {
+        let design = resolve(&format!(
+            "{leaf}module top; leaf foo(); {reader} endmodule"
+        ));
+        clean(&design);
+        assert_eq!(target(&design, "foo.y"), y_of_leaf(&design), "{reader}");
+    }
+    // A task of the instance, called.
+    let design = resolve(concat!(
+        "module leaf; int y = 5; task t(); endtask endmodule\n",
+        "module top; leaf foo(); class C; task run(); foo.t(); endtask endclass endmodule\n",
+    ));
+    clean(&design);
+    let Target::Symbol(task) = target(&design, "foo.t") else {
+        panic!("`foo.t` does not name the task");
+    };
+    assert_eq!(design.symbol(task).scope, body(&design, "leaf"));
+    // Through an interface port of the element, to an instance in it.
+    let design = resolve(concat!(
+        "module leaf; int z = 3; endmodule\n",
+        "interface ia; leaf s(); endinterface\n",
+        "module mid(ia ib); class C; function int f(); return ib.s.z; endfunction endclass endmodule\n",
+        "module top; ia a(); mid m(a); endmodule\n",
+    ));
+    clean(&design);
+    let z = Target::Symbol(*design.symbols_of(body(&design, "leaf")).get("z").unwrap());
+    assert_eq!(target(&design, "ib.s.z"), z);
+    assert_eq!(
+        reference(&design, "ib.s.z").instance,
+        Some(instance_at(&design, "top.a.s"))
+    );
+}
+
 #[test]
 fn a_loop_generate_block_is_named_with_its_index() {
     let design = resolve(

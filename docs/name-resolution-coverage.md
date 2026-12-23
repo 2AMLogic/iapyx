@@ -465,12 +465,16 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - the index shall select one of the elements (the §23.6, §27.4 row).
 - A member of a gate instance or an instance with an unknown module type reports an error at the member.
 - `defparam` follows the same hierarchy.
+- A name found in an enclosing scope is read downward from the scope it is found in (§23.8 step a);
+- an instance, a generate block or an interface port declared beside a class is read in each instance of the module or generate block that declares the class;
+- an index of the name is read in the instance that reads it.
 
 **Read by**
 
 - `step_member`
 - `step_scope`
 - `indexed`
+- `downward`
 
 **Tests**
 
@@ -483,6 +487,13 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_member_of_a_gate_instance_is_diagnosed_at_the_reference`
 - `tests/name_resolution.rs::a_member_of_an_instance_with_an_unknown_type_is_diagnosed`
 - `tests/name_resolution.rs::hierarchical_descent_requires_one_single_index_per_dimension`
+- `tests/name_resolution.rs::an_instance_beside_a_class_is_read_by_its_name_from_the_class_body`
+- `tests/name_resolution.rs::a_downward_name_from_a_class_declared_in_a_generate_block_reaches_the_block`
+- `tests/name_resolution.rs::a_downward_name_through_an_instance_beside_a_class_follows_the_port_of_each_instance`
+- `tests/name_resolution.rs::an_index_written_in_a_class_body_is_read_in_the_instance_that_reads_the_name`
+- `tests/name_resolution.rs::a_loop_generate_block_indexed_in_a_class_body_is_read_in_the_instance_that_reads_the_name`
+- `tests/name_resolution.rs::a_member_an_instance_beside_a_class_does_not_declare_is_reported_at_the_member`
+- `tests/name_resolution.rs::a_downward_name_is_read_from_each_scope_of_a_class_body`
 
 ### §27.4, §27.5
 
