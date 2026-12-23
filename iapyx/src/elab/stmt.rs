@@ -470,7 +470,9 @@ impl Elaborator<'_> {
     /// the declarations at its start declare in that scope, and a name of
     /// the block is not a name after it (IEEE 1364-2005 §9.8.1, §9.8.2).
     /// A block without a name that declares is of IEEE 1800; read as
-    /// Verilog-2005 it is an error, as Icarus Verilog reports it.
+    /// Verilog-2005 it is an error reported where the block is written, as
+    /// Icarus Verilog reports it, and lowering only opens the scope
+    /// ([`Self::refuse_verilog_2005_unnamed_block_declarations`]).
     fn block(
         &mut self,
         ctx: Ctx,
@@ -515,14 +517,7 @@ impl Elaborator<'_> {
             }
             self.open_block_scope(&mut ctx, name.to_owned(), node, loc);
             self.blocks.push((name_loc, id));
-        } else if let Some(first) = items.first() {
-            if !node.language().is_systemverilog() {
-                self.error(
-                    Code::Syntax,
-                    self.loc(first),
-                    "a declaration in a block without a name requires SystemVerilog".to_owned(),
-                );
-            }
+        } else if !items.is_empty() {
             self.open_block_scope(&mut ctx, String::new(), node, loc);
         }
         for item in &items {
