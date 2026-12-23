@@ -156,7 +156,15 @@
 //! Verilator 5.054 reads the forms without `repeat` and what it prints is
 //! pinned, Icarus Verilog 13.0 refuses each `->>`, neither reads the
 //! `repeat` form, and the blocking `->` with the same controls is pinned
-//! as both references run it.
+//! as both references run it. Another holds the operand of an event
+//! trigger (IEEE 1364-2005 §9.7.2; IEEE 1800 §15.5.1): a net, a variable
+//! and a constant, in the scope of the operand and through a hierarchy,
+//! and a whole array of events are errors here; Icarus Verilog 13.0
+//! refuses the first group with `is not a named event` and gives no
+//! verdict on the array, Verilator 5.054 reads most of them, warns
+//! `REALCVT` on a real and refuses a parameter, and the three read a named
+//! event and a formal argument of a task declared `event` alike, but for
+//! Icarus Verilog 13.0, which stops on the formal with a syntax error.
 //! Another pins the text a delay of one value prints as (IEEE 1364-2005
 //! A.2.2.3; IEEE 1800 A.2.2.3): a name, a number and a `min:typ:max` as
 //! written, and any other expression in the parentheses `delay_control`
@@ -13441,6 +13449,265 @@ fn nonblocking_event_triggers_are_held_where_icarus_refuses_them() {
                      otherwise than docs/elaboration-coverage.md records, which expects \
                      `{}`; make the record again: {printed}",
                     expected.unwrap_or("a refusal")
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An event trigger names a named event (IEEE 1364-2005 §9.7.2; IEEE 1800
+/// §15.5.1). `->` and `->>` on a net, a variable or a constant, in the
+/// scope of the operand and through a hierarchy, and on a whole array of
+/// events, are errors here at the operand. Icarus Verilog 13.0 refuses the
+/// first group with `is not a named event`, and gives no verdict on the
+/// array, `sorry: event arrays are not supported`. Verilator 5.054 reads
+/// the net, the variables and the hierarchical name, warns `REALCVT` on a
+/// real and refuses the parameter as one stored to at run time.
+/// Elaboration follows the standard and Icarus Verilog, and
+/// `elaboration-coverage.md` records the disagreement. A named event, a
+/// hierarchical named event and a formal argument of a task declared
+/// `event` are read here and by Verilator 5.054; Icarus Verilog 13.0 reads
+/// the first two and stops on the formal with a syntax error. An undeclared
+/// operand is refused by the three. Read as Verilog-2005, the blocking
+/// trigger is refused alike, where Verilator 5.054 reads it as 1364-2005.
+#[test]
+fn an_event_trigger_on_what_is_no_named_event_is_refused_as_icarus_refuses_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "trigger-operand");
+    let changed = "reads an event trigger otherwise than docs/elaboration-coverage.md records; \
+                   make the record again";
+    let reads = (true, None);
+    // The language, the program, how the trigger is written, the error
+    // iapyx reports (`None` when it reads it), and whether each reference
+    // reads the program, with what it prints (`None` for a bare reading).
+    let cases = [
+        (
+            Language::SystemVerilog,
+            concat!(
+                "module top;\n",
+                "  reg [3:0] x;\n",
+                "  initial -> x;\n",
+                "endmodule\n",
+            ),
+            "`-> x;`, `x` a `reg [3:0]`",
+            Some("top.sv:3:14: error: `->` requires a named event, found `logic [3:0]`"),
+            (false, Some("<x> is not a named event.")),
+            reads,
+        ),
+        (
+            Language::SystemVerilog,
+            concat!(
+                "module top;\n",
+                "  wire w;\n",
+                "  initial -> w;\n",
+                "endmodule\n",
+            ),
+            "`-> w;`, `w` a `wire`",
+            Some("top.sv:3:14: error: `->` requires a named event, found `logic`"),
+            (false, Some("<w> is not a named event.")),
+            reads,
+        ),
+        (
+            Language::SystemVerilog,
+            concat!(
+                "module top;\n",
+                "  integer n;\n",
+                "  initial -> n;\n",
+                "endmodule\n",
+            ),
+            "`-> n;`, `n` an `integer`",
+            Some("top.sv:3:14: error: `->` requires a named event, found `integer`"),
+            (false, Some("<n> is not a named event.")),
+            reads,
+        ),
+        (
+            Language::SystemVerilog,
+            concat!(
+                "module top;\n",
+                "  real r;\n",
+                "  initial -> r;\n",
+                "endmodule\n",
+            ),
+            "`-> r;`, `r` a `real`",
+            Some("top.sv:3:14: error: `->` requires a named event, found `real`"),
+            (false, Some("<r> is not a named event.")),
+            (true, Some("REALCVT")),
+        ),
+        (
+            Language::SystemVerilog,
+            concat!(
+                "module top;\n",
+                "  parameter P = 1;\n",
+                "  initial -> P;\n",
+                "endmodule\n",
+            ),
+            "`-> P;`, `P` a `parameter`",
+            Some("top.sv:3:14: error: `->` requires a named event, found `logic signed [31:0]`"),
+            (false, Some("<P> is not a named event.")),
+            (false, Some("Storing to parameter variable 'P'")),
+        ),
+        (
+            Language::SystemVerilog,
+            concat!(
+                "module top;\n",
+                "  logic x;\n",
+                "  initial ->> x;\n",
+                "endmodule\n",
+            ),
+            "`->> x;`, `x` a `logic`",
+            Some("top.sv:3:15: error: `->>` requires a named event, found `logic`"),
+            (false, Some("<x> is not a named event.")),
+            reads,
+        ),
+        (
+            Language::SystemVerilog,
+            concat!(
+                "module leaf;\n",
+                "  reg x;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  leaf u();\n",
+                "  initial -> u.x;\n",
+                "endmodule\n",
+            ),
+            "`-> u.x;`, `u.x` a `reg` of an instance",
+            Some("top.sv:6:14: error: `->` requires a named event, found `logic`"),
+            (false, Some("<u.x> is not a named event.")),
+            reads,
+        ),
+        (
+            Language::SystemVerilog,
+            concat!(
+                "module leaf;\n",
+                "  event x;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  leaf u();\n",
+                "  initial -> u.x;\n",
+                "endmodule\n",
+            ),
+            "`-> u.x;`, `u.x` a named event of an instance",
+            None,
+            reads,
+            reads,
+        ),
+        (
+            Language::SystemVerilog,
+            concat!(
+                "module top;\n",
+                "  event e [2];\n",
+                "  initial -> e;\n",
+                "endmodule\n",
+            ),
+            "`-> e;`, `e` an array of events",
+            Some(
+                "top.sv:3:14: error: `->` requires a named event, and `event $ [0:1]` is an \
+                 array of them",
+            ),
+            (false, Some("sorry: event arrays are not supported.")),
+            reads,
+        ),
+        (
+            Language::SystemVerilog,
+            concat!(
+                "module top;\n",
+                "  event ev;\n",
+                "  task automatic t(input event a);\n",
+                "    -> a;\n",
+                "  endtask\n",
+                "  initial t(ev);\n",
+                "endmodule\n",
+            ),
+            "`-> a;`, `a` a formal argument of a task declared `event`",
+            None,
+            (false, Some("syntax error")),
+            reads,
+        ),
+        (
+            Language::SystemVerilog,
+            concat!("module top;\n", "  initial -> nope;\n", "endmodule\n",),
+            "`-> nope;`, `nope` declared nowhere",
+            Some("top.sv:2:14: error: nothing declares `nope`"),
+            (false, Some("event <nope> not found.")),
+            (false, Some("Can't find definition of variable: 'nope'")),
+        ),
+        (
+            Language::Verilog2005,
+            concat!(
+                "module top;\n",
+                "  reg [3:0] x;\n",
+                "  initial -> x;\n",
+                "endmodule\n",
+            ),
+            "`-> x;`, `x` a `reg [3:0]`, read as Verilog-2005",
+            Some("top.sv:3:14: error: `->` requires a named event, found `logic [3:0]`"),
+            (false, Some("<x> is not a named event.")),
+            reads,
+        ),
+        (
+            Language::Verilog2005,
+            concat!(
+                "module top;\n",
+                "  event ev;\n",
+                "  initial -> ev;\n",
+                "endmodule\n",
+            ),
+            "`-> ev;`, read as Verilog-2005",
+            None,
+            reads,
+            reads,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (index, (language, program, written, reported, icarus, verilator)) in
+        cases.into_iter().enumerate()
+    {
+        match (ours(program, language), reported) {
+            (Ok(_), None) => {}
+            (Err(error), None) => {
+                failures.push(format!("{written}: iapyx refuses it: {error}"));
+            }
+            (Err(error), Some(reported)) if error.contains(reported) => {}
+            (Err(error), Some(reported)) => failures.push(format!(
+                "{written}: iapyx {changed}, which expects `{reported}`: {error}"
+            )),
+            (Ok(lines), Some(reported)) => failures.push(format!(
+                "{written}: iapyx {changed}, which expects `{reported}`; it reads it: {lines:?}"
+            )),
+        }
+        let source = work.path().join(format!(
+            "case{index}.{}",
+            if language == Language::Verilog2005 {
+                "v"
+            } else {
+                "sv"
+            }
+        ));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let (accepted, printed_of) = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let flags = reference_flags(simulator, language);
+            let (ran, printed) = reference_stderr(simulator, &flags, &source, &model);
+            let as_recorded =
+                ran == accepted && printed_of.is_none_or(|text| printed.contains(text));
+            if !as_recorded {
+                failures.push(format!(
+                    "{written} read as {language:?}: {simulator} {version} {changed}, which \
+                     expects {}; it printed: {printed}",
+                    match (accepted, printed_of) {
+                        (true, None) => "to read it".to_owned(),
+                        (true, Some(text)) => format!("to read it, printing `{text}`"),
+                        (false, text) => format!(
+                            "a refusal{}",
+                            text.map_or_else(String::new, |text| format!(" printing `{text}`"))
+                        ),
+                    }
                 ));
             }
         }
