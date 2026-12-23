@@ -217,8 +217,9 @@ struct Locals<'a> {
 /// that gave the name its type is reported where the name is bound, and a
 /// declaration that waits is read again, once what it named is complete or
 /// by the walk of the body the call makes once every argument has its
-/// type. An argument completed from such a name never has one, and is
-/// reported as completed from a circle, after that error.
+/// type. An argument completed from such a name never has one; the walk of
+/// the body ends with that error alone, and names an argument completed
+/// from a circle only where it reported none ([`formals`]).
 fn unread(local: &Local) -> bool {
     match local.binding() {
         Binding::Type(ty) => *ty == DataType::Error,

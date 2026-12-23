@@ -19735,6 +19735,12 @@ fn a_waiting_declaration_is_read_among_the_names_declared_above_it() {
 /// names an argument of the circle, where each was refused with
 /// `` `f(1, 1)` gave no value`` and nothing else. Both references refuse
 /// each. The errors reported before are neither lost nor repeated.
+///
+/// A circle through the type of a port is named as well: the declarations
+/// of the body alone do not show it. Where a completion waits for a
+/// declaration that is in error for another reason, as `w` of
+/// `reg w [zz-1:0];` is, the one error is kept and no circle is reported
+/// after it, directly or through a variable or a local parameter.
 #[test]
 fn an_argument_completed_from_a_declaration_that_reads_its_type_is_reported_by_name() {
     check_waiting_declarations(
@@ -19865,8 +19871,160 @@ fn an_argument_completed_from_a_declaration_that_reads_its_type_is_reported_by_n
                 verilator: Err("Can't find definition of variable: 'zz'"),
                 lowered: &[],
             },
+            // The declaration of `w` is in error, so `w` holds the error
+            // type and the completion of `a` waits for it. The circle is
+            // not there, and the one error is reported alone.
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input b;",
+                body: "reg w [zz-1:0]; reg [$bits(w)-1:0] a;",
+                result: WIDTHS,
+                ours: Err("`zz` is not a name this scope knows"),
+                iverilog: Err("Unable to bind parameter `zz'"),
+                verilator: Err("Can't find definition of variable: 'zz'"),
+                lowered: &[],
+            },
+            // Icarus Verilog reads the range as `[2:0]` and refuses only
+            // the scalar port.
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input b;",
+                body: "reg w [1.5:0]; reg [$bits(w)-1:0] a;",
+                result: WIDTHS,
+                ours: Err("`real` is not an integer"),
+                iverilog: Err("vectored net declaration [2:0]"),
+                verilator: Err("Value too wide for 32-bits expected in this context 1.5"),
+                lowered: &[],
+            },
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input b;",
+                body: "reg w [zz-1:0]; reg [$size(w)-1:0] a;",
+                result: WIDTHS,
+                ours: Err("`zz` is not a name this scope knows"),
+                iverilog: Err("Unable to bind parameter `zz'"),
+                verilator: Err("Can't find definition of variable: 'zz'"),
+                lowered: &[],
+            },
+            // Through a variable of the body, and through a local parameter.
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input b;",
+                body: "reg w [zz-1:0]; reg [$bits(w)-1:0] v; reg [$bits(v)-1:0] a;",
+                result: WIDTHS,
+                ours: Err("`zz` is not a name this scope knows"),
+                iverilog: Err("Unable to bind parameter `zz'"),
+                verilator: Err("Can't find definition of variable: 'zz'"),
+                lowered: &[],
+            },
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input b;",
+                body: "reg w [zz-1:0]; localparam N = $bits(w); reg [N-1:0] a;",
+                result: WIDTHS,
+                ours: Err("`zz` is not a name this scope knows"),
+                iverilog: Err("Unable to bind parameter `zz'"),
+                verilator: Err("Can't find definition of variable: 'zz'"),
+                lowered: &[],
+            },
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input b;",
+                body: "reg w [zz-1:0]; reg [$bits(w)-1:0] a; localparam M = 4; reg [M-1:0] b;",
+                result: WIDTHS,
+                ours: Err("`zz` is not a name this scope knows"),
+                iverilog: Err("Unable to bind parameter `zz'"),
+                verilator: Err("Can't find definition of variable: 'zz'"),
+                lowered: &[],
+            },
+            // The circle goes through the type of the port `b`, which no
+            // declaration that waits shows, so the first argument not
+            // complete is named, as both references name `a`.
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input [$bits(a)-1:0] b;",
+                body: "reg [$bits(b)-1:0] a;",
+                result: WIDTHS,
+                ours: Err(CIRCULAR_A),
+                iverilog: Err("Circular dependency detected in declaration of 'a'"),
+                verilator: Err("circular, but without value"),
+                lowered: &[],
+            },
         ],
     );
+}
+
+/// A circle that stands beside a declaration in error keeps its error:
+/// `b` is completed from a declaration that reads its own type, and is
+/// named after the error of `w` that made the completion of `a` wait.
+/// Both references refuse the program for `zz` alone.
+#[test]
+fn a_circle_beside_a_declaration_in_error_is_still_named() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "waiting-declaration-circle-beside-error");
+    let path = work.path().join("top.sv");
+    let source = "module top;\n  function automatic int f;\n    input a; input b;\n    \
+                  reg w [zz-1:0]; reg [$bits(w)-1:0] a; reg [$bits(b)-1:0] b;\n    \
+                  f = $bits(a) + 100*$bits(b);\n  endfunction\n  \
+                  localparam int Q = f(1, 1);\n  \
+                  initial $display(\"out=%0d\", Q);\nendmodule\n";
+    let parsed = Language::SystemVerilog.parse(source);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    let errors: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .collect();
+    let [error, circle] = errors.as_slice() else {
+        panic!("two errors, not {}:\n{}", errors.len(), found.render());
+    };
+    assert!(
+        error
+            .message
+            .contains("`zz` is not a name this scope knows"),
+        "{}",
+        found.render()
+    );
+    assert!(
+        circle.message.contains(
+            "the argument `b` of the constant function is completed from a declaration \
+             that reads the type of `b` before it is complete"
+        ),
+        "{}",
+        found.render()
+    );
+    for diagnostic in [error, circle] {
+        assert!(
+            diagnostic
+                .render(&found.design.sources)
+                .starts_with("top.sv:4:"),
+            "an error is not at the body of the function: {}",
+            found.render()
+        );
+    }
+
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        let (outcome, message) = if *simulator == "iverilog" {
+            (
+                run_iverilog(&path, work.path(), 0),
+                "Unable to bind parameter `zz'",
+            )
+        } else {
+            (
+                run_verilator(&path, work.path(), 0),
+                "Can't find definition of variable: 'zz'",
+            )
+        };
+        match outcome {
+            Err(error) if error.contains(message) => {}
+            outcome => panic!(
+                "{simulator} {version} reads the program otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {outcome:?}"
+            ),
+        }
+    }
 }
 
 /// The declaration that completes a non-ANSI argument is read where the
