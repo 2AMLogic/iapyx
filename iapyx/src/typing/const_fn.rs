@@ -570,7 +570,12 @@ impl<'a> Evaluator<'a> {
         let lexical = FunctionScope::new(self.scope, function);
         let declaring_scope = lexical.resolver();
         let ports: Vec<ast::TfPort> = function.ports().collect();
-        let port_types = self.port_types(function, &ports, declaring_scope)?;
+        let port_types = self.port_types(
+            function,
+            &ports,
+            declaring_scope,
+            function.syntax().text_range(),
+        )?;
         let variables = ports
             .iter()
             .zip(port_types)
@@ -664,6 +669,18 @@ impl<'a> Evaluator<'a> {
         self.call_constant_body(range, function, variables, return_type)
     }
 
+    /// A constant function called one level deeper than the limit allows.
+    fn call_too_deep(&mut self, range: TextRange) -> Evaluated {
+        self.diags.evaluation_limited = true;
+        self.error(
+            range,
+            format!(
+                "constant functions call one another deeper than {} levels",
+                self.options.max_call_depth
+            ),
+        )
+    }
+
     fn call_constant_body(
         &mut self,
         range: TextRange,
@@ -682,14 +699,7 @@ impl<'a> Evaluator<'a> {
             return self.error(range, "the skipped call's value depends on recursion");
         }
         if self.spendings.calls.get() >= self.options.max_call_depth {
-            self.diags.evaluation_limited = true;
-            return self.error(
-                range,
-                format!(
-                    "constant functions call one another deeper than {} levels",
-                    self.options.max_call_depth
-                ),
-            );
+            return self.call_too_deep(range);
         }
         if let Err(message) = self.scope.enter_constant_function(function) {
             return self.error(range, message);
@@ -885,7 +895,7 @@ impl<'a> Evaluator<'a> {
             .ok()?;
         let lexical = FunctionScope::new(self.scope, function);
         let declaring_scope = lexical.resolver();
-        let port_types = self.port_types(function, &ports, declaring_scope)?;
+        let port_types = self.port_types(function, &ports, declaring_scope, range)?;
         let mut variables = BTreeMap::new();
         for ((port, supplied), port_type) in ports.iter().zip(actuals).zip(port_types) {
             let (Some(port_name), Some(port_type)) = (port.name(), port_type) else {
@@ -980,12 +990,16 @@ impl<'a> Evaluator<'a> {
     /// default value can: the formals are declared in the scope of the
     /// function (IEEE 1800-2017 §13.4). `$bits(a)` reads the type of the
     /// argument (§20.6.2); its value is no operand of the constant
-    /// expression a range bound is (§6.9.1, §11.2.1), so none is bound.
+    /// expression a range bound is (§6.9.1, §11.2.1), so none is bound. A
+    /// port the body completes takes the type of that declaration, read
+    /// where the body declares it. `range` is where a call of the function
+    /// stands, or the function.
     fn port_types(
         &mut self,
         function: &ast::FunctionDecl,
         ports: &[ast::TfPort],
         declaring_scope: &dyn Resolver,
+        range: TextRange,
     ) -> Option<Vec<Option<DataType>>> {
         // Elaboration already read the arguments of a function it lowered,
         // each with the declaration of the body that completes it.
@@ -1019,13 +1033,16 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        // A port with no type of its own has the type of the port before it,
-        // as `input int a, b` makes `b` an `int` too (IEEE 1800-2017 §13.3).
         let header = function.syntax().child_node(SyntaxKind::ARG_LIST);
-        let mut previous = DataType::logic();
-        let mut implicit = true;
+        // The items of the body not read for a completing declaration yet.
+        let mut items = function.items().collect::<Vec<_>>().into_iter();
+        // The frame binds each port as the loop reads its type, and what
+        // the body declares before a declaration that completes a port.
+        let mut frame = Frame::declarations(self.scope, function);
         let mut types = Vec::with_capacity(ports.len());
         let mut earlier = BTreeMap::new();
+        let mut previous = DataType::logic();
+        let mut implicit = true;
         for port in ports {
             let Some(port_name) = port.name() else {
                 types.push(None);
@@ -1047,19 +1064,21 @@ impl<'a> Evaluator<'a> {
                 .syntax()
                 .child_node(SyntaxKind::DECL_ITEM)
                 .and_then(ast::DeclItem::cast);
-            let port_type = if let Some((decl, variable)) = declared.get(identifier_key(port_name))
-            {
+            let key = identifier_key(port_name);
+            let port_type = if let Some((decl, variable)) = declared.get(key) {
                 let in_header = header
                     .as_ref()
                     .is_some_and(|h| h.text_range().contains(port.syntax().text_range().start));
                 let array_port = item
                     .as_ref()
                     .is_some_and(|i| i.unpacked_dimensions().next().is_some());
-                signature.complete_port_type(
+                self.complete_port(
+                    &mut frame,
+                    &mut items,
+                    range,
                     &previous,
                     implicit && !in_header && !array_port,
-                    decl,
-                    variable,
+                    (decl, variable),
                 )?
             } else if let Some(item) = item {
                 signature.with_dimensions(&previous, &item)
@@ -1069,13 +1088,96 @@ impl<'a> Evaluator<'a> {
             if port_type == DataType::Error {
                 return None;
             }
-            earlier.insert(
-                identifier_key(port_name).to_owned(),
-                Binding::variable(port_type.clone()),
+            earlier.insert(key.to_owned(), Binding::variable(port_type.clone()));
+            frame.bind(
+                port_name,
+                Local::Variable(
+                    Binding::Value {
+                        ty: port_type.clone(),
+                        value: None,
+                    },
+                    None,
+                ),
             );
             types.push(Some(port_type));
         }
         Some(types)
+    }
+
+    /// Read, where the body declares it, the declaration that completes a
+    /// port: the arguments before it are bound, and the parameters, typedefs
+    /// and variables the body declares before it are bound as a frame of a
+    /// call binds them. The port then has the type of the two declarations
+    /// together, or the later one is a duplicate. `items` is what of the body
+    /// no completing declaration has read yet: a declaration that completes a
+    /// later port is, until the port reaches it, a variable of its own type.
+    fn complete_port(
+        &mut self,
+        frame: &mut Frame<'_>,
+        items: &mut impl Iterator<Item = SyntaxNode>,
+        range: TextRange,
+        port: &DataType,
+        can_complete: bool,
+        completion: (&ast::VarDecl, &ast::DeclItem),
+    ) -> Option<DataType> {
+        // The declarations before the completing one are read as a call
+        // reads them, and a parameter initializer among them may call a
+        // constant function, this one included: one call deep.
+        if self.spendings.calls.get() >= self.options.max_call_depth {
+            let _ = self.call_too_deep(range);
+            return None;
+        }
+        self.spendings.calls.set(self.spendings.calls.get() + 1);
+        let completed = self.read_completion(frame, items, port, can_complete, completion);
+        self.spendings.calls.set(self.spendings.calls.get() - 1);
+        completed
+    }
+
+    fn read_completion(
+        &mut self,
+        frame: &mut Frame<'_>,
+        items: &mut impl Iterator<Item = SyntaxNode>,
+        port: &DataType,
+        can_complete: bool,
+        completion: (&ast::VarDecl, &ast::DeclItem),
+    ) -> Option<DataType> {
+        let (decl, variable) = completion;
+        let end = decl.syntax().text_range().start;
+        while let Some(item) = items.next().filter(|item| item.text_range().end <= end) {
+            match ast::Item::from_node(item) {
+                ast::Item::Param(decl) => {
+                    frame
+                        .declare_parameters(self, &decl, FrameMode::CheckConstant)
+                        .ok()?;
+                }
+                ast::Item::Typedef(decl) => {
+                    frame.declare_typedef(self, &decl).ok()?;
+                }
+                ast::Item::Var(decl) => {
+                    let ty = frame.variable_type(self, &decl)?;
+                    for variable in decl.names() {
+                        let Some(name) = variable.name() else {
+                            continue;
+                        };
+                        let item_type = frame.declarator_type(self, name, &ty, &variable);
+                        frame.bind(
+                            name,
+                            Local::Variable(
+                                Binding::Value {
+                                    ty: item_type,
+                                    value: None,
+                                },
+                                None,
+                            ),
+                        );
+                    }
+                }
+                _ => continue,
+            }
+        }
+        frame.read_declarations(self, |inner| {
+            inner.complete_port_type(port, can_complete, decl, variable)
+        })
     }
 
     /// Combine the two parts of a non-ANSI input. A complete port or a
@@ -1135,21 +1237,17 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        let mut frame = Frame {
-            declaring_scope: FunctionScope::new(self.scope, function),
-            name: name.to_owned(),
-            bindings: RefCell::new(
-                variables
-                    .into_iter()
-                    .map(|(name, binding)| (name, Local::Variable(binding, None)))
-                    .collect(),
-            ),
-            shadowed: Vec::new(),
-            parameters,
-            disable_targets,
-            constant_function: mode != FrameMode::CheckRuntime,
-            modified_locals,
-        };
+        let mut frame = Frame::declarations(self.scope, function);
+        frame.bindings = RefCell::new(
+            variables
+                .into_iter()
+                .map(|(name, binding)| (name, Local::Variable(binding, None)))
+                .collect(),
+        );
+        frame.parameters = parameters;
+        frame.disable_targets = disable_targets;
+        frame.constant_function = mode != FrameMode::CheckRuntime;
+        frame.modified_locals = modified_locals;
         frame.bind(
             name,
             Local::FunctionResult(
@@ -1175,30 +1273,12 @@ impl<'a> Evaluator<'a> {
                 }
                 _ => continue,
             };
-            let ty = frame
-                .read_declarations(self, |inner| inner.type_in(decl.syntax()))
-                .unwrap_or_else(DataType::logic);
-            if ty == DataType::Error {
-                return None;
-            }
-            // The names of an enum written as the type of the variables are
-            // the function's before an initializer reads them (§6.19).
-            if declares_enum(decl.syntax()).is_some() {
-                frame.bind_enum(&ty);
-            }
+            let ty = frame.variable_type(self, &decl)?;
             for declared in decl.names() {
                 let Some(declared_name) = declared.name() else {
                     continue;
                 };
-                // A completed port already has its combined type, including
-                // signing supplied by either declaration.
-                let port_type = match frame.bindings.borrow().get(identifier_key(declared_name)) {
-                    Some(Local::Variable(binding, _)) => binding.ty().cloned(),
-                    _ => None,
-                };
-                let item_type = port_type.unwrap_or_else(|| {
-                    frame.read_declarations(self, |inner| inner.with_dimensions(&ty, &declared))
-                });
+                let item_type = frame.declarator_type(self, declared_name, &ty, &declared);
                 // A port declared again in the body, as `input n;
                 // integer n;`, keeps the value of its argument.
                 let start = match frame.value(declared_name) {
@@ -1301,7 +1381,67 @@ fn modified_locals(function: &ast::FunctionDecl) -> HashSet<String> {
         .collect()
 }
 
+impl<'a> Frame<'a> {
+    /// A frame of `function` that holds declarations only: no call has bound
+    /// an argument, and the result has no type. A name the body has not
+    /// declared yet is read where the function was declared, as a scope
+    /// outside the body reads it.
+    fn declarations(site: &'a dyn Resolver, function: &ast::FunctionDecl) -> Self {
+        Self {
+            declaring_scope: FunctionScope::new(site, function),
+            name: function.name().unwrap_or_default().to_owned(),
+            bindings: RefCell::new(BTreeMap::new()),
+            shadowed: Vec::new(),
+            parameters: ResolvedParameters::default(),
+            disable_targets: validate::DisableTargets::new(),
+            constant_function: false,
+            modified_locals: None,
+        }
+    }
+}
+
 impl Frame<'_> {
+    /// The type a variable declaration of the body writes before its names,
+    /// read among the declarations before it. `None` when it is not read.
+    /// The names of an enum written as the type of the variables are the
+    /// function's before an initializer reads them (§6.19).
+    fn variable_type(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        decl: &ast::VarDecl,
+    ) -> Option<DataType> {
+        let ty = self
+            .read_declarations(evaluator, |inner| inner.type_in(decl.syntax()))
+            .unwrap_or_else(DataType::logic);
+        if ty == DataType::Error {
+            return None;
+        }
+        if declares_enum(decl.syntax()).is_some() {
+            self.bind_enum(&ty);
+        }
+        Some(ty)
+    }
+
+    /// The type one declarator of a variable declaration gives its name. A
+    /// completed port already has its combined type, including signing
+    /// supplied by either declaration; any other name takes the type of the
+    /// declaration with the dimensions of its declarator.
+    fn declarator_type(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        name: &str,
+        ty: &DataType,
+        item: &ast::DeclItem,
+    ) -> DataType {
+        let port = match self.bindings.borrow().get(identifier_key(name)) {
+            Some(Local::Variable(binding, _)) => binding.ty().cloned(),
+            _ => None,
+        };
+        port.unwrap_or_else(|| {
+            self.read_declarations(evaluator, |inner| inner.with_dimensions(ty, item))
+        })
+    }
+
     fn knows_initial_value(&self, name: &str) -> bool {
         self.modified_locals
             .as_ref()
