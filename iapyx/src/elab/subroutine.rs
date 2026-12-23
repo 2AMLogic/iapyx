@@ -207,6 +207,49 @@ impl Elaborator<'_> {
         }
     }
 
+    /// A port declared in the body of a task or a function whose header
+    /// lists its ports is a syntax error at the declaration, in both
+    /// languages and when the list is empty: the production with a list in
+    /// parentheses is followed by block item declarations alone, and the
+    /// one a port declaration belongs to has no parentheses (IEEE 1800-2017
+    /// A.2.6, A.2.7). Icarus Verilog refuses it where Verilator adds the
+    /// port to the list. The grammar refuses it before anything is
+    /// elaborated, so the check reads each declaration a file writes, once:
+    /// in a generate branch the design does not take and in a definition no
+    /// instance reaches too, whether or not a call reaches the subroutine.
+    /// The arguments are the ones the header lists. A method of a class is
+    /// declared by the same productions, and a constructor by its own,
+    /// which takes no port declaration either (A.1.9).
+    pub(super) fn refuse_body_ports_beside_a_list(&mut self, node: &SyntaxNode) {
+        if node.child_node(ARG_LIST).is_none() {
+            return;
+        }
+        let constructor = node
+            .child_node(NAME)
+            .and_then(|name| name.descendant_tokens().last())
+            .is_some_and(|token| token.kind() == KW_new);
+        let (what, clause) = match node.kind() {
+            TASK_DECL => ("task", "A.2.7"),
+            _ if constructor => ("function", "A.1.9"),
+            _ => ("function", "A.2.6"),
+        };
+        // One declaration can name several ports, `input a, b;`.
+        for port in node
+            .child_nodes(BLOCK_ITEM)
+            .filter_map(|item| item.child_node(TF_PORT))
+        {
+            let at = self.loc(&port);
+            self.error(
+                Code::Syntax,
+                at,
+                format!(
+                    "a {what} whose header lists its ports in parentheses declares no port in \
+                     its body (IEEE 1800-2017 {clause})"
+                ),
+            );
+        }
+    }
+
     /// Read as Verilog-2005, a default value of an argument is a syntax
     /// error at the default: the grammar of a port of a task or a function
     /// gives none (IEEE 1364-2005 A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5),

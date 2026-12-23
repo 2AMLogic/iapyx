@@ -665,10 +665,11 @@ impl Elaborator<'_> {
         );
     }
 
-    /// Report external headers and check specparam placement in each
-    /// written body, including nested and uninstantiated declarations, and
-    /// refuse the defaults and the initializers Verilog-2005 does not give
-    /// a task, a function or a block.
+    /// Report external headers, check specparam placement in each written
+    /// body, including nested and uninstantiated declarations, check where
+    /// each task and function declares its ports, and refuse the defaults
+    /// and the initializers Verilog-2005 does not give a task, a function
+    /// or a block.
     fn check_design_declarations(&mut self, root: &SyntaxNode) {
         for node in root.descendants() {
             let (section, outside) = match node.kind() {
@@ -676,6 +677,7 @@ impl Elaborator<'_> {
                 INTERFACE_DECL => (Section::Interfaces, Some("an interface")),
                 PROGRAM_DECL => (Section::Programs, Some("a program")),
                 FUNCTION_DECL | TASK_DECL => {
+                    self.refuse_body_ports_beside_a_list(&node);
                     self.refuse_verilog_2005_defaults(&node);
                     self.refuse_verilog_2005_initializers(&node);
                     continue;
