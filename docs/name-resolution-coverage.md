@@ -1196,7 +1196,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A constraint declared outside its class, `constraint C::k { ... }`, gives its block to the prototype of `C`, `extern constraint k;` or `constraint k;` (§18.5.1): the names of the block are read in the class, then in the scopes that enclose it, as those of a constraint written in the class are, and the block declares no name in the scope it is written in.
 - The declaration follows the class, is in the scope of the class and names it as a method declared outside its class does: by its bare name, parameterized or not, in the class that declares a nested class, through its package and through `$unit`.
 - One that breaks these rules, one for a constraint the class does not declare, one for a constraint with its block in the class or a pure one (§18.5.2) and a second one for a prototype are each reported once, at the qualified name, and the names of the block are then not read.
+- `static` is written on both the prototype and the external block, explicit or implicit form alike, or on neither (§18.5.11): a block that differs is reported in the same way.
 - A second definition or a mismatch is reported at the external declaration.
+- An `extern` prototype that no declaration outside the class completes is reported once, at its name: a method (§8.24) and a constraint (§18.5.1), whether or not anything uses the class.
+- The implicit form of a constraint, `constraint k;`, is then an empty constraint and is accepted (§18.5.1).
+- A refused declaration that names the class and the member of a prototype stands for it, so one mistake has one report; one that names another member or another class, a derived one included, leaves the prototype with its own.
 - A parameterized class is specialized by a parameter assignment as a module is (§8.25): the assignment names the parameters of the class, by name or at the position among overridable header parameters (skipping local parameters), so a name the class does not declare, a local parameter, an assignment past the last parameter and a value given to a type parameter are reported.
 - The unadorned name of a class denotes its default specialization, which a class lacks when a parameter of its header has no default value and no assignment gives it one, including an empty named override.
 - A missing required parameter is reported at the type, including a nested type argument or an explicitly specialized scope prefix.
@@ -1413,6 +1417,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `class_named_outside`
 - `resolve_out_of_block`
 - `resolve_external_constraint`
+- `refuse_outside`
+- `check_extern_prototypes`
 - `walk_constraint_block`
 - `check_outer_instance_property`
 - `has_static_qualifier`
@@ -1470,6 +1476,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_constraint_declared_outside_its_class_declares_no_name_in_its_scope`
 - `tests/name_resolution.rs::a_constraint_declared_outside_its_class_makes_a_wildcard_name_visible`
 - `tests/name_resolution.rs::a_constraint_declared_outside_its_class_is_checked_against_its_prototype`
+- `tests/name_resolution.rs::a_constraint_is_static_in_both_of_its_declarations_or_in_neither`
+- `tests/name_resolution.rs::an_extern_prototype_nothing_completes_is_reported_at_its_name`
+- `tests/name_resolution.rs::a_prototype_that_promises_nothing_outside_its_class_is_accepted`
+- `tests/name_resolution.rs::a_prototype_whose_declaration_outside_the_class_is_refused_is_reported_once`
 - `tests/name_resolution.rs::an_external_method_resolves_locals_and_reports_errors_in_its_definition_file`
 - `tests/name_resolution.rs::the_class_lists_blocks_declared_in_its_external_methods`
 - `tests/name_resolution.rs::external_methods_match_argument_directions_and_written_defaults`
@@ -2862,6 +2872,20 @@ for the two probes with an extern prototype and a syntax error for the
 second body. `out_of_block_methods_agree_with_verilator` checks the
 resolver's and Verilator's verdicts and the main rejection diagnostics.
 
+They agree on a prototype with no body outside its class, which the same test
+holds each to. §8.24 says that `extern` puts the body outside the class and
+does not call a missing one an error in so many words.
+
+| Probe | Verilator 5.054 |
+|---|---|
+| `class D; extern function int m(); endclass`, a task and a constructor, and the function with `static`, `virtual`, `protected` or `local` | Reject, `Definition not found for extern prototype 'm'` |
+| The same class unused, nested, parameterized, or in a package, a module or an interface | Reject, the same |
+| `class E extends D` with its own `function int m()`, and `function int E::m()` where `E` declares no `m` | Reject, the same for the `m` of `D` |
+| Two prototypes in one class | Reject, one for each |
+| `task D::m()` for the prototype of a function | Reject, `In prototype for 'm', return data type does not match`, and nothing for the prototype |
+| `pure virtual function int m();` in a virtual class | Accept |
+| `extern function int m();` in an interface class | Reject, the same and `Interface class functions must be pure virtual`; the resolver reports the second alone (§8.26) |
+
 Verilator 5.054 also accepts definitions that change an input to an output,
 change a default from `1` to `2`, or add a default absent from the prototype.
 The resolver diagnoses each mismatch under §8.24. Both accept a definition
@@ -2965,8 +2989,14 @@ Icarus Verilog 13.0 refuses the prototype at syntax.
 | `D` declares no constraint `k` | Reject, `extern not found that declares 'k'` |
 | `D` is a variable, and the block before the class | Reject, `Package/class for 'External definition :: reference' not found: 'D'` |
 | A second block for the prototype, `constraint k { d > 1; }` in the class, and `pure constraint k;` | Reject, `Duplicate declaration of constraint: 'k'` |
+| No block for `extern constraint k;` or `extern static constraint k;`, in a class used or not, nested, parameterized, or in a package, a module or an interface | Reject, `Definition not found for extern prototype 'k'` |
+| No block for `D::k`, beside `constraint k { d > 1; }` in a derived class `E`, `constraint E::k { d > 3; }` or `constraint D::n { d > 3; }` | Reject, the same |
+| Two prototypes with no block | Reject, one for each |
+| `extern constraint k;` in an interface class | Reject, the same; the resolver reports the constraint in an interface class (§8.26) |
+| No block for `constraint k;`, `static constraint k;` or `pure constraint k;` | Accept |
+| `static` on both the prototype, explicit or implicit, and the block | Accept |
 
-They disagree in four places, where the resolver follows IEEE 1800-2017 and
+They disagree in five places, where the resolver follows IEEE 1800-2017 and
 `external_constraint_disagreements_with_verilator_follow_the_standard`
 records each:
 
@@ -2976,6 +3006,7 @@ records each:
 | `constraint D::k { d > 3; }` in the class `C` that declares the nested class `D` | Reject, `syntax error, unexpected IDENTIFIER-::` | Accept: `C` is the scope that declares `D` (§8.23, §18.5.1). |
 | `constraint pk::D::k { d > 3; }` in the package `pk` | Reject, `Unsupported: extern constraint definition with class-in-class` | Accept: the class is named through its package (§26.2), as in `function int pk::D::m()`. |
 | `constraint $unit::D::k { d > 3; }` in the compilation unit | Reject, the same | Accept: the class is named through `$unit` (§3.12.1). |
+| `static` on the prototype alone, `extern static constraint k;` or `static constraint k;`, and on the block alone, `static constraint D::k { d > 3; }` | Accept | Reject at the block: `static` is written on both or on neither (§18.5.11). |
 
 Verilator 5.054 and the resolver agree on a parameterized class (§8.25),
 and `parameterized_classes_agree_with_verilator` holds each to these

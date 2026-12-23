@@ -54,6 +54,19 @@ fn one_error(design: &Design, expected: &[&str]) {
     }
 }
 
+/// Fails unless the design has one diagnostic for each entry of `expected`,
+/// in the order of the source, and each contains its entry.
+fn reports(design: &Design, expected: &[&str]) {
+    let rendered = rendered(design);
+    assert_eq!(rendered.len(), expected.len(), "{}", rendered.join("\n"));
+    for (line, fragment) in rendered.iter().zip(expected) {
+        assert!(
+            line.contains(fragment),
+            "{line} does not contain {fragment:?}"
+        );
+    }
+}
+
 /// Fails unless the only diagnostic of the design is at line `line`, at
 /// the first character of `at` in that line, and contains each fragment of
 /// `expected`.
@@ -13278,11 +13291,6 @@ fn a_method_declared_outside_its_class_is_named_through_its_package() {
     for (class_member, outside, message) in [
         (
             "extern function int f();",
-            "function int pk::G::none(); return 1; endfunction",
-            "`pk::G` declares no method `none` for the declaration outside the class to give a body (pk::G::none)",
-        ),
-        (
-            "extern function int f();",
             "task pk::G::f(); endtask",
             "the prototype of `f` in `pk::G` is a function and `pk::G::f` a task; the declaration outside the class shall match the prototype (pk::G::f)",
         ),
@@ -13301,6 +13309,16 @@ fn a_method_declared_outside_its_class_is_named_through_its_package() {
             )],
         );
     }
+    reports(
+        &resolve(concat!(
+            "package pk; class G; extern function int f(); endclass\n",
+            "function int pk::G::none(); return 1; endfunction endpackage\n",
+        )),
+        &[
+            "t.sv:1:42: error: the method `f` of `G` is declared `extern`",
+            "t.sv:2:14: error: `pk::G` declares no method `none` for the declaration outside the class to give a body (pk::G::none)",
+        ],
+    );
     one_error_at(
         concat!(
             "package pk;\n",
@@ -13474,19 +13492,18 @@ fn a_method_declared_outside_its_class_is_named_through_the_unit() {
              ($unit::G::f)"
             .to_owned()],
     );
-    // `$unit` alone names no class.
-    one_error_at(
-        concat!(
+    // `$unit` alone names no class, so `f` is left without its body.
+    let no_body = "t.sv:1:30: error: the method `f` of `G` is declared `extern`";
+    reports(
+        &resolve(concat!(
             "class G; extern function int f(); endclass\n",
             "function int $unit::f(); return 1; endfunction\n",
-        ),
-        2,
-        "$unit::f",
+        )),
         &[
-            "`$unit::f` names `$unit`, which is the compilation-unit scope, not a class: \
+            no_body,
+            "t.sv:2:14: error: `$unit::f` names `$unit`, which is the compilation-unit scope, not a class: \
              a declaration outside the class names the class that declares the method \
-             ($unit::f)"
-                .to_owned(),
+             ($unit::f)",
         ],
     );
     // A name the compilation unit does not declare as a class: a name it
@@ -13542,11 +13559,6 @@ fn a_method_declared_outside_its_class_is_named_through_the_unit() {
     for (class_member, outside, message) in [
         (
             "extern function int f();",
-            "function int $unit::G::none(); return 1; endfunction",
-            "`$unit::G` declares no method `none` for the declaration outside the class to give a body ($unit::G::none)",
-        ),
-        (
-            "extern function int f();",
             "task $unit::G::f(); endtask",
             "the prototype of `f` in `$unit::G` is a function and `$unit::G::f` a task; the declaration outside the class shall match the prototype ($unit::G::f)",
         ),
@@ -13565,6 +13577,16 @@ fn a_method_declared_outside_its_class_is_named_through_the_unit() {
             )],
         );
     }
+    reports(
+        &resolve(concat!(
+            "class G; extern function int f(); endclass\n",
+            "function int $unit::G::none(); return 1; endfunction\n",
+        )),
+        &[
+            no_body,
+            "t.sv:2:14: error: `$unit::G` declares no method `none` for the declaration outside the class to give a body ($unit::G::none)",
+        ],
+    );
 }
 
 // `$unit ::` names the compilation-unit scope before a type and as the
@@ -13836,7 +13858,7 @@ fn a_method_of_a_class_cannot_have_a_static_lifetime() {
             "C",
         ),
         (
-            "class C; extern function static int g(); endclass\n",
+            "class C; extern function static int g(); endclass function int C::g(); return 1; endfunction\n",
             "static",
             "g",
             "C",
@@ -13880,11 +13902,6 @@ fn an_escaped_nested_class_name_is_named_through_its_outer_class() {
 fn a_method_declared_outside_a_nested_class_is_checked_against_its_prototype() {
     for (prototype, outside, message) in [
         (
-            "extern function int m();",
-            "function int D::none(); return 1; endfunction",
-            "`D` declares no method `none` for the declaration outside the class to give a body (D::none)",
-        ),
-        (
             "function int m(); return 1; endfunction",
             "function int D::m(); return 2; endfunction",
             "the method `m` of `D` has its body in the class, and `D::m` declares it again (D::m)",
@@ -13916,20 +13933,30 @@ fn a_method_declared_outside_a_nested_class_is_checked_against_its_prototype() {
             )],
         );
     }
+    // A declaration that names no prototype leaves `m` without its body.
+    let no_body = "t.sv:1:39: error: the method `m` of `D` is declared `extern`";
+    reports(
+        &resolve(concat!(
+            "class C; class D; extern function int m(); endclass\n",
+            "function int D::none(); return 1; endfunction endclass",
+        )),
+        &[
+            no_body,
+            "t.sv:2:14: error: `D` declares no method `none` for the declaration outside the class to give a body (D::none)",
+        ],
+    );
     // Each name before the method is a class declared in the class before it.
     for members in ["", "int E;"] {
-        one_error_at(
-            &format!(
+        reports(
+            &resolve(&format!(
                 "class C; class D; extern function int m(); endclass {members} endclass\n\
                  function int C::E::m(); return 1; endfunction"
-            ),
-            2,
-            "C::E::m",
+            )),
             &[
-                "`C::E::m` names `E`, which the class `C` does not declare as a class: \
+                no_body,
+                "t.sv:2:14: error: `C::E::m` names `E`, which the class `C` does not declare as a class: \
                  a declaration outside the class names the class that declares the method \
-                 (C::E::m)"
-                    .to_owned(),
+                 (C::E::m)",
             ],
         );
     }
@@ -14169,11 +14196,6 @@ fn repeated_external_method_defaults_resolve_to_the_same_declarations() {
 fn a_method_declared_outside_its_class_is_checked_against_its_prototype() {
     for (prototype, outside, message) in [
         (
-            "extern function int m();",
-            "function int C::none(); return 1; endfunction",
-            "`C` declares no method `none` for the declaration outside the class to give a body (C::none)",
-        ),
-        (
             "function int m(); return 1; endfunction",
             "function int C::m(); return 2; endfunction",
             "the method `m` of `C` has its body in the class, and `C::m` declares it again (C::m)",
@@ -14204,6 +14226,17 @@ fn a_method_declared_outside_its_class_is_checked_against_its_prototype() {
             &[&format!("t.sv:2:{}: error: {message}", outside.rfind("C::").unwrap() + 1)],
         );
     }
+    // A declaration that names no prototype leaves `m` without its body.
+    reports(
+        &resolve(concat!(
+            "class C; extern function int m(); endclass\n",
+            "function int C::none(); return 1; endfunction",
+        )),
+        &[
+            "t.sv:1:30: error: the method `m` of `C` is declared `extern`",
+            "t.sv:2:14: error: `C` declares no method `none` for the declaration outside the class to give a body (C::none)",
+        ],
+    );
     // The declaration follows the class, in the scope of the class.
     one_error(
         &resolve(concat!(
@@ -14281,10 +14314,6 @@ fn a_constraint_declared_outside_its_class_reads_every_name_the_class_does() {
         ("class D; local rand int d; extern constraint k; endclass", "d > 3;"),
         ("class D; rand int d; constraint k; endclass", "d > 3;"),
         (
-            "class D; rand int d; extern static constraint k; endclass",
-            "d > 3;",
-        ),
-        (
             "class D; typedef enum {A, B} e_t; rand e_t d; extern constraint k; endclass",
             "d == A;",
         ),
@@ -14317,6 +14346,10 @@ fn a_constraint_declared_outside_its_class_reads_every_name_the_class_does() {
     ] {
         clean(&resolve(&format!("{class}\nconstraint D::k {{ {block} }}\n")));
     }
+    clean(&resolve(concat!(
+        "class D; rand int d; extern static constraint k; endclass\n",
+        "static constraint D::k { d > 3; }\n",
+    )));
 }
 
 #[test]
@@ -14493,6 +14526,215 @@ fn a_constraint_declared_outside_its_class_is_checked_against_its_prototype() {
         "nosuch",
         &["`nosuch` is not declared".to_owned()],
     );
+}
+
+// `extern` promises a declaration outside the class: a body for a method
+// (IEEE 1800 §8.24), and a block for a constraint, which §18.5.1 makes an
+// error to leave out. The implicit form of a constraint, `constraint k;`, is
+// then an empty constraint.
+
+/// The report of a prototype no declaration outside its class completes.
+fn incomplete(member: &str, class: &str) -> String {
+    let (noun, part) = match member {
+        "k" => ("constraint", "block"),
+        _ => ("method", "body"),
+    };
+    format!(
+        "the {noun} `{member}` of `{class}` is declared `extern`, and no declaration outside the class gives it a {part} ({member})"
+    )
+}
+
+#[test]
+fn an_extern_prototype_nothing_completes_is_reported_at_its_name() {
+    for (prototype, member) in [
+        ("extern function int m();", "m"),
+        ("extern task m(int i);", "m"),
+        ("extern function new();", "new"),
+        ("extern static function int m();", "m"),
+        ("extern virtual function int m();", "m"),
+        ("extern protected function int m();", "m"),
+        ("extern local task m();", "m"),
+        ("extern constraint k;", "k"),
+        ("extern static constraint k;", "k"),
+    ] {
+        // The class is used or not, nested, parameterized, or in any scope
+        // that declares a class.
+        for (before, after) in [
+            ("class D;", "endclass"),
+            ("class D;", "endclass module top; D q; endmodule"),
+            ("class D #(int N = 1);", "endclass"),
+            ("class C; class D;", "endclass endclass"),
+            ("package pk; class D;", "endclass endpackage"),
+            ("module top; class D;", "endclass endmodule"),
+            ("interface bus; class D;", "endclass endinterface"),
+        ] {
+            let at = format!("{member}{}", if member == "k" { ";" } else { "(" });
+            one_error_at(
+                &format!("{before}\n{prototype}\n{after}\n"),
+                2,
+                &at,
+                &[incomplete(member, "D")],
+            );
+        }
+    }
+    // A member of a derived class completes no prototype of its base class.
+    reports(
+        &resolve(concat!(
+            "class D; rand int d; extern function int m(); extern constraint k; endclass\n",
+            "class E extends D; function int m(); return 1; endfunction constraint k { d > 1; } endclass\n",
+        )),
+        &[&incomplete("m", "D"), &incomplete("k", "D")],
+    );
+    // Each prototype of a class has its own report.
+    reports(
+        &resolve("class D; extern function int m(); extern task t(); endclass\n"),
+        &[&incomplete("m", "D"), &incomplete("t", "D")],
+    );
+    // One of two classes with a member of the name is completed.
+    reports(
+        &resolve(concat!(
+            "class C; extern function int m(); endclass function int C::m(); return 1; endfunction\n",
+            "class D; extern function int m(); endclass\n",
+        )),
+        &[&format!("t.sv:2:30: error: {}", incomplete("m", "D"))],
+    );
+    // A later file of the compilation unit completes it, or none does.
+    let class = "class D; rand int d; extern function int m(); extern constraint k; endclass\n";
+    let outside = "function int D::m(); return 1; endfunction constraint D::k { d > 1; }\n";
+    clean(&Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", class),
+        SourceFile::systemverilog("b.sv", outside),
+    ]));
+    reports(
+        &Design::resolve(vec![SourceFile::systemverilog("a.sv", class)]),
+        &[
+            &format!("a.sv:1:42: error: {}", incomplete("m", "D")),
+            &format!("a.sv:1:65: error: {}", incomplete("k", "D")),
+        ],
+    );
+}
+
+#[test]
+fn a_prototype_that_promises_nothing_outside_its_class_is_accepted() {
+    for program in [
+        "class D; rand int d; constraint k; endclass\n",
+        "class D; rand int d; static constraint k; endclass\n",
+        "virtual class D; pure virtual function int m(); pure constraint k; endclass\n",
+        "interface class D; pure virtual function int m(); endclass\n",
+    ] {
+        clean(&resolve(program));
+    }
+    // An interface class takes no `extern` item, which is the one report.
+    for (prototype, message) in [
+        (
+            "extern function int m();",
+            "`m` is a method of interface class `D` that is not pure virtual",
+        ),
+        (
+            "extern constraint k;",
+            "`k` is a constraint block of interface class `D`",
+        ),
+    ] {
+        one_error(
+            &resolve(&format!("interface class D; {prototype} endclass\n")),
+            &[message],
+        );
+    }
+}
+
+// A declaration outside the class that names the prototype and is refused
+// is one mistake, reported at the declaration. One that names another member
+// or another class is a second mistake: the prototype has no body either.
+#[test]
+fn a_prototype_whose_declaration_outside_the_class_is_refused_is_reported_once() {
+    let method = "class D; extern function int m(); endclass";
+    let constraint = "class D; rand int d; extern constraint k; endclass";
+    for program in [
+        format!("{method}\ntask D::m(); endtask\n"),
+        format!("{method}\nfunction int D::m(int i); return i; endfunction\n"),
+        format!("function int D::m(); return 1; endfunction\n{method}\n"),
+        format!("{method}\nmodule top; function int D::m(); return 1; endfunction endmodule\n"),
+        format!("{method}\nfunction int nope::D::m(); return 1; endfunction\n"),
+        format!("class C; {method} endclass\nfunction int C::D::m(); return 1; endfunction\n"),
+        "class D; extern function new(); endclass\nfunction D::new(int i); endfunction\n"
+            .to_owned(),
+        "class \\D ; extern function int \\m (); endclass\ntask D::m(); endtask\n".to_owned(),
+        format!("constraint D::k {{ d > 3; }}\n{constraint}\n"),
+        format!("{constraint}\nmodule top; constraint D::k {{ d > 3; }} endmodule\n"),
+        format!("{constraint}\nconstraint nope::D::k {{ d > 3; }}\n"),
+        format!("class C; {constraint} endclass\nconstraint C::D::k {{ d > 3; }}\n"),
+    ] {
+        let rendered = rendered(&resolve(&program));
+        assert_eq!(rendered.len(), 1, "{program}{}", rendered.join("\n"));
+        assert!(
+            !rendered[0].contains("is declared `extern`"),
+            "{}",
+            rendered[0]
+        );
+    }
+    for (class, outside, member, message) in [
+        (
+            method,
+            "function int D::n(); return 1; endfunction",
+            "m",
+            "`D` declares no method `n`",
+        ),
+        (
+            method,
+            "class E extends D; endclass function int E::m(); return 1; endfunction",
+            "m",
+            "`E` declares no method `m`",
+        ),
+        (
+            constraint,
+            "constraint D::n { d > 3; }",
+            "k",
+            "`D` declares no constraint `n`",
+        ),
+        (
+            constraint,
+            "class E extends D; endclass constraint E::k { d > 3; }",
+            "k",
+            "`E` declares no constraint `k`",
+        ),
+    ] {
+        reports(
+            &resolve(&format!("{class}\n{outside}\n")),
+            &[&incomplete(member, "D"), message],
+        );
+    }
+}
+
+// `static` is written on the prototype of a constraint and on its external
+// block, or on neither (IEEE 1800 §18.5.11). A block that differs is
+// refused: its names are not read, and the prototype has no second report.
+#[test]
+fn a_constraint_is_static_in_both_of_its_declarations_or_in_neither() {
+    for prototype in ["extern", ""] {
+        let class = |qualifier: &str| {
+            format!("class D; rand int d; {prototype} {qualifier} constraint k; endclass\n")
+        };
+        for qualifier in ["", "static"] {
+            clean(&resolve(&format!(
+                "{}{qualifier} constraint D::k {{ d > 3; }}\n",
+                class(qualifier)
+            )));
+        }
+        for block in ["d > 3;", "d > nosuch;"] {
+            error_at(
+                &format!("{}constraint D::k {{ {block} }}\n", class("static")),
+                2,
+                "D::k",
+                &["the prototype of `k` in `D` is `static` and `D::k` is not; both declarations of a constraint shall be `static`, or neither (D::k)"],
+            );
+            error_at(
+                &format!("{}static constraint D::k {{ {block} }}\n", class("")),
+                2,
+                "D::k",
+                &["`D::k` is `static` and its prototype in `D` is not; both declarations of a constraint shall be `static`, or neither (D::k)"],
+            );
+        }
+    }
 }
 
 #[test]
@@ -19518,7 +19760,8 @@ fn a_parameterized_class_names_its_types_in_external_method_return_types() {
     // The exception belongs to C's methods. The leading type of a method
     // of another class still requires a specialization of C.
     let unrelated = format!(
-        "{class}class E; extern function int f(); endclass\nfunction C::T E::f(); return 1; endfunction\n"
+        "{class}class E; extern function int f(); endclass\nfunction C::T E::f(); return 1; endfunction\n\
+         function C::T C::f(); return 1; endfunction\nfunction C::D C::g(); return null; endfunction\n"
     );
     error_at(
         &unrelated,

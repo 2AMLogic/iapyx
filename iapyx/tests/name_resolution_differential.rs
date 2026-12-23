@@ -4272,7 +4272,9 @@ fn a_range_select_reversed_against_the_dimension_is_read_where_verilator_refuses
 /// `function int C::D::m()` in `C`, which each accepts, and on a class named
 /// through its package, `function int pk::G::f()`: each refuses it outside
 /// the package, before the class, with no prototype, with a second body and
-/// through a name the package does not declare as a class. Where they
+/// through a name the package does not declare as a class. Each refuses an
+/// `extern` prototype that no declaration outside the class completes, one
+/// beside a declaration that names another member or class included. Where they
 /// differ is the next test and `a_method_named_through_its_package_follows_the_standard`.
 #[test]
 fn out_of_block_methods_agree_with_verilator() {
@@ -4282,7 +4284,7 @@ fn out_of_block_methods_agree_with_verilator() {
     else {
         return;
     };
-    let programs: &[(&str, &str, &[&str])] = &[
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
             "extern_prototype_with_its_body_outside_the_class",
             concat!(
@@ -4290,6 +4292,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "function int C::m(int i); return i * 2; endfunction\n",
                 "module top; initial begin C c = new; $display(c.m(3)); end endmodule\n",
             ),
+            &[],
             &[],
         ),
         (
@@ -4303,6 +4306,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "extern not found that declares 'none'",
                 "Definition not found for extern prototype 'm'",
             ],
+            &["`C` declares no method `none`", "the method `m` of `C` is declared `extern`"],
         ),
         (
             "second_body_outside_the_class",
@@ -4312,6 +4316,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin C c = new; end endmodule\n",
             ),
             &["Duplicate declaration of function: 'm'"],
+            &["the method `m` of `C` has its body in the class"],
         ),
         (
             "body_of_a_nested_class_method_in_the_scope_of_the_outer_class",
@@ -4320,6 +4325,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "  function int D::m(); return q + r; endfunction endclass\n",
                 "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
             ),
+            &[],
             &[],
         ),
         (
@@ -4330,6 +4336,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
             ),
             &[],
+            &[],
         ),
         (
             "static_property_of_the_outer_class_read_by_name",
@@ -4338,6 +4345,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic C::D d = new; $display(d.f()); end endmodule\n",
             ),
             &[],
+            &[],
         ),
         (
             "property_of_the_outer_class_read_through_a_handle",
@@ -4345,6 +4353,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "class C; int q = 1; class D; C outer; function int f(); return outer.q; endfunction endclass endclass\n",
                 "module top; initial begin automatic C::D d = new; d.outer = new; $display(d.f()); end endmodule\n",
             ),
+            &[],
             &[],
         ),
         (
@@ -4355,6 +4364,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic C c = new; $display(c.f(1)); end endmodule\n",
             ),
             &[],
+            &[],
         ),
         (
             "argument_type_written_in_the_scope_of_the_class",
@@ -4363,6 +4373,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "function int C::f(C::T x); return x + 1; endfunction\n",
                 "module top; initial begin automatic C c = new; $display(c.f(1)); end endmodule\n",
             ),
+            &[],
             &[],
         ),
         (
@@ -4375,6 +4386,7 @@ fn out_of_block_methods_agree_with_verilator() {
             &[
                 "Package/class for 'External definition :: reference' not found: 'E'",
             ],
+            &["`C::E::m` names `E`", "the method `m` of `D` is declared `extern`"],
         ),
         (
             "nested_class_body_with_no_prototype",
@@ -4384,6 +4396,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin $display(1); end endmodule\n",
             ),
             &["extern not found that declares 'm'"],
+            &["`D` declares no method `m`"],
         ),
         (
             "second_body_for_a_nested_class_method",
@@ -4393,6 +4406,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
             ),
             &["Duplicate declaration of function: 'm'"],
+            &["the method `m` of `D` has its body in the class"],
         ),
         (
             "nested_class_body_in_another_scope_than_the_class",
@@ -4405,6 +4419,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "Package/class for 'External definition :: reference' not found: 'C'",
                 "Definition not found for extern prototype 'm'",
             ],
+            &["`C::D::m` is declared in another scope than the class `C`"],
         ),
         (
             "nested_class_body_before_the_class",
@@ -4416,6 +4431,7 @@ fn out_of_block_methods_agree_with_verilator() {
             &[
                 "Package/class for 'External definition :: reference' not found: 'C'",
             ],
+            &["`C::D::m` is declared before the class `C`"],
         ),
         (
             "return_type_the_class_does_not_declare",
@@ -4425,6 +4441,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic C c = new; $display(c.f()); end endmodule\n",
             ),
             &["Can't find typedef/interface: 'T'"],
+            &["`T` is not declared in class `C`"],
         ),
         // A nested class is named through the class that declares it, in
         // that class after its `endclass` (§8.23, §8.24).
@@ -4435,6 +4452,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "  function int C::D::m(); return q + r; endfunction endclass\n",
                 "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
             ),
+            &[],
             &[],
         ),
         // A class is named through its package, `function int pk::G::f()`
@@ -4451,6 +4469,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic pk::G h = new; $display(h.f(1)); end endmodule\n",
             ),
             &["Extern declaration's scope is not a defined class"],
+            &["`pk::G::f` is declared in another scope than the class `G`"],
         ),
         (
             "body_named_through_its_package_with_no_prototype",
@@ -4460,6 +4479,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic pk::G h = new; end endmodule\n",
             ),
             &["Definition not found for extern prototype 'f'"],
+            &["`pk::G` declares no method `none`", "the method `f` of `G` is declared `extern`"],
         ),
         (
             "second_body_named_through_its_package",
@@ -4469,6 +4489,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic pk::G h = new; end endmodule\n",
             ),
             &["Extern declaration's scope is not a defined class"],
+            &["the method `f` of `pk::G` has its body in the class"],
         ),
         (
             "body_named_through_a_name_the_package_does_not_declare_as_a_class",
@@ -4478,6 +4499,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic pk::G h = new; end endmodule\n",
             ),
             &["Package/class for ':: reference' not found: 'Nope'"],
+            &["`pk::Nope::f` names `Nope`", "the method `f` of `G` is declared `extern`"],
         ),
         (
             "body_before_the_class_named_through_its_package",
@@ -4488,6 +4510,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic pk::G h = new; end endmodule\n",
             ),
             &["Extern declaration's scope is not a defined class"],
+            &["`pk::G::f` is declared before the class `G`"],
         ),
         (
             "a_package_alone_before_the_method",
@@ -4497,21 +4520,193 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic pk::G h = new; end endmodule\n",
             ),
             &["Extern declaration's scope is not a defined class"],
+            &["`pk::f` names `pk`, which is a package", "the method `f` of `G` is declared `extern`"],
+        ),
+        // A prototype with no body outside the class (§8.24), which each
+        // refuses at the prototype.
+        (
+            "extern_function_with_no_body",
+            concat!(
+                "class D; extern function int m(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_task_with_no_body",
+            concat!(
+                "class D; extern task m(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_constructor_with_no_body",
+            concat!(
+                "class D; extern function new(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'new'"],
+            &["the method `new` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_static_function_with_no_body",
+            concat!(
+                "class D; extern static function int m(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_virtual_function_with_no_body",
+            concat!(
+                "class D; extern virtual function int m(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_protected_function_with_no_body",
+            concat!(
+                "class D; extern protected function int m(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_local_function_with_no_body",
+            concat!(
+                "class D; extern local function int m(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_with_no_body_in_an_unused_class",
+            concat!(
+                "class D; extern function int m(); endclass\n",
+                "module top; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_with_no_body_in_a_nested_class",
+            concat!(
+                "class C; class D; extern function int m(); endclass endclass\n",
+                "module top; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_with_no_body_in_a_parameterized_class",
+            concat!(
+                "class D #(int N = 1); extern function int m(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_with_no_body_in_a_package",
+            concat!(
+                "package pk; class D; extern function int m(); endclass endpackage\n",
+                "module top; pk::D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_with_no_body_in_a_module",
+            concat!(
+                "module top; class D; extern function int m(); endclass\n",
+                "D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_with_no_body_in_an_interface",
+            concat!(
+                "interface bus; class D; extern function int m(); endclass endinterface\n",
+                "module top; bus b(); endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_with_a_body_in_a_derived_class_alone",
+            concat!(
+                "class D; extern function int m(); endclass\n",
+                "class E extends D; function int m(); return 1; endfunction endclass\n",
+                "module top; E q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "two_extern_methods_with_no_body",
+            concat!(
+                "class D; extern function int m(); extern task t(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'", "Definition not found for extern prototype 't'"],
+            &["the method `m` of `D` is declared `extern`", "the method `t` of `D` is declared `extern`"],
+        ),
+        (
+            "body_for_a_method_a_derived_class_inherits",
+            concat!(
+                "class D; extern function int m(); endclass class E extends D; endclass\n",
+                "function int E::m(); return 1; endfunction\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["`E` declares no method `m`", "the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_of_an_interface_class",
+            concat!(
+                "interface class D; extern function int m(); endclass\n",
+                "module top; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["`m` is a method of interface class `D` that is not pure virtual"],
+        ),
+        (
+            "a_task_for_the_prototype_of_a_function",
+            concat!(
+                "class D; extern function int m(); endclass\n",
+                "task D::m(); endtask\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["In prototype for 'm', return data type does not match"],
+            &["the prototype of `m` in `D` is a function"],
+        ),
+        (
+            "pure_virtual_function_with_no_body",
+            concat!(
+                "virtual class D; pure virtual function int m(); endclass\n",
+                "module top; endmodule\n",
+            ),
+            &[],
+            &[],
         ),
     ];
     let work = Scratch::new("iapyx-names", "out-of-block");
     let mut failures = Vec::new();
-    for (index, &(name, program, errors)) in programs.iter().enumerate() {
+    for (index, &(name, program, errors, reported)) in programs.iter().enumerate() {
         let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
         let ours = ours(program);
         eprintln!("case {index} ({name}): {ours:?}");
-        let as_expected = match (&ours, errors.is_empty()) {
-            (Ok(diagnostics), true) => diagnostics.is_empty(),
-            (Ok(diagnostics), false) => diagnostics.len() == 1 && diagnostics[0].contains("::"),
-            (Err(_), _) => false,
-        };
-        if !as_expected {
+        if !ours_as_expected(&ours, reported) {
             failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
         }
         let verdict = verilator(&source);
@@ -4641,8 +4836,9 @@ fn check_outside_constraints(scratch: &str, programs: &[OutsideConstraint<'_>]) 
 /// 1800 §18.5.1). Each reads the names of the block in the class, whatever
 /// the enclosing scope declares, and the block declares no name in that
 /// scope. Each refuses a name nothing declares, a block for no prototype, a
-/// second block and one before the class. Where they differ is
-/// `external_constraint_disagreements_with_verilator_follow_the_standard`.
+/// second block and one before the class. Each refuses an `extern` prototype
+/// with no block, and accepts the implicit form without one. Where they
+/// differ is `external_constraint_disagreements_with_verilator_follow_the_standard`.
 #[test]
 fn external_constraints_agree_with_verilator() {
     macro_rules! class {
@@ -4835,6 +5031,141 @@ fn external_constraints_agree_with_verilator() {
                 verilator: &[NO_CLASS],
                 ours: &["`D::k` is declared before the class `D`"],
             },
+            OutsideConstraint {
+                name: "a prototype with no block",
+                program: "class D; rand int d; extern constraint k; endclass\n",
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a static prototype with no block",
+                program: "class D; rand int d; extern static constraint k; endclass\n",
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a prototype with no block in an unused class",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass\n",
+                    "module top; endmodule\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a prototype with no block in a nested class",
+                program: concat!(
+                    "class C; class D; rand int d; extern constraint k; endclass endclass\n",
+                    "module top; endmodule\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a prototype with no block in a parameterized class",
+                program: "class D #(int N = 1); rand int d; extern constraint k; endclass\n",
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a prototype with no block in a package",
+                program: concat!(
+                    "package pk; class D; rand int d; extern constraint k; endclass endpackage\n",
+                    "module top; pk::D q = new; endmodule\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a prototype with no block in a module",
+                program: concat!(
+                    "module top; class D; rand int d; extern constraint k; endclass\n",
+                    "D q = new; endmodule\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a prototype with no block in an interface",
+                program: concat!(
+                    "interface bus; class D; rand int d; extern constraint k; endclass endinterface\n",
+                    "module top; bus b(); endmodule\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a block in a derived class alone",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass\n",
+                    "class E extends D; constraint k { d > 1; } endclass\n",
+                    "module top; E q = new; endmodule\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "two prototypes with no block",
+                program: "class D; rand int d; extern constraint j; extern constraint k; endclass\n",
+                verilator: &["Definition not found for extern prototype 'j'", "Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `j` of `D` is declared `extern`", "the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a block for another name beside a prototype",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass\n",
+                    "constraint D::n { d > 3; }\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'", "extern not found that declares 'n'"],
+                ours: &["`D` declares no constraint `n`", "the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a block for a constraint a derived class inherits",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass class E extends D; endclass\n",
+                    "constraint E::k { d > 3; }\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["`E` declares no constraint `k`", "the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "an extern constraint of an interface class",
+                program: concat!(
+                    "interface class D; extern constraint k; endclass\n",
+                    "module top; endmodule\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["`k` is a constraint block of interface class `D`"],
+            },
+            accepted(
+                "the implicit prototype with no block",
+                "class D; rand int d; constraint k; endclass\n",
+            ),
+            accepted(
+                "a static implicit prototype with no block",
+                "class D; rand int d; static constraint k; endclass\n",
+            ),
+            accepted(
+                "a pure constraint nothing overrides",
+                concat!(
+                    "virtual class D; rand int d; pure constraint k; endclass\n",
+                    "module top; endmodule\n",
+                ),
+            ),
+            accepted(
+                "static on both the extern prototype and the block",
+                concat!(
+                    "class D; rand int d; extern static constraint k; endclass\n",
+                    "static constraint D::k { d > 3; }\n",
+                ),
+            ),
+            accepted(
+                "static on both the implicit prototype and the block",
+                concat!(
+                    "class D; rand int d; static constraint k; endclass\n",
+                    "static constraint D::k { d > 3; }\n",
+                ),
+            ),
         ],
     );
 }
@@ -4847,7 +5178,8 @@ fn external_constraints_agree_with_verilator() {
 /// constraint is completed, and a class is named through its package
 /// (§26.2) and through `$unit` (§3.12.1) there as anywhere, as in
 /// `function int pk::D::m()`; Verilator refuses the first at syntax and the
-/// others as unsupported.
+/// others as unsupported. §18.5.11: `static` is written on both the prototype
+/// and the block, or on neither; Verilator accepts it on one alone.
 #[test]
 fn external_constraint_disagreements_with_verilator_follow_the_standard() {
     const UNSUPPORTED: &str = "Unsupported: extern constraint definition with class-in-class";
@@ -4892,6 +5224,42 @@ fn external_constraint_disagreements_with_verilator_follow_the_standard() {
                 ),
                 verilator: &[UNSUPPORTED],
                 ours: &[],
+            },
+            OutsideConstraint {
+                name: "static on the extern prototype alone",
+                program: concat!(
+                    "class D; rand int d; extern static constraint k; endclass\n",
+                    "constraint D::k { d > 3; }\n",
+                ),
+                verilator: &[],
+                ours: &["the prototype of `k` in `D` is `static` and `D::k` is not"],
+            },
+            OutsideConstraint {
+                name: "static on the implicit prototype alone",
+                program: concat!(
+                    "class D; rand int d; static constraint k; endclass\n",
+                    "constraint D::k { d > 3; }\n",
+                ),
+                verilator: &[],
+                ours: &["the prototype of `k` in `D` is `static` and `D::k` is not"],
+            },
+            OutsideConstraint {
+                name: "static on the block of an extern prototype alone",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass\n",
+                    "static constraint D::k { d > 3; }\n",
+                ),
+                verilator: &[],
+                ours: &["`D::k` is `static` and its prototype in `D` is not"],
+            },
+            OutsideConstraint {
+                name: "static on the block of an implicit prototype alone",
+                program: concat!(
+                    "class D; rand int d; constraint k; endclass\n",
+                    "static constraint D::k { d > 3; }\n",
+                ),
+                verilator: &[],
+                ours: &["`D::k` is `static` and its prototype in `D` is not"],
             },
         ],
     );
