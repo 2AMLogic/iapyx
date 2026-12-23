@@ -1714,9 +1714,9 @@ impl<'s> Parser<'s> {
     }
 
     /// `specparam [range] name = expr {, ...} ;` (§13.2). A name that
-    /// begins `PATHPULSE$` followed by `= ( ... )` is a
-    /// `pulse_control_specparam` (A.2.4): a reject limit and an optional
-    /// error limit.
+    /// begins `PATHPULSE$` followed by `= ( ... )`, with nothing after the
+    /// parentheses, is a `pulse_control_specparam` (A.2.4): a reject limit
+    /// and an optional error limit.
     fn specparam_decl(&mut self) {
         let mark = self.start(SPECPARAM_DECL);
         self.bump();
@@ -1744,14 +1744,44 @@ impl<'s> Parser<'s> {
     }
 
     /// Whether a `pulse_control_specparam` (A.2.4) is assigned here: a
-    /// simple identifier beginning `PATHPULSE$`, then `= (`. Without the
-    /// parenthesis the name is that of an ordinary specparam, which the
-    /// grammar allows, so the value decides.
+    /// simple identifier beginning `PATHPULSE$`, then `= (`, where the
+    /// parentheses hold the limits. Without them the name is that of an
+    /// ordinary specparam, which the grammar allows, so the value decides.
     fn at_pulse_control(&self) -> bool {
         self.at(IDENT)
             && self.text().starts_with("PATHPULSE$")
             && self.nth(1) == EQ
             && self.nth(2) == LPAREN
+            && self.parentheses_hold_pulse_limits()
+    }
+
+    /// Whether the first parentheses ahead are the list of a
+    /// `pulse_control_specparam` rather than an operand of one expression,
+    /// as those of `(3 + 1) * 2` are: they hold a list, or they are the
+    /// whole of the value. Parentheses nothing closes are reported where the
+    /// list ends.
+    fn parentheses_hold_pulse_limits(&self) -> bool {
+        let mut depth = 0usize;
+        let mut ahead = self.tokens[self.raw()..]
+            .iter()
+            .map(|token| token.kind)
+            .filter(|kind| !kind.is_trivia())
+            .skip_while(|&kind| kind != LPAREN);
+        for kind in ahead.by_ref() {
+            match kind {
+                LPAREN | LBRACKET | LBRACE => depth += 1,
+                RPAREN | RBRACKET | RBRACE => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                COMMA if depth == 1 => return true,
+                SEMI | KW_endspecify | KW_endmodule => return true,
+                _ => {}
+            }
+        }
+        matches!(ahead.next(), None | Some(COMMA | SEMI | EOF))
     }
 
     /// `( reject [, error] )`: the limits of a `PATHPULSE$` specparam
@@ -2446,10 +2476,26 @@ impl<'s> Parser<'s> {
             KW_for => self.generate_for(context),
             _ if self.at_generate_block() => self.generate_block(context),
             _ if context == GenerateContext::Checker => self.checker_body_item(),
+            KW_generate => self.nested_generate_region(context),
             _ => self.item_content(),
         }
         self.leave_nest();
         self.complete(mark);
+    }
+
+    /// A generate region where a `generate_item` belongs: in a region, in a
+    /// generate block or as a branch. A region is an item of a body, and no
+    /// `generate_item` of a module or an interface derives one (A.1.4, A.4.2;
+    /// IEEE 1800 A.1.4, A.1.6, A.4.2), so it is reported at its keyword. The
+    /// grammar has no rule for the items of a program, where both references
+    /// refuse one in a region. It is read whole all the same, so what follows
+    /// is reported as if it stood in a body.
+    fn nested_generate_region(&mut self, context: GenerateContext) {
+        self.error(
+            "a generate region may not stand inside another generate region or a generate block",
+        );
+        self.reset_suppress();
+        self.generate_region(context);
     }
 
     /// `if (expr) generate_item [else generate_item]` (§12.4.3).
@@ -2616,14 +2662,9 @@ impl<'s> Parser<'s> {
     fn pulse_declaration(&mut self) {
         let mark = self.start(PULSE_DECL);
         self.bump();
-        loop {
-            self.name();
-            if self.at(LBRACKET) {
-                self.select();
-            }
-            if !self.eat(COMMA) {
-                break;
-            }
+        self.path_terminal();
+        while self.eat(COMMA) {
+            self.path_terminal();
         }
         self.expect(SEMI);
         self.complete(mark);

@@ -729,9 +729,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   is nested inside a module or interface.
   A specparam a specify block declares is one of the instance too, with
   those of the body, and a specify block that declares nothing else is read
-  whole (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5). In a specify block, a
-  pulse style declaration is reported where it stands, and a
-  `PATHPULSE$` specparam, whose pulse limits nothing reads, with it. A
+  whole (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5). A `PATHPULSE$`
+  specparam is no constant of the module and declares no name in its scope:
+  its limits belong to the module paths, as *Pulse control* below gives. A
   specify block inside a generate block, in an interface and in a
   program is an error of the design at its keyword, reported once with
   its definition, as a specparam is in each (IEEE 1364-2005 A.1.4; IEEE
@@ -775,6 +775,52 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `-gspecify` and Verilator 5.054 ignores a specify block, and
   [where the references disagree](elaboration-coverage.md#where-the-references-disagree)
   records what Icarus Verilog reads otherwise.
+- **Pulse control.** A `PATHPULSE$` specparam gives the reject and the
+  error limit of the module paths of its module, and a pulse style or a
+  showcancelled declaration says how the outputs it names show a pulse (IEEE
+  1364-2005 §14.6; IEEE 1800 §30.7). `ModulePath::pulse_limits` holds the
+  limits a path takes, `None` when no specparam gives it any and each is the
+  delay, and `Design::pulse_styles_of` lists the declarations of an instance
+  in the order they are written; `Design::pulse_limits_text` and
+  `Design::pulse_style_text` write them back. The design holds what they say
+  and filters nothing: which pulse is rejected, which is an `x` and from
+  when is the kernel's.
+  `PATHPULSE$a$y` names the path declarations whose first input terminal is
+  `a` and whose first output terminal is `y`, and gives its limits to all
+  their paths; `PATHPULSE$` alone gives its limits to every path no other
+  specparam names (§30.7.1). Both may stand in the body of the module or in a
+  specify block, before the paths or after them, so the limits are given
+  once the items of the module are read. The limits are written `(2, 9)`,
+  or as one value, `(3)` or `3`, which is both. A specparam that names other
+  terminals than the first of a declaration is ignored, as the standard has
+  it, and elaboration warns of it; a terminal of a path with a select is none
+  a specparam can name. The two names are an input and an output end of a
+  path by the rules above, whether or not a path connects them. As the name
+  of a port may hold a `$`, `PATHPULSE$a$b$c` is read at each `$` that leaves
+  such an end on both sides, and is an error when two of the readings name
+  paths. A `PATHPULSE$` name is declared once in its module, among the
+  objects, instances, blocks, tasks, functions and genvars whose namespace it
+  shares (§3.13): the later of two declarations is the error, and a limit
+  declared first keeps its paths. A limit is a constant expression, possibly a
+  `min:typ:max` (A.2.4), and the error limit is at least as large as the
+  reject limit at each corner (§30.7). A parameter, a localparam or a
+  specparam a limit names is read at the corner too, from its default or from
+  the override that gives it its value. The standard has
+  no rule for a negative limit, which is held as it is written, as is one
+  with an `x` or a `z`.
+  The outputs of a pulse style or a showcancelled declaration are those a
+  path can have, with their selects, and the declaration comes before every
+  path declaration that names one of their bits as an output (§30.7.4.1,
+  §30.7.4.2). The standard does not say what two declarations that
+  contradict each other for one output mean, and the instance holds both.
+  Anything else is an error, and a declaration that is reported gives nothing
+  to an instance: a name declared twice under the code `duplicate`, a terminal
+  or an output nothing declares under `undeclared`, and what breaks a rule
+  of clause 30 under `path`. The range of a specparam declaration
+  that gives pulse limits is reported as not elaborated yet. Neither
+  reference applies a limit or a style, so
+  [the standard decides](elaboration-coverage.md#where-the-references-disagree)
+  what is an error.
 - **Timing checks.** A system timing check of a specify block is one of
   each instance of its module (IEEE 1364-2005 clause 15; IEEE 1800
   clause 31), which `Design::timing_checks_of` lists in the order they are
@@ -1021,7 +1067,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `genvar_initialization`, `genvar_iteration`): a second assignment is a
   syntax error at its comma, which both references make too. A case
   generate construct takes `case` alone, and `casez` or `casex` there is a
-  syntax error at the keyword, which both references make too. In a generate
+  syntax error at the keyword, which both references make too. A generate
+  region is an item of a body: one inside another region or inside a
+  generate block is a syntax error at its `generate` (A.1.4, A.4.2), and its
+  items are read where it stands. The references part on some of these
+  shapes, and a checker may nest regions (A.1.8). In a generate
   case, a real selector or item makes every numeric comparison real. Item
   values are evaluated in source order until the first match. An integral
   operand converts by its own signedness with each X or Z bit read as zero,

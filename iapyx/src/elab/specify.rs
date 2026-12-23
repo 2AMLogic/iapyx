@@ -11,16 +11,17 @@
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
-use iapyx_value::Bit;
 
 use crate::typing::scope::DelayCorner;
 
 use super::decl::ConstantSite;
 use super::plan::Value;
+use super::pulse::PulseControl;
+use super::select::SelectSite;
 use super::{Ctx, Elaborator};
 use crate::design::{
-    Code, DataSource, Diagnostic, Dim, Direction, Edge, Element, Expr, ExprId, ExprKind, Loc,
-    ModulePath, ObjKind, ObjectId, PathCondition, PathConnection, Polarity, Select,
+    Code, DataSource, Diagnostic, Direction, Edge, Expr, ExprId, ExprKind, Loc, ModulePath,
+    ObjKind, ObjectId, PathCondition, PathConnection, Polarity,
 };
 
 /// What a signal a specify block names is: an end of a module path, or a
@@ -33,6 +34,8 @@ pub(super) enum End {
     Event,
     /// The delayed reference or the delayed data signal of a timing check.
     Delayed,
+    /// An output a pulse style or a showcancelled declaration names.
+    Styled,
 }
 
 impl End {
@@ -54,13 +57,17 @@ impl End {
             End::Delayed => {
                 "a delayed signal of a timing check is a net or a variable (IEEE 1800 §31.9.1)"
             }
+            End::Styled => {
+                "an output of a pulse style or a showcancelled declaration is a net or a \
+                 variable of an output or an inout port (IEEE 1800 §30.7.4, §30.4.1)"
+            }
         }
     }
 
     /// What the types the signal can have are.
     fn shape(self) -> &'static str {
         match self {
-            End::Source | End::Destination => {
+            End::Source | End::Destination | End::Styled => {
                 "a module path connects scalars and vectors (IEEE 1800 §30.4)"
             }
             End::Event | End::Delayed => {
@@ -72,7 +79,7 @@ impl End {
     /// The signal, in a diagnostic of its select.
     fn terminal(self) -> &'static str {
         match self {
-            End::Source | End::Destination => "terminal",
+            End::Source | End::Destination | End::Styled => "terminal",
             End::Event | End::Delayed => "signal",
         }
     }
@@ -81,6 +88,7 @@ impl End {
     fn owner(self) -> &'static str {
         match self {
             End::Source | End::Destination => "a module path",
+            End::Styled => "a pulse style or a showcancelled declaration",
             End::Event | End::Delayed => "a timing check",
         }
     }
@@ -88,8 +96,17 @@ impl End {
     /// Where the index and the bounds of its select are read.
     fn site(self) -> ConstantSite {
         match self {
-            End::Source | End::Destination => ConstantSite::PathTerminal,
+            End::Source | End::Destination | End::Styled => ConstantSite::PathTerminal,
             End::Event | End::Delayed => ConstantSite::CheckTerminal,
+        }
+    }
+
+    /// Its select, as the check of a constant select words it.
+    fn select(self) -> SelectSite {
+        SelectSite {
+            site: self.site(),
+            terminal: self.terminal(),
+            owner: self.owner(),
         }
     }
 
@@ -108,7 +125,7 @@ impl End {
             (_, None, _) => Some("no port of the module"),
             (_, Some(Direction::Ref), _) => Some("a ref port"),
             (_, Some(Direction::Output), End::Source) => Some("an output port"),
-            (_, Some(Direction::Input), End::Destination) => Some("an input port"),
+            (_, Some(Direction::Input), End::Destination | End::Styled) => Some("an input port"),
             (ObjKind::Var, Some(_), End::Source) => Some("a variable"),
             _ => None,
         }
@@ -123,8 +140,8 @@ pub(super) struct Written<'a> {
     pub(super) loc: Loc,
 }
 
-/// A constant expression of a specify block: a delay of a path, or a limit,
-/// a threshold, an offset or a flag of a timing check.
+/// A constant expression of a specify block: a delay or a pulse limit of a
+/// path, or a limit, a threshold, an offset or a flag of a timing check.
 #[derive(Clone, Copy)]
 pub(super) struct SpecifyConstant<'a> {
     /// What it is, with its article.
@@ -144,13 +161,17 @@ pub(super) struct Bits {
 }
 
 impl Bits {
+    pub(super) fn object(self) -> ObjectId {
+        self.object
+    }
+
     /// The places of the bits, as signed numbers that take a difference.
     fn span(self) -> (i128, i128) {
         let low = i128::from(self.low);
         (low, low + i128::from(self.width) - 1)
     }
 
-    fn overlaps(self, other: Bits) -> bool {
+    pub(super) fn overlaps(self, other: Bits) -> bool {
         let (low, high) = self.span();
         let (other_low, other_high) = other.span();
         self.object == other.object && low <= other_high && other_low <= high
@@ -166,11 +187,13 @@ enum Standing {
     Unconditional,
 }
 
-/// Earlier declarations of this instance, grouped by kind for the overlap check.
+/// Earlier declarations of this instance, grouped by kind for the overlap
+/// check, and what its pulse control reads of them.
 #[derive(Default)]
 pub(super) struct PathDeclarations {
     ifnone: Vec<PathEnds>,
     unconditional: Vec<PathEnds>,
+    pub(super) pulses: PulseControl,
 }
 
 /// The source and destination bits of one declaration.
@@ -286,7 +309,10 @@ impl Elaborator<'_> {
         // A declaration without a description, with one the parser could
         // not close or without the `=` before its delays is the parser's
         // to report, and what follows the error is not read as a path.
-        let Some(desc) = decl.path() else { return };
+        let Some(desc) = decl.path() else {
+            declarations.pulses.unread_path();
+            return;
+        };
         let closed = desc
             .syntax()
             .last_token()
@@ -296,6 +322,7 @@ impl Elaborator<'_> {
             .children_with_tokens()
             .any(|element| element.kind() == EQ);
         if !closed || !assigned {
+            declarations.pulses.unread_path();
             return;
         }
         let desc_loc = self.loc(desc.syntax());
@@ -339,8 +366,28 @@ impl Elaborator<'_> {
         let (sources, source_bits) = self.path_terminals(ctx, &written_sources, End::Source);
         let (destinations, destination_bits) =
             self.path_terminals(ctx, &written_destinations, End::Destination);
-        whole &= sources.len() == written_sources.len()
+        let all_read = sources.len() == written_sources.len()
             && destinations.len() == written_destinations.len();
+        whole &= all_read;
+        // A `PATHPULSE$` specparam names whole ports (IEEE 1800 §30.7.1).
+        let mut first_ends = None;
+        if let (true, Some(source), Some(destination)) =
+            (all_read, source_bits.first(), destination_bits.first())
+        {
+            let selects = |terminals: &[ast::PathTerminal]| {
+                terminals
+                    .first()
+                    .is_some_and(|terminal| terminal.select().is_some())
+            };
+            if !selects(&written_sources) && !selects(&written_destinations) {
+                first_ends = Some((source.object, destination.object));
+            }
+        } else {
+            declarations.pulses.unread_path();
+        }
+        declarations
+            .pulses
+            .path_ends(first_ends, &destination_bits, self.word_loc(item.syntax()));
 
         if connection == PathConnection::Parallel {
             if written_sources.len() > 1 || written_destinations.len() > 1 {
@@ -486,7 +533,7 @@ impl Elaborator<'_> {
                 return;
             }
         }
-        self.builder.add_path(ModulePath {
+        let path = self.builder.add_path(ModulePath {
             instance: ctx.instance,
             scope: ctx.scope,
             condition,
@@ -497,8 +544,10 @@ impl Elaborator<'_> {
             destinations: destinations.into_boxed_slice(),
             data_source,
             delays: delays.into_boxed_slice(),
+            pulse_limits: None,
             loc,
         });
+        declarations.pulses.path(first_ends, path);
     }
 
     /// The terminals of one end of a path, each with the bits it names.
@@ -519,7 +568,7 @@ impl Elaborator<'_> {
     /// A.7.3): a reference to the port of the instance it names, or a
     /// select of it whose index or bounds are constants of the instance,
     /// with the bits it names. `None` when the terminal is reported.
-    fn path_terminal(
+    pub(super) fn path_terminal(
         &mut self,
         ctx: Ctx,
         terminal: &ast::PathTerminal,
@@ -549,34 +598,18 @@ impl Elaborator<'_> {
             loc,
         } = *written;
         let object = self.resolve(ctx, name, name_loc)?;
+        let width = match self.signal_width(object, name, end) {
+            Ok(width) => width,
+            Err(fault) => {
+                if let Some(message) = fault {
+                    self.error(end.code(), name_loc, message);
+                }
+                return None;
+            }
+        };
         let found = self.design().object(object);
         let ty = self.design().r#type(found.ty).clone();
         let is_net = matches!(found.kind, ObjKind::Net(_));
-        if let Some(wrong) = end.refuses(&found.kind, found.port) {
-            self.error(
-                end.code(),
-                name_loc,
-                format!("{}: `{name}` is {wrong}", end.rule()),
-            );
-            return None;
-        }
-        // A type that was not read was reported where it is declared.
-        if ty.is_error() {
-            return None;
-        }
-        let Some(width) = ty.width().filter(|_| ty.unpacked.is_empty()) else {
-            let what = if ty.unpacked.is_empty() {
-                format!("of type `{}`", ty.element.name())
-            } else {
-                "an unpacked array".to_owned()
-            };
-            self.error(
-                end.code(),
-                name_loc,
-                format!("{}: `{name}` is {what}", end.shape()),
-            );
-            return None;
-        };
         let reference = self.builder.add_expr(Expr {
             kind: ExprKind::Ref(object),
             loc: name_loc,
@@ -594,19 +627,7 @@ impl Elaborator<'_> {
             self.refuse_vectored_select(name, select_loc);
             return None;
         }
-        // The select reads the range the declaration gives the object: its
-        // first packed range, or the bits of an atom type.
-        let range = ty
-            .packed
-            .first()
-            .copied()
-            .or_else(|| match ty.element.bits() {
-                Some(bits) if !matches!(ty.element, Element::Logic | Element::Bit) => {
-                    Some(Dim::new(i64::from(bits) - 1, 0))
-                }
-                _ => None,
-            });
-        let Some(range) = range else {
+        let Some(range) = ty.select_range() else {
             self.error(
                 end.code(),
                 select_loc,
@@ -619,17 +640,11 @@ impl Elaborator<'_> {
             );
             return None;
         };
-        let (kind, first, last) = self.signal_select(ctx, name, select, range, end)?;
+        let (kind, first, last) = self.constant_select(ctx, name, select, range, end.select())?;
         // The bits of one index of the range: more than one where the
         // object has a second packed dimension.
         let unit = u64::try_from(u128::from(width) / range.size()).ok()?;
-        let place = |index: i64| -> u64 {
-            if range.is_ascending() {
-                range.right.abs_diff(index)
-            } else {
-                index.abs_diff(range.right)
-            }
-        };
+        let place = |index: i64| range.right.abs_diff(index);
         let indices = first.abs_diff(last).checked_add(1)?;
         let bits = Bits {
             object,
@@ -646,133 +661,33 @@ impl Elaborator<'_> {
         Some((expr, bits))
     }
 
-    /// The select of a terminal of a module path or of the signal of a
-    /// timing check (IEEE 1800 A.7.3 `constant_range_expression`): a bit select, a part select or an
-    /// indexed part select whose operands are known integers. A part
-    /// select runs as the range of the declaration does and an indexed one
-    /// has a positive width (§11.5.1). The select names bits the
-    /// declaration gives the object: one outside its range names no net
-    /// connected to a port, which an end of a path is (§30.4.1), so it is
-    /// an error here, where an expression would read `x` for it. With the
-    /// select, the first and the last index it names. `None` when it is
-    /// reported.
-    fn signal_select(
-        &mut self,
-        ctx: Ctx,
+    /// The bits of an object that can be the signal, or what the object is
+    /// instead, as a diagnostic says it: `None` for a type that was not read,
+    /// which is reported where it is declared.
+    pub(super) fn signal_width(
+        &self,
+        object: ObjectId,
         name: &str,
-        select: &SyntaxNode,
-        range: Dim,
         end: End,
-    ) -> Option<(Select, i64, i64)> {
-        let (site, code) = (end.site(), end.code());
-        let (terminal, owner) = (end.terminal(), end.owner());
-        let index_of = format!("the index of a select in a {terminal} of {owner}");
-        let index_of = index_of.as_str();
-        let select_loc = self.loc(select);
-        let indexed = select
-            .children_with_tokens()
-            .find(|part| matches!(part.kind(), PLUS_COLON | DASH_COLON))
-            .map(|part| part.kind());
-        let bounds: Vec<SyntaxNode> = ast::exprs(select).collect();
-        let out_of_range = |text: String| {
-            format!(
-                "the {terminal} `{name}{text}` of {owner} is out of range: `{name}` is \
-                 declared `{}:{}`",
-                range.left, range.right
-            )
-        };
-        match (bounds.as_slice(), indexed) {
-            ([index], None) => {
-                let value = self.bound_as(ctx, index, site, index_of)?;
-                if !range.range().contains(&value) {
-                    self.error(code, select_loc, out_of_range(format!("[{value}]")));
-                    return None;
-                }
-                let index = self.port_bound_expr(value, index);
-                Some((Select::Bit(index), value, value))
-            }
-            ([first, last], None) => {
-                let (left, right) = (
-                    self.bound_as(ctx, first, site, index_of)?,
-                    self.bound_as(ctx, last, site, index_of)?,
-                );
-                if !range.range().contains(&left) || !range.range().contains(&right) {
-                    self.error(code, select_loc, out_of_range(format!("[{left}:{right}]")));
-                    return None;
-                }
-                // A part select of one bit, `[1:1]`, runs as either range does.
-                if left != right && range.is_ascending() != (left < right) {
-                    self.error(
-                        code,
-                        select_loc,
-                        format!(
-                            "the {terminal} `{name}[{left}:{right}]` of {owner} is \
-                             reversed: `{name}` is declared `{}:{}` (IEEE 1800 §11.5.1)",
-                            range.left, range.right
-                        ),
-                    );
-                    return None;
-                }
-                let select = Select::Part {
-                    left: self.port_bound_expr(left, first),
-                    right: self.port_bound_expr(right, last),
-                };
-                Some((select, left, right))
-            }
-            ([base, width], Some(operator)) => {
-                let (start, count) = (
-                    self.bound_as(ctx, base, site, index_of)?,
-                    self.bound_as(
-                        ctx,
-                        width,
-                        site,
-                        &format!("the width of a select in a {terminal} of {owner}"),
-                    )?,
-                );
-                let up = operator == PLUS_COLON;
-                let symbol = if up { "+:" } else { "-:" };
-                if count < 1 {
-                    self.error(
-                        code,
-                        self.loc(width),
-                        format!(
-                            "the width of the indexed part select `{name}[{start}{symbol}{count}]` \
-                             must be positive (IEEE 1800 §11.5.1)"
-                        ),
-                    );
-                    return None;
-                }
-                // `[b+:w]` names `b` to `b+w-1` and `[b-:w]` names `b-w+1`
-                // to `b`, whichever way the range runs (IEEE 1800 §11.5.1).
-                let other = if up {
-                    start.checked_add(count - 1)
-                } else {
-                    start.checked_sub(count - 1)
-                };
-                let Some(other) = other.filter(|other| {
-                    range.range().contains(&start) && range.range().contains(other)
-                }) else {
-                    self.error(
-                        code,
-                        select_loc,
-                        out_of_range(format!("[{start}{symbol}{count}]")),
-                    );
-                    return None;
-                };
-                let (base, width) = (
-                    self.port_bound_expr(start, base),
-                    self.port_bound_expr(count, width),
-                );
-                let select = if up {
-                    Select::Up { base, width }
-                } else {
-                    Select::Down { base, width }
-                };
-                Some((select, start, other))
-            }
-            // A select without an operand is the parser's to report.
-            _ => None,
+    ) -> Result<u64, Option<String>> {
+        let found = self.design().object(object);
+        let ty = self.design().r#type(found.ty);
+        if let Some(wrong) = end.refuses(&found.kind, found.port) {
+            return Err(Some(format!("{}: `{name}` is {wrong}", end.rule())));
         }
+        if ty.is_error() {
+            return Err(None);
+        }
+        ty.width()
+            .filter(|_| ty.unpacked.is_empty())
+            .ok_or_else(|| {
+                let what = if ty.unpacked.is_empty() {
+                    format!("of type `{}`", ty.element.name())
+                } else {
+                    "an unpacked array".to_owned()
+                };
+                Some(format!("{}: `{name}` is {what}", end.shape()))
+            })
     }
 
     /// A delay of a module path, possibly a `min:typ:max` (IEEE 1800
@@ -790,14 +705,14 @@ impl Elaborator<'_> {
 
     /// A constant expression of a specify block, possibly a `min:typ:max`:
     /// one of the instance, which may read its parameters and its
-    /// specparams, lowered as it is written, and whether it is negative
-    /// under one selection of the three values. `None` when it is reported.
+    /// specparams, lowered as it is written, and its value under each
+    /// selection of the three. `None` when it is reported.
     pub(super) fn specify_constant(
         &mut self,
         ctx: Ctx,
         written: &SyntaxNode,
         constant: SpecifyConstant<'_>,
-    ) -> Option<(ExprId, bool)> {
+    ) -> Option<(ExprId, [Value; 3])> {
         let SpecifyConstant { what, clause, site } = constant;
         let loc = self.loc(written);
         // A constant the parser found no expression for is the parser's to
@@ -805,21 +720,14 @@ impl Elaborator<'_> {
         if written.kind() == EXPR && written.children_with_tokens().next().is_none() {
             return None;
         }
-        let mut negative = false;
+        let mut values = [Value::Error, Value::Error, Value::Error];
         // Evaluate the whole expression under each selection: a nested triple
         // can decide which branch of a conditional reads a value.
-        for corner in [DelayCorner::Min, DelayCorner::Typ, DelayCorner::Max] {
+        let corners = [DelayCorner::Min, DelayCorner::Typ, DelayCorner::Max];
+        for (corner, slot) in corners.into_iter().zip(&mut values) {
             let errors = self.error_attempts;
             match self.declaration_constant(ctx, written, site(corner)) {
-                Value::Int(bits, sign) => {
-                    // One with an `x` or a `z` has no sign to go by.
-                    negative |= sign.is_signed()
-                        && bits.width() > 0
-                        && bits.is_two_state()
-                        && bits.bit(bits.width() - 1) == Bit::One;
-                }
-                Value::Real(value) => negative |= value < 0.0,
-                Value::Str(_) => {}
+                value @ (Value::Int(..) | Value::Real(_) | Value::Str(_)) => *slot = value,
                 Value::Error => {
                     // The evaluator reports what it could not read; a failing
                     // parameter is reported at its declaration alone.
@@ -843,7 +751,7 @@ impl Elaborator<'_> {
             }
         }
         let lowered = self.lower_expr(ctx, written);
-        self.is_read(lowered).then_some((lowered, negative))
+        self.is_read(lowered).then_some((lowered, values))
     }
 
     /// Whether lowering read the whole of an expression: no part of it is

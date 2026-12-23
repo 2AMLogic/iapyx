@@ -38,13 +38,15 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::typing::scope::identifier_key;
+use iapyx_value::Vec4;
 
 pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
 pub use expr::{BinaryOp, Callee, Const, Expr, ExprKind, Select, UnaryOp};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
 pub use specify::{
-    DataSource, EdgeTransition, ModulePath, PathCondition, PathConnection, Polarity, TimingCheck,
-    TimingCheckArgument, TimingCheckEdge, TimingCheckEvent, TimingCheckKind,
+    DataSource, EdgeTransition, ModulePath, PathCondition, PathConnection, Polarity, PulseLimits,
+    PulseStyle, PulseStyleDeclaration, TimingCheck, TimingCheckArgument, TimingCheckEdge,
+    TimingCheckEvent, TimingCheckKind,
 };
 pub use stmt::{
     CaseArm, CaseKind, Delay, Edge, EventControl, Join, LoopVariable, ProcdAssignKind, Qualifier,
@@ -117,6 +119,10 @@ index_type!(
 index_type!(
     /// A module path of a specify block.
     PathId
+);
+index_type!(
+    /// A pulse style or a showcancelled declaration of a specify block.
+    PulseStyleId
 );
 index_type!(
     /// A system timing check of a specify block.
@@ -396,6 +402,10 @@ pub struct Instance {
     /// the order they are written (IEEE 1364-2005 clause 14; IEEE 1800
     /// clause 30).
     pub paths: Vec<PathId>,
+    /// The pulse style and showcancelled declarations of the specify blocks
+    /// of the instance, in the order they are written (IEEE 1364-2005
+    /// §14.6.4; IEEE 1800 §30.7.4).
+    pub pulse_styles: Vec<PulseStyleId>,
     /// The system timing checks the specify blocks of the instance hold, in
     /// the order they are written (IEEE 1364-2005 clause 15; IEEE 1800
     /// clause 31).
@@ -567,6 +577,7 @@ pub struct Design {
     processes: Vec<Process>,
     subroutines: Vec<Subroutine>,
     paths: Vec<ModulePath>,
+    pulse_styles: Vec<PulseStyleDeclaration>,
     timing_checks: Vec<TimingCheck>,
     roots: Vec<InstanceId>,
     /// Where the constructs elaboration could not read were, so a tool
@@ -604,6 +615,7 @@ impl Builder {
                 processes: Vec::new(),
                 subroutines: Vec::new(),
                 paths: Vec::new(),
+                pulse_styles: Vec::new(),
                 timing_checks: Vec::new(),
                 roots: Vec::new(),
                 unread: Vec::new(),
@@ -720,6 +732,22 @@ impl Builder {
         let id = PathId::from(self.design.paths.len() as u32);
         self.design.instances[path.instance.index()].paths.push(id);
         self.design.paths.push(path);
+        id
+    }
+
+    /// Gives a module path the limits of the `PATHPULSE$` specparam it takes.
+    pub fn set_pulse_limits(&mut self, path: PathId, limits: PulseLimits) {
+        self.design.paths[path.index()].pulse_limits = Some(limits);
+    }
+
+    /// Gives an instance a pulse style or a showcancelled declaration of one
+    /// of its specify blocks.
+    pub fn add_pulse_style(&mut self, declaration: PulseStyleDeclaration) -> PulseStyleId {
+        let id = PulseStyleId::from(self.design.pulse_styles.len() as u32);
+        self.design.instances[declaration.instance.index()]
+            .pulse_styles
+            .push(id);
+        self.design.pulse_styles.push(declaration);
         id
     }
 
@@ -957,6 +985,16 @@ impl Design {
     /// order they are written.
     pub fn paths_of(&self, instance: InstanceId) -> impl Iterator<Item = PathId> + '_ {
         self.instance(instance).paths.iter().copied()
+    }
+
+    pub fn pulse_style(&self, id: PulseStyleId) -> &PulseStyleDeclaration {
+        &self.pulse_styles[id.index()]
+    }
+
+    /// The pulse style and showcancelled declarations of the specify blocks
+    /// of an instance, in the order they are written.
+    pub fn pulse_styles_of(&self, instance: InstanceId) -> impl Iterator<Item = PulseStyleId> + '_ {
+        self.instance(instance).pulse_styles.iter().copied()
     }
 
     /// The system timing checks of the design, in the order they were
@@ -1250,6 +1288,30 @@ impl Design {
         out
     }
 
+    /// The pulse limits of a module path as a `PATHPULSE$` specparam gives
+    /// them, `(2, 9)`, or `(3)` for one limit that is both. `None` when no
+    /// specparam gives the path any.
+    pub fn pulse_limits_text(&self, id: PathId) -> Option<String> {
+        let limits = self.path(id).pulse_limits?;
+        let mut written = vec![limits.reject];
+        if limits.error != limits.reject {
+            written.push(limits.error);
+        }
+        let mut out = String::from("(");
+        self.write_list(&mut out, &written, 0);
+        out.push(')');
+        Some(out)
+    }
+
+    /// The pulse style or showcancelled declaration as Verilog writes it,
+    /// without its `;`: `pulsestyle_ondetect q, bus[3:0]`.
+    pub fn pulse_style_text(&self, id: PulseStyleId) -> String {
+        let declaration = self.pulse_style(id);
+        let mut out = format!("{} ", declaration.style.keyword());
+        self.write_list(&mut out, &declaration.outputs, 1);
+        out
+    }
+
     /// The system timing check as Verilog writes it, without its `;`:
     /// `$setup(d, posedge clk &&& en, 1, notifier)`. A null argument before
     /// one that is given is written as nothing between its commas, and the
@@ -1476,9 +1538,14 @@ impl Design {
                 Callee::System(name) => {
                     out.push('$');
                     out.push_str(name);
-                    out.push('(');
-                    self.write_list(out, args, 1);
-                    out.push(')');
+                    // Verilog-2005 has no empty list of arguments for a system
+                    // function (IEEE 1364-2005 A.8.2), and IEEE 1800 lets the
+                    // parentheses be left out.
+                    if !args.is_empty() {
+                        out.push('(');
+                        self.write_list(out, args, 1);
+                        out.push(')');
+                    }
                 }
                 Callee::Function(id) => {
                     Self::write_identifier(out, &self.subroutine(*id).name);
@@ -1509,6 +1576,13 @@ impl Design {
         }
     }
 
+    /// Whether an integer literal is written as a plain decimal, `5`: it has
+    /// the width and the sign of an unsized literal and holds no more than an
+    /// `int`.
+    fn is_plain_decimal(value: &Vec4, signed: bool) -> bool {
+        value.width() == 32 && signed && value.to_u64().is_some_and(|bits| bits <= i32::MAX as u64)
+    }
+
     fn write_const(&self, out: &mut String, value: &Const) {
         match value {
             Const::Int { value, signed } => {
@@ -1519,7 +1593,7 @@ impl Design {
                     Some(bits) => {
                         // A sized decimal carries the unsigned magnitude of its
                         // bit pattern; signedness is encoded by 's in the base.
-                        if width != 32 || !signed || bits > i32::MAX as u64 {
+                        if !Self::is_plain_decimal(value, *signed) {
                             out.push_str(&width.to_string());
                             out.push('\'');
                             if *signed {
@@ -1826,9 +1900,35 @@ impl Design {
         }
     }
 
+    /// Whether a delay of one value is written as `expr_text` gives it, with
+    /// no parentheses around it: `delay_value` is a name, a number or a
+    /// `min:typ:max`, which takes its own from `expr_text` (IEEE 1364-2005
+    /// A.2.2.3; IEEE 1800 A.2.2.3 adds the time literal). Any other
+    /// expression delays only in parentheses.
+    fn is_delay_value(&self, id: ExprId) -> bool {
+        match &self.expr(id).kind {
+            ExprKind::Ref(_) | ExprKind::MinTypMax { .. } => true,
+            ExprKind::Const(constant) => match constant {
+                Const::Int { value, signed } => Self::is_plain_decimal(value, *signed),
+                Const::Real(number) | Const::Time { value: number, .. } => {
+                    number.is_sign_positive()
+                }
+                Const::Fill(_) | Const::Str(_) | Const::Type(_) | Const::Array(_) => false,
+            },
+            ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Conditional { .. }
+            | ExprKind::Concat(_)
+            | ExprKind::Replicate { .. }
+            | ExprKind::Select { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::Unsupported => false,
+        }
+    }
+
     fn write_delay(&self, out: &mut String, delay: &Delay) {
         out.push('#');
-        if delay.values.len() == 1 {
+        if delay.values.len() == 1 && self.is_delay_value(delay.values[0]) {
             out.push_str(&self.expr_text(delay.values[0]));
         } else {
             out.push('(');

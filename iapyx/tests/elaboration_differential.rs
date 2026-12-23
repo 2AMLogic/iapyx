@@ -102,6 +102,11 @@
 //! elaboration follows the standard and Verilator in both languages; an
 //! instance before the first statement of a body, which both read, stays
 //! with the statement.
+//! Another pins a port the body of a task or a function declares when
+//! the header lists its ports in parentheses: Icarus Verilog 13.0 refuses
+//! it with a syntax error, Verilator 5.054 adds it to the listed ports,
+//! and elaboration follows the standard and Icarus Verilog, and reports
+//! the declaration.
 //! Another pins a select in a port of
 //! a non-ANSI header: Icarus Verilog 13.0 binds the selected bits, Verilator
 //! binds the whole object of a plain select port and refuses the alias form,
@@ -132,6 +137,11 @@
 //! `if`. What each reference does with a violated qualifier is pinned
 //! beside the qualifier elaboration holds, and both refuse the statements
 //! read as 1364-2005.
+//! Another pins a generate region inside a region or a generate block,
+//! which the grammar derives in a checker alone: both references refuse a
+//! region in a region of a module, Icarus Verilog 13.0 reads one in a block
+//! with no region around it, Verilator 5.054 reads one in a region of an
+//! interface, and each is a syntax error at the inner `generate` here.
 //! Another holds the `edge` keyword and the `iff` qualifier of an event
 //! control (IEEE 1800 §9.4.2, §9.4.2.3): both references read `edge`
 //! alike, Verilator 5.054 reads `iff` and Icarus Verilog 13.0 refuses it
@@ -147,6 +157,12 @@
 //! pinned, Icarus Verilog 13.0 refuses each `->>`, neither reads the
 //! `repeat` form, and the blocking `->` with the same controls is pinned
 //! as both references run it.
+//! Another pins the text a delay of one value prints as (IEEE 1364-2005
+//! A.2.2.3; IEEE 1800 A.2.2.3): a name, a number and a `min:typ:max` as
+//! written, and any other expression in the parentheses `delay_control`
+//! gives it. Both references read each delay of a statement and of an
+//! assignment as printed and refuse it without the parentheses; the delay
+//! of a `->>` prints the same way, which Verilator 5.054 alone reads.
 //! Another pins the `edge [ descriptor {, descriptor} ]` list before
 //! the event of a timing check argument (IEEE 1364-2005 A.7.5.3; IEEE 1800
 //! A.7.5.3): both references read the list alike, read as IEEE 1800 and as
@@ -239,6 +255,10 @@
 //! program, ignoring the block with `SPECIFYIGN`. Where Icarus Verilog
 //! reads what clause 30 forbids, or refuses what Annex A.7.4 derives,
 //! elaboration follows the standard, and each such reading is pinned.
+//! Another gives Icarus Verilog 13.0 what the design writes for a system
+//! function without arguments: read as 1364-2005 it takes `$time` in a
+//! timing check, a module path and a statement and refuses `$time()` in
+//! each, which Verilator 5.054 reads.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -3462,13 +3482,14 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
 /// of a module (IEEE 1364-2005 A.1.4; IEEE 1800 A.1.4). Icarus Verilog 13.0
 /// and Verilator 5.054 read a specparam a specify block declares, alone,
 /// with a range, reading a parameter each instance overrides and a specparam
-/// of the body, and elaboration declares it in each instance. With a path
-/// or a timing check beside it the references and elaboration read the block;
-/// with a pulse style declaration or a `PATHPULSE$` specparam beside it the
-/// references read the block, and elaboration reports each item it does not
+/// of the body, and elaboration declares it in each instance. With a path,
+/// a timing check, a pulse style declaration or a `PATHPULSE$` specparam
+/// beside it the references and elaboration read the block; a range before a
+/// `PATHPULSE$` specparam the references read and elaboration reports as not
 /// read. Both references refuse a specparam of a specify block that repeats
 /// the name of a specparam of the body or of a net, a specify block inside a generate
-/// block, and one in an interface, and elaboration refuses each. Three
+/// block, and one in an interface, and elaboration refuses each, and the
+/// generate region it stands in when that region is itself in the block. Three
 /// readings are pinned as the record has them: a specify block written
 /// directly in a generate region, which Icarus Verilog reads and elaboration
 /// reads with it, where Verilator refuses it; a specify block in a program,
@@ -3490,11 +3511,14 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
         prints: &'static str,
     }
     /// What elaboration does with a program: reads it; refuses it with an
-    /// error at each `@`, whose `line:column` the rule follows; or reads it
-    /// but for the items it names, each reported as not elaborated yet.
+    /// error at each `@`, whose `line:column` the rule follows; refuses it
+    /// with one error for each `@` and no other, a syntax error among them;
+    /// or reads it but for the items it names, each reported as not
+    /// elaborated yet.
     enum Ours {
         Read,
         Refuses(&'static str),
+        Reports(&'static [&'static str]),
         Unread(&'static [&'static str]),
     }
     const READS: Reference = Reference {
@@ -3536,22 +3560,22 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
         (
             concat!(
                 "module top;\n",
-                "  if (1) begin : g generate @specify specparam d = 2; endspecify endgenerate end\n",
+                "  if (1) begin : g @generate @specify specparam d = 2; endspecify endgenerate end\n",
                 "endmodule\n",
             ),
             Language::SystemVerilog,
-            Ours::Refuses(IN_GENERATE),
+            Ours::Reports(&[NESTED_REGION, IN_GENERATE]),
             REFUSES("specify block is not allowed in generate block."),
             REFUSES("syntax error, unexpected generate"),
         ),
         (
             concat!(
                 "module top;\n",
-                "  if (0) begin : g generate @specify specparam d = 2; endspecify endgenerate end\n",
+                "  if (0) begin : g @generate @specify specparam d = 2; endspecify endgenerate end\n",
                 "endmodule\n",
             ),
             Language::SystemVerilog,
-            Ours::Refuses(IN_GENERATE),
+            Ours::Reports(&[NESTED_REGION, IN_GENERATE]),
             REFUSES("specify block is not allowed in generate block."),
             REFUSES("syntax error, unexpected generate"),
         ),
@@ -3598,11 +3622,12 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
             concat!(
                 "module m (input a, b, output wire y);\n",
                 "  specify\n",
-                "    specparam t = 1, PATHPULSE$a$b = (1, 2);\n",
+                "    specparam t = 1, PATHPULSE$a$y = (1, 2);\n",
                 "    $setup(a, posedge b, t);\n",
                 "    $hold(posedge b, a, t);\n",
                 "    pulsestyle_onevent y;\n",
                 "    showcancelled y;\n",
+                "    (a => y) = 1;\n",
                 "  endspecify\n",
                 "  assign y = a & b;\n",
                 "endmodule\n",
@@ -3611,11 +3636,25 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
                 "endmodule\n",
             ),
             Language::SystemVerilog,
-            Ours::Unread(&[
-                "a `PATHPULSE$` specparam",
-                "a pulse style declaration",
-                "a pulse style declaration",
-            ]),
+            Ours::Read,
+            READS,
+            READS,
+        ),
+        (
+            concat!(
+                "module m (input a, output wire y);\n",
+                "  specify\n",
+                "    specparam [3:0] PATHPULSE$ = (1, 2);\n",
+                "    (a => y) = 1;\n",
+                "  endspecify\n",
+                "  assign y = a;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .y());\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Unread(&["the range of a `PATHPULSE$` specparam"]),
             READS,
             READS,
         ),
@@ -3838,6 +3877,25 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
                     "specify block case {index}: iapyx accepted the program: {lines:?}"
                 )),
             },
+            Ours::Reports(rules) => {
+                // `ours` ends at a syntax error, and elaboration reads on.
+                let file = SourceFile::new("top.sv", language.parse(&program));
+                let error = elaborate(vec![file], None).render();
+                let complete = error.lines().count() == rules.len()
+                    && at.len() == rules.len()
+                    && error
+                        .lines()
+                        .zip(at.iter().zip(*rules))
+                        .all(|(line, (at, rule))| {
+                            line.starts_with(&format!("top.sv:{at}: error: {rule}"))
+                        });
+                if !complete {
+                    failures.push(format!(
+                        "specify block case {index}: iapyx reports otherwise than {rules:?} at \
+                         {at:?}: {error}"
+                    ));
+                }
+            }
             Ours::Unread(items) => match result {
                 Err(error) => {
                     let reported = error.lines().collect::<Vec<_>>();
@@ -4406,6 +4464,271 @@ fn module_paths_are_read_as_clause_30_gives_them_beside_the_references() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The pulse control of a specify block (IEEE 1364-2005 §14.6; IEEE 1800
+/// §30.7). Icarus Verilog 13.0 reads a `PATHPULSE$` specparam under
+/// `-gspecify` in silence and warns of a pulse style as of a timing check it
+/// does not support, and Verilator 5.054 ignores the block, warning
+/// `SPECIFYIGN`. Neither gives a pulse limit to a path or applies a style, so
+/// the two are oracles for the syntax alone and clause 30.7 decides the rest.
+///
+/// The three read alike a `PATHPULSE$` specparam of one path and of every
+/// path, with one limit, with two and as a scalar, in the block or in the
+/// body of the module, before the paths or after them, and the four pulse
+/// style and showcancelled declarations. Elaboration reads the three values
+/// of a `min:typ:max` as a limit (A.2.4), as Verilator does and Icarus
+/// Verilog does not. All three read one limit that starts with parentheses,
+/// `(3 + 1) * 2`, and refuse an operator after a list of two. Verilator and
+/// elaboration refuse a `PATHPULSE$` name declared twice, by another
+/// specparam, a net or a task, which Icarus Verilog reads. Icarus Verilog
+/// and elaboration refuse a delay that reads `PATHPULSE$`, and a declaration
+/// without an output, which Verilator reads.
+///
+/// Both references read, and elaboration refuses: an error limit below the
+/// reject limit (§30.7), at one corner of a parameter too; a limit that is
+/// no constant (A.2.4); a name that gives no input and output port (§30.7.1);
+/// an output that is an input port or that nothing declares (A.7.3); and a
+/// pulse style or a showcancelled declaration after a path to its output
+/// (§30.7.4.1, §30.7.4.2). A specparam that names other than the first
+/// terminals of a path is ignored by all three (§30.7.1).
+#[test]
+fn pulse_control_is_read_as_clause_30_7_gives_it_beside_the_references() {
+    enum Ours {
+        /// The paths, each with its pulse limits, and then the pulse styles.
+        Holds(&'static [&'static str]),
+        /// An error that starts with the rule at the `@` of the program.
+        Refuses(&'static str),
+    }
+    /// Whether a reference reads a program, and what it prints.
+    type Reading = (bool, &'static str);
+    const SILENT: Reading = (true, "");
+    const UNSUPPORTED: Reading = (true, "Timing checks are not supported.");
+    const IGNORED: Reading = (true, "SPECIFYIGN");
+    const SYNTAX: Reading = (false, "Syntax error in specify block");
+    let cases: &[(&str, Ours, Reading, Reading)] = &[
+        (
+            "(a => y) = 12; (b => y) = 10; (c, b *> z) = 4;\n\
+             specparam PATHPULSE$a$y = (2, 9), PATHPULSE$c$z = (0), PATHPULSE$ = 3;",
+            Ours::Holds(&[
+                "(a => y) = (12) (2, 9)",
+                "(b => y) = (10) (3)",
+                "(c, b *> z) = (4) (0)",
+            ]),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "endspecify specparam PATHPULSE$a$y = (1, 2);\nspecify (a => y) = 5; (b => y) = 6;",
+            Ours::Holds(&["(a => y) = (5) (1, 2)", "(b => y) = (6)"]),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "specparam PATHPULSE$b$y = 1; (a, b *> y) = 5;",
+            Ours::Holds(&["(a, b *> y) = (5)"]),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "pulsestyle_ondetect y; showcancelled y, z; (a => y) = 5;\n\
+             pulsestyle_onevent z; noshowcancelled z;",
+            Ours::Holds(&[
+                "(a => y) = (5)",
+                "pulsestyle_ondetect y",
+                "showcancelled y, z",
+                "pulsestyle_onevent z",
+                "noshowcancelled z",
+            ]),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; specparam PATHPULSE$a$y = (1:2:3, 4:5:6);",
+            Ours::Holds(&["(a => y) = (5) (1:2:3, 4:5:6)"]),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 10; specparam PATHPULSE$ = (3 + 1) * 2;",
+            Ours::Holds(&["(a => y) = (10) ((3 + 1) * 2)"]),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 10; specparam PATHPULSE$ = (3, 4) @+ 7;",
+            Ours::Refuses("expected `;`, found `+`"),
+            SYNTAX,
+            (false, "syntax error, unexpected '+', expecting ',' or ';'"),
+        ),
+        (
+            "(a => y) = 5; endspecify parameter P = (1:2:9);\n\
+             specify specparam PATHPULSE$ = (P, @3);",
+            Ours::Refuses("the error limit of `PATHPULSE$` is below its reject limit"),
+            (true, "Choosing typ expression."),
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; specparam PATHPULSE$ = 1;\n\
+             endspecify wire @\\PATHPULSE$ ; specify",
+            Ours::Refuses("`PATHPULSE$` is declared twice in one scope"),
+            SILENT,
+            (false, "Duplicate declaration of signal: 'PATHPULSE$'"),
+        ),
+        (
+            "(a => y) = 5; endspecify task \\PATHPULSE$ ; begin end endtask\n\
+             specify specparam @PATHPULSE$ = 1;",
+            Ours::Refuses("`PATHPULSE$` is declared twice in one scope"),
+            SILENT,
+            (false, "Variable has same name as task: 'PATHPULSE$'"),
+        ),
+        (
+            "(a => y) = 5; specparam PATHPULSE$ = (1, 2); specparam @PATHPULSE$ = 3;",
+            Ours::Refuses("`PATHPULSE$` is declared twice in one scope"),
+            SILENT,
+            (false, "Duplicate declaration of signal: 'PATHPULSE$'"),
+        ),
+        (
+            "specparam PATHPULSE$ = 3; (a => y) = @PATHPULSE$;",
+            Ours::Refuses("`PATHPULSE$` is not a name this scope knows"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "pulsestyle_ondetect @; (a => y) = 5;",
+            Ours::Refuses("expected a name"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; specparam PATHPULSE$a$y = (4, @2);",
+            Ours::Refuses("the error limit of `PATHPULSE$a$y` is below its reject limit"),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; specparam PATHPULSE$a$y = (@b, 2);",
+            Ours::Refuses("`b` is a variable: a constant expression may only read"),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; specparam @PATHPULSE$a$nope = (1, 2);",
+            Ours::Refuses("nothing declares `nope`"),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; specparam @PATHPULSE$a$b = (1, 2);",
+            Ours::Refuses("the destination of a module path is a net or a variable of an output"),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; specparam @PATHPULSE$y = (1, 2);",
+            Ours::Refuses("`PATHPULSE$y` names no module path"),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; pulsestyle_ondetect @y; (b => y) = 6;",
+            Ours::Refuses("`pulsestyle_ondetect` names the output `y` after a module path"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; showcancelled z, @y; (b => y) = 6;",
+            Ours::Refuses("`showcancelled` names the output `y` after a module path"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "pulsestyle_onevent @a; (a => y) = 5;",
+            Ours::Refuses("an output of a pulse style or a showcancelled declaration is a net"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "noshowcancelled @nope; (a => y) = 5;",
+            Ours::Refuses("nothing declares `nope`"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "pulse-control");
+    let mut failures = Vec::new();
+    for (index, (items, mine, icarus, verilator)) in cases.iter().enumerate() {
+        let marked = format!(
+            "module top(input a, b, c, output y, z);\nspecify\n{items}\nendspecify\nendmodule\n"
+        );
+        let at = marked.find('@').map(|at| {
+            let before = &marked[..at];
+            let line = before.rfind('\n').map_or(0, |newline| newline + 1);
+            format!("{}:{}", before.matches('\n').count() + 1, at - line + 1)
+        });
+        let program = marked.replacen('@', "", 1);
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            let result = specified(&program, language, |design, top| {
+                let paths = design.paths_of(top).map(|path| {
+                    let limits = design
+                        .pulse_limits_text(path)
+                        .map_or_else(String::new, |limits| format!(" {limits}"));
+                    format!("{}{limits}", design.path_text(path))
+                });
+                let styles = design
+                    .pulse_styles_of(top)
+                    .map(|style| design.pulse_style_text(style));
+                paths.chain(styles).collect()
+            });
+            let agrees = match (mine, &result, &at) {
+                (Ours::Holds(held), Ok(found), None) => found == held,
+                (Ours::Refuses(rule), Err(error), Some(at)) => {
+                    error.contains(&format!("top.sv:{at}: error: {rule}"))
+                        && error.matches(": error: ").count() == 1
+                }
+                _ => false,
+            };
+            if !agrees {
+                failures.push(format!(
+                    "pulse control case {index}: iapyx reads the program as {language:?} \
+                     otherwise than the record has it: {result:?}\n{program}"
+                ));
+            }
+        }
+        let source = work.path().join(format!("case{index}.v"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            // What each reference does with the program, so that a moved pin
+            // which changes either reading makes the record be written again.
+            let ((reads, prints), flags): (Reading, &[&str]) = if *simulator == "iverilog" {
+                (*icarus, &["-g2005", "-gspecify", "-s", "top"])
+            } else {
+                (
+                    *verilator,
+                    &[
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ],
+                )
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let silent = !(reads && prints.is_empty()) || printed.is_empty();
+            if accepted != reads || !printed.contains(prints) || !silent {
+                failures.push(format!(
+                    "pulse control case {index}: {simulator} {version} reads the program \
+                     otherwise than docs/elaboration-coverage.md records, which expects it to {} \
+                     and to print `{prints}`; make the record again: {printed}",
+                    if reads { "read it" } else { "refuse it" },
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A system timing check of a specify block is one of its module (IEEE
 /// 1364-2005 clause 15; IEEE 1800 clause 31). Icarus Verilog 13.0 reads the
 /// syntax of each under `-gspecify` and runs none, warning `Timing checks are
@@ -4942,6 +5265,87 @@ fn timing_checks_are_read_as_clause_31_gives_them_beside_the_references() {
                      program otherwise than docs/elaboration-coverage.md records, which expects \
                      it to {} and to print `{prints}`; make the record again: {printed}",
                     if refuses { "refuse it" } else { "read it" },
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The design writes a system function without arguments by its name alone,
+/// which Verilog-2005 reads: IEEE 1364-2005 A.8.2 gives the parentheses of a
+/// `system_function_call` at least one expression. What it writes for a timing
+/// check, a module path and a statement is put back in the program each was
+/// read from. Icarus Verilog 13.0 reads that program under `-g2005` and
+/// refuses it with `$time()` in any one of the three places; Verilator 5.054,
+/// which ignores the specify block, reads all four as 1364-2005.
+#[test]
+fn a_system_function_without_arguments_is_written_as_verilog_2005_reads_it() {
+    const WRITTEN: [&str; 3] = [
+        "$setup(d &&& $time, posedge clk, 1)",
+        "if ($time) (a => y) = (1)",
+        "t = $time;",
+    ];
+    let program = |[check, path, statement]: [&str; 3]| {
+        format!(
+            "module top(input clk, d, a, output y);\n  time t;\n\
+             \x20 specify\n    {check};\n    {path};\n  endspecify\n\
+             \x20 initial {statement}\nendmodule\n"
+        )
+    };
+    let printed = specified(&program(WRITTEN), Language::Verilog2005, |design, top| {
+        let checks = design.timing_checks_of(top);
+        let paths = design.paths_of(top);
+        let statements =
+            design
+                .processes_of(top)
+                .filter_map(|process| match &design.process(process).kind {
+                    ProcessKind::Procedural { body, .. } => Some(design.stmt_text(*body)),
+                    _ => None,
+                });
+        checks
+            .map(|check| design.timing_check_text(check))
+            .chain(paths.map(|path| design.path_text(path)))
+            .chain(statements)
+            .collect()
+    })
+    .expect("the program elaborates");
+    let [check, path, statement] = &printed[..] else {
+        panic!("a timing check, a module path and a statement, found {printed:?}")
+    };
+    let printed = [check.as_str(), path.as_str(), statement.as_str()];
+    assert_eq!(printed, WRITTEN);
+
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "system-function-parentheses");
+    let mut failures = Vec::new();
+    // As the design writes them, then with `$time()` in one place at a time.
+    for index in 0..=printed.len() {
+        let mut parts = printed.map(str::to_owned);
+        let empty_list = index.checked_sub(1);
+        if let Some(place) = empty_list {
+            parts[place] = parts[place].replacen("$time", "$time()", 1);
+        }
+        let text = program([&parts[0], &parts[1], &parts[2]]);
+        let source = work.path().join(format!("case{index}.v"));
+        fs::write(&source, &text).expect("the source");
+        for (simulator, _path, version) in &references {
+            let mut flags = reference_flags(simulator, Language::Verilog2005);
+            let mut refusal = None;
+            if *simulator == "iverilog" {
+                flags.push("-gspecify");
+                refusal =
+                    empty_list.map(|_| "Empty function argument list requires SystemVerilog.");
+            }
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            if accepted != refusal.is_none() || !stderr.contains(refusal.unwrap_or_default()) {
+                failures.push(format!(
+                    "{simulator} {version} was to {}:\n{text}{stderr}",
+                    refusal.map_or_else(
+                        || "read this program".to_owned(),
+                        |message| format!("refuse this program with `{message}`")
+                    )
                 ));
             }
         }
@@ -6256,7 +6660,7 @@ fn selected_do_loops_match_their_while_comparisons() {
     assert!(
         body.starts_with("begin x = 0; c = 0; do begin x = x + 1; c = c + 1; end while (x < 3); ")
     );
-    assert!(body.ends_with("$display(\"i c=%0d x=%0d t=%0t\", c, x, $time()); end"));
+    assert!(body.ends_with("$display(\"i c=%0d x=%0d t=%0t\", c, x, $time); end"));
     let mut after = 0;
     for (r#loop, _) in do_loop_forms() {
         let at = body[after..]
@@ -7727,6 +8131,122 @@ fn a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it() {
                 ));
             }
         }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+const NESTED_REGION: &str =
+    "a generate region may not stand inside another generate region or a generate block";
+
+/// A generate region is an item of a body and not of a region or of a
+/// generate block (IEEE 1364-2005 A.1.4, A.4.2; IEEE 1800 A.1.4, A.1.6,
+/// A.4.2), and one that stands there is a syntax error at its `generate`.
+/// Both references refuse a region in a region of a module or a program, and
+/// in a block that stands in a region. They part on two shapes: Icarus
+/// Verilog 13.0 reads a region in a block or a branch with no region around
+/// it, and declares its items there, where Verilator 5.054 refuses it, and
+/// Verilator reads a region in a region of an interface, where Icarus Verilog
+/// refuses it. The grammar derives neither. It does derive a region nested in
+/// a checker (IEEE 1800 A.1.8), which the parser reads as Verilator does.
+#[test]
+fn a_nested_generate_region_is_a_syntax_error_where_the_grammar_has_none() {
+    /// What a reference prints of a program it refuses, or `None` when it
+    /// reads it.
+    type Reading = Option<&'static str>;
+    const ICARUS: Reading = Some("generate/endgenerate regions cannot nest.");
+    const VERILATOR: Reading = Some("syntax error, unexpected generate");
+    const READS: Reading = None;
+    use Language::{SystemVerilog, Verilog2005};
+    // Each program with `@` before every `generate` that is an error.
+    let cases: &[(&str, Language, Reading, Reading)] = &[
+        // A region in a region, and in a block or a branch that stands in one.
+        ("module top;\n  generate @generate wire t = 1; endgenerate endgenerate\nendmodule\n", Verilog2005, ICARUS, VERILATOR),
+        ("module top;\n  generate @generate wire t = 1; endgenerate endgenerate\nendmodule\n", SystemVerilog, ICARUS, VERILATOR),
+        ("module top;\n  generate @generate @generate wire t = 1; endgenerate endgenerate endgenerate\nendmodule\n", SystemVerilog, ICARUS, VERILATOR),
+        ("module top;\n  generate if (1) begin : g @generate wire t = 1; endgenerate end endgenerate\nendmodule\n", Verilog2005, ICARUS, VERILATOR),
+        ("module top;\n  generate if (0) @generate wire t = 1; endgenerate endgenerate\nendmodule\n", SystemVerilog, ICARUS, VERILATOR),
+        ("program p;\n  generate @generate wire t = 1; endgenerate endgenerate\nendprogram\nmodule top; endmodule\n", SystemVerilog, ICARUS, VERILATOR),
+        // A region in a block or a branch with no region around it.
+        ("module top;\n  if (1) begin : g @generate wire t = 1; endgenerate wire u; assign u = t; end\nendmodule\n", SystemVerilog, READS, VERILATOR),
+        ("module top;\n  if (0) begin : g @generate wire t = 1; endgenerate end\nendmodule\n", SystemVerilog, READS, VERILATOR),
+        ("module top;\n  if (1) @generate wire t = 1; endgenerate\nendmodule\n", SystemVerilog, READS, VERILATOR),
+        ("module top;\n  case (1) 1: begin : g @generate wire t = 1; endgenerate end endcase\nendmodule\n", SystemVerilog, READS, VERILATOR),
+        ("module top;\n  for (genvar i = 0; i < 2; i++) begin : g @generate wire t = 1; endgenerate end\nendmodule\n", SystemVerilog, READS, VERILATOR),
+        ("interface itf;\n  if (1) begin : g @generate wire t = 1; endgenerate end\nendinterface\nmodule top; endmodule\n", SystemVerilog, READS, VERILATOR),
+        ("program p;\n  if (1) begin : g @generate wire t = 1; endgenerate end\nendprogram\nmodule top; endmodule\n", SystemVerilog, READS, VERILATOR),
+        // A region in a region of an interface.
+        ("interface itf;\n  generate @generate wire t = 1; endgenerate endgenerate\nendinterface\nmodule top; endmodule\n", SystemVerilog, ICARUS, READS),
+        // What the grammar derives: a region nested in a checker, which Icarus
+        // Verilog does not read at all, and two regions side by side.
+        ("checker c;\n  generate generate logic t; endgenerate endgenerate\nendchecker\nmodule top; endmodule\n", SystemVerilog, Some("syntax error"), READS),
+        ("checker c;\n  if (1) begin : g generate logic t; endgenerate end\nendchecker\nmodule top; endmodule\n", SystemVerilog, Some("syntax error"), READS),
+        ("module top;\n  generate wire t = 1; endgenerate generate wire u = t; endgenerate\nendmodule\n", Verilog2005, READS, READS),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "nested-generate-region");
+    let mut failures = Vec::new();
+    for (index, (marked, language, icarus, verilator)) in cases.iter().enumerate() {
+        let mut program = String::new();
+        let mut expected = String::new();
+        for (piece_index, piece) in marked.split('@').enumerate() {
+            if piece_index > 0 {
+                let line = program.matches('\n').count() + 1;
+                let column =
+                    program.len() - program.rfind('\n').map_or(0, |newline| newline + 1) + 1;
+                expected.push_str(&format!("top.sv:{line}:{column}: error: {NESTED_REGION}\n"));
+            }
+            program.push_str(piece);
+        }
+        let reported = language.parse(&program).render("top.sv");
+        if reported != expected {
+            failures.push(format!(
+                "nested generate region case {index}: iapyx reports otherwise than `{expected}`: \
+                 {reported}"
+            ));
+        }
+        let source = work.path().join(format!(
+            "case{index}.{}",
+            if *language == Verilog2005 { "v" } else { "sv" }
+        ));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            // What each reference does with the program, so that a moved pin
+            // which changes either reading makes the record be written again.
+            let expected = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            let flags = reference_flags(simulator, *language);
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            if accepted == expected.is_some() || !printed.contains(expected.unwrap_or("")) {
+                failures.push(format!(
+                    "nested generate region case {index}: {simulator} {version} reads the program \
+                     otherwise than docs/elaboration-coverage.md records, which expects `{}`; \
+                     make the record again: {printed}",
+                    expected.unwrap_or("the program to be read")
+                ));
+            }
+        }
+    }
+    // Icarus Verilog declares the items of a region it reads in the block.
+    let source = work.path().join("declared.sv");
+    fs::write(
+        &source,
+        "module top;\n  if (1) begin : g generate wire t = 1; endgenerate initial #1 $display(\"%m %b\", t); end\nendmodule\n",
+    )
+    .expect("the source");
+    for (simulator, _path, version) in &references {
+        if *simulator != "iverilog" {
+            continue;
+        }
+        assert_eq!(
+            run_iverilog(&source, work.path(), cases.len()),
+            Ok("top.g 1\n".to_owned()),
+            "{simulator} {version} reads the region otherwise than \
+             docs/elaboration-coverage.md records; make the record again"
+        );
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -10265,13 +10785,13 @@ fn a_select_in_a_port_of_the_header_the_references_refuse_is_refused() {
         (
             "a[7]",
             "a",
-            "index 7 of the port reference `a` is out of range: 3 to 0",
+            "the port `a[7]` of the header is out of range: `a` is declared `3:0`",
             "Index a[7] is out of range.",
         ),
         (
             "u[0:1]",
             "u",
-            "the part select `u[0:1]` of the header is reversed: `u` is declared `3:0`",
+            "the port `u[0:1]` of the header is reversed: `u` is declared `3:0` (IEEE 1800 §11.5.1)",
             "Part select u[0:1] indices reversed.",
         ),
     ];
@@ -11292,9 +11812,9 @@ fn nonblocking_event_triggers_are_held_where_icarus_refuses_them() {
     assert!(
         lowered.iter().any(|body| body.contains(concat!(
             "->> ev; n = n + 1; ",
-            "$display(\"t=%0t n=%0d after ->>\", $time(), n); ",
+            "$display(\"t=%0t n=%0d after ->>\", $time, n); ",
             "->> #2 ev; n = n + 1; ",
-            "$display(\"t=%0t n=%0d after ->> #2\", $time(), n); ",
+            "$display(\"t=%0t n=%0d after ->> #2\", $time, n); ",
             "->> @(posedge clk) ready; n = n + 1; "
         ))),
         "elaboration does not hold the triggers as they are written: {lowered:?}"
@@ -11409,9 +11929,9 @@ fn nonblocking_event_triggers_are_held_where_icarus_refuses_them() {
             .iter()
             .any(|body| body.contains(concat!(
                 "-> ev; n = n + 1; ",
-                "$display(\"t=%0t n=%0d after ->\", $time(), n); ",
+                "$display(\"t=%0t n=%0d after ->\", $time, n); ",
                 "#1 -> ev; n = n + 1; ",
-                "$display(\"t=%0t n=%0d after #1 ->\", $time(), n); ",
+                "$display(\"t=%0t n=%0d after #1 ->\", $time, n); ",
                 "@(posedge clk) -> ready; n = n + 1; "
             ))),
         "elaboration does not hold the blocking triggers as they are written"
@@ -11478,6 +11998,184 @@ fn nonblocking_event_triggers_are_held_where_icarus_refuses_them() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A delay of one value that is an expression prints in the parentheses
+/// `delay_control` gives it (IEEE 1364-2005 A.2.2.3; IEEE 1800-2017
+/// A.2.2.3): `delay_value` is a name, a number or a `min:typ:max`, and any
+/// other expression is a delay only in parentheses. Both references refuse
+/// the text the tree printed for `#(r + b) r = 1;` before, `#r + b r = 1;`,
+/// and read each delay as it is printed now, of a statement and inside a
+/// blocking and a nonblocking assignment. The delay of a `->>` prints the
+/// same way: both refuse it without the parentheses, Verilator 5.054 reads
+/// it with them, and Icarus Verilog 13.0 refuses every `->>`.
+#[test]
+fn a_delay_that_is_an_expression_is_printed_in_parentheses_as_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "delay-text");
+    let declarations = concat!(
+        "  reg r, b;\n",
+        "  reg [3:0] a;\n",
+        "  reg [7:0] m [1:0];\n",
+        "  integer t;\n",
+        "  event e;\n",
+        "  parameter [7:0] P = 8'd5;\n",
+        "  function [7:0] f;\n",
+        "    input [7:0] x;\n",
+        "    f = x;\n",
+        "  endfunction\n",
+    );
+    let module = |body: &str| format!("module top;\n{declarations}{body}endmodule\n");
+    let block = |statements: &[&str]| {
+        statements
+            .iter()
+            .fold(String::from("  initial begin\n"), |block, statement| {
+                format!("{block}    {statement}\n")
+            })
+            + "  end\n"
+    };
+    // Where a reference reads `source` as `language`, and whether it does.
+    let read = |name: &str, language: Language, source: &str| {
+        let path = work.path().join(format!(
+            "{name}.{}",
+            if language.is_systemverilog() {
+                "sv"
+            } else {
+                "v"
+            }
+        ));
+        fs::write(&path, source).expect("the source");
+        references
+            .iter()
+            .map(|(simulator, _path, version)| {
+                let model = work.path().join(format!("{name}.vvp"));
+                let flags = reference_flags(simulator, language);
+                let (accepted, output) = reference_stderr(simulator, &flags, &path, &model);
+                (*simulator, version, accepted, output)
+            })
+            .collect::<Vec<_>>()
+    };
+    // Each delay as it is written, and as the design prints it.
+    let verilog: &[(&str, &str)] = &[
+        ("#(r + b) r = 1;", "#(r + b) r = 1;"),
+        ("#(8'd5) r = 1;", "#(8'd5) r = 1;"),
+        ("#(4'b1x) r = 1;", "#(4'b001x) r = 1;"),
+        ("#(-1) r = 1;", "#(-1) r = 1;"),
+        ("#(\"a\") r = 1;", "#(\"a\") r = 1;"),
+        ("#(a[0]) r = 1;", "#(a[0]) r = 1;"),
+        ("#(a[3:0]) r = 1;", "#(a[3:0]) r = 1;"),
+        ("#(m[1]) r = 1;", "#(m[1]) r = 1;"),
+        ("#({r, b}) r = 1;", "#({r, b}) r = 1;"),
+        ("#(f(2)) r = 1;", "#(f(2)) r = 1;"),
+        ("#((r ? 1 : 2)) r = 1;", "#(r ? 1 : 2) r = 1;"),
+        ("#(2147483648) r = 1;", "#(32'sd2147483648) r = 1;"),
+        ("#P r = 1;", "#P r = 1;"),
+        ("#5 r = 1;", "#5 r = 1;"),
+        ("#1.5 r = 1;", "#1.5 r = 1;"),
+        ("#t r = 1;", "#t r = 1;"),
+        ("#(1:2:3) r = 1;", "#(1:2:3) r = 1;"),
+        ("r = #(r + b) b;", "r = #(r + b) b;"),
+        ("r <= #(r + b) b;", "r <= #(r + b) b;"),
+        ("r = #5 b;", "r = #5 b;"),
+    ];
+    let systemverilog: &[(&str, &str)] = &[
+        ("#(r + b) r = 1;", "#(r + b) r = 1;"),
+        ("#1ns r = 1;", "#1ns r = 1;"),
+        ("#(1.5ns) r = 1;", "#1.5ns r = 1;"),
+        ("#('1) r = 1;", "#('1) r = 1;"),
+        ("r = #(r + b) b;", "r = #(r + b) b;"),
+        ("r <= #(r + b) b;", "r <= #(r + b) b;"),
+    ];
+    // The text of each statement of the first process of `source`, read
+    // as `language`.
+    fn printed(language: Language, source: &str) -> Vec<String> {
+        let parsed = language.parse(source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let top = found.design.roots()[0];
+        found
+            .design
+            .processes_of(top)
+            .filter_map(|process| match &found.design.process(process).kind {
+                ProcessKind::Procedural { body, .. } => Some(*body),
+                _ => None,
+            })
+            .flat_map(|body| match &found.design.stmt(body).kind {
+                StmtKind::Block { stmts, .. } => stmts.to_vec(),
+                _ => vec![body],
+            })
+            .map(|stmt| found.design.stmt_text(stmt))
+            .collect()
+    }
+    for (name, language, cases) in [
+        ("verilog", Language::Verilog2005, verilog),
+        ("systemverilog", Language::SystemVerilog, systemverilog),
+    ] {
+        let written: Vec<&str> = cases.iter().map(|(written, _)| *written).collect();
+        let expected: Vec<&str> = cases.iter().map(|(_, printed)| *printed).collect();
+        assert_eq!(
+            printed(language, &module(&block(&written))),
+            expected,
+            "elaboration prints the delays otherwise than pinned, read as {language:?}"
+        );
+        let source = module(&block(&expected));
+        for (simulator, version, accepted, output) in read(name, language, &source) {
+            assert!(
+                accepted,
+                "{simulator} {version} refuses a delay of an expression as printed:\n{source}{output}"
+            );
+        }
+    }
+
+    // The delay of a `->>`, which Icarus Verilog 13.0 refuses with or
+    // without the parentheses of the delay.
+    let triggers = ["->> #(r + b) e;", "->> #5 e;"];
+    assert_eq!(
+        printed(Language::SystemVerilog, &module(&block(&triggers))),
+        triggers
+    );
+    for (simulator, version, accepted, output) in read(
+        "trigger",
+        Language::SystemVerilog,
+        &module(&block(&triggers)),
+    ) {
+        if simulator == "iverilog" {
+            assert!(
+                !accepted,
+                "Icarus Verilog {version} reads `->>`, which docs/elaboration-coverage.md \
+                 records that it refuses: {output}"
+            );
+        } else {
+            assert!(
+                accepted,
+                "verilator {version} refuses the delays of a `->>` as printed: {output}"
+            );
+        }
+    }
+
+    // Without the parentheses, as the tree printed each before: a syntax
+    // error for both references.
+    let bare = [
+        (Language::Verilog2005, "#r + b r = 1;"),
+        (Language::Verilog2005, "#8'd5 r = 1;"),
+        (Language::Verilog2005, "#-1 r = 1;"),
+        (Language::Verilog2005, "r = #r + b b;"),
+        (Language::SystemVerilog, "->> #r + b e;"),
+    ];
+    for (index, (language, statement)) in bare.into_iter().enumerate() {
+        let source = module(&block(&[statement]));
+        for (simulator, version, accepted, output) in
+            read(&format!("bare{index}"), language, &source)
+        {
+            assert!(
+                !accepted && output.contains("syntax error"),
+                "`{statement}`: {simulator} {version} reads a delay of an expression without \
+                 its parentheses, where both refuse it: {output}"
+            );
+        }
+    }
 }
 
 /// Each fixture pairs a loop with a `break` or a `continue` (IEEE 1800
@@ -15158,6 +15856,109 @@ fn a_completed_argument_reads_the_local_parameters_of_its_function() {
     }
 }
 
+/// Both inputs are in scope when the body queries the second one's type
+/// (IEEE 1800-2017 §13.4, §20.6.2), even while completing the first.
+#[test]
+fn a_completed_argument_can_use_the_width_of_a_later_argument() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "later-argument-width");
+    let path = work.path().join("top.sv");
+    for (index, (module, inputs, completion, result, expected, icarus_rejects)) in [
+        (
+            "",
+            "input [3:0] a; input [7:0] b;",
+            "reg [3:0] a;",
+            "100*$bits(a) + N",
+            408,
+            false,
+        ),
+        (
+            "localparam int b = 3;",
+            "input a; input [7:0] b;",
+            "reg [N-1:0] a;",
+            "$bits(a)",
+            8,
+            true,
+        ),
+        (
+            "",
+            "input [3:0] a; input b;",
+            "reg [3:0] a; integer b;",
+            "100*$bits(a) + N",
+            432,
+            false,
+        ),
+        (
+            "",
+            "input a; input [$bits(a)-1:0] b;",
+            "integer a;",
+            "N",
+            32,
+            false,
+        ),
+        (
+            "localparam int W = 3;",
+            "input a; input [$bits(a)-1:0] b; localparam W = 8;",
+            "reg [W-1:0] a;",
+            "N",
+            8,
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "module top;\n  {module}\n  function automatic int f;\n    {inputs}\n    \
+             localparam N = $bits(b);\n    {completion}\n    f = {result};\n  endfunction\n  \
+             localparam int Q = f(1, 1);\n  initial $display(\"out=%0d\", Q);\nendmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            !found.has_errors() && found.design.is_complete(),
+            "{}",
+            found.render()
+        );
+        let Some(Found::Object(q)) = found.design.find("top.Q") else {
+            panic!("missing top.Q");
+        };
+        let ObjKind::Param { value, .. } = &found.design.object(q).kind else {
+            panic!("top.Q is not a parameter");
+        };
+        assert_eq!(
+            value,
+            &Some(iapyx::design::Const::int(expected, 32, true)),
+            "{source}"
+        );
+
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            let outcome = if *simulator == "iverilog" {
+                run_iverilog(&path, work.path(), index)
+            } else {
+                run_verilator(&path, work.path(), index)
+            };
+            if *simulator == "iverilog" && icarus_rejects {
+                assert!(
+                    outcome
+                        .as_ref()
+                        .is_err_and(|e| e.contains("vectored net declaration")),
+                    "{simulator} {version}: {outcome:?}"
+                );
+            } else {
+                let printed = outcome.unwrap_or_else(|err| panic!("{simulator} {version}: {err}"));
+                assert_eq!(
+                    lines(&printed),
+                    [format!("out={expected}")],
+                    "{simulator} {version}"
+                );
+            }
+        }
+    }
+}
+
 /// A call in a local initializer reads the default and the return range of
 /// a function a generate block declares in the block (IEEE 1800 §13.4.1,
 /// §13.5.3, §27.2): `K` is a parameter of the block, which the module does
@@ -15513,6 +16314,201 @@ fn calls_that_do_not_fit_their_subroutine_are_refused_as_the_references_refuse_t
                     "case {index}, {simulator} {version}: printed {printed:?}, wanted `{wanted}`; \
                      make the record in docs/elaboration-coverage.md again"
                 ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A port the body of a task or a function declares when the header lists
+/// its ports in parentheses. The production with a list is followed by
+/// block item declarations alone (IEEE 1800-2017 A.2.6, A.2.7), so each
+/// program is a syntax error here at the body port, in both languages.
+/// Icarus Verilog 13.0 refuses each with a syntax error on that line.
+/// Verilator 5.054 adds the port to the ones the header lists: it refuses
+/// a call that leaves the port out, reads one that gives it a value, reads
+/// a function nothing calls, and refuses a body port with the name of a
+/// listed one. The disagreement is recorded in `elaboration-coverage.md`.
+#[test]
+fn a_port_declared_in_the_body_beside_a_port_list_is_refused_as_icarus_refuses_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "body-ports");
+    const MISSING: Option<&str> = Some("Missing argument on non-defaulted argument 'b'");
+    let both: &[Language] = &[Language::Verilog2005, Language::SystemVerilog];
+    let sv: &[Language] = &[Language::SystemVerilog];
+    // The items of the module, the line of the body port, the languages
+    // the program is read as, and the error Verilator gives, `None` where
+    // it reads the program.
+    type Case<'a> = (&'a str, u32, &'a [Language], Option<&'a str>);
+    let cases: [Case<'_>; 17] = [
+        (
+            "  function [7:0] f(input [3:0] a);\n    input [7:0] b;\n    f = a;\n  endfunction\n  \
+             initial r = f(3);\n",
+            4,
+            both,
+            MISSING,
+        ),
+        (
+            "  task t(input [3:0] a);\n    input [7:0] b;\n    r = a;\n  endtask\n  \
+             initial t(3);\n",
+            4,
+            both,
+            MISSING,
+        ),
+        // After a variable of the body.
+        (
+            "  function [7:0] f(input [3:0] a);\n    reg [7:0] c;\n    input [7:0] b;\n    \
+             f = a;\n  endfunction\n  initial r = f(3);\n",
+            5,
+            &[Language::Verilog2005],
+            MISSING,
+        ),
+        (
+            "  task t(input [3:0] a);\n    reg [7:0] c;\n    input [7:0] b;\n    r = a;\n  \
+             endtask\n  initial t(3);\n",
+            5,
+            &[Language::Verilog2005],
+            MISSING,
+        ),
+        // A list with no port in it.
+        (
+            "  task t();\n    input [7:0] b;\n    r = 1;\n  endtask\n  initial t();\n",
+            4,
+            sv,
+            MISSING,
+        ),
+        // The call gives the port beside an empty list a value.
+        (
+            "  task t();\n    input [7:0] b;\n    r = b;\n  endtask\n  initial t(1);\n",
+            4,
+            sv,
+            None,
+        ),
+        (
+            "  function [7:0] f();\n    input [7:0] b;\n    f = b;\n  endfunction\n  \
+             localparam P = f(1);\n",
+            4,
+            sv,
+            None,
+        ),
+        // The call gives the body port a value.
+        (
+            "  function [7:0] f(input [3:0] a);\n    input [7:0] b;\n    f = a + b;\n  \
+             endfunction\n  initial r = f(3, 4);\n",
+            4,
+            both,
+            None,
+        ),
+        // Nothing calls the function.
+        (
+            "  function [7:0] f(input [3:0] a);\n    input [7:0] b;\n    f = a;\n  \
+             endfunction\n",
+            4,
+            both,
+            None,
+        ),
+        // The body declares the name the header lists again.
+        (
+            "  function [7:0] f(input [3:0] a);\n    input [7:0] a;\n    f = a;\n  \
+             endfunction\n  initial r = f(3);\n",
+            4,
+            both,
+            Some("Duplicate declaration of signal: 'a'"),
+        ),
+        // A constant expression calls the function.
+        (
+            "  function [7:0] f(input [3:0] a);\n    input [7:0] b;\n    f = a;\n  \
+             endfunction\n  localparam P = f(3);\n",
+            4,
+            sv,
+            MISSING,
+        ),
+        (
+            "  function [7:0] f(input [3:0] a);\n    input [7:0] b;\n    f = a;\n  \
+             endfunction\n  localparam Q = f(3, 4);\n",
+            4,
+            sv,
+            None,
+        ),
+        // In a generate block, whether or not the design takes the branch.
+        (
+            "  generate if (0) begin : g\n  function f(input a);\n    input b;\n    f = a;\n  \
+             endfunction\n  end endgenerate\n",
+            5,
+            both,
+            None,
+        ),
+        (
+            "  generate if (1) begin : g\n  function f(input a);\n    input b;\n    f = a;\n  \
+             endfunction\n  end endgenerate\n",
+            5,
+            both,
+            None,
+        ),
+        (
+            "  generate if (0) begin : g\n  task t(input a);\n    input b;\n    ;\n  \
+             endtask\n  end endgenerate\n",
+            5,
+            both,
+            None,
+        ),
+        (
+            "  generate if (1) begin : g\n  task t(input a);\n    input b;\n    ;\n  \
+             endtask\n  end endgenerate\n",
+            5,
+            both,
+            None,
+        ),
+        // In a module no instance reaches.
+        (
+            "endmodule\nmodule leaf;\n  task t(input a);\n    input b;\n    ;\n  endtask\n\
+             endmodule\nmodule other;\n  generate if (0) begin : g leaf u(); end endgenerate\n",
+            6,
+            both,
+            None,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (index, (items, line, languages, verilator)) in cases.iter().enumerate() {
+        let source = format!("module top;\n  reg [7:0] r;\n{items}endmodule\n");
+        for language in *languages {
+            let at = format!("case {index}, read as {language:?}");
+            let parsed = language.parse(&source);
+            assert!(parsed.is_ok(), "{at}: {}", parsed.render("top.sv"));
+            let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+            let reported = found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == Code::Syntax)
+                .count();
+            let rendered = found.render();
+            if reported != 1 || !rendered.contains(&format!("top.sv:{line}:5: error: ")) {
+                failures.push(format!("{at}: iapyx reports {rendered:?}"));
+            }
+            let ending = match language {
+                Language::Verilog2005 => "v",
+                Language::SystemVerilog => "sv",
+            };
+            let path = work.path().join(format!("case{index}.{ending}"));
+            fs::write(&path, &source).expect("the source");
+            let model = work.path().join(format!("case{index}.vvp"));
+            for (simulator, _path, version) in &references {
+                let flags = reference_flags(simulator, *language);
+                let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
+                let as_recorded = if *simulator == "iverilog" {
+                    !accepted && printed.contains(&format!(":{line}: syntax error"))
+                } else {
+                    match verilator {
+                        Some(error) => !accepted && printed.contains(error),
+                        None => accepted,
+                    }
+                };
+                if !as_recorded {
+                    failures.push(format!(
+                        "{at}: {simulator} {version} accepted: {accepted}, printed {printed:?}; \
+                         make the record in docs/elaboration-coverage.md again"
+                    ));
+                }
             }
         }
     }

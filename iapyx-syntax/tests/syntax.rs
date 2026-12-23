@@ -1001,7 +1001,12 @@ endmodule";
     let Item::Task(task) = &items[21] else {
         panic!("a task")
     };
-    assert_eq!(task.ports().count(), 2);
+    // The body declares `y` beside the list of the header, which is an item
+    // of the body and no port of the task.
+    let ports: Vec<_> = task.ports().collect();
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0].name(), Some("x"));
+    assert_eq!(task.items().count(), 1);
     let Item::Specify(specify) = &items[22] else {
         panic!("a specify block")
     };
@@ -2270,6 +2275,8 @@ fn a_module_item_without_its_closer_preserves_following_descriptions() {
     ] {
         for (kind, keyword, body) in [
             (PACKAGE_DECL, "package", "; int y; endpackage"),
+            (PACKAGE_DECL, "package automatic", "; int y; endpackage"),
+            (PACKAGE_DECL, "package static", "; int y; endpackage"),
             (
                 UDP_DECL,
                 "primitive",
@@ -2335,6 +2342,145 @@ fn a_program_declaration_is_a_module_item_but_not_a_generate_item() {
     let parse = iapyx_syntax::parse_systemverilog(&source);
     assert!(!parse.is_ok(), "{source}");
     assert_eq!(parse.syntax().text(), source);
+}
+
+/// A program written with an `@` before each generate region that is nested:
+/// the program without its marks, and what the parser reports of it.
+fn nested_regions(marked: &str) -> (String, String) {
+    let mut source = String::new();
+    let mut expected = String::new();
+    for (index, piece) in marked.split('@').enumerate() {
+        if index > 0 {
+            let line = source.matches('\n').count() + 1;
+            let column = source.len() - source.rfind('\n').map_or(0, |newline| newline + 1) + 1;
+            expected.push_str(&format!(
+                "t:{line}:{column}: error: a generate region may not stand inside another \
+                 generate region or a generate block\n"
+            ));
+        }
+        source.push_str(piece);
+    }
+    (source, expected)
+}
+
+/// A generate region is an item of a body and not a `generate_item`: a
+/// region or a generate block of a module or an interface holds none (IEEE
+/// 1364-2005 A.1.4, A.4.2; IEEE 1800 A.1.4, A.1.6, A.4.2), and one of a
+/// program is read alike. Each nested one is one error at its `generate`,
+/// and the text is read on.
+#[test]
+fn a_generate_region_inside_a_region_or_a_generate_block_is_reported_once_at_its_keyword() {
+    use Language::{SystemVerilog, Verilog2005};
+    let both: &[Language] = &[Verilog2005, SystemVerilog];
+    let later: &[Language] = &[SystemVerilog];
+    for (languages, marked) in [
+        // In a region, beside other items, after an attribute, empty, and at
+        // each depth.
+        (both, "module m;\n  generate @generate wire t; endgenerate endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate wire a; @generate wire t; endgenerate wire b; endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate (* keep = 1 *) @generate wire t; endgenerate endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate @generate endgenerate @generate endgenerate endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate @generate @generate wire t; endgenerate endgenerate endgenerate\nendmodule\n"),
+        // In a block that stands in a region: of a conditional, of a case, of
+        // a loop and of no construct, and as a branch without `begin`.
+        (both, "module m;\n  generate if (1) begin : g @generate wire t; endgenerate end endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate case (1) 1: begin : g @generate wire t; endgenerate end endcase endgenerate\nendmodule\n"),
+        (both, "module m;\n  genvar i;\n  generate for (i = 0; i < 2; i = i + 1) begin : g @generate wire t; endgenerate end endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate begin : g @generate wire t; endgenerate end endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate if (1) @generate wire t; endgenerate else @generate wire u; endgenerate endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate if (0) @generate endgenerate else @generate endgenerate endgenerate\nendmodule\n"),
+        // In a block or a branch with no region around it.
+        (later, "module m;\n  if (1) begin : g @generate wire t; endgenerate wire u; end\nendmodule\n"),
+        (later, "module m;\n  if (0) begin : g end else begin : h @generate wire t; endgenerate end\nendmodule\n"),
+        (later, "module m;\n  case (1) 0: @generate wire a; endgenerate default: begin @generate wire b; endgenerate end endcase\nendmodule\n"),
+        (later, "module m;\n  for (genvar i = 0; i < 2; i++) begin : g @generate wire t; endgenerate end\nendmodule\n"),
+        (later, "module m;\n  for (genvar i = 0; i < 2; i++) @generate wire t; endgenerate\nendmodule\n"),
+        // In the other bodies a region is an item of.
+        (later, "interface i;\n  generate @generate wire t; endgenerate endgenerate\nendinterface\n"),
+        (later, "interface i;\n  if (1) begin : g @generate wire t; endgenerate end\nendinterface\n"),
+        (later, "program p;\n  generate @generate wire t; endgenerate endgenerate\nendprogram\n"),
+        (later, "program p;\n  if (1) begin : g @generate wire t; endgenerate end\nendprogram\n"),
+        // What stays accepted: a region of a body, two side by side, and a
+        // region nested in a checker, whose `generate_item` is a
+        // `checker_or_generate_item`, which derives one (IEEE 1800 A.1.8).
+        (both, "module m;\n  generate wire t; endgenerate\nendmodule\n"),
+        (both, "module m;\n  generate wire t; endgenerate generate wire u; endgenerate\nendmodule\n"),
+        (later, "interface i;\n  generate wire t; endgenerate\nendinterface\n"),
+        (later, "program p;\n  generate wire t; endgenerate\nendprogram\n"),
+        (later, "checker c;\n  generate logic t; endgenerate\nendchecker\n"),
+        (later, "checker c;\n  generate generate logic t; endgenerate endgenerate\nendchecker\n"),
+        (later, "checker c;\n  if (1) begin : g generate logic t; endgenerate end\nendchecker\n"),
+        (later, "module m;\n  checker c; generate generate logic t; endgenerate endgenerate endchecker\nendmodule\n"),
+    ] {
+        let (source, expected) = nested_regions(marked);
+        for language in languages {
+            let parsed = language.parse(&source);
+            assert_eq!(parsed.render("t"), expected, "{language:?}: {source}");
+            assert_eq!(parsed.syntax().text(), source, "the tree does not round-trip");
+        }
+    }
+}
+
+/// The view reads the items of a nested generate region where the region
+/// stands, at any depth, so nothing that names one of them is reported for
+/// the nesting.
+#[test]
+fn the_items_of_a_nested_generate_region_are_read_where_the_region_stands() {
+    fn wires(items: impl Iterator<Item = ast::GenerateItem>) -> Vec<String> {
+        items
+            .map(|item| match item.kind() {
+                ast::GenerateKind::Item(Item::Net(net)) => net
+                    .syntax()
+                    .child_node(DECL_ITEM)
+                    .and_then(ast::DeclItem::cast)
+                    .and_then(|declared| declared.name().map(str::to_owned))
+                    .expect("a name"),
+                kind => panic!("not a net: {kind:?}"),
+            })
+            .collect()
+    }
+    const ITEMS: &str = "wire a; generate wire b; generate wire c; endgenerate wire d; \
+                         endgenerate generate endgenerate wire e;";
+    for (source, kind) in [
+        (
+            format!("module m; generate {ITEMS} endgenerate endmodule"),
+            GENERATE_REGION,
+        ),
+        (
+            format!("module m; generate if (1) begin : g {ITEMS} end endgenerate endmodule"),
+            GENERATE_BLOCK,
+        ),
+    ] {
+        let parsed = parse(&source);
+        let node = parsed
+            .syntax()
+            .descendants()
+            .find(|node| node.kind() == kind)
+            .expect("the construct");
+        let found = if kind == GENERATE_BLOCK {
+            wires(ast::GenerateBlock::cast(node).unwrap().items())
+        } else {
+            wires(ast::GenerateRegion::cast(node).unwrap().items())
+        };
+        assert_eq!(found, ["a", "b", "c", "d", "e"], "{source}");
+    }
+}
+
+/// A region that lacks its `endgenerate` leaves the next one inside it: the
+/// nesting and the missing keyword are both reported.
+#[test]
+fn a_generate_region_after_one_without_its_closer_is_reported_with_the_missing_closer() {
+    for body in ["wire b;", ""] {
+        let source =
+            format!("module m;\n  generate wire a;\n  generate {body} endgenerate\nendmodule\n");
+        let parsed = parse(&source);
+        assert_eq!(
+            reported_positions(&parsed, &source),
+            [(3, 3), (4, 1)],
+            "{source}\n{}",
+            parsed.render("t")
+        );
+    }
 }
 
 #[test]
@@ -2472,6 +2618,8 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
         "primitive x(q, a); output q; input a; table 0 : 0; 1 : 1; endtable endprimitive";
     const CONFIG: &str = "config x; design a; endconfig";
     const PACKAGE: &str = "package x; int y; endpackage";
+    const PACKAGE_AUTOMATIC: &str = "package automatic x; int y; endpackage";
+    const PACKAGE_STATIC: &str = "package static x; int y; endpackage";
     const INTERFACE: &str = "interface x; int y; endinterface";
     const PROGRAM: &str = "program automatic x; int y; endprogram";
     const EXTERN_PROGRAM: &str = "extern program x;";
@@ -2481,6 +2629,8 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
         PRIMITIVE,
         CONFIG,
         PACKAGE,
+        PACKAGE_AUTOMATIC,
+        PACKAGE_STATIC,
         "extern module x;",
         "(* keep *) extern macromodule x;",
     ];
@@ -2582,6 +2732,54 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
         "t.sv:1:19: error: expected a module name\n"
     );
     assert_eq!(root_texts(&parse).len(), 1);
+}
+
+#[test]
+fn a_package_declaration_reads_a_lifetime_before_its_name() {
+    // `package_declaration` of IEEE 1800-2017 reads `package [ lifetime ]
+    // package_identifier ;`, with `lifetime ::= static | automatic`
+    // (§A.2.1.3). Icarus Verilog 13.0 (`-g2012`) and Verilator 5.054 accept
+    // both forms. The keyword is a token of the declaration itself, before
+    // its name, as a class's is.
+    for (lifetime, kind) in [("automatic", KW_automatic), ("static", KW_static)] {
+        for (attributes, label) in [("", ""), ("(* keep *) ", ""), ("", " : p")] {
+            let source = format!("{attributes}package {lifetime} p; int y; endpackage{label}");
+            let parse = iapyx_syntax::parse_systemverilog(&source);
+            assert!(parse.is_ok(), "{}", parse.render("t.sv"));
+            assert_eq!(parse.syntax().text(), source);
+            assert_eq!(root_texts(&parse), [source.as_str()], "{source}");
+            let package = parse.syntax().child_node(PACKAGE_DECL).unwrap();
+            let shape: Vec<_> = package
+                .children_with_tokens()
+                .filter(|element| !element.kind().is_trivia())
+                .map(|element| element.kind())
+                .collect();
+            let attribute: &[SyntaxKind] = if attributes.is_empty() {
+                &[]
+            } else {
+                &[ATTRIBUTE]
+            };
+            let end_label: &[SyntaxKind] = if label.is_empty() {
+                &[]
+            } else {
+                &[COLON, NAME]
+            };
+            let expected: Vec<SyntaxKind> = attribute
+                .iter()
+                .copied()
+                .chain([KW_package, kind, NAME, SEMI, MODULE_ITEM, KW_endpackage])
+                .chain(end_label.iter().copied())
+                .collect();
+            assert_eq!(shape, expected, "{source}\n{}", dump(&parse.syntax()));
+            let package = ast::PackageDecl::cast(package).unwrap();
+            assert_eq!(package.name(), Some("p"), "{source}");
+            let items: Vec<_> = package
+                .items()
+                .map(|item| item.syntax().text().to_string())
+                .collect();
+            assert_eq!(items, ["int y;"], "{source}");
+        }
+    }
 }
 
 #[test]
@@ -4548,6 +4746,36 @@ fn pulse_style_and_show_cancelled_declarations_are_specify_items() {
         "{kinds:?}"
     );
     assert!(matches!(kinds[4], ast::SpecifyKind::Path(_)), "{kinds:?}");
+    let written: Vec<(String, Vec<(String, bool)>)> = kinds[..4]
+        .iter()
+        .filter_map(|kind| match kind {
+            ast::SpecifyKind::Pulse(decl) => Some((
+                decl.keyword()?.to_owned(),
+                decl.outputs()
+                    .filter_map(|output| {
+                        Some((output.name()?.to_owned(), output.select().is_some()))
+                    })
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let list = |keyword: &str, outputs: &[(&str, bool)]| {
+        let outputs = outputs
+            .iter()
+            .map(|(name, select)| ((*name).to_owned(), *select))
+            .collect::<Vec<_>>();
+        (keyword.to_owned(), outputs)
+    };
+    assert_eq!(
+        written,
+        [
+            list("pulsestyle_onevent", &[("b", false)]),
+            list("pulsestyle_ondetect", &[("b", false), ("c", true)]),
+            list("showcancelled", &[("b", false)]),
+            list("noshowcancelled", &[("b", false), ("c", false)]),
+        ]
+    );
 }
 
 #[test]
@@ -4836,6 +5064,85 @@ fn a_pathpulse_specparam_takes_a_reject_limit_and_an_error_limit() {
     ] {
         assert!(!iapyx_syntax::parse(source).is_ok(), "{source}");
     }
+}
+
+/// The ports of a task or a function are those its header lists in
+/// parentheses, and those its body declares when the header has no list
+/// (IEEE 1800-2017 A.2.6, A.2.7). The body keeps a port declared beside a
+/// list as an item.
+#[test]
+fn the_ports_of_a_subroutine_are_those_of_its_header_or_of_its_body() {
+    for (header, ports) in [
+        ("(input a, input b)", &["a", "b"][..]),
+        ("()", &[]),
+        ("", &["c", "d"]),
+    ] {
+        let parsed = ok(&format!(
+            "module m;\n  function f{header}; input c; input d; f = 1; endfunction\n  \
+             task t{header}; input c; input d; ; endtask\nendmodule\n"
+        ));
+        let function =
+            ast::FunctionDecl::cast(parsed.syntax().descendant(FUNCTION_DECL).unwrap()).unwrap();
+        let task = ast::TaskDecl::cast(parsed.syntax().descendant(TASK_DECL).unwrap()).unwrap();
+        let of_function: Vec<_> = function.ports().collect();
+        let of_task: Vec<_> = task.ports().collect();
+        for found in [of_function, of_task] {
+            let names: Vec<_> = found.iter().filter_map(ast::TfPort::name).collect();
+            assert_eq!(names, ports, "{header}");
+        }
+        assert_eq!(function.items().count(), 2, "{header}");
+        assert_eq!(task.items().count(), 2, "{header}");
+    }
+}
+
+/// Parentheses at the start of the value of a `PATHPULSE$` specparam hold
+/// its limits when they are the whole of it (IEEE 1800-2017 A.2.4), and are
+/// an operand of the one limit when an operator follows them. Icarus Verilog
+/// 13.0 reads `(3 + 1) * 2` under `-gspecify`.
+#[test]
+fn parentheses_that_start_a_pathpulse_value_may_be_an_operand_of_it() {
+    let assigned = |value: &str| {
+        let source = format!(
+            "module m; specify specparam PATHPULSE$ = {value}, s = 1; endspecify endmodule"
+        );
+        let parse = ok(&source);
+        assert_eq!(parse.syntax().text(), source);
+        let decl = parse
+            .syntax()
+            .descendants()
+            .find_map(ast::SpecparamDecl::cast)
+            .unwrap();
+        assert_eq!(decl.assignments().count(), 2, "{source}");
+        decl.assignments().next().unwrap()
+    };
+    for value in [
+        "(3 + 1) * 2",
+        "(1:2:3) + 1",
+        "(1) ? 2 : 3",
+        "(1):(2):(3)",
+        "({1'b1, 1'b0}) + 1",
+        "(f(1, 2)) - 1",
+    ] {
+        let assign = assigned(value);
+        assert_eq!(assign.pulse_control(), None, "{value}");
+        assert_eq!(assign.value().unwrap().text(), value);
+    }
+    for (value, reject, error) in [
+        ("(3 + 1)", "3 + 1", None),
+        ("({1'b1, 1'b0})", "{1'b1, 1'b0}", None),
+        ("((3 + 1) * 2, 9)", "(3 + 1) * 2", Some("9")),
+        ("(1, (3 + 1) * 2)", "1", Some("(3 + 1) * 2")),
+    ] {
+        let limits = assigned(value).pulse_control().expect(value);
+        assert_eq!(limits.reject_limit().unwrap().text(), reject);
+        assert_eq!(
+            limits.error_limit().map(|limit| limit.text().to_string()),
+            error.map(str::to_owned),
+            "{value}"
+        );
+    }
+    let list = "module m; specify specparam PATHPULSE$ = (3, 4) + 7; endspecify endmodule";
+    assert!(!iapyx_syntax::parse(list).is_ok());
 }
 
 #[test]

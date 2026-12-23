@@ -8,6 +8,7 @@
 //! name is not read. Every statement and every pass of a loop costs a step
 //! of a budget, so a loop that never ends is reported, not waited for.
 
+mod formals;
 mod validate;
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -21,7 +22,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::body_rules::{self, Rule};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
-use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum, name_range};
+use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_total, Context, Evaluated, Evaluator, Options, Spendings, Unwrapped, ValueProbe, SELF,
@@ -108,61 +109,6 @@ struct Frame<'a> {
     /// Names whose initial values could change before a predicate. Populated
     /// when a skipped call needs to fold its predicates.
     modified_locals: Option<HashSet<String>>,
-}
-
-/// What the ports of a non-ANSI function read of its body before a call
-/// binds them. A port reads the declarations above it, and the separate
-/// declaration that completes a port reads those above itself, which can
-/// stand below the next port (IEEE 1364-2005 clause 10, IEEE 1800-2017
-/// §13.3).
-struct SignatureBody<'a> {
-    frame: Frame<'a>,
-    /// The items of the body the frame does not hold yet.
-    items: std::iter::Peekable<std::vec::IntoIter<SyntaxNode>>,
-    /// The names read to complete an earlier port and declared below the
-    /// port being read, each with the end of the item that declares it.
-    ahead: BTreeMap<String, TextSize>,
-}
-
-impl<'a> SignatureBody<'a> {
-    fn new(site: &'a dyn Resolver, function: &ast::FunctionDecl) -> Self {
-        Self {
-            frame: Frame::declarations(site, function, FrameMode::Signature),
-            items: function.items().collect::<Vec<_>>().into_iter().peekable(),
-            ahead: BTreeMap::new(),
-        }
-    }
-
-    /// Bind what the items that end by `end` declare. `range` is where a
-    /// call of the function stands, or the function.
-    fn read_until(
-        &mut self,
-        evaluator: &mut Evaluator<'_>,
-        end: TextSize,
-        range: TextRange,
-    ) -> Option<()> {
-        while let Some(item) = self.items.next_if(|item| item.text_range().end <= end) {
-            let item_end = item.text_range().end;
-            let item = ast::Item::from_node(item);
-            if !matches!(
-                item,
-                ast::Item::Param(_) | ast::Item::Typedef(_) | ast::Item::Var(_)
-            ) {
-                continue;
-            }
-            self.frame.shadowed.push(Vec::new());
-            let read = evaluator.one_call_deep(range, |evaluator| {
-                self.frame.signature_item(evaluator, item)
-            });
-            for (name, previous) in self.frame.shadowed.pop().unwrap_or_default() {
-                if previous.is_none() {
-                    self.ahead.insert(name, item_end);
-                }
-            }
-            read?;
-        }
-        Some(())
-    }
 }
 
 enum Local {
@@ -364,8 +310,9 @@ enum SignatureNames<'a> {
     /// What the body declares, for a port the body declares.
     Body {
         locals: &'a BTreeMap<String, Local>,
-        /// The names that stand below the declaration being read.
-        ahead: Option<&'a BTreeMap<String, TextSize>>,
+        /// Where the body declares each name, and the port being read: a
+        /// name declared below the port is not one it reads.
+        above: Option<(&'a BTreeMap<String, TextSize>, TextSize)>,
     },
 }
 
@@ -376,9 +323,10 @@ impl SignatureScope<'_> {
         let key = identifier_key(name);
         let binding = match self.names {
             SignatureNames::Arguments(bound) => bound.get(key)?,
-            SignatureNames::Body { ahead, .. } if ahead.is_some_and(|a| a.contains_key(key)) => {
-                return None;
-            }
+            SignatureNames::Body {
+                above: Some((declared, port)),
+                ..
+            } if declared.get(key).is_none_or(|at| *at >= port) => return None,
             SignatureNames::Body { locals, .. } => locals.get(key)?.binding(),
         };
         if let Some(values) = self.values {
@@ -1235,120 +1183,7 @@ impl<'a> Evaluator<'a> {
                 return types;
             }
         }
-        // What the body declares, by name: a port with no type of its own
-        // has the type of its declaration in the body, as `input n;
-        // integer n;` makes `n` an integer (IEEE 1364-2005 §10.2.1).
-        let mut declared = BTreeMap::new();
-        for item in function.items() {
-            if let ast::Item::Var(decl) = ast::Item::from_node(item) {
-                for item in decl.names() {
-                    let Some(name) = item.name() else { continue };
-                    declared
-                        .entry(identifier_key(name).to_owned())
-                        .or_insert_with(|| (decl.clone(), item));
-                }
-            }
-        }
-        let header = function.syntax().child_node(SyntaxKind::ARG_LIST);
-        // The body binds each port as the loop reads its type, and what it
-        // declares before the port or before what completes the port.
-        let mut body = SignatureBody::new(self.scope, function);
-        let mut types = Vec::with_capacity(ports.len());
-        let mut earlier = BTreeMap::new();
-        let mut previous = DataType::logic();
-        let mut implicit = true;
-        for port in ports {
-            let Some(port_name) = port.name() else {
-                types.push(None);
-                continue;
-            };
-            let start = port.syntax().text_range().start;
-            body.read_until(self, start, range)?;
-            body.ahead.retain(|_, end| *end > start);
-            // The type of a variable declared above the port, or read ahead
-            // to complete an earlier one.
-            let preceding = body.frame.declared(port_name);
-            let scope = SignatureScope {
-                parent: declaring_scope,
-                names: if header.is_some() {
-                    SignatureNames::Arguments(&earlier)
-                } else {
-                    SignatureNames::Body {
-                        locals: body.frame.bindings.get_mut(),
-                        ahead: Some(&body.ahead),
-                    }
-                },
-                values: None,
-                // An argument gives its type alone. The frame of the body
-                // holds no value but those of its parameters.
-                constant_call: header.is_some(),
-            };
-            let mut signature = self.in_scope(&scope);
-            // Inherit the base type only. Each ANSI declarator supplies its
-            // own unpacked dimensions. A separate body declaration already
-            // includes the dimensions of its declarator.
-            if let Some(base) = signature.port_base_type(port) {
-                (previous, implicit) = base;
-            }
-            let item = port
-                .syntax()
-                .child_node(SyntaxKind::DECL_ITEM)
-                .and_then(ast::DeclItem::cast);
-            let key = identifier_key(port_name);
-            let port_type = if let Some((decl, variable)) = declared.get(key) {
-                let in_header = header
-                    .as_ref()
-                    .is_some_and(|h| h.text_range().contains(port.syntax().text_range().start));
-                let array_port = item
-                    .as_ref()
-                    .is_some_and(|i| i.unpacked_dimensions().next().is_some());
-                self.complete_port(
-                    &mut body,
-                    range,
-                    &previous,
-                    implicit && !in_header && !array_port,
-                    (decl, variable),
-                    preceding,
-                )?
-            } else if let Some(item) = item {
-                signature.with_dimensions(&previous, &item)
-            } else {
-                previous.clone()
-            };
-            if port_type == DataType::Error {
-                return None;
-            }
-            let binding = Binding::variable(port_type.clone());
-            earlier.insert(key.to_owned(), binding.clone());
-            body.ahead.remove(key);
-            body.frame.bind(port_name, Local::Variable(binding, None));
-            types.push(Some(port_type));
-        }
-        Some(types)
-    }
-
-    /// Read, where the body declares it, the declaration that completes a
-    /// port: the arguments before it are bound, and the parameters, typedefs
-    /// and variables the body declares before it are bound as a frame of a
-    /// call binds them. The port then has the type of the two declarations
-    /// together, or the later one is a duplicate. A declaration the body
-    /// has read already gives the port the type it was read with, which is
-    /// `preceding`.
-    fn complete_port(
-        &mut self,
-        body: &mut SignatureBody<'_>,
-        range: TextRange,
-        port: &DataType,
-        can_complete: bool,
-        (decl, variable): (&ast::VarDecl, &ast::DeclItem),
-        preceding: Option<DataType>,
-    ) -> Option<DataType> {
-        body.read_until(self, decl.syntax().text_range().start, range)?;
-        self.one_call_deep(range, |evaluator| {
-            body.frame.read_declarations(evaluator, |inner| {
-                inner.complete_port_type(port, can_complete, decl, variable, preceding)
-            })
-        })
+        formals::resolve(self, function, ports, declaring_scope, range)
     }
 
     /// Read a declaration of a body no call has entered yet. A range or a
@@ -1368,39 +1203,6 @@ impl<'a> Evaluator<'a> {
         let read = read(self);
         self.spendings.calls.set(depth);
         read
-    }
-
-    /// Combine the two parts of a non-ANSI input. A complete port or a
-    /// conflicting range makes the later variable a duplicate declaration.
-    fn complete_port_type(
-        &mut self,
-        port: &DataType,
-        can_complete: bool,
-        decl: &ast::VarDecl,
-        variable: &ast::DeclItem,
-        preceding: Option<DataType>,
-    ) -> Option<DataType> {
-        if can_complete {
-            let body = preceding.unwrap_or_else(|| {
-                let base = self.type_in(decl.syntax()).unwrap_or_else(DataType::logic);
-                self.with_dimensions(&base, variable)
-            });
-            if body == DataType::Error || *port == DataType::Error {
-                return None;
-            }
-            if compatible_port_range(port, &body) {
-                return Some(if port.sign() == Some(Sign::Signed) {
-                    body.with_sign(Sign::Signed)
-                } else {
-                    body
-                });
-            }
-        }
-        self.invalid_function_body(validate::declared_twice(
-            variable.name()?,
-            name_range(variable.syntax()),
-        ));
-        None
     }
 
     /// Initialize the locals and the implicit result after the arguments bind.
@@ -1532,17 +1334,6 @@ impl<'a> Evaluator<'a> {
     }
 }
 
-/// A non-ANSI port with an implicit data type can be completed by a
-/// separate variable declaration. Its written packed bounds must agree
-/// with those on the variable (IEEE 1364-2005 §10.3.1, §12.3.3).
-fn compatible_port_range(port: &DataType, body: &DataType) -> bool {
-    let DataType::Vector(port) = port else {
-        return false;
-    };
-    port.dims.is_empty()
-        || matches!(body, DataType::Vector(var) if var.element.width() == 1 && var.dims == port.dims)
-}
-
 fn modified_locals(function: &ast::FunctionDecl) -> HashSet<String> {
     // Visit every possible target, including a key passed to a writing
     // method and loop updates. Shadowed names can conservatively share a key.
@@ -1632,26 +1423,6 @@ impl Frame<'_> {
         port.unwrap_or_else(|| {
             self.read_declarations(evaluator, |inner| inner.with_dimensions(ty, item))
         })
-    }
-
-    /// Bind only what a declaration after `item` can read: parameter values,
-    /// the names of a typedef and variable types. Variable declaration
-    /// assignments run with the body.
-    fn signature_item(&mut self, evaluator: &mut Evaluator<'_>, item: ast::Item) -> Option<()> {
-        match item {
-            ast::Item::Param(decl) => self.declare_parameters(evaluator, &decl, self.mode).ok()?,
-            ast::Item::Typedef(decl) => self.declare_typedef(evaluator, &decl).ok()?,
-            ast::Item::Var(decl) => {
-                let ty = self.variable_type(evaluator, &decl)?;
-                for item in decl.names() {
-                    let Some(name) = item.name() else { continue };
-                    let ty = self.declarator_type(evaluator, name, &ty, &item);
-                    self.bind(name, Local::Variable(Binding::variable(ty), None));
-                }
-            }
-            _ => {}
-        }
-        Some(())
     }
 
     fn knows_initial_value(&self, name: &str) -> bool {
@@ -1872,7 +1643,7 @@ impl Frame<'_> {
                 parent: self.declaring_scope.resolver(),
                 names: SignatureNames::Body {
                     locals: &bindings,
-                    ahead: None,
+                    above: None,
                 },
                 values: None,
                 constant_call: false,
