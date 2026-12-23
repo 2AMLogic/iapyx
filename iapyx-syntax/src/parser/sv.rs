@@ -1000,7 +1000,7 @@ impl<'s> Parser<'s> {
             self.expect(LPAREN);
             while !self.at_any(&[RPAREN, EOF]) {
                 let before = self.raw();
-                self.reset_suppress();
+                self.begin_item();
                 self.modport_port();
                 let comma = self.eat(COMMA);
                 if !comma && self.raw() == before {
