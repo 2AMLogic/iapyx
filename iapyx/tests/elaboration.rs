@@ -28667,6 +28667,213 @@ fn generate_loop_steps_read_their_compound_assignment_through_the_typing_layer()
     }
 }
 
+/// "Within the generate block of a loop generate construct, the loop index
+/// variable is effectively a localparam", so "it is not possible to have
+/// two nested loop generate constructs that use the same genvar" (IEEE
+/// 1800-2017 §27.4). A loop nested in the block of another over the same
+/// genvar is refused at the index of the nested one, for a genvar declared
+/// before the loop around it and for one the header of that loop declares,
+/// and the generate blocks and the conditionals between the two loops do
+/// not end the nesting. The nesting is a property of the source: the loop
+/// around is refused before it runs, so it makes no block when it would
+/// have run no iteration. A loop whose header declares a genvar of its own
+/// declares another one, and two loops side by side over one genvar and two
+/// nested ones over two genvars elaborate.
+#[test]
+fn nested_loop_generate_constructs_over_one_genvar_are_refused() {
+    const SAME: &str = "`i` is the index of an enclosing loop generate construct: two nested \
+                        loop generate constructs cannot use the same genvar (IEEE 1800 §27.4)";
+    for (program, at) in [
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 0; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    if (1) begin : c\n",
+                "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "    end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "top.sv:4:12",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    begin : b\n",
+                "      case (1) 1: for (i = 0; i < 2; i = i + 1) begin : h reg q; end endcase\n",
+                "    end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "top.sv:4:24",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1)\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:10",
+        ),
+        // A loop of the header-declared form around one of no iteration.
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 0; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:10",
+        ),
+    ] {
+        let found = systemverilog(program);
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{program}: {}", found.render());
+        assert_eq!(errors[0], format!("{at}: {SAME}"), "{program}");
+        assert_eq!(
+            found.diagnostics.len(),
+            1,
+            "one error and nothing else: {program}: {}",
+            found.render()
+        );
+        assert!(found.design.find("top.g[0]").is_none(), "{program}");
+        assert!(found.design.find("top.h[0]").is_none(), "{program}");
+    }
+    // Each loop nested in the block is refused.
+    let found = systemverilog(concat!(
+        "module top; genvar i;\n",
+        "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+        "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+        "    for (i = 0; i < 2; i = i + 1) begin : k reg q; end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        vec![
+            format!("top.sv:3:10: {SAME}"),
+            format!("top.sv:4:10: {SAME}")
+        ]
+    );
+    // The same in a generate region read as Verilog-2005.
+    let found = plain(concat!(
+        "module top; genvar i;\n",
+        "  generate\n",
+        "    for (i = 0; i < 2; i = i + 1) begin : g\n",
+        "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+        "    end\n",
+        "  endgenerate\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        vec![format!("top.v:4:12: {SAME}")]
+    );
+    for program in [
+        // The header of the nested loop declares a genvar of its own.
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar i = 0; i < 2; i = i + 1) begin : h initial $display(\"h %m\"); end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar i = 0; i < 2; i = i + 1) begin : h initial $display(\"h %m\"); end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        // Two loops side by side over one genvar are not nested.
+        concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g initial $display(\"g %m\"); end\n",
+            "  for (i = 2; i < 4; i = i + 1) begin : h initial $display(\"h %m\"); end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g initial $display(\"g %m\"); end\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : h initial $display(\"h %m\"); end\n",
+            "endmodule\n",
+        ),
+        // Nested loops over two genvars.
+        concat!(
+            "module top; genvar i, j;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (j = 0; j < 2; j = j + 1) begin : h initial $display(\"h %m\"); end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar j = 0; j < 2; j = j + 1) begin : h initial $display(\"h %m\"); end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    ] {
+        let found = systemverilog(program);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{program}: {}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "{program}");
+        assert!(found.design.find("top.g[1]").is_some(), "{program}");
+    }
+    // The last of them: the inner loop runs in each iteration of the outer.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+        "    for (genvar j = 0; j < 2; j = j + 1) begin : h wire w; end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    for path in [
+        "top.g[0].h[0]",
+        "top.g[0].h[1]",
+        "top.g[1].h[0]",
+        "top.g[1].h[1]",
+    ] {
+        assert!(found.design.find(path).is_some(), "{path}");
+    }
+}
+
 /// Every scope of elaboration that evaluates a constant has the typing
 /// layer's evaluator read an index of a string (#516): a parameter
 /// initializer, a declaration bound of the lowering pass and a `$display`
