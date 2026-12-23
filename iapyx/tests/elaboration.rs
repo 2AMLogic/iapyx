@@ -31583,6 +31583,41 @@ fn subroutine_body_ports_size_constant_calls() {
 }
 
 #[test]
+fn subroutine_body_ports_diagnose_names_in_constant_call_ranges() {
+    let readers: [(Reader, &str); 2] = [(plain, "top.v"), (systemverilog, "top.sv")];
+    for (read, file) in readers {
+        for (bound, message) in [
+            ("ZZZ", "`ZZZ` is not a name this scope knows"),
+            (
+                "s.Q",
+                "`s.Q` is a hierarchical name: a constant expression reads none \
+                 (IEEE 1800-2017 §6.20.2, §11.2.1)",
+            ),
+        ] {
+            for (declaration, column) in [
+                (format!("input [{bound}-1:0] a;"), 8),
+                (format!("reg [{bound}-1:0] a; input a;"), 6),
+                (format!("parameter N={bound}; input [N-1:0] a;"), 13),
+            ] {
+                let found = read(&format!(
+                    "module sub; parameter Q = 3; endmodule\n\
+                     module top; sub s();\n\
+                     function [15:0] f;\n\
+                     {declaration}\n\
+                     f = a; endfunction\n\
+                     wire [f(21)-1:0] w; endmodule"
+                ));
+                assert_eq!(
+                    problems(&found, Severity::Error),
+                    [format!("{file}:4:{column}: {message}")],
+                    "{declaration}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn subroutine_body_ports_report_conflicts_and_invalid_parameters_once() {
     for read in [plain, systemverilog] {
         for (declarations, diagnostic) in [
