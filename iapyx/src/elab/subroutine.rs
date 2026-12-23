@@ -8,7 +8,7 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
-use super::decl::{inherits_port_type, ConstantSite, View};
+use super::decl::{ConstantSite, View};
 use super::expr::binary_op;
 use super::{direction_of, plan, Ctx, Elaborator, NonValueName};
 use crate::body_rules::{self, Body, Rule};
@@ -974,7 +974,8 @@ impl Elaborator<'_> {
     /// The arguments an ANSI-style header lists (IEEE 1364-2001 §10.2.1,
     /// §10.3.1; IEEE 1800 §13.3): each with the direction it writes, or
     /// that of the argument before it, and `input` for the first. A bare
-    /// name inherits the whole declaration before it. The default value of
+    /// name inherits the whole declaration before it, and is of type `logic`
+    /// when it is the first (IEEE 1800 §13.3, §13.4). The default value of
     /// an input is read (IEEE 1800 §13.5.4); one on an `output`, an
     /// `inout` or a `ref` argument is reported where it stands. Read as
     /// Verilog-2005, a default is refused with the declaration.
@@ -1013,21 +1014,14 @@ impl Elaborator<'_> {
                     default = None;
                 }
             }
-            let base = if inherits_port_type(node) {
-                previous.as_ref().map(|(_, view)| view.clone())
-            } else {
-                let scan = self.scan(node);
-                Some(self.view(ctx, node, &scan, None))
+            let base = match &previous {
+                Some((_, view)) if port.inherits_type() => view.clone(),
+                _ => {
+                    let scan = self.scan(node);
+                    self.view(ctx, node, &scan, None)
+                }
             };
             let item = item.unwrap_or_else(|| node.clone());
-            let Some(base) = base else {
-                self.unsupported(
-                    Section::TasksFunctions,
-                    loc,
-                    "an argument with no declaration before it to inherit",
-                );
-                continue;
-            };
             let view = self.with_unpacked(ctx, &base, &item);
             previous = Some((direction, base));
             let formal = Formal {
@@ -1088,13 +1082,7 @@ impl Elaborator<'_> {
             .and_then(direction_of)
             .or(previous.as_ref().map(|(direction, _, _)| *direction))
             .unwrap_or(Direction::Input);
-        let inherits = inherits_port_type(port.syntax())
-            || (!port.syntax().language().is_systemverilog()
-                && port
-                    .syntax()
-                    .children_with_tokens()
-                    .all(|part| part.is_trivia() || part.kind() == NAME));
-        let (base, can_complete) = if inherits {
+        let (base, can_complete) = if port.inherits_type() {
             previous
                 .as_ref()
                 .map(|(_, view, complete)| (view.clone(), *complete))
