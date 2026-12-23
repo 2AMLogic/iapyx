@@ -265,6 +265,12 @@
 //! refuses it with a syntax error, Verilator 5.054 reads it, and elaboration
 //! reports it at the literal, where all three read the one digit the
 //! grammar writes.
+//! Another pins an underscore in the number of a time literal, `1_000ns`
+//! (IEEE 1800-2017 §5.8, A.8.4; §5.7.1, A.8.7): Icarus Verilog 13.0 refuses
+//! it with `Invalid timeunit constant ('_' is not supported).`, Verilator
+//! 5.054 reads it as the number without the underscore, and elaboration
+//! reads it as Verilator does, where all three read the number written
+//! without it.
 //! Another pins a `.*` written more than once in the connections of
 //! an instance (IEEE 1800 §23.3.2.4; Annex A, footnote 29): Verilator 5.054
 //! refuses each `.*` after the first with `Duplicate .* in an instance`,
@@ -2709,6 +2715,68 @@ fn a_decimal_number_with_a_second_x_or_z_digit_is_refused_as_icarus_refuses_it()
                         "{simulator} {version} {changed}: `{literal}` as a {place}: {printed}"
                     ));
                 }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An underscore in the number of a time literal, `1_000ns` and `1_0.2_5ns`
+/// (IEEE 1800-2017 §5.8, A.8.4; §5.7.1, A.8.7): `time_literal` writes
+/// `unsigned_number time_unit` or `fixed_point_number time_unit`, and each
+/// of the numbers is decimal digits with an underscore between two of them.
+/// Icarus Verilog 13.0 refuses each with `Invalid timeunit constant ('_' is
+/// not supported).` and Verilator 5.054 reads it. Elaboration follows the
+/// standard and Verilator: the underscore is ignored, and all three print
+/// the same for the numbers written without it. `elaboration-coverage.md`
+/// records the disagreement.
+#[test]
+fn an_underscore_in_the_number_of_a_time_literal_is_read_as_verilator_reads_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "time-literal-underscore");
+    let changed = "reads an underscore in the number of a time literal otherwise than \
+                   docs/elaboration-coverage.md records; make the record again";
+    let refusal = "Invalid timeunit constant ('_' is not supported).";
+    let printed = ["top P=1000 Q=1025"];
+    let module = |p: &str, q: &str| {
+        format!(
+            "module top;\n  timeunit 1ns; timeprecision 1ps;\n  \
+             localparam real P = {p}, Q = {q};\n  \
+             initial $display(\"%m P=%0d Q=%0d\", P, Q * 100);\nendmodule\n"
+        )
+    };
+    // Each program, and whether Icarus Verilog 13.0 reads it.
+    let programs = [
+        (module("1_000ns", "1_0.2_5ns"), false),
+        (module("1000ns", "10.25ns"), true),
+    ];
+    let mut failures = Vec::new();
+    for (index, (program, icarus_reads)) in programs.into_iter().enumerate() {
+        match ours(&program, Language::SystemVerilog) {
+            Ok(found) if found == printed => {}
+            found => failures.push(format!("iapyx {changed}: {found:?}")),
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let found = if *simulator == "iverilog" {
+                match run_iverilog(&source, work.path(), index) {
+                    Ok(output) if icarus_reads && lines(&output) == printed => Ok(()),
+                    // What is refused is the underscore, as the message says.
+                    Err(error) if !icarus_reads && error.contains(refusal) => Ok(()),
+                    found => Err(format!(
+                        "was expected to {}: {found:?}",
+                        if icarus_reads { "read it" } else { "refuse it" }
+                    )),
+                }
+            } else {
+                match run_verilator(&source, work.path(), index) {
+                    Ok(output) if lines(&output) == printed => Ok(()),
+                    found => Err(format!("was expected to read it: {found:?}")),
+                }
+            };
+            if let Err(error) = found {
+                failures.push(format!("{simulator} {version} {changed}: {error}"));
             }
         }
     }
