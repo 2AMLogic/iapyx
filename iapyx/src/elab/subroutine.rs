@@ -386,8 +386,14 @@ impl Elaborator<'_> {
         }
         // A default value is lowered once, in the scope of the subroutine
         // and as the body is, so it names the arguments and the variables
-        // of the body as a statement of the body does (IEEE 1800
-        // §13.5.4); a call that leaves the argument out passes it.
+        // of the body as a statement of the body does. A name an argument
+        // declared before the default and the scope that declares the
+        // subroutine both know is the argument, the local item (IEEE
+        // 1800-2017 §23.9); the names the subroutine does not declare are
+        // read where it is declared (§13.5.3). The constant evaluator reads
+        // a default by the same rule (`BoundArguments` in
+        // `typing/const_fn.rs`). A call that leaves the argument out
+        // passes it.
         for (index, default) in defaults {
             arguments[index].default = Some(self.lower_expr(inner, &default));
         }

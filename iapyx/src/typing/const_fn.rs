@@ -10,7 +10,7 @@
 
 mod validate;
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -23,7 +23,9 @@ use crate::body_rules::{self, Rule};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
 use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum, name_range};
 use crate::typing::diagnostics::Diagnostics;
-use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF};
+use crate::typing::evaluator::{
+    checked_total, Context, Evaluated, Evaluator, Options, Spendings, Unwrapped, ValueProbe, SELF,
+};
 use crate::typing::expr::{
     integral_bits, signs_together, value_selections, variable_read, Bound, ReadPath, Selected,
     Selection,
@@ -178,6 +180,17 @@ impl Resolver for Locals<'_> {
         )
     }
 
+    fn is_unvalued_local(&self, name: &str) -> bool {
+        match self.bindings.borrow().get(identifier_key(name)) {
+            Some(
+                Local::Variable(binding, _)
+                | Local::FunctionResult(binding, _)
+                | Local::ReadOnly(binding),
+            ) => !self.read_values || matches!(binding, Binding::Value { value: None, .. }),
+            Some(Local::ConstantOrType(_)) | None => false,
+        }
+    }
+
     /// The function's own name is a variable of the frame; a call of it is
     /// still a call of the function.
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
@@ -197,21 +210,83 @@ impl Resolver for Locals<'_> {
     }
 }
 
-/// The scope of a default value: the scope where the function was declared
-/// (IEEE 1800-2017 §13.5.3), and under it the arguments a call has bound so
-/// far. A default names an argument declared before it, as `input int b =
-/// a + 1` does, and lowering reads it among the arguments too. A name the
-/// declaring scope knows keeps that reading, which
-/// `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`
-/// holds.
+/// Values that determine which reads a call in a skipped operand would make.
+/// Each call caches folds of its own actuals. A default's type lookups never
+/// need to populate this cache.
+#[derive(Clone, Copy)]
+struct ArgumentValues<'a> {
+    caller: &'a dyn Resolver,
+    options: Options,
+    spendings: &'a Spendings,
+    before: usize,
+    ports: &'a [ast::TfPort],
+    actuals: &'a [Option<ast::Arg>],
+    by_name: &'a HashMap<&'a str, (usize, OnceCell<Option<Value>>)>,
+}
+
+impl ArgumentValues<'_> {
+    fn value(&self, name: &str, ty: &DataType, scope: &BoundArguments<'_>) -> Option<Value> {
+        let (index, value) = self.by_name.get(name)?;
+        value
+            .get_or_init(|| {
+                // Each speculative fold gets its own statement allowance.
+                // Keep the enclosing depth when one argument needs another.
+                let spendings = Rc::new(Spendings {
+                    depth: self.spendings.depth.clone(),
+                    calls: self.spendings.calls.clone(),
+                    ..Spendings::default()
+                });
+                // A supplied expression belongs to the caller. An earlier
+                // omitted default can see only the formals preceding it.
+                let earlier = BoundArguments {
+                    values: Some(ArgumentValues {
+                        before: *index,
+                        spendings: &spendings,
+                        ..*self
+                    }),
+                    ..*scope
+                };
+                let supplied = self.actuals[*index].as_ref();
+                let scope = if supplied.is_some() {
+                    self.caller
+                } else {
+                    &earlier
+                };
+                let mut diagnostics = Diagnostics::new();
+                let mut probe = Evaluator::with_options(scope, &mut diagnostics, self.options);
+                probe.spendings = Rc::clone(&spendings);
+                probe.value_probe = Some(ValueProbe::SkippedOperand);
+                let value = match supplied {
+                    Some(arg) => probe.argument_typed(arg, ty, true).value,
+                    None => probe.evaluate(&self.ports[*index].default_value()?, Some(ty)),
+                };
+                if diagnostics.is_empty() {
+                    value.map(|v| v.convert_to(ty))
+                } else {
+                    None
+                }
+            })
+            .clone()
+    }
+}
+
+/// The scope of a default value: the arguments a call has bound so far, and
+/// outside them the scope where the function was declared. A default is
+/// written in the function, so a name in it is the argument declared before
+/// it when there is one, whatever the declaring scope declares by that name:
+/// the local item is the one used (IEEE 1800-2017 §23.9). Every other name
+/// is read where the function was declared and never where it is called
+/// (§13.5.3). Lowering reads a default the same way, in the scope of the
+/// subroutine.
 ///
 /// An argument is a variable of the function, whatever the call bound to
 /// it. The default of a constant function shall be a constant expression
 /// (§13.4.3), and a variable is no operand of one (§11.2.1), so a call read
 /// for its value gives the default the type of an argument and not its
 /// value (`constant_call`): `$bits(a)` is read, and `a + 1` is refused at
-/// the name. A call read for its type alone, or lowered to run, reads the
-/// default with what it bound.
+/// the name. A call read for its type alone binds no values, so a dimension
+/// an argument selects stays unknown. A call in a skipped operand reads the
+/// default with the values it would bind.
 ///
 /// The type of a port is read in the same scope (`port_types`), above the
 /// arguments declared before it and with their types alone, whatever the
@@ -219,19 +294,22 @@ impl Resolver for Locals<'_> {
 struct BoundArguments<'a> {
     parent: &'a dyn Resolver,
     bound: &'a BTreeMap<String, Binding>,
+    values: Option<ArgumentValues<'a>>,
     /// The call is read for its value, as a constant function call.
     constant_call: bool,
 }
 
 impl BoundArguments<'_> {
-    /// The argument `name` is, when the declaring scope does not know the
+    /// The argument `name` is, when one declared before the default has the
     /// name.
     fn argument(&self, name: &str) -> Option<&Binding> {
-        let binding = self.bound.get(identifier_key(name))?;
-        self.parent
-            .lookup_type(&[name])
-            .is_none()
-            .then_some(binding)
+        let key = identifier_key(name);
+        let binding = self.bound.get(key)?;
+        if let Some(values) = self.values {
+            let (index, _) = values.by_name.get(key)?;
+            return (*index < values.before).then_some(binding);
+        }
+        Some(binding)
     }
 }
 
@@ -253,14 +331,23 @@ impl Resolver for BoundArguments<'_> {
         match self.argument(name) {
             Some(_) if !rest.is_empty() => None,
             Some(binding) if self.constant_call => binding.ty().cloned().map(Binding::variable),
+            Some(Binding::Value { ty, value: None }) => Some(Binding::Value {
+                ty: ty.clone(),
+                value: self
+                    .values
+                    .and_then(|values| values.value(identifier_key(name), ty, self)),
+            }),
             Some(binding) => Some(binding.clone()),
             None => self.parent.lookup(path),
         }
     }
 
     fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
-        match path.first().and_then(|name| self.argument(name)) {
-            Some(_) => self.lookup(path),
+        let (name, rest) = path.split_first()?;
+        match self.argument(name) {
+            Some(_) if !rest.is_empty() => None,
+            Some(binding) if self.constant_call => binding.ty().cloned().map(Binding::variable),
+            Some(binding) => Some(binding.clone()),
             None => self.parent.lookup_type(path),
         }
     }
@@ -279,12 +366,25 @@ impl Resolver for BoundArguments<'_> {
         self.argument(name).is_none() && self.parent.is_hierarchical_receiver(name)
     }
 
+    /// An argument hides a function of its name, so a call of the name in a
+    /// default calls nothing.
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
-        self.parent.function(path)
+        match path.first().and_then(|name| self.argument(name)) {
+            Some(_) => None,
+            None => self.parent.function(path),
+        }
     }
 
     fn is_const_variable(&self, name: &str) -> bool {
         self.argument(name).is_none() && self.parent.is_const_variable(name)
+    }
+
+    fn is_unvalued_local(&self, name: &str) -> bool {
+        self.argument(name).is_some()
+            && matches!(
+                self.lookup(&[name]),
+                Some(Binding::Value { value: None, .. })
+            )
     }
 
     fn is_net(&self, name: &str) -> bool {
@@ -346,7 +446,7 @@ impl<'a> Evaluator<'a> {
     /// require. A string expression under `$bits` needs a value even though
     /// the query and any referenced functions are never run.
     pub(super) fn skipped_logical_operand(&mut self, operand: &SyntaxElement) -> Evaluated {
-        if self.probing_constant || self.scope.is_constant_function() {
+        if self.value_probe.is_some() || self.scope.is_constant_function() {
             return self.eval_element(operand, SELF, false);
         }
         let SyntaxElement::Node(node) = operand else {
@@ -410,7 +510,7 @@ impl<'a> Evaluator<'a> {
     ) -> Option<Value> {
         let mut diagnostics = Diagnostics::new();
         let mut probe = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
-        probe.probing_constant = true;
+        probe.value_probe = Some(ValueProbe::SkippedOperand);
         let value = read(&mut probe);
         if diagnostics.is_empty() {
             value
@@ -649,7 +749,7 @@ impl<'a> Evaluator<'a> {
         let Some(name) = function.name() else {
             return self.error(range, "the function has no name");
         };
-        let Some(variables) = self.bind_arguments(function, name, args, range, want) else {
+        let Some(variables) = self.bind_arguments(function, name, args, node, want) else {
             return Self::poison();
         };
         if !want {
@@ -886,9 +986,10 @@ impl<'a> Evaluator<'a> {
         function: &ast::FunctionDecl,
         name: &str,
         args: Option<&ast::ArgList>,
-        range: TextRange,
+        node: &SyntaxNode,
         want: bool,
     ) -> Option<BTreeMap<String, Binding>> {
+        let range = node.text_range();
         let ports: Vec<ast::TfPort> = function.ports().collect();
         let actuals = validate::match_arguments(name, &ports, args, range)
             .map_err(|(range, message)| self.diags.error(range, message))
@@ -896,8 +997,28 @@ impl<'a> Evaluator<'a> {
         let lexical = FunctionScope::new(self.scope, function);
         let declaring_scope = lexical.resolver();
         let port_types = self.port_types(function, &ports, declaring_scope, range)?;
+        if let Some(reads) = &self.skipped_reads {
+            if let Some(last_default) = actuals.iter().rposition(Option::is_none) {
+                reads
+                    .borrow_mut()
+                    .record_default_formals(node, &port_types[..last_default]);
+            }
+        }
+        let fold = !want && self.folding_skipped_predicates();
+        let by_name = fold.then(|| {
+            ports
+                .iter()
+                .enumerate()
+                .filter_map(|(index, port)| {
+                    Some((identifier_key(port.name()?), (index, OnceCell::new())))
+                })
+                .collect()
+        });
+        let spendings = Rc::clone(&self.spendings);
         let mut variables = BTreeMap::new();
-        for ((port, supplied), port_type) in ports.iter().zip(actuals).zip(port_types) {
+        for (position, ((port, supplied), port_type)) in
+            ports.iter().zip(&actuals).zip(port_types).enumerate()
+        {
             let (Some(port_name), Some(port_type)) = (port.name(), port_type) else {
                 continue;
             };
@@ -905,30 +1026,55 @@ impl<'a> Evaluator<'a> {
             let ctx = Context::of_target(&port_type);
             let supplied = supplied.as_ref();
             let supplied_range = supplied.map_or(range, |argument| argument.syntax().text_range());
-            // The default of a port is read where the function was declared,
-            // above the arguments bound before it, a pattern at its top in
-            // the type of the port (§10.9). A call read for its value is a
-            // constant function call, whose default reads no argument's
-            // value (§13.4.3).
+            // The default of a port is read among the arguments bound before
+            // it, and outside them where the function was declared, a
+            // pattern at its top in the type of the port (§10.9).
             let default_scope = BoundArguments {
                 parent: declaring_scope,
                 bound: &variables,
-                constant_call: want,
+                values: by_name.as_ref().map(|by_name| ArgumentValues {
+                    caller: self.scope,
+                    options: self.options,
+                    spendings: &spendings,
+                    before: position,
+                    ports: &ports,
+                    actuals: &actuals,
+                    by_name,
+                }),
+                // A skipped operand may need the run-time result to determine
+                // which arm it would read, and a skipped call runs its body in
+                // a private frame for the same reason. Neither probe supplies
+                // a constant expression value.
+                constant_call: want
+                    && self.value_probe != Some(ValueProbe::SkippedOperand)
+                    && self.skipped_call_probe.is_none(),
             };
-            let read_default = |evaluator: &mut Self, want: bool| -> Option<Evaluated> {
-                let default = port.default_value()?;
-                let probing_constant = evaluator.probing_constant;
+            let read_default = |evaluator: &mut Self, default: &SyntaxNode| -> Evaluated {
+                let value_probe = evaluator.value_probe;
                 let mut default_in = evaluator.in_scope(&default_scope);
-                default_in.probing_constant = probing_constant;
-                Some(
-                    default_in
-                        .assignment_pattern(&default, Some(&port_type), want)
-                        .unwrap_or_else(|| default_in.value_of_node(&default, ctx, want)),
-                )
+                default_in.value_probe = value_probe;
+                default_in
+                    .assignment_pattern(default, Some(&port_type), want)
+                    .unwrap_or_else(|| default_in.value_of_node(default, ctx, want))
             };
             let evaluated = match supplied {
                 Some(argument) => self.argument_typed(argument, &port_type, want),
-                None => read_default(self, want)?,
+                None => {
+                    let default = port.default_value()?;
+                    // This call's arguments decide what the default reads,
+                    // so what typing finds in it is recorded for this call
+                    // alone: another call of the function reads the same
+                    // syntax with its own arguments.
+                    let outer = self
+                        .skipped_reads
+                        .as_ref()
+                        .map(|reads| reads.borrow_mut().enter_default(&default, node));
+                    let evaluated = read_default(self, &default);
+                    if let (Some(reads), Some(outer)) = (&self.skipped_reads, outer) {
+                        reads.borrow_mut().path = outer;
+                    }
+                    evaluated
+                }
             };
             if evaluated.ty == DataType::Error {
                 return None;
@@ -950,24 +1096,18 @@ impl<'a> Evaluator<'a> {
                 );
                 return None;
             }
-            let value = if !want && self.folding_skipped_predicates() {
-                if let Some(argument) = supplied {
-                    self.skipped_value(|probe| {
-                        probe.argument_typed(argument, &port_type, true).value
-                    })
-                } else {
-                    self.in_scope(&default_scope).skipped_value(|probe| {
-                        let default = port.default_value()?;
-                        probe
-                            .assignment_pattern(&default, Some(&port_type), true)
-                            .unwrap_or_else(|| probe.value_of_node(&default, ctx, true))
-                            .value
-                    })
-                }
+            let value = if fold {
+                default_scope
+                    .values
+                    .and_then(|values| values.value(key, &port_type, &default_scope))
             } else {
-                evaluated.value
+                // A call read for its type binds no values, whether or not
+                // typing an actual happened to find one.
+                evaluated
+                    .value
+                    .filter(|_| want)
+                    .map(|value| value.convert_to(&port_type))
             };
-            let value = value.map(|value| value.convert_to(&port_type));
             variables.insert(
                 key.to_owned(),
                 Binding::Value {
@@ -1053,6 +1193,7 @@ impl<'a> Evaluator<'a> {
             let scope = BoundArguments {
                 parent: declaring_scope,
                 bound: &earlier,
+                values: None,
                 constant_call: true,
             };
             let mut signature = self.in_scope(&scope);
@@ -1602,10 +1743,10 @@ impl Frame<'_> {
             read_values: false,
             ..locals
         };
-        let probing_constant = evaluator.probing_constant;
+        let value_probe = evaluator.value_probe;
         let mut inner = evaluator.in_scope(&locals);
         inner.constant_scope = &declarations;
-        inner.probing_constant = probing_constant;
+        inner.value_probe = value_probe;
         // A pop written as an operand of a larger expression writes the
         // queue while the expression is read (`pop_operand`), and `first`,
         // `last`, `next` and `prev` of an associative array write the key
