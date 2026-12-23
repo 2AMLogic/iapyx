@@ -584,7 +584,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   a function's return variable, or of an implicitly typed input, output or
   inout argument declared in the body, initializes that object. The separate
   variable declaration supplies the argument's type in declaration order,
-  including bounds that name preceding local parameters. Conflicting ranges
+  including bounds that name preceding local parameters, and also when it
+  stands above the port and is read ahead of the body for the type of an
+  argument; the port then gives the object its direction. Conflicting ranges
   and signing are errors, and an explicitly typed argument cannot be
   redeclared. An initializer on a `ref` argument is not supported, and a
   second variable declaration of a name is a duplicate. The initializer's
@@ -610,7 +612,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   local variables and parameters of a `static` subroutine that has an
   initializer, and those of an initialized variable written `static`.
   The other declaration diagnostics wait until
-  a call reaches the subroutine. A function only a constant expression calls
+  a call reaches the subroutine. A name the ports, the parameters or the
+  variables of the subroutine declare twice is the program's error and not
+  the call's: it is reported at once, at the later declaration with a note
+  at the first, whether or not anything calls the subroutine. A function
+  only a constant expression calls
   has its body read by the constant evaluator. The rules of a body that
   need neither a type nor a scope are decided once for the two readers, in
   `iapyx/src/body_rules.rs`, as `iapyx/src/connections.rs` decides the
@@ -618,7 +624,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `break` and a `continue` outside a loop, a `return` the subroutine does
   not return, a timing control in a function and the loop variables of a
   `foreach`, each reported by the reader that meets the body, where the
-  statement stands and in the words of that reader. A call in an expression
+  statement stands and in the words of that reader. Where both readers
+  meet a body, the lowering's word on a name declared twice stands and the
+  evaluator's is not added; a name two statements of the body declare
+  twice is the evaluator's report alone where only a constant expression
+  calls the function. A call in an expression
   or as a statement names the subroutine it declares, and the nearest
   declaration supplies it; a task called without parentheses, `nop;`, is
   a call with no arguments. A named argument binds to the argument of its

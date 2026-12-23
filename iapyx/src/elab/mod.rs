@@ -269,7 +269,7 @@ pub(crate) struct Elaborator<'a> {
     /// only if a call the design lowers reaches them: a default value of an
     /// argument, an automatic initializer, or a type it does not read.
     /// Static initializer diagnostics are reported during elaboration
-    /// independently of calls.
+    /// independently of calls, and so is a name declared twice.
     deferred: HashMap<SubroutineId, Vec<Diagnostic>>,
     /// The diagnostics of a subroutine declaration or automatic initializer,
     /// held back until a call reaches it.
@@ -292,6 +292,14 @@ pub(crate) struct Elaborator<'a> {
     /// The scope of the plan each instance and generate block of the design
     /// was lowered from.
     plan_scopes: HashMap<ScopeId, plan::ScopeId>,
+    /// Where each name declared twice was reported, by unit and start.
+    declared_twice: std::collections::HashSet<(u32, u32)>,
+    /// What the typing layer reported of a constant function, a name it
+    /// declares twice. The lowering declares the ports, the parameters and
+    /// the variables of a subroutine itself, with a note at the first
+    /// declaration, so each word is held until every scope is lowered and
+    /// is reported only where the lowering reported none.
+    held_duplicates: Vec<Diagnostic>,
     /// The hierarchical names of the expressions lowered so far, resolved
     /// when every scope has declared what it holds.
     references: References,
@@ -351,6 +359,8 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         subroutine_nodes: HashMap::new(),
         body_in_order: None,
         plan_scopes: HashMap::new(),
+        declared_twice: std::collections::HashSet::new(),
+        held_duplicates: Vec::new(),
         references: References::default(),
     };
     elaborator.run();
@@ -422,10 +432,16 @@ impl Elaborator<'_> {
             self.lower_scope(hierarchy, root, None);
         }
         self.resolve_references();
+        self.report_held_duplicates();
     }
 
     fn hierarchy_diagnostic(&mut self, diagnostic: &Diagnostic) {
         if diagnostic.code == Code::Duplicate {
+            if diagnostic.section == Some(Section::Typing) {
+                // The typing layer's word on a constant function, which
+                // the lowering may report itself.
+                self.held_duplicates.push(diagnostic.clone());
+            }
             // Lowering reports duplicate definitions and block labels with
             // a note at the earlier declaration.
             return;
@@ -550,11 +566,39 @@ impl Elaborator<'_> {
         if !self.reported.insert(key) {
             return false;
         }
+        if let (Code::Duplicate, Some(loc)) = (diagnostic.code, diagnostic.loc) {
+            self.declared_twice.insert((loc.unit, loc.start));
+        }
         if let (Code::Unsupported, Some(loc)) = (diagnostic.code, diagnostic.loc) {
             self.builder.add_unread(loc);
         }
         self.diagnostics.push(diagnostic);
         true
+    }
+
+    /// Holds what the typing layer reported of a constant function, a name
+    /// it declares twice ([`Self::report_held_duplicates`]).
+    pub(crate) fn hold_duplicate(&mut self, diagnostic: &Diagnostic) {
+        self.held_duplicates.push(diagnostic.clone());
+    }
+
+    /// Reports the names declared twice that the typing layer found in a
+    /// constant function, each unless the lowering reported a name declared
+    /// twice at the same place: the lowering declares the ports, the
+    /// parameters and the variables of a subroutine itself, and its word
+    /// stands where it has one, with a note at the first declaration. The
+    /// statements of a body are lowered for a call that runs alone, so a
+    /// name two of them declare twice is the typing layer's report where
+    /// only a constant expression calls the function.
+    fn report_held_duplicates(&mut self) {
+        for diagnostic in std::mem::take(&mut self.held_duplicates) {
+            let reported = diagnostic
+                .loc
+                .is_some_and(|loc| self.declared_twice.contains(&(loc.unit, loc.start)));
+            if !reported {
+                self.report(diagnostic);
+            }
+        }
     }
 
     fn design(&self) -> &crate::design::Design {

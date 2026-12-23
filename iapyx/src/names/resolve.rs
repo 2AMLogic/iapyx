@@ -10471,18 +10471,19 @@ impl Builder {
         element: ElementId,
         inst: &SyntaxNode,
     ) {
-        let Some(params) = inst
-            .child_node(PARAM_VALUE_ASSIGNMENT)
-            .and_then(|params| params.child_node(PARAM_VALUE_LIST))
-        else {
+        // Only a gate or a primitive takes a delay, and neither is
+        // instantiated here, so the bare `#value` is the first ordered
+        // value.
+        let values = ast::Instantiation::from_syntax(inst.clone()).param_values(false);
+        if values.is_empty() {
             return;
-        };
+        }
         // A single bind can supply arguments in several distinct target
         // scopes, and reads them once in each.
         let target = (self.in_bind == InBind::Target).then_some(scope);
         if !self
             .checked_parameters
-            .insert((Use::at(file, &params), target))
+            .insert((Use::at(file, inst), target))
         {
             return;
         }
@@ -10517,7 +10518,7 @@ impl Builder {
             })
             .unwrap_or_default();
         let mut position = 0;
-        for value in params.child_nodes(PARAM_VALUE) {
+        for value in values {
             let name = value.child_node(NAME);
             let (symbol, argument) = if let Some(name) = name {
                 let symbol = self.named_instance_parameter(scope, file, element, name);
