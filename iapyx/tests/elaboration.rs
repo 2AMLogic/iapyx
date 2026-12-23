@@ -35056,6 +35056,32 @@ fn subroutine_body_ports_and_their_completions_read_the_declarations_above_each(
                 4,
                 4,
             ),
+            // A parameter of the body sizes `b`, whose width completes `a`
+            // above it.
+            (
+                "parameter W = 4; input a; input [W-1:0] b; localparam J = $bits(b);
+                reg [J-1:0] a;",
+                "1,1",
+                4,
+                4,
+            ),
+            // `b` keeps the module's `N` when a declaration below reads it.
+            (
+                "input a; input [N-1:0] b; parameter N = 2; localparam J = $bits(b);
+                reg [J-1:0] a;",
+                "1,1",
+                3,
+                3,
+            ),
+            // `J` reads the type `a` has once the body completes it, from
+            // the declaration below `J` and the port above it.
+            (
+                "input [7:0] c; input a; localparam J = $bits(a) + 1; input [J-1:0] b;
+                reg [$bits(c)-1:0] a;",
+                "1,1,1",
+                8,
+                9,
+            ),
         ] {
             let found = read(&format!(
                 "module top; localparam N = 3; function integer f; {declarations}
@@ -35081,6 +35107,39 @@ fn subroutine_body_ports_and_their_completions_read_the_declarations_above_each(
                 found.design.r#type(w.ty).width(),
                 Some(100 * a + b),
                 "{declarations}: the constant call"
+            );
+        }
+    }
+}
+
+/// A port waits for the declaration that completes an argument it names,
+/// and that declaration reads a port after the waiting one: the argument of
+/// the function, not the module's `c`. A name the body declares between the
+/// two is not one the waiting port reads.
+#[test]
+fn a_constant_call_reads_a_port_after_the_one_that_waits() {
+    for read in [plain, systemverilog] {
+        for (declarations, b) in [
+            (
+                "input a; input [$bits(a)-1:0] b; input [7:0] c; reg [$bits(c)-1:0] a;",
+                8,
+            ),
+            (
+                "input a; input [$bits(a)+N-1:0] b; localparam N = 5; input [N-1:0] c;
+                reg [$bits(c)-1:0] a;",
+                8,
+            ),
+        ] {
+            let found = read(&format!(
+                "module top; localparam N = 3; localparam c = 0; function integer f;
+                {declarations} f = $bits(b); endfunction wire [f(1,1,1):1] w; endmodule"
+            ));
+            let w = found.design.object(object(&found, "top.w"));
+            assert_eq!(
+                found.design.r#type(w.ty).width(),
+                Some(b),
+                "{declarations}: {}",
+                found.render()
             );
         }
     }

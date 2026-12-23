@@ -15904,6 +15904,14 @@ fn a_completed_argument_can_use_the_width_of_a_later_argument() {
             8,
             true,
         ),
+        (
+            "localparam int W = 3;",
+            "parameter W = 4; input a; input [W-1:0] b;",
+            "reg [N-1:0] a;",
+            "100*$bits(a) + N",
+            404,
+            true,
+        ),
     ]
     .into_iter()
     .enumerate()
