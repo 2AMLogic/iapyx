@@ -19004,7 +19004,7 @@ fn a_constant_function_reports_a_name_declared_twice_in_one_scope() {
             "n",
         ),
         (
-            "function automatic int f(); input [7:0] n; int n; return n; endfunction",
+            "function automatic int f; input [7:0] n; int n; return n; endfunction",
             "f(1)",
             "n",
         ),
@@ -19109,12 +19109,12 @@ fn a_constant_function_reports_a_name_declared_twice_in_one_scope() {
             2,
         ),
         (
-            "function automatic int f(); input n, m; integer n; integer m; return n + m; \
+            "function automatic int f; input n, m; integer n; integer m; return n + m; \
              endfunction localparam int R = f(1, 2);",
             3,
         ),
         (
-            "function automatic int f(); input n; integer n; return n; endfunction \
+            "function automatic int f; input n; integer n; return n; endfunction \
              localparam int R = f(1);",
             1,
         ),
@@ -19125,6 +19125,42 @@ fn a_constant_function_reports_a_name_declared_twice_in_one_scope() {
             Some(value),
             "{declarations}"
         );
+    }
+}
+
+/// A port the body of a function declares when the header lists its ports in
+/// parentheses is no argument of the function, and an empty list is a list
+/// (IEEE 1800-2017 A.2.6). A constant call that fits the header's list has
+/// its value, and one that gives the body port a value gives more arguments
+/// than the function takes, whether the list is empty or not and whether or
+/// not the call is evaluated. Elaboration reports the declaration itself.
+#[test]
+fn a_port_of_the_body_beside_a_port_list_is_no_argument_of_a_constant_call() {
+    for (function, fits, exceeds, count) in [
+        (
+            "function automatic int f(); input [7:0] n; return 5; endfunction",
+            "f()",
+            "f(1)",
+            "0 arguments",
+        ),
+        (
+            "function automatic int f(input int a); input [7:0] n; return a; endfunction",
+            "f(5)",
+            "f(5, 1)",
+            "1 argument",
+        ),
+    ] {
+        let scope = scope_of_sv(&format!("{function} localparam int R = {fits};"));
+        assert_eq!(eval_sv(&scope, "R").to_i128(), Some(5), "{function}");
+        for value in [exceeds.to_owned(), format!("0 ? {exceeds} : 1")] {
+            let (_, diagnostics, source) =
+                scope_reporting(&format!("{function} localparam int R = {value};"));
+            assert_eq!(
+                diagnostics.messages(),
+                [format!("`f` takes at most {count}")],
+                "{source}"
+            );
+        }
     }
 }
 
