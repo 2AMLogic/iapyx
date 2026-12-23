@@ -30913,6 +30913,144 @@ fn disable_fork_wait_fork_and_a_nonblocking_trigger_require_systemverilog() {
     assert!(matches!(stmt(&found, stmts[2]).kind, StmtKind::Wait { .. }));
 }
 
+#[test]
+fn an_event_trigger_holds_the_element_of_an_event_array_or_an_instance_array_it_selects() {
+    let found = systemverilog(concat!(
+        "module sub; event e; endmodule\n",
+        "module top;\n",
+        "  event e[2];\n",
+        "  int i;\n",
+        "  sub u[2] ();\n",
+        "  initial begin\n",
+        "    -> e[0];\n",
+        "    -> e[1];\n",
+        "    -> e[i];\n",
+        "    ->> #2 e[1];\n",
+        "    -> u[1].e;\n",
+        "    -> $root.top.u[1].e;\n",
+        "    @(u[1].e) i = 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        found.design.stmt_text(body),
+        "begin -> e[0]; -> e[1]; -> e[i]; ->> #2 e[1]; -> u[1].e; -> $root.top.u[1].e; \
+         @(u[1].e) i = 1; end"
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    let element = |id: StmtId| {
+        let StmtKind::Trigger {
+            event,
+            nonblocking,
+            control,
+        } = &stmt(&found, id).kind
+        else {
+            panic!("`{}` is no trigger", found.design.stmt_text(id));
+        };
+        let ExprKind::Select {
+            base,
+            select: Select::Bit(index),
+        } = &expr(&found, *event).kind
+        else {
+            panic!("`{}` names no one element", found.design.expr_text(*event));
+        };
+        (
+            refers(&found, *base),
+            found.design.expr_text(*index),
+            *nonblocking,
+            control.is_some(),
+        )
+    };
+    assert_eq!(
+        element(stmts[0]),
+        ("e".to_owned(), "0".to_owned(), false, false)
+    );
+    assert_eq!(
+        element(stmts[1]),
+        ("e".to_owned(), "1".to_owned(), false, false)
+    );
+    assert_ne!(stmt(&found, stmts[0]).kind, stmt(&found, stmts[1]).kind);
+    assert_eq!(
+        element(stmts[2]),
+        ("e".to_owned(), "i".to_owned(), false, false)
+    );
+    let mut objects = Vec::new();
+    references(&found, stmts[2], &mut objects);
+    assert_eq!(
+        objects
+            .iter()
+            .map(|object| found.design.object_path(*object))
+            .collect::<Vec<_>>(),
+        ["top.e", "top.i"]
+    );
+    let StmtKind::Trigger {
+        event,
+        nonblocking: true,
+        control: Some(iapyx::design::TimingControl::Delay(delay)),
+    } = &stmt(&found, stmts[3]).kind
+    else {
+        panic!("`->> #2 e[1];` is a trigger with a delay control");
+    };
+    assert_eq!(found.design.expr_text(*event), "e[1]");
+    assert_eq!(
+        integer(&found, delay.values[0]),
+        (32, "00000000000000000000000000000010".to_owned(), true)
+    );
+    assert_eq!(
+        hierarchical_names(&found),
+        [
+            "u[1].e = top.u[1].e",
+            "$root.top.u[1].e = top.u[1].e",
+            "u[1].e = top.u[1].e",
+        ]
+    );
+    let StmtKind::Event { control, .. } = &stmt(&found, stmts[6]).kind else {
+        panic!("`@(u[1].e) i = 1;` is an event control");
+    };
+    let Ref(waited) = expr(&found, control.items[0].expr).kind else {
+        panic!("`@(u[1].e)` refers to no object");
+    };
+    for id in [stmts[4], stmts[5]] {
+        let StmtKind::Trigger {
+            event,
+            nonblocking: false,
+            control: None,
+        } = &stmt(&found, id).kind
+        else {
+            panic!("`{}` is no blocking trigger", found.design.stmt_text(id));
+        };
+        let Ref(triggered) = expr(&found, *event).kind else {
+            panic!("`{}` refers to no object", found.design.expr_text(*event));
+        };
+        assert_eq!(triggered, waited);
+    }
+
+    let verilog = concat!(
+        "module sub; event e; endmodule\n",
+        "module top;\n",
+        "  event e[2];\n",
+        "  sub u[1:0] ();\n",
+        "  initial begin -> e[1]; -> u[1].e; end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::Verilog2005.parse(verilog);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+    let found = plain(verilog);
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code == Code::Unsupported),
+        "{}",
+        found.render()
+    );
+}
+
 /// In the body of a constant function, `disable fork`, `wait fork` and `->>`
 /// are reported where they stand, as a `disable` of no block, a `wait` and
 /// an event trigger are.
