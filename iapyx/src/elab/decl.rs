@@ -1079,6 +1079,25 @@ impl Elaborator<'_> {
         }
     }
 
+    /// The view of a variable declaration that completes `port`, with the
+    /// packed range the port writes in place of its own, which is not read:
+    /// the two shall be the same. `None` where the port writes no range, or
+    /// where the declaration names a type that has one of its own.
+    pub(super) fn with_range_of(&mut self, port: &View, scan: &Scan) -> Option<View> {
+        let element = scan.element.unwrap_or(Element::Logic);
+        let vector = matches!(element, Element::Logic | Element::Bit);
+        if !port.ranged || scan.complex || scan.type_name.is_some() || !vector {
+            return None;
+        }
+        let packed = self.design().r#type(port.ty).packed.clone();
+        let ty = self.make_type(element, scan.signing, packed, port.loc);
+        Some(View {
+            ty,
+            signing: scan.signing,
+            ..port.clone()
+        })
+    }
+
     /// The type of the type parameter a declaration's data type names, when
     /// it names one. A range or a signing written after the name is not read.
     fn type_parameter_type(

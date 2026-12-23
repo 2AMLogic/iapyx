@@ -13170,6 +13170,106 @@ fn a_port_type_that_reads_the_type_of_an_argument_is_read_as_the_references_read
     }
 }
 
+/// A port type reads an argument whose type is known where the port stands,
+/// whatever the declaration that completes the argument reads: one no
+/// declaration completes, and one written with a range, which the later
+/// declaration repeats (IEEE 1800 §13.3, §13.4). It reads past a query of
+/// an argument in an operand it does not evaluate (§11.3.5, §11.4.11).
+#[test]
+fn a_port_type_that_does_not_need_a_later_declaration_is_read_as_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "port-type-argument-known");
+    let path = work.path().join("top.sv");
+    let bodies = [
+        (
+            "input [7:0] x; input [7:0] a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a;",
+            "1, 1, 1",
+            8,
+        ),
+        (
+            "input [7:0] a; input [$bits(a)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            "1, 1",
+            8,
+        ),
+        (
+            "input [7:0] x; input [7:0] a; input [$bits(a)-1:0] b; localparam N = 8; \
+             reg [$bits(x)-1:0] a; reg [N-1:0] x;",
+            "1, 1, 1",
+            8,
+        ),
+        (
+            "input [7:0] a; input [(1 ? 4 : $bits(a))-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            "1, 1",
+            4,
+        ),
+        (
+            "input [7:0] a; input [(0 && $bits(a)) + 3:0] b; localparam N = 8; reg [N-1:0] a;",
+            "1, 1",
+            4,
+        ),
+    ];
+    let functions: String = bodies
+        .iter()
+        .enumerate()
+        .map(|(index, (body, _, _))| {
+            format!(
+                "  function automatic int f{index};\n    {body}\n    f{index} = $bits(b);\n  \
+                 endfunction\n"
+            )
+        })
+        .collect();
+    let calls: String = bodies
+        .iter()
+        .enumerate()
+        .map(|(index, (_, arguments, _))| {
+            format!("    $display(\"f{index}=%0d\", f{index}({arguments}));\n")
+        })
+        .collect();
+    let expected: Vec<String> = bodies
+        .iter()
+        .enumerate()
+        .map(|(index, (_, _, width))| format!("f{index}={width}"))
+        .collect();
+    // Each function reads its own `a` and not the module's, of 32 bits.
+    let source = format!(
+        "module top;\n  localparam int a = 0;\n{functions}  initial begin\n{calls}  end\nendmodule\n"
+    );
+    let parsed = Language::SystemVerilog.parse(&source);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (index, (body, _, width)) in bodies.iter().enumerate() {
+        let name = format!("f{index}");
+        let function = found
+            .design
+            .subroutines()
+            .iter()
+            .find(|subroutine| subroutine.name == name)
+            .expect("the function");
+        let last = function.arguments.last().expect("an argument").object;
+        assert_eq!(
+            found
+                .design
+                .r#type(found.design.object(last).ty)
+                .to_string(),
+            format!("logic [{}:0]", width - 1),
+            "{body}"
+        );
+    }
+    fs::write(&path, &source).expect("the source");
+    for (simulator, _, version) in &references {
+        let output = match *simulator {
+            "iverilog" => run_iverilog(&path, work.path(), 0),
+            _ => run_verilator(&path, work.path(), 0),
+        };
+        assert_eq!(
+            output.map(|output| lines(&output)).as_ref(),
+            Ok(&expected),
+            "{simulator} {version}"
+        );
+    }
+}
+
 /// A port type that reads the value of an argument before it is refused in
 /// a constant call, in a call that runs and in a task alike: a range bound
 /// is a constant expression (IEEE 1800 §6.9.1), and an argument is a
@@ -13189,6 +13289,10 @@ fn a_port_type_that_reads_the_value_of_an_argument_is_refused_as_the_references_
                    return $bits(b); endfunction";
     let completed = "function automatic int f; input a; input [$bits(a)-1:0] b; \
                      localparam N = 2; reg [N-1:0] a; return $bits(b); endfunction";
+    let query = "function automatic int f; input a; input [(1 ? 8 : $bits(a))-1:0] b; \
+                 localparam N = 2; reg [N-1:0] a; return $bits(b); endfunction";
+    let width = "function automatic int f; input a; input [(1 ? 8 : a)-1:0] b; \
+                 localparam N = 2; reg [N-1:0] a; return $bits(b); endfunction";
     let variable = "`a` is a variable: a constant expression may only read";
     let not_constant = Err("is not allowed in a constant expression");
     let not_const = Err("Expecting expression to be constant, but variable isn't const: 'a'");
@@ -13229,6 +13333,20 @@ fn a_port_type_that_reads_the_value_of_an_argument_is_refused_as_the_references_
             Some("a port type that names an argument whose later declaration reads a name"),
             Err("has a vectored net declaration"),
             Ok("q=2"),
+        ),
+        (
+            query,
+            "int x; initial begin x = f(4, 1); $display(\"q=%0d\", x); end",
+            None,
+            Err("has a vectored net declaration"),
+            Ok("q=8"),
+        ),
+        (
+            width,
+            "int x; initial begin x = f(4, 1); $display(\"q=%0d\", x); end",
+            Some("a port type that names an argument whose later declaration reads a name"),
+            Err("has a vectored net declaration"),
+            Ok("q=8"),
         ),
     ]
     .into_iter()

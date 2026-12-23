@@ -29593,6 +29593,122 @@ fn a_non_ansi_port_type_reads_the_completed_type_of_an_argument_before_it() {
     );
 }
 
+/// A port type waits for the declarations of the body only where it needs
+/// one. An argument no declaration completes has its type already, and one
+/// written with a range keeps that range, as the declaration that completes
+/// it writes the same one (IEEE 1800-2017 §13.3, §13.4). A type query in an
+/// operand the expression does not evaluate is an `int` whatever its
+/// argument is (§11.3.5, §11.4.11, §20.6.2).
+#[test]
+fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
+    let read = |body: &str| {
+        let arguments = vec!["1"; body.matches("input ").count()].join(", ");
+        systemverilog(&format!(
+            "module top;\n  localparam int a = 0;\n  function automatic int f;\n    {body}\n    \
+             f = $bits(b);\n  endfunction\n  initial $display(\"%0d\", f({arguments}));\n\
+             endmodule\n"
+        ))
+    };
+    let byte = "logic [7:0]";
+    let nibble = "logic [3:0]";
+    for (body, types) in [
+        // `x` is not declared again, so `a` can be read ahead.
+        (
+            "input [7:0] x; input [7:0] a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a;",
+            &[byte, byte, byte][..],
+        ),
+        (
+            "input [7:0] x; input a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a;",
+            &[byte, byte, byte],
+        ),
+        // `x` is completed before `a` is, in either order.
+        (
+            "input x; input a; input [$bits(a)-1:0] b; integer x; reg [$bits(x)-1:0] a;",
+            &["integer", "logic [31:0]", "logic [31:0]"],
+        ),
+        (
+            "input x; input a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a; integer x;",
+            &["integer", "logic [31:0]", "logic [31:0]"],
+        ),
+        // The range is written, whatever the later declaration reads.
+        (
+            "input [7:0] a; input [$bits(a)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, byte],
+        ),
+        (
+            "input [7:0] a; input [$bits(a)-1:0] b; localparam N = 8; reg signed [N-1:0] a;",
+            &["signed logic [7:0]", byte],
+        ),
+        (
+            "input [7:0] x; input [7:0] a; input [$bits(a)-1:0] b; localparam N = 8; \
+             reg [$bits(x)-1:0] a; reg [N-1:0] x;",
+            &[byte, byte, byte],
+        ),
+        // The operand that names `a` is not evaluated.
+        (
+            "input [7:0] a; input [(1 ? 4 : $bits(a))-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+        (
+            "input a; input [(1 ? 4 : $bits(a))-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+        (
+            "input a; input [(0 ? $size(a) : 4)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+        (
+            "input a; input [(0 && $bits(a)) + 3:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+        (
+            "input a; input [(1 || $bits(a)) + 2:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+    ] {
+        let found = read(body);
+        assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+        assert_eq!(argument_types(&found, "f"), types, "{body}");
+    }
+
+    // Each of these needs the type of `a`, at the column given. The arm a
+    // condition does not select still gives the expression its width.
+    for (body, column) in [
+        (
+            "input a; input [(0 ? 4 : $bits(a))-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            36,
+        ),
+        (
+            "input a; input [($bits(a) > 1 ? 8 : 4)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            28,
+        ),
+        (
+            "input a; input [(1 && $bits(a)) + 3:0] b; localparam N = 8; reg [N-1:0] a;",
+            33,
+        ),
+        (
+            "input a; input [(1 ? 4 : a)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            30,
+        ),
+        (
+            "input x; input a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a; reg [$bits(a)-1:0] x;",
+            36,
+        ),
+    ] {
+        let found = read(body);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:4:{column}: a port type that names an argument whose later declaration \
+                 reads a name of the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not \
+                 elaborated yet"
+            )],
+            "{body}: {}",
+            found.render()
+        );
+    }
+}
+
 /// A port type that reads the *value* of an argument before it is refused,
 /// whatever the call: a range bound is a constant expression (IEEE
 /// 1800-2017 §6.9.1), and an argument is a variable of the subroutine,
