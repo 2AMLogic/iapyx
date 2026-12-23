@@ -77,6 +77,16 @@ struct Formals {
     parameters: Vec<(SyntaxNode, Vec<Diagnostic>)>,
 }
 
+impl Formals {
+    /// Whether the type of an argument has read `parameter`, a parameter
+    /// declaration of the body, ahead of the body.
+    fn has_read(&self, parameter: &SyntaxNode) -> bool {
+        self.parameters
+            .iter()
+            .any(|(declared, _)| declared == parameter)
+    }
+}
+
 /// One actual argument of a call.
 struct Actual {
     /// The name of a named argument, `.b(x)`.
@@ -1106,9 +1116,9 @@ impl Elaborator<'_> {
     /// an argument a declaration of the body completes too, and the
     /// parameters the body declares above the declaration, which are
     /// declared here, each once. The declaration is read again in its turn,
-    /// which reports what is wrong with it. It waits when its type names a
-    /// port of the body that is not an argument yet, the one being read or
-    /// one after it, or an argument that waits itself. The range the
+    /// which reports what is wrong with it. It waits when its type, or one of
+    /// those parameters, names an argument that waits itself or a name of
+    /// the body that is not read yet (`unread_names`). The range the
     /// argument was declared with is final all the same, as the two
     /// declarations write the same one. With no such range the argument is
     /// left, and the result is `false`. `completing` holds the arguments
@@ -1154,12 +1164,11 @@ impl Elaborator<'_> {
             .filter_map(|name| name.first_token_text().map(str::to_owned))
             .collect();
         completing.push(argument);
-        let unread = self.unread_ports(ctx, node);
         let waits = named
             .iter()
             .any(|name| match self.design().lookup(ctx.scope, name) {
                 Some(declared) => !self.complete_ahead(ctx, node, declared, formals, completing),
-                None => !self.reads_ahead(ctx, node, name, &decl, &unread, formals),
+                None => !self.reads_ahead(ctx, node, name, &decl, formals, completing),
             });
         completing.pop();
         let held = self.held_diagnostics();
@@ -1179,18 +1188,28 @@ impl Elaborator<'_> {
         data.is_some()
     }
 
-    /// The names the ports of the body declare which no argument of the
-    /// scope declares yet: the port being read and those after it.
-    fn unread_ports(&self, ctx: Ctx, node: &SyntaxNode) -> Vec<String> {
+    /// The names the body declares, other than by a parameter, which the
+    /// scope does not declare yet: the port being read and those after it,
+    /// and the variables, the events, the types and the members of enums,
+    /// which are declared once every port is. Read now, each would be taken
+    /// for a declaration of the scope around.
+    fn unread_names(&self, ctx: Ctx, node: &SyntaxNode) -> HashSet<String> {
         node.child_nodes(BLOCK_ITEM)
-            .filter_map(|item| item.child_node(TF_PORT))
-            .flat_map(|port| {
-                port.child_nodes(DECL_ITEM)
-                    .filter_map(|decl| decl.child_node(NAME))
-                    .chain(port.child_nodes(NAME))
+            .flat_map(|item| item.children().collect::<Vec<_>>())
+            .filter(|decl| !matches!(decl.kind(), ATTRIBUTE | PARAM_DECL))
+            .flat_map(|decl| {
+                decl.child_nodes(NAME)
+                    .chain(
+                        decl.descendants()
+                            .filter(|part| part.kind() == ENUM_NAME)
+                            .chain(decl.child_nodes(DECL_ITEM))
+                            .filter_map(|declared| declared.child_node(NAME)),
+                    )
+                    .collect::<Vec<_>>()
             })
             .filter_map(|name| name.first_token_text().map(str::to_owned))
             .filter(|name| self.design().lookup(ctx.scope, name).is_none())
+            .map(|name| identifier_key(&name).to_owned())
             .collect()
     }
 
@@ -1198,25 +1217,22 @@ impl Elaborator<'_> {
     /// `name` ahead of the body. `decl` names it, and no argument of the
     /// scope declares it. The parameters the body declares above `decl` are
     /// declared first, each once, when one of them declares `name`: a later
-    /// one reads an earlier one. A port of the body among `unread` makes
-    /// `decl` wait, whether `decl` names the port or one of those
-    /// parameters does. A name nothing above `decl` declares is read where
-    /// it stands, outward or as the body reads it in its turn.
+    /// one reads an earlier one. An argument one of them names is completed
+    /// before it. A name of the body that is not read yet makes `decl` wait,
+    /// and so does an argument that waits, whether `decl` names it or one of
+    /// those parameters does. Any other name is read where it stands,
+    /// outward or as the body reads it in its turn.
     fn reads_ahead(
         &mut self,
         ctx: Ctx,
         node: &SyntaxNode,
         name: &str,
         decl: &SyntaxNode,
-        unread: &[String],
         formals: &mut Formals,
+        completing: &mut Vec<ObjectId>,
     ) -> bool {
-        fn is_port(unread: &[String], written: &str) -> bool {
-            unread
-                .iter()
-                .any(|port| identifier_key(port) == identifier_key(written))
-        }
-        if is_port(unread, name) {
+        let unread = self.unread_names(ctx, node);
+        if unread.contains(identifier_key(name)) {
             return false;
         }
         let parameters: Vec<SyntaxNode> = node
@@ -1232,24 +1248,28 @@ impl Elaborator<'_> {
         if !parameters.iter().any(declares) {
             return true;
         }
-        let mut read = Vec::new();
-        for parameter in parameters {
-            if formals
-                .parameters
-                .iter()
-                .any(|(declared, _)| *declared == parameter)
-            {
+        for parameter in &parameters {
+            if formals.has_read(parameter) {
                 continue;
             }
-            if path_names(&parameter).any(|path| {
-                path.first_token_text()
-                    .is_some_and(|written| is_port(unread, written))
-            }) {
-                return false;
+            for path in path_names(parameter) {
+                let Some(written) = path.first_token_text() else {
+                    continue;
+                };
+                let waits = match self.design().lookup(ctx.scope, written) {
+                    Some(named) => !self.complete_ahead(ctx, node, named, formals, completing),
+                    None => unread.contains(identifier_key(written)),
+                };
+                if waits {
+                    return false;
+                }
             }
-            read.push(parameter);
         }
-        for parameter in read {
+        for parameter in parameters {
+            // Completing an argument one of them names can have read it.
+            if formals.has_read(&parameter) {
+                continue;
+            }
             let held = self.held_diagnostics();
             self.declare_block_parameters(ctx, &parameter);
             formals

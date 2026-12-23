@@ -14383,7 +14383,10 @@ fn a_port_type_that_reads_the_value_of_an_argument_is_refused_as_the_references_
 /// last function of the second, which reads for `a` a parameter the body
 /// declares below the declaration of `a`. A body that is circular, through
 /// two arguments, through a parameter and through a type, both references
-/// refuse, and elaboration reports an error.
+/// refuse, and elaboration reports an error. Where the declaration of `a`,
+/// or a parameter above it, reads a variable of the body, Verilator reads
+/// it wherever it stands and elaboration reports the port, rather than read
+/// the parameter the module declares by that name.
 #[test]
 fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_references_read_it() {
     let references = references();
@@ -14444,6 +14447,25 @@ fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_referen
             4,
         ),
         (read, "reg [N-1:0] a; localparam N = 8;", 8, 3),
+        // A parameter above the declaration of `a` reads the type of `x`.
+        (
+            "input x; input a; input [$bits(a)-1:0] b;",
+            "reg [3:0] x; localparam N = $bits(x); reg [N-1:0] a;",
+            4,
+            4,
+        ),
+        (
+            "input x; input a; input [$bits(a)-1:0] b;",
+            "localparam N = $bits(x); reg [N-1:0] a; reg [3:0] x;",
+            4,
+            4,
+        ),
+        (
+            "input x; input a; input [$bits(a)-1:0] b;",
+            "localparam M = 4; reg [M-1:0] x; localparam N = $bits(x); reg [N-1:0] a;",
+            4,
+            4,
+        ),
     ];
     // The program of `rows`, each function beside a display of what it
     // returns, and the lines Verilator prints for it.
@@ -14461,8 +14483,9 @@ fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_referen
         let calls: String = rows
             .iter()
             .enumerate()
-            .map(|(index, _)| {
-                format!("    $display(\"{prefix}{index}=%0d\", {prefix}{index}(1, 1));\n")
+            .map(|(index, (ports, _, _, _))| {
+                let arguments = vec!["1"; ports.matches("input ").count()].join(", ");
+                format!("    $display(\"{prefix}{index}=%0d\", {prefix}{index}({arguments}));\n")
             })
             .collect();
         (
@@ -14541,6 +14564,61 @@ fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_referen
 
     let refusal = "a port type that names an argument whose later declaration reads a name of \
                   the body";
+    // A variable of the body under a parameter of the module: elaboration
+    // reports each port and gives none a width.
+    let variables = [
+        (read, "reg [7:0] c; reg [$bits(c)-1:0] a;", 8, 0),
+        (read, "reg [3:0] c; reg [$bits(c)-1:0] a;", 4, 0),
+        (read, "reg [$bits(c)-1:0] a; reg [7:0] c;", 8, 0),
+        (
+            read,
+            "reg [7:0] c; localparam N = $bits(c); reg [N-1:0] a;",
+            8,
+            0,
+        ),
+        (
+            read,
+            "localparam N = $bits(c); reg [N-1:0] a; reg [7:0] c;",
+            8,
+            0,
+        ),
+    ];
+    let (source, printed) = program("localparam int c = 0;", &variables, "h");
+    let parsed = Language::SystemVerilog.parse(&source);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert_eq!(
+        found.diagnostics.len(),
+        variables.len(),
+        "{}",
+        found.render()
+    );
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.message.contains(refusal)),
+        "{}",
+        found.render()
+    );
+    fs::write(&path, &source).expect("the source");
+    for (simulator, _, version) in &references {
+        let outcome = match *simulator {
+            "iverilog" => run_iverilog(&path, work.path(), 2),
+            _ => run_verilator(&path, work.path(), 2),
+        };
+        let as_recorded = match (&outcome, *simulator) {
+            (Err(error), "iverilog") => error.contains("has a vectored net declaration"),
+            (Ok(output), "verilator") => lines(output) == printed[..],
+            _ => false,
+        };
+        assert!(
+            as_recorded,
+            "{simulator} {version} reads a variable of the body otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {outcome:?}"
+        );
+    }
+
     for (index, (ports, body, arguments, icarus, verilator)) in [
         (
             "input x; input a; input [$bits(a)-1:0] b;",
@@ -14563,6 +14641,13 @@ fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_referen
             "Circular type definition found involving",
             "circular, but without value",
         ),
+        (
+            read,
+            "localparam N = $bits(a) + 1; reg [N-1:0] a;",
+            "1, 1",
+            "Recursive parameter reference found involving N",
+            "Variable's initial value is circular",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -14584,8 +14669,8 @@ fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_referen
         fs::write(&path, &source).expect("the source");
         for (simulator, _, version) in &references {
             let outcome = match *simulator {
-                "iverilog" => run_iverilog(&path, work.path(), index + 2),
-                _ => run_verilator(&path, work.path(), index + 2),
+                "iverilog" => run_iverilog(&path, work.path(), index + 3),
+                _ => run_verilator(&path, work.path(), index + 3),
             };
             let reason = if *simulator == "iverilog" {
                 icarus
