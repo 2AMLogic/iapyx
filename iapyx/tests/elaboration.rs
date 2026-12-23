@@ -10295,6 +10295,37 @@ fn module_path_delays_read_named_and_inline_triples_at_the_same_corner() {
     }
 }
 
+/// An enum initializer in a function a path delay calls is read at the corner
+/// of the delay, written as a triple or through a constant of the function.
+#[test]
+fn enum_initializers_in_a_function_a_path_delay_calls_read_its_corner() {
+    for (declaration, value) in [
+        ("", "(0:1:2)"),
+        ("localparam int V = (0:1:2);", "V"),
+        ("", "(1:2:0)"),
+        ("localparam int V = (1:2:0);", "V"),
+    ] {
+        let source = format!(
+            "module top(input a, output b);
+               function automatic int f(input int x);
+                 {declaration}
+                 typedef enum int {{B = 0, A = {value}}} e;
+                 f = x;
+               endfunction
+               specify (a => b) = f(1); endspecify
+             endmodule"
+        );
+        let found = systemverilog(&source);
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{source}\n{}", found.render());
+        assert!(
+            errors[0].contains("enum name `A` has a duplicate value"),
+            "{source}\n{}",
+            found.render()
+        );
+    }
+}
+
 #[test]
 fn a_ranged_specparam_in_a_path_delay_converts_each_instances_corner_value() {
     let found = plain(
