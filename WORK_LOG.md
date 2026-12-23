@@ -12,6 +12,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #1042**: fix(syntax): count a primitive's terminals under a drive strength
+- **PR #1031**: feat(elab): hold a scope named as an argument of a system task
+- **PR #1043**: fix: read a `defparam` target from `$root` in the hierarchy plan
+- **PR #1032**: fix: read an underscore in the number of a timeunit declaration
+- **Issue #1013** (closed): syntax: a primitive instance with one terminal is read, and udp_instance needs an output and at least one input
+- **Issue #1019** (closed): elab: resolve a `defparam` target that starts at `$root`
+- **Issue #1028** (closed): elab: `timeunit 1_0ns;` is refused, though a time literal admits an underscore
 - **PR #1041**: fix: read a bare number after a module name as a parameter value
 - **PR #1040**: fix: report a name a function declares twice once, however called
 - **PR #1037**: fix: match escaped and plain spellings of a genvar in generate loops

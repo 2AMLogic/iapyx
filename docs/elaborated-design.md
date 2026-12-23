@@ -859,10 +859,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `tests/elaboration.rs::a_call_through_a_hierarchy_is_checked_as_a_call_by_name_is`,
   `tests/elaboration.rs::a_disable_through_a_hierarchy_ends_the_block_or_the_task_its_path_leads_to`,
   `tests/elaboration.rs::a_disable_through_a_hierarchy_names_a_block_or_a_task`,
-  `tests/elaboration_differential.rs::calls_and_disables_through_a_hierarchy_run_as_the_references_run_them`,
-  `tests/elaboration_differential.rs::calls_and_disables_through_a_hierarchy_are_refused_as_the_references_refuse_them`
+  `tests/elaboration_differential/hierarchical_calls_and_disables.rs::calls_and_disables_through_a_hierarchy_run_as_the_references_run_them`,
+  `tests/elaboration_differential/hierarchical_calls_and_disables.rs::calls_and_disables_through_a_hierarchy_are_refused_as_the_references_refuse_them`
   and
-  `tests/elaboration_differential.rs::disables_through_a_hierarchy_the_references_read_apart_are_recorded`.
+  `tests/elaboration_differential/hierarchical_calls_and_disables.rs::disables_through_a_hierarchy_the_references_read_apart_are_recorded`.
 - **Specparams.** A module-body specparam is declared in each instance and
   evaluated in the instance's scope. It takes its declared range or the
   type of its initializer. A module-body specparam must precede every

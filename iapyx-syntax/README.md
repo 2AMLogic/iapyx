@@ -121,11 +121,14 @@ shrinking the set required to parse.
   `ifdef` that is false. Three of the 69 write `assert #0 (...)`, an
   assertion the oracle reads as an instance of a primitive `assert` with a
   bare delay. This parser reads it the same way, though the grammar of IEEE
-  1364-2005 does not derive it: a `udp_instance` has at least two terminals,
-  which the parser does not count yet (#1013). The other seven of the 76 are SystemVerilog that
-  Icarus Verilog reads as Verilog-2005, a declaration `bit [7:0] a;` as an
-  instance of a module type `bit`; the test lists them with the oracle's
-  line that shows the misreading, and this parser rejects each of them.
+  1364-2005 does not derive it: a `udp_instance` has at least two terminals.
+  The parser counts them only where the instantiation carries a drive
+  strength, which a module instance cannot have, since a bare `#` may be a
+  module's parameter value (#1013). The other seven of the 76 are
+  SystemVerilog that Icarus Verilog reads as Verilog-2005, a declaration
+  `bit [7:0] a;` as an instance of a module type `bit`; the test lists them
+  with the oracle's line that shows the misreading, and this parser rejects
+  each of them.
 - Every one of the 1016 files round-trips through the tree, including the
   829 the oracle rejects.
 - 126 of the 753 files refused for syntax parse without a diagnostic:

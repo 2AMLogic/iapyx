@@ -9,11 +9,15 @@
 
 mod common;
 
-use common::{code_tables, coverage_table, crate_dir, defines_function, read, says_nothing};
+use common::{
+    code_tables, coverage_table, crate_dir, defines_function, escaped_cells, read, repo_root,
+    says_nothing, unfenced,
+};
 use iapyx::design::{Code, ProcessKind, Section, Severity, SourceUnit};
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_syntax::Language;
 use std::collections::BTreeMap;
+use std::fs;
 use std::sync::Arc;
 
 const DOC: &str = "docs/elaboration-coverage.md";
@@ -26,6 +30,9 @@ const COLUMNS: [&str; 5] = [
     "Tests",
 ];
 const HERE: &str = "tests/elaboration_coverage.rs";
+const DISAGREE: &str = "## Where the references disagree";
+const DISAGREEMENTS: &str = "docs/elaboration-coverage/disagreements";
+const DIFFERENTIAL: &str = "tests/elaboration_differential";
 
 /// What a probe of a section shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -704,6 +711,312 @@ fn the_totals_agree_with_the_table() {
         document.contains(&total),
         "the document does not say `{total}`"
     );
+}
+
+/// The lines of the table under `## Where the references disagree`: its
+/// header, its separator and a line a row.
+fn disagreement_table(document: &str) -> Vec<&str> {
+    let mut lines = unfenced(document).into_iter();
+    lines
+        .find(|line| line.trim() == DISAGREE)
+        .unwrap_or_else(|| panic!("{DOC} has no `{DISAGREE}` heading"));
+    lines
+        .take_while(|line| !line.starts_with('#'))
+        .filter(|line| line.trim_start().starts_with('|'))
+        .collect()
+}
+
+/// The tests a row names, each the file it is in and the function:
+/// `<file>.rs::<name>`, written in code or in prose. The file is a path
+/// from the root of the crate, as `tests/elaboration.rs`, or from the root
+/// of the repository, as `iapyx-syntax/tests/syntax.rs`.
+fn named_tests(row: &str) -> Vec<(String, String)> {
+    const RS: &str = ".rs::";
+    let is_path = |character: char| character.is_ascii_alphanumeric() || "._/-".contains(character);
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(found_at) = row[at..].find(RS) {
+        let end = at + found_at;
+        let start = row[..end]
+            .char_indices()
+            .rev()
+            .find(|(_, character)| !is_path(*character))
+            .map_or(0, |(at, character)| at + character.len_utf8());
+        let path = &row[start..end + ".rs".len()];
+        let name = &row[end + RS.len()..];
+        let name_end = name
+            .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+            .unwrap_or(name.len());
+        if path.contains("tests/") && name_end > 0 {
+            found.push((path.to_owned(), name[..name_end].to_owned()));
+        }
+        at = end + RS.len() + name_end;
+    }
+    found
+}
+
+/// Whether a test a row names is one of this repository: a path from the
+/// root of the crate names a file of the crate, and any other a file of the
+/// repository.
+fn test_exists(file: &str, name: &str) -> bool {
+    let base = if file.starts_with("tests/") {
+        crate_dir()
+    } else {
+        repo_root()
+    };
+    defines_function(&base.join(file), name)
+}
+
+/// Whether a line is the separator of a table: cells of `-` and `:` alone.
+fn is_separator(line: &str) -> bool {
+    let cells = escaped_cells(line);
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
+            !cell.is_empty()
+                && cell
+                    .chars()
+                    .all(|character| character == '-' || character == ':')
+        })
+}
+
+/// What keeps a file of the directory of the disagreements from being a row
+/// of the table (CONTRIBUTING.md, "Everything else"): a name in lower case
+/// of two words at least, `<issue>-<words>.md`, the first word the issue
+/// when there is one; the header of the table, `header`, the separator and
+/// one row, and nothing else; five cells, none empty; and a test that
+/// exists and pins the disagreement, one of them of the differential test.
+/// The problems name the file and its line.
+fn disagreement_problems(name: &str, text: &str, header: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let named = name.strip_suffix(".md").is_some_and(|stem| {
+        let words: Vec<&str> = stem.split('-').collect();
+        words.len() >= 2
+            && words.iter().all(|word| {
+                !word.is_empty()
+                    && word
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            })
+    });
+    if !named {
+        problems.push(format!(
+            "{name}: the name is `<issue>-<words>.md` in lower case, two words at least"
+        ));
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines
+        .first()
+        .is_none_or(|line| line.trim() != header.trim())
+    {
+        problems.push(format!(
+            "{name}:1: a disagreement file opens with the header of the table, `{}`",
+            header.trim()
+        ));
+    }
+    if lines.get(1).is_none_or(|line| !is_separator(line)) {
+        problems.push(format!(
+            "{name}:2: the second line is the separator of the table"
+        ));
+    }
+    if lines.len() != 3 {
+        problems.push(format!(
+            "{name}: holds the header, the separator and one row, and has {} lines",
+            lines.len()
+        ));
+    }
+    if let Some(row) = lines.get(2) {
+        let cells = escaped_cells(row);
+        let wanted = escaped_cells(header).len();
+        if cells.len() != wanted {
+            problems.push(format!(
+                "{name}:3: the row has {} cells, and the table {wanted}",
+                cells.len()
+            ));
+        }
+        for (index, cell) in cells.iter().enumerate() {
+            if cell.is_empty() {
+                problems.push(format!("{name}:3: cell {} is empty", index + 1));
+            }
+        }
+        let tests = named_tests(row);
+        if tests.is_empty() {
+            problems.push(format!(
+                "{name}:3: the row names no test, as `tests/<file>.rs::<name>`"
+            ));
+        }
+        for (file, test) in &tests {
+            if !test_exists(file, test) {
+                problems.push(format!("{name}:3: no test `{file}::{test}` exists"));
+            }
+        }
+        if !tests.iter().any(|(file, _)| {
+            file == &format!("{DIFFERENTIAL}.rs") || file.starts_with(&format!("{DIFFERENTIAL}/"))
+        }) {
+            problems.push(format!(
+                "{name}:3: the row names no test of the differential test, `{DIFFERENTIAL}`"
+            ));
+        }
+    }
+    problems
+}
+
+/// A disagreement recorded after the table was complete is a row in a file
+/// of its own under the directory (#1046). Nearly every change added its
+/// row to the end of the one table, so two concurrent changes always
+/// conflicted, though each only added a line.
+#[test]
+fn every_disagreement_after_the_table_is_a_row_in_a_file_of_its_own() {
+    let document = read(DOC);
+    let table = disagreement_table(&document);
+    let [header, separator, ..] = table.as_slice() else {
+        panic!("the table of the disagreements has no header")
+    };
+    assert!(
+        is_separator(separator),
+        "the second line of the table is its separator: {separator}"
+    );
+    let mut names: Vec<String> = fs::read_dir(repo_root().join(DISAGREEMENTS))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| !name.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let mut problems = Vec::new();
+    for name in names {
+        let relative = format!("{DISAGREEMENTS}/{name}");
+        if !repo_root().join(&relative).is_file() {
+            problems.push(format!("{relative}: not a file"));
+            continue;
+        }
+        let found = disagreement_problems(&name, &read(&relative), header);
+        problems.extend(
+            found
+                .iter()
+                .map(|problem| format!("{DISAGREEMENTS}/{problem}")),
+        );
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_disagreement_file_out_of_form_is_reported() {
+    const HEADER: &str = "| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |";
+    const SEPARATOR: &str = "|---|---|---|---|---|";
+    const ROW: &str = "| A `.*` written twice, and `a \\| b` | accepts | refuses | rejects | The regression is `tests/elaboration_differential.rs::the_references_and_iapyx_reject_the_same_bad_elaboration`. |";
+    let good = format!("{HEADER}\n{SEPARATOR}\n{ROW}\n");
+    for name in [
+        "repeated-wildcard-connection.md",
+        "1046-repeated-wildcard.md",
+    ] {
+        assert!(
+            disagreement_problems(name, &good, HEADER).is_empty(),
+            "{name}: {good}"
+        );
+    }
+    let another = "| Another `.*` | accepts | refuses | rejects | No test. |";
+    let cases = [
+        ("Repeated-Wildcard.md", good.clone(), "the name is"),
+        ("wildcard.md", good.clone(), "the name is"),
+        (
+            "1046-wildcard.md",
+            format!(
+                "| Construct | Icarus Verilog 12.0 | Verilator 5.054 | iapyx | Clause |\n{SEPARATOR}\n{ROW}\n"
+            ),
+            "opens with the header of the table",
+        ),
+        (
+            "1046-wildcard.md",
+            format!("{HEADER}\n{ROW}\n"),
+            "the separator of the table",
+        ),
+        (
+            "1046-wildcard.md",
+            format!("{good}{another}\n"),
+            "one row, and has 4 lines",
+        ),
+        (
+            "1046-wildcard.md",
+            format!("{HEADER}\n{SEPARATOR}\n| a | b | c | d |\n"),
+            "4 cells, and the table 5",
+        ),
+        (
+            "1046-wildcard.md",
+            format!("{HEADER}\n{SEPARATOR}\n| a | b | c |  | e |\n"),
+            "cell 4 is empty",
+        ),
+        (
+            "1046-wildcard.md",
+            format!("{HEADER}\n{SEPARATOR}\n| a | b | c | d | No regression. |\n"),
+            "names no test",
+        ),
+        (
+            "1046-wildcard.md",
+            format!(
+                "{HEADER}\n{SEPARATOR}\n| a | b | c | d | `tests/elaboration_differential.rs::no_such_test_is_written_here`. |\n"
+            ),
+            "no test `tests/elaboration_differential.rs::no_such_test_is_written_here` exists",
+        ),
+        (
+            "1046-wildcard.md",
+            format!(
+                "{HEADER}\n{SEPARATOR}\n| a | b | c | d | `tests/elaboration_coverage.rs::the_totals_agree_with_the_table`. |\n"
+            ),
+            "names no test of the differential test",
+        ),
+    ];
+    for (name, text, expected) in cases {
+        let problems = disagreement_problems(name, &text, HEADER);
+        assert!(
+            problems.iter().any(|problem| problem.contains(expected)),
+            "{name}: {problems:?} reports nothing with `{expected}`"
+        );
+    }
+}
+
+#[test]
+fn an_escaped_pipe_stays_in_its_cell() {
+    assert_eq!(escaped_cells("| a \\| b | c |"), ["a \\| b", "c"]);
+    assert_eq!(escaped_cells("|---|---|---|---|---|"), ["---"; 5]);
+    let found = named_tests(
+        "`tests/a.rs::b`, tests/ alone, `iapyx-syntax/tests/syntax.rs::e`, \
+         `tests//c.rs::d` and `tests/elaboration_differential/x.rs::f`.",
+    );
+    let found: Vec<(&str, &str)> = found
+        .iter()
+        .map(|(file, name)| (file.as_str(), name.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("tests/a.rs", "b"),
+            ("iapyx-syntax/tests/syntax.rs", "e"),
+            ("tests//c.rs", "d"),
+            ("tests/elaboration_differential/x.rs", "f"),
+        ]
+    );
+}
+
+/// A row that cites a test of a module of the directory was written once
+/// the directory existed, so it is a file of its own: the end of the table
+/// is a line two changes still meet on.
+#[test]
+fn no_row_of_the_table_names_a_test_of_a_module_of_the_directory() {
+    let document = read(DOC);
+    let table = disagreement_table(&document);
+    for row in &table[2..] {
+        for (file, name) in named_tests(row) {
+            assert!(
+                !file.starts_with(&format!("{DIFFERENTIAL}/")),
+                "`{file}::{name}` is a test of a module of `{DIFFERENTIAL}/`, so its \
+                 disagreement is a file of its own under `{DISAGREEMENTS}/`, not a row \
+                 of the table"
+            );
+        }
+    }
 }
 
 #[test]
