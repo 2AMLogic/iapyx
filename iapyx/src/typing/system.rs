@@ -217,6 +217,86 @@ pub(crate) fn dynamic_bit_stream_operand(name: &str) -> String {
     format!("a dynamically sized bit-stream operand of `${name}`")
 }
 
+/// Whether a system name, without its `$`, is one of the tasks of IEEE 1800
+/// clauses 20 and 21 or `$sdf_annotate`: a call of it is a statement and
+/// returns no value. A name the standard also gives a function, `$cast` or
+/// `$system`, is none of them.
+pub(crate) fn is_system_task(name: &str) -> bool {
+    // The tasks that print take the radix of an argument without a format as
+    // a letter at the end.
+    const PRINTS: [&str; 9] = [
+        "display", "write", "strobe", "monitor", "fdisplay", "fwrite", "fstrobe", "fmonitor",
+        "swrite",
+    ];
+    let family = name.strip_suffix(['b', 'h', 'o']).unwrap_or(name);
+    if PRINTS.contains(&name) || PRINTS.contains(&family) {
+        return true;
+    }
+    matches!(
+        name,
+        // Control of the simulation, the time scale and the severity tasks.
+        "finish" | "stop" | "exit" | "printtimescale" | "timeformat"
+            | "fatal" | "error" | "warning" | "info"
+            // Control of the assertions and of coverage.
+            | "asserton" | "assertoff" | "assertkill" | "assertcontrol"
+            | "assertpasson" | "assertpassoff" | "assertfailon" | "assertfailoff"
+            | "assertnonvacuouson" | "assertvacuousoff"
+            | "set_coverage_db_name" | "load_coverage_db"
+            // The queues of stochastic analysis, of which `$q_full` is a function.
+            | "q_initialize" | "q_add" | "q_remove" | "q_exam"
+            // Output, files and memories.
+            | "monitoron" | "monitoroff" | "sformat" | "fclose" | "fflush"
+            | "readmemb" | "readmemh" | "writememb" | "writememh" | "sdf_annotate"
+            // Value change dump files.
+            | "dumpfile" | "dumpvars" | "dumpoff" | "dumpon" | "dumpall" | "dumplimit"
+            | "dumpflush" | "dumpports" | "dumpportsoff" | "dumpportson" | "dumpportsall"
+            | "dumpportslimit" | "dumpportsflush"
+    ) || is_pla_task(name)
+}
+
+/// Whether a system name, without its `$`, is one of the sixteen tasks that
+/// model a programmable logic array, `$async$and$array` (IEEE 1364-2005
+/// §17.5; IEEE 1800-2017 §20.16): `sync` or `async`, a logic and a format.
+/// Another name with the same start, `$sync$custom`, may be the user's.
+fn is_pla_task(name: &str) -> bool {
+    let mut parts = name.split('$');
+    matches!(parts.next(), Some("sync" | "async"))
+        && matches!(parts.next(), Some("and" | "or" | "nand" | "nor"))
+        && matches!(parts.next(), Some("array" | "plane"))
+        && parts.next().is_none()
+}
+
+/// Whether a system function of the standard computes with the value of its
+/// argument at `index`, which a named event does not have (IEEE 1800-2017
+/// clauses 16, 20 and 21). The query functions read the type of their first
+/// argument, `$typename` and `$cast` take any type and `$sformatf` formats
+/// what follows its format. `false` for a name the standard does not have.
+pub(crate) fn takes_value(name: &str, index: usize) -> bool {
+    if is_array_query(name) {
+        return index > 0;
+    }
+    match name {
+        "bits" => false,
+        "sformatf" => index == 0,
+        // The sampled values of an expression.
+        "sampled" | "rose" | "fell" | "stable" | "changed" | "past" | "rose_gclk" | "fell_gclk"
+        | "stable_gclk" | "changed_gclk" | "past_gclk" | "future_gclk" | "rising_gclk"
+        | "falling_gclk" | "steady_gclk" | "changing_gclk"
+        // Random numbers and the queues of stochastic analysis.
+        | "random" | "urandom" | "urandom_range" | "dist_uniform" | "dist_normal"
+        | "dist_exponential" | "dist_poisson" | "dist_chi_square" | "dist_t" | "dist_erlang"
+        | "q_full"
+        // Files, the command line and the system.
+        | "fopen" | "feof" | "ferror" | "fgetc" | "fgets" | "ungetc" | "fread" | "fscanf"
+        | "sscanf" | "fseek" | "ftell" | "rewind" | "test$plusargs" | "value$plusargs"
+        | "system"
+        // Coverage.
+        | "coverage_control" | "coverage_get_max" | "coverage_get" | "coverage_merge"
+        | "coverage_save" => true,
+        _ => FUNCTIONS.contains(&name),
+    }
+}
+
 /// The functions a constant expression may call.
 const FUNCTIONS: [&str; 44] = [
     "signed",
