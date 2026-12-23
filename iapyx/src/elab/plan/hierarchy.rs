@@ -400,14 +400,15 @@ fn instantiation_target(inst: &ast::Instantiation) -> Option<String> {
     names[0].first_token_text().map(super::simple_name)
 }
 
-/// The simple name of an lvalue that is one identifier.
+/// The simple name of an lvalue that is one identifier, by the key an
+/// escaped and a plain spelling of one name share (IEEE 1800-2017 §5.6.1).
 fn lvalue_name(node: &SyntaxNode) -> Option<String> {
     let path = node.child_node(PATH_EXPR)?;
     let names: Vec<SyntaxNode> = path.child_nodes(PATH_NAME).collect();
     if names.len() != 1 || path.child_nodes(SELECT).next().is_some() {
         return None;
     }
-    names[0].first_token_text().map(str::to_owned)
+    names[0].first_token_text().map(super::simple_name)
 }
 
 /// What the header of the loop generate construct `node` names as its
@@ -1320,7 +1321,7 @@ impl Builder {
                     Item::Genvar(node) => {
                         for name in node
                             .child_nodes(DECL_ITEM)
-                            .filter_map(|item| item.first_token_text().map(str::to_owned))
+                            .filter_map(|item| item.first_token_text().map(super::simple_name))
                         {
                             state.declared_names.insert(name.clone());
                             state.scope.genvars.push(name);
