@@ -271,13 +271,21 @@ impl Elaborator<'_> {
 
     fn declare_subroutine(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<PendingInitializers> {
         // A diagnostic of the declaration waits until a call reaches the
-        // subroutine; a declaration nothing declares is reported at once.
+        // subroutine; a declaration nothing declares is reported at once,
+        // and so is a name declared twice, which is the program's error and
+        // not the call's.
         self.deferring = Some(Vec::new());
         let declared = self.declare_subroutine_declaration(ctx, node);
         let held = self.deferring.take().expect("deferring");
+        let (twice, waiting): (Vec<_>, Vec<_>) = held
+            .into_iter()
+            .partition(|diagnostic| diagnostic.code == Code::Duplicate);
+        for diagnostic in twice {
+            self.report(diagnostic);
+        }
         match declared {
             Some((id, initializers, startup)) => {
-                self.deferred.insert(id, held);
+                self.deferred.insert(id, waiting);
                 // What a startup initializer needs is reported whether or
                 // not a call reaches the subroutine.
                 for diagnostic in startup {
@@ -290,7 +298,7 @@ impl Elaborator<'_> {
                 })
             }
             None => {
-                for diagnostic in held {
+                for diagnostic in waiting {
                     self.report(diagnostic);
                 }
                 None
@@ -959,7 +967,10 @@ impl Elaborator<'_> {
     /// Declares one argument in the scope of the subroutine, before the next
     /// one is read: the type of a later argument can name it, as `input
     /// logic [$bits(a)-1:0] b` after `input int a` does (IEEE 1800 §13.3,
-    /// §13.4).
+    /// §13.4). A variable declaration above the port that was read ahead of
+    /// the body, for the type of an argument, declares the argument as it
+    /// does where the body reads it below the port: the two declarations
+    /// shall agree, and the port gives the object its direction.
     fn declare_formal(&mut self, ctx: Ctx, formal: Formal, formals: &mut Formals) {
         let Formal {
             name,
@@ -969,20 +980,44 @@ impl Elaborator<'_> {
             default,
         } = formal;
         let loc = view.loc;
-        let object = self.declare(Object {
-            name: name.clone(),
-            scope: ctx.scope,
-            kind: ObjKind::Var,
-            ty: view.ty,
-            port: Some(direction),
-            implicit: false,
-            net: None,
-            loc,
-        });
+        let key = identifier_key(&name);
+        let read_ahead = self
+            .design()
+            .lookup(ctx.scope, &name)
+            .filter(|object| formals.ahead.contains(object))
+            .map(|object| {
+                let data = formals.read.iter().rev().find_map(|read| {
+                    read.variables
+                        .iter()
+                        .find(|(declared, _)| identifier_key(declared) == key)
+                        .map(|(_, view)| view.clone())
+                });
+                (object, data)
+            });
+        let completed = read_ahead.is_some();
+        let object = match read_ahead {
+            Some((object, data)) => {
+                if let Some(data) = &data {
+                    self.complete_argument(object, &view, data);
+                }
+                self.builder.set_object_port(object, Some(direction));
+                Some(object)
+            }
+            None => self.declare(Object {
+                name: name.clone(),
+                scope: ctx.scope,
+                kind: ObjKind::Var,
+                ty: view.ty,
+                port: Some(direction),
+                implicit: false,
+                net: None,
+                loc,
+            }),
+        };
         let Some(object) = object else {
             return;
         };
-        if can_complete {
+        if can_complete && !completed {
             formals.incomplete.insert(object, view);
         }
         if let Some(default) = default {
