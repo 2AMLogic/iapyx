@@ -9937,6 +9937,190 @@ fn an_attribute_instance_before_a_declaration_of_a_body_is_read_as_verilator_rea
     }
 }
 
+/// An argument of a task or a function that writes neither a direction nor
+/// a type takes both from the argument before it, and the first of a header
+/// is an `input` of type `logic` (IEEE 1800-2017 §13.3, §13.4). Each program
+/// prints a value that tells the type its argument has: what the references
+/// print, and the types elaboration gives the arguments. An attribute
+/// instance before the name is no part of the type (A.2.7): Verilator 5.054
+/// inherits past it, and Icarus Verilog 13.0 reports a syntax error at it.
+/// Icarus Verilog refuses a header without a direction under `-g2005`.
+#[test]
+fn an_argument_inherits_the_type_before_it_as_the_references_read_it() {
+    use Language::{SystemVerilog, Verilog2005};
+    struct Case {
+        name: &'static str,
+        program: &'static str,
+        /// The languages iapyx and Verilator read the program in.
+        languages: &'static [Language],
+        printed: &'static [&'static str],
+        /// The error of Icarus Verilog under `-g2005` and under `-g2012`,
+        /// or `None` where it prints the same.
+        icarus: [Option<&'static str>; 2],
+        arguments: &'static [(&'static str, &'static [&'static str])],
+    }
+    const REFUSED: Option<&str> = Some("syntax error");
+    let cases = [
+        Case {
+            name: "a name alone in a header and in a body",
+            program: concat!(
+                "module top;\n",
+                "  function [15:0] f(input [7:0] a, b); f = b; endfunction\n",
+                "  function [15:0] g; input [7:0] a, b; g = b; endfunction\n",
+                "  task t(input [7:0] a, b, output integer c, d); d = b; endtask\n",
+                "  integer x, y;\n",
+                "  initial begin t(1, 200, x, y); ",
+                "$display(\"%0d %0d %0d\", f(1, 200), g(1, 200), y); end\n",
+                "endmodule\n",
+            ),
+            languages: &[Verilog2005, SystemVerilog],
+            printed: &["200 200 200"],
+            icarus: [None, None],
+            arguments: &[
+                ("f", &["input logic [7:0]", "input logic [7:0]"]),
+                ("g", &["input logic [7:0]", "input logic [7:0]"]),
+                (
+                    "t",
+                    &[
+                        "input logic [7:0]",
+                        "input logic [7:0]",
+                        "output integer",
+                        "output integer",
+                    ],
+                ),
+            ],
+        },
+        Case {
+            name: "a name after an attribute instance in a header",
+            program: concat!(
+                "module top;\n",
+                "  function [15:0] f(input [7:0] a, (* keep *) b); f = b; endfunction\n",
+                "  initial $display(\"%0d\", f(1, 16'hffff));\n",
+                "endmodule\n",
+            ),
+            languages: &[Verilog2005, SystemVerilog],
+            printed: &["255"],
+            icarus: [REFUSED, REFUSED],
+            arguments: &[("f", &["input logic [7:0]", "input logic [7:0]"])],
+        },
+        Case {
+            name: "a name after an attribute instance for the types of IEEE 1800",
+            program: concat!(
+                "module top;\n",
+                "  task automatic t(output real a, (* keep *) b); a = 1; b = 2.5; endtask\n",
+                "  task automatic swap(ref int a, (* keep *) b);\n",
+                "    int c; c = a; a = b; b = c;\n",
+                "  endtask\n",
+                "  task automatic u; input byte a, (* keep *) b; $display(\"%0d\", b); endtask\n",
+                "  real x, y;\n",
+                "  int p, q;\n",
+                "  initial begin\n",
+                "    t(x, y); p = 300; q = -5; swap(p, q);\n",
+                "    $display(\"%0.1f %0d %0d\", y, p, q);\n",
+                "    u(1, 200);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            languages: &[SystemVerilog],
+            printed: &["-56", "2.5 -5 300"],
+            icarus: [REFUSED, REFUSED],
+            arguments: &[
+                ("t", &["output real", "output real"]),
+                ("swap", &["ref int", "ref int"]),
+                ("u", &["input byte", "input byte"]),
+            ],
+        },
+        Case {
+            name: "a first argument that writes only its name",
+            program: concat!(
+                "module top;\n",
+                "  function automatic [15:0] f(a, b); f = {14'd0, a, b}; endfunction\n",
+                "  initial $display(\"%0d %0d\", f(3, 3), f(2, 1));\n",
+                "endmodule\n",
+            ),
+            languages: &[SystemVerilog],
+            printed: &["3 1"],
+            icarus: [Some("Missing task/function port direction"), None],
+            arguments: &[("f", &["input logic", "input logic"])],
+        },
+    ];
+    for case in &cases {
+        for language in case.languages {
+            let parsed = language.parse(case.program);
+            let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+            assert!(
+                found.diagnostics.is_empty(),
+                "{}: iapyx, {language:?}: {}",
+                case.name,
+                found.render()
+            );
+            for (subroutine, expected) in case.arguments {
+                let declared = found
+                    .design
+                    .subroutines()
+                    .iter()
+                    .find(|declared| declared.name == *subroutine)
+                    .expect("the subroutine");
+                let types: Vec<String> = declared
+                    .arguments
+                    .iter()
+                    .map(|argument| {
+                        let object = found.design.object(argument.object);
+                        format!("{} {}", argument.direction, found.design.r#type(object.ty))
+                    })
+                    .collect();
+                assert_eq!(
+                    types, *expected,
+                    "{}: iapyx, {language:?}, `{subroutine}`",
+                    case.name
+                );
+            }
+        }
+    }
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "inherited-arguments");
+    for (index, case) in cases.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, case.program).expect("the source");
+        for (simulator, _path, version) in &references {
+            if *simulator == "iverilog" {
+                for (generation, refused) in ["-g2005", "-g2012"].into_iter().zip(case.icarus) {
+                    let run = run_iverilog_as(generation, &source, work.path(), index);
+                    match (refused, run) {
+                        (None, Ok(printed)) => assert_eq!(
+                            lines(&printed),
+                            case.printed,
+                            "{}: iverilog {version} {generation}",
+                            case.name
+                        ),
+                        (Some(message), Err(error)) => assert!(
+                            error.starts_with("iverilog rejected the program")
+                                && error.contains(message),
+                            "{}: iverilog {version} {generation}: {error}",
+                            case.name
+                        ),
+                        (_, run) => {
+                            panic!("{}: iverilog {version} {generation}: {run:?}", case.name)
+                        }
+                    }
+                }
+            } else {
+                for language in case.languages {
+                    let named = (*language == Verilog2005).then_some("1364-2005");
+                    let printed = run_verilator_as(named, &source, work.path(), index)
+                        .unwrap_or_else(|error| panic!("{}: {error}", case.name));
+                    assert_eq!(
+                        lines(&printed),
+                        case.printed,
+                        "{}: verilator {version}, {language:?}",
+                        case.name
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn explicitly_typed_block_parameters_querying_their_own_width() {
     let references = references();
@@ -17907,6 +18091,484 @@ fn a_default_that_names_a_genvar_or_a_later_argument_is_refused_as_the_reference
             );
         }
     }
+}
+
+/// A function whose body reads, above the declaration that completes an
+/// argument, the type that declaration gives it, and what each tool makes of
+/// the constant call of it.
+struct WaitingDeclaration {
+    module: &'static str,
+    ports: &'static str,
+    body: &'static str,
+    result: &'static str,
+    /// What `Q` holds, or the message of the one error iapyx reports.
+    ours: Result<u64, &'static str>,
+    iverilog: Result<u64, &'static str>,
+    verilator: Result<u64, &'static str>,
+    /// The widths of names in the scope of the function iapyx lowers.
+    lowered: &'static [(&'static str, u64)],
+}
+
+/// Holds each program to what `docs/elaboration-coverage.md` records: `Q`
+/// of the constant call `f(1, 1)`; in iapyx an error is reported once, at
+/// the body of the function; and the function iapyx lowers gives each name
+/// of `lowered` its width.
+fn check_waiting_declarations(name: &str, programs: &[WaitingDeclaration]) {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", name);
+    let path = work.path().join("top.sv");
+    for (index, program) in programs.iter().enumerate() {
+        let WaitingDeclaration {
+            module,
+            ports,
+            body,
+            result,
+            ..
+        } = program;
+        let source = format!(
+            "module top;\n  {module}\n  function automatic int f;\n    {ports}\n    {body}\n    \
+             f = {result};\n  endfunction\n  localparam int Q = f(1, 1);\n  \
+             initial $display(\"out=%0d\", Q);\nendmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        match program.ours {
+            Ok(expected) => {
+                assert!(
+                    !found.has_errors() && found.design.is_complete(),
+                    "{module} {ports} {body}: {}",
+                    found.render()
+                );
+                let parameter = match found.design.find("top.Q") {
+                    Some(Found::Object(object)) => found.design.object(object),
+                    other => panic!("`top.Q` is {other:?}, not an object"),
+                };
+                let ObjKind::Param { value, .. } = &parameter.kind else {
+                    panic!("`top.Q` is not a parameter: {module} {ports} {body}");
+                };
+                assert_eq!(
+                    value,
+                    &Some(iapyx::design::Const::int(expected, 32, true)),
+                    "{module} {ports} {body}"
+                );
+                let subroutine = found
+                    .design
+                    .subroutines()
+                    .iter()
+                    .find(|subroutine| subroutine.name == "f")
+                    .expect("the function");
+                for (name, width) in program.lowered {
+                    let object = found
+                        .design
+                        .lookup(subroutine.own, name)
+                        .unwrap_or_else(|| panic!("`f.{name}` in the function iapyx lowers"));
+                    assert_eq!(
+                        found.design.r#type(found.design.object(object).ty).width(),
+                        Some(*width),
+                        "{module} {ports} {body}: `{name}`"
+                    );
+                }
+            }
+            Err(message) => {
+                let errors: Vec<_> = found
+                    .diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                    .collect();
+                let [error] = errors.as_slice() else {
+                    panic!(
+                        "{module} {ports} {body}: one error, not {}:\n{}",
+                        errors.len(),
+                        found.render()
+                    );
+                };
+                assert!(
+                    error.message.contains(message),
+                    "{module} {ports} {body}: {}",
+                    found.render()
+                );
+                let rendered = error.render(&found.design.sources);
+                assert!(
+                    rendered.starts_with("top.sv:5:"),
+                    "{module} {ports} {body}: the error is not at the body of the function: \
+                     {rendered}"
+                );
+            }
+        }
+
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            let (outcome, expected) = if *simulator == "iverilog" {
+                (run_iverilog(&path, work.path(), index), program.iverilog)
+            } else {
+                (run_verilator(&path, work.path(), index), program.verilator)
+            };
+            let as_recorded = match (&outcome, expected) {
+                (Ok(printed), Ok(expected)) => lines(printed) == [format!("out={expected}")],
+                (Err(error), Err(message)) => error.contains(message),
+                _ => false,
+            };
+            assert!(
+                as_recorded,
+                "{simulator} {version} reads {module} {ports} {body} otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {outcome:?}"
+            );
+        }
+    }
+}
+
+const WIDTHS: &str = "$bits(a) + 100*$bits(b)";
+const CIRCULAR_A: &str = "the argument `a` of the constant function is completed from a \
+                          declaration that reads the type of `a` before it is complete";
+
+/// A declaration of the body that reads an argument the body completes
+/// below it is read once that declaration is, among the names declared
+/// above it (IEEE 1800-2017 §13.4, §20.6.2): a variable, a variable through
+/// another one, a localparam, a typedef and the variable of that type, the
+/// type of a `var`, and an unpacked dimension. Before, each was refused
+/// with `` `f(1, 1)` gave no value`` and nothing else. The last two rows
+/// were read before, as the completing declaration names nothing the
+/// reader above it needs. Verilator refuses the call of the typedef, and
+/// Icarus Verilog does not parse `var type(a)`. The function iapyx lowers
+/// reads a waiting declaration with the width of the port alone (#933), so
+/// the widths of the lowered function are held only where they need no
+/// completion.
+#[test]
+fn a_body_declaration_that_reads_an_argument_completed_below_it_is_read_once_it_is_complete() {
+    check_waiting_declarations(
+        "waiting-declaration",
+        &[
+            WaitingDeclaration {
+                module: "",
+                ports: "input [3:0] a; input b;",
+                body: "reg [$bits(a)-1:0] v; localparam M = 4; reg [M-1:0] a;",
+                result: WIDTHS,
+                ours: Ok(104),
+                iverilog: Ok(104),
+                verilator: Ok(104),
+                lowered: &[("a", 4), ("v", 4)],
+            },
+            // A scalar port completed from a vectored declaration: Icarus
+            // Verilog refuses the port, and Verilator and iapyx read it. The
+            // function iapyx lowers reads `v` above the completion (#933).
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input b;",
+                body: "reg [$bits(a)-1:0] v; localparam M = 4; reg [M-1:0] a;",
+                result: WIDTHS,
+                ours: Ok(104),
+                iverilog: Err("vectored net declaration"),
+                verilator: Ok(104),
+                lowered: &[("a", 4)],
+            },
+            WaitingDeclaration {
+                module: "",
+                ports: "input [3:0] a; input b;",
+                body: "reg [$bits(a)-1:0] v; reg [$bits(v)-1:0] w; localparam M = 4; \
+                       reg [M-1:0] a;",
+                result: "$bits(w)",
+                ours: Ok(4),
+                iverilog: Ok(4),
+                verilator: Ok(4),
+                lowered: &[("a", 4), ("v", 4), ("w", 4)],
+            },
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input [3:0] b;",
+                body: "reg a; reg [$bits(b)-1:0] v; localparam M = 4; reg [M-1:0] b;",
+                result: "$bits(v)",
+                ours: Ok(4),
+                iverilog: Ok(4),
+                verilator: Ok(4),
+                lowered: &[("b", 4), ("v", 4)],
+            },
+            WaitingDeclaration {
+                module: "",
+                ports: "input [3:0] a; input [3:0] b;",
+                body: "reg [$bits(a)+$bits(b)-1:0] v; localparam M = 4; reg [M-1:0] a; \
+                       localparam K = 4; reg [K-1:0] b;",
+                result: "$bits(v)",
+                ours: Ok(8),
+                iverilog: Ok(8),
+                verilator: Ok(8),
+                lowered: &[("a", 4), ("b", 4), ("v", 8)],
+            },
+            WaitingDeclaration {
+                module: "",
+                ports: "input [3:0] a; input b;",
+                body: "localparam N = $bits(a); localparam M = 4; reg [M-1:0] a;",
+                result: "$bits(a) + 100*$bits(b) + 1000*N",
+                ours: Ok(4104),
+                iverilog: Ok(4104),
+                verilator: Ok(4104),
+                lowered: &[("a", 4)],
+            },
+            // Verilator refuses the call; the function iapyx lowers does not
+            // read the width of `v` (#933).
+            WaitingDeclaration {
+                module: "",
+                ports: "input [3:0] a; input b;",
+                body: "typedef logic [$bits(a)-1:0] t; localparam M = 4; reg [M-1:0] a; t v;",
+                result: "$bits(v)",
+                ours: Ok(4),
+                iverilog: Ok(4),
+                verilator: Err("can't determine constant for FUNCREF 'f'"),
+                lowered: &[("a", 4)],
+            },
+            WaitingDeclaration {
+                module: "",
+                ports: "input [3:0] a; input b;",
+                body: "var type(a) v; localparam M = 4; reg [M-1:0] a;",
+                result: "$bits(v)",
+                ours: Ok(4),
+                iverilog: Err("syntax error"),
+                verilator: Ok(4),
+                lowered: &[("a", 4)],
+            },
+            // The function iapyx lowers reads `v` above the completion (#933).
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input b;",
+                body: "reg [$bits(a)-1:0] v; localparam M = 4; integer a;",
+                result: "$bits(v)",
+                ours: Ok(32),
+                iverilog: Ok(32),
+                verilator: Ok(32),
+                lowered: &[("a", 32)],
+            },
+            WaitingDeclaration {
+                module: "",
+                ports: "input [3:0] a; input b;",
+                body: "reg v [$bits(a)-1:0]; localparam M = 4; reg [M-1:0] a;",
+                result: "$size(v)",
+                ours: Ok(4),
+                iverilog: Ok(4),
+                verilator: Ok(4),
+                lowered: &[("a", 4)],
+            },
+        ],
+    );
+}
+
+/// A second argument completed from the declaration that waited for the
+/// first is read once that one is, and each waiting declaration is read
+/// among the names declared above it, not below (IEEE 1800-2017 §6.5,
+/// §23.9): a module's `v` or `N` is not read in place of the body's, and
+/// `v`, above the body's `M`, reads the module's 9. Icarus Verilog reads
+/// the last two rows so and refuses the conflicting width of the first;
+/// Verilator reads the body's `M` for `v` in each.
+#[test]
+fn a_waiting_declaration_is_read_among_the_names_declared_above_it() {
+    check_waiting_declarations(
+        "waiting-declaration-order",
+        &[
+            WaitingDeclaration {
+                module: "",
+                ports: "input [3:0] a; input [3:0] b;",
+                body: "reg [$bits(a)-1:0] v; localparam M = 4; reg [M-1:0] a; \
+                       reg [$bits(v)-1:0] b;",
+                result: WIDTHS,
+                ours: Ok(404),
+                iverilog: Ok(404),
+                verilator: Ok(404),
+                lowered: &[("a", 4), ("b", 4), ("v", 4)],
+            },
+            WaitingDeclaration {
+                module: "localparam int v = 3;",
+                ports: "input [3:0] a; input [3:0] b;",
+                body: "reg [$bits(a)-1:0] v; localparam M = 4; reg [M-1:0] a; \
+                       reg [$bits(v)-1:0] b;",
+                result: WIDTHS,
+                ours: Ok(404),
+                iverilog: Ok(404),
+                verilator: Ok(404),
+                lowered: &[("a", 4), ("b", 4), ("v", 4)],
+            },
+            WaitingDeclaration {
+                module: "",
+                ports: "input [3:0] a; input [3:0] b;",
+                body: "localparam N = $bits(a); localparam M = 4; reg [M-1:0] a; \
+                       reg [N-1:0] b;",
+                result: WIDTHS,
+                ours: Ok(404),
+                iverilog: Ok(404),
+                verilator: Ok(404),
+                lowered: &[("a", 4), ("b", 4)],
+            },
+            WaitingDeclaration {
+                module: "localparam int N = 9;",
+                ports: "input [3:0] a; input [3:0] b;",
+                body: "localparam N = $bits(a); localparam M = 4; reg [M-1:0] a; \
+                       reg [N-1:0] b;",
+                result: WIDTHS,
+                ours: Ok(404),
+                iverilog: Ok(404),
+                verilator: Ok(404),
+                lowered: &[("a", 4), ("b", 4)],
+            },
+            WaitingDeclaration {
+                module: "localparam int M = 9;",
+                ports: "input [3:0] a; input [12:0] b;",
+                body: "reg [$bits(a)+M-1:0] v; localparam M = 4; reg [M-1:0] a; \
+                       reg [$bits(v)-1:0] b;",
+                result: WIDTHS,
+                ours: Ok(1304),
+                iverilog: Ok(1304),
+                verilator: Err("conflicts with type declaration: 'b'"),
+                lowered: &[("a", 4), ("b", 13), ("v", 13)],
+            },
+            WaitingDeclaration {
+                module: "localparam int M = 9;",
+                ports: "input [3:0] a; input b;",
+                body: "reg [$bits(a)+M-1:0] v; localparam M = 4; reg [M-1:0] a;",
+                result: "$bits(v)",
+                ours: Ok(13),
+                iverilog: Ok(13),
+                verilator: Ok(8),
+                lowered: &[("a", 4), ("v", 13)],
+            },
+        ],
+    );
+}
+
+/// An argument completed from a declaration that reads its type, directly
+/// or through a declaration of the body, is refused with one error that
+/// names an argument of the circle, where each was refused with
+/// `` `f(1, 1)` gave no value`` and nothing else. Both references refuse
+/// each. The errors reported before are neither lost nor repeated.
+#[test]
+fn an_argument_completed_from_a_declaration_that_reads_its_type_is_reported_by_name() {
+    check_waiting_declarations(
+        "waiting-declaration-circle",
+        &[
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input b;",
+                body: "reg [$bits(a)-1:0] a; reg [7:0] b;",
+                result: WIDTHS,
+                ours: Err(CIRCULAR_A),
+                iverilog: Err("Circular dependency detected in declaration of 'a'"),
+                verilator: Err("circular, but without value"),
+                lowered: &[],
+            },
+            WaitingDeclaration {
+                module: "",
+                ports: "input [3:0] a; input b;",
+                body: "reg [$bits(a)-1:0] a;",
+                result: WIDTHS,
+                ours: Err(CIRCULAR_A),
+                iverilog: Err("Circular dependency detected in declaration of 'a'"),
+                verilator: Err("circular, but without value"),
+                lowered: &[],
+            },
+            // The circle goes through a variable of the body: `v` waits for
+            // `a`, and the declaration that completes `a` reads `v`.
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input b;",
+                body: "reg [$bits(a)-1:0] v; reg [$bits(v)-1:0] a;",
+                result: WIDTHS,
+                ours: Err(CIRCULAR_A),
+                iverilog: Err("Circular dependency detected in declaration of 'a'"),
+                verilator: Err("circular, but without value"),
+                lowered: &[],
+            },
+            // The module's `v` is not read in place of the body's.
+            WaitingDeclaration {
+                module: "localparam int v = 3;",
+                ports: "input a; input b;",
+                body: "reg [$bits(a)-1:0] v; reg [$bits(v)-1:0] a;",
+                result: WIDTHS,
+                ours: Err(CIRCULAR_A),
+                iverilog: Err("Circular dependency detected in declaration of 'a'"),
+                verilator: Err("circular, but without value"),
+                lowered: &[],
+            },
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input b;",
+                body: "localparam N = $bits(a); reg [N-1:0] a;",
+                result: WIDTHS,
+                ours: Err(CIRCULAR_A),
+                iverilog: Err("Recursive parameter reference found involving N"),
+                verilator: Err("Variable's initial value is circular: 'N'"),
+                lowered: &[],
+            },
+            // The module's `N` is not read in place of the body's.
+            WaitingDeclaration {
+                module: "localparam int N = 9;",
+                ports: "input a; input b;",
+                body: "localparam N = $bits(a); reg [N-1:0] a;",
+                result: WIDTHS,
+                ours: Err(CIRCULAR_A),
+                iverilog: Err("Recursive parameter reference found involving N"),
+                verilator: Err("Variable's initial value is circular: 'N'"),
+                lowered: &[],
+            },
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input b;",
+                body: "reg [$bits(b)-1:0] a; reg [$bits(a)-1:0] b;",
+                result: WIDTHS,
+                ours: Err(CIRCULAR_A),
+                iverilog: Err("Circular dependency detected in declaration of 'a'"),
+                verilator: Err("circular, but without value"),
+                lowered: &[],
+            },
+            // The two declarations of the circle through `v`, the other way
+            // round, are no circle: the declaration of `a` stands above the
+            // body's `v`, and here names a `v` nothing declares.
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input b;",
+                body: "reg [$bits(v)-1:0] a; reg [$bits(v)-1:0] v;",
+                result: WIDTHS,
+                ours: Err("`v` is not a name this scope knows"),
+                iverilog: Err("vectored net declaration"),
+                verilator: Err("circular, but without value"),
+                lowered: &[],
+            },
+            // The same under a module's `v`: the declaration of `a` reads
+            // the module's, as Icarus Verilog does before it refuses
+            // the vectored declaration of the scalar port. Verilator reads
+            // the body's `v`, whose declaration reads its own type.
+            WaitingDeclaration {
+                module: "localparam int v = 3;",
+                ports: "input a; input b;",
+                body: "reg [$bits(v)-1:0] a; reg [$bits(v)-1:0] v;",
+                result: WIDTHS,
+                ours: Ok(132),
+                iverilog: Err("vectored net declaration [31:0]"),
+                verilator: Err("circular, but without value"),
+                lowered: &[("a", 32), ("v", 32)],
+            },
+            // Reported before, once each.
+            WaitingDeclaration {
+                module: "",
+                ports: "input [3:0] a; input b;",
+                body: "reg [a:0] v; localparam M = 4; reg [M-1:0] a;",
+                result: WIDTHS,
+                ours: Err("`a` is a variable: a constant expression may only read parameters"),
+                iverilog: Err(
+                    "A reference to a net or variable (`a') is not allowed in a constant \
+                     expression",
+                ),
+                verilator: Err("variable isn't const: 'a'"),
+                lowered: &[],
+            },
+            WaitingDeclaration {
+                module: "",
+                ports: "input [3:0] a; input b;",
+                body: "reg [$bits(a)+zz-1:0] v; localparam M = 4; reg [M-1:0] a;",
+                result: WIDTHS,
+                ours: Err("`zz` is not a name this scope knows"),
+                iverilog: Err("Unable to bind parameter `zz'"),
+                verilator: Err("Can't find definition of variable: 'zz'"),
+                lowered: &[],
+            },
+        ],
+    );
 }
 
 /// The declaration that completes a non-ANSI argument is read where the

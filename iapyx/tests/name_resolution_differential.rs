@@ -940,6 +940,19 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module top; child u(); int r = top.u.x; endmodule\n",
         ),
     ),
+    // The upward search of the first name goes on through the enclosing
+    // scopes until every name of the path is matched (§23.8): past an
+    // instance array whose index selects none of its elements, to the array
+    // of an enclosing instance of which it selects one.
+    (
+        "upward_name_past_an_instance_array_index_out_of_range",
+        concat!(
+            "module leaf; reg [3:0] x; endmodule\n",
+            "module user; wire [3:0] y; assign y = s[3].x; endmodule\n",
+            "module mid; leaf s [0:1] (); user u(); endmodule\n",
+            "module top; mid m(); leaf s [0:3] (); endmodule\n",
+        ),
+    ),
     // A parameterless array method may omit its parentheses on an array
     // variable (IEEE 1800 A.8.2).
     (
@@ -1105,6 +1118,44 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "`l` is a net and has no member `q` (l.q in the instance `top.b.c`)",
             "`l` is not declared in the instance `top.d.c`: ",
         ],
+    ),
+    // "Once a component of the item name matches a structure, union, class
+    // or covergroup object, no further upwards steps shall occur" (§23.8):
+    // the path reached the `q` of the nearest `s`, a structure without `b`.
+    (
+        "upward_name_into_a_struct_past_a_struct_without_the_member",
+        concat!(
+            "module leafb; typedef struct packed {int a; int b;} q_t; q_t q; endmodule\n",
+            "module leafa; typedef struct packed {int a;} q_t; q_t q; endmodule\n",
+            "module user; wire [31:0] y; assign y = s.q.b; endmodule\n",
+            "module mid; leafa s(); user u(); endmodule module top; mid m(); leafb s(); endmodule\n",
+        ),
+        &["`q` is a variable and has no member `b` (s.q.b)"],
+    ),
+    // The first name is found in the scopes of the module the name is
+    // written in (§23.8 a)): the path is decided there, whatever an
+    // enclosing instance declares of the name.
+    (
+        "first_name_of_the_module_itself_decides_the_path",
+        concat!(
+            "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+            "module user; none s(); wire [3:0] y; assign y = s.x; endmodule\n",
+            "module mid; user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+        ),
+        &["`x` is not declared in `s` (s.x)"],
+    ),
+    // A top-level instance with the name of a method built into every
+    // object is what the name refers to in a method of a class (§23.8),
+    // and it does not have the `len` of the string the method returns.
+    (
+        "top_level_instance_named_as_a_builtin_object_method",
+        concat!(
+            "module get_randstate; endmodule\n",
+            "module top; class C; int x;\n",
+            "  function void f(); x = get_randstate.len(); endfunction\n",
+            "endclass C c = new; endmodule\n",
+        ),
+        &["`len` is not declared in `get_randstate` (get_randstate.len)"],
     ),
     // "The port expressions listed for the module instance shall be in the
     // same order as the ports listed in the module declaration" (§23.3.2.1):
@@ -1954,6 +2005,123 @@ fn a_class_in_a_generate_block_that_is_not_elaborated_follows_the_standard() {
         error.contains("Can't find definition of scope/variable: 'nosuch'"),
         "{version}: {error}"
     );
+}
+
+/// An upward name and what each reference says of it: the fragments of its
+/// refusal, or none when the reference accepts the program.
+struct Upward<'a> {
+    name: &'a str,
+    program: &'a str,
+    icarus: &'a [&'a str],
+    verilator: &'a [&'a str],
+}
+
+/// The upward search of the first name of a path goes on through the
+/// enclosing scopes until every name of the path is matched (§23.8 b), c)).
+/// In each program `user`, under `mid` under `top`, reads a path from `s`;
+/// `mid` has an `s` without what the path reads after it, and a scope
+/// around has one with it. Icarus Verilog 13.0 and Verilator 5.054 stop at
+/// the first `s`: each refuses the instance, the generate block, the
+/// top-level instance and the second parent. Icarus Verilog alone reads on
+/// past a net and past an instance to a task, as the standard does. The
+/// resolver follows the standard and reads the path in each;
+/// `docs/name-resolution-coverage.md` records what each reference says.
+#[test]
+fn an_upward_name_goes_on_past_a_scope_that_lacks_the_rest_of_the_path_follows_the_standard() {
+    let programs = [
+        Upward {
+            name: "an instance without the member",
+            program: concat!(
+                "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+                "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+                "module mid; none s(); user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+            ),
+            icarus: &["Unable to bind wire/reg/memory `s.x' in `top.m.u'"],
+            verilator: &["Can't find definition of 'x' in dotted variable/method: 's.x'"],
+        },
+        Upward {
+            name: "an instance in the generate block around the name",
+            program: concat!(
+                "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+                "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+                "module mid; if (1) begin : g none s(); user u(); end endmodule\n",
+                "module top; mid m(); leaf s(); endmodule\n",
+            ),
+            icarus: &["Unable to bind wire/reg/memory `s.x' in `top.m.g.u'"],
+            verilator: &["Can't find definition of 'x' in dotted variable/method: 's.x'"],
+        },
+        Upward {
+            name: "a top-level instance",
+            program: concat!(
+                "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+                "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+                "module mid; none s(); user u(); endmodule module top; mid m(); endmodule\n",
+                "module s; reg [3:0] x; endmodule\n",
+            ),
+            icarus: &["Unable to bind wire/reg/memory `s.x' in `top.m.u'"],
+            verilator: &["Can't find definition of 'x' in dotted variable/method: 's.x'"],
+        },
+        Upward {
+            name: "the instance of a second parent",
+            program: concat!(
+                "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+                "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+                "module p1; leaf s(); user u(); endmodule module p2; none s(); user u(); endmodule\n",
+                "module top; p1 a(); p2 b(); leaf s(); endmodule\n",
+            ),
+            icarus: &["Unable to bind wire/reg/memory `s.x' in `top.b.u'"],
+            verilator: &["Can't find definition of 'x' in dotted variable/method: 's.x'"],
+        },
+        Upward {
+            name: "a net",
+            program: concat!(
+                "module leaf; reg [3:0] x; endmodule\n",
+                "module mid; wire s; user u(); endmodule\n",
+                "module user; wire [3:0] y; assign y = s.x; endmodule module top; mid m(); leaf s(); endmodule\n",
+            ),
+            icarus: &[],
+            verilator: &["Can't find definition of scope/variable: 's'"],
+        },
+        Upward {
+            name: "an instance without the task",
+            program: concat!(
+                "module leaf; task t; $display(\"t\"); endtask endmodule module none; endmodule\n",
+                "module user; initial s.t; endmodule\n",
+                "module mid; none s(); user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+            ),
+            icarus: &[],
+            verilator: &["Can't find definition of 't' in dotted task/function: 's.t'"],
+        },
+    ];
+    let work = Scratch::new("iapyx-names", "upward-onward");
+    for (index, upward) in programs.iter().enumerate() {
+        let Upward {
+            name,
+            program,
+            icarus: refused_by_icarus,
+            verilator: refused_by_verilator,
+        } = upward;
+        assert_eq!(ours(program).unwrap(), Vec::<String>::new(), "{name}");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (simulator, _, version) in references() {
+            let verdict = if simulator == "iverilog" {
+                iverilog(&source, work.path(), index)
+            } else {
+                verilator(&source)
+            };
+            let expected = if simulator == "iverilog" {
+                refused_by_icarus
+            } else {
+                refused_by_verilator
+            };
+            assert!(
+                verdict_as_expected(&verdict, expected),
+                "{name}: {simulator} {version} says {verdict:?}, not {expected:?}; \
+                 update docs/name-resolution-coverage.md if the reference changed"
+            );
+        }
+    }
 }
 
 /// A net or a variable is declared before it is used, wherever the use is
