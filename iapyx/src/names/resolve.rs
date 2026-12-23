@@ -8346,7 +8346,11 @@ impl Builder {
             Ok(cursor) => return Some(cursor),
             Err(members) => members,
         };
-        let message = if let Some(enumeration) =
+        let message = if let Some(message) =
+            self.virtual_interface_problem(&ty, selects.indices, name, &called, text)
+        {
+            message
+        } else if let Some(enumeration) =
             members.filter(|&members| self.scopes[members].kind == ScopeKind::Enum)
         {
             let guidance =
@@ -16102,18 +16106,9 @@ impl Builder {
             Err(members) => members,
         };
         let name = &segment.text;
-        // A virtual interface gives the components of its interface that
-        // the modport its type selects reaches (§25.9, §25.5): one it does
-        // not declare and one the modport does not reach are named so. A
-        // range of an array of them is a subarray, which has no member.
-        let interface_message = if selects.indices < ty.unpacked_rank {
-            None
-        } else {
-            ty.virtual_interface.as_ref().map(|virtual_interface| {
-                self.virtual_interface_problem(virtual_interface, name, &owner, text)
-            })
-        };
-        let message = if let Some(message) = interface_message {
+        let message = if let Some(message) =
+            self.virtual_interface_problem(&ty, selects.indices, name, &owner, text)
+        {
             message
         } else if let Some(enumeration) =
             members.filter(|&id| self.scopes[id].kind == ScopeKind::Enum)
@@ -16131,19 +16126,24 @@ impl Builder {
         None
     }
 
-    /// Why `name` is not read through the virtual interface `owner` is
-    /// (IEEE 1800 §25.9, §25.5): the interface does not declare it, or the
-    /// modport its type selects does not reach it.
+    /// A failed member lookup on a virtual interface names the interface or
+    /// the modport that excludes the member (IEEE 1800 §25.9, §25.5).
+    /// A whole array or subarray has its own members.
     fn virtual_interface_problem(
         &self,
-        virtual_interface: &VirtualInterface,
+        ty: &ValueMembers,
+        receiver_indices: usize,
         name: &str,
         owner: &str,
         text: &str,
-    ) -> String {
+    ) -> Option<String> {
+        if receiver_indices < ty.unpacked_rank {
+            return None;
+        }
+        let virtual_interface = ty.virtual_interface.as_ref()?;
         let interface = &self.elements[virtual_interface.interface];
         let declared = self.scopes[interface.scope].symbols.contains_key(name);
-        match (&virtual_interface.modport, declared) {
+        Some(match (&virtual_interface.modport, declared) {
             (Some(modport), true) => format!(
                 "`{name}` is not declared in modport `{modport}` of interface `{}`, the type of `{owner}` names ({text})",
                 interface.name
@@ -16152,7 +16152,7 @@ impl Builder {
                 "`{name}` is not declared in interface `{}`, of which `{owner}` is a virtual interface ({text})",
                 interface.name
             ),
-        }
+        })
     }
 
     /// A member read after a range select of the bits of its receiver (IEEE

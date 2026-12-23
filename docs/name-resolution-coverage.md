@@ -842,8 +842,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A virtual interface is a variable that represents an interface instance, declared `virtual [interface] bus [. m] name`: the declaration makes no instance of the interface, and the components of the interface are reached through it by name, a parameter included, as they are through an instance;
 - a name the interface does not declare is reported at the member, naming the interface.
 - It is read the same way in a module, in a package, in a class property, as an argument of a subprogram, as the result of a function, through a typedef (§6.18) and as an element of an array.
-- The modport its type selects is part of its type, so a member is reached through it as through an interface port that names the modport (§25.5): a net, a variable or a port the modport lists, a task or a function it imports or exports, a clocking block it names, an alias it declares, and any other member of the interface;
-- one outside it is reported at the member, naming the modport.
+- The modport its type selects is part of its type, so a member is reached through it as through an interface port that names the modport (§25.5): a net, a variable or a port the modport lists, a task or a function it imports or exports, a clocking block it names, an alias it declares, and any other member of the interface.
+- For both a variable and a function result of type `virtual bus.m`, reading a member that `bus` declares outside `m` reports the error at the member and names `m`.
 - A modport the interface does not declare is reported at the modport.
 - The name a virtual interface type writes shall be an interface's (A.2.2.1): a module, a program, a class, a typedef or a type parameter is reported at the name.
 - A virtual interface shall not be used as a port, as an interface item or as a member of a union, which is reported at the declaration;
@@ -3415,9 +3415,9 @@ virtual interface used as a port was an interface port.
 | Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
 |---|---|---|
 | `virtual bus vif;`, `virtual interface bus vif;` and `vif.x`, `vif.W`; a class property, a subprogram argument, an element of an array, a package variable and the result of a function; through a typedef without a modport; an instance the interface declares, `vo.sub.x` | The components of the interface are reached through the virtual interface, a parameter and a nested instance included. | Accept |
-| `vif.zz` | A name the interface does not declare is reported at the member, naming the interface. | Reject, `Member 'zz' not found in interface 'bus'` |
+| `vif.zz` and `f().zz` | A name the interface does not declare is reported at the member, naming the interface. | Reject, `Member 'zz' not found in interface 'bus'` |
 | `virtual bus.m vif;` and `vif.x`; a task and a function `m` imports, called; a clocking block `m` names | A member the modport reaches is read. | Accept |
-| `vif.y` for `y` outside `m`, by the same spellings as the first row | A member outside the modport is reported at the member, naming the modport. | Reject, `Member 'y' found in interface 'bus' but not in modport 'm' (IEEE 1800-2023 25.5)` |
+| `vif.y` and `f().y` for `y` outside `m`, also through a class property, a subprogram argument, an array element and a package variable | A member outside the modport is reported at the member, naming the modport. | Reject, `Member 'y' found in interface 'bus' but not in modport 'm' (IEEE 1800-2023 25.5)` |
 | `virtual bus.nobody vif;` | A modport the interface does not declare is reported at the modport. | Reject, `Modport not found under interface 'bus': 'nobody'` |
 | `module top(virtual bus vif);`, `module top(input virtual bus vif);` and `module top(virtual bus.m vif);` | A virtual interface shall not be used as a port, reported at the declaration. | Reject, `Unsupported: Cannot detect changes on expression of complex type 'virtual interface bus'` |
 | `leaf u(.p(vif))` for `leaf(bus p)` and `virtual bus vif;` | A virtual interface is a variable and is not connected to an interface port (§25.3). | Reject, `Illegal port connection 'p', interface port connected to a virtual interface (IEEE 1800-2023 23.3.3.4)` |
