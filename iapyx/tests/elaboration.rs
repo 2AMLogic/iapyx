@@ -9115,12 +9115,13 @@ fn a_specparam_that_is_not_read_is_reported_where_it_stands() {
 /// specparam there is an error of the design, not a construct elaboration
 /// has yet to read: it is an error at each of its assignments, reported
 /// once with its definition, in an interface or a program no instance
-/// reaches too, directly in a generate region of either, and before the
-/// pulse limits of a `PATHPULSE$` specparam are missed. Icarus Verilog
-/// 13.0 refuses it in an interface and Verilator 5.054 refuses it in each
-/// (`elaboration_differential.rs`). The specparam of a module body in the
-/// same design is declared with its value and read by the delay, and an
-/// interface or a program that declares none reports nothing of the kind.
+/// reaches too, directly in a generate region of either, in a generate
+/// region nested in one, and before the pulse limits of a `PATHPULSE$`
+/// specparam are missed. Icarus Verilog 13.0 refuses it in an interface and
+/// Verilator 5.054 refuses it in each (`elaboration_differential.rs`). The
+/// specparam of a module body in the same design is declared with its value
+/// and read by the delay, and an interface or a program that declares none
+/// reports nothing of the kind.
 #[test]
 fn a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement() {
     const RULE: &str = "a specparam may not be declared in {}: a specparam is declared in the \
@@ -9222,6 +9223,13 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement(
                 "module top; pg p(); endmodule\n",
             ),
             "a program",
+        ),
+        (
+            concat!(
+                "interface itf; generate generate specparam @d = 5; endgenerate endgenerate endinterface\n",
+                "module top; itf i(); endmodule\n",
+            ),
+            "an interface",
         ),
         (
             concat!(
@@ -11463,10 +11471,11 @@ fn a_path_that_is_reported_is_held_by_no_instance_of_its_module() {
 /// A.1.4), and no item of an interface or of a program is one (IEEE 1800
 /// A.1.6 and A.1.7). One declared there is an error of the design at its
 /// keyword, reported once with its definition, in a definition no instance
-/// reaches too, directly in a generate region of either, and a program that
-/// follows its extern declaration or is nested in a module or an interface.
-/// Verilator 5.054 refuses it in each; Icarus Verilog 13.0 refuses it in an
-/// interface and reads it in a program, where the standard is with Verilator
+/// reaches too, directly in a generate region of either, in a generate
+/// region nested in one, and a program that follows its extern declaration
+/// or is nested in a module or an interface. Verilator 5.054 refuses it in
+/// each; Icarus Verilog 13.0 refuses it in an interface and reads it in a
+/// program, where the standard is with Verilator
 /// (`elaboration_differential.rs`). The specparam it holds adds no report.
 #[test]
 fn a_specify_block_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement() {
@@ -11539,6 +11548,13 @@ fn a_specify_block_in_an_interface_or_a_program_is_rejected_as_an_invalid_placem
             concat!(
                 "interface itf; @specify specparam d = 5; endspecify @specify specparam e = 6; endspecify endinterface\n",
                 "module top; wire w; endmodule\n",
+            ),
+            "an interface",
+        ),
+        (
+            concat!(
+                "interface itf; generate generate @specify specparam d = 1; endspecify endgenerate endgenerate endinterface\n",
+                "module top; itf i(); endmodule\n",
             ),
             "an interface",
         ),
@@ -11759,6 +11775,61 @@ fn a_specparam_inside_a_generate_block_is_rejected_as_an_invalid_placement() {
             assert_eq!(value, &Some(Const::int(5, 32, true)), "{}", found.render())
         }
         kind => panic!("`d` is {kind:?}, not a specparam"),
+    }
+}
+
+/// Where a specparam or a specify block may stand is read once, in one walk
+/// of a definition's syntax, so its reports come in source order: a
+/// specparam in the body of an interface before one in a generate block
+/// after it, and an `extern` header of the interface before a specparam
+/// after it. Lowering skips each of them and reports none again.
+#[test]
+fn a_misplaced_specparam_is_reported_in_source_order() {
+    const IN_INTERFACE: &str = "a specparam may not be declared in an interface: a specparam is \
+                                declared in the body of a module or in a specify block \
+                                (IEEE 1800 §6.20.5)";
+    const IN_GENERATE: &str = "a specparam may not be declared inside a generate block: a \
+                               specparam is declared in the body of a module or in a specify \
+                               block (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5)";
+    for (program, expected) in [
+        (
+            concat!(
+                "interface itf;\n",
+                "  specparam d = 5;\n",
+                "  if (1) begin : g specparam e = 7; wire w; end\n",
+                "endinterface\n",
+                "module top; itf i(); endmodule\n",
+            ),
+            vec![
+                format!("top.sv:2:13: {IN_INTERFACE}"),
+                format!("top.sv:3:30: {IN_GENERATE}"),
+            ],
+        ),
+        (
+            concat!(
+                "interface itf;\n",
+                "  extern program p();\n",
+                "  specparam d = 5;\n",
+                "endinterface\n",
+                "module top; endmodule\n",
+            ),
+            vec![
+                format!(
+                    "top.sv:2:3: an `extern program` header ({}) is not elaborated yet",
+                    Section::Programs.citation()
+                ),
+                format!("top.sv:3:13: {IN_INTERFACE}"),
+            ],
+        ),
+    ] {
+        let found = systemverilog(program);
+        // The reports of the placement rule and of an `extern` header,
+        // alone: what the walk of the definition makes.
+        let mine: Vec<String> = problems(&found, Severity::Error)
+            .into_iter()
+            .filter(|error| error.contains("may not be declared") || error.contains("an `extern"))
+            .collect();
+        assert_eq!(mine, expected, "{program}\n{}", found.render());
     }
 }
 
