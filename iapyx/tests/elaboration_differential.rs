@@ -17987,6 +17987,29 @@ fn an_argument_completed_from_a_declaration_that_reads_its_type_is_reported_by_n
                 verilator: Err("circular, but without value"),
                 lowered: &[],
             },
+            // The circle goes through a variable of the body: `v` waits for
+            // `a`, and the declaration that completes `a` reads `v`.
+            WaitingDeclaration {
+                module: "",
+                ports: "input a; input b;",
+                body: "reg [$bits(a)-1:0] v; reg [$bits(v)-1:0] a;",
+                result: WIDTHS,
+                ours: Err(CIRCULAR_A),
+                iverilog: Err("Circular dependency detected in declaration of 'a'"),
+                verilator: Err("circular, but without value"),
+                lowered: &[],
+            },
+            // The module's `v` is not read in place of the body's.
+            WaitingDeclaration {
+                module: "localparam int v = 3;",
+                ports: "input a; input b;",
+                body: "reg [$bits(a)-1:0] v; reg [$bits(v)-1:0] a;",
+                result: WIDTHS,
+                ours: Err(CIRCULAR_A),
+                iverilog: Err("Circular dependency detected in declaration of 'a'"),
+                verilator: Err("circular, but without value"),
+                lowered: &[],
+            },
             WaitingDeclaration {
                 module: "",
                 ports: "input a; input b;",
@@ -18018,7 +18041,9 @@ fn an_argument_completed_from_a_declaration_that_reads_its_type_is_reported_by_n
                 verilator: Err("circular, but without value"),
                 lowered: &[],
             },
-            // The declaration of `a` names a `v` nothing declares.
+            // The two declarations of the circle through `v`, the other way
+            // round, are no circle: the declaration of `a` stands above the
+            // body's `v`, and here names a `v` nothing declares.
             WaitingDeclaration {
                 module: "",
                 ports: "input a; input b;",
@@ -18029,8 +18054,8 @@ fn an_argument_completed_from_a_declaration_that_reads_its_type_is_reported_by_n
                 verilator: Err("circular, but without value"),
                 lowered: &[],
             },
-            // The declaration of `a` stands above the body's `v`, so it
-            // reads the module's, as Icarus Verilog does before it refuses
+            // The same under a module's `v`: the declaration of `a` reads
+            // the module's, as Icarus Verilog does before it refuses
             // the vectored declaration of the scalar port. Verilator reads
             // the body's `v`, whose declaration reads its own type.
             WaitingDeclaration {

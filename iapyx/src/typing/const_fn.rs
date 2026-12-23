@@ -195,7 +195,15 @@ struct Locals<'a> {
 }
 
 /// A binding the frame holds only to hide the name around the function
-/// until what it declares can be read.
+/// until what it declares can be read. The error type is the whole test,
+/// so a name that has it for another reason, as `reg w [zz-1:0];` gives
+/// `w`, reads as unread too, and a declaration that names it waits with
+/// the diagnostics of its reading dropped. That loses no report: the error
+/// that gave the name its type is reported where the name is bound, and a
+/// declaration that waits is read again, once what it named is complete or
+/// by the walk of the body the call makes once every argument has its
+/// type. An argument completed from such a name never has one, and is
+/// reported as completed from a circle, after that error.
 fn unread(local: &Local) -> bool {
     match local.binding() {
         Binding::Type(ty) => *ty == DataType::Error,
