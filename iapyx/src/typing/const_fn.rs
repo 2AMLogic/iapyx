@@ -10,7 +10,7 @@
 
 mod validate;
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -23,7 +23,7 @@ use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, Vec
 use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum, name_range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    checked_total, Context, Evaluated, Evaluator, Unwrapped, ValueProbe, SELF,
+    checked_total, Context, Evaluated, Evaluator, Options, Spendings, Unwrapped, ValueProbe, SELF,
 };
 use crate::typing::expr::{
     integral_bits, signs_together, value_selections, variable_read, Bound, ReadPath, Selected,
@@ -221,6 +221,66 @@ impl Resolver for Locals<'_> {
     }
 }
 
+/// Values a type-only call may need to bind its defaults or to determine
+/// which reads a skipped operand would make. Each call caches folds of its
+/// own actuals. A default's type lookups never need to populate this cache.
+#[derive(Clone, Copy)]
+struct ArgumentValues<'a> {
+    caller: &'a dyn Resolver,
+    options: Options,
+    spendings: &'a Spendings,
+    before: usize,
+    ports: &'a [ast::TfPort],
+    actuals: &'a [Option<ast::Arg>],
+    by_name: &'a HashMap<&'a str, (usize, OnceCell<Option<Value>>)>,
+}
+
+impl ArgumentValues<'_> {
+    fn value(&self, name: &str, ty: &DataType, scope: &BoundArguments<'_>) -> Option<Value> {
+        let (index, value) = self.by_name.get(name)?;
+        value
+            .get_or_init(|| {
+                // Each speculative fold gets its own statement allowance.
+                // Keep the enclosing depth when one argument needs another.
+                let spendings = Rc::new(Spendings {
+                    depth: self.spendings.depth.clone(),
+                    calls: self.spendings.calls.clone(),
+                    ..Spendings::default()
+                });
+                // A supplied expression belongs to the caller. An earlier
+                // omitted default can see only the formals preceding it.
+                let earlier = BoundArguments {
+                    values: Some(ArgumentValues {
+                        before: *index,
+                        spendings: &spendings,
+                        ..*self
+                    }),
+                    ..*scope
+                };
+                let supplied = self.actuals[*index].as_ref();
+                let scope = if supplied.is_some() {
+                    self.caller
+                } else {
+                    &earlier
+                };
+                let mut diagnostics = Diagnostics::new();
+                let mut probe = Evaluator::with_options(scope, &mut diagnostics, self.options);
+                probe.spendings = Rc::clone(&spendings);
+                probe.value_probe = Some(ValueProbe::SkippedOperand);
+                let value = match supplied {
+                    Some(arg) => probe.argument_typed(arg, ty, true).value,
+                    None => probe.evaluate(&self.ports[*index].default_value()?, Some(ty)),
+                };
+                if diagnostics.is_empty() {
+                    value.map(|v| v.convert_to(ty))
+                } else {
+                    None
+                }
+            })
+            .clone()
+    }
+}
+
 /// The scope of a default value: the arguments a call has bound so far, and
 /// outside them the scope where the function was declared. A default is
 /// written in the function, so a name in it is the argument declared before
@@ -240,6 +300,7 @@ impl Resolver for Locals<'_> {
 struct BoundArguments<'a> {
     parent: &'a dyn Resolver,
     bound: &'a BTreeMap<String, Binding>,
+    values: Option<ArgumentValues<'a>>,
     /// The call is read for its value, as a constant function call.
     constant_call: bool,
 }
@@ -248,7 +309,13 @@ impl BoundArguments<'_> {
     /// The argument `name` is, when one declared before the default has the
     /// name.
     fn argument(&self, name: &str) -> Option<&Binding> {
-        self.bound.get(identifier_key(name))
+        let key = identifier_key(name);
+        let binding = self.bound.get(key)?;
+        if let Some(values) = self.values {
+            let (index, _) = values.by_name.get(key)?;
+            return (*index < values.before).then_some(binding);
+        }
+        Some(binding)
     }
 }
 
@@ -266,14 +333,23 @@ impl Resolver for BoundArguments<'_> {
         match self.argument(name) {
             Some(_) if !rest.is_empty() => None,
             Some(binding) if self.constant_call => binding.ty().cloned().map(Binding::variable),
+            Some(Binding::Value { ty, value: None }) => Some(Binding::Value {
+                ty: ty.clone(),
+                value: self
+                    .values
+                    .and_then(|values| values.value(identifier_key(name), ty, self)),
+            }),
             Some(binding) => Some(binding.clone()),
             None => self.parent.lookup(path),
         }
     }
 
     fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
-        match path.first().and_then(|name| self.argument(name)) {
-            Some(_) => self.lookup(path),
+        let (name, rest) = path.split_first()?;
+        match self.argument(name) {
+            Some(_) if !rest.is_empty() => None,
+            Some(binding) if self.constant_call => binding.ty().cloned().map(Binding::variable),
+            Some(binding) => Some(binding.clone()),
             None => self.parent.lookup_type(path),
         }
     }
@@ -950,8 +1026,21 @@ impl<'a> Evaluator<'a> {
                     .record_default_formals(node, &port_types[..last_default]);
             }
         }
+        let fold = !want && self.folding_skipped_predicates();
+        let by_name = (fold || (!want && actuals.iter().any(Option::is_none))).then(|| {
+            ports
+                .iter()
+                .enumerate()
+                .filter_map(|(index, port)| {
+                    Some((identifier_key(port.name()?), (index, OnceCell::new())))
+                })
+                .collect()
+        });
+        let spendings = Rc::clone(&self.spendings);
         let mut variables = BTreeMap::new();
-        for ((port, supplied), port_type) in ports.iter().zip(actuals).zip(port_types) {
+        for (position, ((port, supplied), port_type)) in
+            ports.iter().zip(&actuals).zip(port_types).enumerate()
+        {
             let (Some(port_name), Some(port_type)) = (port.name(), port_type) else {
                 continue;
             };
@@ -965,6 +1054,15 @@ impl<'a> Evaluator<'a> {
             let default_scope = BoundArguments {
                 parent: declaring_scope,
                 bound: &variables,
+                values: by_name.as_ref().map(|by_name| ArgumentValues {
+                    caller: self.scope,
+                    options: self.options,
+                    spendings: &spendings,
+                    before: position,
+                    ports: &ports,
+                    actuals: &actuals,
+                    by_name,
+                }),
                 // A skipped operand may need the run-time result to determine
                 // which arm it would read. Its probe never supplies a constant
                 // expression value.
@@ -1017,24 +1115,13 @@ impl<'a> Evaluator<'a> {
                 );
                 return None;
             }
-            let value = if !want && self.folding_skipped_predicates() {
-                if let Some(argument) = supplied {
-                    self.skipped_value(|probe| {
-                        probe.argument_typed(argument, &port_type, true).value
-                    })
-                } else {
-                    self.in_scope(&default_scope).skipped_value(|probe| {
-                        let default = port.default_value()?;
-                        probe
-                            .assignment_pattern(&default, Some(&port_type), true)
-                            .unwrap_or_else(|| probe.value_of_node(&default, ctx, true))
-                            .value
-                    })
-                }
+            let value = if fold {
+                default_scope
+                    .values
+                    .and_then(|values| values.value(key, &port_type, &default_scope))
             } else {
-                evaluated.value
+                evaluated.value.map(|value| value.convert_to(&port_type))
             };
-            let value = value.map(|value| value.convert_to(&port_type));
             variables.insert(
                 key.to_owned(),
                 Binding::Value {

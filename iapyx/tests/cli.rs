@@ -84,6 +84,48 @@ fn a_design_without_an_error_is_accepted_and_nothing_is_printed() {
 }
 
 #[test]
+fn an_array_query_in_an_omitted_default_uses_the_computed_dimension() {
+    let sources = Sources::new("default-dimension");
+    for (initializer, diagnostic) in [
+        ("0 && f(1 + 1)", None),
+        ("$bits(f(1 + 1))", None),
+        ("1 ? 9 : f(1 + 1)", None),
+        (
+            "0 && f(2 - 2)",
+            Some("the dimension shall be a positive constant"),
+        ),
+        ("f(1 + 1)", Some("`a` is a variable")),
+    ] {
+        sources.write(
+            "top.sv",
+            &format!(
+                "module top; localparam int a = 1; int q[3][4];
+                 function automatic int f(input int a, input int b = $size(q, a));
+                   return b;
+                 endfunction
+                 localparam int Q = {initializer};
+                 endmodule"
+            ),
+        );
+        let run = sources.iapyx(&["--top", "top", "top.sv"]);
+        if let Some(message) = diagnostic {
+            assert_eq!(run.status, REJECTED, "{initializer}: {}", run.stderr);
+            assert!(
+                run.stderr.contains(message),
+                "{initializer}: {}",
+                run.stderr
+            );
+        } else {
+            assert_eq!(
+                (run.status, run.stderr.as_str()),
+                (ACCEPTED, ""),
+                "{initializer}"
+            );
+        }
+    }
+}
+
+#[test]
 fn an_error_in_the_source_is_rejected_at_its_file_line_and_column() {
     let sources = Sources::new("rejected");
     sources.write("top.sv", UNDECLARED);

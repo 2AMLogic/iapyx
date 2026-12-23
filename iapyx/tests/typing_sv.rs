@@ -19432,15 +19432,13 @@ fn each_call_in_an_operand_that_is_not_run_reads_a_default_for_itself() {
            return b; endfunction",
     );
     // The argument that leaves the read out, the one that makes it, and the
-    // read that is no constant. `computed` adds the calls whose argument is
-    // an operation, which has a value only when the predicates of the
-    // operand are folded.
-    for (f, legal, illegal, reported, computed) in [
-        ("by_arm", 0, 1, "`signal` is a variable", true),
-        ("by_query", 0, 1, "`s` is a variable", true),
-        ("by_default", 0, 1, "`signal` is a variable", true),
-        ("by_body", 2, 1, "is not constant", true),
-        ("by_dimension", 2, 1, "`q` is a variable", false),
+    // read that is no constant.
+    for (f, legal, illegal, reported) in [
+        ("by_arm", 0, 1, "`signal` is a variable"),
+        ("by_query", 0, 1, "`s` is a variable"),
+        ("by_default", 0, 1, "`signal` is a variable"),
+        ("by_body", 2, 1, "is not constant"),
+        ("by_dimension", 2, 1, "`q` is a variable"),
     ] {
         let (ok, bad) = (format!("{f}({legal})"), format!("{f}({illegal})"));
         let mut legal_calls = vec![
@@ -19459,12 +19457,10 @@ fn each_call_in_an_operand_that_is_not_run_reads_a_default_for_itself() {
             format!("0 -> ({bad} + {ok})"),
             format!("0 && (1 ? {bad} : {ok})"),
         ];
-        if computed {
-            let (ok, bad) = (format!("{f}({legal} + 0)"), format!("{f}({illegal} + 0)"));
-            legal_calls.push(format!("0 && ({ok} + {ok})"));
-            illegal_calls.push(format!("0 && ({ok} + {bad})"));
-            illegal_calls.push(format!("0 && ({bad} + {ok})"));
-        }
+        let (ok, bad) = (format!("{f}({legal} + 0)"), format!("{f}({illegal} + 0)"));
+        legal_calls.push(format!("0 && ({ok} + {ok})"));
+        illegal_calls.push(format!("0 && ({ok} + {bad})"));
+        illegal_calls.push(format!("0 && ({bad} + {ok})"));
         for call in legal_calls {
             let mut diagnostics = Diagnostics::new();
             let value = eval_sv_diags(&scope, &call, &mut diagnostics);
@@ -19497,6 +19493,69 @@ fn each_call_in_an_operand_that_is_not_run_reads_a_default_for_itself() {
         assert_eq!(diagnostics.is_empty(), legal, "{call}: {diagnostics:?}");
         assert_eq!(value.is_some(), legal, "{call}");
     }
+}
+
+#[test]
+fn typing_defaults_folds_an_actual_only_when_a_value_is_needed() {
+    use iapyx::typing::Resolver;
+    use iapyx_syntax::ast::FunctionDecl;
+    use std::cell::Cell;
+
+    struct Scope {
+        declarations: MapScope,
+        selector_calls: Cell<usize>,
+    }
+    impl Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            self.declarations.lookup(path)
+        }
+        fn enter_constant_function(&self, function: &FunctionDecl) -> Result<(), &'static str> {
+            if function.name() == Some("selector") {
+                self.selector_calls.set(self.selector_calls.get() + 1);
+            }
+            Ok(())
+        }
+    }
+    let scope = Scope {
+        declarations: scope_of_sv(
+            "int q[3][4];
+             function automatic int selector(); return 2; endfunction
+             function automatic int f(input int dim, input int w = $bits(dim),
+                                      input int n = $size(q, dim) + $left(q, dim));
+               return n;
+             endfunction",
+        ),
+        selector_calls: Cell::new(0),
+    };
+    for (call, expected) in [("f(selector(), .n(4))", 0), ("f(selector())", 1)] {
+        let mut diagnostics = Diagnostics::new();
+        let ty = Evaluator::new(&scope, &mut diagnostics).type_of(&expr_sv(call));
+        assert!(diagnostics.is_empty(), "{call}: {diagnostics:?}");
+        assert_eq!(ty, DataType::int());
+        assert_eq!(scope.selector_calls.get(), expected, "{call}");
+    }
+}
+
+#[test]
+fn a_computed_dimension_uses_the_converted_argument_and_the_scope_of_each_default() {
+    let scope = scope_of_sv(
+        "localparam int offset = 1; int q[$][4];
+         function automatic int f(input bit [1:0] a, input int dim = a + offset,
+                                  input int offset = 3, input int n = $size(q, dim));
+           return n;
+         endfunction",
+    );
+    // 4 + offset is 5 at the call site and becomes 1 at the two-bit port.
+    // The default for dim sees the module's offset, giving fixed dimension 2.
+    let call = "f(.offset(3), .a(4 + offset))";
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, call, &mut diagnostics),
+        DataType::int()
+    );
+    let value = eval_sv_diags(&scope, &format!("0 && {call}"), &mut diagnostics);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(value.and_then(|v| v.to_i128()), Some(0));
 }
 
 #[test]
