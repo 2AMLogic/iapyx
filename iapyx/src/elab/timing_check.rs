@@ -18,14 +18,19 @@ use super::plan::Value;
 use super::specify::{End, SpecifyConstant, Written};
 use super::{expr, Ctx, Elaborator};
 use crate::design::{
-    BinaryOp, Callee, Code, Edge, EdgeTransition, Element, Expr, ExprId, ExprKind, Loc, ObjKind,
+    BinaryOp, Callee, Code, Edge, EdgeTransition, Element, ExprId, ExprKind, Loc, ObjKind,
     ObjectId, Section, Select, SubroutineKind, TimingCheck, TimingCheckArgument as Argument,
     TimingCheckEdge, TimingCheckEvent, TimingCheckKind, UnaryOp,
 };
-use crate::typing::system::{is_system_task, takes_value};
+use crate::typing::system::takes_value;
 
 /// Where a condition has no value, and what stands there.
-type NoValue = (Loc, String);
+enum NoValue {
+    /// A call of a system task, which the lowering of the call reports.
+    SystemTask,
+    /// A named event that stands where a value is taken, and which it is.
+    Event(Loc, String),
+}
 
 /// What an expression gives.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -478,8 +483,12 @@ impl Elaborator<'_> {
             return None;
         }
         let systemverilog = value.language().is_systemverilog();
-        let Some((loc, found)) = self.without_value(lowered, systemverilog) else {
+        let Some(found) = self.without_value(lowered, systemverilog) else {
             return Some(lowered);
+        };
+        let (loc, found) = match found {
+            NoValue::SystemTask => return None,
+            NoValue::Event(loc, found) => (loc, found),
         };
         let of = match argument {
             Argument::Reference | Argument::Data => "the condition of the ",
@@ -500,8 +509,8 @@ impl Elaborator<'_> {
     /// Why an expression cannot be tested, and where: the first part of it
     /// that is used as a value and has none. That is a call of a system task
     /// (IEEE 1800 clauses 20 and 21), or a named event where the operator or
-    /// the function around it takes a value. A task of the design is reported
-    /// where the call is lowered.
+    /// the function around it takes a value. A call of a system task and a
+    /// task of the design are reported where the call is lowered.
     fn without_value(&self, expr: ExprId, systemverilog: bool) -> Option<NoValue> {
         self.tested(expr, systemverilog).err()
     }
@@ -592,9 +601,7 @@ impl Elaborator<'_> {
                     (Gives::Events(_), _) => Ok(given),
                 };
             }
-            ExprKind::Call { callee, args } => {
-                return self.call_gives(found, callee, args, systemverilog)
-            }
+            ExprKind::Call { callee, args } => return self.call_gives(callee, args, systemverilog),
         }
         Ok(Gives::Value)
     }
@@ -642,12 +649,12 @@ impl Elaborator<'_> {
 
     /// What a call gives, with an event as an argument only where the
     /// function takes one: a formal argument that is an event, or an argument
-    /// a system function reads no value of. A system name the standard does
-    /// not have may be a function of the user's, and what it takes is not
-    /// known here.
+    /// a system function reads no value of. A system task gives no value,
+    /// which the lowering of the call reports. A system name the standard
+    /// does not have may be a function of the user's, and what it takes is
+    /// not known here.
     fn call_gives(
         &self,
-        call: &Expr,
         callee: &Callee,
         args: &[ExprId],
         systemverilog: bool,
@@ -656,10 +663,8 @@ impl Elaborator<'_> {
         let is_event = |ty| design.r#type(ty).element == Element::Event;
         match callee {
             Callee::System(name) => {
-                let task = format!("${name}");
-                if is_system_task(name) || TimingCheckKind::from_name(&task).is_some() {
-                    let found = format!("`{task}` is a system task, which returns none");
-                    return Err((call.loc, found));
+                if expr::returns_no_value(name) {
+                    return Err(NoValue::SystemTask);
                 }
                 for (index, arg) in args.iter().enumerate() {
                     if takes_value(name, index) {
@@ -689,7 +694,7 @@ impl Elaborator<'_> {
         }
     }
 
-    /// The report of an event that stands where a value is taken.
+    /// The event that stands where a value is taken, and which it is.
     fn no_value(&self, expr: ExprId) -> NoValue {
         let design = self.design();
         let found = design.expr(expr);
@@ -703,7 +708,7 @@ impl Elaborator<'_> {
             }
             _ => "this is an event, which has none".to_owned(),
         };
-        (found.loc, what)
+        NoValue::Event(found.loc, what)
     }
 
     /// Whether the parser reported an error inside a node. One at its first

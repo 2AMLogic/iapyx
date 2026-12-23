@@ -949,10 +949,15 @@ impl Evaluator<'_> {
             );
         }
         let aggregate = true_type.is_aggregate() || false_type.is_aggregate();
-        if aggregate
-            && !(true_type.is_aggregate()
-                && false_type.is_aggregate()
-                && true_type.equivalent_element(&false_type))
+        // The call of a function declared `void` gives neither branch a
+        // value (IEEE 1800-2017 §13.4.1), whichever one is selected and
+        // whether or not the value is asked for here.
+        if true_type == DataType::Void
+            || false_type == DataType::Void
+            || aggregate
+                && !(true_type.is_aggregate()
+                    && false_type.is_aggregate()
+                    && true_type.equivalent_element(&false_type))
         {
             return self.error(
                 node.text_range(),
