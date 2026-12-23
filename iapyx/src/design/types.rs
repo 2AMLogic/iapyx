@@ -226,6 +226,20 @@ impl Type {
         })
     }
 
+    /// The range a select of a value of the type reads (IEEE 1800 §11.5.1):
+    /// the leftmost packed dimension, or the bits of an integer atom type,
+    /// which is selected from as if `[n-1:0]` were declared (§7.4.1). `None`
+    /// for a scalar, and for a type that holds no bits.
+    pub fn select_range(&self) -> Option<Dim> {
+        if let Some(range) = self.packed.first() {
+            return Some(*range);
+        }
+        match self.element {
+            Element::Logic | Element::Bit => None,
+            atom => Some(Dim::new(i64::from(atom.bits()?) - 1, 0)),
+        }
+    }
+
     /// How many elements the unpacked dimensions hold, `None` when an
     /// array is not of a fixed size.
     pub fn elements(&self) -> Option<u64> {
@@ -503,6 +517,29 @@ mod tests {
         };
         assert_eq!(array.width(), Some(8));
         assert_eq!(array.elements(), Some(32));
+    }
+
+    #[test]
+    fn a_select_reads_the_leftmost_packed_dimension_or_the_bits_of_an_atom() {
+        let range = |ty: Type| ty.select_range();
+        assert_eq!(
+            range(Type::logic(vec![Dim::new(0, 3), Dim::new(7, 0)], false)),
+            Some(Dim::new(0, 3))
+        );
+        // A range of one index is still one, where a scalar has none.
+        assert_eq!(
+            range(Type::logic(vec![Dim::new(0, 0)], false)),
+            Some(Dim::new(0, 0))
+        );
+        assert_eq!(range(Type::logic(vec![], false)), None);
+        assert_eq!(range(Type::of(Element::Bit)), None);
+        assert_eq!(range(Type::of(Element::Byte)), Some(Dim::new(7, 0)));
+        assert_eq!(range(Type::of(Element::Integer)), Some(Dim::new(31, 0)));
+        assert_eq!(range(Type::of(Element::Time)), Some(Dim::new(63, 0)));
+        for element in [Element::Real, Element::String, Element::Event] {
+            assert_eq!(range(Type::of(element)), None);
+        }
+        assert_eq!(range(Type::ERROR), None);
     }
 
     #[test]
