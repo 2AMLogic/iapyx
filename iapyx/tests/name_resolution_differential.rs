@@ -9333,6 +9333,50 @@ fn a_base_that_is_a_header_type_parameter_given_no_class_matches_the_references(
     check_typed("type-parameter-base", &programs);
 }
 
+/// Verilator 5.054 locates an interface-class base at the parameter in
+/// `extends T` (§8.26.2). For a package-qualified default it instead
+/// fails lookup for either kind of class. Icarus Verilog 13.0 stops at
+/// syntax for every program in these pairs.
+#[test]
+fn a_header_type_parameter_given_an_interface_class_matches_the_references() {
+    for case in array_base::interface_base_cases() {
+        let (refused, control) = if case.name == "qualified" {
+            (
+                ".sv:2:35: Class for 'extends' not found: 'T'".to_owned(),
+                ".sv:2:34: Class for 'extends' not found: 'T'",
+            )
+        } else {
+            (
+                format!(".sv:{}: Attempting to extend from interface class", case.at),
+                "",
+            )
+        };
+        let reported = format!(
+            "top.sv:{}: error: `T` is given interface class `IC`",
+            case.at
+        );
+        check_typed(
+            &format!("interface-base-{}", case.name),
+            &[
+                Typed {
+                    name: "interface class",
+                    program: &case.interface,
+                    verilator: &refused,
+                    iverilog: "syntax error",
+                    ours: &[&reported],
+                },
+                Typed {
+                    name: "ordinary class",
+                    program: &case.ordinary,
+                    verilator: control,
+                    iverilog: "syntax error",
+                    ours: &[],
+                },
+            ],
+        );
+    }
+}
+
 /// Icarus Verilog 13.0 refuses a member after the argument list of a call
 /// at syntax, `make().x` included, so Verilator 5.054 is the one reference
 /// for it (IEEE 1800 A.8.1). The result of a function has the type its
