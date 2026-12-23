@@ -157,7 +157,7 @@ impl Elaborator<'_> {
             NonValueName::Block(_) => return block_value_error(name),
             NonValueName::GenerateBlock => "a generate block".to_owned(),
             NonValueName::Instance => "an instance".to_owned(),
-            NonValueName::Genvar => "a genvar outside its generate loop".to_owned(),
+            NonValueName::Genvar => return genvar_value_error(name),
             NonValueName::Subroutine(id) => match self.design().subroutine(id).kind {
                 crate::design::SubroutineKind::Task => "a task".to_owned(),
                 crate::design::SubroutineKind::Function { .. } => "a function".to_owned(),
@@ -169,6 +169,12 @@ impl Elaborator<'_> {
 
 fn block_value_error(name: &str) -> String {
     format!("`{name}` names a block and cannot be used as a value")
+}
+
+/// Why a genvar read as a value is refused, in a process and in a constant
+/// expression (IEEE 1800-2017 §27.4).
+pub(crate) fn genvar_value_error(name: &str) -> String {
+    format!("`{name}` names a genvar outside its generate loop and cannot be used as a value")
 }
 
 /// The state of the directives that apply where a construct stands.
