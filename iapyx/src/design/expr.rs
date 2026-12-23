@@ -196,7 +196,8 @@ pub enum Callee {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
     Const(Const),
-    /// A name that resolves to an object of the design.
+    /// A name that resolves to an object of the design. A hierarchical name
+    /// can resolve to an object of another instance.
     Ref(ObjectId),
     Unary {
         op: UnaryOp,

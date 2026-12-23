@@ -130,6 +130,22 @@ struct MatchedArguments {
     port_types: Vec<Option<DataType>>,
 }
 
+/// What is left to do after `statement` ran. A `disable` ends the statement
+/// that opens the block it names, whatever its kind, and the one after it
+/// runs next (IEEE 1800-2017 §9.3.5, §9.6.2).
+fn after_disable(statement: &ast::Stmt, ran: Ran) -> Ran {
+    match ran {
+        Ok(Flow::Disabled(target))
+            if statement
+                .block_scope()
+                .is_some_and(|(block, _)| block.text_range() == target) =>
+        {
+            Ok(Flow::Next)
+        }
+        ran => ran,
+    }
+}
+
 /// The bindings of a function body.
 struct Frame<'a> {
     declaring_scope: FunctionScope<'a>,
@@ -148,8 +164,17 @@ struct Frame<'a> {
     /// Names whose initial values could change before a predicate. Populated
     /// when a skipped call needs to fold its predicates.
     modified_locals: Option<HashSet<String>>,
+    /// Whether the two logs below are kept, as the argument types of a
+    /// constant call are resolved ([`super::formals`]).
+    recording: Cell<bool>,
+    /// The names read through the frame whose binding is unread, since the
+    /// last read began.
+    unread: RefCell<Vec<String>>,
+    /// Each name bound since the last read began, with what it held before.
+    bound: RefCell<Vec<(String, Option<Local>)>>,
 }
 
+#[derive(Clone)]
 enum Local {
     FunctionResult(Binding, Option<AggregateSize>),
     Variable(Binding, Option<AggregateSize>),
@@ -179,6 +204,25 @@ struct Locals<'a> {
     bindings: &'a RefCell<BTreeMap<String, Local>>,
     read_values: bool,
     constant_function: bool,
+    recording: &'a Cell<bool>,
+    unread: &'a RefCell<Vec<String>>,
+}
+
+/// A binding the frame holds only to hide the name around the function
+/// until what it declares can be read. The error type is the whole test,
+/// so a name that has it for another reason, as `reg w [zz-1:0];` gives
+/// `w`, reads as unread too, and a declaration that names it waits with
+/// the diagnostics of its reading dropped. That loses no report: the error
+/// that gave the name its type is reported where the name is bound, and a
+/// declaration that waits is read again, once what it named is complete or
+/// by the walk of the body the call makes once every argument has its
+/// type. An argument completed from such a name never has one, and is
+/// reported as completed from a circle, after that error.
+fn unread(local: &Local) -> bool {
+    match local.binding() {
+        Binding::Type(ty) => *ty == DataType::Error,
+        binding => binding.ty() == Some(&DataType::Error),
+    }
 }
 
 impl Resolver for Locals<'_> {
@@ -205,7 +249,13 @@ impl Resolver for Locals<'_> {
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         let (name, rest) = path.split_first()?;
         let bindings = self.bindings.borrow();
-        match bindings.get(identifier_key(name)) {
+        let found = bindings.get(identifier_key(name));
+        if self.recording.get() && found.is_some_and(unread) {
+            self.unread
+                .borrow_mut()
+                .push(identifier_key(name).to_owned());
+        }
+        match found {
             Some(_) if !rest.is_empty() => None,
             Some(
                 Local::Variable(binding, _)
@@ -1822,6 +1872,9 @@ impl<'a> Frame<'a> {
             disable_targets: validate::DisableTargets::new(),
             constant_function: false,
             modified_locals: None,
+            recording: Cell::new(false),
+            unread: RefCell::new(Vec::new()),
+            bound: RefCell::new(Vec::new()),
         }
     }
 }
@@ -1931,6 +1984,11 @@ impl Frame<'_> {
     fn bind(&mut self, name: &str, local: Local) {
         let name = identifier_key(name).to_owned();
         let previous = self.bindings.borrow_mut().insert(name.clone(), local);
+        if self.recording.get() {
+            self.bound
+                .borrow_mut()
+                .push((name.clone(), previous.clone()));
+        }
         if let Some(block) = self.shadowed.last_mut() {
             block.push((name, previous));
         }
@@ -2034,6 +2092,8 @@ impl Frame<'_> {
             bindings: &self.bindings,
             read_values: true,
             constant_function: self.constant_function,
+            recording: &self.recording,
+            unread: &self.unread,
         };
         // A pattern key may use a local's type, but its current value is
         // available only to expressions executed by this call (§10.9.1).
@@ -2499,7 +2559,9 @@ impl Frame<'_> {
                 }
             }
         }
-        match statement.kind() {
+        // A `disable` a statement inside this one ran is the value of its arm,
+        // not returned from it: this may be the statement it ends.
+        let ran = match statement.kind() {
             ast::StmtKind::Null => Ok(Flow::Next),
             ast::StmtKind::Unclassified => {
                 evaluator
@@ -2514,7 +2576,6 @@ impl Frame<'_> {
                 for inner in block.statements() {
                     match frame.execute(evaluator, &inner)? {
                         Flow::Next => {}
-                        Flow::Disabled(target) if block.syntax().text_range() == target => break,
                         other => return Ok(other),
                     }
                 }
@@ -2600,21 +2661,25 @@ impl Frame<'_> {
                         "the count of `repeat` shall be a known integer",
                     );
                 };
+                let mut flow = Flow::Next;
                 for _ in 0..count.max(0).min(i32::MAX as i128) {
                     self.step(evaluator, range)?;
                     match self.body(evaluator, statement.body())? {
                         Flow::Broken => break,
-                        exit @ (Flow::Returned | Flow::Disabled(_)) => return Ok(exit),
+                        exit @ (Flow::Returned | Flow::Disabled(_)) => {
+                            flow = exit;
+                            break;
+                        }
                         Flow::Next | Flow::Continued => {}
                     }
                 }
-                Ok(Flow::Next)
+                Ok(flow)
             }
             ast::StmtKind::Forever(statement) => loop {
                 self.step(evaluator, range)?;
                 match self.body(evaluator, statement.body())? {
                     Flow::Broken => break Ok(Flow::Next),
-                    exit @ (Flow::Returned | Flow::Disabled(_)) => return Ok(exit),
+                    exit @ (Flow::Returned | Flow::Disabled(_)) => break Ok(exit),
                     Flow::Next | Flow::Continued => {}
                 }
             },
@@ -2727,7 +2792,8 @@ impl Frame<'_> {
                 range,
                 "a verification statement in a constant function",
             ),
-        }
+        };
+        after_disable(statement, ran)
     }
 
     /// Runs the body of a loop.
@@ -3341,7 +3407,8 @@ impl Frame<'_> {
     /// §12.5): the first item that matches the selector as [`CaseComparison`]
     /// compares them runs, else the `default`, else the statement after the
     /// `case`. Every item is typed before the selector is read, and those
-    /// after the one that runs are not read.
+    /// after the one that runs are not read. Over type references the first
+    /// item whose type matches runs ([`Evaluator::case_of_types`]).
     fn case(
         &mut self,
         evaluator: &mut Evaluator<'_>,
@@ -3362,6 +3429,28 @@ impl Frame<'_> {
         let Some(selector) = statement.selector() else {
             return fail(evaluator, range, "the `case` has no selector");
         };
+        let mut default = None;
+        let mut items = Vec::new();
+        for arm in statement.arms() {
+            if arm.kind() == SyntaxKind::CASE_DEFAULT {
+                default = ast::CaseDefault::cast(arm).and_then(|default| default.statement());
+            } else if let Some(item) = ast::CaseItem::cast(arm) {
+                items.extend(item.patterns().map(|pattern| (pattern, item.clone())));
+            }
+        }
+        if !statement.is_inside() {
+            let expressions: Vec<_> = std::iter::once(&selector)
+                .chain(items.iter().map(|(pattern, _)| pattern))
+                .collect();
+            let of_types = self.read(evaluator, |inner| inner.case_of_types(&expressions, true));
+            if let Some(selected) = of_types {
+                return match (selected?, default) {
+                    (Some(index), _) => self.body(evaluator, items[index].1.statement()),
+                    (None, Some(statement)) => self.execute(evaluator, &statement),
+                    (None, None) => Ok(Flow::Next),
+                };
+            }
+        }
         let selector_type = self.read(evaluator, |inner| {
             inner.value_of_node(&selector, SELF, false).ty
         });
@@ -3372,23 +3461,14 @@ impl Frame<'_> {
             return self.case_inside(evaluator, statement, &selector, &selector_type, range);
         }
         let mut types = vec![selector_type];
-        let mut default = None;
-        let mut items = Vec::new();
-        for arm in statement.arms() {
-            if arm.kind() == SyntaxKind::CASE_DEFAULT {
-                default = Some(arm);
-            } else if let Some(item) = ast::CaseItem::cast(arm) {
-                for pattern in item.patterns() {
-                    let ty = self.read(evaluator, |inner| {
-                        inner.value_of_node(&pattern, SELF, false).ty
-                    });
-                    if ty == DataType::Error {
-                        return Err(());
-                    }
-                    types.push(ty);
-                    items.push((pattern, item.clone()));
-                }
+        for (pattern, _) in &items {
+            let ty = self.read(evaluator, |inner| {
+                inner.value_of_node(pattern, SELF, false).ty
+            });
+            if ty == DataType::Error {
+                return Err(());
             }
+            types.push(ty);
         }
         let comparison = match CaseComparison::of(&types) {
             Ok(comparison) => comparison,
@@ -3426,10 +3506,7 @@ impl Frame<'_> {
                 return self.body(evaluator, item.statement());
             }
         }
-        match default
-            .and_then(ast::CaseDefault::cast)
-            .and_then(|default| default.statement())
-        {
+        match default {
             Some(statement) => self.execute(evaluator, &statement),
             None => Ok(Flow::Next),
         }
@@ -4947,6 +5024,7 @@ impl Frame<'_> {
 }
 
 /// The width reserved for an aggregate and its stored payload.
+#[derive(Clone)]
 struct AggregateSize {
     bits: u128,
     /// Whether a declared width was reserved.

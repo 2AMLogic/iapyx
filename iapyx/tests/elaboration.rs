@@ -1612,10 +1612,10 @@ fn a_delay_holds_every_value_its_list_writes() {
 
     // A value elaboration does not read is reported and keeps its place.
     for (item, wanted) in [
-        ("assign #(u.x, 3) w = b;", ["<unsupported>", "3"]),
-        ("not #(3, u.x) g (w, b);", ["3", "<unsupported>"]),
+        ("assign #(p::x, 3) w = b;", ["<unsupported>", "3"]),
+        ("not #(3, p::x) g (w, b);", ["3", "<unsupported>"]),
         (
-            "wire #(u.x ? 1 : 2, 3) n = b;",
+            "wire #(p::x ? 1 : 2, 3) n = b;",
             ["<unsupported> ? 1 : 2", "3"],
         ),
     ] {
@@ -4164,6 +4164,271 @@ fn a_case_selects_one_arm_as_a_generate_construct_and_in_a_constant_function() {
             Some(Const::int(selected, 32, true)),
             "the constant function selects another arm: {program}"
         );
+    }
+}
+
+/// The names the `case` programs over type references read.
+const TYPE_CASE_NAMES: &str = "parameter type bus_t = bit [12:0];
+     bit [12:0] a_bus; int i; integer n; real r;";
+
+/// A `case` whose selector and items are all type references selects the
+/// first arm that holds a type matching the selector's (IEEE 1800-2017
+/// §6.23, §6.22.1), else the default, else nothing, as a generate construct
+/// and in a constant function. A type has no do-not-care bit, so `casez` and
+/// `casex`, which are no generate construct, select as `case` does. Each
+/// program is the selector, the items of each arm, and the number of the arm
+/// it selects, 0 for the default.
+#[test]
+fn a_case_over_type_references_selects_the_first_arm_whose_type_matches() {
+    for (selector, items, selected) in [
+        ("type(bus_t)", &["type(bit [12:0])", "type(real)"][..], 1),
+        (
+            "type(bus_t)",
+            &["type(real), type(int)", "type(logic [12:0]), type(a_bus)"],
+            2,
+        ),
+        ("type(bus_t)", &["type(real)"], 0),
+        ("type(bus_t)", &["type(bit [0:12])", "type(bus_t)"], 2),
+        // Both match: the first runs.
+        ("type(i)", &["type(int)", "type(bit signed [31:0])"], 1),
+        ("type(i)", &["type(n)", "type(i + i)"], 2),
+        ("type(i == 0)", &["type(bit)"], 1),
+        ("type(r)", &["type(realtime)"], 1),
+        // Grouping parentheses change nothing.
+        ("(type(i))", &["(type(real)), ((type(int)))"], 1),
+    ] {
+        for default in [true, false] {
+            let arms = |arm: &dyn Fn(usize) -> String| -> String {
+                (1..)
+                    .zip(items)
+                    .map(|(index, item)| format!("{item}: {}\n", arm(index)))
+                    .chain(default.then(|| format!("default: {}\n", arm(0))))
+                    .collect()
+            };
+            let generated = arms(&|index| format!("begin : arm{index} wire w; end"));
+            let returned = arms(&|index| format!("return {index};"));
+            let functions: String = ["case", "casez", "casex"]
+                .iter()
+                .map(|keyword| {
+                    format!(
+                        "function automatic int f_{keyword}();
+                           {keyword} ({selector})
+                             {returned}
+                           endcase
+                           return 9;
+                         endfunction
+                         localparam int P_{keyword} = f_{keyword}();\n"
+                    )
+                })
+                .collect();
+            let program = format!(
+                "module top;
+                   {TYPE_CASE_NAMES}
+                   case ({selector})
+                     {generated}
+                   endcase
+                   {functions}
+                 endmodule"
+            );
+            let found = systemverilog(&program);
+            assert!(
+                found.diagnostics.is_empty(),
+                "{program}: {}",
+                found.render()
+            );
+            assert!(found.design.is_complete(), "{program}");
+            for arm in 0..=items.len() {
+                assert_eq!(
+                    found.design.find(&format!("top.arm{arm}")).is_some(),
+                    arm == selected && (arm > 0 || default),
+                    "arm {arm} of the generate construct: {program}"
+                );
+            }
+            let returned = if selected == 0 && !default {
+                9
+            } else {
+                selected
+            };
+            for keyword in ["case", "casez", "casex"] {
+                assert_eq!(
+                    top_parameter(&found, &format!("P_{keyword}")),
+                    Some(Const::int(returned as u64, 32, true)),
+                    "the `{keyword}` of the constant function: {program}"
+                );
+            }
+        }
+    }
+}
+
+/// A generate `case` over type references reads the types of its own
+/// instance, reads no type after the one that matches, as it reads no value
+/// there, and reports a type it cannot read once. In a constant function
+/// every item is read.
+#[test]
+fn a_case_over_type_references_reads_the_types_of_its_instance_up_to_the_match() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter type T = int) ();\n",
+        "  case (type(T))\n",
+        "    type(int): begin : whole wire w; end\n",
+        "    type(real): begin : float wire w; end\n",
+        "    default: begin : other wire w; end\n",
+        "  endcase\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf a ();\n",
+        "  leaf #(real) b ();\n",
+        "  leaf #(.T(logic [3:0])) c ();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (instance, taken) in [("a", "whole"), ("b", "float"), ("c", "other")] {
+        for block in ["whole", "float", "other"] {
+            assert_eq!(
+                found
+                    .design
+                    .find(&format!("top.{instance}.{block}"))
+                    .is_some(),
+                block == taken,
+                "top.{instance}.{block}"
+            );
+        }
+    }
+
+    let generated = |items: &str| {
+        systemverilog(&format!(
+            "module top; int i; case (type(i)) {items} endcase endmodule"
+        ))
+    };
+    let called = |items: &str| {
+        systemverilog(&format!(
+            "module top; function automatic int f(); int k; case (type(k)) {items} endcase \
+             return 9; endfunction localparam int P = f(); endmodule"
+        ))
+    };
+    let after = generated("type(int): begin : a wire w; end type(missing): begin : b wire w; end");
+    assert!(after.diagnostics.is_empty(), "{}", after.render());
+    assert!(after.design.find("top.a").is_some());
+    for found in [
+        generated("type(missing): begin : b wire w; end type(int): begin : a wire w; end"),
+        called("type(missing): return 2; type(int): return 1;"),
+        called("type(int): return 1; type(missing): return 2;"),
+    ] {
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert_eq!(
+            diagnostic.message,
+            "`missing` is not a name this scope knows"
+        );
+        assert!(found.design.find("top.a").is_none());
+    }
+}
+
+/// A type reference is compared with another type reference alone (IEEE
+/// 1800-2017 §6.23), so one beside a value in a `case` is one error of the
+/// program, whichever item would match: at the item that is no type
+/// reference where the selector is one, and at the type reference where the
+/// selector is a value.
+#[test]
+fn a_type_reference_beside_a_value_in_a_case_is_an_error_whichever_item_matches() {
+    const NO_REFERENCE: &str =
+        "is not a type reference: every item of a `case` over a `type ( expression )` is one";
+    const NO_VALUE: &str = "`type ( expression )` is a type, not a value";
+    for (selector, items, at, message) in [
+        ("type(bus_t)", &["7"][..], "7", NO_REFERENCE),
+        ("type(bus_t)", &["type(real)", "7"], "7", NO_REFERENCE),
+        ("type(bus_t)", &["type(bit [12:0])", "7"], "7", NO_REFERENCE),
+        ("type(bus_t)", &["type(real), 7"], "7", NO_REFERENCE),
+        ("type(bus_t)", &["(7)"], "(7)", NO_REFERENCE),
+        ("7", &["type(int)"], "type(int)", NO_VALUE),
+        ("7", &["7", "type(int)"], "type(int)", NO_VALUE),
+        ("7", &["7, (type(int))"], "type(int)", NO_VALUE),
+    ] {
+        let arms = |arm: &dyn Fn(usize) -> String| -> String {
+            (1..)
+                .zip(items)
+                .map(|(index, item)| format!("{item}: {}\n", arm(index)))
+                .collect()
+        };
+        let generated = arms(&|index| format!("begin : arm{index} wire w; end"));
+        let returned = arms(&|index| format!("return {index};"));
+        for case in [
+            format!("case ({selector}) {generated} endcase"),
+            format!(
+                "function automatic int f(); case ({selector}) {returned} endcase return 9; \
+                 endfunction localparam int P = f();"
+            ),
+            format!(
+                "function automatic int f(); casez ({selector}) {returned} endcase return 9; \
+                 endfunction localparam int P = f();"
+            ),
+        ] {
+            let program = format!("module top;\n{TYPE_CASE_NAMES}\n{case}\nendmodule");
+            let found = systemverilog(&program);
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{program}: {}", found.render());
+            };
+            assert_eq!(diagnostic.code, Code::Parameter, "{program}");
+            assert!(
+                diagnostic.message.contains(message),
+                "{program}: {}",
+                found.render()
+            );
+            let loc = diagnostic.loc.expect("a place");
+            assert_eq!(
+                &program[loc.start as usize..loc.end as usize],
+                at,
+                "{program}"
+            );
+            assert!(found.design.find("top.arm1").is_none(), "{program}");
+        }
+    }
+}
+
+/// `===` and `!==` compare two type references as `==` and `!=` do (IEEE
+/// 1800-2017 §6.23) wherever elaboration reads a constant: a parameter, a
+/// range bound, the condition of an `if` generate and a constant function.
+#[test]
+fn a_case_equality_of_type_references_is_read_where_an_equality_is() {
+    for (equal, unequal) in [("==", "!="), ("===", "!==")] {
+        let found = systemverilog(&format!(
+            "module top;
+               parameter type bus_t = bit [12:0];
+               localparam bit SAME = type(bus_t) {equal} type(bit [12:0]);
+               localparam bit DIFF = type(bus_t) {unequal} type(real);
+               localparam bit NONE = type(bus_t) {unequal} type(bit [12:0]);
+               wire [(type(bus_t) {equal} type(bit [12:0])) + 2:0] w;
+               if (type(bus_t) {equal} type(bit [12:0])) begin : t wire w; end
+               if (type(bus_t) {unequal} type(bit [12:0])) begin : e wire w; end
+               function automatic int f();
+                 int k;
+                 if (type(k) {unequal} type(int)) return 1;
+                 return type(k) {equal} type(int) ? 5 : 6;
+               endfunction
+               localparam int F = f();
+             endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{equal}: {}", found.render());
+        for (name, value, width, signed) in [
+            ("SAME", 1, 1, false),
+            ("DIFF", 1, 1, false),
+            ("NONE", 0, 1, false),
+            ("F", 5, 32, true),
+        ] {
+            assert_eq!(
+                top_parameter(&found, name),
+                Some(Const::int(value, width, signed)),
+                "{equal}: {name}"
+            );
+        }
+        let width = found.design.object(object(&found, "top.w")).ty;
+        assert_eq!(
+            found.design.r#type(width).packed,
+            [iapyx::design::Dim::new(3, 0)],
+            "{equal}"
+        );
+        assert!(found.design.find("top.t").is_some(), "{equal}");
+        assert!(found.design.find("top.e").is_none(), "{equal}");
     }
 }
 
@@ -14258,16 +14523,13 @@ fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
         let (open, close) = region;
         let module =
             |items: String| format!("module top;\n  parameter P0 = 3;\n{items}endmodule\n");
-        // What follows the rule for a program: nothing; the code of a range
-        // bound, which every bound takes that cannot be evaluated; the
-        // lowering of an instance override's expression after the plan has
-        // read it, as for a name that resolves to nothing; or the function
-        // a call through a hierarchy left uncalled, an unread declaration.
+        // What the rule is reported for: a constant; a range bound, which
+        // has the code of every bound that cannot be evaluated; or a call of
+        // a function through a hierarchy.
         #[derive(Clone, Copy)]
         enum After {
             Nothing,
             Range,
-            Lowered,
             Uncalled,
         }
         let programs = [
@@ -14304,7 +14566,7 @@ fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
                 .to_owned(),
             ),
             (
-                After::Lowered,
+                After::Nothing,
                 concat!(
                     "module leaf #(parameter W = 8);\n",
                     "endmodule\n",
@@ -14316,7 +14578,7 @@ fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
                 .to_owned(),
             ),
             (
-                After::Lowered,
+                After::Nothing,
                 concat!(
                     "module leaf #(parameter W = 8);\n",
                     "endmodule\n",
@@ -14369,27 +14631,15 @@ fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
         for (after, marked) in programs {
             let (program, at, name) = unmark(&marked);
             let found = read(&program);
-            let (code, next, unread): (_, Option<String>, Option<Section>) = match after {
-                After::Nothing => (Code::Parameter, None, None),
-                After::Range => (Code::Range, None, None),
-                After::Lowered => (
-                    Code::Parameter,
-                    Some(format!(
-                        "{file}:{at}: a hierarchical reference (IEEE 1364-2005 §12.5; IEEE 1800 \
-                         clause 23) is not elaborated yet"
-                    )),
-                    Some(Section::Names),
-                ),
+            let code = match after {
+                After::Range => Code::Range,
                 // The function the constant expression called is read by
-                // the constant evaluator alone; a call through a hierarchy
-                // is what stands unread.
-                After::Uncalled => (Code::Parameter, None, None),
+                // the constant evaluator alone.
+                After::Nothing | After::Uncalled => Code::Parameter,
             };
-            let mut expected = vec![format!("{file}:{at}: `{name}` {RULE}")];
-            expected.extend(next);
             assert_eq!(
                 problems(&found, Severity::Error),
-                expected,
+                [format!("{file}:{at}: `{name}` {RULE}")],
                 "{program}\n{}",
                 found.render()
             );
@@ -14397,12 +14647,7 @@ fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
                 panic!("{program}\n{}", found.render())
             };
             assert_eq!(diagnostic.code, code, "{program}");
-            assert_eq!(
-                found.unsupported().collect::<Vec<_>>(),
-                unread.into_iter().collect::<Vec<_>>(),
-                "{program}\n{}",
-                found.render()
-            );
+            assert_eq!(found.unsupported().next(), None, "{program}");
         }
         // The control: the parameters read by their simple names, from the
         // module and from a generate block, and a defparam that names its
@@ -17371,6 +17616,116 @@ fn a_unary_operator_over_a_unary_expression_writes_its_operand_in_parentheses() 
     assert_eq!(statements(&again, "top"), printed);
 }
 
+/// A string literal is a primary (IEEE 1364-2005 A.8.4; IEEE 1800-2017
+/// A.8.4), so it stands as the operand of any operator, on either side of a
+/// binary one. In the syntax tree it is a token of the operator's node and
+/// not a node of its own, and the operator with a literal on its left, or a
+/// unary operator over one, was reported as not elaborated yet. Each is the
+/// operator over its operands, the literal being the constant of its
+/// characters (IEEE 1800-2017 §5.9, §11.10), and prints as it is written.
+#[test]
+fn an_operator_reads_a_string_literal_as_its_left_operand() {
+    let written = [
+        // On the right, which was read before.
+        "y = v + \"a\";",
+        "b = v == \"abc\";",
+        // On the left.
+        "y = \"a\" + v;",
+        "b = \"abc\" == v;",
+        "b = \"abc\" < v;",
+        "b = \"a\" && v;",
+        // Under a unary operator.
+        "y = -\"a\";",
+        "y = +\"a\";",
+        "y = ~\"a\";",
+        "b = !\"a\";",
+        "b = &\"a\";",
+        // At the start of a chain, and on both sides.
+        "y = \"a\" + v + w;",
+        "y = \"a\" - v * w - \"b\";",
+        "y = \"a\" + \"b\";",
+        "b = \"a\" < v ? \"b\" | v : ^\"c\";",
+    ];
+    let body = written.iter().fold(String::new(), |body, statement| {
+        format!("{body}    {statement}\n")
+    });
+    let source = format!(
+        "module top;\n  reg [23:0] v, w, y;\n  reg b;\n  initial begin\n{body}  end\nendmodule\n"
+    );
+    for found in [plain(&source), systemverilog(&source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        assert_eq!(statements(&found, "top"), written);
+
+        let (_, block) = procedural(&found, "top", 0);
+        let StmtKind::Block { stmts, .. } = &stmt(&found, block).kind else {
+            panic!("expected an initial block");
+        };
+        let literal = |id: ExprId| match &expr(&found, id).kind {
+            Const(Const::Str(bytes)) => String::from_utf8(bytes.clone()).unwrap(),
+            kind => panic!("`{kind:?}` is no string literal"),
+        };
+        // `"a" + v`: the literal is the left operand and `v` the right.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[2])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!(literal(*lhs), "a");
+        assert_eq!(refers(&found, *rhs), "v");
+        // `"abc" < v` keeps every character.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[4])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Less);
+        assert_eq!(literal(*lhs), "abc");
+        assert_eq!(refers(&found, *rhs), "v");
+        // `-"a"`, and each other unary operator over the literal.
+        for (index, unary) in [
+            UnaryOp::Minus,
+            UnaryOp::Plus,
+            UnaryOp::BitNot,
+            UnaryOp::LogicalNot,
+            UnaryOp::ReduceAnd,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Unary { op, operand } = &expr(&found, rhs_of(&found, stmts[6 + index])).kind else {
+                panic!("expected a unary operator");
+            };
+            assert_eq!(*op, unary);
+            assert_eq!(literal(*operand), "a");
+        }
+        // `"a" + v + w` groups to the left: `("a" + v) + w`.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[11])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!(refers(&found, *rhs), "w");
+        let Binary { op, lhs, rhs } = &expr(&found, *lhs).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!(literal(*lhs), "a");
+        assert_eq!(refers(&found, *rhs), "v");
+        // `"a" + "b"`: a literal on each side.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[13])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!((literal(*lhs), literal(*rhs)), ("a".into(), "b".into()));
+    }
+
+    // An attribute instance after the operator stands between it and the
+    // literal (A.8.3), and the operand is read past it.
+    let attributed = "module top;\n  reg [23:0] v, y;\n  initial begin\n    \
+                      y = \"a\" + (* k *) v;\n    y = -(* k *) \"a\";\n  end\nendmodule\n";
+    for found in [plain(attributed), systemverilog(attributed)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(statements(&found, "top"), ["y = \"a\" + v;", "y = -\"a\";"]);
+    }
+}
+
 /// A real literal that overflows reads as an infinity, as Icarus Verilog
 /// 13.0 and Verilator 5.054 read it, and prints as a literal again. No
 /// literal spells an infinity (IEEE 1364-2005 A.8.7), so the tree printed
@@ -19304,12 +19659,12 @@ fn scope_arguments_to_system_tasks_are_reported_as_unread_names() {
         "endmodule\n",
     ));
     assert!(!found.design.is_complete());
-    assert_eq!(found.diagnostics.len(), 3, "{}", found.render());
-    for (diagnostic, (name, position)) in found.diagnostics.iter().zip([
-        ("top", "top.v:4:18"),
-        ("u", "top.v:5:18"),
-        ("u.s", "top.v:6:18"),
-    ]) {
+    assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
+    for (diagnostic, (name, position)) in found
+        .diagnostics
+        .iter()
+        .zip([("top", "top.v:4:18"), ("u", "top.v:5:18")])
+    {
         assert_eq!(diagnostic.code, Code::Unsupported);
         assert_eq!(diagnostic.section, Some(Section::Names));
         let loc = diagnostic.loc.unwrap();
@@ -19319,7 +19674,34 @@ fn scope_arguments_to_system_tasks_are_reported_as_unread_names() {
     }
     let (_, block) = procedural(&found, "top", 0);
     let calls = stmt(&found, block).children();
+    assert_eq!(found.design.stmt_text(calls[2]), "$dumpvars(0, u.s);");
     assert_eq!(found.design.stmt_text(calls[3]), "$dumpvars(0, s);");
+
+    // Through a hierarchy too a scope is not read, and an object is.
+    let found = systemverilog(concat!(
+        "module child; reg s; endmodule\nmodule top; child u();\n",
+        "  initial begin\n",
+        "    $dumpvars(0, top.u);\n",
+        "    $dumpvars(0, $root.top);\n",
+        "    $dumpvars(0, top.u.s);\n",
+        "    $dumpvars(0, $root.top.u.s);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let scopes: Vec<_> = found
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.code, Code::Unsupported);
+            assert_eq!(diagnostic.section, Some(Section::Names));
+            found.design.sources().text(diagnostic.loc.unwrap())
+        })
+        .collect();
+    assert_eq!(scopes, [Some("top.u"), Some("$root.top")]);
+    assert_eq!(
+        hierarchical_names(&found),
+        ["top.u.s = top.u.s", "$root.top.u.s = top.u.s"]
+    );
 
     let unknown = plain("module top; initial $dumpvars(0, missing); endmodule");
     assert_eq!(unknown.diagnostics.len(), 1, "{}", unknown.render());
@@ -26210,7 +26592,7 @@ fn matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words
         (
             "type(P)",
             "`type ( expression )` is a type, not a value: it is compared with another `type ( \
-             expression )` by `==` or `!=`",
+             expression )` by `==`, `!=`, `===` or `!==`, or in a `case`",
         ),
     ] {
         // The typing layer's own words for the expression.
@@ -31592,7 +31974,9 @@ fn a_foreach_elaboration_does_not_read_is_reported_where_it_stands() {
             "top.sv:6:9: a dynamic array (IEEE 1800 §6.7) is not elaborated yet".to_owned(),
             "top.sv:7:10: an associative array (IEEE 1800 §6.7) is not elaborated yet".to_owned(),
             format!("top.sv:12:14: a `foreach` over a select of an array {statements}"),
-            "top.sv:13:14: a hierarchical reference (IEEE 1364-2005 §12.5; IEEE 1800 clause 23) is not elaborated yet".to_owned(),
+            format!(
+                "top.sv:13:14: a `foreach` over an array named through a hierarchy {statements}"
+            ),
             format!("top.sv:17:18: a `foreach` over the characters of a string {statements}"),
             format!("top.sv:18:23: a `foreach` over the characters of a string {statements}"),
             "top.sv:20:14: nothing declares `nothing`".to_owned(),
@@ -32776,6 +33160,130 @@ fn a_call_of_a_system_task_is_one_error_whoever_reads_it() {
         ],
         "{}",
         found.render()
+    );
+}
+
+/// A name that starts at `$root` starts with a `$` as the name of a system
+/// task does, and is a path to an object (IEEE 1800 §23.6), not a call.
+/// Neither it nor a path to an object named as a system task is reported as
+/// a call wherever an expression is read, and in a connection it declares
+/// no implicit net. A delay without parentheses reads no expression: it is
+/// a `delay_value` (A.2.2.3), whose name is one identifier, so a path there
+/// is one error where it stops being one, and no call either. A system task
+/// called beside a path, on one or as the value one takes is still one
+/// error at the call.
+#[test]
+fn a_hierarchical_name_is_no_call_of_a_system_task() {
+    let design = |items: &str| {
+        format!(
+            "module in(input a); endmodule\nmodule out(output a); endmodule\n\
+             module leaf; reg [3:0] x; reg display, finish; wire [3:0] n; string s; endmodule\n\
+             module top(input d, output q); leaf u(); reg r; reg [3:0] v; wire w; integer i;\n\
+             function integer f; input integer x; f = x; endfunction\n\
+             task give(output o); o = 0; endtask\n{items}\nendmodule\n"
+        )
+    };
+    // Where `a_system_task_called_in_an_expression_is_reported_at_the_call`
+    // reads a call of one. Each name stands with the column at which it is
+    // no `delay_value` as `initial #name r = d;` writes it: at `$root`, which
+    // is no identifier, and at the `.` after one.
+    for (name, bare_delay) in [
+        ("$root.top.u.x", 10),
+        ("$root.top.d", 10),
+        ("$root.top.u.display", 10),
+        ("u.finish", 11),
+    ] {
+        for item in [
+            "assign q = d & ~@;",
+            "wire w2 = @;",
+            "initial r = f(@);",
+            "initial #(@) r = d;",
+            "initial @(@) r = d;",
+            "initial @(posedge @) r = d;",
+            "initial r = {@, d};",
+            "initial case (@) default r = 0; endcase",
+            "initial r = v[@];",
+            "initial repeat (@) r = d;",
+            "initial while (@) r = d;",
+            "initial r = $clog2(@);",
+            "initial r = @ ? d : 1;",
+            "initial r <= @;",
+            "initial for (i = 0; i < @; i = i + 1) ;",
+            "initial if (@) r = d;",
+            "initial $display(@);",
+            "in c(@);",
+            "in c(.a(@));",
+            "buf b(w, @);",
+        ] {
+            // The `@` of an event control stands before a parenthesis.
+            let (at, _) = item
+                .match_indices('@')
+                .find(|(at, _)| !item[at + 1..].starts_with('('))
+                .unwrap();
+            let item = format!("{}{name}{}", &item[..at], &item[at + 1..]);
+            let found = systemverilog(&design(&item));
+            assert!(found.diagnostics.is_empty(), "{item}: {}", found.render());
+            assert!(found.design.is_complete(), "{item}");
+            assert!(
+                hierarchical_names(&found)
+                    .iter()
+                    .any(|read| read.starts_with(&format!("{name} = top."))),
+                "{item}"
+            );
+            assert!(
+                !names(&found, "top").iter().any(|name| name.contains('$')),
+                "{item}"
+            );
+        }
+        // Without parentheses: the one error of the delay, and nothing of a
+        // call or of a name that is not found.
+        let found = systemverilog(&design(&format!("initial #{name} r = d;")));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:7:{bare_delay}: a delay that is an expression requires parentheses"
+            )],
+            "{name}"
+        );
+        assert_eq!(found.diagnostics.len(), 1, "{name}: {}", found.render());
+    }
+    // A call is one error at the call, whatever a name beside it stands for.
+    for item in [
+        "assign q = @($root.top.u.x);",
+        "initial r = @(u.x) + $root.top.u.x;",
+        "initial v = {u.x[1:0], @(u.x)};",
+        "initial u.x = @(d);",
+        "initial u.s = 1 + @(d);",
+        "initial u.x[@(d)] = 1;",
+        "initial @(posedge u.x[@(d)]) r = d;",
+        "initial if ($root.top.u.x == @($root.top.d)) r = d;",
+        "initial give(@(u.x));",
+        "in c(u.x[@(d)]);",
+        "in c(@($root.top.d));",
+        "out c(u.n[@(d)]);",
+        "out c(@(u.n));",
+        "out c({u.n[0], @(d)});",
+    ] {
+        let at = item.rfind('@').unwrap();
+        let program = design(&format!("{}$display{}", &item[..at], &item[at + 1..]));
+        let found = systemverilog(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:7:{}: `$display` is a system task and cannot be called in an expression",
+                at + 1
+            )],
+            "{item}"
+        );
+    }
+    // A name no path reaches is an error of its own, as an argument too.
+    let found = systemverilog(&design("assign q = $display($root.top.u.nope);"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:7:12: `$display` is a system task and cannot be called in an expression",
+            "top.sv:7:33: the module `leaf` declares no `nope`",
+        ]
     );
 }
 
@@ -34617,6 +35125,204 @@ fn verilog_2005_defaults_and_initializers_are_reported_wherever_they_are_written
         "{program}\n{}",
         found.render()
     );
+}
+
+/// Read as Verilog-2005, a declaration in a block without a name is a
+/// syntax error of the text, as a default value of an argument and a
+/// variable declaration assignment are, so where the block stands decides
+/// nothing: it is reported once for each block in a branch of a generate
+/// construct the design takes or not, in a module no instance reaches, in
+/// one two instances share, and in the body of a task or a function,
+/// whether or not a call reaches the subroutine. A block has one report
+/// whatever it declares, where Icarus Verilog 13.0 reports each of its
+/// declarations. IEEE 1800 reads every form.
+#[test]
+fn a_declaration_in_a_block_without_a_name_is_reported_wherever_it_is_written() {
+    const UNNAMED: &str = "a declaration in a block without a name requires SystemVerilog";
+    const BLOCK: &str = "a variable declaration assignment inside a block requires SystemVerilog";
+    // A program without its `@`s, and for each the `line:column` where it
+    // stood.
+    fn unmark(program: &str) -> (String, Vec<String>) {
+        let mut text = String::new();
+        let mut marks = Vec::new();
+        for (line, written) in program.lines().enumerate() {
+            for (index, part) in written.split('@').enumerate() {
+                if index > 0 {
+                    let column = text.len() - text.rfind('\n').map_or(0, |at| at + 1) + 1;
+                    marks.push(format!("{}:{column}", line + 1));
+                }
+                text.push_str(part);
+            }
+            text.push('\n');
+        }
+        (text, marks)
+    }
+    // Items with an `@` where each error stands, and the messages in order.
+    let forms: [(&str, &[&str]); 13] = [
+        // The blocks of a process.
+        ("initial begin @integer c; c = 1; end", &[UNNAMED]),
+        ("initial fork @integer c; c = 1; join", &[UNNAMED]),
+        // Two declarations in one block: one report, at the first.
+        ("initial begin @integer c; reg d; c = 1; end", &[UNNAMED]),
+        ("initial begin @integer c, d; c = 1; end", &[UNNAMED]),
+        // A block without a name inside another: one for each.
+        (
+            "initial begin @integer c; begin @integer d; d = 1; end end",
+            &[UNNAMED, UNNAMED],
+        ),
+        // A block of a task or of a function nothing calls, and of one a
+        // process calls.
+        ("task t; begin @integer c; c = 1; end endtask", &[UNNAMED]),
+        (
+            "function f; input a; begin @integer c; c = a; f = c; end endfunction",
+            &[UNNAMED],
+        ),
+        (
+            "task t; begin @integer c; c = 1; end endtask initial t;",
+            &[UNNAMED],
+        ),
+        (
+            "function f; input a; begin @integer c; c = a; f = c; end endfunction \
+             initial $display(f(1));",
+            &[UNNAMED],
+        ),
+        // Every declaration, not a variable alone.
+        ("initial begin @event e; end", &[UNNAMED]),
+        (
+            "initial begin @parameter N = 1; $display(N); end",
+            &[UNNAMED],
+        ),
+        (
+            "initial begin @localparam N = 1; $display(N); end",
+            &[UNNAMED],
+        ),
+        // The declaration, then the `=` of its initializer, in source order.
+        (
+            "initial begin @integer c @= 0; c = 1; end",
+            &[UNNAMED, BLOCK],
+        ),
+    ];
+    let places = [
+        ("a module", "module top;\nFORM\nendmodule\n"),
+        (
+            "a branch not taken",
+            "module top;\ngenerate if (0) begin : g\nFORM\nend endgenerate\nendmodule\n",
+        ),
+        (
+            "a branch taken",
+            "module top;\ngenerate if (1) begin : g\nFORM\nend endgenerate\nendmodule\n",
+        ),
+        (
+            "two iterations of a loop",
+            "module top;\ngenvar i;\ngenerate for (i = 0; i < 2; i = i + 1) begin : g\nFORM\n\
+             end endgenerate\nendmodule\n",
+        ),
+        (
+            "a module no instance reaches",
+            "module leaf;\nFORM\nendmodule\nmodule top;\n\
+             generate if (0) begin : g leaf u(); end endgenerate\nendmodule\n",
+        ),
+        (
+            "a module of two instances",
+            "module leaf;\nFORM\nendmodule\nmodule top;\nleaf u();\nleaf v();\nendmodule\n",
+        ),
+    ];
+    for (form, messages) in forms {
+        for (place, around) in places {
+            let (program, at) = unmark(&around.replace("FORM", form));
+            assert_eq!(at.len(), messages.len(), "{program}");
+            let found = plain(&program);
+            let wanted: Vec<String> = at
+                .iter()
+                .zip(messages)
+                .map(|(at, message)| format!("top.v:{at}: {message}"))
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                wanted,
+                "{place}\n{program}\n{}",
+                found.render()
+            );
+            assert!(
+                found
+                    .diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                    .all(|diagnostic| diagnostic.code == Code::Syntax),
+                "{place}\n{program}\n{}",
+                found.render()
+            );
+            let found = systemverilog(&program);
+            assert!(
+                !found.has_errors(),
+                "{place}, read as IEEE 1800\n{program}\n{}",
+                found.render()
+            );
+        }
+    }
+    // A function only a constant expression calls, which is not lowered. It
+    // stands in the module: one in a generate block is no constant function
+    // (IEEE 1800 §13.4.3).
+    let (program, at) = unmark(
+        "module top;\nfunction f; input a; begin @integer c; c = a; f = c; end endfunction\n\
+         localparam P = f(1);\nendmodule\n",
+    );
+    let found = plain(&program);
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.v:{}: {UNNAMED}", at[0])],
+        "{program}\n{}",
+        found.render()
+    );
+    let found = systemverilog(&program);
+    assert!(
+        !found.has_errors(),
+        "a constant function, read as IEEE 1800\n{program}\n{}",
+        found.render()
+    );
+    // Forms Verilog-2005 has, which the check passes over: a generate block
+    // without a name that declares is no statement block, a declaration of
+    // a task or of a function stands before its statement and not in a
+    // block, and a named block is named wherever it stands.
+    let read = [
+        (
+            "a generate block without a name that declares, taken",
+            "module top;\ngenerate if (1) begin reg r; initial r = 0; end endgenerate\n\
+             endmodule\n",
+        ),
+        (
+            "a generate block without a name that declares, not taken",
+            "module top;\ngenerate if (0) begin reg r; initial r = 0; end endgenerate\n\
+             endmodule\n",
+        ),
+        (
+            "a generate block without a name that declares, in a loop",
+            "module top;\ngenvar i;\n\
+             generate for (i = 0; i < 2; i = i + 1) begin reg r; initial r = 0; end\n\
+             endgenerate\nendmodule\n",
+        ),
+        (
+            "a declaration of a task before its statement",
+            "module top;\ntask t; integer c; begin c = 1; end endtask\nendmodule\n",
+        ),
+        (
+            "a named block inside a block without a name",
+            "module top;\ninitial begin begin : b integer c; c = 1; end end\nendmodule\n",
+        ),
+        (
+            "a block that declares nothing inside a named one",
+            "module top;\ninteger c;\ninitial begin : b begin c = 1; end end\nendmodule\n",
+        ),
+        (
+            "a named `fork` block",
+            "module top;\ninitial fork : b integer c; c = 1; join\nendmodule\n",
+        ),
+    ];
+    for (what, program) in read {
+        for found in [plain(program), systemverilog(program)] {
+            assert!(!found.has_errors(), "{what}\n{program}\n{}", found.render());
+        }
+    }
 }
 
 #[test]
@@ -37386,7 +38092,7 @@ fn a_binary_chain_keeps_its_grouping_and_reports_its_operands_in_order() {
     let found = systemverilog(concat!(
         "module top(input [3:0] a, b, c, output [3:0] q, r);\n",
         "  assign q = a - b - (c - a - b) * c - a ** b ** c;\n",
-        "  assign r = u.x ^ a ^ u.y ^ (b ^ u.z) ^ c;\n",
+        "  assign r = p::x ^ a ^ p::y ^ (b ^ p::z) ^ c;\n",
         "endmodule\n",
     ));
     let written: Vec<String> = assigns(&found, "top")
@@ -37407,10 +38113,607 @@ fn a_binary_chain_keeps_its_grouping_and_reports_its_operands_in_order() {
         .collect();
     assert_eq!(
         places,
-        ["top.sv:3:14", "top.sv:3:24", "top.sv:3:35"],
+        ["top.sv:3:14", "top.sv:3:25", "top.sv:3:37"],
         "{}",
         found.render()
     );
+}
+
+/// Each hierarchical name the design holds, as an expression writes it and
+/// with the path of the object it refers to, in the order they are lowered.
+fn hierarchical_names(found: &Elaborated) -> Vec<String> {
+    let design = &found.design;
+    (0..design.exprs().len() as u32)
+        .map(ExprId::from)
+        .filter_map(|id| {
+            let Ref(object) = expr(found, id).kind else {
+                return None;
+            };
+            let text = design.expr_text(id);
+            text.contains('.')
+                .then(|| format!("{text} = {}", design.object_path(object)))
+        })
+        .collect()
+}
+
+/// A hierarchical name in an expression refers to the object of the
+/// instance, the generate block, the named block, the task or the function
+/// its path leads to, wherever the design declares it (IEEE 1364-2005 §12.5;
+/// IEEE 1800 §23.6): the index of an instance array or of a loop generate
+/// construct is a constant expression of the scope the name is written in.
+#[test]
+fn a_hierarchical_name_refers_to_the_object_its_path_leads_to() {
+    for (program, wanted) in [
+        // Down, through two instances, before and after the instance, and an
+        // implicit net a later connection declares.
+        (
+            concat!(
+                "module leaf(input a); reg [3:0] x; parameter P = 3; endmodule\n",
+                "module mid; leaf u(n); endmodule\n",
+                "module top; wire [3:0] y;\n",
+                "  assign y = m.u.x; assign y = m.u.P; assign y = m.n;\n",
+                "  mid m();\n",
+                "  initial m.u.x[1] = y[0];\n",
+                "endmodule\n",
+            ),
+            &[
+                "m.u.x = top.m.u.x",
+                "m.u.P = top.m.u.P",
+                "m.n = top.m.n",
+                "m.u.x = top.m.u.x",
+            ][..],
+        ),
+        // The elements of an instance array and of a loop generate construct.
+        (
+            concat!(
+                "module leaf; reg x; endmodule\n",
+                "module top; parameter N = 2; wire y;\n",
+                "  leaf u[N:1](); genvar i;\n",
+                "  generate for (i = 0; i < N; i = i + 1) begin : g\n",
+                "    reg q;\n",
+                "    if (i > 0) begin : p assign y = g[i-1].q; end\n",
+                "  end endgenerate\n",
+                "  assign y = u[N].x; assign y = g[1].q;\n",
+                "endmodule\n",
+            ),
+            &[
+                "g[0].q = top.g[0].q",
+                "u[2].x = top.u[2].x",
+                "g[1].q = top.g[1].q",
+            ],
+        ),
+        // A named block, one inside a block without a name, and the locals
+        // of a task and of a function, from their own body and from outside.
+        (
+            concat!(
+                "module top; reg y;\n",
+                "  task t; input i; reg r; t.r = t.i; endtask\n",
+                "  function f; input a; f = a; endfunction\n",
+                "  initial begin : b\n",
+                "    reg v;\n",
+                "    begin begin : c reg w; w = b.v; end end\n",
+                "  end\n",
+                "  initial begin t(1); y = f(b.c.w); y = t.r; y = f.a; y = top.b.v; end\n",
+                "endmodule\n",
+            ),
+            &[
+                "b.v = top.b.v",
+                "b.c.w = top.b.c.w",
+                "t.r = top.t.r",
+                "f.a = top.f.a",
+                "top.b.v = top.b.v",
+                "t.r = top.t.r",
+                "t.i = top.t.i",
+            ],
+        ),
+        // An escaped name, and one that is a simple identifier.
+        (
+            concat!(
+                "module leaf; reg \\x.y , z; endmodule\n",
+                "module top; wire q; leaf \\u.1 (); leaf w();\n",
+                "  assign q = \\u.1 .\\x.y ; assign q = \\w .\\z ;\n",
+                "endmodule\n",
+            ),
+            &["\\u.1 .\\x.y  = top.\\u.1 .\\x.y ", "\\w .\\z  = top.w.z"],
+        ),
+    ] {
+        for found in [plain(program), systemverilog(program)] {
+            assert!(found.diagnostics.is_empty(), "{program}{}", found.render());
+            assert!(found.design.is_complete());
+            assert_eq!(hierarchical_names(&found), wanted, "{program}");
+        }
+    }
+}
+
+/// The search for the first name of a path (IEEE 1364-2005 §12.6, §12.7;
+/// IEEE 1800 §23.7, §23.8, §23.9): the scopes around the name, the module it
+/// is written in, then the scopes and the module of each enclosing instance,
+/// and last the top-level modules.
+#[test]
+fn the_first_name_of_a_path_is_searched_from_the_scope_outward() {
+    for (program, wanted) in [
+        // The name of an enclosing module, of an enclosing instance and of
+        // an instance beside one.
+        (
+            concat!(
+                "module leaf; wire a, b, c; assign a = mid.x, b = m.x, c = s.y; endmodule\n",
+                "module mid; reg x; leaf u(); endmodule\n",
+                "module side; reg y; endmodule\n",
+                "module top; mid m(); side s(); endmodule\n",
+            ),
+            &["mid.x = top.m.x", "m.x = top.m.x", "s.y = top.s.y"][..],
+        ),
+        // One definition refers to its own surroundings in each instance.
+        (
+            concat!(
+                "module leaf; wire a; assign a = s.y; endmodule\n",
+                "module side; reg y; endmodule\n",
+                "module mid; side s(); leaf u(); endmodule\n",
+                "module top; mid m0(); mid m1(); endmodule\n",
+            ),
+            &["s.y = top.m0.s.y", "s.y = top.m1.s.y"],
+        ),
+        // An instance inside the module is found before the module's own
+        // name, and that before an instance beside the module.
+        (
+            concat!(
+                "module other; reg x; endmodule\n",
+                "module inner; wire a; reg x; other inner(); assign a = inner.x; endmodule\n",
+                "module leaf; wire a; reg x; assign a = leaf.x; endmodule\n",
+                "module top; inner u(); leaf v(); other leaf(); endmodule\n",
+            ),
+            &["inner.x = top.u.inner.x", "leaf.x = top.v.x"],
+        ),
+        // An enclosing scope that does not hold the rest of the path does
+        // not end the search (§23.8): `s` of `m` declares no `y`, and `s` of
+        // `top` does.
+        (
+            concat!(
+                "module leaf; wire a; assign a = s.y; endmodule\n",
+                "module none; endmodule\n",
+                "module side; reg y; endmodule\n",
+                "module mid; none s(); leaf u(); endmodule\n",
+                "module top; mid m(); side s(); endmodule\n",
+            ),
+            &["s.y = top.s.y"],
+        ),
+        // Another top-level module.
+        (
+            "module one; reg x; endmodule\nmodule two; wire a; assign a = one.x; endmodule\n",
+            &["one.x = one.x"],
+        ),
+    ] {
+        for found in [plain(program), systemverilog(program)] {
+            assert!(found.diagnostics.is_empty(), "{program}{}", found.render());
+            assert_eq!(hierarchical_names(&found), wanted, "{program}");
+        }
+    }
+
+    // `$root` names the top-level modules alone (IEEE 1800 §23.3.1), where
+    // the plain name is the instance.
+    let found = systemverilog(concat!(
+        "module leaf; logic x; endmodule\n",
+        "module top; logic x; wire a, b; leaf top();\n",
+        "  assign a = $root.top.x, b = top.x;\n",
+        "  assign a = $root.top.top.x;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        hierarchical_names(&found),
+        [
+            "$root.top.x = top.x",
+            "top.x = top.top.x",
+            "$root.top.top.x = top.top.x"
+        ]
+    );
+}
+
+/// A hierarchical name stands wherever a process, a continuous assignment, a
+/// connection or a declaration reads or writes an object, and the design
+/// holds each as it is written.
+#[test]
+fn a_hierarchical_name_stands_where_a_name_does() {
+    let leaf = concat!(
+        "module leaf(input [7:0] i, output [7:0] o);\n",
+        "  logic [7:0] x; wire [7:0] w; int n; real r; string s; event e;\n",
+        "  logic [7:0] m [0:3]; parameter P = 3;\n",
+        "endmodule\n",
+    );
+    let statements = [
+        "y = b ? u.x : u.n;",
+        "y = {u.x[3:0], {2{u.x[1]}}, u.m[n][3:0]};",
+        "y = u.x[u.n +: 2];",
+        "{y, u.x} = -u.x + ~u.n;",
+        "r = u.r * 2.0;",
+        "m = u.m;",
+        "u.m = m;",
+        "u.m[2] <= #(u.n) 3;",
+        "y = @(posedge u.x[0]) 4;",
+        "y = sq(u.x);",
+        "set(u.n, u.x);",
+        "n = $clog2(u.x);",
+        "n = $bits(u.m);",
+        "$display(\"%d\", u.x, u.s);",
+        "wait (u.x) y = 1;",
+        "repeat (u.n) y = 1;",
+        "#(u.n) y = 1;",
+        "@(u.e or negedge u.x) y = 1;",
+        "@(posedge u.x iff u.n) y = 1;",
+        "-> u.e;",
+        "->> u.e;",
+        "case (u.x) u.P: y = 1; default: y = 2; endcase",
+        "for (u.n = 0; u.n < 3; u.n = u.n + 1) y = 1;",
+        "force u.x = 1;",
+        "release u.x;",
+        "assign u.x = 1;",
+        "deassign u.x;",
+    ];
+    let program = format!(
+        concat!(
+            "{leaf}module top;\n",
+            "  wire [7:0] a = u.x; logic [7:0] y = u.x; logic [7:0] m [0:3];\n",
+            "  int n; bit b; real r;\n",
+            "  function int sq(int a); return a * a; endfunction\n",
+            "  task set(input int a, output logic [7:0] q); q = a; endtask\n",
+            "  leaf u(.i(v.x), .o(v.w)); leaf v(u.w, {{u.w[3:0], u.w[7:4]}});\n",
+            "  and #(u.P) g(u.w[0], v.w[1], v.x[2]);\n",
+            "  assign #(u.P) {{u.w[1], v.w[1]}} = u.x[1:0];\n",
+            "  initial begin {} end\n",
+            "endmodule\n",
+        ),
+        statements.join(" "),
+        leaf = leaf,
+    );
+    let found = systemverilog(&program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 1);
+    // A hierarchical name is no `delay_value` (A.2.2.3), so the text of a
+    // delay that is one keeps its parentheses and is read back as written.
+    assert_eq!(
+        found.design.stmt_text(body),
+        format!("begin {} end", statements.join(" "))
+    );
+    assert_eq!(
+        connections(&found, "top.u"),
+        [Some("v.x".to_owned()), Some("v.w".to_owned())]
+    );
+    assert_eq!(
+        connections(&found, "top.g"),
+        ["u.w[0]", "v.w[1]", "v.x[2]"].map(|name| Some(name.to_owned()))
+    );
+    assert!(!hierarchical_names(&found).is_empty());
+    for id in (0..found.design.exprs().len() as u32).map(ExprId::from) {
+        assert_ne!(expr(&found, id).kind, ExprKind::Unsupported);
+    }
+}
+
+/// What no path reaches is an error of the design at the name that is not
+/// found, once for a definition whatever its instances.
+#[test]
+fn a_hierarchical_name_that_leads_nowhere_is_an_error_at_the_name() {
+    let design = |item: &str| {
+        format!(
+            concat!(
+                "module leaf #(parameter P = 1); reg [3:0] x; localparam L = 2;\n",
+                "  task t; reg r; r = 1; endtask\n",
+                "  task automatic a; reg r; r = 1; endtask\n",
+                "endmodule\n",
+                "module top; reg [3:0] v; integer i; genvar k; leaf u(); leaf z[1:0](); and an(v[0], 1);\n",
+                "  generate if (1) begin reg q; end if (1) begin : g reg q; end endgenerate\n",
+                "  initial begin : b end\n",
+                "{}\n",
+                "endmodule\n",
+            ),
+            item
+        )
+    };
+    for (item, wanted) in [
+        ("assign w = u.nope;", "8:14: the module `leaf` declares no `nope`"),
+        ("assign w = nope.x;", "8:12: no scope `nope` is found from here (IEEE 1800 §23.6, §23.8)"),
+        ("assign w = u.nope.x;", "8:14: the module `leaf` declares no `nope`"),
+        ("assign w = top.g.nope;", "8:18: the generate block `g` declares no `nope`"),
+        ("assign w = u.t.nope;", "8:16: the task `t` declares no `nope`"),
+        ("assign w = b.nope;", "8:14: the block `b` declares no `nope`"),
+        ("assign w = an.nope;", "8:15: the gate `and` declares no `nope`"),
+        ("assign w = top.k;", "8:16: `k` names a genvar outside its generate loop and cannot be used as a value"),
+        ("assign w = top.u;", "8:12: `top.u` names an instance and cannot be used as a value"),
+        ("assign w = top.g;", "8:12: `top.g` names a generate block and cannot be used as a value"),
+        ("assign w = top.b;", "8:12: `top.b` names a block and cannot be used as a value"),
+        ("assign w = u.t;", "8:12: `u.t` names a task and cannot be used as a value"),
+        ("assign w = z.x;", "8:12: `z` is an array: a hierarchical name selects one element of it with an index (IEEE 1800 §23.6)"),
+        ("assign w = z[2].x;", "8:12: `z` has no element 2"),
+        ("assign w = u[0].x;", "8:12: `u` is no array and takes no index"),
+        ("assign w = z[1:0].x;", "8:13: an index in a hierarchical name selects one instance, and this is a range (IEEE 1800 §23.6)"),
+        ("assign w = z[i].x;", "8:14: `i` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"),
+        ("assign w = v.x;", "8:14: `v` is a variable of type `logic [3:0]` and has no member `x` (IEEE 1800 §23.7)"),
+        ("assign w = u.x.y;", "8:16: `x` is a variable of type `logic [3:0]` and has no member `y` (IEEE 1800 §23.7)"),
+        ("assign w = genblk1.q;", "8:12: `genblk1` is the external name of a generate block without a name: no hierarchical name reads it (IEEE 1800 §23.6, §27.6)"),
+        ("assign w = top.genblk1.q;", "8:16: `genblk1` is the external name of a generate block without a name: no hierarchical name reads it (IEEE 1800 §23.6, §27.6)"),
+        ("assign w = u.a.r;", "8:16: `r` is declared in the automatic task `a`: no hierarchical name reaches it (IEEE 1800 §6.21, §23.6)"),
+        ("initial u.P = 2;", "8:9: `P` is a parameter and cannot be written"),
+        ("initial {v, u.L} = 2;", "8:13: `L` is a localparam and cannot be written"),
+    ] {
+        let program = design(item);
+        for (file, found) in [("top.v", plain(&program)), ("top.sv", systemverilog(&program))] {
+            let errors: Vec<String> = problems(&found, Severity::Error)
+                .into_iter()
+                .filter(|line| !line.contains("`w`"))
+                .collect();
+            assert_eq!(errors, [format!("{file}:{wanted}")], "{item}");
+            assert!(found.design.is_complete(), "{item}");
+        }
+    }
+
+    // Inside a function its name is the variable it returns (§13.4.1), so a
+    // name after it is a member of that (§23.7).
+    let found = plain(
+        "module top; reg y; function f; input a; f = f.a; endfunction initial y = f(1); endmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:1:47: `f` is a variable of type `logic` and has no member `a` (IEEE 1800 §23.7)"]
+    );
+
+    let found = systemverilog("module top; wire a = $root.nope.x, b = $root.top; endmodule\n");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:1:28: the design has no top-level module `nope`",
+            "top.sv:1:40: `$root.top` names an instance and cannot be used as a value",
+        ]
+    );
+
+    let found = plain(concat!(
+        "module side; endmodule\n",
+        "module leaf; wire a = s.y; endmodule\n",
+        "module top; side s(); leaf u0(); leaf u1(); leaf u2(); endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:2:25: the module `side` declares no `y`"]
+    );
+
+    // An object of an enclosing instance is no scope, so the name is that of
+    // a member of it.
+    let found = plain(
+        "module leaf; wire a = v.x; endmodule\nmodule top; reg [3:0] v; leaf u(); endmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:1:25: `v` is a variable of type `logic [3:0]` and has no member `x` (IEEE 1800 \
+             §23.7)"
+        ]
+    );
+}
+
+/// The bounds of a part-select, the width of an indexed one, a replication
+/// count and a parameter value are constant expressions, which read no
+/// hierarchical name (IEEE 1800 §11.2.1); an index and a base are not, and
+/// the operand of a data query is read for its type alone (§20.6.2).
+#[test]
+fn a_constant_operand_of_a_process_reads_no_hierarchical_name() {
+    let design = |item: &str| {
+        format!(
+            "module leaf #(parameter P = 2); reg [3:0] x; endmodule\n\
+             module top; reg [7:0] y; leaf u();\n{item}\nendmodule\n"
+        )
+    };
+    for (item, at) in [
+        ("initial y[u.P:0] = 1;", "3:11"),
+        ("initial y[3:u.P] = 1;", "3:13"),
+        ("initial y[0 +: u.P] = 1;", "3:16"),
+        ("initial y[7 -: u.P] = 1;", "3:16"),
+        ("initial y = {u.P{1'b1}};", "3:14"),
+        ("assign w = y[u.P:0];", "3:14"),
+        ("assign w = {u.P{1'b1}};", "3:13"),
+        ("leaf #(.P(u.P)) v();", "3:11"),
+        ("leaf #(u.P) v();", "3:8"),
+    ] {
+        for (file, found) in [
+            ("top.v", plain(&design(item))),
+            ("top.sv", systemverilog(&design(item))),
+        ] {
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!(
+                    "{file}:{at}: `u.P` is a hierarchical name: a constant expression reads none \
+                     (IEEE 1800-2017 §6.20.2, §11.2.1)"
+                )],
+                "{item}"
+            );
+        }
+    }
+    for item in [
+        "initial y[u.x] = 1;",
+        "initial y[u.x +: 2] = 1;",
+        "initial y[u.x -: 2] = 1;",
+        "initial y[$bits(u.x)-1:0] = 1;",
+        "initial y = {$bits(u.x){1'b1}};",
+        "initial y[0 +: $size(u.x)] = 1;",
+    ] {
+        let found = systemverilog(&design(item));
+        assert!(found.diagnostics.is_empty(), "{item}: {}", found.render());
+    }
+}
+
+/// The type checks of an assignment, of an edge and of a select are made
+/// when the object of a hierarchical name is known, with the words they have
+/// for a simple name.
+#[test]
+fn the_type_of_a_hierarchical_name_is_checked_as_that_of_a_simple_name_is() {
+    let declarations = concat!(
+        "  logic [7:0] x; string s; real r; logic [7:0] m [0:3]; event e;\n",
+        "  wire vectored [7:0] vv;\n",
+    );
+    for (item, wanted) in [
+        ("initial n = @s;", "`@s` is a value of type `string`, and the target has type `int`"),
+        ("initial n = @m;", "`@m` is a value of type `logic [7:0] $ [0:3]`, and the target has type `int`"),
+        ("initial @m = n;", "`n` is a value of type `int`, and the target has type `logic [7:0] $ [0:3]`"),
+        ("initial @m = {n, n};", "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not elaborated yet"),
+        ("int k = @s;", "`@s` is a value of type `string`, and the target has type `int`"),
+        ("always @(posedge @r) n = 1;", "`posedge` requires an integral expression, found `real`"),
+        ("always @(negedge @s) n = 1;", "`negedge` requires an integral expression, found `string`"),
+        (
+            "initial n = $countones(@s);",
+            "a dynamically sized bit-stream operand of `$countones` (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
+        ),
+        (
+            "initial n = @vv[1];",
+            "`vv` is declared `vectored`: iapyx does not read a bit or part select of it (an implementation choice, IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2)",
+        ),
+        ("function int f(int a); int k; int j = @s; return j; endfunction initial n = f(1);",
+            "`@s` is a value of type `string`, and the target has type `int`"),
+    ] {
+        let simple = systemverilog(&format!(
+            "module top; int n;\n{declarations}{}\nendmodule\n",
+            item.replace('@', "")
+                .replace("always (", "always @(")
+        ));
+        let through = systemverilog(&format!(
+            "module leaf;\n{declarations}endmodule\nmodule top; int n; leaf u();\n{}\nendmodule\n",
+            item.replace("always @(", "always #(")
+                .replace('@', "u.")
+                .replace("always #(", "always @(")
+        ));
+        let messages = |found: &Elaborated| -> Vec<String> {
+            found
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.clone())
+                .collect()
+        };
+        assert_eq!(messages(&simple), [wanted.replace('@', "")], "{item}");
+        assert_eq!(messages(&through), [wanted.replace('@', "u.")], "{item}");
+        let codes = |found: &Elaborated| -> Vec<Code> {
+            found.diagnostics.iter().map(|found| found.code).collect()
+        };
+        assert_eq!(codes(&simple), codes(&through), "{item}");
+    }
+}
+
+/// A hierarchical name in a declaration of a task or a function is reported
+/// when a call reaches the subroutine, as what else the declaration holds
+/// is, and in the initializer of a static variable whether or not one does.
+#[test]
+fn a_hierarchical_name_of_an_uncalled_subroutine_is_not_reported() {
+    let program = |call: &str| {
+        format!(
+            concat!(
+                "module leaf; logic [7:0] x; endmodule\n",
+                "module top; int n; leaf u();\n",
+                "  function automatic int f(int a = u.no1); int k = u.no2; return a + k; endfunction\n",
+                "  function int g(int a); return u.no3; endfunction\n",
+                "  function int h(int a); int k = u.no4; return k; endfunction\n",
+                "  initial n = {};\n",
+                "endmodule\n",
+            ),
+            call
+        )
+    };
+    let reported = |call: &str| problems(&systemverilog(&program(call)), Severity::Error);
+    let (no1, no2, no3, no4) = (
+        "top.sv:3:38: the module `leaf` declares no `no1`",
+        "top.sv:3:54: the module `leaf` declares no `no2`",
+        "top.sv:4:35: the module `leaf` declares no `no3`",
+        "top.sv:5:36: the module `leaf` declares no `no4`",
+    );
+    assert_eq!(reported("1"), [no4]);
+    assert_eq!(reported("g(1)"), [no4, no3]);
+    assert_eq!(reported("f()"), [no1, no2, no4]);
+}
+
+/// The hierarchical names elaboration does not read are reported as gaps
+/// where they stand, and never as names nothing declares: what the path
+/// leads through is itself not read.
+#[test]
+fn a_hierarchical_name_through_what_is_not_elaborated_is_reported_as_unread() {
+    let names = Some(Section::Names);
+    for (program, text, section) in [
+        ("module top; foo u(); wire a = u.x; endmodule\n", "u.x", names),
+        ("module top; foo u(); wire a = u.v.x; endmodule\n", "u.v.x", names),
+        (
+            "interface bus; logic s; endinterface\nmodule leaf(bus p); wire a = p.s; endmodule\nmodule top; bus i(); leaf u(i); endmodule\n",
+            "p.s",
+            names,
+        ),
+        ("module top; wire a = p::v; endmodule\n", "p::v", names),
+        ("module top; import p::*; wire a = c.v; endmodule\n", "c.v", names),
+        (
+            "typedef struct packed { logic f; } s_t;\nmodule top; s_t s; wire a = s.f; endmodule\n",
+            "s.f",
+            names,
+        ),
+        (
+            "typedef struct packed { logic f; } s_t;\nmodule leaf; wire a = s.f; endmodule\nmodule top; s_t s; leaf u(); endmodule\n",
+            "s.f",
+            names,
+        ),
+        ("module top; string s; int n; initial n = s.len; endmodule\n", "s.len", names),
+        (
+            "module leaf; int q[$]; endmodule\nmodule top; int n; leaf u(); initial n = u.q.size; endmodule\n",
+            "u.q.size",
+            names,
+        ),
+        (
+            "module top; logic y; task t; begin : b logic v; end endtask initial y = t.b.v; endmodule\n",
+            "t.b.v",
+            names,
+        ),
+        (
+            "module leaf; logic x; endmodule\nmodule top; leaf u(); initial $dumpvars(0, top.u); endmodule\n",
+            "top.u",
+            names,
+        ),
+        (
+            "module leaf(input a); logic x; endmodule\nmodule top; leaf u(1'b0); leaf v[1:0](.a(u.x)); endmodule\n",
+            "u.x",
+            Some(Section::InstanceArrays),
+        ),
+        (
+            "module leaf(ref logic a); logic x; endmodule\nmodule top; logic q; leaf u(q); leaf v(u.x); endmodule\n",
+            "u.x",
+            Some(Section::Ports),
+        ),
+        (
+            "module leaf; int a [3]; endmodule\nmodule top; int n; leaf u(); initial foreach (u.a[i]) n = i; endmodule\n",
+            "u.a",
+            Some(Section::SvStatements),
+        ),
+        (
+            "module leaf; logic x; endmodule\nmodule top(input a, output b); leaf u(); specify if (u.x) (a => b) = 1; endspecify endmodule\n",
+            "u.x",
+            Some(Section::Specify),
+        ),
+        (
+            "module leaf; function int f; return 1; endfunction endmodule\nmodule top; int n; leaf u(); initial n = u.f; endmodule\n",
+            "u.f",
+            Some(Section::TasksFunctions),
+        ),
+    ] {
+        let found = systemverilog(program);
+        let design = &found.design;
+        let at_name: Vec<_> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.loc.and_then(|loc| design.sources().text(loc)) == Some(text)
+            })
+            .collect();
+        let [diagnostic] = at_name.as_slice() else {
+            panic!("{program}{}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Unsupported, "{program}{}", found.render());
+        assert_eq!(diagnostic.section, section, "{program}");
+        assert!(!design.is_complete(), "{program}");
+        assert!(
+            found.diagnostics.iter().all(|found| found.code != Code::Undeclared),
+            "{program}{}",
+            found.render()
+        );
+    }
 }
 
 /// A chain of `length` functions. Each completes its arguments with a width

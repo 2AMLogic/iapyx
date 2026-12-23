@@ -1564,27 +1564,31 @@ impl Builder {
                 let expressions: Vec<_> = std::iter::once(&selector_node)
                     .chain(items.iter().map(|(pattern, _)| pattern))
                     .collect();
-                let types = const_fn::case_types(&mut cx, &expressions);
-                let comparison = CaseComparison::of(&types).map_err(|index| {
-                    cx.uncompared(expressions[index], CaseComparison::refused(&types, index))
-                })?;
-                let selector = cx.compared(&selector_node, comparison)?;
                 // The items after the first that matches are not read.
                 let mut chosen = None;
-                for (pattern, item) in &items {
-                    let value = cx.compared(pattern, comparison)?;
-                    if comparison
-                        .matches(&selector, &value, DontCares::None)
-                        .ok_or_else(|| {
-                            cx.uncompared(
-                                pattern,
-                                "an arm of a generate `case` cannot be compared with its selector"
-                                    .to_owned(),
-                            )
-                        })?
-                    {
-                        chosen = Some(item.clone());
-                        break;
+                if let Some(selected) = const_fn::case_of_types(&mut cx, &expressions) {
+                    chosen = selected?.map(|index| items[index].1.clone());
+                } else {
+                    let types = const_fn::case_types(&mut cx, &expressions);
+                    let comparison = CaseComparison::of(&types).map_err(|index| {
+                        cx.uncompared(expressions[index], CaseComparison::refused(&types, index))
+                    })?;
+                    let selector = cx.compared(&selector_node, comparison)?;
+                    for (pattern, item) in &items {
+                        let value = cx.compared(pattern, comparison)?;
+                        if comparison
+                            .matches(&selector, &value, DontCares::None)
+                            .ok_or_else(|| {
+                                cx.uncompared(
+                                    pattern,
+                                    "an arm of a generate `case` cannot be compared with its selector"
+                                        .to_owned(),
+                                )
+                            })?
+                        {
+                            chosen = Some(item.clone());
+                            break;
+                        }
                     }
                 }
                 if let Some(item) = chosen.unwrap_or(default) {
