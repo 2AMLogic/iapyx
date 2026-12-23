@@ -89,7 +89,7 @@ impl Plan {
                         } else {
                             block
                                 .child_nodes(BLOCK_ITEM)
-                                .filter_map(|item| item.children().next())
+                                .filter_map(|item| item.child_after_attributes())
                                 .filter(|decl| {
                                     matches!(decl.kind(), VAR_DECL | EVENT_DECL | PARAM_DECL)
                                 })

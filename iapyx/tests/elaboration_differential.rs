@@ -95,6 +95,13 @@
 //! which Icarus Verilog 13.0 refuses with a syntax error and Verilator 5.054
 //! reads: elaboration follows the standard and Icarus Verilog, and reports
 //! the concatenation.
+//! Another pins an attribute instance before a declaration at the start
+//! of the body of a task, a function or a named block: Icarus Verilog 13.0
+//! refuses it with a syntax error under `-g2005` and under `-g2012`,
+//! Verilator 5.054 reads it as 1364-2005 and as 1800-2017, and
+//! elaboration follows the standard and Verilator in both languages; an
+//! instance before the first statement of a body, which both read, stays
+//! with the statement.
 //! Another pins a select in a port of
 //! a non-ANSI header: Icarus Verilog 13.0 binds the selected bits, Verilator
 //! binds the whole object of a plain select port and refuses the alias form,
@@ -7803,6 +7810,183 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
                 "Verilator {version} refuses a localparam in a block without a name as \
                      1364-2005, which `elaboration-coverage.md` records it reads: {printed}"
             );
+        }
+    }
+}
+
+/// An attribute instance before a declaration at the start of the body of
+/// a task, a function or a named block (IEEE 1364-2005 A.2.6, A.2.7,
+/// A.2.8; IEEE 1800-2017 A.2.6, A.2.7, A.2.8): Icarus Verilog 13.0
+/// reports a syntax error at the instance under `-g2005` and under
+/// `-g2012`, and Verilator 5.054 reads the declaration as 1364-2005 and as
+/// 1800-2017. The standard is with Verilator, so elaboration reads each
+/// program in both languages without a diagnostic and prints what
+/// Verilator prints. An instance before the first statement of a body
+/// belongs to the statement (IEEE 1364-2005 A.6.4; IEEE 1800-2017 A.6.3),
+/// which both references read, and so does elaboration.
+#[test]
+fn an_attribute_instance_before_a_declaration_of_a_body_is_read_as_verilator_reads_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "body-attributes");
+    // Each program, what it prints, and whether Icarus Verilog reads it.
+    // A probe prints what elaboration reads too: the result of a constant
+    // function, or the name of its scope.
+    let programs: [(&str, &str, &[&str], bool); 6] = [
+        (
+            "a `reg` the body of a function declares",
+            concat!(
+                "module top;\n",
+                "  function [15:0] f;\n",
+                "    input [7:0] a;\n",
+                "    (* keep *) reg [7:0] x;\n",
+                "    begin x = a; f = x; end\n",
+                "  endfunction\n",
+                "  localparam [15:0] R = f(5);\n",
+                "  initial $display(\"%m out=%0d\", R);\n",
+                "endmodule\n",
+            ),
+            &["top out=5"],
+            false,
+        ),
+        (
+            "an `input` the body of a function declares",
+            concat!(
+                "module top;\n",
+                "  function [15:0] f;\n",
+                "    (* keep *) input [7:0] a;\n",
+                "    reg [7:0] x;\n",
+                "    begin x = a + 1; f = x; end\n",
+                "  endfunction\n",
+                "  localparam [15:0] R = f(5);\n",
+                "  initial $display(\"%m out=%0d\", R);\n",
+                "endmodule\n",
+            ),
+            &["top out=6"],
+            false,
+        ),
+        (
+            "the ports and a `reg` the body of a task declares",
+            concat!(
+                "module top;\n",
+                "  task t;\n",
+                "    (* keep *) input [7:0] a;\n",
+                "    (* keep *) output [7:0] y;\n",
+                "    (* keep *) reg [7:0] x;\n",
+                "    begin x = a + 4; y = x; end\n",
+                "  endtask\n",
+                "  reg [7:0] y;\n",
+                "  initial begin t(5, y); $display(\"%m\"); end\n",
+                "endmodule\n",
+            ),
+            &["top"],
+            false,
+        ),
+        (
+            "a `reg` a named block declares",
+            concat!(
+                "module top;\n",
+                "  initial begin : b\n",
+                "    (* keep *) reg [7:0] x;\n",
+                "    x = 3;\n",
+                "    $display(\"%m\");\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            &["top.b"],
+            false,
+        ),
+        (
+            "an `input` of the header of a function",
+            concat!(
+                "module top;\n",
+                "  function [15:0] f((* keep *) input [7:0] a);\n",
+                "    f = a + 2;\n",
+                "  endfunction\n",
+                "  localparam [15:0] R = f(5);\n",
+                "  initial $display(\"%m out=%0d\", R);\n",
+                "endmodule\n",
+            ),
+            &["top out=7"],
+            false,
+        ),
+        (
+            "the first statement of the body of a function",
+            concat!(
+                "module top;\n",
+                "  function [15:0] f;\n",
+                "    input [7:0] a;\n",
+                "    (* keep *) f = a;\n",
+                "  endfunction\n",
+                "  localparam [15:0] R = f(5);\n",
+                "  initial $display(\"%m out=%0d\", R);\n",
+                "endmodule\n",
+            ),
+            &["top out=5"],
+            true,
+        ),
+    ];
+    // What elaboration prints for a program read in a language, after no
+    // diagnostic at all.
+    let read = |program: &str, language: Language| -> Result<Vec<String>, String> {
+        let parsed = language.parse(program);
+        if !parsed.is_ok() {
+            return Err(format!("the parser reports: {}", parsed.render("top.v")));
+        }
+        let files = vec![SourceFile::new("top.v", parsed)];
+        let found = elaborate(files.clone(), None);
+        if !found.diagnostics.is_empty() {
+            return Err(format!("elaboration reports: {}", found.render()));
+        }
+        let mut lines = probe::lines(files, None)?;
+        lines.sort();
+        Ok(lines)
+    };
+    for (index, (name, program, expected, icarus_reads)) in programs.iter().enumerate() {
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            let found = read(program, language)
+                .unwrap_or_else(|error| panic!("{name}: iapyx, {language:?}: {error}"));
+            assert_eq!(found, *expected, "{name}: iapyx, {language:?}");
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let printed = |run: Result<String, String>| match run {
+            Ok(printed) => lines(&printed),
+            Err(error) => panic!("{error}"),
+        };
+        for (simulator, _path, version) in &references {
+            if *simulator == "iverilog" {
+                for generation in ["-g2005", "-g2012"] {
+                    let run = run_iverilog_as(generation, &source, work.path(), index);
+                    if *icarus_reads {
+                        assert_eq!(
+                            printed(run),
+                            *expected,
+                            "{name}: iverilog {version} {generation}"
+                        );
+                    } else {
+                        let error = run.unwrap_err();
+                        assert!(
+                            error.starts_with("iverilog rejected the program")
+                                && error.contains("syntax error"),
+                            "Icarus Verilog {version} {generation} reads `{name}`, which \
+                             `elaboration-coverage.md` records it refuses: {error}"
+                        );
+                    }
+                }
+            } else {
+                let run = run_verilator_as(Some("1364-2005"), &source, work.path(), index);
+                assert_eq!(
+                    printed(run),
+                    *expected,
+                    "{name}: verilator {version}, 1364-2005"
+                );
+                let run = run_verilator_as(None, &source, work.path(), index);
+                assert_eq!(
+                    printed(run),
+                    *expected,
+                    "{name}: verilator {version}, 1800-2017"
+                );
+            }
         }
     }
 }

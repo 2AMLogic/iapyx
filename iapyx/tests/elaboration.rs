@@ -13297,6 +13297,72 @@ fn an_attribute_instance_keeps_a_macromodule_a_macromodule() {
     }
 }
 
+/// An attribute instance before a declaration at the start of the body of
+/// a task, a function or a named block belongs to that declaration (IEEE
+/// 1364-2005 A.2.6, A.2.7, A.2.8; IEEE 1800-2017 A.2.6, A.2.7, A.2.8):
+/// the declaration declares what it does without the instance, which is
+/// read and dropped, and an instance before the first statement of the
+/// body is the statement's (IEEE 1364-2005 A.6.4; IEEE 1800-2017 A.6.3).
+/// Icarus Verilog 13.0 reports a syntax error at each instance before a
+/// declaration and Verilator 5.054 reads each, which
+/// `tests/elaboration_differential.rs::an_attribute_instance_before_a_declaration_of_a_body_is_read_as_verilator_reads_it`
+/// records; the grammar decides.
+#[test]
+fn an_attribute_instance_before_a_declaration_of_a_body_belongs_to_the_declaration() {
+    for read in [plain, systemverilog] {
+        let found = read(concat!(
+            "module top;\n",
+            "  function [15:0] f;\n",
+            "    (* keep *) input [7:0] a;\n",
+            "    (* keep *) (* full_case *) reg [7:0] x;\n",
+            "    (* note *) x = a;\n",
+            "    f = x;\n",
+            "  endfunction\n",
+            "  task t;\n",
+            "    (* keep *) input [7:0] a;\n",
+            "    (* keep *) output [7:0] y;\n",
+            "    (* keep *) reg [7:0] x;\n",
+            "    begin (* note *) x = a + 1; y = x; end\n",
+            "  endtask\n",
+            "  reg [7:0] r;\n",
+            "  initial begin : b\n",
+            "    (* keep *) reg [7:0] x;\n",
+            "    (* note *) x = 3;\n",
+            "    r = x;\n",
+            "  end\n",
+            "  initial r = f(1) + r;\n",
+            "endmodule\n",
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        // The ports, the return variable and the local of each subroutine.
+        let (_, f) = subroutine(&found, "f");
+        assert_eq!(arguments(&found, f), ["input logic [7:0] top.f.a"]);
+        assert_eq!(
+            locals(&found, f),
+            ["top.f.f logic [15:0]", "top.f.x logic [7:0]"]
+        );
+        let (_, t) = subroutine(&found, "t");
+        assert_eq!(
+            arguments(&found, t),
+            ["input logic [7:0] top.t.a", "output logic [7:0] top.t.y"]
+        );
+        assert_eq!(locals(&found, t), ["top.t.x logic [7:0]"]);
+        // The variable of the named block.
+        let Some(Found::Scope(block)) = found.design.find("top.b") else {
+            panic!("the named block is a scope, {}", found.render())
+        };
+        let declared: Vec<&str> = found
+            .design
+            .scope(block)
+            .objects
+            .iter()
+            .map(|object| found.design.object(*object).name.as_str())
+            .collect();
+        assert_eq!(declared, ["x"]);
+    }
+}
+
 #[test]
 fn an_attributed_configuration_is_still_reported_where_it_stands() {
     let text = "(* keep *) config cfg;\n  design work.top;\nendconfig\nmodule top; endmodule\n";
@@ -31092,6 +31158,27 @@ fn a_completing_declaration_reads_what_the_body_declares_above_it() {
         argument_types(&found, "f"),
         ["logic [1:0]", "logic [1:0]", "logic [3:0]"]
     );
+
+    // An attribute instance before a declaration of the body (IEEE
+    // 1800-2017 A.2.6, A.2.8) hides neither a port, a parameter nor the
+    // completing declaration, and the name it gives declares nothing.
+    for (module, body, types) in [
+        (
+            "",
+            "(* keep *) localparam N = 2;\n    (* keep *) reg [N-1:0] a;",
+            ["logic [1:0]", "logic [1:0]"],
+        ),
+        (
+            "localparam int N = 3;",
+            "(* N *) reg [N-1:0] a;",
+            ["logic [2:0]", "logic [2:0]"],
+        ),
+    ] {
+        let ports = "(* keep *) input a;\n    (* keep *) input [$bits(a)-1:0] b;";
+        let found = read(module, body, ports, "f(1, 1)");
+        assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+        assert_eq!(argument_types(&found, "f"), types, "{body}");
+    }
 
     // A parameter read ahead of a port is declared once, and what is wrong
     // with it is reported once: by a call that reaches the subroutine, and

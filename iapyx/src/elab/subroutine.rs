@@ -1300,7 +1300,7 @@ impl Elaborator<'_> {
         let mut startup = Vec::new();
         let mut declared_variables = HashSet::new();
         for item in node.child_nodes(BLOCK_ITEM) {
-            let Some(decl) = item.children().next() else {
+            let Some(decl) = item.child_after_attributes() else {
                 continue;
             };
             let loc = self.loc(&item);
