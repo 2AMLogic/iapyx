@@ -15585,10 +15585,10 @@ impl Builder {
     /// one its call randomizes (§18.7.1). The initializer of a property and
     /// the arguments the header gives the base class are read while the
     /// object is constructed (§8.7, §8.17): §8.11 lists neither as a place
-    /// for `this`, which both references read in the initializer. A static
-    /// property is part of no object (§8.9), and any other expression in
-    /// the body of a class, a dimension or the value of a parameter, is a
-    /// constant.
+    /// for `this`, which both references read in the initializer and in the
+    /// arguments. A static property is part of no object (§8.9), and any
+    /// other expression in the body of a class, a dimension or the value of
+    /// a parameter, is a constant.
     fn object_of_class(
         &self,
         scope: ScopeId,
