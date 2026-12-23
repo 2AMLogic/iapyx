@@ -3619,7 +3619,7 @@ impl<'s> Parser<'s> {
                 if self.is_sv() && self.eat(GT) {
                     self.delay_or_event_control(DelayBefore::Other);
                 }
-                self.hier_name();
+                self.event_path();
                 self.expect(SEMI);
                 self.complete(mark);
             }

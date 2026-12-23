@@ -1474,7 +1474,7 @@ impl<'s> Parser<'s> {
 
     /// A hierarchical event name whose components may be selected, as in
     /// `$root.top.u[0].ready` (§A.9.3).
-    fn event_path(&mut self) {
+    pub(super) fn event_path(&mut self) {
         let mark = self.start(PATH_EXPR);
         if self.at(SYSTEM_IDENT) && self.text() == "$root" {
             let root = self.start(PATH_NAME);
