@@ -162,11 +162,13 @@
 //! Verilog ends the branch alone.
 //! Another holds the rules of the body of a function that need neither a
 //! type nor a scope, for a function only a constant expression calls and
-//! for one only a process calls (IEEE 1800 §12.8, §13.4.1, §13.4.4): both
+//! for one only a process calls (IEEE 1800 §12.8, §13.4, §13.4.1): both
 //! references refuse a `break`, a `continue` and a `return` without a value
 //! in a function a parameter calls, and a delay control, an event control
 //! and a `wait` in a function a process calls, and each is an error at the
-//! statement here, whichever reader meets the body.
+//! statement here, whichever reader meets the body. A control inside a
+//! `fork ... join_none` block of a function is read, as the standard gives
+//! (§13.4.4) and as Verilator reads it; Icarus Verilog refuses it.
 //! Another holds `foreach` (IEEE 1800 §12.7.3): both references
 //! print the same for loops over unpacked and packed dimensions, an empty
 //! slot, a header with no loop variable, an integer atom, a net, loops one
@@ -14119,8 +14121,8 @@ fn calls_that_do_not_fit_their_subroutine_are_refused_as_the_references_refuse_t
 /// The rules of the body of a function that need neither a type nor a
 /// scope are the same for a function only a constant expression calls,
 /// whose body the constant-function reader runs, and for one only a process
-/// calls, whose body elaboration lowers (IEEE 1800 §12.8, §13.4.1,
-/// §13.4.4). Both references refuse each form from whichever caller the
+/// calls, whose body elaboration lowers (IEEE 1800 §12.8, §13.4,
+/// §13.4.1). Both references refuse each form from whichever caller the
 /// function has, and each is one error at the statement here.
 #[test]
 fn a_function_body_refuses_the_same_statements_whichever_the_caller() {
@@ -14226,7 +14228,7 @@ fn a_function_body_refuses_the_same_statements_whichever_the_caller() {
             }
         }
     }
-    // The one form the references part on: a control written inside an
+    // A form the references part on: a control written inside an
     // assignment of the function. Icarus Verilog 13.0 compiles the program
     // and Verilator 5.054 refuses it. Elaboration lowers it, and
     // `docs/elaboration-coverage.md` records the stand.
@@ -14250,6 +14252,119 @@ fn a_function_body_refuses_the_same_statements_whichever_the_caller() {
             failures.push(format!(
                 "a control inside an assignment, {simulator} {version}: {error}"
             ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A function shall not contain a time-controlled statement (IEEE 1800
+/// §13.4), "with exceptions noted in 13.4.4": a `fork ... join_none` block of
+/// a function may hold any statement a task may, and the first program here is
+/// the shape of the example the clause gives. Verilator 5.054 reads a control
+/// in such a block and Icarus Verilog 13.0 refuses it as it refuses any
+/// control of a function; elaboration follows the standard, and
+/// `docs/elaboration-coverage.md` records the split. A control in a block that
+/// ends with `join` or `join_any` all three refuse, and so do they a function
+/// with the block that a constant expression calls.
+#[test]
+fn a_join_none_block_of_a_function_may_wait_as_verilator_reads_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "function-join-none");
+    const PROCESS: &str = "int r; initial r = f(1);";
+    const CONSTANT: &str = "localparam int P = f(1);";
+    // The statement of the function, its caller, what iapyx reports, or
+    // nothing when it reads the program, what Icarus Verilog reports, and what
+    // Verilator does, or nothing when it reads the program.
+    let cases = [
+        (
+            "fork forever @(clk) begin if (q == 0) $display(\"zero\"); end join_none",
+            PROCESS,
+            None,
+            "functions cannot have event statements",
+            None,
+        ),
+        (
+            "fork #1 q = 1; join_none",
+            PROCESS,
+            None,
+            "functions cannot have delay statements",
+            None,
+        ),
+        (
+            "fork wait (clk) q = 1; join_none",
+            PROCESS,
+            None,
+            "functions cannot have wait statements",
+            None,
+        ),
+        (
+            "fork fork #1 q = 1; join join_none",
+            PROCESS,
+            None,
+            "functions cannot have delay statements",
+            None,
+        ),
+        (
+            "fork #1 q = 1; join",
+            PROCESS,
+            Some("a function shall not contain a delay control"),
+            "functions cannot have delay statements",
+            Some("Only fork .. join_none is legal in functions"),
+        ),
+        (
+            "fork #1 q = 1; join_any",
+            PROCESS,
+            Some("a function shall not contain a delay control"),
+            "functions cannot have delay statements",
+            Some("Only fork .. join_none is legal in functions"),
+        ),
+        (
+            "fork #1 q = 1; join_none",
+            CONSTANT,
+            Some("a parallel block in a constant function"),
+            "functions cannot have delay statements",
+            Some("Expecting expression to be constant"),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (index, (statement, caller, error, icarus, verilator)) in cases.iter().enumerate() {
+        let source = format!(
+            "module top;\n  logic clk;\n  int q;\n  function automatic int f(input int n);\n    \
+             int s;\n    s = 0;\n    {statement}\n    return s;\n  endfunction\n  {caller}\n\
+             endmodule\n"
+        );
+        match (ours(&source, Language::SystemVerilog), error) {
+            (Ok(_), None) => {}
+            (Err(reported), Some(error)) if reported.contains(error) => {}
+            (Ok(_), Some(error)) => failures.push(format!(
+                "case {index}: iapyx accepted `{statement}`, wanted `{error}`"
+            )),
+            (Err(reported), _) => failures.push(format!(
+                "case {index}: iapyx reports {reported:?}, wanted {error:?}"
+            )),
+        }
+        let path = work.path().join(format!("case{index}.sv"));
+        let model = work.path().join(format!("case{index}.vvp"));
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            let wanted = if *simulator == "iverilog" {
+                Some(*icarus)
+            } else {
+                *verilator
+            };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
+            let as_recorded = match wanted {
+                None => accepted,
+                Some(wanted) => !accepted && printed.contains(wanted),
+            };
+            if !as_recorded {
+                failures.push(format!(
+                    "case {index}, {simulator} {version}: accepted {accepted}, printed \
+                     {printed:?}, wanted {wanted:?}; make the record in \
+                     docs/elaboration-coverage.md again"
+                ));
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

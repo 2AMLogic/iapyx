@@ -14166,7 +14166,7 @@ fn call_statements_of_a_constant_function_report_what_breaks_a_rule() {
 
 /// The rules of the body of a constant function that need neither a type
 /// nor a scope are those of any function and of any loop (IEEE 1800 §12.8,
-/// §13.4.1, §13.4.4), decided once for this reader and for elaboration: a
+/// §13.4, §13.4.1), decided once for this reader and for elaboration: a
 /// `break` and a `continue` outside a loop and a `return` without a value
 /// are errors where they stand, in a statement that does not run and in a
 /// call that is not made too, as both references refuse them. A `break` and

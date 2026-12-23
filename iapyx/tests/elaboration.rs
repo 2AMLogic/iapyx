@@ -28247,7 +28247,7 @@ fn a_break_and_a_continue_read_as_verilog_2005_are_calls_of_a_task() {
 /// scope are decided once for elaboration, which lowers the body of a
 /// function a process calls, and for the constant-function reader, which
 /// runs the body of a function a constant expression calls (IEEE 1800
-/// §12.8, §12.7.3, §13.4.1, §13.4.4). Each form both references refuse is
+/// §12.8, §12.7.3, §13.4, §13.4.1). Each form both references refuse is
 /// one error at the statement for either caller, in the words of the reader
 /// that meets the body: a `break` and a `continue` outside a loop, a
 /// `return` without a value, a delay control, an event control and a
@@ -28265,7 +28265,7 @@ fn a_function_body_refuses_the_same_statements_for_a_constant_caller_and_a_proce
     }
     const CONSTANT: &str = "localparam int P = f(1);";
     const PROCESS: &str = "int r; initial r = f(1);";
-    const TIMING: &str = "(IEEE 1364-2005 §10.3.1; IEEE 1800 §13.4.4)";
+    const TIMING: &str = "(IEEE 1364-2005 §10.3.1; IEEE 1800 §13.4)";
     let cases: [(&str, &str, &str, Code, String); 10] = [
         (
             "break;",
@@ -28398,8 +28398,56 @@ fn a_function_body_refuses_the_same_statements_for_a_constant_caller_and_a_proce
             );
         }
     }
-    // A control written inside an assignment is the one form the references
-    // part on: Icarus Verilog 13.0 reads it and Verilator 5.054 refuses it.
+    // What a `fork ... join_none` block of a function holds may wait, as in a
+    // task (IEEE 1800 §13.4.4), a `fork ... join` inside it too. A constant
+    // function may hold no fork-join block, so the constant-function reader
+    // refuses the block and not the control.
+    let shared = "logic clk; int q;";
+    for statement in [
+        "fork forever @(clk) begin if (q == 0) q = 1; end join_none",
+        "fork #1 q = 1; join_none",
+        "fork wait (clk) q = 1; join_none",
+        "fork begin #1 q = 1; @(clk) q = 2; end join_none",
+        "fork fork #1 q = 1; join join_none",
+        "if (n == 1) fork begin #1 q = 1; wait fork; end join_none",
+    ] {
+        let found = systemverilog(&source(statement, shared, PROCESS));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{statement}: {}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "{statement}");
+        let found = systemverilog(&source(statement, shared, CONSTANT));
+        let column = 5 + statement.find("fork").expect("the block");
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:5:{column}: a parallel block in a constant function"
+            )],
+            "{statement}: {}",
+            found.render()
+        );
+    }
+    // The other two joins suspend the caller, and what follows a `join_none`
+    // block is a statement of the function again.
+    for (statement, column) in [
+        ("fork #1 q = 1; join", 10),
+        ("fork #1 q = 1; join_any", 10),
+        ("fork #1 q = 1; join_none #2 s = 1;", 30),
+    ] {
+        let found = systemverilog(&source(statement, shared, PROCESS));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:5:{column}: a function shall not contain a delay control {TIMING}"
+            )],
+            "{statement}: {}",
+            found.render()
+        );
+    }
+    // A control written inside an assignment is a form the references part
+    // on: Icarus Verilog 13.0 reads it and Verilator 5.054 refuses it.
     // Elaboration lowers it, and the constant-function reader refuses it as
     // it refuses any control; `docs/elaboration-coverage.md` records the
     // stand.
