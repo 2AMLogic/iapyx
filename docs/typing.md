@@ -204,10 +204,13 @@ The evaluator also accepts the bare `string` key used in the §10.9.2 example.
 
 A type reference, `type(expression)` in a declaration or a cast, takes the
 self-determined type of its operand without reading a value (§6.23). Two
-type references are compared by `==` and `!=` with the matching above: one
-`bit`, `1` when the two types match and `0` otherwise. A type reference is
-an operand of those two operators alone, and there the other operand is one
-too; anywhere else in an expression it is an error.
+type references are compared by `==` and `!=`, or by `===` and `!==`, with
+the matching above: one `bit`, for `==` and `===` `1` when the two types
+match and `0` otherwise. A generate `case` and the `case` of a constant
+function whose selector and items are all type references take the first
+item whose type matches. A type reference is an operand of those four
+operators and an expression of such a `case` alone, beside other type
+references; anywhere else in an expression it is an error.
 
 Each selected value is evaluated in its destination type. Members of a
 matching type share the result, and an unused entry is skipped. A default

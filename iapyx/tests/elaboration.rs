@@ -4167,6 +4167,271 @@ fn a_case_selects_one_arm_as_a_generate_construct_and_in_a_constant_function() {
     }
 }
 
+/// The names the `case` programs over type references read.
+const TYPE_CASE_NAMES: &str = "parameter type bus_t = bit [12:0];
+     bit [12:0] a_bus; int i; integer n; real r;";
+
+/// A `case` whose selector and items are all type references selects the
+/// first arm that holds a type matching the selector's (IEEE 1800-2017
+/// §6.23, §6.22.1), else the default, else nothing, as a generate construct
+/// and in a constant function. A type has no do-not-care bit, so `casez` and
+/// `casex`, which are no generate construct, select as `case` does. Each
+/// program is the selector, the items of each arm, and the number of the arm
+/// it selects, 0 for the default.
+#[test]
+fn a_case_over_type_references_selects_the_first_arm_whose_type_matches() {
+    for (selector, items, selected) in [
+        ("type(bus_t)", &["type(bit [12:0])", "type(real)"][..], 1),
+        (
+            "type(bus_t)",
+            &["type(real), type(int)", "type(logic [12:0]), type(a_bus)"],
+            2,
+        ),
+        ("type(bus_t)", &["type(real)"], 0),
+        ("type(bus_t)", &["type(bit [0:12])", "type(bus_t)"], 2),
+        // Both match: the first runs.
+        ("type(i)", &["type(int)", "type(bit signed [31:0])"], 1),
+        ("type(i)", &["type(n)", "type(i + i)"], 2),
+        ("type(i == 0)", &["type(bit)"], 1),
+        ("type(r)", &["type(realtime)"], 1),
+        // Grouping parentheses change nothing.
+        ("(type(i))", &["(type(real)), ((type(int)))"], 1),
+    ] {
+        for default in [true, false] {
+            let arms = |arm: &dyn Fn(usize) -> String| -> String {
+                (1..)
+                    .zip(items)
+                    .map(|(index, item)| format!("{item}: {}\n", arm(index)))
+                    .chain(default.then(|| format!("default: {}\n", arm(0))))
+                    .collect()
+            };
+            let generated = arms(&|index| format!("begin : arm{index} wire w; end"));
+            let returned = arms(&|index| format!("return {index};"));
+            let functions: String = ["case", "casez", "casex"]
+                .iter()
+                .map(|keyword| {
+                    format!(
+                        "function automatic int f_{keyword}();
+                           {keyword} ({selector})
+                             {returned}
+                           endcase
+                           return 9;
+                         endfunction
+                         localparam int P_{keyword} = f_{keyword}();\n"
+                    )
+                })
+                .collect();
+            let program = format!(
+                "module top;
+                   {TYPE_CASE_NAMES}
+                   case ({selector})
+                     {generated}
+                   endcase
+                   {functions}
+                 endmodule"
+            );
+            let found = systemverilog(&program);
+            assert!(
+                found.diagnostics.is_empty(),
+                "{program}: {}",
+                found.render()
+            );
+            assert!(found.design.is_complete(), "{program}");
+            for arm in 0..=items.len() {
+                assert_eq!(
+                    found.design.find(&format!("top.arm{arm}")).is_some(),
+                    arm == selected && (arm > 0 || default),
+                    "arm {arm} of the generate construct: {program}"
+                );
+            }
+            let returned = if selected == 0 && !default {
+                9
+            } else {
+                selected
+            };
+            for keyword in ["case", "casez", "casex"] {
+                assert_eq!(
+                    top_parameter(&found, &format!("P_{keyword}")),
+                    Some(Const::int(returned as u64, 32, true)),
+                    "the `{keyword}` of the constant function: {program}"
+                );
+            }
+        }
+    }
+}
+
+/// A generate `case` over type references reads the types of its own
+/// instance, reads no type after the one that matches, as it reads no value
+/// there, and reports a type it cannot read once. In a constant function
+/// every item is read.
+#[test]
+fn a_case_over_type_references_reads_the_types_of_its_instance_up_to_the_match() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter type T = int) ();\n",
+        "  case (type(T))\n",
+        "    type(int): begin : whole wire w; end\n",
+        "    type(real): begin : float wire w; end\n",
+        "    default: begin : other wire w; end\n",
+        "  endcase\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf a ();\n",
+        "  leaf #(real) b ();\n",
+        "  leaf #(.T(logic [3:0])) c ();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (instance, taken) in [("a", "whole"), ("b", "float"), ("c", "other")] {
+        for block in ["whole", "float", "other"] {
+            assert_eq!(
+                found
+                    .design
+                    .find(&format!("top.{instance}.{block}"))
+                    .is_some(),
+                block == taken,
+                "top.{instance}.{block}"
+            );
+        }
+    }
+
+    let generated = |items: &str| {
+        systemverilog(&format!(
+            "module top; int i; case (type(i)) {items} endcase endmodule"
+        ))
+    };
+    let called = |items: &str| {
+        systemverilog(&format!(
+            "module top; function automatic int f(); int k; case (type(k)) {items} endcase \
+             return 9; endfunction localparam int P = f(); endmodule"
+        ))
+    };
+    let after = generated("type(int): begin : a wire w; end type(missing): begin : b wire w; end");
+    assert!(after.diagnostics.is_empty(), "{}", after.render());
+    assert!(after.design.find("top.a").is_some());
+    for found in [
+        generated("type(missing): begin : b wire w; end type(int): begin : a wire w; end"),
+        called("type(missing): return 2; type(int): return 1;"),
+        called("type(int): return 1; type(missing): return 2;"),
+    ] {
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert_eq!(
+            diagnostic.message,
+            "`missing` is not a name this scope knows"
+        );
+        assert!(found.design.find("top.a").is_none());
+    }
+}
+
+/// A type reference is compared with another type reference alone (IEEE
+/// 1800-2017 §6.23), so one beside a value in a `case` is one error of the
+/// program, whichever item would match: at the item that is no type
+/// reference where the selector is one, and at the type reference where the
+/// selector is a value.
+#[test]
+fn a_type_reference_beside_a_value_in_a_case_is_an_error_whichever_item_matches() {
+    const NO_REFERENCE: &str =
+        "is not a type reference: every item of a `case` over a `type ( expression )` is one";
+    const NO_VALUE: &str = "`type ( expression )` is a type, not a value";
+    for (selector, items, at, message) in [
+        ("type(bus_t)", &["7"][..], "7", NO_REFERENCE),
+        ("type(bus_t)", &["type(real)", "7"], "7", NO_REFERENCE),
+        ("type(bus_t)", &["type(bit [12:0])", "7"], "7", NO_REFERENCE),
+        ("type(bus_t)", &["type(real), 7"], "7", NO_REFERENCE),
+        ("type(bus_t)", &["(7)"], "(7)", NO_REFERENCE),
+        ("7", &["type(int)"], "type(int)", NO_VALUE),
+        ("7", &["7", "type(int)"], "type(int)", NO_VALUE),
+        ("7", &["7, (type(int))"], "type(int)", NO_VALUE),
+    ] {
+        let arms = |arm: &dyn Fn(usize) -> String| -> String {
+            (1..)
+                .zip(items)
+                .map(|(index, item)| format!("{item}: {}\n", arm(index)))
+                .collect()
+        };
+        let generated = arms(&|index| format!("begin : arm{index} wire w; end"));
+        let returned = arms(&|index| format!("return {index};"));
+        for case in [
+            format!("case ({selector}) {generated} endcase"),
+            format!(
+                "function automatic int f(); case ({selector}) {returned} endcase return 9; \
+                 endfunction localparam int P = f();"
+            ),
+            format!(
+                "function automatic int f(); casez ({selector}) {returned} endcase return 9; \
+                 endfunction localparam int P = f();"
+            ),
+        ] {
+            let program = format!("module top;\n{TYPE_CASE_NAMES}\n{case}\nendmodule");
+            let found = systemverilog(&program);
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{program}: {}", found.render());
+            };
+            assert_eq!(diagnostic.code, Code::Parameter, "{program}");
+            assert!(
+                diagnostic.message.contains(message),
+                "{program}: {}",
+                found.render()
+            );
+            let loc = diagnostic.loc.expect("a place");
+            assert_eq!(
+                &program[loc.start as usize..loc.end as usize],
+                at,
+                "{program}"
+            );
+            assert!(found.design.find("top.arm1").is_none(), "{program}");
+        }
+    }
+}
+
+/// `===` and `!==` compare two type references as `==` and `!=` do (IEEE
+/// 1800-2017 §6.23) wherever elaboration reads a constant: a parameter, a
+/// range bound, the condition of an `if` generate and a constant function.
+#[test]
+fn a_case_equality_of_type_references_is_read_where_an_equality_is() {
+    for (equal, unequal) in [("==", "!="), ("===", "!==")] {
+        let found = systemverilog(&format!(
+            "module top;
+               parameter type bus_t = bit [12:0];
+               localparam bit SAME = type(bus_t) {equal} type(bit [12:0]);
+               localparam bit DIFF = type(bus_t) {unequal} type(real);
+               localparam bit NONE = type(bus_t) {unequal} type(bit [12:0]);
+               wire [(type(bus_t) {equal} type(bit [12:0])) + 2:0] w;
+               if (type(bus_t) {equal} type(bit [12:0])) begin : t wire w; end
+               if (type(bus_t) {unequal} type(bit [12:0])) begin : e wire w; end
+               function automatic int f();
+                 int k;
+                 if (type(k) {unequal} type(int)) return 1;
+                 return type(k) {equal} type(int) ? 5 : 6;
+               endfunction
+               localparam int F = f();
+             endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{equal}: {}", found.render());
+        for (name, value, width, signed) in [
+            ("SAME", 1, 1, false),
+            ("DIFF", 1, 1, false),
+            ("NONE", 0, 1, false),
+            ("F", 5, 32, true),
+        ] {
+            assert_eq!(
+                top_parameter(&found, name),
+                Some(Const::int(value, width, signed)),
+                "{equal}: {name}"
+            );
+        }
+        let width = found.design.object(object(&found, "top.w")).ty;
+        assert_eq!(
+            found.design.r#type(width).packed,
+            [iapyx::design::Dim::new(3, 0)],
+            "{equal}"
+        );
+        assert!(found.design.find("top.t").is_some(), "{equal}");
+        assert!(found.design.find("top.e").is_none(), "{equal}");
+    }
+}
+
 /// No comparison reads a string beside a real, or an unpacked array, so a
 /// generate `case` that holds such an expression is reported at it whichever
 /// arm would be selected: the types of all the expressions determine the
@@ -26264,7 +26529,7 @@ fn matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words
         (
             "type(P)",
             "`type ( expression )` is a type, not a value: it is compared with another `type ( \
-             expression )` by `==` or `!=`",
+             expression )` by `==`, `!=`, `===` or `!==`, or in a `case`",
         ),
     ] {
         // The typing layer's own words for the expression.
