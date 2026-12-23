@@ -4267,6 +4267,252 @@ fn assignment_patterns_are_read_in_the_types_of_their_elements() {
 }
 
 #[test]
+fn assignment_patterns_initialize_large_unpacked_parameter_tables() {
+    let found = systemverilog(
+        r#"module leaf #(parameter logic [255:0] A[4097] = '{default: 3})();
+  if (A[0] == 1 && A[4096] == 7) begin : selected wire ok; end
+  if (A[0] == 3 && A[4096] == 3) begin : from_default wire ok; end
+endmodule
+module top;
+  localparam logic [255:0] AT_LIMIT[4096] = '{4096{2}};
+  localparam logic [31:0] ROM[65536] = '{65535: 9, default: 0};
+  localparam int ROWS[2][32769] = '{default: '{int: 4}};
+  if (AT_LIMIT[4095] == 2 && ROM[0] == 0 && ROM[65535] == 9 && ROWS[1][32768] == 4)
+    begin : selected wire ok; end
+  leaf d();
+  leaf #(.A('{4096{1}, 7})) u();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.selected.ok");
+    object(&found, "top.u.selected.ok");
+    object(&found, "top.d.from_default.ok");
+}
+
+#[test]
+fn parameter_pattern_string_elements_report_unknown_bits_at_the_value() {
+    for (entry, literal) in [
+        ("'{8'b01x00001}", "8'b01x00001"),
+        ("'{0: 8'b01z00001}", "8'b01z00001"),
+        ("'{default: 8'b01x00001}", "8'b01x00001"),
+        ("'{1{8'b01z00001}}", "8'b01z00001"),
+    ] {
+        for declaration in [
+            format!("localparam string A[1] = {entry};"),
+            format!("leaf #(.A({entry})) u();"),
+        ] {
+            let found = systemverilog(&format!(
+                r#"module leaf #(parameter string A[1] = '{{"ok"}})(); endmodule
+module top; {declaration} endmodule"#
+            ));
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{declaration}: {}", found.render());
+            };
+            assert_eq!(
+                diagnostic.message,
+                "a string parameter given a value with x or z bits"
+            );
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some(literal)
+            );
+        }
+    }
+}
+
+#[test]
+fn parameter_pattern_numeric_elements_convert_named_strings() {
+    let found = systemverilog(
+        r#"module leaf #(parameter int P[2] = '{0, 0})();
+  if (P[0] == 16843009 && P[1] == 16843009) begin : selected wire ok; end
+endmodule
+module top;
+  localparam string S = "\x01\x01\x01\x01";
+  localparam shortreal A[1] = '{S};
+  localparam real B[1] = '{0: S};
+  localparam realtime C[2] = '{default: S};
+  localparam int D[2] = '{2{S}};
+  if (A[0] == 16843008.0 && B[0] == 16843009.0 && C[1] == 16843009.0
+      && D[1] == 16843009) begin : selected wire ok; end
+  leaf #(.P('{default: S})) u();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.selected.ok");
+    object(&found, "top.u.selected.ok");
+}
+
+#[test]
+fn packed_parameter_pattern_elements_distinguish_strings_from_concatenations() {
+    let found = systemverilog(
+        r#"module top;
+  localparam string S = "AB";
+  localparam logic [15:0] A[1] = '{S};
+  localparam logic [15:0] B[2] = '{(S), {"AB"}};
+  if (A[0] == 16'h4142 && B[0] == 16'h4142 && B[1] == 16'h4142)
+    begin : selected wire ok; end
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.selected.ok");
+
+    for (pattern, expression) in [
+        ("'{{S}}", "{S}"),
+        ("'{0: (({S}))}", "(({S}))"),
+        ("'{default: {2{S}}}", "{2{S}}"),
+        ("'{1{{S}}}", "{S}"),
+    ] {
+        for declaration in [
+            format!("localparam logic [15:0] A[1] = {pattern};"),
+            format!("leaf #(.A({pattern})) u();"),
+        ] {
+            let found = systemverilog(&format!(
+                r#"module leaf #(parameter logic [15:0] A[1] = '{{0}})(); endmodule
+module top; localparam string S = "AB"; {declaration} endmodule"#
+            ));
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{declaration}: {}", found.render());
+            };
+            assert_eq!(
+                diagnostic.message,
+                format!("`{expression}` is a value of type `string`, and this element of the assignment pattern has type `logic [15:0]`")
+            );
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some(expression)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_whole_row_in_a_parameter_pattern_requires_equivalent_element_types() {
+    let found = systemverilog(
+        "module top; localparam byte ROW[3:2] = '{2,3};
+  localparam byte A[1][2] = '{ROW};
+  if (A[0][0] == 2 && A[0][1] == 3) begin : selected wire ok; end
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.selected.ok");
+
+    for (source, target) in [("byte", "int"), ("int", "byte")] {
+        let found = systemverilog(&format!(
+            "module top; localparam {source} ROW[2] = '{{2,3}};
+  localparam {target} A[1][2] = '{{ROW}}; endmodule"
+        ));
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert_eq!(
+            diagnostic.message,
+            format!("`ROW` is a value of type `{source} $ [0:1]`, and this element of the assignment pattern has type `{target} $ [0:1]`")
+        );
+    }
+}
+
+#[test]
+fn a_fully_covered_string_parameter_pattern_leaves_its_default_unevaluated() {
+    let found = systemverilog(
+        r#"module leaf #(parameter string A[1] = '{0:"X", default:8'b01x00001})();
+  if (A[0] == "X") begin : from_default wire ok; end
+  if (A[0] == "Z") begin : from_override wire ok; end
+endmodule
+module top;
+  leaf d();
+  leaf #(.A('{0:"Z", default:8'b01z00001})) u();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.d.from_default.ok");
+    object(&found, "top.u.from_override.ok");
+}
+
+#[test]
+fn shortreal_bit_conversions_in_parameter_patterns_use_the_typing_evaluator() {
+    let found = systemverilog(
+        "module top;
+  localparam logic [31:0] BITS[1] = '{$shortrealtobits(1.5)};
+  localparam shortreal NUM[1] = '{default: $bitstoshortreal(32'h3fc00000)};
+  if (BITS[0] == 32'h3fc00000 && NUM[0] == 1.5) begin : selected wire ok; end
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.selected.ok");
+}
+
+#[test]
+fn parameter_patterns_keep_the_constant_width_limit_for_function_arguments() {
+    let found = systemverilog(
+        r#"module top;
+  function automatic int first(input int words[32769]); return words[0]; endfunction
+  localparam int TABLE[2] = '{default: first('{default: 1})};
+endmodule"#,
+    );
+    assert_eq!(
+        found
+            .diagnostics
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect::<Vec<_>>(),
+        ["the constant would be 1048608 bits wide: the widest a value may be is 1048576"]
+    );
+}
+
+#[test]
+fn parameter_patterns_bound_packed_words_and_string_payloads() {
+    let found = systemverilog(
+        r#"module top;
+  localparam logic [1048576:0] WORD[1] = '{default: 0};
+  localparam string LABELS[4097] = '{default: "0123456789abcdef0123456789abcdef"};
+endmodule"#,
+    );
+    let messages: Vec<_> = found
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "the constant would be 1048577 bits wide: the widest a value may be is 1048576",
+            "the constant would be 1048832 bits wide: the widest a value may be is 1048576",
+        ]
+    );
+}
+
+#[test]
+fn a_type_key_gives_parameters_and_constant_function_locals_the_same_elements() {
+    let found = systemverilog(
+        r#"module leaf #(parameter int A[1:0] = '{int: 7}); endmodule
+module top;
+  localparam int A[1:0] = '{int: 7};
+  function automatic int f(input int i);
+    int a[1:0] = '{int: 7};
+    return a[i];
+  endfunction
+  localparam int F[1:0] = '{f(1), f(0)};
+  localparam W = 9;
+  leaf u();
+  leaf #(.A('{0: 3, int: W, default: 0})) v();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, values) in [
+        ("top.A", [7, 7]),
+        ("top.F", [7, 7]),
+        ("top.u.A", [7, 7]),
+        ("top.v.A", [9, 3]),
+    ] {
+        let expected = Const::Array(values.map(|n| Const::int(n, 32, true)).to_vec());
+        let ObjKind::Param { value, .. } = &found.design.object(object(&found, path)).kind else {
+            panic!("{path} is a parameter");
+        };
+        assert_eq!(value.as_ref(), Some(&expected), "{path}");
+    }
+}
+
+#[test]
 fn assignment_patterns_follow_declared_bounds_through_groups_and_defaults() {
     let found = systemverilog(
         r#"module top;
@@ -23293,28 +23539,13 @@ fn matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words
     use iapyx::typing::{Diagnostics, Evaluator};
 
     let declarations = "localparam P = 8; ";
-    for (expression, message, initializer) in [
-        (
-            "P matches 8",
-            "a `matches` expression is not supported yet",
-            None,
-        ),
-        (
-            // A parameter initializer is read by the parameter's own reader
-            // of patterns, which says the parameter takes none.
-            "'{1, 2}",
-            "an assignment pattern is not supported yet",
-            Some(
-                "the parameter `B` of `top` takes no assignment pattern: a pattern gives values to \
-                 the elements of an unpacked array, a packed array, a vector or an integer atom \
-                 type",
-            ),
-        ),
+    for (expression, message) in [
+        ("P matches 8", "a `matches` expression is not supported yet"),
+        ("'{1, 2}", "an assignment pattern is not supported yet"),
         (
             "type(P)",
             "`type ( expression )` is a type, not a value: it is compared with another `type ( \
              expression )` by `==` or `!=`",
-            None,
         ),
     ] {
         // The typing layer's own words for the expression.
@@ -23331,36 +23562,31 @@ fn matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words
         // An unsupported construct is reported under the section of the
         // expression that writes it.
         let elaborated = match message.strip_suffix(" is not supported yet") {
-            Some(what) => format!(
-                "{what} (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
-            ),
+            Some(what) => {
+                format!("{what} (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet")
+            }
             None => message.to_owned(),
         };
 
         // The words elaboration gives, where a constant stands alone.
-        let mut places = vec![
-            (format!("wire [{expression}:0] w;"), "a range bound", elaborated.clone()),
+        for (item, statement) in [
+            (format!("wire [{expression}:0] w;"), "a range bound"),
             (
                 format!("generate if ({expression}) begin : g wire w1; end endgenerate"),
                 "a generate condition",
-                elaborated.clone(),
             ),
-        ];
-        places.push((
-            format!("localparam B = {expression};"),
-            "a parameter initializer",
-            initializer.unwrap_or(&elaborated).to_owned(),
-        ));
-        for (item, statement, expected) in places {
-            let found = systemverilog(&format!(
-                "module top;\n  {declarations}{item}\nendmodule\n"
-            ));
+            (
+                format!("localparam B = {expression};"),
+                "a parameter initializer",
+            ),
+        ] {
+            let found = systemverilog(&format!("module top;\n  {declarations}{item}\nendmodule\n"));
             let reported = problems(&found, Severity::Error);
             let [diagnostic] = reported.as_slice() else {
                 panic!("{statement} `{expression}`: {}", found.render())
             };
             assert!(
-                diagnostic.ends_with(&expected),
+                diagnostic.ends_with(&elaborated),
                 "{statement} `{expression}`: {diagnostic}"
             );
             let [at] = found.diagnostics.as_slice() else {
@@ -30283,6 +30509,338 @@ fn an_initializer_call_checks_its_actual_against_the_completed_argument() {
         "{}",
         found.render()
     );
+}
+
+/// The type of a port reads the type of an argument declared before it, in
+/// a packed or an unpacked dimension: the formals are declared in the scope
+/// of the subroutine (IEEE 1800-2017 §13.3, §13.4), and `$bits(a)` reads
+/// the type of `a` and not its value (§20.6.2). A constant call evaluates
+/// with that type, and the design holds it for a function or a task a
+/// process calls.
+#[test]
+fn a_port_type_reads_the_type_of_an_argument_before_it() {
+    let ansi = "input int a, input logic [$bits(a)-1:0] b = '1";
+    let chained = "input int a, input logic [$bits(a)-1:0] b = '1, \
+                   input logic [2*$bits(b)-1:0] c = '1";
+    let inherited = "input int a, input logic [$bits(a)-1:0] b = '1, c = '1";
+    let selected = "input logic [7:0] a, input logic [$bits(a[3:0])-1:0] b = '1";
+    let escaped = "input int \\a+b , input logic [$bits(\\a+b )-1:0] b = '1";
+    let unpacked = "input int a, input byte b [$bits(a)/16]";
+    for (ports, queried, width, types) in [
+        (ansi, "b", 32, &["int", "logic [31:0]"][..]),
+        (chained, "c", 64, &["int", "logic [31:0]", "logic [63:0]"]),
+        (inherited, "c", 32, &["int", "logic [31:0]", "logic [31:0]"]),
+        (selected, "b", 4, &["logic [7:0]", "logic [3:0]"]),
+        (escaped, "b", 32, &["int", "logic [31:0]"]),
+        (unpacked, "b", 16, &["int", "byte [0:1]"]),
+    ] {
+        let array = ports == unpacked;
+        let call = if array { "f(4, z)" } else { "f(4)" };
+        // An array is no operand of a constant call here, so its port is
+        // read where the call runs alone.
+        let constant = if array {
+            String::new()
+        } else {
+            format!("localparam int Q = {call};")
+        };
+        let found = systemverilog(&format!(
+            "module top;\n  byte z [2];\n  function automatic int f({ports});\n    \
+             return $bits({queried});\n  endfunction\n  {constant}\n  \
+             task automatic t(); int x; x = {call}; $display(\"%0d\", x); endtask\n  \
+             initial t();\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{ports}: {}", found.render());
+        if !array {
+            assert_eq!(
+                parameter_value(&found, "top.Q"),
+                int_const(width),
+                "{ports}"
+            );
+        }
+        assert_eq!(argument_types(&found, "f"), types, "{ports}");
+    }
+
+    let found = systemverilog(
+        "module top;\n  task automatic t(input int a, input logic [$bits(a)-1:0] b = 0);\n    \
+         $display(\"%0d\", b);\n  endtask\n  initial t(4);\nendmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(argument_types(&found, "t"), ["int", "logic [31:0]"]);
+}
+
+/// The ports of a non-ANSI declaration read the arguments before them too,
+/// each with the type the body gives it: `input a; integer a;` declares an
+/// integer (IEEE 1800-2017 §13.3, §13.4), and `$bits(a)` between the two
+/// is 32. A completing declaration that names something else the body
+/// declares cannot be read ahead of it, and the port that needs it is
+/// reported rather than given the width of the port declaration alone.
+#[test]
+fn a_non_ansi_port_type_reads_the_completed_type_of_an_argument_before_it() {
+    let read = |ports: &str, constant: &str| {
+        systemverilog(&format!(
+            "module top;\n  localparam int N = 4;\n  function automatic int f;\n    {ports}\n    \
+             return $bits(b);\n  endfunction\n  {constant}\n  \
+             task automatic t(); int x; x = f(4, 1); $display(\"%0d\", x); endtask\n  \
+             initial t();\nendmodule\n"
+        ))
+    };
+    for (ports, width, types) in [
+        (
+            "input int a; input logic [$bits(a)-1:0] b;",
+            32,
+            ["int", "logic [31:0]"],
+        ),
+        (
+            "input int a; input [$bits(a)-1:0] b;",
+            32,
+            ["int", "logic [31:0]"],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; integer a;",
+            32,
+            ["integer", "logic [31:0]"],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [2*N-1:0] a;",
+            8,
+            ["logic [7:0]", "logic [7:0]"],
+        ),
+        (
+            "input [7:0] a; input [$bits(a)-1:0] b; reg [7:0] a;",
+            8,
+            ["logic [7:0]", "logic [7:0]"],
+        ),
+    ] {
+        let found = read(ports, "localparam int Q = f(4, 1);");
+        assert!(found.diagnostics.is_empty(), "{ports}: {}", found.render());
+        assert_eq!(
+            parameter_value(&found, "top.Q"),
+            int_const(width),
+            "{ports}"
+        );
+        assert_eq!(argument_types(&found, "f"), types, "{ports}");
+    }
+
+    // `N` is the body's here, and the module's `N` would give another width.
+    let found = read(
+        "input a; input [$bits(a)-1:0] b; localparam N = 2; reg [N-1:0] a;",
+        "",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:4:27: a port type that names an argument whose later declaration reads a name \
+             of the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet"
+                .to_owned()
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// A port type waits for the declarations of the body only where it needs
+/// one. An argument no declaration completes has its type already, and one
+/// written with a range keeps that range, as the declaration that completes
+/// it writes the same one (IEEE 1800-2017 §13.3, §13.4). A type query in an
+/// operand the expression does not evaluate is an `int` whatever its
+/// argument is (§11.3.5, §11.4.11, §20.6.2).
+#[test]
+fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
+    let read = |body: &str| {
+        let arguments = vec!["1"; body.matches("input ").count()].join(", ");
+        systemverilog(&format!(
+            "module top;\n  localparam int a = 0;\n  function automatic int f;\n    {body}\n    \
+             f = $bits(b);\n  endfunction\n  initial $display(\"%0d\", f({arguments}));\n\
+             endmodule\n"
+        ))
+    };
+    let byte = "logic [7:0]";
+    let nibble = "logic [3:0]";
+    for (body, types) in [
+        // `x` is not declared again, so `a` can be read ahead.
+        (
+            "input [7:0] x; input [7:0] a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a;",
+            &[byte, byte, byte][..],
+        ),
+        (
+            "input [7:0] x; input a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a;",
+            &[byte, byte, byte],
+        ),
+        // `x` is completed before `a` is, in either order.
+        (
+            "input x; input a; input [$bits(a)-1:0] b; integer x; reg [$bits(x)-1:0] a;",
+            &["integer", "logic [31:0]", "logic [31:0]"],
+        ),
+        (
+            "input x; input a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a; integer x;",
+            &["integer", "logic [31:0]", "logic [31:0]"],
+        ),
+        // The range is written, whatever the later declaration reads.
+        (
+            "input [7:0] a; input [$bits(a)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, byte],
+        ),
+        (
+            "input [7:0] a; input [$bits(a)-1:0] b; localparam N = 8; reg signed [N-1:0] a;",
+            &["signed logic [7:0]", byte],
+        ),
+        (
+            "input [7:0] x; input [7:0] a; input [$bits(a)-1:0] b; localparam N = 8; \
+             reg [$bits(x)-1:0] a; reg [N-1:0] x;",
+            &[byte, byte, byte],
+        ),
+        // The operand that names `a` is not evaluated.
+        (
+            "input [7:0] a; input [(1 ? 4 : $bits(a))-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+        (
+            "input a; input [(1 ? 4 : $bits(a))-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+        (
+            "input a; input [(0 ? $size(a) : 4)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+        (
+            "input a; input [(0 && $bits(a)) + 3:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+        (
+            "input a; input [(1 || $bits(a)) + 2:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+    ] {
+        let found = read(body);
+        assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+        assert_eq!(argument_types(&found, "f"), types, "{body}");
+    }
+
+    // Each of these needs the type of `a`, at the column given. The arm a
+    // condition does not select still gives the expression its width.
+    for (body, column) in [
+        (
+            "input a; input [(0 ? 4 : $bits(a))-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            36,
+        ),
+        (
+            "input a; input [($bits(a) > 1 ? 8 : 4)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            28,
+        ),
+        (
+            "input a; input [(1 && $bits(a)) + 3:0] b; localparam N = 8; reg [N-1:0] a;",
+            33,
+        ),
+        (
+            "input a; input [(1 ? 4 : a)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            30,
+        ),
+        (
+            "input x; input a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a; reg [$bits(a)-1:0] x;",
+            36,
+        ),
+    ] {
+        let found = read(body);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:4:{column}: a port type that names an argument whose later declaration \
+                 reads a name of the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not \
+                 elaborated yet"
+            )],
+            "{body}: {}",
+            found.render()
+        );
+    }
+}
+
+/// A port type that reads the *value* of an argument before it is refused,
+/// whatever the call: a range bound is a constant expression (IEEE
+/// 1800-2017 §6.9.1), and an argument is a variable of the subroutine,
+/// none of the operands §11.2.1 gives one. The diagnostic says so at the
+/// name, where the scope was said not to know it.
+#[test]
+fn a_port_type_does_not_read_the_value_of_an_argument_before_it() {
+    let variable = |position: &str| {
+        format!(
+            "top.sv:{position}: `a` is a variable: a constant expression may only read \
+             parameters, localparams, specparams, genvars and the members of enums"
+        )
+    };
+    let ansi = "function automatic int f(input int a, input logic [a-1:0] b = 0); return b; \
+                endfunction";
+    let body = "function automatic int f; input int a; input logic [a-1:0] b; return b; \
+                endfunction";
+    let selected = "function automatic int f(input logic [7:0] a, input logic [a[3:0]:0] b = 0); \
+                    return b; endfunction";
+    let task = "task automatic f(input int a, input logic [a-1:0] b = 0); $display(b); endtask";
+    let constant = |call: &str| format!("localparam int Q = {call};");
+    let running = |call: &str| {
+        format!("task automatic t(); int x; x = {call}; $display(x); endtask initial t();")
+    };
+    for (subroutine, user, position) in [
+        (ansi, constant("f(4)"), "2:54"),
+        (ansi, constant("f(4, 1)"), "2:54"),
+        (ansi, running("f(4)"), "2:54"),
+        (ansi, running("f(4, 1)"), "2:54"),
+        (body, constant("f(4, 1)"), "2:55"),
+        (body, running("f(4, 1)"), "2:55"),
+        (selected, constant("f(4)"), "2:62"),
+        (selected, running("f(4)"), "2:62"),
+        (task, "initial f(4);".to_owned(), "2:46"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  {subroutine}\n  {user}\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [variable(position)],
+            "{subroutine}, {user}: {}",
+            found.render()
+        );
+    }
+}
+
+/// Where the declaring scope also knows the name, a port type reads the
+/// same declaration the default value of the port does, in a constant call
+/// and in one that runs. Which one it is, `docs/elaboration-coverage.md`
+/// records.
+#[test]
+fn a_port_type_reads_the_name_its_default_value_reads() {
+    let found = systemverilog(
+        "module top;\n  localparam byte a = 0;\n  \
+         function automatic int f(input int a, input logic [$bits(a)-1:0] b = '1,\n                           \
+         input int c = $bits(a));\n    return $bits(b) == c;\n  endfunction\n  \
+         localparam int Q = f(4);\n  \
+         task automatic t(); int x; x = f(4); $display(\"%0d\", x); endtask\n  \
+         initial t();\nendmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(parameter_value(&found, "top.Q"), int_const(1));
+    // Where the call runs, the default is lowered in the scope of the
+    // subroutine, so it names the argument, and so does the port type.
+    assert_eq!(argument_types(&found, "f"), ["int", "logic [31:0]", "int"]);
+}
+
+/// The value a parameter holds.
+fn parameter_value(found: &Elaborated, path: &str) -> Const {
+    match &found.design.object(object(found, path)).kind {
+        ObjKind::Param {
+            value: Some(value), ..
+        } => value.clone(),
+        other => panic!("{path} is {other:?}"),
+    }
+}
+
+/// The type of each argument of a subroutine, in order.
+fn argument_types(found: &Elaborated, name: &str) -> Vec<String> {
+    let design = &found.design;
+    let (subroutine, _) = subroutine(found, name);
+    subroutine
+        .arguments
+        .iter()
+        .map(|argument| design.r#type(design.object(argument.object).ty).to_string())
+        .collect()
 }
 
 /// A call that leaves an argument out reads a name of its default that
