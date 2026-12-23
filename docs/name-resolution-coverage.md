@@ -940,6 +940,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Returned class objects expose `get_randstate`, `set_randstate`, `randomize`, `rand_mode` and `constraint_mode`.
 - A class object exposes `srandom` as well, which is built into every object and takes the seed it is given (§18.13.3).
 - Random properties and named constraints expose their respective mode methods (§18.8, §18.9).
+- In a method of a class that is not static, the methods built into every object are read after `this`, after `super` and by name, on the object of the class, as the rules of §8 below say.
 - A predicate can refer to a package or class through `::` even when the iterator has the same name.
 - A string method that takes no argument is recognized with or without parentheses, and one that takes an argument only when it is called (§6.16).
 - An enum written as a return type declares its literals in the scope enclosing the function (§6.19).
@@ -1198,6 +1199,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Both references refuse a call a statement precedes in such a method, and both accept the call first in one, as Icarus Verilog 13.0 accepts a call under a condition in it, so the resolver follows the standard there.
 - A qualified instance member needs an implicit object of the declaring class or a derived class.
 - A nested class supplies its own object (§8.23).
+- The methods built into every object, `randomize()`, `srandom()` (§18.13.3), `get_randstate()`, `set_randstate()`, `rand_mode()` (§18.8) and `constraint_mode()` (§18.9), are read in a method of a class that is not static as they are on a handle: after `this` (§8.11), in parentheses or not, after `super` and by name, where they are methods of the object of the class, in a derived class, in a nested class, in a method declared outside the class and with an inline constraint (§18.7).
+- A method the class or its base declares under the name is the one that is read, after `this`, after `super` and by name;
+- after `::` the name is reported as one the class does not declare, and a name no method of a class encloses is reported as declared nowhere.
 - A specialized qualifier must agree with the receiver’s value and type parameters (§8.25).
 - The return type before the name of a method declared outside its parameterized class is exempt too, as in `function C::T C::f()` and `function C::D C::g()`.
 - An interface class shall be declared before it is implemented or extended, and neither a class nor an interface class takes a forward typedef of one: the name in the clause is reported, wherever the clause is written (§8.26.4).
@@ -1219,6 +1223,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A name is read in the class it is written in, a class nested in that one included, and in the body of a method of it declared outside the class.
 - A `localparam` of a class is a parameter, not a `local` member, so `C::L` is read anywhere.
 - A static method has no object of its class (§8.10), so a property or a method of the class that is not static is reported at the name when a static method reads or calls it by name, after `::`, after `this` or `super`, in a block of its body and in a method declared outside the class;
+- the methods built into every object are methods of an object, so a static method reports them too, by name and after `this` or `super`;
 - a static member, a local, an argument, a member of a handle and a constructor after `::` are not.
 - A name is reported once, by the first rule it breaks: a nested class without an object of its outer class (§8.23), then a static method without an object (§8.10), then access.
 - A class handle of an instance of an element with a type parameter is the specialization that the instance gives its declared type (§8.25): its members and its methods are read there through a hierarchical name, a named argument of a method called on it names its formal, a member that is `local` is reported as read outside the class (§8.18), and a `new` assigning the handle, or a value whose type the type parameter gives, through the instance constructs the class that instance gives and calls its constructor under the same rule (§8.7, §8.18).
@@ -1236,6 +1241,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - The types of the arguments and of the return value of a declaration outside the class are not compared with the prototype's, which needs the type system.
 - Neither reference reads a method declared outside its class named through `$unit`, so that form has no agreeing reference and the standard decides.
+- A method built into every object is read after `this`, after `super` and by name in a method of a class that is not static, and nowhere else: not after the name of the class, `C::randomize()` written in a method of `C`, which Verilator 5.054 accepts and Icarus Verilog 13.0 refuses at syntax, and not by name in a property initializer of a class, `int y = randomize();`, which Verilator 5.054 accepts and Icarus Verilog 13.0 refuses;
+- whether the standard reads either is not checked, as it is not at hand.
 - Verilator 5.054 faults on `extends C#(D)::Inner` (`Extended class is unresolved`), so that form has no differential probe and the standard decides.
 - A member read through a value whose declared type is a type parameter of the enclosing generic class, and a `new` constructing the class such a parameter gives, are read in each specialization of the class the design uses;
 - what is still read in the default specialization: the own type parameters of a generic class nested in a generic one when no specialization of the nested one is used, and a read in nested generic classes, which is read from the innermost that has a used specialization.
@@ -1275,7 +1282,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `class_context`
 - `resolve_base`
 - `scope_member`
+- `scope_declared`
 - `implicit_new`
+- `object_method`
+- `own_object_method`
+- `called_object_method`
 - `super_new_call`
 - `super_new_calls_in`
 - `late_super_new_calls`
@@ -1285,6 +1296,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `member_after_type`
 - `is_constructor`
 - `static_method`
+- `method_of_class`
 - `check_static_method_member`
 - `check_member_access`
 - `check_new`
@@ -1490,6 +1502,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_interface_class_is_declared_before_it_is_implemented_or_extended`
 - `tests/name_resolution.rs::a_typedef_of_an_array_of_a_class_is_no_scope`
 - `tests/name_resolution.rs::a_typedef_of_an_array_is_no_scope_whatever_its_elements_and_its_qualifier`
+- `tests/name_resolution.rs::builtin_object_methods_resolve_in_a_method_of_the_class`
+- `tests/name_resolution.rs::a_static_method_does_not_call_a_builtin_object_method_without_an_object`
+- `tests/name_resolution.rs::a_builtin_object_method_is_not_read_without_an_object`
+- `tests/name_resolution.rs::a_method_declared_under_the_name_of_a_builtin_object_method_resolves_to_it`
 
 ### §17.2, §17.3
 
@@ -1975,8 +1991,10 @@ These probes used Icarus Verilog 13.0 (`-g2012 -s top`) and Verilator 5.054
 §6.16) or into an enum value (§6.19.5) is a member of neither a class nor
 an aggregate, and a string has no `strlen` or `puts` method.
 `iapyx/tests/name_resolution_differential.rs` runs one program of each
-refused probe among `REJECTED`, with both references, and the accepted ones
-in `builtin_methods_a_receiver_does_have_match_the_references`.
+refused probe among `REJECTED`, with both references, the accepted ones
+in `builtin_methods_a_receiver_does_have_match_the_references`, and the
+calls a class makes on its own object in
+`builtin_methods_a_class_calls_on_its_own_object_match_the_references`.
 
 | Probe | Verilator 5.054 | Icarus 13.0 | Resolver |
 |---|---|---|---|
@@ -1986,6 +2004,16 @@ in `builtin_methods_a_receiver_does_have_match_the_references`.
 | `color_t c;`, `color_t` an enum, `c.len()` | Reject, `Unknown built-in enum method 'len'` | Reject, `Unknown enumeration method c.len.len().` | Reject at `len` |
 | `string s; s.strlen()` and `s.puts("x")` | Reject, `Unknown built-in string method 'strlen'`, and the same for `puts` | Reject, `Method strlen is not a string method.` for the first, and `Enable of unknown task` for `s.puts` | Reject at the method |
 | `C c = new; c.srandom(1)` | Accept | Reject, `Can't find task srandom in class C` | Accept: every class has `srandom()` (§18.13.3), which Icarus Verilog 13.0 does not read |
+| `class C; rand int x; string s; function void f();` calling `randomize()`, `srandom(1)`, `get_randstate()`, `set_randstate(s)` and `rand_mode(0)` after `this` | Accept | Reject, `Can't find task randomize in class C` | Accept: the methods are built into the object of the class, which Icarus Verilog 13.0 does not read |
+| The same five calls by name in the method | Accept | Reject, `Enable of unknown task ``randomize''` | Accept, as `this.randomize()` is |
+| The same five calls after `super` in a class derived from `B` | Accept | Reject, `Can't find task randomize in class B` | Accept |
+| `this.constraint_mode(0)`, `constraint_mode(0)` and `super.constraint_mode(0)`, the class declaring a constraint | Accept | Reject, `sorry: Constraint declarations not supported` | Accept |
+| `this.randomize() with { x > 3; }` and `randomize() with { x > 3; }` | Accept | Reject, `syntax error` | Accept |
+| The calls after `this` and by name in a nested class, in a method declared outside its class, and after `(this)` | Accept | Reject, `Invalid class item` for the nested class and `syntax error` for the others | Accept |
+| In a static method, `randomize()` by name and `this.srandom(1)` | Reject, `Cannot call non-static member function 'randomize' without object` | Reject, `Enable of unknown task ``randomize''` and `Can't find task srandom in class C` | Reject: a static method has no object (§8.10) |
+| `this.bogus()` | Reject, `Can't find definition of task/function: 'bogus'` | Reject, `Can't find task bogus in class C` | Reject at `bogus` |
+| `C::srandom(1)` outside the class | Reject, `Calling implicit class method 'srandom' without being under class` | Reject, `syntax error` | Reject at `srandom` |
+| `srandom(1)` and `rand_mode(0)` outside a class | Reject, `Calling implicit class method 'srandom' without being under class`, and the same for `rand_mode` | Reject, `Enable of unknown task ``srandom''`, and the same for `rand_mode` | Reject at each name |
 | `class D #(type T = A) extends T`, `d.compare(a)` | Accept | Syntax error: it reads no parameterized class | Accept: lookup does not follow the base (§8.25), so the members of the object are not all known |
 | `module top #(parameter type T = C); class D extends T; endclass`, `d.len()`, `C` declaring `len` | Accept | Accept | Reject at `extends T`, by the gap above; the call adds no diagnostic |
 | `C v; type(v) x;`, `x.strlen()` and `x.puts("x")`, `C` declaring both, and the same through `typedef type(v) T` and `localparam type T = type(v)` | Accept | Syntax error at `type(v)` | Accept: the type `type(v)` writes is not computed (§6.23) |
