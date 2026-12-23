@@ -512,6 +512,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_downward_name_from_a_class_declared_in_a_generate_block_reaches_the_block`
 - `tests/name_resolution.rs::a_downward_name_through_an_instance_beside_a_class_follows_the_port_of_each_instance`
 - `tests/name_resolution.rs::an_index_written_in_a_class_body_is_read_in_the_instance_that_reads_the_name`
+- `tests/name_resolution.rs::an_upward_index_written_in_a_class_body_is_read_in_the_instance_that_reads_the_name`
 - `tests/name_resolution.rs::a_loop_generate_block_indexed_in_a_class_body_is_read_in_the_instance_that_reads_the_name`
 - `tests/name_resolution.rs::a_member_an_instance_beside_a_class_does_not_declare_is_reported_at_the_member`
 - `tests/name_resolution.rs::a_downward_name_is_read_from_each_scope_of_a_class_body`

@@ -2330,6 +2330,32 @@ fn an_index_written_in_a_class_body_is_read_in_the_instance_that_reads_the_name(
 }
 
 #[test]
+fn an_upward_index_written_in_a_class_body_is_read_in_the_instance_that_reads_the_name() {
+    // `foo` is declared in neither `mid` nor its class: each instance of `mid`
+    // finds the array of its parent (§23.8). `N` is 4 in `top.b.m` alone,
+    // where `foo` has five elements; in `top.a.m` it has two.
+    let design = resolve(concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module mid #(int N = 1); class C; function int f(); return foo[N].y; endfunction endclass endmodule\n",
+        "module p1; leaf foo[2](); mid #(1) m(); endmodule\n",
+        "module p2; leaf foo[5](); mid #(4) m(); endmodule\n",
+        "module top; p1 a(); p2 b(); endmodule\n",
+    ));
+    clean(&design);
+    let sites = &reference(&design, "foo[N].y").sites;
+    assert_eq!(sites.len(), 2, "{sites:?}");
+    for reader in ["top.a.m", "top.b.m"] {
+        assert!(
+            sites
+                .iter()
+                .any(|site| site.instance == instance_at(&design, reader)
+                    && site.target == Some(y_of_leaf(&design))),
+            "{reader}: {sites:?}"
+        );
+    }
+}
+
+#[test]
 fn a_loop_generate_block_indexed_in_a_class_body_is_read_in_the_instance_that_reads_the_name() {
     let design = resolve(concat!(
         "module mid #(int N = 1, int S = 2); genvar i;\n",

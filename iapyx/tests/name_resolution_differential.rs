@@ -1233,6 +1233,16 @@ const ACCEPTED: &[(&str, &str)] = &[
         ),
     ),
     (
+        "an_upward_instance_array_index_written_in_a_class_body_selects_an_element_in_each_instance",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid #(int N = 1); class C; function int f(); return foo[N].y; endfunction endclass endmodule\n",
+            "module p1; leaf foo[2](); mid #(1) m(); endmodule\n",
+            "module p2; leaf foo[5](); mid #(4) m(); endmodule\n",
+            "module top; p1 a(); p2 b(); endmodule\n",
+        ),
+    ),
+    (
         "a_loop_generate_block_index_written_in_a_class_body_selects_an_iteration_in_each_instance",
         concat!(
             "module mid #(int N = 1, int S = 2); genvar i;\n",
