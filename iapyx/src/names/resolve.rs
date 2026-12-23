@@ -6821,7 +6821,11 @@ impl Builder {
     /// reads the types of its scope, so the declaration of a typedef the
     /// clause names is read here when the pass has not reached it; what
     /// that reading would record, its references and its diagnostics, is
-    /// left to the pass.
+    /// left to the pass. A struct, a union or an enum the declaration gives
+    /// a type parameter in place declares its members in the first reading
+    /// of it (§7.2, §6.19), this one: the pass takes the members as they
+    /// are declared and reports nothing of the declarations, so what
+    /// declaring them reports stays reported here.
     fn typedef_reference(&mut self, symbol: SymbolId) -> Option<TypeRef> {
         if let Some(reference) = self.named_types.get(&symbol) {
             return Some(reference.clone());
@@ -6834,10 +6838,13 @@ impl Builder {
         let typed = self.typed.len();
         let references = self.references.len();
         let reported = self.diagnostics.len();
+        let declared = self.inline_reported.len();
         self.resolve_declared_type(scope, pending);
         self.typed.truncate(typed);
         self.references.truncate(references);
         self.diagnostics.truncate(reported);
+        self.diagnostics
+            .extend_from_slice(&self.inline_reported[declared..]);
         self.named_types.get(&symbol).cloned()
     }
 
@@ -9563,7 +9570,9 @@ impl Builder {
     /// parameter the element does not declare is an error, positional and
     /// named port connections are not mixed in one instantiation, `.*`
     /// binds each port the instantiation does not name to the same name in
-    /// the instantiating scope, and an ordered connection reaches the port
+    /// the instantiating scope and is written at most once in the
+    /// connections of an instance (§23.3.2.4; Annex A, footnote 29), the
+    /// first binding the ports, and an ordered connection reaches the port
     /// at its position in the header (§23.3.2.1), while one past the last
     /// position is an error. What is connected to an interface port is
     /// checked, by name and by position; the compatibility of the other
@@ -9620,6 +9629,20 @@ impl Builder {
                     if let Some(port) = interface_port {
                         self.check_interface_connection(scope, file, &instance, port, connection);
                     }
+                    continue;
+                }
+                // "The .* token shall appear at most once in a list of port
+                // connections" (Annex A, footnote 29; §23.3.2.4): each one
+                // after the first is reported where it is written, and the
+                // first binds the ports.
+                if matched.repeated_wildcard {
+                    self.error(
+                        file,
+                        connection.text_range(),
+                        format!(
+                            "`.*` shall appear at most once in the port connections of an instance of `{type_name}`"
+                        ),
+                    );
                     continue;
                 }
                 let Some(name) = connection.child_node(NAME) else {
