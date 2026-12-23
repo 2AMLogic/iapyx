@@ -17315,7 +17315,7 @@ fn a_select_in_a_port_of_the_header_reads_the_parameters_of_each_instance() {
         );
     }
     // An index a parameter of one instance puts beyond the range is
-    // reported in that instance alone, at the index.
+    // reported in that instance alone, at the select.
     let found = plain(concat!(
         "module leaf #(parameter I = 1)(bus[I]);\n",
         "  input [3:0] bus;\n",
@@ -17329,7 +17329,10 @@ fn a_select_in_a_port_of_the_header_reads_the_parameters_of_each_instance() {
     let errors = problems(&found, Severity::Error);
     assert_eq!(
         errors,
-        ["top.v:1:36: index 7 of the port reference `bus` is out of range: 3 to 0".to_owned()],
+        [
+            "top.v:1:35: the port `bus[7]` of the header is out of range: `bus` is declared `3:0`"
+                .to_owned()
+        ],
         "{errors:#?}"
     );
     assert_eq!(selects(&found, "top.u"), [Some("bus[1]".to_owned())]);
@@ -17501,31 +17504,31 @@ fn a_select_in_a_port_of_the_header_is_checked_against_the_range_of_its_object()
     for (module, message) in [
         (
             "module leaf(u[0:1]); input [3:0] u; endmodule",
-            "the part select `u[0:1]` of the header is reversed: `u` is declared `3:0`",
+            "the port `u[0:1]` of the header is reversed: `u` is declared `3:0` (IEEE 1800 §11.5.1)",
         ),
         (
             "module leaf(u[3:2]); input [0:3] u; endmodule",
-            "the part select `u[3:2]` of the header is reversed: `u` is declared `0:3`",
+            "the port `u[3:2]` of the header is reversed: `u` is declared `0:3` (IEEE 1800 §11.5.1)",
         ),
         (
             "module leaf(a[7]); input [3:0] a; endmodule",
-            "index 7 of the port reference `a` is out of range: 3 to 0",
+            "the port `a[7]` of the header is out of range: `a` is declared `3:0`",
         ),
         (
             "module leaf(.SEL(a[-1])); input [3:0] a; endmodule",
-            "index -1 of the port reference `a` is out of range: 3 to 0",
+            "the port `a[-1]` of the header is out of range: `a` is declared `3:0`",
         ),
         (
             "module leaf(a[5:0]); input [3:0] a; endmodule",
-            "the part select `a[5:0]` of the header is out of range: 3 to 0",
+            "the port `a[5:0]` of the header is out of range: `a` is declared `3:0`",
         ),
         (
             "module leaf(a[0:4]); input [3:0] a; endmodule",
-            "the part select `a[0:4]` of the header is out of range: 3 to 0",
+            "the port `a[0:4]` of the header is out of range: `a` is declared `3:0`",
         ),
         (
             "module leaf(y[32]); output y; integer y; endmodule",
-            "index 32 of the port reference `y` is out of range: 31 to 0",
+            "the port `y[32]` of the header is out of range: `y` is declared `31:0`",
         ),
         (
             "module leaf(s[0]); input s; endmodule",
@@ -17588,7 +17591,7 @@ fn a_select_in_a_port_of_the_header_is_checked_against_the_range_of_its_object()
     assert_eq!(
         errors,
         [
-            "top.v:1:15: index 7 of the port reference `a` is out of range: 3 to 0".to_owned(),
+            "top.v:1:14: the port `a[7]` of the header is out of range: `a` is declared `3:0`".to_owned(),
             "top.v:1:23: a second select in the port of the header for `m`: a port reference takes one".to_owned(),
         ],
         "{errors:#?}"
@@ -17970,7 +17973,10 @@ fn a_concatenation_in_a_port_of_the_header_reads_the_parameters_of_each_instance
     let errors = problems(&found, Severity::Error);
     assert_eq!(
         errors,
-        ["top.v:1:39: index 7 of the port reference `a` is out of range: 1 to 0".to_owned()],
+        [
+            "top.v:1:38: the port `a[7]` of the header is out of range: `a` is declared `1:0`"
+                .to_owned()
+        ],
         "{errors:#?}"
     );
     assert_eq!(selects(&found, "top.u"), [Some("{a[1], b}".to_owned())]);
@@ -18024,7 +18030,7 @@ fn a_concatenation_in_a_port_of_the_header_is_checked_against_the_declarations_o
         ),
         (
             "module leaf(.CX({b[5], c})); input [1:0] b; input c; endmodule",
-            "index 5 of the port reference `b` is out of range: 1 to 0".to_owned(),
+            "the port `b[5]` of the header is out of range: `b` is declared `1:0`".to_owned(),
         ),
         (
             "module leaf({b, m[1]}); input b; input [1:0] m [0:1]; endmodule",
@@ -18078,7 +18084,7 @@ fn a_concatenation_in_a_port_of_the_header_is_checked_against_the_declarations_o
         errors,
         [
             "top.v:1:21: a port reference must be a simple name with an optional bit or part select".to_owned(),
-            "top.v:1:35: index 9 of the port reference `d` is out of range: 1 to 0".to_owned(),
+            "top.v:1:34: the port `d[9]` of the header is out of range: `d` is declared `1:0`".to_owned(),
         ],
         "{errors:#?}"
     );
