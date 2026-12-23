@@ -1173,7 +1173,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A typedef of an array of a class type names no class either (§6.18, §7.4): a fixed-size array, a queue, a dynamic array or an associative array of class handles, declared by the typedef the clause names or by a typedef on the way from it to the class, is reported at the `extends` or the `implements` clause, by the simple name of the typedef and through a class, a package or a specialization, and the clause gives the class no base (§8.13, §8.26.2, A.1.2).
 - A base named by a type parameter of the header of the class that writes the clause, `class D #(type T = Via) extends T;`, is read in each specialization of the class the design uses (§8.25, §8.13): one that gives the parameter a type that is no class is reported at the name of the parameter in the clause, an array of class handles, fixed-size, a queue, a dynamic array or an associative array (§6.18, §7.4), a built-in type and a typedef of one included;
 - the type is read where the class is used, as the default of the parameter or the assignment at a use, through a generic class that forwards its own parameter, by the clause of a derived class, through a package, as a type argument and in each instance of a module, and what two uses give is each said once;
-- a use that gives a class is not reported, and a class no specialization of which is used is not read; the clause gives the class no base there, so a member of the class of an element is not read.
+- If a used specialization gives `T` an interface class, even through a typedef, a package or a forwarded parameter, a class or virtual class that declares `extends T` is reported at `T` (§8.26.2).
+- A use that gives an ordinary class is accepted, and a class with no used specialization is not read.
 - Outside the class and the declarations of its methods outside it, the unadorned name of a parameterized class is not a prefix of `::`: `C#()::p` and `C#(3)::p` are (§8.25.1).
 - That holds wherever the name is written outside the class, by a first name, after a package, after `$unit` or after the class that declares it as a nested class, `Outer::Inner::q`;
 - a typedef of the class names its default specialization.
@@ -1242,7 +1243,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A base named by a class header type parameter (`extends T`) resolves to the parameter.
 - Member lookup and cycle detection do not follow that base through individual specializations.
 - A typedef of a type parameter (`extends B` for `typedef T B`) is still reported as no class.
-- An interface class given to a header type parameter that is the base is not reported, where a class may not extend one (§8.26.2); Verilator 5.054 refuses it, `Attempting to extend from interface class`.
 - A parameter assignment written on a typedef base, `extends B#(D)`, is not read, as one written on a typedef in a declaration is not.
 - A cycle of base classes is reached only where the base is bound: a class of the compilation unit cannot extend a class declared after it, which is reported as used before its declaration, and a forward declaration `typedef class B;` that `class B` follows is reported as a declaration made twice, so a cycle written through a forward reference is not reached as one.
 - A method or a parameter and a type inherited from two interface classes an interface class extends, or a class implements, is not compared with the others (§8.26.6), and an interface class is not reported when it is implemented or extended before it is declared (§8.26.4).
@@ -1385,6 +1385,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_interface_class_checks_every_extends_target_for_cycles`
 - `tests/name_resolution.rs::a_base_named_by_a_class_header_type_parameter_depends_on_the_specialization`
 - `tests/name_resolution.rs::a_base_named_by_a_class_header_type_parameter_is_reported_where_given_no_class`
+- `tests/name_resolution.rs::a_header_type_parameter_given_an_interface_class_cannot_be_extended`
 - `tests/name_resolution.rs::a_base_named_by_a_class_header_type_parameter_is_read_where_the_specialization_is_used`
 - `tests/name_resolution.rs::a_value_parameter_in_the_class_header_cannot_name_a_base_class`
 - `tests/name_resolution.rs::a_diamond_of_specialized_interface_bases_is_legal`
@@ -3959,5 +3960,11 @@ holds the resolver and both references to these verdicts.
   `a_typedef_of_an_array_of_a_class_before_the_scope_operator_follows_the_standard`;
   a type that is no class given to a header type parameter that is the base
   is checked against Verilator alone, Icarus Verilog 13.0 stopping at syntax
-  on each row, `a_base_that_is_a_header_type_parameter_given_no_class_matches_the_references`;
-  the other rules rest on the standard and on the probes.
+  on each row, `a_base_that_is_a_header_type_parameter_given_no_class_matches_the_references`.
+  For an interface class given to the parameter,
+  `a_header_type_parameter_given_an_interface_class_matches_the_references`
+  checks Verilator 5.054's diagnostic at `extends T` and its acceptance of
+  the ordinary-class controls. For a package-qualified default, Verilator
+  reports a lookup error for both bases. Icarus Verilog 13.0 stops at
+  syntax for every pair.
+  The other rules rest on the standard and on the probes.
