@@ -95,7 +95,7 @@ impl<'s> Parser<'s> {
             self.class_type_list();
         }
         self.expect(SEMI);
-        while !self.at_any(&[KW_endclass, EOF]) {
+        while !self.at_any(&[KW_endclass, EOF]) && !self.at_description_outside(CLASS_DECL) {
             let before = self.raw();
             self.begin_item();
             let item = self.start(CLASS_ITEM);

@@ -2141,6 +2141,172 @@ fn a_statement_list_without_its_closer_ends_at_the_next_description() {
     }
 }
 
+/// The names of the modules at the root of the tree, in source order, that
+/// close with their own `endmodule`.
+fn whole_modules(parse: &iapyx_syntax::Parse) -> Vec<String> {
+    parse
+        .syntax()
+        .children()
+        .filter_map(ast::ModuleDecl::cast)
+        .filter(|module| closes_with(module.syntax(), KW_endmodule))
+        .filter_map(|module| module.name().map(str::to_string))
+        .collect()
+}
+
+/// The text of each node at the root of the tree.
+fn root_texts(parse: &iapyx_syntax::Parse) -> Vec<String> {
+    let root = parse.syntax();
+    root.children()
+        .map(|node| node.text().to_string())
+        .collect()
+}
+
+#[test]
+fn an_item_body_without_a_closer_ends_at_the_next_description() {
+    // Each row is a body of items: what opens it and what closes it. The
+    // function in it lacks its `endfunction`, so it reads the closer of
+    // the body as a statement, and the body ends at the next description
+    // too (§A.1.2, §A.1.4, §A.1.9, §A.1.11 of IEEE 1800).
+    for (open, close) in [
+        ("class c;", "endclass"),
+        ("package p;", "endpackage"),
+        ("interface i;", "endinterface"),
+        ("program p;", "endprogram"),
+    ] {
+        let source = |closer: &str, following: usize| {
+            let mut source = format!(
+                "{open}\n  function int f(input int n);\n    f = n;\n  {closer}\n{close}\n"
+            );
+            for index in 1..=following {
+                source.push_str(&format!(
+                    "module m{index};\n  int y;\n  initial y = 1;\nendmodule\n"
+                ));
+            }
+            source
+        };
+        let names = |following: usize| -> Vec<String> {
+            (1..=following).map(|index| format!("m{index}")).collect()
+        };
+        let [one, ten] = [1, 10].map(|following| {
+            // The closer is all the source lacks.
+            let whole = iapyx_syntax::parse_systemverilog(&source("endfunction", following));
+            assert!(whole.is_ok(), "{}", whole.render("t.sv"));
+            assert_eq!(whole_modules(&whole), names(following), "{open}");
+
+            let source = source("", following);
+            let parse = iapyx_syntax::parse_systemverilog(&source);
+            assert_eq!(parse.syntax().text(), source);
+            assert_eq!(
+                whole_modules(&parse),
+                names(following),
+                "{open}\n{}",
+                parse.render("t.sv")
+            );
+            parse.render("t.sv")
+        });
+        assert_eq!(
+            one,
+            format!("t.sv:5:1: error: expected a statement, found `{close}`\n")
+        );
+        assert_eq!(one, ten, "{open}");
+    }
+}
+
+#[test]
+fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
+    // A body that lacks its closer ends at a description that is no item
+    // of it, which keeps the attributes before it: one diagnostic, at the
+    // description.
+    const MODULE: &str = "(* keep *) module x; endmodule";
+    const MACROMODULE: &str = "macromodule x; endmodule";
+    const PRIMITIVE: &str =
+        "primitive x(q, a); output q; input a; table 0 : 0; 1 : 1; endtable endprimitive";
+    const CONFIG: &str = "config x; design a; endconfig";
+    const PACKAGE: &str = "package x; int y; endpackage";
+    const INTERFACE: &str = "interface x; int y; endinterface";
+    const PROGRAM: &str = "program automatic x; int y; endprogram";
+    let nested_nowhere = [MODULE, MACROMODULE, PRIMITIVE, CONFIG, PACKAGE];
+    let every = [&nested_nowhere[..], &[INTERFACE, PROGRAM]].concat();
+    for (open, close, outside) in [
+        ("class c;", "endclass", &every[..]),
+        ("package p;", "endpackage", &every[..]),
+        ("program p;", "endprogram", &every[..]),
+        // An interface holds interfaces and programs (§A.1.6).
+        ("interface i;", "endinterface", &nested_nowhere[..]),
+    ] {
+        for description in outside {
+            let source = format!("{open} int z;\n{description}\n");
+            let parse = iapyx_syntax::parse_systemverilog(&source);
+            let keyword = description
+                .trim_start_matches("(* keep *) ")
+                .split(' ')
+                .next()
+                .unwrap();
+            let found = if description.starts_with("(*") {
+                "("
+            } else {
+                keyword
+            };
+            assert_eq!(
+                parse.render("t.sv"),
+                format!("t.sv:2:1: error: expected `{close}`, found `{found}`\n"),
+                "{source}"
+            );
+            assert_eq!(
+                root_texts(&parse),
+                [&format!("{open} int z;")[..], description]
+            );
+            assert_eq!(parse.syntax().text(), source);
+        }
+    }
+
+    // What a body may hold does not end it.
+    for source in [
+        "class c; interface class ic; endclass int z; endclass",
+        "class c; (* keep *) interface class ic; endclass int z; endclass",
+        "package p; interface class ic; endclass int z; endpackage",
+        "program p; interface class ic; endclass int z; endprogram",
+        "interface i; interface class ic; endclass int z; endinterface",
+        "interface i; program p; endprogram int z; endinterface",
+        "interface i; program automatic p; endprogram int z; endinterface",
+    ] {
+        let parse = iapyx_syntax::parse_systemverilog(source);
+        assert!(parse.is_ok(), "{}", parse.render("t.sv"));
+        assert_eq!(root_texts(&parse), [source]);
+    }
+
+    // Nor does a keyword that names no description: it is reported, and
+    // the items after it are read.
+    let parse = iapyx_syntax::parse_systemverilog("class c; module int z; endclass");
+    assert_eq!(
+        parse.render("t.sv"),
+        "t.sv:1:10: error: expected a module item, found `module`\n"
+    );
+    assert_eq!(root_texts(&parse).len(), 1);
+
+    // An attribute instance that lacks its `*)` does not reach into the
+    // next one, whose description ends the body.
+    let source = "class c; (* a ; (* keep *) module x; endmodule";
+    let parse = iapyx_syntax::parse_systemverilog(source);
+    assert_eq!(
+        root_texts(&parse),
+        ["class c; (* a ;", "(* keep *) module x; endmodule"],
+        "{}",
+        parse.render("t.sv")
+    );
+
+    // An anonymous program is an item of a package (§A.1.11). It is not
+    // read yet, and the package goes on after it.
+    let parse = iapyx_syntax::parse_systemverilog(
+        "package p; program; class c; endclass endprogram int z; endpackage",
+    );
+    assert_eq!(
+        parse.render("t.sv"),
+        "t.sv:1:19: error: expected a module name\n"
+    );
+    assert_eq!(root_texts(&parse).len(), 1);
+}
+
 #[test]
 fn a_stuck_item_is_reported_once_with_or_without_white_space_before_it() {
     // Each pair differs only in the white space before the offending

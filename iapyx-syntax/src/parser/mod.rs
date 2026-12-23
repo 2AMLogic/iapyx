@@ -833,19 +833,26 @@ impl<'s> Parser<'s> {
 
     /// The index of the first token after any attribute instances that
     /// open at the current token; the `EOF` sentinel when one is
-    /// unterminated.
+    /// unterminated. An attribute instance holds no other (§5.12 of
+    /// IEEE 1800), so the scan for its `*)` ends at the next `(*` too, and
+    /// a file of unterminated ones is not scanned to its end at each.
     fn index_after_attributes(&self) -> usize {
         // The last token is the `EOF` sentinel; no scan may step past it.
         let last = self.tokens.len() - 1;
+        let opens = |index: usize| {
+            self.tokens[index].kind == LPAREN
+                && self.tokens.get(index + 1).is_some_and(|t| t.kind == STAR)
+        };
         let mut index = self.raw();
         loop {
-            if self.tokens[index].kind == LPAREN
-                && self.tokens.get(index + 1).is_some_and(|t| t.kind == STAR)
-            {
+            if opens(index) {
                 index += 2;
                 while index < last
                     && !(self.tokens[index].kind == STAR && self.tokens[index + 1].kind == RPAREN)
                 {
+                    if opens(index) {
+                        return last;
+                    }
                     index += 1;
                 }
                 if index >= last {
@@ -899,7 +906,7 @@ impl<'s> Parser<'s> {
         if self.is_sv() {
             self.opt_timeunit_decls();
         }
-        while !self.at_any(&[end, EOF]) {
+        while !self.at_any(&[end, EOF]) && !self.at_description_outside(kind) {
             self.body_item();
         }
         self.expect(end);
@@ -912,10 +919,42 @@ impl<'s> Parser<'s> {
 
     /// Whether a new description starts at the current token.
     fn at_end_of_description(&self) -> bool {
-        matches!(
-            self.kind(),
-            KW_module | KW_macromodule | KW_primitive | KW_config
-        ) || (self.is_sv() && matches!(self.kind(), KW_interface | KW_package | KW_program))
+        self.opens_description(self.kind())
+    }
+
+    /// Whether a keyword opens a description.
+    fn opens_description(&self, kind: SyntaxKind) -> bool {
+        matches!(kind, KW_module | KW_macromodule | KW_primitive | KW_config)
+            || (self.is_sv() && matches!(kind, KW_interface | KW_package | KW_program))
+    }
+
+    /// Whether the items of a `body` that lacks its closer end here: at a
+    /// description, after any attribute instances, that IEEE 1800 does not
+    /// nest in the body. The body is a class, a package, a program or an
+    /// interface, named by its node; the grammar nests a module in a
+    /// module, whose items do not end here.
+    ///
+    /// The keyword opens a description when a name follows it, after an
+    /// optional lifetime. `interface class` (§A.1.2) and the anonymous
+    /// `program ;` of a package (§A.1.11) are items, and a keyword that
+    /// stands alone is left to the recovery of the item.
+    fn at_description_outside(&self, body: SyntaxKind) -> bool {
+        let start = self.index_after_attributes();
+        let keyword = self.tokens[start].kind;
+        let nests = match body {
+            CLASS_DECL | PACKAGE_DECL | PROGRAM_DECL => false,
+            // §A.1.6 `non_port_interface_item`.
+            INTERFACE_DECL => matches!(keyword, KW_interface | KW_program),
+            _ => true,
+        };
+        if nests || !self.opens_description(keyword) {
+            return false;
+        }
+        self.tokens[start + 1..]
+            .iter()
+            .map(|token| token.kind)
+            .find(|kind| !kind.is_trivia() && !kind.is_lifetime())
+            .is_some_and(|kind| matches!(kind, IDENT | ESCAPED_IDENT))
     }
 
     /// A name: a simple or an escaped identifier.

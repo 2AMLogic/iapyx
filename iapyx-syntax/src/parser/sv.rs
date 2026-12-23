@@ -204,7 +204,7 @@ impl<'s> Parser<'s> {
         self.name();
         self.expect(SEMI);
         self.opt_timeunit_decls();
-        while !self.at_any(&[KW_endpackage, EOF]) {
+        while !self.at_any(&[KW_endpackage, EOF]) && !self.at_description_outside(PACKAGE_DECL) {
             self.body_item();
         }
         self.expect(KW_endpackage);
