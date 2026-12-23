@@ -16864,6 +16864,112 @@ fn expression_text_reparses_to_the_same_expression() {
     assert!(again.diagnostics.is_empty(), "{}", again.render());
 }
 
+/// A delay of one value prints as the grammar reads it (IEEE 1364-2005
+/// A.2.2.3 `delay_value`; IEEE 1800-2017 A.2.2.3, which adds the time
+/// literal): a name, a number and a `min:typ:max` as before, and any other
+/// expression in the parentheses a `delay_control` gives it. Before, the
+/// tree printed `#r + b r = 1;` for `#(r + b) r = 1;`, which both
+/// references refuse (`elaboration_differential.rs`).
+#[test]
+fn a_delay_that_is_an_expression_is_written_in_parentheses() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg r, b;\n",
+        "  reg [3:0] a;\n",
+        "  reg [7:0] m [1:0];\n",
+        "  integer t;\n",
+        "  parameter [7:0] P = 8'd5;\n",
+        "  function [7:0] f;\n",
+        "    input [7:0] x;\n",
+        "    f = x;\n",
+        "  endfunction\n",
+        "  initial begin\n",
+        "    #(r + b) r = 1;\n",
+        "    #(8'd5) r = 1;\n",
+        "    #(4'b1x) r = 1;\n",
+        "    #(-1) r = 1;\n",
+        "    #(-t) r = 1;\n",
+        "    #(\"a\") r = 1;\n",
+        "    #(a[0]) r = 1;\n",
+        "    #(a[3:0]) r = 1;\n",
+        "    #(m[1]) r = 1;\n",
+        "    #({r, b}) r = 1;\n",
+        "    #(f(2)) r = 1;\n",
+        "    #((r ? 1 : 2)) r = 1;\n",
+        "    #(2147483648) r = 1;\n",
+        "    #P r = 1;\n",
+        "    #5 r = 1;\n",
+        "    #1.5 r = 1;\n",
+        "    #t r = 1;\n",
+        "    #(1:2:3) r = 1;\n",
+        "    #(t + 1:2:3) r = 1;\n",
+        "    #(1, 2) r = 1;\n",
+        "    #(1, 2, 3) r = 1;\n",
+        "    r = #(r + b) b;\n",
+        "    r <= #(r + b) b;\n",
+        "    r = #5 b;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        statements(&found, "top"),
+        [
+            "#(r + b) r = 1;",
+            "#(8'd5) r = 1;",
+            "#(4'b001x) r = 1;",
+            "#(-1) r = 1;",
+            "#(-t) r = 1;",
+            "#(\"a\") r = 1;",
+            "#(a[0]) r = 1;",
+            "#(a[3:0]) r = 1;",
+            "#(m[1]) r = 1;",
+            "#({r, b}) r = 1;",
+            "#(f(2)) r = 1;",
+            "#(r ? 1 : 2) r = 1;",
+            "#(32'sd2147483648) r = 1;",
+            "#P r = 1;",
+            "#5 r = 1;",
+            "#1.5 r = 1;",
+            "#t r = 1;",
+            "#(1:2:3) r = 1;",
+            "#(t + 1:2:3) r = 1;",
+            "#(1, 2) r = 1;",
+            "#(1, 2, 3) r = 1;",
+            "r = #(r + b) b;",
+            "r <= #(r + b) b;",
+            "r = #5 b;",
+        ]
+    );
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  reg r, b;\n",
+        "  integer t;\n",
+        "  event e;\n",
+        "  initial begin\n",
+        "    #1ns r = 1;\n",
+        "    #(1.5ns) r = 1;\n",
+        "    #('1) r = 1;\n",
+        "    ->> #(r + b) e;\n",
+        "    ->> #5 e;\n",
+        "    ->> #t e;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        statements(&found, "top"),
+        [
+            "#1ns r = 1;",
+            "#1.5ns r = 1;",
+            "#('1) r = 1;",
+            "->> #(r + b) e;",
+            "->> #5 e;",
+            "->> #t e;",
+        ]
+    );
+}
+
 #[test]
 fn a_comment_after_a_timescale_directive_is_not_part_of_it() {
     let found = preprocessed(
