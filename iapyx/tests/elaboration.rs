@@ -4267,6 +4267,252 @@ fn assignment_patterns_are_read_in_the_types_of_their_elements() {
 }
 
 #[test]
+fn assignment_patterns_initialize_large_unpacked_parameter_tables() {
+    let found = systemverilog(
+        r#"module leaf #(parameter logic [255:0] A[4097] = '{default: 3})();
+  if (A[0] == 1 && A[4096] == 7) begin : selected wire ok; end
+  if (A[0] == 3 && A[4096] == 3) begin : from_default wire ok; end
+endmodule
+module top;
+  localparam logic [255:0] AT_LIMIT[4096] = '{4096{2}};
+  localparam logic [31:0] ROM[65536] = '{65535: 9, default: 0};
+  localparam int ROWS[2][32769] = '{default: '{int: 4}};
+  if (AT_LIMIT[4095] == 2 && ROM[0] == 0 && ROM[65535] == 9 && ROWS[1][32768] == 4)
+    begin : selected wire ok; end
+  leaf d();
+  leaf #(.A('{4096{1}, 7})) u();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.selected.ok");
+    object(&found, "top.u.selected.ok");
+    object(&found, "top.d.from_default.ok");
+}
+
+#[test]
+fn parameter_pattern_string_elements_report_unknown_bits_at_the_value() {
+    for (entry, literal) in [
+        ("'{8'b01x00001}", "8'b01x00001"),
+        ("'{0: 8'b01z00001}", "8'b01z00001"),
+        ("'{default: 8'b01x00001}", "8'b01x00001"),
+        ("'{1{8'b01z00001}}", "8'b01z00001"),
+    ] {
+        for declaration in [
+            format!("localparam string A[1] = {entry};"),
+            format!("leaf #(.A({entry})) u();"),
+        ] {
+            let found = systemverilog(&format!(
+                r#"module leaf #(parameter string A[1] = '{{"ok"}})(); endmodule
+module top; {declaration} endmodule"#
+            ));
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{declaration}: {}", found.render());
+            };
+            assert_eq!(
+                diagnostic.message,
+                "a string parameter given a value with x or z bits"
+            );
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some(literal)
+            );
+        }
+    }
+}
+
+#[test]
+fn parameter_pattern_numeric_elements_convert_named_strings() {
+    let found = systemverilog(
+        r#"module leaf #(parameter int P[2] = '{0, 0})();
+  if (P[0] == 16843009 && P[1] == 16843009) begin : selected wire ok; end
+endmodule
+module top;
+  localparam string S = "\x01\x01\x01\x01";
+  localparam shortreal A[1] = '{S};
+  localparam real B[1] = '{0: S};
+  localparam realtime C[2] = '{default: S};
+  localparam int D[2] = '{2{S}};
+  if (A[0] == 16843008.0 && B[0] == 16843009.0 && C[1] == 16843009.0
+      && D[1] == 16843009) begin : selected wire ok; end
+  leaf #(.P('{default: S})) u();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.selected.ok");
+    object(&found, "top.u.selected.ok");
+}
+
+#[test]
+fn packed_parameter_pattern_elements_distinguish_strings_from_concatenations() {
+    let found = systemverilog(
+        r#"module top;
+  localparam string S = "AB";
+  localparam logic [15:0] A[1] = '{S};
+  localparam logic [15:0] B[2] = '{(S), {"AB"}};
+  if (A[0] == 16'h4142 && B[0] == 16'h4142 && B[1] == 16'h4142)
+    begin : selected wire ok; end
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.selected.ok");
+
+    for (pattern, expression) in [
+        ("'{{S}}", "{S}"),
+        ("'{0: (({S}))}", "(({S}))"),
+        ("'{default: {2{S}}}", "{2{S}}"),
+        ("'{1{{S}}}", "{S}"),
+    ] {
+        for declaration in [
+            format!("localparam logic [15:0] A[1] = {pattern};"),
+            format!("leaf #(.A({pattern})) u();"),
+        ] {
+            let found = systemverilog(&format!(
+                r#"module leaf #(parameter logic [15:0] A[1] = '{{0}})(); endmodule
+module top; localparam string S = "AB"; {declaration} endmodule"#
+            ));
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{declaration}: {}", found.render());
+            };
+            assert_eq!(
+                diagnostic.message,
+                format!("`{expression}` is a value of type `string`, and this element of the assignment pattern has type `logic [15:0]`")
+            );
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some(expression)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_whole_row_in_a_parameter_pattern_requires_equivalent_element_types() {
+    let found = systemverilog(
+        "module top; localparam byte ROW[3:2] = '{2,3};
+  localparam byte A[1][2] = '{ROW};
+  if (A[0][0] == 2 && A[0][1] == 3) begin : selected wire ok; end
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.selected.ok");
+
+    for (source, target) in [("byte", "int"), ("int", "byte")] {
+        let found = systemverilog(&format!(
+            "module top; localparam {source} ROW[2] = '{{2,3}};
+  localparam {target} A[1][2] = '{{ROW}}; endmodule"
+        ));
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert_eq!(
+            diagnostic.message,
+            format!("`ROW` is a value of type `{source} $ [0:1]`, and this element of the assignment pattern has type `{target} $ [0:1]`")
+        );
+    }
+}
+
+#[test]
+fn a_fully_covered_string_parameter_pattern_leaves_its_default_unevaluated() {
+    let found = systemverilog(
+        r#"module leaf #(parameter string A[1] = '{0:"X", default:8'b01x00001})();
+  if (A[0] == "X") begin : from_default wire ok; end
+  if (A[0] == "Z") begin : from_override wire ok; end
+endmodule
+module top;
+  leaf d();
+  leaf #(.A('{0:"Z", default:8'b01z00001})) u();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.d.from_default.ok");
+    object(&found, "top.u.from_override.ok");
+}
+
+#[test]
+fn shortreal_bit_conversions_in_parameter_patterns_use_the_typing_evaluator() {
+    let found = systemverilog(
+        "module top;
+  localparam logic [31:0] BITS[1] = '{$shortrealtobits(1.5)};
+  localparam shortreal NUM[1] = '{default: $bitstoshortreal(32'h3fc00000)};
+  if (BITS[0] == 32'h3fc00000 && NUM[0] == 1.5) begin : selected wire ok; end
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.selected.ok");
+}
+
+#[test]
+fn parameter_patterns_keep_the_constant_width_limit_for_function_arguments() {
+    let found = systemverilog(
+        r#"module top;
+  function automatic int first(input int words[32769]); return words[0]; endfunction
+  localparam int TABLE[2] = '{default: first('{default: 1})};
+endmodule"#,
+    );
+    assert_eq!(
+        found
+            .diagnostics
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect::<Vec<_>>(),
+        ["the constant would be 1048608 bits wide: the widest a value may be is 1048576"]
+    );
+}
+
+#[test]
+fn parameter_patterns_bound_packed_words_and_string_payloads() {
+    let found = systemverilog(
+        r#"module top;
+  localparam logic [1048576:0] WORD[1] = '{default: 0};
+  localparam string LABELS[4097] = '{default: "0123456789abcdef0123456789abcdef"};
+endmodule"#,
+    );
+    let messages: Vec<_> = found
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "the constant would be 1048577 bits wide: the widest a value may be is 1048576",
+            "the constant would be 1048832 bits wide: the widest a value may be is 1048576",
+        ]
+    );
+}
+
+#[test]
+fn a_type_key_gives_parameters_and_constant_function_locals_the_same_elements() {
+    let found = systemverilog(
+        r#"module leaf #(parameter int A[1:0] = '{int: 7}); endmodule
+module top;
+  localparam int A[1:0] = '{int: 7};
+  function automatic int f(input int i);
+    int a[1:0] = '{int: 7};
+    return a[i];
+  endfunction
+  localparam int F[1:0] = '{f(1), f(0)};
+  localparam W = 9;
+  leaf u();
+  leaf #(.A('{0: 3, int: W, default: 0})) v();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, values) in [
+        ("top.A", [7, 7]),
+        ("top.F", [7, 7]),
+        ("top.u.A", [7, 7]),
+        ("top.v.A", [9, 3]),
+    ] {
+        let expected = Const::Array(values.map(|n| Const::int(n, 32, true)).to_vec());
+        let ObjKind::Param { value, .. } = &found.design.object(object(&found, path)).kind else {
+            panic!("{path} is a parameter");
+        };
+        assert_eq!(value.as_ref(), Some(&expected), "{path}");
+    }
+}
+
+#[test]
 fn assignment_patterns_follow_declared_bounds_through_groups_and_defaults() {
     let found = systemverilog(
         r#"module top;
@@ -10046,6 +10292,37 @@ fn module_path_delays_read_named_and_inline_triples_at_the_same_corner() {
             }
             assert_eq!(paths(&found, "top").len(), usize::from(valid), "{source}");
         }
+    }
+}
+
+/// An enum initializer in a function a path delay calls is read at the corner
+/// of the delay, written as a triple or through a constant of the function.
+#[test]
+fn enum_initializers_in_a_function_a_path_delay_calls_read_its_corner() {
+    for (declaration, value) in [
+        ("", "(0:1:2)"),
+        ("localparam int V = (0:1:2);", "V"),
+        ("", "(1:2:0)"),
+        ("localparam int V = (1:2:0);", "V"),
+    ] {
+        let source = format!(
+            "module top(input a, output b);
+               function automatic int f(input int x);
+                 {declaration}
+                 typedef enum int {{B = 0, A = {value}}} e;
+                 f = x;
+               endfunction
+               specify (a => b) = f(1); endspecify
+             endmodule"
+        );
+        let found = systemverilog(&source);
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{source}\n{}", found.render());
+        assert!(
+            errors[0].contains("enum name `A` has a duplicate value"),
+            "{source}\n{}",
+            found.render()
+        );
     }
 }
 
@@ -23297,28 +23574,13 @@ fn matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words
     use iapyx::typing::{Diagnostics, Evaluator};
 
     let declarations = "localparam P = 8; ";
-    for (expression, message, initializer) in [
-        (
-            "P matches 8",
-            "a `matches` expression is not supported yet",
-            None,
-        ),
-        (
-            // A parameter initializer is read by the parameter's own reader
-            // of patterns, which says the parameter takes none.
-            "'{1, 2}",
-            "an assignment pattern is not supported yet",
-            Some(
-                "the parameter `B` of `top` takes no assignment pattern: a pattern gives values to \
-                 the elements of an unpacked array, a packed array, a vector or an integer atom \
-                 type",
-            ),
-        ),
+    for (expression, message) in [
+        ("P matches 8", "a `matches` expression is not supported yet"),
+        ("'{1, 2}", "an assignment pattern is not supported yet"),
         (
             "type(P)",
             "`type ( expression )` is a type, not a value: it is compared with another `type ( \
              expression )` by `==` or `!=`",
-            None,
         ),
     ] {
         // The typing layer's own words for the expression.
@@ -23335,36 +23597,31 @@ fn matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words
         // An unsupported construct is reported under the section of the
         // expression that writes it.
         let elaborated = match message.strip_suffix(" is not supported yet") {
-            Some(what) => format!(
-                "{what} (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
-            ),
+            Some(what) => {
+                format!("{what} (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet")
+            }
             None => message.to_owned(),
         };
 
         // The words elaboration gives, where a constant stands alone.
-        let mut places = vec![
-            (format!("wire [{expression}:0] w;"), "a range bound", elaborated.clone()),
+        for (item, statement) in [
+            (format!("wire [{expression}:0] w;"), "a range bound"),
             (
                 format!("generate if ({expression}) begin : g wire w1; end endgenerate"),
                 "a generate condition",
-                elaborated.clone(),
             ),
-        ];
-        places.push((
-            format!("localparam B = {expression};"),
-            "a parameter initializer",
-            initializer.unwrap_or(&elaborated).to_owned(),
-        ));
-        for (item, statement, expected) in places {
-            let found = systemverilog(&format!(
-                "module top;\n  {declarations}{item}\nendmodule\n"
-            ));
+            (
+                format!("localparam B = {expression};"),
+                "a parameter initializer",
+            ),
+        ] {
+            let found = systemverilog(&format!("module top;\n  {declarations}{item}\nendmodule\n"));
             let reported = problems(&found, Severity::Error);
             let [diagnostic] = reported.as_slice() else {
                 panic!("{statement} `{expression}`: {}", found.render())
             };
             assert!(
-                diagnostic.ends_with(&expected),
+                diagnostic.ends_with(&elaborated),
                 "{statement} `{expression}`: {diagnostic}"
             );
             let [at] = found.diagnostics.as_slice() else {

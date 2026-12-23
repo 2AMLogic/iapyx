@@ -10,8 +10,38 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-23
+
+- **PR #859**: fix(syntax): end an unclosed statement list at the next description
+- **PR #856**: fix: name the selected modport in function result diagnostics
+- **PR #858**: fix: reject interface classes as specialized base classes
+- **PR #840**: fix: under .*, leave a defaulted input to its default
+- **PR #854**: test(names): call check_with_verilator from nine more tests
+- **PR #823**: feat(elab): read module path declarations into the design
+- **PR #848**: fix: report a type parameter base given a type that is no class
+- **PR #850**: chore: remove redundant Cargo homepage metadata
+- **PR #806**: chore: write each unreleased change as its own changelog.d file
+- **Issue #857** (closed): Read every statement list of the parser with block_statements: the function, task and randsequence copies run past a missing closer to the end of the file
+- **Issue #673** (closed): names: a member outside the modport read through a function result of a virtual interface type is reported naming the interface, not the modport
+- **Issue #851** (closed): names: an interface class given to a header type parameter that is the base is not reported (`class D #(type T = IC) extends T;`)
+- **Issue #833** (closed): A `.*` connection is refused when a defaulted input has no object of its name, where IEEE 1800 uses the default
+- **Issue #853** (closed): Call check_with_verilator from the nine name-resolution differential tests that still hold a copy of its loop and of its Verilator lookup
+- **Issue #798** (closed): names: a base that is a header type parameter given a typedef of an array of a class is not reported (`class D #(type T = Via) extends T;`)
+- **Issue #849** (closed): Drop `homepage` from the Cargo manifests: it repeats `repository`, and cargo warns about it for five crates on every command
+- **Issue #804** (closed): Changelog: write each unreleased entry as its own file, so pull requests stop conflicting at the top of `### Added` and `### Fixed`
+
 ### 2026-12-22
 
+- **PR #846**: test(typing): generate the run-time twin and compare it in one helper
+- **PR #844**: docs: drop ordinals from the differential test's module comment
+- **PR #816**: fix: report a member declared twice through a base typedef
+- **PR #825**: fix: refuse a constant call whose default reads an earlier argument
+- **PR #834**: fix: refuse a repeated .* in the port connections of an instance
+- **Issue #843** (closed): Run the run-time twin of a typing differential module through one helper: twenty tests patch the generated text and repeat the comparison tail
+- **Issue #841** (closed): The differential test's module comment numbers two cases twice
+- **Issue #809** (closed): names: a member declared twice in an inline type argument is not reported when a class extends the typedef of the specialization
+- **Issue #817** (closed): A constant call evaluates a default that names an earlier argument, where both references refuse it
+- **Issue #818** (closed): An instantiation that writes `.*` twice is accepted, where Verilator refuses it
 - **PR #832**: fix: refuse a decimal number that writes a second x or z digit
 - **PR #792**: fix(names): refuse a typedef of an array of a class as a base
 - **PR #838**: fix: preserve declaring scopes in nested function queries
