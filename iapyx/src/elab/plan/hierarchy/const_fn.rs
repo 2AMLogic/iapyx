@@ -1538,9 +1538,9 @@ fn dispatch(
 }
 
 /// A call, on its own, of a conversion of a `shortreal` (IEEE 1364-2005
-/// §17.4; IEEE 1800-2017 §20), by its name as written. Elaboration reads
-/// neither: no reference does, as the row of the `shortreal` conversions of
-/// `docs/elaboration-coverage.md` records.
+/// §17.4; IEEE 1800-2017 §20), by its name as written. A standalone call
+/// is reported as unsupported. Calls inside an assignment pattern are read
+/// with the whole pattern by the typing evaluator.
 fn shortreal_conversion(node: &SyntaxNode) -> Option<String> {
     if node.kind() != CALL {
         return None;

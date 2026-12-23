@@ -4343,6 +4343,105 @@ endmodule"#,
 }
 
 #[test]
+fn packed_parameter_pattern_elements_distinguish_strings_from_concatenations() {
+    let found = systemverilog(
+        r#"module top;
+  localparam string S = "AB";
+  localparam logic [15:0] A[1] = '{S};
+  localparam logic [15:0] B[2] = '{(S), {"AB"}};
+  if (A[0] == 16'h4142 && B[0] == 16'h4142 && B[1] == 16'h4142)
+    begin : selected wire ok; end
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.selected.ok");
+
+    for (pattern, expression) in [
+        ("'{{S}}", "{S}"),
+        ("'{0: (({S}))}", "(({S}))"),
+        ("'{default: {2{S}}}", "{2{S}}"),
+        ("'{1{{S}}}", "{S}"),
+    ] {
+        for declaration in [
+            format!("localparam logic [15:0] A[1] = {pattern};"),
+            format!("leaf #(.A({pattern})) u();"),
+        ] {
+            let found = systemverilog(&format!(
+                r#"module leaf #(parameter logic [15:0] A[1] = '{{0}})(); endmodule
+module top; localparam string S = "AB"; {declaration} endmodule"#
+            ));
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{declaration}: {}", found.render());
+            };
+            assert_eq!(
+                diagnostic.message,
+                format!("`{expression}` is a value of type `string`, and this element of the assignment pattern has type `logic [15:0]`")
+            );
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some(expression)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_whole_row_in_a_parameter_pattern_requires_equivalent_element_types() {
+    let found = systemverilog(
+        "module top; localparam byte ROW[3:2] = '{2,3};
+  localparam byte A[1][2] = '{ROW};
+  if (A[0][0] == 2 && A[0][1] == 3) begin : selected wire ok; end
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.selected.ok");
+
+    for (source, target) in [("byte", "int"), ("int", "byte")] {
+        let found = systemverilog(&format!(
+            "module top; localparam {source} ROW[2] = '{{2,3}};
+  localparam {target} A[1][2] = '{{ROW}}; endmodule"
+        ));
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert_eq!(
+            diagnostic.message,
+            format!("`ROW` is a value of type `{source} $ [0:1]`, and this element of the assignment pattern has type `{target} $ [0:1]`")
+        );
+    }
+}
+
+#[test]
+fn a_fully_covered_string_parameter_pattern_leaves_its_default_unevaluated() {
+    let found = systemverilog(
+        r#"module leaf #(parameter string A[1] = '{0:"X", default:8'b01x00001})();
+  if (A[0] == "X") begin : from_default wire ok; end
+  if (A[0] == "Z") begin : from_override wire ok; end
+endmodule
+module top;
+  leaf d();
+  leaf #(.A('{0:"Z", default:8'b01z00001})) u();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.d.from_default.ok");
+    object(&found, "top.u.from_override.ok");
+}
+
+#[test]
+fn shortreal_bit_conversions_in_parameter_patterns_use_the_typing_evaluator() {
+    let found = systemverilog(
+        "module top;
+  localparam logic [31:0] BITS[1] = '{$shortrealtobits(1.5)};
+  localparam shortreal NUM[1] = '{default: $bitstoshortreal(32'h3fc00000)};
+  if (BITS[0] == 32'h3fc00000 && NUM[0] == 1.5) begin : selected wire ok; end
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.selected.ok");
+}
+
+#[test]
 fn parameter_patterns_keep_the_constant_width_limit_for_function_arguments() {
     let found = systemverilog(
         r#"module top;

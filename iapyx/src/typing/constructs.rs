@@ -1522,7 +1522,7 @@ impl Evaluator<'_> {
                 "an element of an assignment pattern has no value",
             ));
         };
-        if !has_subparts || is_pattern(&value) {
+        if !has_subparts || entry_kind(&value) == Some(SyntaxKind::ASSIGN_PATTERN) {
             return Ok(Fallback::Whole(item));
         }
         let ty = self.pattern_expr(&value, SELF, false).ty;
@@ -2034,12 +2034,20 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
-        // A numeric parameter takes a string's bytes as an unsigned integer,
-        // including when a name supplies the string (IEEE 1364-2005 §2.6.1).
+        // As for a scalar parameter, a named string supplies its bytes, but
+        // a string concatenation or replication must itself fit a packed
+        // target (IEEE 1800-2017 §6.16, §11.4.12).
         let parameter = matches!(self.pattern_origin, PatternOrigin::Parameter);
         let numeric_from_string = parameter
             && evaluated.ty == DataType::String
-            && matches!(ty, DataType::Vector(_) | DataType::Real(_));
+            && match ty {
+                DataType::Vector(_) => !matches!(
+                    entry_kind(value),
+                    Some(SyntaxKind::CONCAT | SyntaxKind::REPLICATION)
+                ),
+                DataType::Real(_) => true,
+                _ => false,
+            };
         if !numeric_from_string && evaluated.incompatible_assignment(ty, want) {
             return self.mismatch(range, text, &evaluated.ty, ty);
         }
@@ -2276,22 +2284,17 @@ fn repetition(item: &ast::PatternItem) -> Option<ast::Replication> {
     .then(|| ast::Replication::from_syntax(inner.clone()))
 }
 
-/// Whether the value of an entry of an assignment pattern is a pattern of
-/// its own, through grouping parentheses (IEEE 1800-2017 §10.9.2).
-fn is_pattern(value: &ast::Expr) -> bool {
-    let Some(mut node) = value.node().cloned() else {
-        return false;
-    };
+/// The outer expression of a pattern entry, through grouping parentheses.
+fn entry_kind(value: &ast::Expr) -> Option<SyntaxKind> {
+    let mut node = value.node()?.clone();
     while node.kind() == SyntaxKind::PAREN_EXPR {
-        let Some(inner) = ast::ParenExpr::cast(node.clone()).and_then(|paren| paren.inner()) else {
-            return false;
-        };
+        let inner = ast::ParenExpr::from_syntax(node).inner()?;
         let Unwrapped::Node(inner) = Evaluator::unwrap(&inner) else {
-            return false;
+            return None;
         };
         node = inner;
     }
-    node.kind() == SyntaxKind::ASSIGN_PATTERN
+    Some(node.kind())
 }
 
 /// A bare identifier can name a struct member, a typedef, or an array index.
