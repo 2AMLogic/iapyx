@@ -28243,6 +28243,225 @@ fn a_break_and_a_continue_read_as_verilog_2005_are_calls_of_a_task() {
     assert!(found.design.is_complete());
 }
 
+/// The rules of the body of a function that need neither a type nor a
+/// scope are decided once for elaboration, which lowers the body of a
+/// function a process calls, and for the constant-function reader, which
+/// runs the body of a function a constant expression calls (IEEE 1800
+/// §12.8, §12.7.3, §13.4, §13.4.1). Each form both references refuse is
+/// one error at the statement for either caller, in the words of the reader
+/// that meets the body: a `break` and a `continue` outside a loop, a
+/// `return` without a value, a delay control, an event control and a
+/// `wait` in a function, and a loop variable of a `foreach` named twice or
+/// with the name of its array. The statements the references read are
+/// accepted for either caller. What the references make of the first and
+/// the sixth form is in the differential test.
+#[test]
+fn a_function_body_refuses_the_same_statements_for_a_constant_caller_and_a_process_caller() {
+    fn source(statement: &str, declarations: &str, caller: &str) -> String {
+        format!(
+            "module top;\n  function automatic int f(input int n);\n    int s; {declarations}\n    \
+             s = 0;\n    {statement}\n    return s;\n  endfunction\n  {caller}\nendmodule\n"
+        )
+    }
+    const CONSTANT: &str = "localparam int P = f(1);";
+    const PROCESS: &str = "int r; initial r = f(1);";
+    const TIMING: &str = "(IEEE 1364-2005 §10.3.1; IEEE 1800 §13.4)";
+    let cases: [(&str, &str, &str, Code, String); 10] = [
+        (
+            "break;",
+            "",
+            "top.sv:5:5: a `break` outside a loop in a constant function",
+            Code::Jump,
+            "top.sv:5:5: `break` can only be used in a loop (IEEE 1800 §12.8)".to_owned(),
+        ),
+        (
+            "continue;",
+            "",
+            "top.sv:5:5: a `continue` outside a loop in a constant function",
+            Code::Jump,
+            "top.sv:5:5: `continue` can only be used in a loop (IEEE 1800 §12.8)".to_owned(),
+        ),
+        (
+            "if (n == 0) break;",
+            "",
+            "top.sv:5:17: a `break` outside a loop in a constant function",
+            Code::Jump,
+            "top.sv:5:17: `break` can only be used in a loop (IEEE 1800 §12.8)".to_owned(),
+        ),
+        (
+            "if (n == 1) return;",
+            "",
+            "top.sv:5:17: a `return` without a value in a constant function",
+            Code::Jump,
+            "top.sv:5:17: a function returns a value: `return expression;` (IEEE 1800 §13.4.1)"
+                .to_owned(),
+        ),
+        (
+            "if (n == 0) return;",
+            "",
+            "top.sv:5:17: a `return` without a value in a constant function",
+            Code::Jump,
+            "top.sv:5:17: a function returns a value: `return expression;` (IEEE 1800 §13.4.1)"
+                .to_owned(),
+        ),
+        (
+            "#1 s = 1;",
+            "logic clk;",
+            "top.sv:5:5: a timing control in a constant function",
+            Code::Timing,
+            format!("top.sv:5:5: a function shall not contain a delay control {TIMING}"),
+        ),
+        (
+            "@(clk) s = 1;",
+            "logic clk;",
+            "top.sv:5:5: a timing control in a constant function",
+            Code::Timing,
+            format!("top.sv:5:5: a function shall not contain an event control {TIMING}"),
+        ),
+        (
+            "wait (clk) s = 1;",
+            "logic clk;",
+            "top.sv:5:5: a wait in a constant function",
+            Code::Timing,
+            format!("top.sv:5:5: a function shall not contain a `wait` statement {TIMING}"),
+        ),
+        (
+            "foreach (a[i, i]) s = s + 1;",
+            "int a [3][2];",
+            "top.sv:5:19: `i` is declared twice in the header of this `foreach`",
+            Code::Duplicate,
+            "top.sv:5:19: `i` is declared twice in one scope".to_owned(),
+        ),
+        (
+            "foreach (a[a]) s = s + 1;",
+            "int a [3][2];",
+            "top.sv:5:16: `a` is a loop variable that hides the array name in this `foreach`",
+            Code::Loop,
+            "top.sv:5:16: `a` is a loop variable with the name of the array of its `foreach` \
+             (IEEE 1800 §12.7.3)"
+                .to_owned(),
+        ),
+    ];
+    for (statement, declarations, constant, code, lowered) in cases {
+        // A function only a constant expression calls has its body read by
+        // the constant-function reader alone.
+        let found = systemverilog(&source(statement, declarations, CONSTANT));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [constant],
+            "{statement}, called by a constant expression: {}",
+            found.render()
+        );
+        // A function only a process calls has its body lowered.
+        let found = systemverilog(&source(statement, declarations, PROCESS));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [lowered],
+            "{statement}, called by a process: {}",
+            found.render()
+        );
+        let errors: Vec<_> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .collect();
+        let [error] = errors.as_slice() else {
+            panic!("{statement}: one error, found {}", found.render())
+        };
+        assert_eq!(error.code, code, "{statement}: {}", found.render());
+    }
+    for (statement, declarations) in [
+        (
+            "for (int i = 0; i < 3; i++) begin if (i == 1) break; if (i == 2) continue; \
+             s = s + i; end",
+            "",
+        ),
+        (
+            "foreach (a[i]) begin int j; j = 0; while (j < 2) begin if (j == 1) break; \
+             j = j + 1; end s = s + i; end",
+            "int a [3];",
+        ),
+        ("foreach (a[i, j]) s = s + i + j;", "int a [3][2];"),
+        ("foreach (a[, j]) s = s + j;", "int a [3][2];"),
+        ("if (n == 1) return 5;", ""),
+    ] {
+        for caller in [CONSTANT, PROCESS] {
+            let found = systemverilog(&source(statement, declarations, caller));
+            assert!(
+                found.diagnostics.is_empty(),
+                "{statement}, called by `{caller}`: {}",
+                found.render()
+            );
+            assert!(
+                found.design.is_complete(),
+                "{statement}, called by `{caller}`"
+            );
+        }
+    }
+    // What a `fork ... join_none` block of a function holds may wait, as in a
+    // task (IEEE 1800 §13.4.4), a `fork ... join` inside it too. A constant
+    // function may hold no fork-join block, so the constant-function reader
+    // refuses the block and not the control.
+    let shared = "logic clk; int q;";
+    for statement in [
+        "fork forever @(clk) begin if (q == 0) q = 1; end join_none",
+        "fork #1 q = 1; join_none",
+        "fork wait (clk) q = 1; join_none",
+        "fork begin #1 q = 1; @(clk) q = 2; end join_none",
+        "fork fork #1 q = 1; join join_none",
+        "if (n == 1) fork begin #1 q = 1; wait fork; end join_none",
+    ] {
+        let found = systemverilog(&source(statement, shared, PROCESS));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{statement}: {}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "{statement}");
+        let found = systemverilog(&source(statement, shared, CONSTANT));
+        let column = 5 + statement.find("fork").expect("the block");
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:5:{column}: a parallel block in a constant function"
+            )],
+            "{statement}: {}",
+            found.render()
+        );
+    }
+    // The other two joins suspend the caller, and what follows a `join_none`
+    // block is a statement of the function again.
+    for (statement, column) in [
+        ("fork #1 q = 1; join", 10),
+        ("fork #1 q = 1; join_any", 10),
+        ("fork #1 q = 1; join_none #2 s = 1;", 30),
+    ] {
+        let found = systemverilog(&source(statement, shared, PROCESS));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:5:{column}: a function shall not contain a delay control {TIMING}"
+            )],
+            "{statement}: {}",
+            found.render()
+        );
+    }
+    // A control written inside an assignment is a form the references part
+    // on: Icarus Verilog 13.0 reads it and Verilator 5.054 refuses it.
+    // Elaboration lowers it, and the constant-function reader refuses it as
+    // it refuses any control; `docs/elaboration-coverage.md` records the
+    // stand.
+    let found = systemverilog(&source("s = #5 1;", "", PROCESS));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let found = systemverilog(&source("s = #5 1;", "", CONSTANT));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:5:9: a timing control in a constant function"],
+        "{}",
+        found.render()
+    );
+}
+
 /// The loop variables of a `foreach` held in the design, one entry for each
 /// slot of its header: the path of the variable and the dimension it
 /// iterates, or `-` for an empty slot.

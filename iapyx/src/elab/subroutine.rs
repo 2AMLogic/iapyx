@@ -10,7 +10,8 @@ use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
 use super::decl::{inherits_port_type, ConstantSite, View};
 use super::expr::binary_op;
-use super::{direction_of, plan, Ctx, Elaborator, JumpScope, NonValueName};
+use super::{direction_of, plan, Ctx, Elaborator, NonValueName};
+use crate::body_rules::{self, Body, Rule};
 use crate::design::{
     Argument, BinaryOp, Callee, Code, Direction, Expr, ExprId, ExprKind, Initializer, Loc, ObjKind,
     Object, ObjectId, Scope, ScopeId, Section, Select, Stmt, StmtKind, Subroutine, SubroutineId,
@@ -1385,12 +1386,16 @@ impl Elaborator<'_> {
     /// following calls in automatic initializers and bodies: its statement,
     /// or a block without a name holding its statements (IEEE 1364-2005
     /// §10.3.3, §10.2.2; IEEE 1800 §13.4.1,
-    /// §13.5.1), in the scope of the subroutine. A `return` in it finds
-    /// the subroutine, and one in a fork-join block of it is refused. The
-    /// block labels of the body are names of its scope, so a `disable` in
-    /// the body finds them. What the declaration did not read is reported
-    /// with the body. Static initializer diagnostics are reported when
-    /// those initializers are lowered. Returns how many bodies were lowered.
+    /// §13.5.1), in the scope of the subroutine. The rules of the body that
+    /// need neither a type nor a scope (crate::body_rules) are read once
+    /// from its syntax before it is lowered: a `break` or a `continue`
+    /// outside a loop, a `return` the subroutine does not return and a
+    /// timing control in a function, each reported where it stands as
+    /// lowering meets it. The block labels of the body are names of its
+    /// scope, so a `disable` in the body finds them. What the declaration
+    /// did not read is reported with the body. Static initializer
+    /// diagnostics are reported when those initializers are lowered.
+    /// Returns how many bodies were lowered.
     pub(crate) fn lower_subroutine_bodies(&mut self, ctx: Ctx, declared: Vec<Declared>) -> usize {
         let mut pending = declared;
         let mut lowered = Vec::new();
@@ -1429,10 +1434,17 @@ impl Elaborator<'_> {
             in_process: true,
             ..ctx
         };
-        self.jumps.push(JumpScope::Subroutine);
+        let body_kind = match self.design().subroutine(id).kind {
+            SubroutineKind::Task => Body::Task,
+            SubroutineKind::Function { returns: None } => Body::Function { void: true },
+            SubroutineKind::Function { returns: Some(_) } => Body::Function { void: false },
+        };
+        let statements: Vec<ast::Stmt> = node.children().filter_map(ast::Stmt::cast).collect();
+        let enclosing = self
+            .refusals
+            .replace(body_rules::refusals(body_kind, statements.iter().cloned()));
         self.bodies.push(id);
         self.declare_block_names(own, &node);
-        let statements: Vec<ast::Stmt> = node.children().filter_map(ast::Stmt::cast).collect();
         let loc = self.loc(&node);
         let body = match statements.as_slice() {
             [] => self.builder.add_stmt(Stmt {
@@ -1452,7 +1464,7 @@ impl Elaborator<'_> {
             }
         };
         self.bodies.pop();
-        self.jumps.pop();
+        self.refusals = enclosing;
         self.subroutine_nodes.remove(&id);
         let mut record = self.design().subroutine(id).clone();
         record.body = Some(body);
@@ -1797,25 +1809,25 @@ impl Elaborator<'_> {
     /// call of the task or the function it stands in. A function returns
     /// the value written, a task and a function declared `void` return
     /// none. It stands in the body of a subroutine and not in a fork-join
-    /// block of the body; elsewhere each is an error at the keyword.
+    /// block of the body; elsewhere each is an error at the keyword. Which
+    /// of these the statement refuses is read from the syntax of the process
+    /// or of the body before its statements are lowered.
     pub(crate) fn return_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let loc = self.loc(node);
-        let in_body = self.jumps.contains(&JumpScope::Subroutine);
-        // A loop between the `fork` and the `return` does not hide the fork.
-        let enclosing = self
-            .jumps
+        let rules: Vec<Rule> = self
+            .refused(loc)
             .iter()
-            .rev()
-            .find(|scope| matches!(scope, JumpScope::Fork | JumpScope::Subroutine));
-        match enclosing {
-            Some(JumpScope::Fork) if in_body => self.error(
+            .map(|refusal| refusal.rule)
+            .collect();
+        match rules.iter().find(|rule| placement(rule)) {
+            Some(Rule::ReturnInFork) => self.error(
                 Code::Jump,
                 loc,
                 "`return` cannot be used inside a fork-join block of the body of a task or a \
                  function (IEEE 1800 §9.3.2)"
                     .to_owned(),
             ),
-            _ if !in_body => self.error(
+            Some(Rule::ReturnOutsideBody) => self.error(
                 Code::Jump,
                 loc,
                 "`return` can only be used in the body of a task or a function (IEEE 1800 \
@@ -1826,33 +1838,43 @@ impl Elaborator<'_> {
         }
         let statement = ast::ReturnStmt::from_syntax(node.clone());
         let value = statement.value().map(|value| self.lower_expr(ctx, &value));
-        if in_body {
-            let id = self.bodies.last().copied();
-            let kind = id.map(|id| self.design().subroutine(id).kind);
-            match (value, kind) {
-                (Some(_), Some(SubroutineKind::Task)) => self.error(
-                    Code::Jump,
-                    loc,
-                    "a task returns no value: `return;` stands alone in a task (IEEE 1800 \
-                     §12.8)"
-                        .to_owned(),
-                ),
-                (Some(_), Some(SubroutineKind::Function { returns: None })) => self.error(
-                    Code::Jump,
-                    loc,
-                    "a function declared `void` returns no value (IEEE 1800 §13.4)".to_owned(),
-                ),
-                (None, Some(SubroutineKind::Function { returns: Some(_) })) => self.error(
-                    Code::Jump,
-                    loc,
-                    "a function returns a value: `return expression;` (IEEE 1800 §13.4.1)"
-                        .to_owned(),
-                ),
-                _ => {}
+        match rules.iter().find(|rule| !placement(rule)) {
+            Some(Rule::ReturnsWithValue) => {
+                let task = self
+                    .bodies
+                    .last()
+                    .is_some_and(|id| self.design().subroutine(*id).kind == SubroutineKind::Task);
+                if task {
+                    self.error(
+                        Code::Jump,
+                        loc,
+                        "a task returns no value: `return;` stands alone in a task (IEEE 1800 \
+                         §12.8)"
+                            .to_owned(),
+                    );
+                } else {
+                    self.error(
+                        Code::Jump,
+                        loc,
+                        "a function declared `void` returns no value (IEEE 1800 §13.4)".to_owned(),
+                    );
+                }
             }
+            Some(Rule::ReturnsWithoutValue) => self.error(
+                Code::Jump,
+                loc,
+                "a function returns a value: `return expression;` (IEEE 1800 §13.4.1)".to_owned(),
+            ),
+            _ => {}
         }
         StmtKind::Return(value)
     }
+}
+
+/// Whether a rule of `return` is one of where it stands, rather than of the
+/// value it returns.
+fn placement(rule: &Rule) -> bool {
+    matches!(rule, Rule::ReturnOutsideBody | Rule::ReturnInFork)
 }
 
 /// How many arguments a subroutine takes, in words.
