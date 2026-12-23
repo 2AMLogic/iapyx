@@ -40413,6 +40413,91 @@ fn a_root_path_that_leads_nowhere_is_an_error_at_the_name() {
     }
 }
 
+/// The declarations of the compilation unit, and a module below them.
+fn unit_scope_design(items: &str) -> String {
+    format!(
+        concat!(
+            "int x;\n",
+            "wire [3:0] w;\n",
+            "event e;\n",
+            "int i;\n",
+            "module top;\n",
+            "{items}\n",
+            "endmodule\n",
+        ),
+        items = items,
+    )
+}
+
+/// A name that opens with the `package_scope` of the compilation unit,
+/// `$unit ::` (IEEE 1800-2017 A.1.9, §3.12.1), is the target of a continuous
+/// assignment, of `force`, `release`, a procedural `assign` and `deassign`,
+/// of `++` and `--` and of the initialization of a `for` header (A.6.8),
+/// and the event of `->` and `->>` (A.6.5), as it is the target of a
+/// blocking assignment. Elaboration reads no name through `$unit ::` yet,
+/// and reports each form as it reports that one: once at each of its names.
+/// A `defparam` and a `disable` take no `package_scope` (§12.2.1, A.6.5):
+/// each is a syntax error at the `$unit`.
+#[test]
+fn a_unit_scope_name_is_the_target_of_each_assignment_as_of_a_blocking_one() {
+    // The declarations of the compilation unit are not elaborated yet
+    // either; what they report is the same in each design and is left out.
+    let at_module = |found: &Elaborated| -> Vec<String> {
+        problems(found, Severity::Error)
+            .into_iter()
+            .filter(|problem| !problem.contains("an item of IEEE 1800"))
+            .collect()
+    };
+    let hierarchical = format!(
+        "a hierarchical reference ({}) is not elaborated yet",
+        Section::Names.citation()
+    );
+    for item in [
+        "initial $unit::x = 1;",
+        "assign $unit::w = 1;",
+        "initial force $unit::x = 1;",
+        "initial release $unit::x;",
+        "initial assign $unit::x = 1;",
+        "initial deassign $unit::x;",
+        "initial ++$unit::x;",
+        "initial --$unit::x;",
+        "initial -> $unit::e;",
+        "initial ->> $unit::e;",
+        "initial for ($unit::i = 0; $unit::i < 2; $unit::i++) ;",
+    ] {
+        let found = systemverilog(&unit_scope_design(&format!("  {item}")));
+        assert!(!found.design.is_complete(), "{item}");
+        let reported: Vec<String> = item
+            .match_indices("$unit::")
+            .map(|(at, _)| format!("top.sv:6:{}: {hierarchical}", at + 3))
+            .collect();
+        assert_eq!(at_module(&found), reported, "{item}: {}", found.render());
+    }
+    // The first name the parser misses is the `$unit`: what follows it is
+    // recovered as what it is not.
+    for item in ["defparam $unit::top.P = 1;", "initial disable $unit::b;"] {
+        let found = systemverilog(&unit_scope_design(&format!("  {item}")));
+        assert!(!found.design.is_complete(), "{item}");
+        let first = found
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.message == "expected a name")
+            .map(|diagnostic| {
+                found
+                    .design
+                    .position(diagnostic.loc.expect("a place"))
+                    .unwrap()
+                    .to_string()
+            });
+        assert_eq!(
+            first,
+            Some(format!("top.sv:6:{}", item.find("$unit::").unwrap() + 3)),
+            "{item}: {}",
+            found.render()
+        );
+    }
+}
+
 /// The bounds of a part-select, the width of an indexed one, a replication
 /// count and a parameter value are constant expressions, which read no
 /// hierarchical name (IEEE 1800 §11.2.1); an index and a base are not, and
@@ -41053,4 +41138,51 @@ fn a_delay_of_an_instance_of_a_primitive_is_no_parameter_value() {
     let found = plain("module top; wire o, x, y; and #5 g1 (o, x, y); endmodule\n");
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert_eq!(delay_values(&found, "top"), [vec!["5".to_owned()]]);
+}
+
+/// The parser counts the terminals of an instance under a drive strength as
+/// a primitive's (IEEE 1800-2017 A.5.4), not knowing what the name is. Where
+/// the design declares the name a module, the count does not apply: the
+/// strength is the one report, and another error of the same statement is
+/// still made, even where the instantiation is in a branch not taken.
+#[test]
+fn the_terminals_of_a_module_instance_are_not_counted_as_a_primitives() {
+    const SUB: &str = "module sub (input a); endmodule\n";
+    for instances in ["u1 ()", "u1 (a), u2 (a)"] {
+        let found = systemverilog(&format!(
+            "{SUB}module top;\n  wire a;\n  sub (strong0, strong1) {instances};\nendmodule\n"
+        ));
+        let errors = errors_of(&found);
+        assert_eq!(errors.len(), 1, "{instances}: {}", found.render());
+        assert!(
+            errors[0].ends_with("its instance takes no drive strength"),
+            "{errors:?}"
+        );
+    }
+
+    let found = systemverilog(&format!(
+        "{SUB}module top;\n  wire a;\n  if (0) begin : off\n    \
+         sub (strong0, strong1) u1 (a)\n  end\nendmodule\n"
+    ));
+    let errors = errors_of(&found);
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(errors[0].contains("expected `;`"), "{errors:?}");
+
+    // A name the design declares a primitive, or does not declare, keeps
+    // the count.
+    for declared in [
+        "primitive p (o, i); output o; input i; table 0 : 0; endtable endprimitive\n",
+        "",
+    ] {
+        let found = systemverilog(&format!(
+            "{declared}module top;\n  wire o;\n  p (strong0, strong1) u1 (o);\nendmodule\n"
+        ));
+        assert!(
+            errors_of(&found)
+                .iter()
+                .any(|error| error.ends_with("takes at least 2 terminals, and has 1")),
+            "{declared}: {}",
+            found.render()
+        );
+    }
 }

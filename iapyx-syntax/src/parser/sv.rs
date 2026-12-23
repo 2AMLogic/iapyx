@@ -924,7 +924,7 @@ impl<'s> Parser<'s> {
         }
         let instantiation = self.start(INSTANTIATION);
         self.instantiated_name();
-        self.instantiation_body();
+        self.instantiation_body(false);
         self.complete(instantiation);
         self.expect(SEMI);
         self.complete(mark);
@@ -1420,13 +1420,14 @@ impl<'s> Parser<'s> {
 
     /// The first clause of a generate `for` (§A.4.2 `genvar_initialization`,
     /// §27.4): `genvar name = value`, `name = value`, or a type before the
-    /// name as tools read it.
+    /// name as tools read it. The genvar is an identifier, which no
+    /// `package_scope` precedes.
     pub(super) fn generate_init(&mut self) {
         let assign = self.start(BLOCKING_ASSIGN);
         if self.at(KW_genvar) || self.kind().is_data_type_keyword() {
             self.bump();
         }
-        self.lvalue();
+        self.lvalue_without_unit_scope();
         self.expect(EQ);
         self.expr();
         self.complete(assign);
@@ -1529,10 +1530,17 @@ impl<'s> Parser<'s> {
     }
 
     /// A hierarchical event name whose components may be selected, as in
-    /// `$root.top.u[0].ready` (§A.9.3). `$root` is read in IEEE 1800 alone.
+    /// `$root.top.u[0].ready` (§A.9.3), or an event the compilation unit
+    /// declares, `$unit::e` (§A.1.9, §3.12.1). `$root` and `$unit` are read
+    /// in IEEE 1800 alone.
     pub(super) fn event_path(&mut self) {
         let mark = self.start(PATH_EXPR);
-        if self.at_root_path() {
+        if self.at_unit_scope() {
+            let unit = self.start(PATH_NAME);
+            self.bump();
+            self.complete(unit);
+            self.expect(COLON2);
+        } else if self.at_root_path() {
             let root = self.start(PATH_NAME);
             self.bump();
             self.complete(root);
@@ -1758,7 +1766,7 @@ impl<'s> Parser<'s> {
             if clause == ForClause::Step && !self.at_any(&[PLUS2, DASH2, LBRACE]) {
                 self.for_step_or_call();
             } else {
-                self.for_header_assignment(clause);
+                self.for_header_assignment(clause, Self::lvalue);
             }
             if !self.eat(COMMA) || self.raw() == before {
                 break;
@@ -1812,11 +1820,13 @@ impl<'s> Parser<'s> {
 
     /// Recover an invalid initializer as an error node so neither statement
     /// lowering nor constant evaluation can mistake it for an assignment.
-    pub(super) fn for_header_assignment(&mut self, clause: ForClause) {
+    /// `lvalue` reads each target: the target of a statement admits
+    /// `$unit ::`, and the genvar of a loop generate construct does not.
+    pub(super) fn for_header_assignment(&mut self, clause: ForClause, lvalue: fn(&mut Self)) {
         let assign = self.start(BLOCKING_ASSIGN);
         let prefix = self.at_any(&[PLUS2, DASH2]);
         if !prefix {
-            self.lvalue();
+            lvalue(self);
         }
         if clause == ForClause::Initialization
             && (self.at_any(&[PLUS2, DASH2]) || is_compound_assignment(self.kind()))
@@ -1829,7 +1839,7 @@ impl<'s> Parser<'s> {
         }
         if prefix {
             self.bump();
-            self.lvalue();
+            lvalue(self);
         } else {
             self.for_assignment_tail();
         }

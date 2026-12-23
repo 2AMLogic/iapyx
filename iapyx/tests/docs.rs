@@ -920,6 +920,30 @@ fn contributing_keeps_the_rule_and_links_the_register() {
     );
 }
 
+/// A differential test of elaboration and the disagreement it pins are
+/// files of their own, or two pull requests that each add one meet on a
+/// line (#1046): `CONTRIBUTING.md` names both directories and the section
+/// that reads the rows.
+#[test]
+fn contributing_gives_a_differential_test_and_its_row_a_file_each() {
+    let contributing = read(CONTRIBUTING);
+    for directory in [
+        "iapyx/tests/elaboration_differential/",
+        "docs/elaboration-coverage/disagreements/",
+    ] {
+        assert!(
+            contributing.contains(directory),
+            "{CONTRIBUTING} does not name `{directory}`"
+        );
+    }
+    assert!(
+        link_targets(&contributing)
+            .iter()
+            .any(|target| target == "docs/elaboration-coverage.md#where-the-references-disagree"),
+        "{CONTRIBUTING} does not link to where the references disagree"
+    );
+}
+
 #[test]
 fn the_allow_list_of_deny_toml_is_the_licence_list_of_contributing() {
     let problems = licence_list_problems(&read(DENY), &read(CONTRIBUTING));

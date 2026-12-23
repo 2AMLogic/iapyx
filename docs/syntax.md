@@ -272,6 +272,25 @@ the file still parses.
   `delay2` ([`sources.md`](sources.md)). A `bind` instantiation takes
   parameter values only (§23.11), so it reads neither a drive strength nor
   a delay.
+  A `udp_instance` takes an `output_terminal` and at least one
+  `input_terminal` (A.5.4), so an instance under a drive strength with
+  fewer than two terminals, `p (strong0, strong1) u1 (o);`, is reported
+  once at the `(` of its list, and the item after it is still read.
+  Elaboration drops that report where the design declares the name a
+  module, an interface or a program, and reports the strength alone. The
+  count is made under a drive strength alone, since a bare `#` may hold
+  the parameter values of a module, `sub #1 u1 (a);`: `p #1 u1 (o);` and
+  `assert #0 (a != 0);` are read, and an instance without a strength is
+  counted by no stage here yet, elaboration reporting a user-defined
+  primitive as not elaborated yet. The references are no oracle for the
+  count: both refuse a drive strength with a syntax error, whatever the
+  number of terminals. Read as Verilog-2005, Icarus Verilog 13.0 parses
+  `p #1 u1 (o);` and refuses it at elaboration, and Verilator 5.054 reads
+  it with a `PINMISSING` warning. A deferred assertion at the level of a
+  module, `assert #0 (a != 0);`, Icarus Verilog reads as an instance of a
+  module `assert` and refuses for the unknown module, and Verilator
+  refuses with a syntax error. This parser reads both, as it reads any
+  instantiation of one connection.
 - A `#value` without parentheses after the name of a module, an interface
   or a program is the first ordered parameter value of each instance where
   the value is a number: `sub #5 u1 (a);` sets `P` to 5, and a real rounds
@@ -474,8 +493,10 @@ the file still parses.
   branch of an `if` is, and it ends the statement: in
   `if (en) wait_order(a, b); else x = 1;` the `else` is the `if`'s. An
   event path may start at `$root` and select an instance, as in
-  `$root.top.u[0].ready`. Verilator 5.054 reports `wait_order`
-  unsupported. Icarus Verilog 13.0 reports a syntax error.
+  `$root.top.u[0].ready`, or open with the `package_scope` of the
+  compilation unit, as in `-> $unit::e;` (§3.12.1). Verilator 5.054
+  reports `wait_order` unsupported. Icarus Verilog 13.0 reports a syntax
+  error.
 - The key of an assignment pattern's element is found by a bounded look
   ahead: a `:` before the next `,` or `}` at the element's depth that is
   not the `:` of a conditional operator. The look ahead stops after 256

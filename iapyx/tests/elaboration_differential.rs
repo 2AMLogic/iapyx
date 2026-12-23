@@ -329,6 +329,21 @@
 //! it and Icarus Verilog 13.0 at run time; the rest of what each does with
 //! the argument is pinned beside it.
 //!
+//! A differential test is a module of its own under
+//! `tests/elaboration_differential/` (#1046), a file named in lower snake
+//! case for what it pins and opening with `use super::*;` for the helpers
+//! and the imports of this root. `build.rs` lists the files of that
+//! directory, so a change that adds a test adds a file and writes no line
+//! of this one: while every test was a function of this file, two changes
+//! that each added one met on its last line. A disagreement the test pins is
+//! a row in a file of its own under
+//! `docs/elaboration-coverage/disagreements/`, where two rows added to the
+//! one table met the same way. `cargo fmt` follows `mod` declarations and
+//! reads none from the file `build.rs` writes, so
+//! `every_module_of_the_directory_is_formatted` runs rustfmt on each module
+//! here, and `every_file_of_the_directory_is_a_module_of_the_target` holds
+//! the directory against the list.
+//!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there, and the version each simulator
@@ -351,6 +366,13 @@ mod nested_function_query;
 
 #[path = "../../tools/oracle/scratch.rs"]
 mod oracle_scratch;
+
+// The modules under `tests/elaboration_differential/` and, in `MODULES`,
+// their names: what `build.rs` writes from the directory.
+include!(concat!(
+    env!("OUT_DIR"),
+    "/elaboration_differential_modules.rs"
+));
 
 use differential_common::references;
 use oracle_scratch::Scratch;
@@ -2302,6 +2324,59 @@ fn reference_stderr(
 /// reference it is not compared with, when the references disagree on it,
 /// with why.
 type Case<'a> = (&'a str, &'a str, Language, Option<(&'a str, &'a str)>);
+
+/// Every `.rs` file of `tests/elaboration_differential/` is a module of
+/// this target and no other is: `build.rs` lists the directory, and a file
+/// it did not take would be a test that never runs.
+#[test]
+fn every_file_of_the_directory_is_a_module_of_the_target() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("elaboration_differential");
+    let mut found: Vec<String> = fs::read_dir(&directory)
+        .expect("the directory of the modules")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
+        .map(|path| {
+            path.file_stem()
+                .expect("a file has a stem")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found, MODULES,
+        "the modules `build.rs` listed and the files of the directory"
+    );
+}
+
+/// `cargo fmt` reads a target from its root and follows its `mod`
+/// declarations, and the ones of the modules under
+/// `tests/elaboration_differential/` stand in the file `build.rs` writes to
+/// `OUT_DIR`, where it does not look: each module is passed to it here.
+#[test]
+fn every_module_of_the_directory_is_formatted() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("elaboration_differential");
+    let output = Command::new("cargo")
+        .args(["fmt", "--check", "--"])
+        .args(
+            MODULES
+                .iter()
+                .map(|module| directory.join(format!("{module}.rs"))),
+        )
+        .output()
+        .expect("run `cargo fmt`, which rust-toolchain.toml pins");
+    assert!(
+        output.status.success(),
+        "a module of {} is not as rustfmt writes it:\n{}",
+        directory.display(),
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
 
 #[test]
 fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters() {
@@ -14670,6 +14745,144 @@ fn the_delay_and_the_strength_of_a_primitive_instance_are_read_as_the_references
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A `udp_instance` takes an `output_terminal` and at least one
+/// `input_terminal` (IEEE 1364-2005 A.5.4; IEEE 1800-2017 A.5.4 the same).
+/// The parser counts the terminals of an instantiation only under a drive
+/// strength, which a module instance cannot carry; a bare `#` may hold the
+/// parameter values of a module, so `p #1 u1 (o);` is not counted. The
+/// references are no oracle for the count, read as Verilog-2005: both
+/// refuse a drive strength with a syntax error, whatever the number of
+/// terminals. An instance of a primitive with one terminal and no
+/// strength, `p #1 u1 (o);`, Icarus Verilog 13.0 parses and refuses at
+/// elaboration, and Verilator 5.054 reads with a `PINMISSING` warning. A
+/// deferred assertion written at the level of a module,
+/// `assert #0 (a != 0);`, Icarus Verilog reads as an instance of a module
+/// `assert` and refuses for the unknown module, and Verilator refuses with
+/// a syntax error; the parser reads it, as it reads any instantiation of
+/// one connection. `docs/syntax.md` records the disagreements.
+#[test]
+fn the_terminals_of_a_primitive_instance_are_counted_only_under_a_drive_strength() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "primitive-terminals");
+    /// What a reference does with a program.
+    #[derive(Clone, Copy)]
+    enum Verdict {
+        /// Accepts it, with this text on its stderr.
+        Warns(&'static str),
+        /// Refuses it with a syntax error.
+        SyntaxError,
+        /// Parses it, and a later stage refuses it with this text on its
+        /// stderr.
+        RefusesLater(&'static str),
+    }
+    let primitive = |item: &str| {
+        format!(
+            "primitive p (o, i);\n  output o;\n  input i;\n  table\n    \
+             0 : 0;\n    1 : 1;\n  endtable\nendprimitive\nmodule top;\n  \
+             wire o, i;\n  {item}\n  wire tail;\nendmodule\n"
+        )
+    };
+    // The item, whether the parser reads it, and what Icarus Verilog and
+    // Verilator do with the program, read as Verilog-2005.
+    let forms = [
+        (
+            "p u1 (o);",
+            true,
+            Verdict::RefusesLater("Wrong number of ports. Expecting 2, got 1."),
+            Verdict::Warns("PINMISSING"),
+        ),
+        (
+            "p #1 u1 (o);",
+            true,
+            Verdict::RefusesLater("Wrong number of ports. Expecting 2, got 1."),
+            Verdict::Warns("PINMISSING"),
+        ),
+        (
+            "p (strong0, strong1) u1 (o);",
+            false,
+            Verdict::SyntaxError,
+            Verdict::SyntaxError,
+        ),
+        (
+            "p (strong0, strong1) (o);",
+            false,
+            Verdict::SyntaxError,
+            Verdict::SyntaxError,
+        ),
+        (
+            "p (strong0, strong1) u1 (o, i);",
+            true,
+            Verdict::SyntaxError,
+            Verdict::SyntaxError,
+        ),
+    ];
+    let mut programs: Vec<(String, String, bool, Verdict, Verdict)> = forms
+        .iter()
+        .map(|(item, here, icarus, verilator)| {
+            (
+                (*item).to_owned(),
+                primitive(item),
+                *here,
+                *icarus,
+                *verilator,
+            )
+        })
+        .collect();
+    programs.push((
+        "assert #0 (a != 0);".to_owned(),
+        "module top;\n  wire a;\n  assert #0 (a != 0);\n  wire tail;\nendmodule\n".to_owned(),
+        true,
+        Verdict::RefusesLater("Unknown module type: assert"),
+        Verdict::SyntaxError,
+    ));
+
+    // What was recorded of a reference, when it did something else.
+    let recorded = |accepted: bool, output: &str, verdict: Verdict| -> Result<(), &str> {
+        match verdict {
+            Verdict::Warns(warning) => (accepted && output.contains(warning))
+                .then_some(())
+                .ok_or("read it with a warning on its stderr"),
+            Verdict::SyntaxError => (!accepted && output.contains("syntax error"))
+                .then_some(())
+                .ok_or("refuse it with a syntax error"),
+            Verdict::RefusesLater(line) => {
+                (!accepted && !output.contains("syntax error") && output.contains(line))
+                    .then_some(())
+                    .ok_or("parse it and refuse it at elaboration")
+            }
+        }
+    };
+    let mut failures = Vec::new();
+    for (index, (item, source, here, icarus, verilator)) in programs.iter().enumerate() {
+        let parsed = Language::Verilog2005.parse(source);
+        if parsed.is_ok() != *here {
+            failures.push(format!(
+                "`{item}`: the parser {} it: {}",
+                if *here { "refuses" } else { "reads" },
+                parsed.render("top.v")
+            ));
+        }
+        let path = work.path().join(format!("form{index}.v"));
+        fs::write(&path, source).expect("the source");
+        for (simulator, _path, version) in &references {
+            let flags = reference_flags(simulator, Language::Verilog2005);
+            let model = work.path().join("form.vvp");
+            let (accepted, output) = reference_stderr(simulator, &flags, &path, &model);
+            let verdict = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            if let Err(expected) = recorded(accepted, &output, *verdict) {
+                failures.push(format!(
+                    "`{item}`: {simulator} {version} was recorded to {expected}: {output}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A `#value` after the name of a module is its first ordered parameter
 /// value where the value is a number, a form Annex A gives the instance of
 /// a primitive alone (`udp_instantiation`). Icarus Verilog 13.0 and
@@ -23555,6 +23768,214 @@ fn root_paths_are_targets_of_assignments_as_verilator_writes_them() {
         } else {
             let ran = ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
             assert_eq!(lines(&ran), printed, "{simulator} {version}");
+        }
+    }
+}
+
+/// A name that opens with the `package_scope` of the compilation unit,
+/// `$unit ::` (IEEE 1800-2017 A.1.9, §3.12.1), is the target of each
+/// assignment and the event of a trigger as a path from `$root` is (A.8.5
+/// `variable_lvalue`, A.4.2 `net_lvalue`, A.6.5 `event_trigger`): Verilator
+/// 5.054 reads each form and writes the object of the compilation unit, and
+/// Icarus Verilog 13.0 refuses each with a syntax error, as it refuses
+/// `$unit::x = 1;`. The initialization of a `for` header (A.6.8) takes a
+/// `variable_lvalue` too, and there Verilator refuses as well. A `defparam`
+/// and a `disable` name a parameter or a block that no `package_scope`
+/// precedes, and each is a syntax error both references make. Elaboration
+/// reads no name through `$unit ::` yet: it reports each target as it
+/// reports `$unit::x = 1;`, once at each name, and the two errors at the
+/// `$unit`.
+#[test]
+fn unit_scope_targets_are_read_as_verilator_reads_them() {
+    type Read = Result<(), &'static str>;
+    // The declarations of the compilation unit: the first four lines of each program.
+    let unit = concat!("int x;\n", "wire [3:0] w;\n", "event e;\n", "int i;\n");
+    // What a name through `$unit ::` is in `top`, whether elaboration reads
+    // it, and what each reference does with it.
+    let rows: [(&str, &str, bool, Read, Read); 4] = [
+        (
+            "as the target of each assignment and as the event of a trigger",
+            concat!(
+                "  assign $unit::w = 1;\n",
+                "  initial begin\n",
+                "    $unit::x = 1; force $unit::x = 3; release $unit::x;\n",
+                "    assign $unit::x = 4; deassign $unit::x; ++$unit::x; --$unit::x;\n",
+                "    -> $unit::e; ->> $unit::e;\n",
+                "  end\n",
+            ),
+            true,
+            Err("syntax error"),
+            Ok(()),
+        ),
+        (
+            "in the initialization of a `for` header",
+            "  initial for ($unit::i = 0; $unit::i < 2; $unit::i++) ;\n",
+            true,
+            Err("syntax error"),
+            Err("syntax error, unexpected IDENTIFIER, expecting IDENTIFIER-for-type"),
+        ),
+        (
+            "as the target of a `defparam`",
+            "  leaf u(); defparam $unit::top.u.P = 3;\n",
+            false,
+            Err("syntax error"),
+            Err("syntax error, unexpected $unit"),
+        ),
+        (
+            "as the block or the task of a `disable`",
+            "  initial disable $unit::b;\n",
+            false,
+            Err("syntax error"),
+            Err("syntax error, unexpected $unit"),
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "unit-scope-targets");
+    let mut failures = Vec::new();
+    for (index, (form, items, read, icarus, verilator)) in rows.iter().enumerate() {
+        let program = format!(
+            "{unit}module leaf; parameter P = 1; endmodule\nmodule top;\n{items}endmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&program);
+        assert_eq!(parsed.is_ok(), *read, "{form}: {}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(!found.design.is_complete(), "{form}");
+        // Where each `$unit ::` of `top` stands, as a diagnostic names it.
+        // The declarations of the compilation unit are not elaborated yet
+        // either, and report the same in each program: left out.
+        let names: Vec<String> = program
+            .lines()
+            .enumerate()
+            .skip(5)
+            .flat_map(|(line, text)| {
+                text.match_indices("$unit::")
+                    .map(move |(at, _)| format!("{}:{}", line + 1, at + 1))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(!names.is_empty(), "{form}");
+        let reported: Vec<String> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| !diagnostic.message.starts_with("an item of IEEE 1800"))
+            .map(|diagnostic| {
+                let position = diagnostic
+                    .loc
+                    .and_then(|loc| found.design.position(loc))
+                    .expect("a position")
+                    .to_string();
+                format!("{position}: {}", diagnostic.message)
+            })
+            .collect();
+        let hierarchical = format!(
+            "a hierarchical reference ({}) is not elaborated yet",
+            Section::Names.citation()
+        );
+        if *read {
+            let wanted: Vec<String> = names
+                .iter()
+                .map(|at| format!("top.sv:{at}: {hierarchical}"))
+                .collect();
+            assert_eq!(reported, wanted, "{form}: {}", found.render());
+        } else {
+            let at_unit = format!("top.sv:{}: expected a name", names[0]);
+            assert!(
+                reported.contains(&at_unit),
+                "{form}: {at_unit} is not among {reported:?}\n{}",
+                found.render()
+            );
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        let model = work.path().join(format!("case{index}.vvp"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let expected = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            let as_recorded = match expected {
+                Ok(()) => accepted,
+                Err(message) => !accepted && printed.contains(message),
+            };
+            if !as_recorded {
+                failures.push(format!(
+                    "{simulator} {version} reads a name through `$unit ::` {form} otherwise than \
+                     recorded: {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // Verilator writes the objects of the compilation unit through each
+    // form: the net of a continuous assignment, the variable of a `force`,
+    // of a procedural `assign`, of `++` and `--`, and the events of a
+    // blocking and of a nonblocking trigger, each of which resumes the
+    // process waiting for it.
+    let program = concat!(
+        "int x;\n",
+        "wire [3:0] w;\n",
+        "event e, f;\n",
+        "int n = 0, m = 0;\n",
+        "module top;\n",
+        "  assign $unit::w = 1;\n",
+        "  always @($unit::e) $unit::n = $unit::n + 1;\n",
+        "  always @($unit::f) $unit::m = $unit::m + 1;\n",
+        "  initial begin\n",
+        "    $unit::x = 1;\n",
+        "    #1 $display(\"unit x=%0d w=%0d\", $unit::x, $unit::w);\n",
+        "    force $unit::x = 2;\n",
+        "    #1 $display(\"unit forced %0d\", $unit::x);\n",
+        "    release $unit::x;\n",
+        "    #1 $display(\"unit released %0d\", $unit::x);\n",
+        "    assign $unit::x = 3;\n",
+        "    #1 $display(\"unit assigned %0d\", $unit::x);\n",
+        "    deassign $unit::x;\n",
+        "    #1 $display(\"unit deassigned %0d\", $unit::x);\n",
+        "    ++$unit::x;\n",
+        "    --$unit::x;\n",
+        "    #1 $display(\"unit incdec %0d\", $unit::x);\n",
+        "    -> $unit::e;\n",
+        "    ->> $unit::f;\n",
+        "    #1 $display(\"unit events %0d %0d\", $unit::n, $unit::m);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let source = work.path().join("run.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in &references {
+        let ran = if *simulator == "iverilog" {
+            run_iverilog(&source, work.path(), 4)
+        } else {
+            run_verilator(&source, work.path(), 4)
+        };
+        if *simulator == "iverilog" {
+            let Err(refused) = ran else {
+                panic!("{simulator} {version} reads a program with `$unit ::`")
+            };
+            assert!(
+                refused.contains("syntax error"),
+                "{simulator} {version}: {refused}"
+            );
+        } else {
+            let ran = ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(
+                lines(&ran),
+                [
+                    "unit assigned 3",
+                    "unit deassigned 3",
+                    "unit events 1 1",
+                    "unit forced 2",
+                    "unit incdec 3",
+                    "unit released 2",
+                    "unit x=1 w=1",
+                ],
+                "{simulator} {version}"
+            );
         }
     }
 }

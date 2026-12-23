@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T16:18:18Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T20:03:08Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -51,21 +51,13 @@ Issues currently being built (`loom:building`).
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
 - **#687**: preproc: `include "/dev/null"` is refused as not found, where both references read an empty file
-- **#993**: names: a member read on an untyped formal of a let, property, sequence or checker is refused
-- **#995**: A parameter that collides with an argument is reported twice when a function is both constant-called and called
-- **#1013**: syntax: a primitive instance with one terminal is read, and udp_instance needs an output and at least one input
-- **#1016**: elab: read `#5` and `#(1:2:3)` after a module name as parameter values
-- **#1028**: elab: `timeunit 1_0ns;` is refused, though a time literal admits an underscore
-- **#1034**: Elaboration refuses an escaped identifier as the genvar in a loop generate header
+- **#1038**: A function header read of a name that a block of the body declares is taken from the enclosing scope, with no diagnostic
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#1020**: fix: read a member of an untyped formal of a let or an assertion
-- **#1031**: feat(elab): hold a scope named as an argument of a system task
-- **#1032**: fix: read an underscore in the number of a timeunit declaration
-- **#1037**: fix: match escaped and plain spellings of a genvar in generate loops
+- **#1048**: fix: refuse a header read of the name of a block of a function body
 
 ## Approved (Awaiting Merge)
 
@@ -82,12 +74,7 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#993**: names: a member read on an untyped formal of a let, property, sequence or checker is refused *(curated)*
-- **#995**: A parameter that collides with an argument is reported twice when a function is both constant-called and called *(curated)*
-- **#1013**: syntax: a primitive instance with one terminal is read, and udp_instance needs an output and at least one input *(curated)*
-- **#1016**: elab: read `#5` and `#(1:2:3)` after a module name as parameter values *(curated)*
-- **#1028**: elab: `timeunit 1_0ns;` is refused, though a time literal admits an underscore *(curated)*
-- **#1034**: Elaboration refuses an escaped identifier as the genvar in a loop generate header *(curated)*
+- **#1038**: A function header read of a name that a block of the body declares is taken from the enclosing scope, with no diagnostic *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -114,11 +101,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 13 |
+| In Progress (`loom:building`) | 8 |
 | Held, no other bucket | 6 |
-| PRs awaiting review | 4 |
+| PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 3 |
-| Curated | 9 |
+| Curated | 4 |
 | Architect / Hermit proposals | 6 |
 | Active epics | 5 |
 <!-- guide:plan-body:end -->
