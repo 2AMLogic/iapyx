@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T20:03:08Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T22:17:44Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -51,13 +51,13 @@ Issues currently being built (`loom:building`).
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
 - **#687**: preproc: `include "/dev/null"` is refused as not found, where both references read an empty file
-- **#1038**: A function header read of a name that a block of the body declares is taken from the enclosing scope, with no diagnostic
+- **#1056**: syntax: a part-select in the instance part of a disable target is accepted, disable a[1:0].b;
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#1048**: fix: refuse a header read of the name of a block of a function body
+- **#1054**: feat(elab): read a call and a disable through a hierarchy
 
 ## Approved (Awaiting Merge)
 
@@ -74,7 +74,7 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#1038**: A function header read of a name that a block of the body declares is taken from the enclosing scope, with no diagnostic *(curated)*
+- **#1056**: syntax: a part-select in the instance part of a disable target is accepted, disable a[1:0].b; *(curated)*
 
 ## Proposed (Architect / Hermit)
 
