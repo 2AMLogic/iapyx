@@ -164,7 +164,9 @@ impl Elaborator<'_> {
 
     /// A procedural process: an `initial`, a `final` or an `always`
     /// construct, with the delay or event control that opens it (IEEE
-    /// 1364-2005 clause 9; IEEE 1800 §9.2).
+    /// 1364-2005 clause 9; IEEE 1800 §9.2). The rules of its statement that
+    /// need neither a type nor a scope, those of a `break`, a `continue`
+    /// and a `return`, are read once from its syntax before it is lowered.
     pub(crate) fn process(&mut self, ctx: Ctx, node: SyntaxNode) {
         let loc = self.loc(&node);
         let construct = match node.first_token_text() {
@@ -186,6 +188,10 @@ impl Elaborator<'_> {
             in_process: true,
             ..ctx
         };
+        let enclosing = self.refusals.replace(crate::body_rules::refusals(
+            crate::body_rules::Body::Process,
+            std::iter::once(ast::Stmt::from_syntax(statement.clone())),
+        ));
         let body = match node
             .children()
             .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL))
@@ -196,6 +202,7 @@ impl Elaborator<'_> {
             }
             None => self.lower_stmt(ctx, &statement),
         };
+        self.refusals = enclosing;
         self.builder.add_process(Process {
             kind: ProcessKind::Procedural { construct, body },
             instance: ctx.instance,

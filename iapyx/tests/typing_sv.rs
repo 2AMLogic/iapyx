@@ -14164,6 +14164,71 @@ fn call_statements_of_a_constant_function_report_what_breaks_a_rule() {
     }
 }
 
+/// The rules of the body of a constant function that need neither a type
+/// nor a scope are those of any function and of any loop (IEEE 1800 §12.8,
+/// §13.4.1, §13.4.4), decided once for this reader and for elaboration: a
+/// `break` and a `continue` outside a loop and a `return` without a value
+/// are errors where they stand, in a statement that does not run and in a
+/// call that is not made too, as both references refuse them. A `break` and
+/// a `continue` in a loop and a `return` with a value are read.
+#[test]
+fn a_constant_function_reports_a_jump_outside_a_loop_and_a_return_without_a_value() {
+    for (statement, reported, message) in [
+        (
+            "break;",
+            "break;",
+            "a `break` outside a loop in a constant function",
+        ),
+        (
+            "continue;",
+            "continue;",
+            "a `continue` outside a loop in a constant function",
+        ),
+        (
+            "if (0) break;",
+            "break;",
+            "a `break` outside a loop in a constant function",
+        ),
+        (
+            "return;",
+            "return;",
+            "a `return` without a value in a constant function",
+        ),
+        (
+            "if (0) return;",
+            "return;",
+            "a `return` without a value in a constant function",
+        ),
+    ] {
+        for (prefix, call) in [("", "f()"), ("if (0)", "f()"), ("", "1 ? 0 : f()")] {
+            let source = format!(
+                "function automatic int f(); {prefix} {statement} return 1; endfunction \
+                 localparam int R = {call};"
+            );
+            let (found, at) = one_diagnostic(&source);
+            assert!(found.contains(message), "{source}: {found}");
+            assert_eq!(at, reported, "{source}: {found}");
+        }
+    }
+    let scope = scope_of_sv(
+        "function automatic int f(input int n); int s = 0; \
+         for (int i = 0; i < 4; i++) begin if (i == 2) continue; if (i == n) break; s = s + i; end \
+         if (n == 1) return s; return -1; endfunction",
+    );
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "f(1)", &mut diagnostics).and_then(|value| value.to_i128()),
+        Some(0)
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "f(9)", &mut diagnostics).and_then(|value| value.to_i128()),
+        Some(-1)
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+}
+
 /// A call of a function as a statement of a constant function is typed
 /// where no value is read (IEEE 1800-2017 §13.4): in the untaken arm of a
 /// branch of a constant call, with its arguments checked in the types of

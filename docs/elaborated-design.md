@@ -576,7 +576,14 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   initializer, and those of an initialized variable written `static`.
   The other declaration diagnostics wait until
   a call reaches the subroutine. A function only a constant expression calls
-  has its body read by the constant evaluator. A call in an expression
+  has its body read by the constant evaluator. The rules of a body that
+  need neither a type nor a scope are decided once for the two readers, in
+  `iapyx/src/body_rules.rs`, as `iapyx/src/connections.rs` decides the
+  rules of a connection list for name resolution and for elaboration: a
+  `break` and a `continue` outside a loop, a `return` the subroutine does
+  not return, a timing control in a function and the loop variables of a
+  `foreach`, each reported by the reader that meets the body, where the
+  statement stands and in the words of that reader. A call in an expression
   or as a statement names the subroutine it declares, and the nearest
   declaration supplies it; a task called without parentheses, `nop;`, is
   a call with no arguments. A named argument binds to the argument of its

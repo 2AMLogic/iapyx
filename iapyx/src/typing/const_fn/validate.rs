@@ -6,6 +6,7 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind::*, SyntaxNode};
 
+use crate::body_rules::{self, Body, Refusal, Refusals, Rule, Timing};
 use crate::typing::data_type::DataType;
 use crate::typing::declaration::{declares_enum, enum_member_names, name_range};
 use crate::typing::evaluator::SkippedReads;
@@ -167,6 +168,7 @@ pub(super) fn constant_expression(
         site,
         WalkSite::Expression(None),
         Some(&mut calls),
+        None,
     )?;
     Ok(())
 }
@@ -188,6 +190,7 @@ pub(super) fn skipped_operand(
         site,
         WalkSite::Expression(Some((reads, Some(&[])))),
         Some(&mut calls),
+        None,
     )?;
     referenced_bodies(calls, site, Some(reads))
 }
@@ -355,6 +358,7 @@ fn referenced_bodies(
                             .map(|(reads, path)| (*reads, Some(path.as_slice()))),
                     ),
                     Some(&mut callees),
+                    None,
                 )?;
             }
         }
@@ -398,7 +402,24 @@ fn function_body(
         .map(|node| Visit::Node(node, Access::Read))
         .collect();
     pending.reverse();
-    walk(pending, locals, scope, WalkSite::FunctionBody(reads), calls)
+    // The rules of the body that need neither a type nor a scope, a jump
+    // outside a loop, a `return` the function does not return and a timing
+    // control, are read once from its syntax before the body is walked; a
+    // loop variable is reported where the header is read.
+    let refusals = body_rules::refusals(
+        Body::Function {
+            void: function.return_type() == Some("void"),
+        },
+        function.statements(),
+    );
+    walk(
+        pending,
+        locals,
+        scope,
+        WalkSite::FunctionBody(reads),
+        calls,
+        Some(&refusals),
+    )
 }
 
 fn walk(
@@ -407,6 +428,7 @@ fn walk(
     scope: &dyn Resolver,
     site: WalkSite<'_>,
     mut calls: Option<&mut Vec<ReferencedCall>>,
+    refusals: Option<&Refusals>,
 ) -> Result<DisableTargets, BodyError> {
     let at_site = matches!(site, WalkSite::Expression(_));
     let mut disable_targets = DisableTargets::new();
@@ -449,11 +471,23 @@ fn walk(
                 Access::Names
             };
         }
+        // What the body refuses by its syntax alone, other than a loop
+        // variable, which is reported where the header is read, whether or
+        // not the statement runs.
+        if let Some(error) = refusals
+            .and_then(|refusals| {
+                refusals.at(node.text_range()).iter().find(|refusal| {
+                    !matches!(
+                        refusal.rule,
+                        Rule::LoopVariableOfArray | Rule::LoopVariableTwice { .. }
+                    )
+                })
+            })
+            .map(|refusal| refused(refusal, &node))
+        {
+            return Err(error);
+        }
         let message = match node.kind() {
-            DELAY_CONTROL | EVENT_CONTROL | CYCLE_DELAY => {
-                Some("a timing control in a constant function")
-            }
-            WAIT_STMT | WAIT_ORDER_STMT => Some("a wait in a constant function"),
             NONBLOCKING_ASSIGN => Some("a nonblocking assignment in a constant function"),
             PAR_BLOCK => Some("a parallel block in a constant function"),
             EVENT_TRIGGER => Some("an event trigger in a constant function"),
@@ -583,17 +617,23 @@ fn walk(
                 let foreach = ast::ForeachStmt::from_syntax(node.clone());
                 let mut names: Vec<(String, TextRange)> = Vec::new();
                 for variable in foreach.loop_variable_slots().into_iter().flatten() {
-                    let name = variable.text().to_owned();
-                    if names
-                        .iter()
-                        .any(|(seen, _)| identifier_key(seen) == identifier_key(&name))
-                    {
+                    let twice = refusals
+                        .map(|refusals| refusals.at(variable.text_range()))
+                        .is_some_and(|found| {
+                            found.iter().any(|refusal| {
+                                matches!(refusal.rule, Rule::LoopVariableTwice { .. })
+                            })
+                        });
+                    if twice {
                         return Err(BodyError::Invalid(
                             variable.text_range(),
-                            format!("`{name}` is declared twice in the header of this `foreach`"),
+                            format!(
+                                "`{}` is declared twice in the header of this `foreach`",
+                                variable.text()
+                            ),
                         ));
                     }
-                    names.push((name, variable.text_range()));
+                    names.push((variable.text().to_owned(), variable.text_range()));
                 }
                 pending.extend(
                     names
@@ -765,6 +805,45 @@ pub(super) fn declared_twice(name: &str, at: TextRange) -> BodyError {
         at,
         format!("`{}` is declared twice in this scope", identifier_key(name)),
     )
+}
+
+/// What a rule the statements of a constant function refuse says, where it
+/// stands. The rules are those of any function and of any loop (IEEE 1800
+/// §12.8, §12.7.3, §13.4.1, §13.4.4), which both references refuse alike.
+fn refused(refusal: &Refusal, node: &SyntaxNode) -> BodyError {
+    let name = || node.text_at(refusal.at);
+    let message = match refusal.rule {
+        Rule::Jump { keyword } => format!("a `{keyword}` outside a loop in a constant function"),
+        Rule::JumpAcrossFork { keyword } => format!(
+            "a `{keyword}` inside a fork-join block of a constant function, to control a loop \
+             outside the block"
+        ),
+        Rule::ReturnOutsideBody => {
+            "a `return` outside the body of a task or a function in a constant function".to_owned()
+        }
+        Rule::ReturnInFork => {
+            "a `return` inside a fork-join block of a constant function".to_owned()
+        }
+        Rule::ReturnsWithValue => {
+            "a `return` with a value in a constant function declared `void`".to_owned()
+        }
+        Rule::ReturnsWithoutValue => "a `return` without a value in a constant function".to_owned(),
+        Rule::Timing(Timing::Wait | Timing::WaitOrder) => {
+            "a wait in a constant function".to_owned()
+        }
+        Rule::Timing(_) | Rule::TimingWithinStatement(_) => {
+            "a timing control in a constant function".to_owned()
+        }
+        Rule::LoopVariableOfArray => format!(
+            "`{}` is a loop variable that hides the array name in this `foreach`",
+            name()
+        ),
+        Rule::LoopVariableTwice { .. } => format!(
+            "`{}` is declared twice in the header of this `foreach`",
+            name()
+        ),
+    };
+    BodyError::Invalid(refusal.at, message)
 }
 
 /// Insert a declaration after checking the real names in its lexical scope.

@@ -1,0 +1,679 @@
+//! The rules of the statements of the body of a task or a function that
+//! need neither a type nor a scope, decided once for elaboration and for
+//! the constant-function reader (IEEE 1800 §12.8, §12.7.3, §13.4.1,
+//! §13.4.4). Each reads the body its own way, and each held a copy of these
+//! rules; the copies drifted, and the design refused in one reader what it
+//! accepted in the other. The function below walks the statements and
+//! returns what they refuse, as data: where a reader reports a refusal, and
+//! in what words, stays in the reader. The statement of a process is read
+//! the same way, for the rules of a jump and of `return`.
+//!
+//! What needs a type or a scope is not decided here: how many loop
+//! variables an array has dimensions for, what a statement may write, and
+//! what a constant function may not hold beyond these rules.
+
+use std::collections::HashMap;
+
+use iapyx_syntax::ast::{self, AstNode, StmtKind};
+use iapyx_syntax::text::TextRange;
+use iapyx_syntax::SyntaxKind::{CYCLE_DELAY, DELAY_CONTROL, EVENT_CONTROL};
+use iapyx_syntax::SyntaxNode;
+
+use crate::typing::scope::identifier_key;
+
+/// What the statements belong to: what a `return` in them ends, and
+/// whether they may wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Body {
+    /// The statement of a process, where a `return` ends no subroutine.
+    Process,
+    Task,
+    /// A function, `void` when it is declared `void` (IEEE 1800 §13.5.1).
+    Function {
+        void: bool,
+    },
+}
+
+/// What waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Timing {
+    /// A delay control, `#`.
+    Delay,
+    /// An event control, `@`.
+    Event,
+    /// A cycle delay, `##`.
+    Cycle,
+    /// `wait`, and `wait fork`.
+    Wait,
+    /// `wait_order`.
+    WaitOrder,
+}
+
+/// A rule of the body that a statement refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rule {
+    /// `break` or `continue` with no loop around it (IEEE 1800 §12.8).
+    Jump { keyword: &'static str },
+    /// `break` or `continue` inside a fork-join block, with the loop it
+    /// would control outside the block (IEEE 1800 §12.8).
+    JumpAcrossFork { keyword: &'static str },
+    /// `return` outside the body of a task or a function (IEEE 1800
+    /// §13.4.1, §13.5.1).
+    ReturnOutsideBody,
+    /// `return` inside a fork-join block of the body (IEEE 1800 §9.2.3).
+    ReturnInFork,
+    /// `return expression;` in a task or in a function declared `void`
+    /// (IEEE 1800 §13.4.1, §13.5.1).
+    ReturnsWithValue,
+    /// `return;` in a function that returns a value (IEEE 1800 §13.4.1).
+    ReturnsWithoutValue,
+    /// A delay, an event control, a cycle delay, a `wait` or a
+    /// `wait_order` that is a statement of a function (IEEE 1364-2005
+    /// §10.3.1; IEEE 1800 §13.4.4).
+    Timing(Timing),
+    /// A delay, an event control or a cycle delay written inside an
+    /// assignment or an event trigger of a function (IEEE 1800 §13.4.4).
+    TimingWithinStatement(Timing),
+    /// A loop variable of a `foreach` with the name of its array (IEEE
+    /// 1800 §12.7.3).
+    LoopVariableOfArray,
+    /// A loop variable of a `foreach` whose name an earlier one of the
+    /// header has; `first` is where that one stands (IEEE 1800 §12.7.3).
+    LoopVariableTwice { first: TextRange },
+}
+
+/// One rule a statement of the body refuses, and where it stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    /// The statement, or the `return`, the control or the loop variable
+    /// in it, that refuses.
+    pub at: TextRange,
+    /// The rule refused.
+    pub rule: Rule,
+}
+
+/// The refusals of one body, by where each stands.
+#[derive(Debug, Default)]
+pub(crate) struct Refusals {
+    at: HashMap<TextRange, Vec<Refusal>>,
+}
+
+impl Refusals {
+    /// The refusals that stand at `at`, in the order the body writes them.
+    pub(crate) fn at(&self, at: TextRange) -> &[Refusal] {
+        self.at.get(&at).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The rules the statements `statements` refuse as the body `body`: the
+/// statements of a task or a function, or the one statement of a process.
+/// Every statement is read, in both arms of a branch and in the body of a
+/// loop, whether or not a call runs it. A `randsequence` is a boundary: a
+/// `break` and a `return` in one of its productions belong to it, not to
+/// the loop or the subroutine around it, so its productions are not read.
+pub(crate) fn refusals(body: Body, statements: impl Iterator<Item = ast::Stmt>) -> Refusals {
+    let mut found = Vec::new();
+    let mut reader = Reader {
+        body,
+        found: &mut found,
+    };
+    for statement in statements {
+        reader.statement(&statement, Site::TOP);
+    }
+    let mut at = Refusals::default();
+    for refusal in found {
+        at.at.entry(refusal.at).or_default().push(refusal);
+    }
+    at
+}
+
+/// The loop variables of the header of a `foreach` that refuse a rule, in
+/// the order of the header: `array` is the array the header names, and
+/// `slots` its loop variables, `None` for an empty slot. A name is compared
+/// by `identifier_key`, so an escaped identifier is the simple identifier
+/// it spells (IEEE 1364-2005 §2.7.1).
+pub(crate) fn loop_variables(
+    array: Option<&ast::PathExpr>,
+    slots: &[Option<SyntaxNode>],
+) -> Vec<(SyntaxNode, Rule)> {
+    let array = array.and_then(|path| path.name()).map(identifier_key);
+    let mut seen: Vec<(TextRange, String)> = Vec::new();
+    let mut refused = Vec::new();
+    for variable in slots.iter().flatten() {
+        let key = identifier_key(variable.text());
+        if Some(key) == array {
+            refused.push((variable.clone(), Rule::LoopVariableOfArray));
+        }
+        if let Some((first, _)) = seen.iter().rev().find(|(_, name)| name == key) {
+            refused.push((variable.clone(), Rule::LoopVariableTwice { first: *first }));
+        }
+        seen.push((variable.text_range(), key.to_owned()));
+    }
+    refused
+}
+
+/// What encloses a statement.
+#[derive(Clone, Copy)]
+struct Site {
+    /// A loop encloses it with no fork-join block between them.
+    in_loop: bool,
+    /// A loop encloses it, a fork-join block between them or none.
+    in_any_loop: bool,
+    /// A fork-join block encloses it.
+    in_fork: bool,
+}
+
+impl Site {
+    const TOP: Site = Site {
+        in_loop: false,
+        in_any_loop: false,
+        in_fork: false,
+    };
+
+    /// The site of the statement of a loop.
+    fn within_loop(self) -> Self {
+        Self {
+            in_loop: true,
+            in_any_loop: true,
+            ..self
+        }
+    }
+
+    /// The site of a branch of a fork-join block.
+    fn within_fork(self) -> Self {
+        Self {
+            in_loop: false,
+            in_fork: true,
+            ..self
+        }
+    }
+}
+
+/// The walk over the statements of one body, recording what refuses a rule.
+struct Reader<'a> {
+    body: Body,
+    found: &'a mut Vec<Refusal>,
+}
+
+impl Reader<'_> {
+    fn refuse(&mut self, at: TextRange, rule: Rule) {
+        self.found.push(Refusal { at, rule });
+    }
+
+    /// A control or a `wait` that waits, in the body of a function alone.
+    fn timing(&mut self, at: TextRange, timing: Timing, rule: fn(Timing) -> Rule) {
+        if matches!(self.body, Body::Function { .. }) {
+            self.refuse(at, rule(timing));
+        }
+    }
+
+    /// A control written inside an assignment or an event trigger.
+    fn control_within(&mut self, statement: &SyntaxNode) {
+        let control = statement
+            .children()
+            .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL | CYCLE_DELAY));
+        let Some(control) = control else {
+            return;
+        };
+        let timing = match control.kind() {
+            DELAY_CONTROL => Timing::Delay,
+            EVENT_CONTROL => Timing::Event,
+            _ => Timing::Cycle,
+        };
+        self.timing(control.text_range(), timing, Rule::TimingWithinStatement);
+    }
+
+    fn optional(&mut self, statement: Option<&ast::Stmt>, site: Site) {
+        if let Some(statement) = statement {
+            self.statement(statement, site);
+        }
+    }
+
+    /// The statements a node holds directly: an arm of a `case`, of a
+    /// `randcase`, an action block or a clocking block.
+    fn held(&mut self, node: &SyntaxNode, site: Site) {
+        for statement in node.children().filter_map(ast::Stmt::cast) {
+            self.statement(&statement, site);
+        }
+    }
+
+    /// One statement, and the statements it holds.
+    fn statement(&mut self, stmt: &ast::Stmt, site: Site) {
+        let range = stmt.syntax().text_range();
+        match stmt.kind() {
+            StmtKind::Break => {
+                if !site.in_loop {
+                    self.jump("break", range, site);
+                }
+            }
+            StmtKind::Continue => {
+                if !site.in_loop {
+                    self.jump("continue", range, site);
+                }
+            }
+            StmtKind::Return(written) => {
+                let at = written.syntax().text_range();
+                match self.body {
+                    Body::Process => self.refuse(at, Rule::ReturnOutsideBody),
+                    body => {
+                        if site.in_fork {
+                            self.refuse(at, Rule::ReturnInFork);
+                        }
+                        match (body, written.value().is_some()) {
+                            (Body::Task | Body::Function { void: true }, true) => {
+                                self.refuse(at, Rule::ReturnsWithValue);
+                            }
+                            (Body::Function { void: false }, false) => {
+                                self.refuse(at, Rule::ReturnsWithoutValue);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            StmtKind::Delay(control, inner) => {
+                self.timing(control.syntax().text_range(), Timing::Delay, Rule::Timing);
+                self.optional(inner.as_deref(), site);
+            }
+            StmtKind::Event(control, inner) => {
+                self.timing(control.syntax().text_range(), Timing::Event, Rule::Timing);
+                self.optional(inner.as_deref(), site);
+            }
+            StmtKind::Cycle(control, inner) => {
+                self.timing(control.syntax().text_range(), Timing::Cycle, Rule::Timing);
+                self.optional(inner.as_deref(), site);
+            }
+            StmtKind::Wait(written) => {
+                self.timing(written.syntax().text_range(), Timing::Wait, Rule::Timing);
+                self.optional(written.body().as_ref(), site);
+            }
+            StmtKind::WaitOrder(written) => {
+                self.timing(
+                    written.syntax().text_range(),
+                    Timing::WaitOrder,
+                    Rule::Timing,
+                );
+                self.optional(written.action().as_ref(), site);
+                self.optional(written.else_action().as_ref(), site);
+            }
+            StmtKind::Blocking(written) => self.control_within(written.syntax()),
+            StmtKind::Nonblocking(written) => self.control_within(written.syntax()),
+            StmtKind::Trigger(written) => self.control_within(written.syntax()),
+            StmtKind::Foreach(written) => {
+                for (variable, rule) in
+                    loop_variables(written.array().as_ref(), &written.loop_variable_slots())
+                {
+                    self.refuse(variable.text_range(), rule);
+                }
+                self.optional(written.body().as_ref(), site.within_loop());
+            }
+            StmtKind::Seq(block) => {
+                for statement in block.statements() {
+                    self.statement(&statement, site);
+                }
+            }
+            StmtKind::Par(block) => {
+                let fork = site.within_fork();
+                for statement in block.statements() {
+                    self.statement(&statement, fork);
+                }
+            }
+            StmtKind::If(written) => {
+                self.optional(written.then_branch().as_ref(), site);
+                self.optional(written.else_branch().as_ref(), site);
+            }
+            StmtKind::Case(written) => {
+                for arm in written.arms() {
+                    self.held(&arm, site);
+                }
+            }
+            StmtKind::For(written) => self.optional(written.body().as_ref(), site.within_loop()),
+            StmtKind::While(written) => self.optional(written.body().as_ref(), site.within_loop()),
+            StmtKind::DoWhile(written) => {
+                self.optional(written.body().as_ref(), site.within_loop())
+            }
+            StmtKind::Repeat(written) => self.optional(written.body().as_ref(), site.within_loop()),
+            StmtKind::Forever(written) => {
+                self.optional(written.body().as_ref(), site.within_loop())
+            }
+            StmtKind::Randcase(written) => {
+                for item in written.items() {
+                    self.held(item.syntax(), site);
+                }
+            }
+            StmtKind::ClockingBlock(written) => self.held(written.syntax(), site),
+            StmtKind::Assertion(written) => {
+                if let Some(action) = written.action() {
+                    self.held(action.syntax(), site);
+                }
+                self.optional(written.body().as_ref(), site);
+            }
+            StmtKind::Immediate(written) => {
+                if let Some(action) = written.action() {
+                    self.held(action.syntax(), site);
+                }
+                self.optional(written.body().as_ref(), site);
+            }
+            // A statement that holds no other, and a `randsequence`, whose
+            // productions are a boundary.
+            StmtKind::Null
+            | StmtKind::Unclassified
+            | StmtKind::Disable(_)
+            | StmtKind::ProcdAssign(_)
+            | StmtKind::Task(_)
+            | StmtKind::Macro(_)
+            | StmtKind::Expr(_)
+            | StmtKind::IncDec(_)
+            | StmtKind::Randsequence(_) => {}
+        }
+    }
+
+    fn jump(&mut self, keyword: &'static str, at: TextRange, site: Site) {
+        let rule = if site.in_any_loop {
+            Rule::JumpAcrossFork { keyword }
+        } else {
+            Rule::Jump { keyword }
+        };
+        self.refuse(at, rule);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iapyx_syntax::ast::{self, AstNode};
+    use iapyx_syntax::text::TextRange;
+    use iapyx_syntax::SyntaxKind::{FUNCTION_DECL, INITIAL, TASK_DECL};
+    use iapyx_syntax::SyntaxNode;
+
+    use super::{refusals, Body, Rule, Timing};
+
+    type Refused = Vec<(String, Rule)>;
+
+    /// What the statements of the body of the one task or function of
+    /// `source` refuse, in the order of the body: the text that refuses,
+    /// and the rule.
+    fn body(source: &str, kind: Body) -> Refused {
+        let parsed = iapyx_syntax::parse_systemverilog(source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let root = parsed.syntax();
+        let decl = root
+            .descendants()
+            .find(|node| matches!(node.kind(), FUNCTION_DECL | TASK_DECL))
+            .expect("the subroutine");
+        read(&root, kind, decl.children().filter_map(ast::Stmt::cast))
+    }
+
+    /// What the statement of the one process of `source` refuses.
+    fn process(source: &str) -> Refused {
+        let parsed = iapyx_syntax::parse_systemverilog(source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let root = parsed.syntax();
+        let initial = root
+            .descendants()
+            .find(|node| node.kind() == INITIAL)
+            .expect("the process");
+        read(
+            &root,
+            Body::Process,
+            initial.children().filter_map(ast::Stmt::cast),
+        )
+    }
+
+    fn read(root: &SyntaxNode, kind: Body, statements: impl Iterator<Item = ast::Stmt>) -> Refused {
+        let mut found: Vec<_> = refusals(kind, statements)
+            .at
+            .into_values()
+            .flatten()
+            .collect();
+        found.sort_by_key(|refusal| refusal.at.start);
+        found
+            .into_iter()
+            .map(|refusal| (root.text_at(refusal.at).to_owned(), refusal.rule))
+            .collect()
+    }
+
+    const FUNCTION: Body = Body::Function { void: false };
+    const VOID: Body = Body::Function { void: true };
+    const TASK: Body = Body::Task;
+
+    #[test]
+    fn a_jump_is_refused_outside_a_loop_and_across_a_fork_join_block() {
+        use Rule::{Jump, JumpAcrossFork};
+        let cases: [(&str, Refused); 12] = [
+            ("break;", vec![("break;".into(), Jump { keyword: "break" })]),
+            (
+                "continue;",
+                vec![(
+                    "continue;".into(),
+                    Jump {
+                        keyword: "continue",
+                    },
+                )],
+            ),
+            ("for (int i = 0; i < 3; i++) break;", vec![]),
+            ("while (n) begin begin if (n) continue; end end", vec![]),
+            (
+                "while (n) case (n) 1: break; default: return 1; endcase",
+                vec![],
+            ),
+            (
+                "do begin fork break; join end while (n);",
+                vec![("break;".into(), JumpAcrossFork { keyword: "break" })],
+            ),
+            ("fork for (int i = 0; i < 3; i++) break; join", vec![]),
+            ("fork begin while (n) break; end join", vec![]),
+            (
+                "fork break; join",
+                vec![("break;".into(), Jump { keyword: "break" })],
+            ),
+            (
+                "while (n) begin fork break; join end",
+                vec![("break;".into(), JumpAcrossFork { keyword: "break" })],
+            ),
+            (
+                "for (int i = 0; i < 3; i++) fork begin continue; end join_none",
+                vec![(
+                    "continue;".into(),
+                    JumpAcrossFork {
+                        keyword: "continue",
+                    },
+                )],
+            ),
+            (
+                "foreach (a[i]) begin fork break; join end",
+                vec![("break;".into(), JumpAcrossFork { keyword: "break" })],
+            ),
+        ];
+        for (statements, expected) in cases {
+            let source = format!(
+                "module top; int n; int a [2]; function int f(); {statements} endfunction endmodule"
+            );
+            assert_eq!(body(&source, FUNCTION), expected, "{statements}");
+        }
+    }
+
+    #[test]
+    fn a_return_is_refused_by_what_it_ends_and_by_its_value() {
+        use Rule::{ReturnInFork, ReturnsWithValue, ReturnsWithoutValue};
+        for (kind, statements, expected) in [
+            (
+                FUNCTION,
+                "return;",
+                vec![("return;".into(), ReturnsWithoutValue)],
+            ),
+            (FUNCTION, "return 1;", vec![]),
+            (
+                FUNCTION,
+                "if (n) return; else return 1;",
+                vec![("return;".into(), ReturnsWithoutValue)],
+            ),
+            (VOID, "return;", vec![]),
+            (
+                VOID,
+                "return 1;",
+                vec![("return 1;".into(), ReturnsWithValue)],
+            ),
+            (TASK, "return;", vec![]),
+            (
+                TASK,
+                "return 1;",
+                vec![("return 1;".into(), ReturnsWithValue)],
+            ),
+            (
+                FUNCTION,
+                "fork for (int i = 0; i < 3; i++) begin return; end join_none",
+                vec![
+                    ("return;".into(), ReturnInFork),
+                    ("return;".into(), ReturnsWithoutValue),
+                ],
+            ),
+            (
+                TASK,
+                "fork return 1; join_none",
+                vec![
+                    ("return 1;".into(), ReturnInFork),
+                    ("return 1;".into(), ReturnsWithValue),
+                ],
+            ),
+        ] {
+            let source =
+                format!("module top; int n; function int f(); {statements} endfunction endmodule");
+            assert_eq!(body(&source, kind), expected, "{statements}");
+        }
+    }
+
+    #[test]
+    fn a_return_in_a_process_is_refused_as_ending_no_subroutine() {
+        use Rule::{Jump, ReturnOutsideBody};
+        for (statement, expected) in [
+            ("return;", vec![("return;".into(), ReturnOutsideBody)]),
+            (
+                "begin fork return; join end",
+                vec![("return;".into(), ReturnOutsideBody)],
+            ),
+            ("break;", vec![("break;".into(), Jump { keyword: "break" })]),
+            ("#1 $finish;", vec![]),
+        ] {
+            let source = format!("module top; initial {statement} endmodule");
+            assert_eq!(process(&source), expected, "{statement}");
+        }
+    }
+
+    #[test]
+    fn a_function_holds_no_timing_control_and_a_task_holds_any() {
+        use Rule::{Timing as Waits, TimingWithinStatement};
+        use Timing::{Delay, Event, Wait, WaitOrder};
+        for (kind, statements, expected) in [
+            (FUNCTION, "#1 n = 1;", vec![("#1".into(), Waits(Delay))]),
+            (
+                FUNCTION,
+                "@(clk) n = 1;",
+                vec![("@(clk)".into(), Waits(Event))],
+            ),
+            (
+                FUNCTION,
+                "wait (clk) n = 1;",
+                vec![("wait (clk) n = 1;".into(), Waits(Wait))],
+            ),
+            (
+                FUNCTION,
+                "wait_order (clk, n) n = 1;",
+                vec![("wait_order (clk, n) n = 1;".into(), Waits(WaitOrder))],
+            ),
+            (
+                FUNCTION,
+                "if (n) #1 n = 1;",
+                vec![("#1".into(), Waits(Delay))],
+            ),
+            (
+                FUNCTION,
+                "n = #1 1;",
+                vec![("#1".into(), TimingWithinStatement(Delay))],
+            ),
+            (
+                FUNCTION,
+                "n <= @(clk) 1;",
+                vec![("@(clk)".into(), TimingWithinStatement(Event))],
+            ),
+            (FUNCTION, "n = 1;", vec![]),
+            (VOID, "#1 n = 1;", vec![("#1".into(), Waits(Delay))]),
+            (TASK, "#1 n = 1;", vec![]),
+            (TASK, "wait (clk) n = 1;", vec![]),
+        ] {
+            let source = format!(
+                "module top; logic clk; int n; function int f(); int n; {statements} endfunction \
+                 endmodule"
+            );
+            assert_eq!(body(&source, kind), expected, "{statements}");
+        }
+    }
+
+    #[test]
+    fn a_loop_variable_is_refused_with_the_name_of_its_array_or_named_twice() {
+        use Rule::{LoopVariableOfArray, LoopVariableTwice};
+        for (header, expected) in [
+            ("a[i]", vec![]),
+            ("a[, j]", vec![]),
+            ("a[\\i ]", vec![]),
+            ("a[a]", vec![("a".into(), LoopVariableOfArray)]),
+            ("a[i, a]", vec![("a".into(), LoopVariableOfArray)]),
+            (
+                "a[i, i]",
+                vec![(
+                    "i".into(),
+                    LoopVariableTwice {
+                        first: loop_variable(1),
+                    },
+                )],
+            ),
+            (
+                "a[\\i , i]",
+                vec![(
+                    "i".into(),
+                    LoopVariableTwice {
+                        first: loop_variable(2),
+                    },
+                )],
+            ),
+            (
+                "a[a, a]",
+                vec![
+                    ("a".into(), LoopVariableOfArray),
+                    ("a".into(), LoopVariableOfArray),
+                    (
+                        "a".into(),
+                        LoopVariableTwice {
+                            first: loop_variable(1),
+                        },
+                    ),
+                ],
+            ),
+        ] {
+            let source = format!(
+                "module top; int a [2][2]; function int f(); foreach ({header}) n = n + 1; \
+                 endfunction endmodule"
+            );
+            assert_eq!(body(&source, FUNCTION), expected, "{header}");
+        }
+    }
+
+    /// Where the first loop variable of the header of the source above
+    /// stands, `len` characters long.
+    fn loop_variable(len: usize) -> TextRange {
+        TextRange::at(
+            "module top; int a [2][2]; function int f(); foreach (a[".len(),
+            len,
+        )
+    }
+
+    #[test]
+    fn the_productions_of_a_randsequence_are_a_boundary() {
+        let inside = "module top; function int f(); randsequence (top) top: { break; }; \
+                      endsequence endfunction endmodule";
+        assert!(body(inside, FUNCTION).is_empty(), "{inside}");
+        let around =
+            "module top; function int f(); for (int i = 0; i < 2; i++) randsequence (top) \
+                      top: { x = x + 1; }; endsequence endfunction endmodule";
+        assert!(body(around, FUNCTION).is_empty(), "{around}");
+    }
+}
