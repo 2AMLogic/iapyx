@@ -259,7 +259,10 @@ impl Elaborator<'_> {
         let expr = match written.node() {
             Some(node) => {
                 let expr = self.lvalue(ctx, node, true);
-                if ctx.array_actual && !self.validate_array_actual(ctx, node, expr) {
+                if ctx.array_actual
+                    && (self.calls_a_system_task(expr)
+                        || !self.validate_array_actual(ctx, node, expr))
+                {
                     return None;
                 }
                 expr
@@ -301,7 +304,7 @@ impl Elaborator<'_> {
                 Some(name) => format!("`{text}` cannot take the value of the port `{name}`"),
                 None => format!("`{text}` cannot take the output of the gate"),
             };
-            self.error(Code::Connection, self.design().expr(expr).loc, message);
+            self.actual_error(expr, Code::Connection, message);
         }
         (!ctx.array_actual).then_some(expr)
     }

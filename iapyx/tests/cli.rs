@@ -107,19 +107,28 @@ fn an_array_query_in_an_omitted_default_uses_the_computed_dimension() {
             (format!("$bits({call}(2 - 2))"), None),
             (format!("1 ? 9 : {call}(1 + 1)"), None),
             (format!("1 ? 9 : {call}(2 - 2)"), None),
-            // A skipped operand binds the argument to check what it reads.
+            // The default of a call in a skipped operand shall be a constant
+            // expression, as that of an evaluated call (§13.4.3).
+            (format!("0 && {call}(1 + 1)"), evaluated),
+            (format!("0 && {call}(2)"), evaluated),
+            (format!("{call}(1 + 1)"), evaluated),
+        ]);
+    }
+    for call in ["guarded", "forward_guarded"] {
+        cases.push((format!("0 && {call}(2 - 2)"), a_is_read));
+        cases.push((format!("$bits({call}(2 - 2))"), None));
+    }
+    // A skipped operand binds the argument to check what the body reads. An
+    // arm that the argument leaves reads no dimension.
+    for call in ["in_body", "forward_in_body"] {
+        cases.extend([
             (format!("0 && {call}(1 + 1)"), None),
             (format!("0 && {call}(2)"), None),
             (format!("0 && {call}(2 - 2)"), not_positive),
             (format!("0 && {call}(0)"), not_positive),
-            (format!("{call}(1 + 1)"), evaluated),
         ]);
     }
-    // An arm that the argument leaves reads no dimension.
-    for call in ["guarded", "forward_guarded"] {
-        cases.push((format!("0 && {call}(2 - 2)"), None));
-        cases.push((format!("$bits({call}(2 - 2))"), None));
-    }
+    cases.push(("0 && guarded_in_body(2 - 2)".to_owned(), None));
     for (initializer, diagnostic) in cases {
         sources.write(
             "top.sv",
@@ -141,6 +150,11 @@ fn an_array_query_in_an_omitted_default_uses_the_computed_dimension() {
                  endfunction
                  function automatic int forward_guarded(input int x);
                    return guarded(x);
+                 endfunction
+                 function automatic int in_body(input int x); return $size(q, x); endfunction
+                 function automatic int forward_in_body(input int x); return in_body(x); endfunction
+                 function automatic int guarded_in_body(input int x);
+                   return x ? $size(q, x) : 1;
                  endfunction
                  localparam int Q = {initializer};
                  endmodule"
