@@ -5204,6 +5204,69 @@ fn the_ports_of_a_subroutine_are_those_of_its_header_or_of_its_body() {
     }
 }
 
+/// A port inherits the type of the port before it when it writes nothing
+/// before its name but attribute instances (IEEE 1800-2017 §13.3, §23.2.2.3,
+/// A.2.7). The name of a subroutine port stands alone in Verilog-2005 and in
+/// a declarator in SystemVerilog; a direction, a type, a signing, a range or
+/// `var` before it starts a type of its own.
+#[test]
+fn a_port_that_writes_only_its_name_inherits_the_type_before_it() {
+    let subroutine_ports = |parse: fn(&str) -> iapyx_syntax::Parse, text: &str| -> Vec<bool> {
+        let parsed = parse(&format!("module m; {text} endmodule"));
+        assert!(parsed.is_ok(), "{text}: {}", parsed.render("m.v"));
+        parsed
+            .syntax()
+            .descendants()
+            .filter_map(ast::TfPort::cast)
+            .map(|port| port.inherits_type())
+            .collect()
+    };
+    for text in [
+        "task t(input [7:0] a, b, (* k *) c, (* k *) (* l = 1 *) /* d */ d, output e, integer f); ; endtask",
+        "task t; input [7:0] a, b, (* k *) c, (* k *) (* l = 1 *) /* d */ d; output e; input integer f; ; endtask",
+    ] {
+        for parse in [iapyx_syntax::parse, iapyx_syntax::parse_systemverilog] {
+            assert_eq!(
+                subroutine_ports(parse, text),
+                [false, true, true, true, false, false],
+                "{text}"
+            );
+        }
+    }
+    assert_eq!(
+        subroutine_ports(
+            iapyx_syntax::parse_systemverilog,
+            "task automatic t(a, b [2], c = 1, var d, T e, signed f, [1:0] g, const ref h, (* k *) byte i); endtask",
+        ),
+        [true, true, true, false, false, false, false, false, false]
+    );
+
+    let header_ports = |parse: fn(&str) -> iapyx_syntax::Parse, ports: &str| -> Vec<bool> {
+        let parsed = parse(&format!("module m({ports}); endmodule"));
+        assert!(parsed.is_ok(), "{ports}: {}", parsed.render("m.v"));
+        parsed
+            .syntax()
+            .descendants()
+            .filter_map(ast::PortDecl::cast)
+            .map(|port| port.inherits_type())
+            .collect()
+    };
+    for parse in [iapyx_syntax::parse, iapyx_syntax::parse_systemverilog] {
+        assert_eq!(
+            header_ports(parse, "input [7:0] a, b, (* k *) c, output d"),
+            [false, true, true, false]
+        );
+    }
+    // The names before an interface port are no declarator.
+    assert_eq!(
+        header_ports(
+            iapyx_syntax::parse_systemverilog,
+            "bus.slave a, b, interface c, d, input .e(x), wire f, var g, T h, i"
+        ),
+        [false, true, false, true, false, false, false, false, true]
+    );
+}
+
 /// Parentheses at the start of the value of a `PATHPULSE$` specparam hold
 /// its limits when they are the whole of it (IEEE 1800-2017 A.2.4), and are
 /// an operand of the one limit when an operator follows them. Icarus Verilog

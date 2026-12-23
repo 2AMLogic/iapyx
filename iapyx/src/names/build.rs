@@ -1089,11 +1089,7 @@ impl Builder {
             let mut ty = None;
             let mut symbols = Vec::new();
             for port in ports.ports() {
-                let header = port
-                    .syntax()
-                    .children_with_tokens()
-                    .find(|child| !child.is_trivia() && child.kind() != ATTRIBUTE);
-                if header.is_some_and(|child| child.kind() != DECL_ITEM) {
+                if !port.inherits_type() {
                     self.bind_declared_type(scope, file, ty.take(), std::mem::take(&mut symbols));
                     ty = port.child(DATA_TYPE).and_then(DataType::cast);
                 }
@@ -1142,12 +1138,7 @@ impl Builder {
                 let mut items = header.names();
                 // With no header of its own a declarator inherits the preceding
                 // port's type, including its interface and modport (§23.2.2.3).
-                while let Some(port) = ports.next_if(|port| {
-                    port.syntax()
-                        .children_with_tokens()
-                        .find(|child| !child.is_trivia())
-                        .is_some_and(|child| child.kind() == DECL_ITEM)
-                }) {
+                while let Some(port) = ports.next_if(ast::PortDecl::inherits_type) {
                     items.extend(port.names());
                 }
                 self.declare_port(scope, file, &header, direction, items, false);
@@ -1784,11 +1775,7 @@ impl Builder {
         let mut ty = None;
         let mut symbols = Vec::new();
         for port in list.child_nodes(TF_PORT).map(TfPort::from_syntax) {
-            let header = port
-                .syntax()
-                .children_with_tokens()
-                .find(|child| !child.is_trivia() && child.kind() != ATTRIBUTE);
-            if header.is_some_and(|child| child.kind() != DECL_ITEM) {
+            if !port.inherits_type() {
                 self.bind_declared_type(group, file, ty.take(), std::mem::take(&mut symbols));
                 ty = port.child(DATA_TYPE).and_then(DataType::cast);
             }
@@ -2604,11 +2591,7 @@ impl Builder {
             let mut ty = None;
             let mut symbols = Vec::new();
             for port in list.child_nodes(TF_PORT).map(TfPort::from_syntax) {
-                let header = port
-                    .syntax()
-                    .children_with_tokens()
-                    .find(|child| !child.is_trivia() && child.kind() != ATTRIBUTE);
-                if header.is_some_and(|child| child.kind() != DECL_ITEM) {
+                if !port.inherits_type() {
                     self.bind_declared_type(inner, file, ty.take(), std::mem::take(&mut symbols));
                     ty = port.child(DATA_TYPE).and_then(DataType::cast);
                 }

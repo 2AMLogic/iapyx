@@ -38,7 +38,6 @@ use iapyx_value::Sign;
 
 use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
 use crate::design::{Code, Diagnostic, Element, Loc, Section, Type};
-use crate::elab::decl::inherits_port_type;
 use crate::elab::interface_port;
 use crate::elab::plan::param::{recursive_reference, Declared, ResolvedType};
 use crate::elab::plan::{block_names, loc, simple_name, Parameter, Plan, Value};
@@ -161,7 +160,7 @@ fn header_declaration(ports: &ast::PortList, name: &str) -> Option<Declaration> 
                 }
                 continue;
             }
-            let base = if inherits_port_type(&node) {
+            let base = if port.inherits_type() {
                 previous.unwrap_or(node)
             } else {
                 node
