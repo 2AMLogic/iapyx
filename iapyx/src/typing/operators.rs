@@ -1623,16 +1623,6 @@ pub(super) fn compare_strings(kind: SyntaxKind, first: &[u8], second: &[u8]) -> 
     })
 }
 
-/// Whether two values are equal as `==` compares them beside a string, by
-/// their characters (IEEE 1800-2017 §6.16); `None` when either gives no
-/// string.
-pub(super) fn strings_equal(first: &Value, second: &Value) -> Option<bool> {
-    match (string_of(first), string_of(second)) {
-        (Some(first), Some(second)) => Some(compare(&first, &second, false) == 0),
-        _ => None,
-    }
-}
-
 /// `==` over two values of one type (IEEE 1800-2017 §11.4.6): each pair of
 /// parts compares under `==`, and the results combine as `&&` combines them,
 /// so a pair that differs makes the whole `0` and otherwise a pair that is
