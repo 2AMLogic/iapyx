@@ -305,8 +305,9 @@ impl Evaluator<'_> {
                 "this token is not a binary operator here",
             );
         };
-        // A type reference stands as an operand of `==` or `!=` alone,
-        // compared with another (IEEE 1800-2017 §6.23).
+        // A type reference stands as an operand of an equality or a case
+        // equality operator alone, compared with another (IEEE 1800-2017
+        // §6.23).
         if let Some(evaluated) = self.type_comparison(node, kind, lhs, rhs, want) {
             return evaluated;
         }

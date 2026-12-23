@@ -10,6 +10,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, PackedArrayType, Range, VectorType,
 };
+use crate::typing::declaration::TYPE_AS_VALUE;
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_width, Context, Evaluated, Evaluator, LookupSite, OperandState, SelectorRead,
@@ -561,10 +562,9 @@ impl Evaluator<'_> {
                 is_type: true,
                 state: OperandState::Typed,
             },
-            Some(ExprKind::Type(reference)) => self.error(
-                reference.syntax().text_range(),
-                "`type ( expression )` is a type, not a value: it is compared with another `type ( expression )` by `==` or `!=`",
-            ),
+            Some(ExprKind::Type(reference)) => {
+                self.error(reference.syntax().text_range(), TYPE_AS_VALUE)
+            }
             Some(ExprKind::Inside(inside)) => self.inside(&inside, want),
             Some(ExprKind::Streaming(streaming)) => self.streaming(&streaming, want),
             Some(ExprKind::Macro(macro_item)) => self.unsupported(
