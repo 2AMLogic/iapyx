@@ -8312,6 +8312,164 @@ fn a_case_of_reals_in_a_constant_function_matches_both_references() {
     }
 }
 
+/// A `case` over type references takes the first arm that holds a type
+/// matching the selector's (IEEE 1800-2017 §6.23), as a generate construct
+/// and in a constant function, where a `casez` and a `casex` select alike.
+/// Icarus Verilog 13.0 does not parse a type reference, so Verilator 5.054
+/// alone gives the arms. The last two constructs have no default: a generate
+/// construct makes no block, and a function goes on after the `case`.
+#[test]
+fn a_case_over_type_references_selects_the_arm_verilator_selects() {
+    let cases: [(&str, &[&str], u32); 7] = [
+        ("type(bus_t)", &["type(bit [12:0])", "type(real)"], 1),
+        (
+            "type(bus_t)",
+            &[
+                "type(real), type(int)",
+                "type(logic [12:0]), type(bit [12:0])",
+            ],
+            2,
+        ),
+        ("type(bus_t)", &["type(real)"], 0),
+        ("type(i)", &["type(int)", "type(bit signed [31:0])"], 1),
+        ("type(i)", &["type(integer)", "type(i + i)"], 2),
+        ("type(i)", &["type(bit signed [0:31])"], 0),
+        ("type(i == 0)", &["type(logic)", "type(bit)"], 2),
+    ];
+    let items: String = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (selector, items, _))| {
+            generated_case(index, selector, items)
+                + &["case", "casez", "casex"]
+                    .iter()
+                    .enumerate()
+                    .map(|(form, keyword)| {
+                        called_case(10 * (form + 1) + index, keyword, selector, items)
+                    })
+                    .collect::<String>()
+        })
+        .collect();
+    let program = format!(
+        r#"module top;
+           parameter type bus_t = bit [12:0];
+           int i;
+           {items}
+           if (type(bus_t) === type(bit [12:0])) begin : same initial $display("%m"); end
+           else begin : unlike initial $display("%m"); end
+           if (type(bus_t) !== type(bit [12:0])) begin : differs initial $display("%m"); end
+           else begin : alike initial $display("%m"); end
+           case (type(bus_t)) type(real): begin : none initial $display("%m"); end endcase
+           function automatic int after();
+             case (type(bus_t)) type(real): return 1; endcase
+             return 9;
+           endfunction
+           localparam int A = after();
+           initial $display("%m after=%0d", A);
+           endmodule
+"#
+    );
+    let mut expected = case_lines(cases.iter().enumerate().flat_map(|(index, case)| {
+        [
+            ('g', index, case.2),
+            ('f', 10 + index, case.2),
+            ('f', 20 + index, case.2),
+            ('f', 30 + index, case.2),
+        ]
+    }));
+    expected.extend(["top.same", "top.alike", "top after=9"].map(str::to_owned));
+    expected.sort();
+    assert_eq!(ours(&program, Language::SystemVerilog).unwrap(), expected);
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "case-types");
+    let source = work.path().join("top.sv");
+    fs::write(&source, &program).unwrap();
+    for (simulator, _, _) in &references {
+        if *simulator == "iverilog" {
+            let error = run_iverilog(&source, work.path(), 0).unwrap_err();
+            assert!(error.contains("syntax error"), "{simulator}: {error}");
+        } else {
+            let output = run_verilator(&source, work.path(), 0).unwrap();
+            assert_eq!(lines(&output), expected, "{simulator}");
+        }
+    }
+}
+
+/// A type reference beside a value in a `case` is an error here whichever
+/// item would match (IEEE 1800-2017 §6.23). Verilator 5.054 refuses each
+/// too, but one: in a constant function whose selector is a value it reads
+/// no item after the one that matches, and takes that one. A type after the
+/// match that names nothing is not read in a generate construct, as a value
+/// there is not; Verilator refuses it.
+#[test]
+fn a_type_reference_beside_a_value_in_a_case_is_refused_beside_verilator() {
+    const NO_REFERENCE: &str = "is not a type reference";
+    const NO_VALUE: &str = "is a type, not a value";
+    let refused = "Case(type) statement requires items that have type() items";
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "case-type-value");
+    let source = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    let after = "Can't find definition of variable: 'missing'";
+    for (case, ours_reports, verilator_reports) in [
+        (
+            generated_case(0, "type(int)", &["1"]),
+            Some(NO_REFERENCE),
+            Some(refused),
+        ),
+        (
+            generated_case(0, "type(int)", &["type(int)", "1"]),
+            Some(NO_REFERENCE),
+            Some(refused),
+        ),
+        (
+            called_case(0, "case", "type(int)", &["type(int)", "1"]),
+            Some(NO_REFERENCE),
+            Some(refused),
+        ),
+        (
+            generated_case(0, "1", &["1", "type(int)"]),
+            Some(NO_VALUE),
+            Some("Generate Case item does not evaluate to constant"),
+        ),
+        (
+            called_case(0, "case", "1", &["1", "type(int)"]),
+            Some(NO_VALUE),
+            None,
+        ),
+        (
+            generated_case(0, "type(int)", &["type(int)", "type(missing)"]),
+            None,
+            Some(after),
+        ),
+    ] {
+        let program = format!("module top;\n{case}endmodule\n");
+        match (ours(&program, Language::SystemVerilog), ours_reports) {
+            (Err(error), Some(message)) => {
+                assert!(error.contains(message), "{program}: {error}");
+            }
+            (Ok(lines), None) => assert_eq!(lines, ["top.g0_1"], "{program}"),
+            (read, _) => panic!("{program}: {read:?}"),
+        }
+        fs::write(&source, &program).unwrap();
+        for (simulator, _, version) in &references {
+            let (flags, reports): (&[&str], _) = if *simulator == "iverilog" {
+                (&["-g2012"], Some("syntax error"))
+            } else {
+                (
+                    &["--lint-only", "--timing", "-Wno-fatal"],
+                    verilator_reports,
+                )
+            };
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            assert!(
+                accepted == reports.is_none() && printed.contains(reports.unwrap_or_default()),
+                "{simulator} {version} reads {program}: {printed}"
+            );
+        }
+    }
+}
+
 /// An `x` or a `z` bit of an integral expression equals no bit of a string,
 /// so a `case` does not match the two (IEEE 1800-2017 §12.5, §6.16), and a
 /// `casez` and a `casex` pass over the bits that are do-not-cares to them
@@ -18037,6 +18195,90 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
             );
         }
         index += 1;
+    }
+}
+
+/// A call of a function declared `void` is no operand of an expression (IEEE
+/// 1800-2017 §13.4.1), and the clause makes no exception where `$bits` reads
+/// the type of the expression alone. There the references part: Icarus
+/// Verilog gives the expression a width, and Verilator and elaboration
+/// refuse the call.
+#[test]
+fn a_void_operand_read_for_its_type_alone_is_refused_where_icarus_reads_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "void-operand-type");
+    let path = work.path().join("top.sv");
+    // The operand of `$bits`, what Icarus Verilog prints for it and what
+    // elaboration says of it.
+    let operands = [
+        (
+            "{h()}",
+            "q=0",
+            "an operand of a concatenation shall be integral, and this is a void",
+        ),
+        (
+            "1 ? h() : 2",
+            "q=32",
+            "the branches of `?:` are `void` and `logic signed [31:0]`",
+        ),
+        (
+            "1 ? 2 : h()",
+            "q=32",
+            "the branches of `?:` are `logic signed [31:0]` and `void`",
+        ),
+        (
+            "int'(h())",
+            "q=32",
+            "the operand of a cast to `int` shall be an integral value, a real or a string, and \
+             this is a void",
+        ),
+        ("h()", "q=0", "and this is a void"),
+        (
+            "h() + 1",
+            "q=32",
+            "`+` needs integral or real operands, not `void`",
+        ),
+        (
+            "-h()",
+            "q=0",
+            "`-` needs an integral or a real operand, and this is a void",
+        ),
+    ];
+    for (index, (operand, printed, refusal)) in operands.into_iter().enumerate() {
+        let source = format!(
+            "module top;\n  function automatic void h(); endfunction\n  \
+             localparam int Q = $bits({operand});\n  initial $display(\"q=%0d\", Q);\nendmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            found.has_errors() && found.render().contains(refusal),
+            "{operand}: {}",
+            found.render()
+        );
+
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let (outcome, as_recorded) = match *simulator {
+                "iverilog" => {
+                    let outcome = run_iverilog(&path, work.path(), index);
+                    let read = matches!(&outcome, Ok(output) if lines(output) == [printed]);
+                    (outcome, read)
+                }
+                _ => {
+                    let outcome = run_verilator(&path, work.path(), index);
+                    let refused = matches!(&outcome, Err(error)
+                        if error.contains("Cannot call a task/void-function as a function: 'h'"));
+                    (outcome, refused)
+                }
+            };
+            assert!(
+                as_recorded,
+                "{simulator} {version} reads `$bits({operand})` otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {outcome:?}"
+            );
+        }
     }
 }
 

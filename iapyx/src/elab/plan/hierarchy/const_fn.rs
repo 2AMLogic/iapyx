@@ -1120,6 +1120,60 @@ pub(super) fn case_types(cx: &mut Context<'_>, expressions: &[&SyntaxNode]) -> V
     )
 }
 
+/// The item a generate `case` over type references selects (IEEE 1800-2017
+/// §6.23, §27.5), where `expressions` are the selector and then every item:
+/// its index, or none for the default ([`Evaluator::case_of_types`]). The
+/// types after the match are not read. `None` when the `case` compares
+/// values. What the read reported and the functions it checked are recorded
+/// in the builder, and `Err` gives the place of the selector.
+pub(super) fn case_of_types(
+    cx: &mut Context<'_>,
+    expressions: &[&SyntaxNode],
+) -> Option<Result<Option<usize>, TextRange>> {
+    let selector = expressions.first()?;
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let selected = {
+        let builder = RefCell::new(&mut *cx.builder);
+        let scopes = Scopes {
+            plan: cx.design,
+            path_delay: None,
+            building: Some(&builder),
+            site_declaration: &|_| None,
+            reference: None,
+            allow_specparam_values: cx.in_specparam,
+            read_at: None,
+        };
+        scopes.with_evaluator(cx.scope, &evaluation, &mut diagnostics, |evaluator| {
+            let selected = evaluator.with_elaboration_constant(|evaluator| {
+                evaluator.case_of_types(expressions, false)
+            })?;
+            Some(selected.and_then(|item| {
+                let read = item.map_or(expressions.len(), |item| item + 2);
+                expressions[..read]
+                    .iter()
+                    .all(|node| evaluator.check_constant_expression(node))
+                    .then_some(item)
+                    .ok_or(())
+            }))
+        })?
+    };
+    let file = cx.builder.file(cx.scope);
+    let mut reported = reports(file, &evaluation, &diagnostics);
+    // A read that gives no type and reports nothing reports it, unless the
+    // value it could not read is a parameter's own, whose report stands.
+    if selected.is_err() && reported.is_empty() && !evaluation.unnamed_value.get() {
+        reported.push(Diagnostic::error(
+            Code::Parameter,
+            loc(file, selector.text_range()),
+            format!("`{}` gave no type to compare", selector.text()),
+        ));
+    }
+    cx.builder.diagnostics.extend(reported);
+    cx.builder.ran.extend(evaluation.ran.into_inner());
+    Some(selected.map_err(|()| selector.text_range()))
+}
+
 impl<'a, 'b> Scopes<'a, 'b> {
     /// The scope `id` on its own, for a reader that asks what a name
     /// denotes without evaluating an expression: no function is called from

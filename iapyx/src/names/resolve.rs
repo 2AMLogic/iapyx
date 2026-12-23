@@ -2310,6 +2310,7 @@ impl Builder {
             self.resolve_imports(scope);
         }
         self.resolve_bases_and_wildcards(&mut other, Vec::new(), &mut bases);
+        self.check_extern_prototypes();
         self.check_base_cycles(&bases);
         for &scope in &other {
             self.resolve_types(scope);
@@ -2785,7 +2786,8 @@ impl Builder {
     /// it its block. The declaration names the class
     /// (`class_named_outside`) and shall be the only one for the prototype.
     /// A constraint that has its block in the class and a pure one (§18.5.2)
-    /// take none. Returns the scope of the class, in which the names of the
+    /// take none, and `static` is written on both declarations or on neither
+    /// (§18.5.11). Returns the scope of the class, in which the names of the
     /// block are read. Each rule the declaration breaks is reported once, at
     /// its name, and its block is then not read.
     fn resolve_external_constraint(
@@ -2844,6 +2846,29 @@ impl Builder {
             self.outside_again(file, at, written, first);
             return None;
         }
+        let is_static = ast::ConstraintDecl::cast(node.clone())
+            .is_some_and(|constraint| constraint.is_static());
+        if is_static != prototype.is_static() {
+            let (with, without) = if is_static {
+                (
+                    format!("`{written}`"),
+                    format!("its prototype in `{class}`"),
+                )
+            } else {
+                (
+                    format!("the prototype of `{constraint}` in `{class}`"),
+                    format!("`{written}`"),
+                )
+            };
+            self.error(
+                file,
+                at,
+                format!(
+                    "{with} is `static` and {without} is not; both declarations of a constraint shall be `static`, or neither ({written})"
+                ),
+            );
+            return None;
+        }
         self.out_of_block_constraints
             .insert(symbol, (node.clone(), file));
         self.references.push(Reference {
@@ -2855,6 +2880,72 @@ impl Builder {
             sites: Vec::new(),
         });
         Some(class_scope)
+    }
+
+    /// Keeps the class and the member that a refused declaration outside a
+    /// class names, whether or not they are found, so that
+    /// `check_extern_prototypes` reports no prototype it stands for.
+    fn refuse_outside(&mut self, node: &SyntaxNode) {
+        let Some(path) = outside_class_name(node) else {
+            return;
+        };
+        if let [.., class, member] = path::parse(&path).segments.as_slice() {
+            self.refused_outside
+                .insert((class.text.clone(), member.text.clone()));
+        }
+    }
+
+    /// Reports each prototype a class declares with `extern` that no
+    /// declaration outside the class completes, at its name: `extern
+    /// function int m();` promises a body (IEEE 1800 §8.24), and `extern
+    /// constraint k;` a block, without which it is an error; the implicit
+    /// form, `constraint k;`, is then an empty constraint (§18.5.1). A
+    /// declaration that names the prototype and is refused has its own
+    /// report, which stands for both, and an interface class takes no
+    /// `extern` item at all (`check_interface_class_item`).
+    fn check_extern_prototypes(&mut self) {
+        let mut missing = Vec::new();
+        for (id, symbol) in self.symbols.iter().enumerate() {
+            let lacks = match symbol.kind {
+                SymbolKind::Function | SymbolKind::Task => {
+                    let completed = symbol
+                        .members
+                        .is_some_and(|inner| self.out_of_block_bodies.contains_key(&inner));
+                    (self.extern_methods.contains(&id) && !completed).then_some(("method", "body"))
+                }
+                SymbolKind::Constraint => {
+                    let prototype = ast::ConstraintDecl::cast(symbol.node.clone())
+                        .is_some_and(|declared| declared.is_extern() && declared.block().is_none());
+                    (prototype && !self.out_of_block_constraints.contains_key(&id))
+                        .then_some(("constraint", "block"))
+                }
+                _ => None,
+            };
+            let Some((noun, part)) = lacks else {
+                continue;
+            };
+            let Some(class) = self.scopes[symbol.scope]
+                .element
+                .map(|element| &self.elements[element])
+            else {
+                continue;
+            };
+            let named = (class.name.clone(), symbol.name.clone());
+            if class.interface_class || self.refused_outside.contains(&named) {
+                continue;
+            }
+            let (class, name) = named;
+            missing.push((
+                symbol.file,
+                build::named_range(&symbol.node),
+                format!(
+                    "the {noun} `{name}` of `{class}` is declared `extern`, and no declaration outside the class gives it a {part} ({name})"
+                ),
+            ));
+        }
+        for (file, at, message) in missing {
+            self.error(file, at, message);
+        }
     }
 
     /// Reads the names of the block of a constraint in the scope of its
@@ -3044,6 +3135,7 @@ impl Builder {
                     } => {
                         let Some(class) = self.resolve_external_constraint(scope, file, &node)
                         else {
+                            self.refuse_outside(&node);
                             continue;
                         };
                         self.wildcard_uses = Some(Vec::new());
@@ -3062,6 +3154,7 @@ impl Builder {
                         let Some((inner, existing_types)) =
                             self.resolve_out_of_block(scope, file, node.clone(), kind)
                         else {
+                            self.refuse_outside(&node);
                             continue;
                         };
                         self.resolve_imports(inner);
@@ -12309,12 +12402,7 @@ impl Builder {
         let specialized = usage.retains_receiver()
             && self.plan.is_some()
             && !self.modules_with_type_parameters.is_empty();
-        let caller = if specialized {
-            self.scope_outside_classes(scope)
-        } else {
-            scope
-        };
-        let sites = self.reference_sites(caller, &site).to_vec();
+        let sites = self.reference_sites(scope, &site).to_vec();
         let read_in = ReadIn {
             scope,
             sites: &sites,
@@ -14165,7 +14253,12 @@ impl Builder {
 
     /// A connection is read in its enclosing instance. Other names are
     /// read in each active instance of the scope's element, or once from
-    /// `$root` when written outside an instantiated element.
+    /// `$root` when written outside an instantiated element. A class is a
+    /// scope and not a design element (§23.9, §3.2): a name written in a
+    /// class body, or in a method of one, leaves the classes enclosing it
+    /// in step a) of the upward search, and is read in each instance of
+    /// the element that declares the outermost class, as a name written
+    /// there is.
     fn reference_sites<'a>(
         &'a self,
         scope: ScopeId,
@@ -14174,6 +14267,7 @@ impl Builder {
         if site.is_some() {
             return site.as_slice();
         }
+        let scope = self.scope_outside_classes(scope);
         match self.element_of(scope) {
             Some(element)
                 if !self.sites_of.is_empty() && self.elements[element].kind.is_instantiated() =>
