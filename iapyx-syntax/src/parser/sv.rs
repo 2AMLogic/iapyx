@@ -28,7 +28,7 @@ enum DescriptionStart {
     Package,
     Program,
     Checker,
-    ExternProgram,
+    Extern(SyntaxKind),
     Item,
 }
 
@@ -170,7 +170,7 @@ impl<'s> Parser<'s> {
             DescriptionStart::Package => self.package_decl(),
             DescriptionStart::Program => self.program_decl(),
             DescriptionStart::Checker => self.checker_decl(),
-            DescriptionStart::ExternProgram => self.extern_program_decl(),
+            DescriptionStart::Extern(kind) => self.extern_declaration(kind),
             DescriptionStart::Item => self.unit_item(),
         }
         true
@@ -180,6 +180,9 @@ impl<'s> Parser<'s> {
     /// anything.
     fn sv_description_start(&self) -> Option<DescriptionStart> {
         use DescriptionStart::*;
+        if let Some((_, kind)) = self.extern_header_at(self.raw()) {
+            return Some(Extern(kind));
+        }
         Some(match self.kind() {
             _ if self.sv_at_class_decl() => Class,
             SEMI => Item,
@@ -187,7 +190,6 @@ impl<'s> Parser<'s> {
             KW_package => Package,
             KW_program => Program,
             KW_checker => Checker,
-            KW_extern if self.nth(1) == KW_program => ExternProgram,
             KW_clocking | KW_property | KW_sequence | KW_covergroup | KW_constraint
             | KW_virtual | KW_extern | KW_pure => Item,
             KW_timeunit | KW_timeprecision | KW_typedef | KW_import | KW_export | KW_parameter
@@ -202,7 +204,7 @@ impl<'s> Parser<'s> {
     /// An item of the compilation-unit scope: a declaration, read like an
     /// item of a body (§3.8.1).
     fn unit_item(&mut self) {
-        self.body_item();
+        self.body_item(SOURCE_FILE);
     }
 
     /// Whether a class declaration opens here: `class`, `virtual class`
@@ -225,7 +227,7 @@ impl<'s> Parser<'s> {
         self.expect(SEMI);
         self.opt_timeunit_decls();
         while !self.at_any(&[KW_endpackage, EOF]) && !self.at_description_outside(PACKAGE_DECL) {
-            self.body_item();
+            self.body_item(PACKAGE_DECL);
         }
         self.expect(KW_endpackage);
         self.end_label();

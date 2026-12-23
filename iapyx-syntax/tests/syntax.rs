@@ -2379,9 +2379,15 @@ fn a_statement_list_without_its_closer_leaves_the_next_description_whole() {
             "program x; int y; endprogram",
             "config x; design a; endconfig",
             "extern program x;",
+            "extern module x;",
+            "extern macromodule x;",
+            "extern interface x;",
             "(* keep *) module x; endmodule",
             "(* a, b = 1 *) (* keep *) package x; int y; endpackage",
             "(* keep *) extern program x;",
+            "(* keep *) extern module x;",
+            "(* keep *) extern macromodule x;",
+            "(* keep *) extern interface x;",
         ] {
             // The function is an item of a class, or of the compilation
             // unit (§3.12.1).
@@ -2447,6 +2453,17 @@ fn a_statement_list_without_its_closer_leaves_the_next_description_whole() {
 }
 
 #[test]
+fn root_recovery_preserves_an_extern_header() {
+    let source = "@\n(* keep *) extern module x;\nmodule good; endmodule";
+    let parsed = iapyx_syntax::parse_systemverilog(source);
+    assert_eq!(reported_positions(&parsed, source), [position(source, "@")]);
+    assert_eq!(
+        trimmed_root_texts(&parsed),
+        ["@", "(* keep *) extern module x;", "module good; endmodule"]
+    );
+}
+
+#[test]
 fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
     // A body that lacks its closer ends at a description that is no item
     // of it, which keeps the attributes before it: one diagnostic, at the
@@ -2470,8 +2487,14 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
         PACKAGE,
         PACKAGE_AUTOMATIC,
         PACKAGE_STATIC,
+        "extern module x;",
+        "(* keep *) extern macromodule x;",
     ];
-    let every = [&nested_nowhere[..], &[INTERFACE, PROGRAM, EXTERN_PROGRAM]].concat();
+    let every = [
+        &nested_nowhere[..],
+        &[INTERFACE, PROGRAM, EXTERN_PROGRAM, "extern interface x;"],
+    ]
+    .concat();
     for (open, close, outside) in [
         (
             "module m;",
