@@ -74,7 +74,11 @@ than that, so this is a limit of this crate, not of the language.
 The standard says an `` `include `` file is found by the tool's own search
 (IEEE 1364-2005 §19.6); this one searches, in order, the path as written,
 the directory of the including file, then each `-I` directory. The `<file>`
-form searches the `-I` directories alone.
+form searches the `-I` directories alone. If a directory has the include's
+name, the search continues. The filesystem loader reads regular files and
+accepts the Unix null device, including symbolic links to it, as an empty
+file. Other special files, including named pipes, produce an error at the
+directive.
 
 A file that cannot be read, whether named on the command line or found by
 an `` `include ``, is an error that names it and the reason: at the
@@ -117,18 +121,21 @@ came from.
 ## Tests and the differential record
 
 `tests/preprocess.rs` runs every directive on in-memory sources and checks
-the map and the diagnostics. `tests/differential.rs` preprocesses twenty-nine
-programs this crate, `iverilog -E` and `verilator -E` all accept, and
-compares the token sequences; seven more both references refuse to compile,
-and this crate reports each one: five with a block comment that never
-closes, on a directive line or in skipped conditional text, and two with a
-`` `resetall `` inside a design element after an escaped identifier. The
-original twenty-two programs were run on 2026-12-15 against Icarus Verilog
-13.0 (stable) and Verilator 5.054 and match both references except where
-recorded below. The two programs added on 2026-12-21 cover a design-element
-keyword in a comment and in a string literal; the five added after them
-cover an escaped identifier. The `pinned-oracles` CI job runs every program
-against the pinned versions.
+the map and the diagnostics. Its filesystem tests also check which files an
+`` `include `` can read. `tests/differential.rs` preprocesses thirty
+programs this crate, `iverilog -E` and `verilator -E` all accept (twenty-nine
+on non-Unix hosts), and compares the token sequences. The last program
+includes `/dev/null` and runs only on Unix. Seven more both references
+refuse to compile, and this crate reports each one: five with a block
+comment that never closes, on a directive line or in skipped conditional
+text, and two with a `` `resetall `` inside a design element after an escaped
+identifier. The original twenty-two programs were run on 2026-12-15 against
+Icarus Verilog 13.0 (stable) and Verilator 5.054 and match both references
+except where recorded below. The two programs added on 2026-12-21 cover a
+design-element keyword in a comment and in a string literal; the five added
+after them cover an escaped identifier. The null-device include was also
+added on 2026-12-21. The `pinned-oracles` CI job runs every program against
+the pinned versions.
 
 The conformance suite's tests tagged `preprocessing` (100 of them at the
 pinned revision) pass 100 for 100 through `iapyx-preproc`, where the same
