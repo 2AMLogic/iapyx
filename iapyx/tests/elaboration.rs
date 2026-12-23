@@ -10,7 +10,7 @@ use iapyx::design::{
     BinaryOp, CaseKind, Code, Const, Construct, DefKind, Dim, Direction, Edge, Element, ExprId,
     ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, PathCondition, PathConnection,
     Polarity, ProcessKind, Qualifier, Section, Select, Severity, SourceUnit, StmtId, StmtKind,
-    Strength, SubroutineKind, TimeUnit, UnaryOp, VectorKind,
+    Strength, SubroutineKind, TimeUnit, TimingCheckEdge, TimingCheckKind, UnaryOp, VectorKind,
 };
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
@@ -127,6 +127,15 @@ fn paths(found: &Elaborated, path: &str) -> Vec<String> {
     design
         .paths_of(instance(found, path))
         .map(|id| design.path_text(id))
+        .collect()
+}
+
+/// The system timing checks of an instance, as the design writes them.
+fn timing_checks(found: &Elaborated, path: &str) -> Vec<String> {
+    let design = &found.design;
+    design
+        .timing_checks_of(instance(found, path))
+        .map(|id| design.timing_check_text(id))
         .collect()
 }
 
@@ -7976,7 +7985,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  import \"DPI-C\" function void f();\n",
         "  constraint other::c { x > 0; }\n",
         "  wire [3:0] r [0:$shortrealtobits(4)];\n",
-        "  specify specparam t = 1; $setup(x, y, t); endspecify\n",
+        "  specify specparam t = 1; pulsestyle_onevent y; endspecify\n",
         "  parameter struct packed { logic a; } S = 1;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
         "  task tsk; input a; $display(a); endtask\n",
@@ -9408,11 +9417,11 @@ fn a_specparam_of_a_specify_block_is_declared_in_each_instance() {
     }
 }
 
-/// A specify block declares more than specparams and paths. A system
-/// timing check and a pulse style declaration are not read yet, and each is
-/// reported where it stands, as a `PATHPULSE$` specparam is, with the section
-/// of the specify blocks; the rest of the block and of the design is read,
-/// its paths among it.
+/// A specify block declares more than specparams, paths and timing checks.
+/// A pulse style declaration is not read yet, and is reported where it
+/// stands, as a `PATHPULSE$` specparam is, with the section of the specify
+/// blocks; the rest of the block and of the design is read, its paths and
+/// its timing checks among it.
 #[test]
 fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
     let found = systemverilog(concat!(
@@ -9449,8 +9458,6 @@ fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
         unread,
         [
             "top.sv:3:22: a `PATHPULSE$` specparam",
-            "top.sv:7:5: a system timing check",
-            "top.sv:8:5: a system timing check",
             "top.sv:9:5: a pulse style declaration",
             "top.sv:10:5: a pulse style declaration",
         ]
@@ -9477,6 +9484,10 @@ fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
             "if (b) (a => y) = (t)",
             "(b *> y) = (1, 2)"
         ]
+    );
+    assert_eq!(
+        timing_checks(&found, "top"),
+        ["$setup(a, posedge b, t)", "$hold(posedge b, a, t)"]
     );
 }
 
@@ -10249,6 +10260,782 @@ fn the_delays_of_a_module_path_are_constants_and_one_two_three_six_or_twelve() {
             "(a => y) = (-1, neg)",
         ]
     );
+}
+
+/// A system timing check of a specify block is one of each instance of its
+/// module (IEEE 1364-2005 clause 15; IEEE 1800 clause 31), with the arguments
+/// A.7.5.1 gives each of the twelve: its events on ports of the instance or
+/// constant selects of them, its limits as they are written, its notifier,
+/// and what `$setuphold`, `$recrem`, `$timeskew` and `$fullskew` take after
+/// it. A select reads the parameters of the instance.
+#[test]
+fn the_timing_checks_of_a_specify_block_are_held_by_each_instance() {
+    let found = plain(concat!(
+        "module leaf(d, clk, clr, en, v, io, q);\n",
+        "  parameter W = 4;\n",
+        "  input d, clk, clr, en;\n",
+        "  input [W-1:0] v;\n",
+        "  inout io;\n",
+        "  output reg q;\n",
+        "  reg n;\n",
+        "  wire dclk, dd;\n",
+        "  wire [3:0] dv;\n",
+        "  specify\n",
+        "    specparam t = 3, neg = -4;\n",
+        "    $setup(d, posedge clk, t, n);\n",
+        "    $hold(posedge clk &&& (en === 1'b1), v[W-1], 1:2:3);\n",
+        "    $setuphold(posedge clk, d, neg, 2 * W, n, , en & ~clr, dclk, dv[0]);\n",
+        "    $recovery(posedge clr, posedge clk, 1.5);\n",
+        "    $removal(posedge clr, posedge clk, 0, n);\n",
+        "    $recrem(posedge clr, posedge clk, 1, -1, , en, , , dd);\n",
+        "    $skew(posedge clk, negedge io, 1);\n",
+        "    $timeskew(posedge clk, q, 1, , 1, 0);\n",
+        "    $fullskew(posedge clk, v[W-1:1], 1, 2, n, , 1:0:1);\n",
+        // A `min:typ:max` stands in parentheses but in a limit and an offset.
+        "    $period(edge [01, x1, 0Z] clk, t, n);\n",
+        "    $width(negedge clr &&& en, t);\n",
+        "    $width(posedge clk, 6, 0, n);\n",
+        "    $nochange(negedge clk, d, -1, 0:1:2, n);\n",
+        "  endspecify\n",
+        "endmodule\n",
+        "module top;\n",
+        "  wire d, clk, clr, en, io, q;\n",
+        "  leaf u (d, clk, clr, en, 4'd0, io, q);\n",
+        "  leaf #(3) v (d, clk, clr, en, 3'd0, io, q);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let with = |bit: &str, part: &str| {
+        vec![
+            "$setup(d, posedge clk, t, n)".to_owned(),
+            format!("$hold(posedge clk &&& en === 1'd1, {bit}, 1:2:3)"),
+            "$setuphold(posedge clk, d, neg, 2 * W, n, , en & ~clr, dclk, dv[0])".to_owned(),
+            "$recovery(posedge clr, posedge clk, 1.5)".to_owned(),
+            "$removal(posedge clr, posedge clk, 0, n)".to_owned(),
+            "$recrem(posedge clr, posedge clk, 1, -1, , en, , , dd)".to_owned(),
+            "$skew(posedge clk, negedge io, 1)".to_owned(),
+            "$timeskew(posedge clk, q, 1, , 1, 0)".to_owned(),
+            format!("$fullskew(posedge clk, {part}, 1, 2, n, , (1:0:1))"),
+            "$period(edge [01, x1, 0z] clk, t, n)".to_owned(),
+            "$width(negedge clr &&& en, t)".to_owned(),
+            "$width(posedge clk, 6, 0, n)".to_owned(),
+            "$nochange(negedge clk, d, -1, 0:1:2, n)".to_owned(),
+        ]
+    };
+    assert_eq!(timing_checks(&found, "top.u"), with("v[3]", "v[3:1]"));
+    assert_eq!(timing_checks(&found, "top.v"), with("v[2]", "v[2:1]"));
+
+    // The checks are the instance's own, in the order they are written.
+    let design = &found.design;
+    let u = instance(&found, "top.u");
+    let held: Vec<_> = design
+        .timing_checks_of(u)
+        .map(|id| design.timing_check(id))
+        .collect();
+    assert_eq!(design.timing_checks().len(), 26);
+    assert!(held.iter().all(|check| check.instance == u));
+    assert!(held
+        .iter()
+        .all(|check| Some(check.scope) == design.instance(u).scope));
+    let position = design.position(held[0].loc).unwrap().to_string();
+    assert_eq!(position, "top.v:12:5");
+    // Every check of the language is among them.
+    for kind in TimingCheckKind::ALL {
+        assert!(held.iter().any(|check| check.kind == kind), "{kind:?}");
+    }
+
+    let refers = |id: ExprId, path: &str| expr(&found, id).kind == Ref(object(&found, path));
+    // `$setup` writes its data event first.
+    let setup = held[0];
+    assert_eq!(
+        setup.reference.edge,
+        Some(TimingCheckEdge::Edge(Edge::Posedge))
+    );
+    assert!(refers(setup.reference.signal, "top.u.clk"));
+    let data = setup.data.as_ref().expect("a data event");
+    assert_eq!(data.edge, None);
+    assert!(refers(data.signal, "top.u.d"));
+    assert_eq!(setup.notifier, Some(object(&found, "top.u.n")));
+    assert_eq!(setup.limits.len(), 1);
+
+    let setuphold = held[2];
+    assert_eq!(setuphold.limits.len(), 2);
+    assert_eq!(setuphold.timestamp_condition, None);
+    assert!(setuphold.timecheck_condition.is_some());
+    assert!(refers(setuphold.delayed_reference.unwrap(), "top.u.dclk"));
+    assert!(setuphold.delayed_data.is_some());
+    let recrem = held[5];
+    assert!(refers(recrem.timestamp_condition.unwrap(), "top.u.en"));
+    assert_eq!(recrem.timecheck_condition, None);
+    assert_eq!(recrem.delayed_reference, None);
+    assert_eq!(recrem.notifier, None);
+    let timeskew = held[7];
+    assert!(timeskew.event_based.is_some() && timeskew.remain_active.is_some());
+    let fullskew = held[8];
+    assert!(fullskew.event_based.is_none() && fullskew.remain_active.is_some());
+
+    // `$period` and `$width` derive their data event.
+    let period = held[9];
+    assert_eq!(period.data, None);
+    let Some(TimingCheckEdge::Transitions(transitions)) = &period.reference.edge else {
+        panic!("{:?}", period.reference.edge)
+    };
+    let transitions: Vec<(Bit, Bit)> = transitions
+        .iter()
+        .map(|edge| (edge.from, edge.to))
+        .collect();
+    assert_eq!(
+        transitions,
+        [
+            (Bit::Zero, Bit::One),
+            (Bit::X, Bit::One),
+            (Bit::Zero, Bit::Z)
+        ]
+    );
+    assert_eq!((held[10].data.as_ref(), held[10].threshold), (None, None));
+    assert!(held[10].reference.condition.is_some());
+    assert!(held[11].threshold.is_some());
+    assert_eq!(held[12].limits.len(), 2);
+}
+
+/// Read as IEEE 1800, an event of a timing check may name a bare `edge`
+/// (A.7.5.3), but not the reference event of `$nochange` (§31.4.6). A name
+/// is found wherever the module declares it, and a module with several
+/// specify blocks has the checks of each.
+#[test]
+fn a_timing_check_reads_edge_in_systemverilog_and_a_notifier_declared_after_it() {
+    let found = systemverilog(concat!(
+        "module top(input clk, input var logic d, input [1:0][3:0] w);\n",
+        "  specify $width(edge clk, 1); $setup(edge d, posedge clk, 1, later); endspecify\n",
+        "  specify $hold(posedge clk, w[1], 1); endspecify\n",
+        "  logic later;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        timing_checks(&found, "top"),
+        [
+            "$width(edge clk, 1)",
+            "$setup(edge d, posedge clk, 1, later)",
+            "$hold(posedge clk, w[1], 1)"
+        ]
+    );
+    let design = &found.design;
+    let width = design.timing_checks_of(instance(&found, "top")).next();
+    assert_eq!(
+        design.timing_check(width.unwrap()).reference.edge,
+        Some(TimingCheckEdge::Edge(Edge::Both))
+    );
+}
+
+/// The errors of the timing checks `checks`, one a line from line 6 of the
+/// module that holds them, as `line:column: message`, and the checks the
+/// module holds. Every error has the code of the timing checks but one that
+/// a name nothing declares.
+fn check_errors(checks: &[&str]) -> (Vec<String>, Vec<String>) {
+    let program = format!(
+        "module top(input d, clk, en, input [3:0] v, input real r, input wire u [1:0],\n\
+         \x20          ref logic rf, inout io, output logic q);\n\
+         \x20 reg n; reg [1:0] n2; real nr; reg na [1:0]; event e; wire w; integer i;\n\
+         \x20 parameter P = 2; localparam L = -3;\n\
+         \x20 specify specparam s = -1;\n{}\n  endspecify\nendmodule\n",
+        checks.join("\n")
+    );
+    let found = systemverilog(&program);
+    for diagnostic in &found.diagnostics {
+        assert!(
+            matches!(diagnostic.code, Code::TimingCheck | Code::Undeclared),
+            "{}",
+            found.render()
+        );
+    }
+    let errors = problems(&found, Severity::Error)
+        .into_iter()
+        .map(|error| error.replace("top.sv:", ""))
+        .collect();
+    (errors, timing_checks(&found, "top"))
+}
+
+/// A timing check takes the arguments of its syntax (IEEE 1800 A.7.5.1): an
+/// event or a limit it needs is neither missing nor null, a comma after its
+/// last argument is one argument too many, and `$width` takes a notifier
+/// only after a threshold (§31.4.4). Each is one error at the check or at
+/// the argument, and so is a name that is no timing check (§31.2).
+#[test]
+fn a_timing_check_takes_the_arguments_of_its_syntax() {
+    let (errors, held) = check_errors(&[
+        "$setup(d, posedge clk, 1, n);",
+        "$setup(d, posedge clk, 1,);",
+        "$setup();",
+        "$setup(d, posedge clk);",
+        "$setup(d, , 1);",
+        "$setup(d, posedge clk, /* none */, n);",
+        "$setup(d, posedge clk, 1, n,);",
+        "$setup(d, posedge clk, 1, n, n);",
+        "$setuphold(posedge clk, d, 1);",
+        "$fullskew(posedge clk, d, 1, , n);",
+        "$setuphold(posedge clk, d, 1, 1, n, en, en, w, w, w);",
+        "$width(posedge clk, 1);",
+        "$width(posedge clk, 1,);",
+        "$width(posedge clk, 1, , n);",
+        "$display(d);",
+        "$SETUP(d, posedge clk, 1);",
+        "$setup(d, posedge clk, posedge en);",
+        "$setup(d, posedge clk, 1, negedge n);",
+    ]);
+    let threshold = "the threshold of `$width` can be left out only with the notifier after it: \
+                     write `0` for none (IEEE 1800 §31.4.4)";
+    let none = "is no system timing check: a specify block holds the checks of IEEE 1800 §31.2 \
+                and no system task";
+    assert_eq!(
+        errors,
+        [
+            "8:1: `$setup` is given no data event as its argument 1 (IEEE 1800 A.7.5.1)".to_owned(),
+            "9:1: `$setup` is given no limit as its argument 3 (IEEE 1800 A.7.5.1)".to_owned(),
+            "10:1: `$setup` is given no reference event as its argument 2 (IEEE 1800 A.7.5.1)"
+                .to_owned(),
+            "11:1: `$setup` is given no limit as its argument 3 (IEEE 1800 A.7.5.1)".to_owned(),
+            "12:1: `$setup` takes at most 4 arguments (IEEE 1800 A.7.5.1), and this one gives 5"
+                .to_owned(),
+            "13:30: `$setup` takes at most 4 arguments (IEEE 1800 A.7.5.1), and this one gives 5"
+                .to_owned(),
+            "14:1: `$setuphold` is given no limit as its argument 4 (IEEE 1800 A.7.5.1)".to_owned(),
+            "15:1: `$fullskew` is given no limit as its argument 4 (IEEE 1800 A.7.5.1)".to_owned(),
+            "16:51: `$setuphold` takes at most 9 arguments (IEEE 1800 A.7.5.1), and this one \
+             gives 10"
+                .to_owned(),
+            format!("18:1: {threshold}"),
+            format!("19:1: {threshold}"),
+            format!("20:1: `$display` {none}"),
+            format!("21:1: `$SETUP` {none}"),
+            "22:24: `posedge` qualifies an event of a timing check alone (IEEE 1800 A.7.5.3), and \
+             this argument is the limit of `$setup`"
+                .to_owned(),
+            "23:27: `negedge` qualifies an event of a timing check alone (IEEE 1800 A.7.5.3), and \
+             this argument is the notifier of `$setup`"
+                .to_owned(),
+        ]
+    );
+    // A check that is reported is held by no instance.
+    assert_eq!(
+        held,
+        [
+            "$setup(d, posedge clk, 1, n)",
+            "$setup(d, posedge clk, 1)",
+            "$width(posedge clk, 1)"
+        ]
+    );
+}
+
+/// An event of a timing check is a transition of a port of the module or of
+/// a constant select of one (IEEE 1800 A.7.5.3, A.7.3), a scalar or a vector
+/// (§31.8). The reference event of `$width` and of `$period` names an edge
+/// (§31.4.4, §31.4.5), and that of `$nochange` is a `posedge` or a `negedge`
+/// (§31.4.6).
+#[test]
+fn an_event_of_a_timing_check_is_a_transition_of_a_port() {
+    let (errors, held) = check_errors(&[
+        "$setup(io, posedge clk, 1); $setup(q, posedge clk, 1); $setup(v[P:1], posedge clk, 1);",
+        "$setup(w, posedge clk, 1);",
+        "$setup(n, posedge clk, 1);",
+        "$setup(rf, posedge clk, 1);",
+        "$setup(P, posedge clk, 1);",
+        "$setup(s, posedge clk, 1);",
+        "$setup(e, posedge clk, 1);",
+        "$setup(nope, posedge clk, 1);",
+        "$setup(r, posedge clk, 1);",
+        "$setup(u, posedge clk, 1);",
+        "$setup(d & en, posedge clk, 1);",
+        "$setup(d, posedge (clk), 1);",
+        "$setup(v[4], posedge clk, 1);",
+        "$setup(v[1:2], posedge clk, 1);",
+        "$setup(d[0], posedge clk, 1);",
+        "$setup(v[1][0], posedge clk, 1);",
+        "$setup(d, posedge clk &&& nope, 1);",
+        "$width(clk, 1);",
+        "$period(clk, 1);",
+        "$nochange(clk, d, 0, 0);",
+        "$nochange(edge clk, d, 0, 0);",
+        "$nochange(edge [01] clk, d, 0, 0);",
+    ]);
+    let port = "an event of a timing check is a transition of an input, an output or an inout \
+                port of the module (IEEE 1800 A.7.5.3, A.7.3)";
+    let shape = "a signal of a timing check is a scalar or a vector (IEEE 1800 §31.8)";
+    let expression = "an event of a timing check names a signal, and this is an expression (IEEE \
+                      1800 A.7.5.2, A.7.5.3)";
+    let nochange = "the reference event of `$nochange` must be a `posedge` or a `negedge` (IEEE \
+                    1800 §31.4.6)";
+    assert_eq!(
+        errors,
+        [
+            format!("7:8: {port}: `w` is no port of the module"),
+            format!("8:8: {port}: `n` is no port of the module"),
+            format!("9:8: {port}: `rf` is a ref port"),
+            format!("10:8: {port}: `P` is a parameter"),
+            format!("11:8: {port}: `s` is a specparam"),
+            format!("12:8: {port}: `e` is a named event"),
+            "13:8: nothing declares `nope`".to_owned(),
+            format!("14:8: {shape}: `r` is of type `real`"),
+            format!("15:8: {shape}: `u` is an unpacked array"),
+            format!("16:8: {expression}"),
+            format!("17:19: {expression}"),
+            "18:9: the signal `v[4]` of a timing check is out of range: `v` is declared `3:0`"
+                .to_owned(),
+            "19:9: the signal `v[1:2]` of a timing check is reversed: `v` is declared `3:0` \
+             (IEEE 1800 §11.5.1)"
+                .to_owned(),
+            "20:9: the signal of a timing check selects a bit of `d`, which its declaration gives \
+             no range (IEEE 1800 §11.5.1)"
+                .to_owned(),
+            "21:12: a signal of a timing check takes one select (IEEE 1800 A.7.5.2, A.7.3)"
+                .to_owned(),
+            "22:27: nothing declares `nope`".to_owned(),
+            "23:8: the reference event of `$width` must name an edge (IEEE 1800 §31.4.4)"
+                .to_owned(),
+            "24:9: the reference event of `$period` must name an edge (IEEE 1800 §31.4.5)"
+                .to_owned(),
+            format!("25:11: {nochange}"),
+            format!("26:11: {nochange}"),
+            format!("27:11: {nochange}"),
+        ]
+    );
+    assert_eq!(
+        held,
+        [
+            "$setup(io, posedge clk, 1)",
+            "$setup(q, posedge clk, 1)",
+            "$setup(v[2:1], posedge clk, 1)"
+        ]
+    );
+}
+
+/// A limit of a timing check is a constant expression that may read a
+/// specparam (IEEE 1800 §31.2), and is not negative in any of the three
+/// values of a `min:typ:max`; the limits of `$setuphold` and `$recrem`
+/// (§31.9) and the offsets of `$nochange` (§31.4.6) may be. A notifier is a
+/// variable, named alone (§31.6), and a delayed signal a net or a variable
+/// or one bit of it (A.7.5.2).
+#[test]
+fn the_limits_the_notifier_and_the_delayed_signals_of_a_timing_check_are_checked() {
+    let (errors, held) = check_errors(&[
+        "$setuphold(posedge clk, d, s, L); $recrem(posedge clk, d, 1, -1);",
+        "$nochange(posedge clk, d, s, L);",
+        "$hold(posedge clk, d, s + 1, n2);",
+        "$hold(posedge clk &&& en ? d : io, d, P ? 1 : s, n);",
+        "$setup(d, posedge clk, -1);",
+        "$setup(d, posedge clk, L);",
+        "$hold(posedge clk, d, s);",
+        "$skew(posedge clk, d, -0.5);",
+        "$hold(posedge clk, d, 1:-2:3);",
+        "$hold(posedge clk, d, 1:2:-3);",
+        "$hold(posedge clk, d, 80'sd0 - 80'sd1);",
+        "$width(posedge clk, 1, -1);",
+        "$fullskew(posedge clk, d, 1, -1);",
+        "$setup(d, posedge clk, i);",
+        "$width(posedge clk, 1, n);",
+        "$timeskew(posedge clk, d, 1, n, en);",
+        "$setup(d, posedge clk, 1, w);",
+        "$setup(d, posedge clk, 1, P);",
+        "$setup(d, posedge clk, 1, e);",
+        "$setup(d, posedge clk, 1, nr);",
+        "$setup(d, posedge clk, 1, na);",
+        "$setup(d, posedge clk, 1, n2[0]);",
+        "$setup(d, posedge clk, 1, nope);",
+        "$setuphold(posedge clk, d, 1, 1, , , , P, nope);",
+        "$setuphold(posedge clk, v, 1, 1, , , , w, n2[1:0]);",
+        "$setuphold(posedge clk, d, 1, 1, , , , n2[2], ~w);",
+        "$setup(\"d\", posedge clk, 1);",
+        "$setup(d, posedge clk, 1, \"n\");",
+    ]);
+    let negative = |check: &str, clause: &str| {
+        format!("the limit of `{check}` must not be negative (IEEE 1800 {clause})")
+    };
+    let variable = "a variable: a constant expression may only read parameters, localparams, \
+                    specparams, genvars and the members of enums";
+    let notifier = "the notifier of a timing check is a variable (IEEE 1800 §31.6)";
+    assert_eq!(
+        errors,
+        [
+            format!("10:24: {}", negative("$setup", "§31.3.1")),
+            format!("11:24: {}", negative("$setup", "§31.3.1")),
+            format!("12:23: {}", negative("$hold", "§31.3.2")),
+            format!("13:23: {}", negative("$skew", "§31.4.1")),
+            format!("14:23: {}", negative("$hold", "§31.3.2")),
+            format!("15:23: {}", negative("$hold", "§31.3.2")),
+            format!("16:23: {}", negative("$hold", "§31.3.2")),
+            "17:24: the threshold of `$width` must not be negative (IEEE 1800 §31.4.4)".to_owned(),
+            format!("18:30: {}", negative("$fullskew", "§31.4.3")),
+            format!("19:24: `i` is {variable}"),
+            format!("20:24: `n` is {variable}"),
+            format!("21:33: `en` is {variable}"),
+            format!("22:27: {notifier}: `w` is a net"),
+            format!("23:27: {notifier}: `P` is a parameter"),
+            format!("24:27: {notifier}: `e` is a named event"),
+            format!("25:27: {notifier}: `nr` is a variable that has no bits to toggle"),
+            format!("26:27: {notifier}: `na` is an unpacked array"),
+            format!("27:27: {notifier}, named without a select or an operator"),
+            "28:27: nothing declares `nope`".to_owned(),
+            "29:40: a delayed signal of a timing check is a net or a variable (IEEE 1800 \
+             §31.9.1): `P` is a parameter"
+                .to_owned(),
+            "29:43: nothing declares `nope`".to_owned(),
+            "30:45: a delayed signal of a timing check takes one bit select (IEEE 1800 A.7.5.2, \
+             A.7.3)"
+                .to_owned(),
+            "31:42: the signal `n2[2]` of a timing check is out of range: `n2` is declared `1:0`"
+                .to_owned(),
+            "31:47: a delayed signal of a timing check names a signal, and this is an expression \
+             (IEEE 1800 A.7.5.2, A.7.5.3)"
+                .to_owned(),
+            "32:8: an event of a timing check names a signal, and this is an expression (IEEE \
+             1800 A.7.5.2, A.7.5.3)"
+                .to_owned(),
+            format!("33:27: {notifier}, named without a select or an operator"),
+        ]
+    );
+    assert_eq!(
+        held,
+        [
+            "$setuphold(posedge clk, d, s, L)",
+            "$recrem(posedge clk, d, 1, -1)",
+            "$nochange(posedge clk, d, s, L)",
+            "$hold(posedge clk, d, s + 1, n2)",
+            "$hold(posedge clk &&& en ? d : io, d, P ? 1 : s, n)"
+        ]
+    );
+}
+
+/// A check is written back as its syntax reads it (IEEE 1800 A.7.5.2): a
+/// `min:typ:max` keeps its parentheses as a threshold and an event-based
+/// flag, which take it in them alone, and has them as a condition and a
+/// remain-active flag, which take it either way. The text reads as itself.
+#[test]
+fn a_triple_of_a_timing_check_is_written_as_its_place_takes_it() {
+    let written = [
+        "$width(posedge clk, 1, (0:1:1))",
+        "$width(posedge clk, 1:2:3, (0:1:1), n)",
+        "$timeskew(posedge clk, d, 1, , (0:1:1), (1:0:1))",
+        "$fullskew(posedge clk, d, 1, 1, , (0:1:1), (1:0:1))",
+        "$setuphold(posedge clk &&& (0:1:1), d, 1:2:3, 1, , (1:0:1), (0:1:1))",
+        "$nochange(posedge clk, d, 0:1:2, -1:0:1)",
+    ];
+    let lines: Vec<String> = written.iter().map(|check| format!("{check};")).collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (errors, held) = check_errors(&lines);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(held, written);
+    let (_, held) = check_errors(&[
+        "$timeskew(posedge clk, d, 1, , 1, 0:1:1);",
+        "$recrem(posedge clk, d, (1:2:3), 1, , 1:0:1, 0:1:1);",
+    ]);
+    assert_eq!(
+        held,
+        [
+            "$timeskew(posedge clk, d, 1, , 1, (0:1:1))",
+            "$recrem(posedge clk, d, 1:2:3, 1, , (1:0:1), (0:1:1))",
+        ]
+    );
+}
+
+/// The condition of an event and the conditions `$setuphold` and `$recrem`
+/// take are tested, so each has a value: a system task (IEEE 1800 clauses 20
+/// and 21) returns none, wherever in the condition it is called, and a named
+/// event has none to compute with. A system function has one, and a system
+/// name the standard does not have may be a function of the user's, one that
+/// starts as the PLA tasks of §20.16 do among them.
+#[test]
+fn a_condition_of_a_timing_check_has_a_value() {
+    let (errors, held) = check_errors(&[
+        "$setuphold(posedge clk, d, 1, 1, , $display(d));",
+        "$setuphold(posedge clk, d, 1, 1, , , $display(d));",
+        "$recrem(posedge clk, d, 1, 1, , $fwriteh(1, d));",
+        "$recrem(posedge clk, d, 1, 1, , , $finish);",
+        "$setup(d &&& $display(d), posedge clk, 1);",
+        "$setup(d, posedge clk &&& (en && !$display(d)), 1);",
+        "$setup(d, posedge clk &&& (en ? 1 : $setup(d, clk, 1)), 1);",
+        "$setup(d &&& $async$and$array(v, v, n), posedge clk, 1);",
+        "$setup(d &&& (e + 1), posedge clk, 1);",
+        "$setup(d &&& $time, posedge clk &&& $test$plusargs(\"t\"), 1);",
+        "$setup(d &&& $mine(e), posedge clk, 1);",
+        "$setup(d &&& $sync$custom(d), posedge clk &&& $async$custom(d), 1);",
+        "$setup(d &&& $sync$nor$plane(v, v, n), posedge clk, 1);",
+        "$setup(d &&& $sync$nor$plane$mine(d), posedge clk &&& $sync$nor(d), 1);",
+    ]);
+    let event =
+        |event: &str| format!("the condition of the {event} event of `$setup` tests a value");
+    let task = |name: &str| format!("and `{name}` is a system task, which returns none");
+    assert_eq!(
+        errors,
+        [
+            format!(
+                "6:36: the timestamp condition of `$setuphold` tests a value, {}",
+                task("$display")
+            ),
+            format!(
+                "7:38: the timecheck condition of `$setuphold` tests a value, {}",
+                task("$display")
+            ),
+            format!(
+                "8:33: the timestamp condition of `$recrem` tests a value, {}",
+                task("$fwriteh")
+            ),
+            format!(
+                "9:35: the timecheck condition of `$recrem` tests a value, {}",
+                task("$finish")
+            ),
+            format!("10:14: {}, {}", event("data"), task("$display")),
+            format!("11:35: {}, {}", event("reference"), task("$display")),
+            format!("12:37: {}, {}", event("reference"), task("$setup")),
+            format!("13:14: {}, {}", event("data"), task("$async$and$array")),
+            format!(
+                "14:15: {}, and `e` is a named event, which has none",
+                event("data")
+            ),
+            format!("18:14: {}, {}", event("data"), task("$sync$nor$plane")),
+        ]
+    );
+    assert_eq!(
+        held,
+        [
+            "$setup(d &&& $time(), posedge clk &&& $test$plusargs(\"t\"), 1)",
+            "$setup(d &&& $mine(e), posedge clk, 1)",
+            "$setup(d &&& $sync$custom(d), posedge clk &&& $async$custom(d), 1)",
+            "$setup(d &&& $sync$nor$plane$mine(d), posedge clk &&& $sync$nor(d), 1)",
+        ]
+    );
+}
+
+/// An event in a condition is used as the operator or the function around it
+/// takes it. SystemVerilog compares two events and tests one for true or
+/// false (IEEE 1800-2017 §15.5.5.3), and a function may take one or read its
+/// type alone; anything else computes with a value, which an event does not
+/// have. The rule holds in each of the places of a condition.
+#[test]
+fn an_event_in_a_condition_of_a_timing_check_is_used_as_an_event_can_be() {
+    let program = |checks: &[String]| {
+        format!(
+            "module top(input d, clk, input [3:0] v);\n  event a, b, l [1:0]; reg r;\n\
+             \x20 function automatic int takes(event x); return 1; endfunction\n\
+             \x20 function automatic int number(int x); return 1; endfunction\n\
+             \x20 function automatic event gives(int x); return a; endfunction\n\
+             \x20 specify\n{}\n  endspecify\nendmodule\n",
+            checks.join("\n")
+        )
+    };
+    let read = |checks: &[String]| {
+        let found = systemverilog(&program(checks));
+        let held = timing_checks(&found, "top");
+        (problems(&found, Severity::Error), held)
+    };
+    let places = [
+        "$setup(d, posedge clk &&& @, 1)",
+        "$setup(d &&& @, posedge clk, 1)",
+        "$setuphold(posedge clk, d, 1, 1, , @)",
+        "$setuphold(posedge clk, d, 1, 1, , , @)",
+        "$recrem(posedge clk, d, 1, 1, , @)",
+        "$recrem(posedge clk, d, 1, 1, , , @)",
+    ];
+    for place in places {
+        let written = |condition: &str| place.replace('@', condition);
+        // Beside a condition after `&&&` a comparison is in parentheses, and
+        // an argument takes it without them.
+        let (errors, held) = read(&[format!("{};", written("a == b"))]);
+        assert!(errors.is_empty(), "{place}: {errors:?}");
+        assert_eq!(held, [written("a == b")]);
+        let (errors, held) = read(&[
+            format!("{};", written("$clog2(a)")),
+            "$hold(posedge clk, d, 1);".to_owned(),
+        ]);
+        let [error] = &errors[..] else {
+            panic!("{place}: {errors:?}")
+        };
+        let column = 1 + place.find('@').unwrap() + "$clog2(".len();
+        assert!(
+            error.starts_with(&format!("top.sv:7:{column}: "))
+                && error.ends_with("tests a value, and `a` is a named event, which has none"),
+            "{place}: {error}"
+        );
+        assert_eq!(held, ["$hold(posedge clk, d, 1)"]);
+    }
+    let check = |condition: &str| format!("$setup(d &&& {condition}, posedge clk, 1)");
+    let taken = [
+        "a",
+        "!a && r",
+        "a ? 1 : r",
+        "a !== b",
+        "a != b",
+        "a === b",
+        "(r ? a : b) == a",
+        "l[0] == l[1]",
+        "l == l",
+        "gives(1) == a",
+        "takes(a)",
+        "$dimensions(a)",
+        "$size(l, 1)",
+        "$clog2(a == b)",
+    ];
+    let (errors, held) = read(&taken.map(|condition| format!("{};", check(condition))));
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(held, taken.map(check));
+    for (condition, what) in [
+        ("@a == 1", "`a` is a named event"),
+        ("r == @a", "`a` is a named event"),
+        ("@l == a", "`l` is an array of events"),
+        ("@l", "`l` is an array of events"),
+        ("@a + 1", "`a` is a named event"),
+        ("~@a", "`a` is a named event"),
+        ("@a < b", "`a` is a named event"),
+        ("@a ==? b", "`a` is a named event"),
+        ("{@a, r}", "`a` is a named event"),
+        ("(r ? @a : 1)", "`a` is a named event"),
+        ("v[@a]", "`a` is a named event"),
+        ("@a[0]", "`a` is a named event"),
+        ("number(@a)", "`a` is a named event"),
+        ("number(.x(@a))", "`a` is a named event"),
+        ("$countones(@a)", "`a` is a named event"),
+        ("$past(@a)", "`a` is a named event"),
+        ("$size(l, @a)", "`a` is a named event"),
+        ("$clog2(@gives(1))", "this is an event"),
+    ] {
+        let marked = check(condition);
+        let (errors, held) = read(&[format!("{};", marked.replace('@', ""))]);
+        let column = 1 + marked.find('@').unwrap();
+        assert_eq!(
+            errors,
+            [format!(
+                "top.sv:7:{column}: the condition of the data event of `$setup` tests a value, \
+                 and {what}, which has none"
+            )]
+        );
+        assert!(held.is_empty(), "{condition}: {held:?}");
+    }
+    // An event of IEEE 1364-2005 has no value and is not compared.
+    for condition in ["@a", "@a == b", "!@a"] {
+        let marked = check(condition);
+        let found = plain(&format!(
+            "module top(input d, clk);\n  event a, b;\n  specify\n{};\n  endspecify\nendmodule\n",
+            marked.replace('@', "")
+        ));
+        let column = 1 + marked.find('@').unwrap();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.v:4:{column}: the condition of the data event of `$setup` tests a value, \
+                 and `a` is a named event, which has none"
+            )]
+        );
+        assert!(timing_checks(&found, "top").is_empty());
+    }
+}
+
+/// A limit and a threshold with an `x` or a `z` are held as they are written:
+/// a sign bit that is `1` beside one makes no negative number. A known value
+/// is negative by its sign, in any of the three of a `min:typ:max`.
+#[test]
+fn a_limit_of_a_timing_check_with_an_unknown_bit_is_not_negative() {
+    let (errors, held) = check_errors(&[
+        "$setup(d, posedge clk, 4'sb1xxx);",
+        "$setup(d, posedge clk, 4'sb0xxx);",
+        "$width(posedge clk, 1, 4'sb1zz0);",
+        "$setup(d, posedge clk, 4'sb1000);",
+        "$width(posedge clk, 1, 4'sb1000);",
+        "$setup(d, posedge clk, 1:4'sb1xxx:4'sb1000);",
+    ]);
+    let negative = "the limit of `$setup` must not be negative (IEEE 1800 §31.3.1)";
+    assert_eq!(
+        errors,
+        [
+            format!("9:24: {negative}"),
+            "10:24: the threshold of `$width` must not be negative (IEEE 1800 §31.4.4)".to_owned(),
+            format!("11:24: {negative}"),
+        ]
+    );
+    assert_eq!(
+        held,
+        [
+            "$setup(d, posedge clk, 4'sb1xxx)",
+            "$setup(d, posedge clk, 4'sb0xxx)",
+            "$width(posedge clk, 1, 4'sb1zz0)",
+        ]
+    );
+}
+
+/// The limit of a timing check is read in each instance, so a parameter that
+/// makes it negative in one of two instances is an error of the design, and
+/// the other instance holds its check.
+#[test]
+fn a_limit_of_a_timing_check_reads_the_constants_of_the_instance() {
+    let found = plain(concat!(
+        "module leaf(input d, clk);\n",
+        "  parameter T = 1;\n",
+        "  specify specparam t = T:T:T - 1; $setup(d, posedge clk, t); endspecify\n",
+        "endmodule\n",
+        "module top(input d, clk);\n",
+        "  leaf u (d, clk);\n",
+        "  leaf #(0) v (d, clk);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:3:59: the limit of `$setup` must not be negative (IEEE 1800 §31.3.1)"],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        timing_checks(&found, "top.u"),
+        ["$setup(d, posedge clk, t)"]
+    );
+    assert!(timing_checks(&found, "top.v").is_empty());
+}
+
+/// A timing check with a syntax error is the parser's to report: elaboration
+/// adds no error about the arguments the parser could not read, and reads
+/// the check after it. A name of a hierarchy is not read as the signal of an
+/// event yet, a port of an interface among them (IEEE 1800 A.7.3), and is
+/// reported where it stands.
+#[test]
+fn a_timing_check_elaboration_cannot_read_is_reported_once() {
+    for (check, errors) in [
+        ("$setup(posedge , posedge clk, 1);", 1),
+        ("$setup(d, posedge clk &&& , 1);", 1),
+        ("$setup d;", 1),
+        ("$setup(edge [02] d, posedge clk, 1);", 1),
+        ("$setup(u.d, posedge clk, 1);", 1),
+        // The parenthesis that closes the last argument does not close the list.
+        ("$setup(d, posedge clk, (1);", 1),
+        ("$setup d, posedge clk, (1));", 1),
+        ("$setup(d, posedge clk, 1));", 1),
+        ("$setup(d &&& (d, posedge clk, 1);", 1),
+        ("$setup(d &&& clk[0, posedge clk, 1);", 1),
+        ("$setup(d, posedge clk, {1);", 1),
+        ("$setup(d, posedge clk, 1+);", 1),
+        ("$width(posedge clk, 1, 0:1:1);", 1),
+    ] {
+        let found = systemverilog(&format!(
+            "module top(input d, clk);\n  specify\n    {check}\n    $hold(posedge clk, d, 1);\n  \
+             endspecify\nendmodule\n"
+        ));
+        let reported = problems(&found, Severity::Error);
+        assert_eq!(reported.len(), errors, "{check}\n{}", found.render());
+        assert!(reported[0].starts_with("top.sv:3:"), "{}", found.render());
+        assert!(!reported[0].contains("argument"), "{}", found.render());
+        assert_eq!(
+            timing_checks(&found, "top"),
+            ["$hold(posedge clk, d, 1)"],
+            "{check}"
+        );
+    }
+    // Without its `;` a check is reported at the one after it, which is held.
+    let found = systemverilog(
+        "module top(input d, clk);\n  specify\n    $setup(d, posedge clk, 1)\n    $hold(posedge clk, \
+         d, 1);\n  endspecify\nendmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:4:5: expected `;`, found `$hold`"]
+    );
+    assert_eq!(timing_checks(&found, "top"), ["$hold(posedge clk, d, 1)"]);
 }
 
 /// A specparam used in a path delay selects the same corner as the

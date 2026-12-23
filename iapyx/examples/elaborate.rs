@@ -3,7 +3,7 @@
 //! belongs to, and the macro expansions around it; `--tree` then prints
 //! the design: every instance, its objects, what each port bound to a
 //! select or to a concatenation binds, its processes, the module paths
-//! its specify blocks declare, the tasks and
+//! and the timing checks its specify blocks declare, the tasks and
 //! functions it declares, and each generate block and named block it
 //! holds, under its path, with the objects and the tasks and functions
 //! the block declares. The files are
@@ -188,6 +188,16 @@ fn instance(design: &iapyx::design::Design, index: &Index, id: InstanceId, out: 
                 .position(design.path(path).loc)
                 .map_or_else(String::new, |position| position.to_string()),
             design.path_text(path)
+        );
+    }
+    for check in design.timing_checks_of(id) {
+        let _ = writeln!(
+            out,
+            "  check {} {}",
+            design
+                .position(design.timing_check(check).loc)
+                .map_or_else(String::new, |position| position.to_string()),
+            design.timing_check_text(check)
         );
     }
     if let Some(scope) = found.scope {
