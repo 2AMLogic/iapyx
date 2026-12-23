@@ -12,6 +12,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #1050**: test(elab): give new differential tests and rows files of their own
+- **PR #1045**: fix(syntax): read `$unit::` names as targets and trigger events
+- **Issue #1046** (closed): The tail of the disagreement table and of elaboration_differential.rs conflicts between every pair of concurrent elaboration PRs
+- **Issue #1030** (closed): syntax: read a `$unit::` name as the target of `assign`, `force`, `release` and `->`
 - **PR #1042**: fix(syntax): count a primitive's terminals under a drive strength
 - **PR #1031**: feat(elab): hold a scope named as an argument of a system task
 - **PR #1043**: fix: read a `defparam` target from `$root` in the hierarchy plan
