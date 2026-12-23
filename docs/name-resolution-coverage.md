@@ -1685,6 +1685,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_identifier_list_limits_the_names_searched_in_the_class`
 - `tests/name_resolution.rs::local_is_allowed_in_an_inline_constraint_only_and_skips_the_class`
 - `tests/name_resolution.rs::this_and_super_in_an_inline_constraint_name_the_object_being_randomized`
+- `tests/name_resolution.rs::super_in_an_inline_constraint_of_a_class_with_no_base_is_reported_once`
 - `tests/name_resolution.rs::a_member_hidden_in_the_class_is_reported_from_an_inline_constraint_outside_it`
 - `tests/name_resolution.rs::an_inline_constraint_through_a_type_parameter_is_read_in_each_specialization`
 - `tests/name_resolution.rs::a_mode_method_is_not_called_in_an_inline_constraint_on_a_handle`
