@@ -403,6 +403,30 @@ impl Elaborator<'_> {
         }
     }
 
+    /// Read as Verilog-2005, a declaration in a block without a name is a
+    /// syntax error at the first declaration of the block: in the grammar
+    /// of a block a block item declaration follows a block identifier, so a
+    /// block that declares has a name (IEEE 1364-2005 §9.8.1), as Icarus
+    /// Verilog refuses it where Verilator reads it. `node` is the block,
+    /// and one report is made for it whatever it declares, where Icarus
+    /// Verilog reports each: a block inside it is checked as a node of its
+    /// own, and a declaration before the statement of a task or of a
+    /// function is none of a block. As for a default
+    /// ([`Self::refuse_verilog_2005_defaults`]), each block a file writes
+    /// is checked, once; lowering opens its scope and reports none again.
+    pub(super) fn refuse_verilog_2005_unnamed_block_declarations(&mut self, node: &SyntaxNode) {
+        if node.language().is_systemverilog() || node.child_node(NAME).is_some() {
+            return;
+        }
+        if let Some(first) = node.child_node(BLOCK_ITEM) {
+            self.error(
+                Code::Syntax,
+                self.loc(&first),
+                "a declaration in a block without a name requires SystemVerilog".to_owned(),
+            );
+        }
+    }
+
     /// One task or function. Its name shares the namespace of the scope
     /// with every object, block label, instance and generate block of it,
     /// so a second declaration of it is reported at the later one. The
