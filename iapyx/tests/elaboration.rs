@@ -17288,6 +17288,116 @@ fn a_unary_operator_over_a_unary_expression_writes_its_operand_in_parentheses() 
     assert_eq!(statements(&again, "top"), printed);
 }
 
+/// A string literal is a primary (IEEE 1364-2005 A.8.4; IEEE 1800-2017
+/// A.8.4), so it stands as the operand of any operator, on either side of a
+/// binary one. In the syntax tree it is a token of the operator's node and
+/// not a node of its own, and the operator with a literal on its left, or a
+/// unary operator over one, was reported as not elaborated yet. Each is the
+/// operator over its operands, the literal being the constant of its
+/// characters (IEEE 1800-2017 §5.9, §11.10), and prints as it is written.
+#[test]
+fn an_operator_reads_a_string_literal_as_its_left_operand() {
+    let written = [
+        // On the right, which was read before.
+        "y = v + \"a\";",
+        "b = v == \"abc\";",
+        // On the left.
+        "y = \"a\" + v;",
+        "b = \"abc\" == v;",
+        "b = \"abc\" < v;",
+        "b = \"a\" && v;",
+        // Under a unary operator.
+        "y = -\"a\";",
+        "y = +\"a\";",
+        "y = ~\"a\";",
+        "b = !\"a\";",
+        "b = &\"a\";",
+        // At the start of a chain, and on both sides.
+        "y = \"a\" + v + w;",
+        "y = \"a\" - v * w - \"b\";",
+        "y = \"a\" + \"b\";",
+        "b = \"a\" < v ? \"b\" | v : ^\"c\";",
+    ];
+    let body = written.iter().fold(String::new(), |body, statement| {
+        format!("{body}    {statement}\n")
+    });
+    let source = format!(
+        "module top;\n  reg [23:0] v, w, y;\n  reg b;\n  initial begin\n{body}  end\nendmodule\n"
+    );
+    for found in [plain(&source), systemverilog(&source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        assert_eq!(statements(&found, "top"), written);
+
+        let (_, block) = procedural(&found, "top", 0);
+        let StmtKind::Block { stmts, .. } = &stmt(&found, block).kind else {
+            panic!("expected an initial block");
+        };
+        let literal = |id: ExprId| match &expr(&found, id).kind {
+            Const(Const::Str(bytes)) => String::from_utf8(bytes.clone()).unwrap(),
+            kind => panic!("`{kind:?}` is no string literal"),
+        };
+        // `"a" + v`: the literal is the left operand and `v` the right.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[2])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!(literal(*lhs), "a");
+        assert_eq!(refers(&found, *rhs), "v");
+        // `"abc" < v` keeps every character.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[4])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Less);
+        assert_eq!(literal(*lhs), "abc");
+        assert_eq!(refers(&found, *rhs), "v");
+        // `-"a"`, and each other unary operator over the literal.
+        for (index, unary) in [
+            UnaryOp::Minus,
+            UnaryOp::Plus,
+            UnaryOp::BitNot,
+            UnaryOp::LogicalNot,
+            UnaryOp::ReduceAnd,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Unary { op, operand } = &expr(&found, rhs_of(&found, stmts[6 + index])).kind else {
+                panic!("expected a unary operator");
+            };
+            assert_eq!(*op, unary);
+            assert_eq!(literal(*operand), "a");
+        }
+        // `"a" + v + w` groups to the left: `("a" + v) + w`.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[11])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!(refers(&found, *rhs), "w");
+        let Binary { op, lhs, rhs } = &expr(&found, *lhs).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!(literal(*lhs), "a");
+        assert_eq!(refers(&found, *rhs), "v");
+        // `"a" + "b"`: a literal on each side.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[13])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!((literal(*lhs), literal(*rhs)), ("a".into(), "b".into()));
+    }
+
+    // An attribute instance after the operator stands between it and the
+    // literal (A.8.3), and the operand is read past it.
+    let attributed = "module top;\n  reg [23:0] v, y;\n  initial begin\n    \
+                      y = \"a\" + (* k *) v;\n    y = -(* k *) \"a\";\n  end\nendmodule\n";
+    for found in [plain(attributed), systemverilog(attributed)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(statements(&found, "top"), ["y = \"a\" + v;", "y = -\"a\";"]);
+    }
+}
+
 /// A real literal that overflows reads as an infinity, as Icarus Verilog
 /// 13.0 and Verilator 5.054 read it, and prints as a literal again. No
 /// literal spells an infinity (IEEE 1364-2005 A.8.7), so the tree printed
@@ -34687,6 +34797,204 @@ fn verilog_2005_defaults_and_initializers_are_reported_wherever_they_are_written
         "{program}\n{}",
         found.render()
     );
+}
+
+/// Read as Verilog-2005, a declaration in a block without a name is a
+/// syntax error of the text, as a default value of an argument and a
+/// variable declaration assignment are, so where the block stands decides
+/// nothing: it is reported once for each block in a branch of a generate
+/// construct the design takes or not, in a module no instance reaches, in
+/// one two instances share, and in the body of a task or a function,
+/// whether or not a call reaches the subroutine. A block has one report
+/// whatever it declares, where Icarus Verilog 13.0 reports each of its
+/// declarations. IEEE 1800 reads every form.
+#[test]
+fn a_declaration_in_a_block_without_a_name_is_reported_wherever_it_is_written() {
+    const UNNAMED: &str = "a declaration in a block without a name requires SystemVerilog";
+    const BLOCK: &str = "a variable declaration assignment inside a block requires SystemVerilog";
+    // A program without its `@`s, and for each the `line:column` where it
+    // stood.
+    fn unmark(program: &str) -> (String, Vec<String>) {
+        let mut text = String::new();
+        let mut marks = Vec::new();
+        for (line, written) in program.lines().enumerate() {
+            for (index, part) in written.split('@').enumerate() {
+                if index > 0 {
+                    let column = text.len() - text.rfind('\n').map_or(0, |at| at + 1) + 1;
+                    marks.push(format!("{}:{column}", line + 1));
+                }
+                text.push_str(part);
+            }
+            text.push('\n');
+        }
+        (text, marks)
+    }
+    // Items with an `@` where each error stands, and the messages in order.
+    let forms: [(&str, &[&str]); 13] = [
+        // The blocks of a process.
+        ("initial begin @integer c; c = 1; end", &[UNNAMED]),
+        ("initial fork @integer c; c = 1; join", &[UNNAMED]),
+        // Two declarations in one block: one report, at the first.
+        ("initial begin @integer c; reg d; c = 1; end", &[UNNAMED]),
+        ("initial begin @integer c, d; c = 1; end", &[UNNAMED]),
+        // A block without a name inside another: one for each.
+        (
+            "initial begin @integer c; begin @integer d; d = 1; end end",
+            &[UNNAMED, UNNAMED],
+        ),
+        // A block of a task or of a function nothing calls, and of one a
+        // process calls.
+        ("task t; begin @integer c; c = 1; end endtask", &[UNNAMED]),
+        (
+            "function f; input a; begin @integer c; c = a; f = c; end endfunction",
+            &[UNNAMED],
+        ),
+        (
+            "task t; begin @integer c; c = 1; end endtask initial t;",
+            &[UNNAMED],
+        ),
+        (
+            "function f; input a; begin @integer c; c = a; f = c; end endfunction \
+             initial $display(f(1));",
+            &[UNNAMED],
+        ),
+        // Every declaration, not a variable alone.
+        ("initial begin @event e; end", &[UNNAMED]),
+        (
+            "initial begin @parameter N = 1; $display(N); end",
+            &[UNNAMED],
+        ),
+        (
+            "initial begin @localparam N = 1; $display(N); end",
+            &[UNNAMED],
+        ),
+        // The declaration, then the `=` of its initializer, in source order.
+        (
+            "initial begin @integer c @= 0; c = 1; end",
+            &[UNNAMED, BLOCK],
+        ),
+    ];
+    let places = [
+        ("a module", "module top;\nFORM\nendmodule\n"),
+        (
+            "a branch not taken",
+            "module top;\ngenerate if (0) begin : g\nFORM\nend endgenerate\nendmodule\n",
+        ),
+        (
+            "a branch taken",
+            "module top;\ngenerate if (1) begin : g\nFORM\nend endgenerate\nendmodule\n",
+        ),
+        (
+            "two iterations of a loop",
+            "module top;\ngenvar i;\ngenerate for (i = 0; i < 2; i = i + 1) begin : g\nFORM\n\
+             end endgenerate\nendmodule\n",
+        ),
+        (
+            "a module no instance reaches",
+            "module leaf;\nFORM\nendmodule\nmodule top;\n\
+             generate if (0) begin : g leaf u(); end endgenerate\nendmodule\n",
+        ),
+        (
+            "a module of two instances",
+            "module leaf;\nFORM\nendmodule\nmodule top;\nleaf u();\nleaf v();\nendmodule\n",
+        ),
+    ];
+    for (form, messages) in forms {
+        for (place, around) in places {
+            let (program, at) = unmark(&around.replace("FORM", form));
+            assert_eq!(at.len(), messages.len(), "{program}");
+            let found = plain(&program);
+            let wanted: Vec<String> = at
+                .iter()
+                .zip(messages)
+                .map(|(at, message)| format!("top.v:{at}: {message}"))
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                wanted,
+                "{place}\n{program}\n{}",
+                found.render()
+            );
+            assert!(
+                found
+                    .diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                    .all(|diagnostic| diagnostic.code == Code::Syntax),
+                "{place}\n{program}\n{}",
+                found.render()
+            );
+            let found = systemverilog(&program);
+            assert!(
+                !found.has_errors(),
+                "{place}, read as IEEE 1800\n{program}\n{}",
+                found.render()
+            );
+        }
+    }
+    // A function only a constant expression calls, which is not lowered. It
+    // stands in the module: one in a generate block is no constant function
+    // (IEEE 1800 §13.4.3).
+    let (program, at) = unmark(
+        "module top;\nfunction f; input a; begin @integer c; c = a; f = c; end endfunction\n\
+         localparam P = f(1);\nendmodule\n",
+    );
+    let found = plain(&program);
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.v:{}: {UNNAMED}", at[0])],
+        "{program}\n{}",
+        found.render()
+    );
+    let found = systemverilog(&program);
+    assert!(
+        !found.has_errors(),
+        "a constant function, read as IEEE 1800\n{program}\n{}",
+        found.render()
+    );
+    // Forms Verilog-2005 has, which the check passes over: a generate block
+    // without a name that declares is no statement block, a declaration of
+    // a task or of a function stands before its statement and not in a
+    // block, and a named block is named wherever it stands.
+    let read = [
+        (
+            "a generate block without a name that declares, taken",
+            "module top;\ngenerate if (1) begin reg r; initial r = 0; end endgenerate\n\
+             endmodule\n",
+        ),
+        (
+            "a generate block without a name that declares, not taken",
+            "module top;\ngenerate if (0) begin reg r; initial r = 0; end endgenerate\n\
+             endmodule\n",
+        ),
+        (
+            "a generate block without a name that declares, in a loop",
+            "module top;\ngenvar i;\n\
+             generate for (i = 0; i < 2; i = i + 1) begin reg r; initial r = 0; end\n\
+             endgenerate\nendmodule\n",
+        ),
+        (
+            "a declaration of a task before its statement",
+            "module top;\ntask t; integer c; begin c = 1; end endtask\nendmodule\n",
+        ),
+        (
+            "a named block inside a block without a name",
+            "module top;\ninitial begin begin : b integer c; c = 1; end end\nendmodule\n",
+        ),
+        (
+            "a block that declares nothing inside a named one",
+            "module top;\ninteger c;\ninitial begin : b begin c = 1; end end\nendmodule\n",
+        ),
+        (
+            "a named `fork` block",
+            "module top;\ninitial fork : b integer c; c = 1; join\nendmodule\n",
+        ),
+    ];
+    for (what, program) in read {
+        for found in [plain(program), systemverilog(program)] {
+            assert!(!found.has_errors(), "{what}\n{program}\n{}", found.render());
+        }
+    }
 }
 
 #[test]

@@ -168,6 +168,12 @@
 //! operand in parentheses, `q = -(-1);`, which both references read. The
 //! text the tree printed before, `q = - -1;`, Icarus Verilog 13.0 refuses
 //! with a syntax error and Verilator 5.054 reads.
+//! Another holds an operator with a string literal as its left operand,
+//! and a unary operator over one (IEEE 1800-2017 §5.9, §11.10): read as
+//! IEEE 1800 and as 1364-2005, both references print the same for it as
+//! for the operator over the sized number of the literal's characters.
+//! Elaboration prints the same where the operands are constants, and
+//! lowers each statement over variables to the text it is written as.
 //! Another pins the text an infinite real and an infinite time literal
 //! print as: `1e999` for a real, and `10^309` and its unit for a time
 //! literal, since both references refuse an exponent before a unit. Both
@@ -13645,6 +13651,157 @@ fn a_unary_operator_over_a_unary_expression_is_printed_in_parentheses_as_the_ref
     }
 }
 
+/// A string literal is a primary (IEEE 1364-2005 A.8.4; IEEE 1800-2017
+/// A.8.4), and any operator takes one as an operand and reads it as the one
+/// number of its characters, eight bits each (IEEE 1800-2017 §5.9, §11.10).
+/// Elaboration read the operator with the literal on its right alone: with
+/// the literal on its left, and under a unary operator, the operator was
+/// reported as not elaborated yet. Both references read every form, read
+/// as 1364-2005 and as IEEE 1800, and print the same for it as for the
+/// operator over the sized number of the literal's characters, `8'd97` for
+/// `"a"`. Elaboration prints what they print where the operands are
+/// constants, and lowers each statement over variables to the text it is
+/// written as.
+#[test]
+fn an_operator_reads_a_string_literal_on_its_left_as_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "string-operand");
+    // An expression of constants with a string literal as an operand, and
+    // its value: `P` is `"abc"` in 24 bits and `Q` is 5.
+    let constants: &[(&str, &str, u32)] = &[
+        ("add", "\"a\" + P", 6_382_276),
+        ("eq", "\"abc\" == P", 1),
+        ("lt", "\"abc\" < P", 0),
+        ("gt", "\"abd\" > P", 1),
+        ("land", "\"a\" && P", 1),
+        ("neg", "-\"a\"", 159),
+        ("plus", "+\"a\"", 97),
+        ("not", "~\"a\"", 158),
+        ("lnot", "!\"a\"", 0),
+        ("rand", "&\"a\"", 0),
+        ("chain", "\"a\" + P + Q", 6_382_281),
+        ("both", "\"a\" + \"b\"", 195),
+        ("shift", "\"ab\" << 4", 5664),
+        // Three characters of eight bits each sum in eight bits.
+        ("wrap", "{\"a\" + \"z\" + \"z\"}", 85),
+    ];
+    // An assignment over variables: what it assigns to, its right-hand side
+    // with string literals, the same with each literal written as the sized
+    // number of its characters, and the value assigned: `v` is `"abc"` and
+    // `w` is 5, in 24 bits each.
+    let assignments: &[(&str, &str, &str, &str, u32)] = &[
+        ("right_add", "y", "v + \"a\"", "v + 8'd97", 6_382_276),
+        ("right_eq", "b", "v == \"abc\"", "v == 24'd6382179", 1),
+        ("add", "y", "\"a\" + v", "8'd97 + v", 6_382_276),
+        ("eq", "b", "\"abc\" == v", "24'd6382179 == v", 1),
+        ("lt", "b", "\"abc\" < v", "24'd6382179 < v", 0),
+        ("gt", "b", "\"abd\" > v", "24'd6382180 > v", 1),
+        ("land", "b", "\"a\" && v", "8'd97 && v", 1),
+        ("neg", "y", "-\"a\"", "-8'd97", 16_777_119),
+        ("plus", "y", "+\"a\"", "+8'd97", 97),
+        ("not", "y", "~\"a\"", "~8'd97", 16_777_118),
+        ("lnot", "b", "!\"a\"", "!8'd97", 0),
+        ("rand", "b", "&\"a\"", "&8'd97", 0),
+        ("chain", "y", "\"a\" + v + w", "8'd97 + v + w", 6_382_281),
+        ("both", "y", "\"a\" + \"b\"", "8'd97 + 8'd98", 195),
+        ("shift", "y", "\"ab\" << 4", "16'd24930 << 4", 398_880),
+        (
+            "wrap",
+            "y",
+            "{\"a\" + \"z\" + \"z\"}",
+            "{8'd97 + 8'd122 + 8'd122}",
+            85,
+        ),
+    ];
+    // What is assigned beside `target`, for the number form.
+    let twin = |target: &str| if target == "y" { "z" } else { "c" };
+    let mut program = String::from(
+        "module top;\n  parameter [23:0] P = \"abc\";\n  parameter [7:0] Q = 5;\n  \
+         reg [23:0] v, w, y, z;\n  reg b, c;\n  initial begin\n",
+    );
+    // A probe elaboration prints as well: `%m` marks it.
+    for (label, expression, _) in constants {
+        program.push_str(&format!(
+            "    $display(\"%m {label} %0d\", {expression});\n"
+        ));
+    }
+    program.push_str("    v = \"abc\";\n    w = 5;\n");
+    for (label, target, literal, number, _) in assignments {
+        let twin = twin(target);
+        program.push_str(&format!(
+            "    {target} = {literal};\n    {twin} = {number};\n    \
+             $display(\"{label} %0d %0d\", {target}, {twin});\n"
+        ));
+    }
+    program.push_str("  end\nendmodule\n");
+
+    let mut probes: Vec<String> = constants
+        .iter()
+        .map(|(label, _, value)| format!("top {label} {value}"))
+        .collect();
+    probes.sort();
+    // With the literal and with its number, each reference prints one value.
+    let mut printed = probes.clone();
+    printed.extend(
+        assignments
+            .iter()
+            .map(|(label, _, _, _, value)| format!("{label} {value} {value}")),
+    );
+    printed.sort();
+    // The assignments of the block as elaboration prints them: each as it
+    // is written, the literal form and the number form alike.
+    let mut written = vec!["v = \"abc\";".to_owned(), "w = 5;".to_owned()];
+    for (_, target, literal, number, _) in assignments {
+        written.push(format!("{target} = {literal};"));
+        written.push(format!("{} = {number};", twin(target)));
+    }
+
+    for (index, (language, icarus, verilator)) in [
+        (Language::Verilog2005, "-g2005", "1364-2005"),
+        (Language::SystemVerilog, "-g2012", "1800-2017"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(ours(&program, language).unwrap(), probes, "{language:?}");
+        let parsed = language.parse(&program);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let lowered: Vec<String> = found
+            .design
+            .processes_of(found.design.roots()[0])
+            .filter_map(|process| match &found.design.process(process).kind {
+                ProcessKind::Procedural { body, .. } => Some(*body),
+                _ => None,
+            })
+            .flat_map(|body| match &found.design.stmt(body).kind {
+                StmtKind::Block { stmts, .. } => stmts.to_vec(),
+                _ => vec![body],
+            })
+            .filter(|stmt| matches!(found.design.stmt(*stmt).kind, StmtKind::Assign { .. }))
+            .map(|stmt| found.design.stmt_text(stmt))
+            .collect();
+        assert_eq!(lowered, written, "{language:?}");
+
+        let source = work.path().join(format!("case{index}.v"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let ran = if *simulator == "iverilog" {
+                run_iverilog_as(icarus, &source, work.path(), index)
+            } else {
+                run_verilator_as(Some(verilator), &source, work.path(), index)
+            };
+            assert_eq!(
+                lines(&ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"))),
+                printed,
+                "{simulator} {version} reads an operator over a string literal otherwise \
+                 than over its number, read as {language:?}"
+            );
+        }
+    }
+}
+
 /// A real literal that overflows reads as an infinity in both references,
 /// and the tree printed it `inf`, a name neither reference binds: no
 /// literal spells an infinity (IEEE 1364-2005 A.8.7). An infinite real
@@ -16383,6 +16540,102 @@ fn verilog_2005_defaults_and_initializers_are_refused_wherever_icarus_refuses_th
                     );
                 }
             }
+        }
+    }
+}
+
+/// Read as Verilog-2005, a declaration in a block without a name is refused
+/// by Icarus Verilog 13.0 wherever the block stands: in the module, in a
+/// branch of a generate construct the design does not take and in a module
+/// only such a branch instantiates, in a process and in the body of a task
+/// or a function, called or not, and in a function only a constant
+/// expression calls. Verilator reads each. An `event`, a `parameter` and a
+/// `localparam` of the form are the one disagreement: Icarus Verilog reads
+/// the three under `-g2005`, where it refuses a variable, and elaboration
+/// keeps the reading of the standard, as `elaboration-coverage.md` records.
+#[test]
+fn a_declaration_in_a_block_without_a_name_is_refused_wherever_icarus_refuses_it() {
+    const REFUSAL: &str = "Variable declaration in unnamed block requires SystemVerilog.";
+    const MESSAGE: &str = "a declaration in a block without a name requires SystemVerilog";
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "unnamed-block-placement");
+    // Elaboration reports the declaration once. Icarus Verilog refuses the
+    // program under `-g2005`, or reads it where `read` says the standard
+    // disagrees with it; Verilator reads it as 1364-2005.
+    let check = |name: &str, program: &str, read: bool| {
+        let error = ours(program, Language::Verilog2005).unwrap_err();
+        assert_eq!(error.matches(MESSAGE).count(), 1, "{program}\n{error}");
+        let source = work.path().join(format!("{name}.v"));
+        fs::write(&source, program).expect("the source");
+        let model = work.path().join(format!("{name}.vvp"));
+        for (simulator, _, version) in &references {
+            let flags = reference_flags(simulator, Language::Verilog2005);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            if *simulator != "iverilog" {
+                assert!(
+                    accepted,
+                    "Verilator {version} reads this as 1364-2005 otherwise than \
+                     docs/elaboration-coverage.md records; make the record again:\n\
+                     {program}\n{printed}"
+                );
+            } else if read {
+                assert!(
+                    accepted,
+                    "Icarus Verilog {version} refuses this as Verilog-2005, which \
+                     docs/elaboration-coverage.md records it reads; make the record \
+                     again:\n{program}\n{printed}"
+                );
+            } else {
+                assert!(
+                    !accepted && printed.contains(REFUSAL),
+                    "Icarus Verilog {version} reads this as Verilog-2005 otherwise than \
+                     docs/elaboration-coverage.md records; make the record again:\n\
+                     {program}\n{printed}"
+                );
+            }
+        }
+    };
+    let forms = [
+        "initial begin integer i; i = 1; end",
+        "initial fork integer i; i = 1; join",
+        "task t; begin integer i; i = 1; end endtask",
+        "function f; input a; begin integer i; i = a; f = i; end endfunction",
+        "task t; begin integer i; i = 1; end endtask initial t;",
+    ];
+    let places = [
+        "module top;\nFORM\nendmodule\n",
+        "module top;\ngenerate if (0) begin : g\nFORM\nend endgenerate\nendmodule\n",
+        "module leaf;\nFORM\nendmodule\nmodule top;\n\
+         generate if (0) begin : g leaf u(); end endgenerate\nendmodule\n",
+    ];
+    for (row, form) in forms.iter().enumerate() {
+        for (column, around) in places.iter().enumerate() {
+            check(
+                &format!("case{row}{column}"),
+                &around.replace("FORM", form),
+                false,
+            );
+        }
+    }
+    // A function only a constant expression calls, which is not lowered.
+    check(
+        "constant",
+        "module top;\nfunction f; input a; begin integer i; i = a; f = i; end endfunction\n\
+         localparam P = f(1);\nendmodule\n",
+        false,
+    );
+    // The disagreement: Icarus Verilog 13.0 reads an `event`, a `parameter`
+    // and a `localparam` of the form under `-g2005`, in a process and in a
+    // branch the design does not take, where it refuses a variable.
+    let declarations = ["event e;", "parameter N = 1;", "localparam N = 1;"];
+    let arounds = [("", ""), ("generate if (0) begin : g ", " end endgenerate")];
+    for (row, declaration) in declarations.iter().enumerate() {
+        for (column, (before, after)) in arounds.iter().enumerate() {
+            let program = format!(
+                "module top;\n{before}initial begin {declaration} end{after}\n\
+                                   endmodule\n"
+            );
+            check(&format!("read{row}{column}"), &program, true);
         }
     }
 }
