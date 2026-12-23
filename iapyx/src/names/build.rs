@@ -485,6 +485,10 @@ pub(crate) struct Builder {
     /// definition the directive is bound into, whose own type parameter it
     /// names there (§23.11).
     pub(super) dependent_scopes: BTreeMap<ReadAt, resolve::DependentScope>,
+    /// `extends` clauses that name a type parameter of the header of the
+    /// class they are written in, `extends T` (§8.25, §8.13), checked in
+    /// each specialization of the class the design uses.
+    pub(super) dependent_bases: Vec<resolve::DependentBase>,
     /// The declaration reached by a path in each instance and the parameters
     /// in which to read its type when the path is assigned a `new` (§8.7).
     pub(super) member_bindings: BTreeMap<resolve::Use, Vec<(SymbolId, ClassBindings)>>,
@@ -653,6 +657,7 @@ impl Builder {
             dependent_news: BTreeMap::new(),
             held_news: Vec::new(),
             dependent_scopes: BTreeMap::new(),
+            dependent_bases: Vec::new(),
             member_bindings: BTreeMap::new(),
             class_type_uses: BTreeMap::new(),
             module_type_actuals: BTreeMap::new(),

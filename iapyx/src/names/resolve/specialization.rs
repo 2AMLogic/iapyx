@@ -211,6 +211,20 @@ pub(in crate::names) struct DependentScope {
     pub(super) sites: Option<Vec<InstanceId>>,
 }
 
+/// An `extends` clause of the class `element` that names the type parameter
+/// `parameter` of the header of that class, `extends T` (IEEE 1800 §8.25,
+/// §8.13). Whether what a specialization gives the parameter is a class is
+/// known once the specializations of the class the design uses are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::names) struct DependentBase {
+    pub(super) element: ElementId,
+    /// The type parameter the clause names.
+    pub(super) parameter: SymbolId,
+    pub(super) file: FileId,
+    /// The name of the parameter in the clause, where a report is made.
+    pub(super) range: TextRange,
+}
+
 impl Builder {
     pub(super) fn in_generic_class(&self, scope: ScopeId) -> bool {
         self.lexical_classes(scope)
@@ -235,6 +249,7 @@ impl Builder {
             && self.dependent_members.is_empty()
             && self.dependent_news.is_empty()
             && self.dependent_scopes.is_empty()
+            && self.dependent_bases.is_empty()
         {
             return;
         }
@@ -255,6 +270,7 @@ impl Builder {
             }
         }
         self.check_dependent_uses(&specializations);
+        self.check_dependent_bases(&specializations);
         for class in incomplete {
             let declaration = &self.elements[class];
             self.error(declaration.file, declaration.node.text_range(), format!(
@@ -853,6 +869,78 @@ impl Builder {
                 }
             }
         }
+    }
+
+    /// Read each `extends` clause that names a type parameter of the header
+    /// of its own class, `extends T`, in every specialization of the generic
+    /// class that the design uses: the clause takes a class type (§8.13,
+    /// §8.26.2, A.1.2), and a specialization that gives the parameter a type
+    /// that is no class, an array of class handles included (§7.4), is
+    /// reported at the parameter. A report is made once for each distinct
+    /// diagnostic, as the specializations that give the same type say the
+    /// same; a class no specialization of which is used is not read.
+    fn check_dependent_bases(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
+        for base in std::mem::take(&mut self.dependent_bases) {
+            let mut readings = Vec::new();
+            self.used_specializations(self.elements[base.element].scope, found, |_, enclosing| {
+                readings.push(enclosing.clone());
+            });
+            let mut said = Vec::new();
+            for enclosing in &readings {
+                let given = TypeRef {
+                    shape: Default::default(),
+                    name: TypeName::Symbol(base.parameter),
+                    arguments: Vec::new(),
+                };
+                let actual = self.substituted(&given, enclosing, 0);
+                let Some(problem) = self.base_not_a_class(base.parameter, &actual) else {
+                    continue;
+                };
+                if !said.contains(&problem) {
+                    said.push(problem.clone());
+                    self.error(base.file, base.range, problem);
+                }
+            }
+        }
+    }
+
+    /// The diagnostic of an `extends` clause that names the type parameter
+    /// `parameter` of its class's header when `actual` is the type a
+    /// specialization of the class gives it, which is no class the clause
+    /// may extend (IEEE 1800 §8.13, §8.26.2): an array of class handles
+    /// included (§7.4). `None` when the type is a class, and when what is
+    /// given cannot be read as one here: a type parameter that nothing gives
+    /// a type, which its own reading reports, or a type the plan names
+    /// without reading.
+    fn base_not_a_class(&self, parameter: SymbolId, actual: &TypeRef) -> Option<String> {
+        let array = !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty();
+        let class = (!array)
+            .then(|| self.denoted(actual, &[]))
+            .flatten()
+            .and_then(|(scope, _)| self.scopes[scope].element)
+            .is_some_and(|class| self.elements[class].kind == ElementKind::Class);
+        if class {
+            return None;
+        }
+        let name = &self.symbols[parameter].name;
+        let given = if array {
+            "an array type".to_owned()
+        } else {
+            match &actual.name {
+                TypeName::Symbol(given)
+                    if matches!(self.symbols[*given].kind, SymbolKind::TypeParam { .. }) =>
+                {
+                    return None;
+                }
+                TypeName::Resolved(ty) if matches!(**ty, DataType::Named(_) | DataType::Error) => {
+                    return None;
+                }
+                _ => format!("`{}`", self.spelled_type(actual)?),
+            }
+        };
+        Some(format!(
+            "`{name}` is given {given}, which is not a class and cannot be extended"
+        ))
     }
 
     /// A field declaration (§7.2, §7.3) or a type override (§6.20.3) must

@@ -2554,10 +2554,12 @@ impl<'s> Parser<'s> {
     }
 
     /// A path description: its ends, its polarity and its optional edge.
+    /// The edge identifier is `posedge` or `negedge`, and `edge` too where
+    /// the text is read as IEEE 1800 (A.7.4 `edge_identifier`).
     fn path_desc(&mut self) {
         let mark = self.start(PATH_DESC);
         self.expect(LPAREN);
-        if self.at(KW_posedge) || self.at(KW_negedge) {
+        if self.at(KW_posedge) || self.at(KW_negedge) || (self.is_sv() && self.at(KW_edge)) {
             let edge = self.start(PATH_EDGE);
             self.bump();
             self.complete(edge);
@@ -2601,8 +2603,11 @@ impl<'s> Parser<'s> {
                     self.path_terminal();
                 }
             }
-            if self.eat(COLON) || self.eat(PLUS_COLON) || self.eat(DASH_COLON) {
+            if matches!(self.kind(), COLON | PLUS_COLON | DASH_COLON) {
+                let source = self.start(PATH_DATA_SOURCE);
+                self.bump();
                 self.expr();
+                self.complete(source);
             } else if listed {
                 self.error(format!(
                     "expected `:` and a data source, found {}",
@@ -2616,6 +2621,8 @@ impl<'s> Parser<'s> {
                 self.path_terminal();
             }
         }
+        // Recover a misplaced source as a direct child so elaboration can
+        // diagnose it even when the parenthesized source is present too.
         if self.eat(COLON) {
             self.expr();
         }
@@ -2631,23 +2638,58 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// The delay of a path: one value, or a parenthesised list of two or
-    /// three, each possibly `min:typ:max` (§13.4).
+    /// The delays of a path (A.7.4 `path_delay_value`): a list of values,
+    /// each possibly `min:typ:max`, with or without parentheses around the
+    /// list, `(1, 2)` or `1, 2`. A parenthesis at the start opens the list
+    /// unless it opens the first value alone, `(a + b) * 2` or `(1), 2`.
     fn path_delay_value(&mut self) {
         let mark = self.start(PATH_DELAY_VALUE);
-        if self.at_paren_expr() {
+        let listed = self.at_paren_expr() && !self.paren_opens_operand();
+        if listed {
             self.bump();
-            loop {
-                self.mintypmax();
-                if !self.eat(COMMA) {
-                    break;
-                }
-            }
-            self.expect(RPAREN);
-        } else {
+        }
+        loop {
             self.mintypmax();
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+        if listed {
+            self.expect(RPAREN);
         }
         self.complete(mark);
+    }
+
+    /// Whether the parenthesis at the current token opens an operand of a
+    /// longer value rather than the whole of it: what follows its closing
+    /// parenthesis carries the value or its list on, with a binary
+    /// operator, a `?`, a `:` or a `,`.
+    fn paren_opens_operand(&self) -> bool {
+        // The last token is the `EOF` sentinel; no scan may step past it.
+        let last = self.tokens.len() - 1;
+        let mut depth = 0usize;
+        let mut index = self.raw();
+        while index < last {
+            match self.tokens[index].kind {
+                LPAREN | LBRACKET | LBRACE => depth += 1,
+                RPAREN | RBRACKET | RBRACE => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                // An unclosed parenthesis is reported where the list ends.
+                SEMI | KW_endspecify | KW_endmodule => return false,
+                _ => {}
+            }
+            index += 1;
+        }
+        index = (index + 1).min(last);
+        while index < last && self.tokens[index].kind.is_trivia() {
+            index += 1;
+        }
+        let next = self.tokens[index].kind;
+        matches!(next, COMMA | COLON | QUESTION) || binary_precedence(next).is_some()
     }
 
     /// `$setup(...) ;` and the other system timing checks (§13.5).

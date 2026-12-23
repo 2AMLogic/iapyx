@@ -37,7 +37,8 @@ use crate::typing::methods::{
 };
 use crate::typing::operators::{strings_equal, Operand};
 use crate::typing::scope::{
-    identifier_key, Binding, ConstantName, FunctionReturnTypes, FunctionScope, MapScope, Resolver,
+    identifier_key, Binding, ConstantName, DelayCorner, FunctionReturnTypes, FunctionScope,
+    MapScope, Resolver,
 };
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
@@ -165,6 +166,10 @@ impl Resolver for Locals<'_> {
             None if rest.is_empty() || !self.constant_function => self.parent.lookup(path),
             None => None,
         }
+    }
+
+    fn delay_corner(&self) -> DelayCorner {
+        self.parent.delay_corner()
     }
 
     fn time_scale(&self) -> TimeScale {
@@ -399,6 +404,10 @@ impl Resolver for BoundArguments<'_> {
 
     fn is_net(&self, name: &str) -> bool {
         self.argument(name).is_none() && self.parent.is_net(name)
+    }
+
+    fn delay_corner(&self) -> DelayCorner {
+        self.parent.delay_corner()
     }
 
     fn time_scale(&self) -> TimeScale {

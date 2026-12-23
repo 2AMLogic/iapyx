@@ -623,6 +623,8 @@ pub enum SyntaxKind {
     EDGE_DESCRIPTOR,
     /// One end of a path: a name with an optional select.
     PATH_TERMINAL,
+    /// The separator and data source inside the destination parentheses (A.7.4).
+    PATH_DATA_SOURCE,
     /// `[min:typ:max]` of a path delay.
     PATH_DELAY_VALUE,
     /// A state-dependent path's `if (expr)` condition.

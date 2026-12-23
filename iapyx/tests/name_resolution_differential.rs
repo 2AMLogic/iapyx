@@ -9271,6 +9271,68 @@ fn a_typedef_of_an_array_of_a_class_in_extends_or_implements_matches_the_referen
     check_typed("array-typedef-base", &programs);
 }
 
+/// The `extends` clause of a class may name a type parameter of its own
+/// header, `class D #(type T = Via) extends T`, and takes the class a
+/// specialization gives that parameter (IEEE 1800 §8.25); the clause takes a
+/// class type (§8.13, §8.26.2, A.1.2). A specialization that gives the
+/// parameter a typedef of an array of class handles (§6.18, §7.4), or a
+/// built-in type, is refused by Verilator 5.054, `Attempting to extend using
+/// non-class`, at the argument that gives the type: the default in the class
+/// header or the assignment at a use, where the resolver reports the name of
+/// the parameter in the clause. A specialization that gives a class
+/// elaborates.
+///
+/// Icarus Verilog 13.0 stops with a syntax error at the parameterized class
+/// header of every row, the legal ones included, so it does not separate the
+/// rows and only Verilator holds them.
+#[test]
+fn a_base_that_is_a_header_type_parameter_given_no_class_matches_the_references() {
+    use array_base::PARAMETER_FORMS;
+
+    let not_a_class = "Attempting to extend using non-class";
+    let syntax = "syntax error";
+    // The name of a probe, its program, the fragment of what Verilator and
+    // Icarus Verilog say of it, and the diagnostics of the resolver.
+    let mut probes: Vec<(String, String, String, &str, Vec<String>)> = Vec::new();
+    for form in &PARAMETER_FORMS {
+        let program = form.no_class();
+        let refused = format!(".sv:{}: {not_a_class}", form.verilator_at(&program));
+        let reported = form.reported("top.sv", &program);
+        probes.push((
+            format!("{}_no_class", form.name),
+            program,
+            refused,
+            syntax,
+            reported,
+        ));
+        let program = form.a_class();
+        let reported = form.scalar_reported("top.sv", &program);
+        probes.push((
+            format!("{}_a_class", form.name),
+            program,
+            String::new(),
+            syntax,
+            reported,
+        ));
+    }
+    let reported: Vec<Vec<&str>> = probes
+        .iter()
+        .map(|(.., reported)| reported.iter().map(String::as_str).collect())
+        .collect();
+    let programs: Vec<Typed<'_>> = probes
+        .iter()
+        .zip(&reported)
+        .map(|((name, program, verilator, iverilog, _), ours)| Typed {
+            name,
+            program,
+            verilator,
+            iverilog,
+            ours,
+        })
+        .collect();
+    check_typed("type-parameter-base", &programs);
+}
+
 /// Icarus Verilog 13.0 refuses a member after the argument list of a call
 /// at syntax, `make().x` included, so Verilator 5.054 is the one reference
 /// for it (IEEE 1800 A.8.1). The result of a function has the type its
