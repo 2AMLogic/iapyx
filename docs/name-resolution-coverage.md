@@ -1256,7 +1256,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - whether the standard reads it is not checked.
 - The other names of an inline constraint on a handle, `q.randomize() with { x > 0; }` for a property `x` of the class of `q`, are still read where the call is written; only its loop variables are.
 - A `foreach` whose header writes a bracket per dimension, `foreach (v[j][k])`, declares the name in the last bracket alone, as the statement does; the name in the bracket of the array is reported.
-- A constraint block declared outside its class, `constraint C::k { ... }`, is not read in the class (§8.24), so its `foreach` is not either.
 - §8.11 does not list the initializer of a property among the places for `this`, and the resolver reads `int y = this.x;` and `int y = this.randomize();` there, as the object exists by then (§8.7): both references accept the first, and Verilator 5.054 the second.
 - A property or a method of the class that is not static is not reported in the initializer of a static property when it is named by name or after `this`, `static int y = this.f();` and `static int y = f();`, which Verilator 5.054 refuses, and Icarus Verilog 13.0 refuses the first and crashes on the second;
 - after `::` it is reported.
@@ -2664,7 +2663,7 @@ Verilator agrees with the resolver on these probes:
 
 | Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
 |---|---|---|
-| `constraint k { foreach (v[j]) v[j] > j; }`, with `int j;` a property the loop variable hides, and in an inline constraint, in a method and in an initializer | The `foreach` of a constraint declares its loop variables for its body (§18.5.8.1). | Accept |
+| `constraint k { foreach (v[j]) v[j] > j; }`, with `int j;` a property the loop variable hides, `constraint D::k { foreach (v[j]) v[j] == j; }` declared outside the class, and in an inline constraint, in a method and in an initializer | The `foreach` of a constraint declares its loop variables for its body (§18.5.8.1). | Accept |
 | `foreach (v[j]) v[j] == 0; w == j;` | The loop variable is not visible after the loop. | Refuse, `Can't find definition of variable: 'w'` and `'j'` |
 | `foreach (v[j,j])`, with and without `import p::*;` | A loop variable written twice is reported as declared twice, once. | Refuse, `Duplicate declaration of variable: 'j'` |
 | `q.randomize(d)` for a property `d`, several arguments, as a statement and in an expression, `(q).randomize(d)`, `randomize(b)` for an inherited property, `q.randomize(null)` and `randomize(this.d)` | Each argument names a variable of the object (§18.11); `null` names none. | Accept |
@@ -2691,7 +2690,7 @@ Verilator disagrees on these, and the resolver follows the standard:
 | `function int randomize(int x);` in the module and `randomize(a)` | A declaration of the user named `randomize` comes first (§26.7). | Internal error, `Classless rand-thing should have failed in V3LinkDot` |
 
 `randomize_names_agree_with_verilator` holds Verilator 5.054 and the
-resolver to the verdicts of the first thirteen rows, and
+resolver to the verdicts of the first fourteen rows, and
 `randomize_disagreements_with_verilator_follow_the_standard` holds each to
 its own verdict on the next seven.
 

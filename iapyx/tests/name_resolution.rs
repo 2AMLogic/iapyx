@@ -4123,6 +4123,20 @@ fn a_foreach_in_a_constraint_declares_its_loop_variables() {
             &["`j` is already declared in this scope as a variable"],
         );
     }
+    // In a constraint block declared outside the class (§8.24).
+    let design = resolve(concat!(
+        "class D; rand int v[4]; int j; constraint k; endclass\n",
+        "constraint D::k { foreach (v[j]) v[j] == j; }\n",
+        "module top; D q = new; endmodule\n",
+    ));
+    clean(&design);
+    let Target::Symbol(symbol) = target(&design, "j") else {
+        panic!("`j` does not name a declaration");
+    };
+    assert_eq!(
+        design.scope(design.symbol(symbol).scope).kind,
+        ScopeKind::Block
+    );
     // An inline constraint, in a method of the class and in an initializer.
     clean(&resolve(concat!(
         "class D;\n",

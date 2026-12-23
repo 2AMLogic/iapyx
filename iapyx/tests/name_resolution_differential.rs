@@ -16208,6 +16208,12 @@ fn randomize_names_agree_with_verilator() {
                 &[],
             ),
             (
+                "the foreach of a constraint block declared outside the class",
+                "class D; rand int v[4]; int j; constraint k; endclass\nconstraint D::k { foreach (v[j]) v[j] == j; }\nmodule top; D q = new; endmodule\n",
+                &[],
+                &[],
+            ),
+            (
                 "the loop variable hides a property",
                 "class D; rand int v[4]; int j; constraint k { foreach (v[j]) v[j] == j; } endclass\nmodule top; D q = new; endmodule\n",
                 &[],
