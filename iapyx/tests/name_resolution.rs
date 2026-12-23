@@ -3903,25 +3903,284 @@ fn a_static_method_does_not_call_a_builtin_object_method_without_an_object() {
     );
     let tail = "  endfunction\nendclass\nmodule top; C c = new; initial c.f(c); endmodule\n";
     for (call, method) in BUILTIN_OBJECT_METHODS {
-        for (prefix, owner) in [("this.", "C"), ("super.", "B"), ("", "")] {
+        for (prefix, owner) in [("this.", "C"), ("super.", "B"), ("", "C")] {
             let written = format!("{prefix}{call}");
             let program = format!("{head}    {written};\n{tail}");
-            if prefix.is_empty() {
-                one_error(
-                    &resolve(&program),
-                    &[&format!("`{method}` is not declared")],
+            one_error(
+                &resolve(&program),
+                &[&format!(
+                    "`{method}` is a method of an object of the class `{owner}`, so the static method `f` does not call it without an object ({prefix}{method})"
+                )],
+            );
+        }
+        clean(&resolve(&format!("{head}    c.{call};\n{tail}")));
+    }
+}
+
+/// A class `C` derived from `B`, with `item` as an item of its body.
+fn class_with(item: &str) -> String {
+    format!(
+        concat!(
+            "class B; rand int b; endclass\n",
+            "class C extends B;\n",
+            "  rand int x;\n",
+            "  constraint k {{ x > 0; }}\n",
+            "  string s;\n",
+            "  {item}\n",
+            "endclass\n",
+            "module top; C c = new; endmodule\n",
+        ),
+        item = item
+    )
+}
+
+/// The initializer of a property, a constraint and a covergroup of a class
+/// have the object they are part of (IEEE 1800 §8.7, §8.11), so the methods
+/// built into every object are read there after `this`, after `super` and
+/// by name. So are the arguments the header gives the base class, which its
+/// constructor passes on (§8.17).
+#[test]
+fn builtin_object_methods_resolve_where_a_class_has_an_object() {
+    for item in [
+        "int y = CALL;",
+        "int z = 1, y = CALL;",
+        "const int y = CALL;",
+        "int y[2] = '{0, CALL};",
+        "constraint c { x > CALL; }",
+        "constraint c { if (x > 1) { x > CALL; } else { x < 9; } }",
+        "static constraint c { soft x > CALL; }",
+        "covergroup g; coverpoint CALL; endgroup function new(); g = new; endfunction",
+        "covergroup g; coverpoint x iff (CALL); endgroup function new(); g = new; endfunction",
+    ] {
+        for (call, method) in [
+            ("randomize()", "randomize"),
+            ("randomize", "randomize"),
+            ("get_randstate()", "get_randstate"),
+            ("get_randstate", "get_randstate"),
+        ] {
+            for prefix in ["this.", "super.", ""] {
+                let program = class_with(&item.replace("CALL", &format!("{prefix}{call}")));
+                let design = resolve(&program);
+                clean(&design);
+                assert_eq!(
+                    target(&design, &format!("{prefix}{method}")),
+                    Target::Builtin,
+                    "{program}"
                 );
-            } else {
+            }
+        }
+    }
+    for call in ["randomize()", "this.randomize()", "randomize"] {
+        clean(&resolve(&format!(
+            "class B; function new(int a); endfunction endclass\nclass C extends B({call}); endclass\nmodule top; C c = new; endmodule\n"
+        )));
+    }
+}
+
+/// A static property is part of no object (§8.9), and neither is a constant
+/// expression in the body of a class, so the methods built into every
+/// object are reported there (§8.11), after `this`, after `super` and by
+/// name, once and at the name. The diagnostic of an initializer names the
+/// property.
+#[test]
+fn a_static_initializer_and_a_constant_of_a_class_have_no_object() {
+    let refused = |program: &str, written: &str, method: &str, owner: &str, place: &str| {
+        one_error(
+            &resolve(program),
+            &[&format!(
+                "`{method}` is a method of an object of the class `{owner}`, so {place} does not call it without an object ({written})"
+            )],
+        );
+    };
+    let property = "the initializer of the static property `y`";
+    for (call, method) in BUILTIN_OBJECT_METHODS {
+        for (prefix, owner) in [("this.", "C"), ("super.", "B"), ("", "C")] {
+            let written = format!("{prefix}{method}");
+            for item in [
+                "static int y = CALL;",
+                "static int z = 1, y = CALL;",
+                "local static const int y = CALL;",
+            ] {
+                let program = class_with(&item.replace("CALL", &format!("{prefix}{call}")));
+                refused(&program, &written, method, owner, property);
+            }
+        }
+    }
+    for (prefix, owner) in [("this.", "C"), ("super.", "B"), ("", "C")] {
+        let written = format!("{prefix}randomize");
+        for call in ["randomize()", "randomize"] {
+            let nested = format!(
+                "class Outer;\n  class B; endclass\n  class C extends B; static int y = {prefix}{call}; endclass\nendclass\nmodule top; Outer o = new; endmodule\n"
+            );
+            refused(&nested, &written, "randomize", owner, property);
+        }
+        for item in [
+            "int a[CALL];",
+            "static int a[CALL];",
+            "localparam int L = CALL;",
+            "typedef bit [CALL:0] t;",
+            "enum { A1 = CALL } e;",
+            "struct { int a = CALL; } t;",
+        ] {
+            let program = class_with(&item.replace("CALL", &format!("{prefix}randomize()")));
+            refused(
+                &program,
+                &written,
+                "randomize",
+                owner,
+                "a constant expression",
+            );
+        }
+    }
+    // A handle in the initializer names an object, and the inline constraint
+    // of its call has that object (§18.7.1).
+    clean(&resolve(concat!(
+        "class D; rand int d; endclass\n",
+        "class C;\n",
+        "  static D h = new;\n",
+        "  static int y = h.randomize();\n",
+        "  static int z = h.randomize() with { 1 > this.randomize(); };\n",
+        "endclass\n",
+        "module top; C c = new; endmodule\n",
+    )));
+}
+
+/// A function in a constraint does not change the constraints, as
+/// `rand_mode()` and `constraint_mode()` do (§18.5.12), so a constraint and
+/// an inline constraint report both, after `this`, after `super` and by
+/// name. A function the class declares under the name is called.
+#[test]
+fn a_constraint_does_not_call_rand_mode_or_constraint_mode() {
+    for method in ["rand_mode", "constraint_mode"] {
+        for prefix in ["this.", "super.", ""] {
+            let call = format!("{prefix}{method}(0)");
+            for item in [
+                "constraint c { CALL > 0; }",
+                "constraint c { x > CALL; }",
+                "constraint c { if (x > 1) { x > CALL; } }",
+                "static constraint c { x > CALL; }",
+                "function void f(); void'(randomize() with { x > CALL; }); endfunction",
+            ] {
                 one_error(
-                    &resolve(&program),
+                    &resolve(&class_with(&item.replace("CALL", &call))),
                     &[&format!(
-                        "`{method}` is a method of an object of the class `{owner}`, so the static method `f` does not call it without an object ({prefix}{method})"
+                        "`{method}` changes how an object is randomized, so a constraint does not call it ({prefix}{method})"
                     )],
                 );
             }
         }
-        clean(&resolve(&format!("{head}    c.{call};\n{tail}")));
+        clean(&resolve(&format!(
+            "class C; rand int x; function int {method}(int a); return a; endfunction\n  constraint c {{ x > {method}(0); x > this.{method}(0); }} endclass\nmodule top; C c = new; endmodule\n"
+        )));
     }
+}
+
+/// `randomize` and `get_randstate` take no argument, so a method of a class
+/// calls them without parentheses too (§13.5.5): as a statement, as a value
+/// and with a member of the result after them. The others need an argument.
+/// A name that is written to, triggered or iterated over is not a call.
+#[test]
+fn builtin_object_methods_are_called_by_name_without_parentheses() {
+    let method = |statement: &str| class_with(&format!("task f(); {statement}; endtask"));
+    for (statement, name) in [
+        ("randomize", "randomize"),
+        ("void'(randomize)", "randomize"),
+        ("x = randomize", "randomize"),
+        ("x = randomize + 1", "randomize"),
+        ("if (!randomize) x = 1", "randomize"),
+        ("s = get_randstate", "get_randstate"),
+        ("s = {get_randstate, s}", "get_randstate"),
+        ("x = get_randstate.len()", "get_randstate.len"),
+        (
+            "begin : b x = get_randstate.len(); end",
+            "get_randstate.len",
+        ),
+        ("s[randomize] = 1", "randomize"),
+    ] {
+        let program = method(statement);
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, name), Target::Builtin, "{program}");
+    }
+    // The body of a method declared outside the class, and each instance of
+    // the module that declares the class.
+    clean(&resolve(concat!(
+        "class C;\n",
+        "  int x; string s;\n",
+        "  extern function void f();\n",
+        "endclass\n",
+        "function void C::f(); s = get_randstate; x = get_randstate.len(); endfunction\n",
+        "module sub;\n",
+        "  class D; int x; function void f(); x = get_randstate.len(); endfunction endclass\n",
+        "  D d = new;\n",
+        "endmodule\n",
+        "module top; C c = new; sub a(); sub b(); endmodule\n",
+    )));
+    for (statement, name) in [
+        ("randomize = 1", "randomize"),
+        ("randomize += 1", "randomize"),
+        ("randomize++", "randomize"),
+        ("x = ++randomize", "randomize"),
+        ("{randomize, x} = 1", "randomize"),
+        ("-> randomize", "randomize"),
+        ("disable randomize", "randomize"),
+        ("foreach (get_randstate[i]) x = i", "get_randstate"),
+        ("x = '{randomize: 1}", "randomize"),
+        ("x = srandom", "srandom"),
+        ("set_randstate", "set_randstate"),
+        ("x = rand_mode", "rand_mode"),
+        ("x = constraint_mode", "constraint_mode"),
+    ] {
+        one_error(
+            &resolve(&method(statement)),
+            &[&format!("`{name}` is not declared")],
+        );
+    }
+    for (value, name) in [
+        ("get_randstate", "get_randstate"),
+        ("get_randstate.len()", "get_randstate.len"),
+        ("randomize", "randomize"),
+    ] {
+        one_error(
+            &resolve(&class_with(&format!(
+                "static function void f(); $display({value}); endfunction"
+            ))),
+            &[&format!(
+                "is a method of an object of the class `C`, so the static method `f` does not call it without an object ({name})"
+            )],
+        );
+        one_error(
+            &resolve(&format!(
+                "module top; initial $display({value}); endmodule\n"
+            )),
+            &[" is not declared"],
+        );
+    }
+    // A declaration of the name is read before the built-in.
+    for program in [
+        "module top; class C; string s; int x; string get_randstate;\n  function void f(); s = get_randstate; x = get_randstate.len(); endfunction endclass C c = new; endmodule\n",
+        "module top; string get_randstate; class C; string s; int x;\n  function void f(); s = get_randstate; x = get_randstate.len(); endfunction endclass C c = new; endmodule\n",
+    ] {
+        let design = resolve(program);
+        clean(&design);
+        assert!(
+            matches!(target(&design, "get_randstate"), Target::Symbol(_)),
+            "{program}"
+        );
+        assert_eq!(target(&design, "get_randstate.len"), Target::Builtin);
+    }
+    // So is a top-level instance of the name (§23.8): one that lacks the
+    // rest of the path does not leave the name to the built-in.
+    let top_level = |member: &str, path: &str| {
+        resolve(&format!(
+            "module get_randstate; {member} endmodule\nmodule top; class C; int x;\n  function void f(); x = {path}; endfunction endclass C c = new; endmodule\n"
+        ))
+    };
+    clean(&top_level("int y;", "get_randstate.y"));
+    one_error(
+        &top_level("", "get_randstate.len()"),
+        &["`len` is not declared in `get_randstate` (get_randstate.len)"],
+    );
 }
 
 /// The methods built into every object are members of an object only: after
@@ -12946,6 +13205,272 @@ fn a_method_declared_outside_its_class_is_checked_against_its_prototype() {
         SourceFile::systemverilog("c.sv", "function int C::m(); return 2; endfunction\n"),
     ]);
     one_error(&design, &["c.sv:1:14: error: `C::m` is declared outside the class again: the first declaration is at b.sv:1:1 (C::m)"]);
+}
+
+// A constraint declared outside its class, `constraint D::k { ... }`,
+// completes a prototype of the class, `extern constraint k;` or `constraint
+// k;`, in the scope of the class and after it (IEEE 1800 §18.5.1). Its names
+// are those of the class.
+
+/// A class `D` with the property `d` and the prototype of `k`.
+const CONSTRAINED: &str = "class D; rand int d; extern constraint k; endclass\n";
+
+#[test]
+fn a_constraint_declared_outside_its_class_is_read_in_the_class() {
+    // The scope of the compilation unit declares a `d` too: the block binds
+    // to the property, as a constraint written in the class does.
+    let design = resolve(&format!(
+        "int d;\n{CONSTRAINED}constraint D::k {{ d > 3; }}\n\
+         module top; D q = new; initial q.k.constraint_mode(0); endmodule\n"
+    ));
+    clean(&design);
+    let class = design.symbols_of(body(&design, "D"));
+    let unit = design.symbols_of(design.unit());
+    assert_ne!(class["d"], unit["d"]);
+    assert_eq!(target(&design, "d"), Target::Symbol(class["d"]));
+    // The names of the block are read once, and the block declares nothing in
+    // the scope it is written in: its name is the constraint of the class.
+    let named = |text: &str| {
+        design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == text)
+            .count()
+    };
+    assert_eq!((named("d"), named("D::k")), (1, 1));
+    assert_eq!(target(&design, "D::k"), Target::Symbol(class["k"]));
+    assert_eq!(target(&design, "q.k.constraint_mode"), Target::Builtin);
+    assert!(!unit.contains_key("k"));
+    // An inherited property, hidden names of the unit included.
+    let design = resolve(concat!(
+        "int e;\n",
+        "class B; rand int e; endclass\n",
+        "class D extends B; rand int d; extern constraint k; endclass\n",
+        "constraint D::k { d > e; this.d > super.e; }\n",
+    ));
+    clean(&design);
+    let base = design.symbols_of(body(&design, "B"));
+    assert_eq!(target(&design, "e"), Target::Symbol(base["e"]));
+}
+
+#[test]
+fn a_constraint_declared_outside_its_class_reads_every_name_the_class_does() {
+    for (class, block) in [
+        ("class D; local rand int d; extern constraint k; endclass", "d > 3;"),
+        ("class D; rand int d; constraint k; endclass", "d > 3;"),
+        (
+            "class D; rand int d; extern static constraint k; endclass",
+            "d > 3;",
+        ),
+        (
+            "class D; typedef enum {A, B} e_t; rand e_t d; extern constraint k; endclass",
+            "d == A;",
+        ),
+        (
+            "class D; rand int d; function int f(); return 3; endfunction extern constraint k; endclass",
+            "d > f();",
+        ),
+        (
+            "class H; rand int e; endclass class D; rand int d; rand H h; extern constraint k; endclass",
+            "d > h.e;",
+        ),
+        (
+            "class D; rand int d, e; rand bit b; extern constraint k; endclass",
+            "solve b before d; b -> d > 3; if (b) e > 1; else e < 1; d inside {1, [4:e]}; soft d > 2;",
+        ),
+        // The bare name of a parameterized class, as in `function int D::m()`.
+        (
+            "class D #(int N = 4); rand int d; extern constraint k; endclass",
+            "d > N;",
+        ),
+        // A parameter declared between the class and the block.
+        (
+            "class D; rand int d; extern constraint k; endclass parameter P = 3;",
+            "d > P;",
+        ),
+        (
+            "class \\D ; rand int d; extern constraint \\k ; endclass",
+            "d > 3;",
+        ),
+    ] {
+        clean(&resolve(&format!("{class}\nconstraint D::k {{ {block} }}\n")));
+    }
+}
+
+#[test]
+fn a_constraint_declared_outside_its_class_is_in_the_scope_of_the_class() {
+    let block = "constraint D::k { d > 3; }";
+    for program in [
+        format!("package pk; {CONSTRAINED}{block} endpackage"),
+        format!("module top; {CONSTRAINED}{block} endmodule"),
+        format!("module top; if (1) begin : g {CONSTRAINED}{block} end endmodule"),
+        // A nested class, in the class that declares it.
+        format!("class C; {CONSTRAINED}{block} endclass"),
+        // The class named through its package and through `$unit`.
+        format!("package pk; {CONSTRAINED}constraint pk::D::k {{ d > 3; }} endpackage"),
+        format!("{CONSTRAINED}constraint $unit::D::k {{ d > 3; }}"),
+    ] {
+        clean(&resolve(&program));
+    }
+    // The class and its block in two files of the compilation unit.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", CONSTRAINED),
+        SourceFile::systemverilog("b.sv", "constraint D::k { d > nosuch; }\n"),
+    ]);
+    one_error(&design, &["b.sv:1:23: error: `nosuch` is not declared"]);
+    let class = design.symbols_of(body(&design, "D"));
+    assert_eq!(target(&design, "d"), Target::Symbol(class["d"]));
+}
+
+#[test]
+fn a_constraint_declared_outside_its_class_declares_no_name_in_its_scope() {
+    // Two classes that each complete a constraint `k`, one class that
+    // completes two constraints, and a variable `k` of the scope.
+    let design = resolve(concat!(
+        "class D; rand int d, x; extern constraint k; extern constraint j; endclass\n",
+        "constraint D::k { d > 3; }\n",
+        "class E; rand int d; extern constraint k; endclass\n",
+        "constraint E::k { d > 4; }\n",
+        "constraint D::j { x > 5; }\n",
+        "int k;\n",
+        "module top; initial k = 1; endmodule\n",
+    ));
+    clean(&design);
+    let [first, second] = ["D", "E"].map(|class| design.symbols_of(body(&design, class)));
+    for (index, class) in [first, second].into_iter().enumerate() {
+        assert_eq!(
+            nth_reference(&design, "d", index),
+            Some(Target::Symbol(class["d"]))
+        );
+    }
+    assert_eq!(
+        target(&design, "k"),
+        Target::Symbol(design.symbols_of(design.unit())["k"])
+    );
+}
+
+// The names of the block are read in source order with the others, so one
+// a wildcard import supplies is locally visible from there on (§26.3), and
+// a base class a wildcard import supplies is read before the block.
+#[test]
+fn a_constraint_declared_outside_its_class_makes_a_wildcard_name_visible() {
+    let package = "package pk; parameter P = 3; class B; rand int e; endclass endpackage\n";
+    let class = "import pk::*;\nclass D extends B; rand int d; extern constraint k; endclass\n";
+    let design = resolve(&format!(
+        "{package}{class}constraint D::k {{ d > P; e > d; }}\n"
+    ));
+    clean(&design);
+    let base = design
+        .elements()
+        .iter()
+        .find(|element| element.name == "B")
+        .unwrap();
+    assert_eq!(
+        target(&design, "e"),
+        Target::Symbol(design.symbols_of(base.scope)["e"])
+    );
+    one_error(
+        &resolve(&format!(
+            "{package}{class}constraint D::k {{ d > P; }}\nparameter P = 4;\n"
+        )),
+        &[
+            "t.sv:5:11: error: `P` is declared after a reference made it locally visible from package `pk`",
+            "the reference is at 4:23",
+        ],
+    );
+}
+
+#[test]
+fn a_constraint_declared_outside_its_class_is_checked_against_its_prototype() {
+    let block = "constraint D::k { d > 3; }";
+    // The block, on the last line of each program, is reported once, at its
+    // name, and the names in it are not read.
+    for (before, block, message) in [
+        (
+            "class D; rand int d; endclass",
+            block,
+            "`D` declares no constraint `k` for the declaration outside the class to give a block (D::k)",
+        ),
+        (
+            "class D; rand int d; int k; endclass",
+            block,
+            "`D` declares no constraint `k` for the declaration outside the class to give a block (D::k)",
+        ),
+        // The class itself declares the prototype, not its base class.
+        (
+            "class B; rand int d; constraint k { d > 1; } endclass class D extends B; endclass",
+            block,
+            "`D` declares no constraint `k` for the declaration outside the class to give a block (D::k)",
+        ),
+        (
+            "class D; rand int d; constraint k { d > 1; } endclass",
+            block,
+            "the constraint `k` of `D` has its block in the class, and `D::k` declares it again (D::k)",
+        ),
+        (
+            "virtual class D; rand int d; pure constraint k; endclass",
+            block,
+            "the constraint `k` of `D` is pure, so `D::k` gives it no block: a class derived from `D` declares it (D::k)",
+        ),
+        (
+            "class D; rand int d; extern constraint k; endclass constraint D::k { d > 1; }",
+            block,
+            "`D::k` is declared outside the class again: the first declaration is at 1:52 (D::k)",
+        ),
+        (
+            "int D;",
+            block,
+            "`D::k` names `D`, which the scope does not declare as a class: a declaration outside the class names the class that declares the constraint (D::k)",
+        ),
+        (
+            "",
+            block,
+            "`D::k` names `D`, which the scope does not declare as a class: a declaration outside the class names the class that declares the constraint (D::k)",
+        ),
+        (
+            "class C; int E; endclass",
+            "constraint C::E::k { d > 3; }",
+            "`C::E::k` names `E`, which the class `C` does not declare as a class: a declaration outside the class names the class that declares the constraint (C::E::k)",
+        ),
+        // The block is in the scope of the class.
+        (
+            "module mod; class D; rand int d; extern constraint k; endclass endmodule",
+            block,
+            "`D::k` is declared in another scope than the class `D`: a declaration outside the class shall be in the scope of the class (D::k)",
+        ),
+        (
+            "package pk; class D; rand int d; extern constraint k; endclass endpackage",
+            "constraint pk::D::k { d > 3; }",
+            "`pk::D::k` is declared in another scope than the class `D`: a declaration outside the class shall be in the scope of the class (pk::D::k)",
+        ),
+        (
+            "class C; class D; rand int d; extern constraint k; endclass endclass",
+            "constraint C::D::k { d > 3; }",
+            "`C::D::k` is declared in another scope than the class `D`: a declaration outside the class shall be in the scope of the class (C::D::k)",
+        ),
+    ] {
+        one_error(
+            &resolve(&format!("{before}\n{block}\n")),
+            &[&format!("t.sv:2:12: error: {message}")],
+        );
+    }
+    one_error(
+        &resolve(&format!("{CONSTRAINED}module top; {block} endmodule\n")),
+        &["t.sv:2:24: error: `D::k` is declared in another scope than the class `D`: a declaration outside the class shall be in the scope of the class (D::k)"],
+    );
+    // The block follows the class.
+    one_error(
+        &resolve(&format!("{block}\n{CONSTRAINED}")),
+        &["t.sv:1:12: error: `D::k` is declared before the class `D`: a declaration outside the class shall follow the class declaration (D::k)"],
+    );
+    // A name that neither the class nor a scope around it declares is
+    // reported once, and the names beside it are read.
+    one_error_at(
+        &format!("{CONSTRAINED}constraint D::k {{ d > nosuch; }}\n"),
+        2,
+        "nosuch",
+        &["`nosuch` is not declared".to_owned()],
+    );
 }
 
 #[test]

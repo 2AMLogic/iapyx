@@ -48,7 +48,11 @@ opens an assignment pattern `'{ ... }` or a cast `int'(x)`, which
 Verilog-2005 reports as a stray `'`; the scope operator `::`; `++` and
 `--`, which Verilog-2005 reads as two signs; the time literal, a number
 and its unit standing directly after it, `1ns`, `2.1ms` (§5.8); the
-equivalence operator `<->` (§11.4.7).
+equivalence operator `<->` (§11.4.7). A unit follows an integer or a
+fixed-point number only (IEEE 1800-2017 A.8.4). After an exponent the
+letters are a name, so `x = 1e3ns;` is a syntax error and `#1e3ns = 1;`
+is a delay of `1e3` and an assignment to `ns`, as both references read
+them.
 
 `&&&` is not among them: both languages read it as one token, the pattern
 guard of IEEE 1800 (§12.6.1) and the condition of a timing-check event in

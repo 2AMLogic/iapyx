@@ -3952,6 +3952,50 @@ fn a_generate_case_stops_evaluating_items_at_the_first_match() {
     }
 }
 
+/// A null branch of a conditional generate construct that is taken makes the
+/// scope its construct is numbered for, `genblk<n>` (IEEE 1364-2005 §12.4.3;
+/// IEEE 1800 §27.6), with nothing in it, in either language. One that is not
+/// taken makes none.
+#[test]
+fn a_null_generate_branch_that_is_taken_is_an_empty_scope() {
+    let source = concat!(
+        "module top;\n",
+        "  generate\n",
+        "    if (1) ;\n",
+        "    if (0) ; else begin : g wire w; end\n",
+        "    case (1) 0: begin : p wire w; end default: ; endcase\n",
+        "    case (2) 1, 2: ; default: begin : q wire w; end endcase\n",
+        "    if (1) if (0) begin : r wire w; end else ;\n",
+        "    if (0) ;\n",
+        "    if (1) wire w;\n",
+        "  endgenerate\n",
+        "endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let design = &found.design;
+        assert!(design.is_complete());
+        let mut blocks: Vec<_> = design
+            .scopes()
+            .iter()
+            .filter(|scope| scope.parent.is_some())
+            .map(|scope| (scope.name.as_str(), scope.objects.len()))
+            .collect();
+        blocks.sort_unstable();
+        assert_eq!(
+            blocks,
+            [
+                ("g", 1),
+                ("genblk1", 0),
+                ("genblk3", 0),
+                ("genblk4", 0),
+                ("genblk5", 0),
+                ("genblk7", 1),
+            ]
+        );
+    }
+}
+
 #[test]
 fn a_generate_case_selects_by_a_real_selector() {
     let found = systemverilog(concat!(
@@ -17071,6 +17115,58 @@ fn expression_text_reparses_to_the_same_expression() {
     assert!(again.diagnostics.is_empty(), "{}", again.render());
 }
 
+/// A unary operator applies to a primary (IEEE 1364-2005 A.8.3, A.8.4;
+/// IEEE 1800-2017 A.8.3, A.8.4), so a unary expression as the operand of
+/// a unary operator prints in parentheses, for every unary operator and at
+/// any depth: `q = -(-1);` and `q = -(-(-a));`. Before, the tree printed
+/// the two operators with nothing between them, `q = - -1;`, which Icarus
+/// Verilog refuses (`elaboration_differential.rs`). An operand that is a
+/// primary prints as before. iapyx reads each statement as printed back to
+/// the same text.
+#[test]
+fn a_unary_operator_over_a_unary_expression_writes_its_operand_in_parentheses() {
+    let module = |body: &str| {
+        format!("module top;\n  reg [3:0] q, a, b;\n  real r;\n  initial begin\n{body}  end\nendmodule\n")
+    };
+    let text = |statements: &[&str]| {
+        statements.iter().fold(String::new(), |body, statement| {
+            format!("{body}    {statement}\n")
+        })
+    };
+    let cases: &[(&str, &str)] = &[
+        ("q = -(-1);", "q = -(-1);"),
+        ("r = -(+2.5);", "r = -(+2.5);"),
+        ("q = ~(~a);", "q = ~(~a);"),
+        ("q = &(~a);", "q = &(~a);"),
+        ("q = -(-(-a));", "q = -(-(-a));"),
+        ("q = +(-a);", "q = +(-a);"),
+        ("q = !(!a);", "q = !(!a);"),
+        ("q = |(~a);", "q = |(~a);"),
+        ("q = ^(-a);", "q = ^(-a);"),
+        ("q = ~&(-a);", "q = ~&(-a);"),
+        ("q = ~|(-a);", "q = ~|(-a);"),
+        ("q = ~^(-a);", "q = ~^(-a);"),
+        ("r = -(!q);", "r = -(!q);"),
+        ("q = ~(-1);", "q = ~(-1);"),
+        ("q = ~(&(-a));", "q = ~(&(-a));"),
+        ("q = a + -(-1);", "q = a + -(-1);"),
+        ("q = a - -1;", "q = a - -1;"),
+        ("q = a & &b;", "q = a & &b;"),
+        ("q = a ** -1;", "q = a ** -1;"),
+        ("q = -a ** b;", "q = -a ** b;"),
+        ("q = -a[0];", "q = -a[0];"),
+        ("q = -{a, b};", "q = -{a, b};"),
+    ];
+    let written: Vec<&str> = cases.iter().map(|&(written, _)| written).collect();
+    let printed: Vec<&str> = cases.iter().map(|&(_, printed)| printed).collect();
+    let found = plain(&module(&text(&written)));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(statements(&found, "top"), printed);
+    let again = plain(&module(&text(&printed)));
+    assert!(again.diagnostics.is_empty(), "{}", again.render());
+    assert_eq!(statements(&again, "top"), printed);
+}
+
 /// A real literal that overflows reads as an infinity, as Icarus Verilog
 /// 13.0 and Verilator 5.054 read it, and prints as a literal again. No
 /// literal spells an infinity (IEEE 1364-2005 A.8.7), so the tree printed
@@ -17136,7 +17232,7 @@ fn an_infinite_real_or_time_literal_prints_as_a_literal_that_overflows_to_it() {
             "e = 1e999;".to_owned(),
             "e = -1e999;".to_owned(),
             "e = a + 1e999;".to_owned(),
-            "e = - -1e999;".to_owned(),
+            "e = -(-1e999);".to_owned(),
             format!("e = {digits}us;"),
             format!("e = -{digits}ps;"),
             "#1e999;".to_owned(),
@@ -32229,8 +32325,8 @@ fn a_task_in_the_step_of_a_for_header_is_refused_in_a_function() {
         assert_eq!(
             problems(&found, Severity::Error),
             [format!(
-                "top.sv:6:{}: `{task}` is a task and cannot be called in the step of a `for` \
-                 header in a function (IEEE 1800 §13.4)",
+                "top.sv:6:{}: `{task}` is a task and cannot be called in a function (IEEE 1800 \
+                 §13.4)",
                 statement.find(call).unwrap() + 1
             )],
             "{}",
@@ -32266,6 +32362,174 @@ fn a_task_in_the_step_of_a_for_header_is_refused_in_a_function() {
     );
     assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
     assert_eq!(found.diagnostics[0].section, Some(Section::SvExpressions));
+}
+
+/// A function calls no task (IEEE 1800 §13.4), so a task called as a
+/// statement of a function is one error at the call, with the code `call`,
+/// in Verilog-2005 and in SystemVerilog, with and without its parentheses,
+/// wherever in the body it stands and whether or not the task waits. It
+/// stays one error for a module instantiated twice, for a call that does
+/// not fit the task, and for a function a constant expression calls as
+/// well. What a `fork ... join_none` block of a function holds may call a
+/// task (§13.4.4), and a system task and a `void` function are called in a
+/// function as anywhere.
+#[test]
+fn a_task_called_as_a_statement_is_refused_in_a_function() {
+    /// The statement stands at the start of line 6.
+    fn program(wait: &str, statement: &str, rest: &str) -> String {
+        format!(
+            "module top; integer q, r;\n\
+             task t; input x; integer x; begin {wait} q = x; end endtask\n\
+             task nop; begin {wait} q = 1; end endtask\n\
+             function integer f; input x; integer x;\n\
+             begin\n{statement}\nf = x; end endfunction\n\
+             {rest}\nendmodule\n"
+        )
+    }
+    fn refused(file: &str, column: usize, task: &str) -> String {
+        format!(
+            "{file}:6:{column}: `{task}` is a task and cannot be called in a function (IEEE 1800 \
+             §13.4)"
+        )
+    }
+    const PROCESS: &str = "initial r = f(1);";
+    for (statement, calls) in [
+        ("t(x);", &[(1, "t")][..]),
+        ("nop;", &[(1, "nop")]),
+        ("if (x) t(x);", &[(8, "t")]),
+        ("while (x) begin t(x); end", &[(17, "t")]),
+        (
+            "case (x) 1: t(x); default: nop; endcase",
+            &[(13, "t"), (28, "nop")],
+        ),
+        ("begin : b t(x); end", &[(11, "t")]),
+    ] {
+        for wait in ["", "#1"] {
+            for caller in [PROCESS, "wire [31:0] w = f(1);"] {
+                let source = program(wait, statement, caller);
+                for (file, found) in [
+                    ("top.v", plain(&source)),
+                    ("top.sv", systemverilog(&source)),
+                ] {
+                    let wanted: Vec<String> = calls
+                        .iter()
+                        .map(|(column, task)| refused(file, *column, task))
+                        .collect();
+                    assert_eq!(
+                        problems(&found, Severity::Error),
+                        wanted,
+                        "{source}: {}",
+                        found.render()
+                    );
+                    assert!(
+                        found
+                            .diagnostics
+                            .iter()
+                            .all(|diagnostic| diagnostic.code == Code::Call),
+                        "{source}: {}",
+                        found.render()
+                    );
+                }
+            }
+        }
+    }
+    // One error where another reader has one at the same call: the constant
+    // evaluator, for a function a constant expression calls too, before or
+    // after the process, and the check of the arguments. A module
+    // instantiated twice reports its call once.
+    let twice = program("", "t(x);", PROCESS).replacen("module top", "module leaf", 1)
+        + "module top; leaf a(); leaf b(); endmodule\n";
+    for (source, column) in [
+        (
+            program("", "t(x);", "parameter P = f(1); initial r = f(2);"),
+            1,
+        ),
+        (
+            program("", "t(x);", "initial r = f(2); wire [f(1):0] w;"),
+            1,
+        ),
+        (
+            program("", "if (x) t(x);", "parameter P = f(0); initial r = f(1);"),
+            8,
+        ),
+        (program("", "t(x, x);", PROCESS), 1),
+        (twice, 1),
+    ] {
+        for found in [plain(&source), systemverilog(&source)] {
+            let reported = problems(&found, Severity::Error);
+            assert!(
+                reported.len() == 1 && reported[0].contains(&format!(":6:{column}: ")),
+                "{source}: {}",
+                found.render()
+            );
+        }
+    }
+    // A `fork ... join` block is an error of its own in SystemVerilog. A
+    // `join_none` block lifts the rule for what it holds and not for what
+    // follows it, and a `void` function is a function.
+    let source = program("", "fork t(x); join", PROCESS);
+    assert_eq!(
+        problems(&plain(&source), Severity::Error),
+        [refused("top.v", 6, "t")]
+    );
+    let found = systemverilog(&source);
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:6:1: a function shall not contain a `fork ... join` or a `fork ... join_any` \
+             block (IEEE 1800 §13.4)"
+                .to_owned(),
+            refused("top.sv", 6, "t"),
+        ],
+        "{}",
+        found.render()
+    );
+    let found = systemverilog(&program("", "fork t(x); join_none t(x);", PROCESS));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [refused("top.sv", 22, "t")],
+        "{}",
+        found.render()
+    );
+    let void = |statement: &str| {
+        program(
+            "",
+            "v(x);",
+            &format!("function void v(input int x);\n{statement}\nendfunction {PROCESS}"),
+        )
+    };
+    let found = systemverilog(&void("t(x);"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:9:1: `t` is a task and cannot be called in a function (IEEE 1800 §13.4)"],
+        "{}",
+        found.render()
+    );
+    for source in [
+        void("q = x;"),
+        void("$display(x);"),
+        program("", "fork t(x); join_none", PROCESS),
+        program("#1", "fork t(x); join_none", PROCESS),
+        program("#1", "fork nop; join_none", PROCESS),
+        program("", "fork begin fork t(x); join end join_none", PROCESS),
+        program("", "$display(x);", PROCESS),
+    ] {
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{source}: {}", found.render());
+        assert!(found.design.is_complete(), "{source}");
+    }
+    // A system task in a function, and a task in a task and in a process.
+    for source in [
+        program("", "$display(x);", PROCESS),
+        program(
+            "#1",
+            "",
+            "task u; begin t(1); nop; end endtask initial begin u; t(2); r = f(1); end",
+        ),
+    ] {
+        let found = plain(&source);
+        assert!(found.diagnostics.is_empty(), "{source}: {}", found.render());
+    }
 }
 
 /// What each call of a block of statements names, with the text of each
@@ -34427,10 +34691,14 @@ fn a_non_ansi_port_type_reads_the_completed_type_of_an_argument_before_it() {
 /// §11.6.1). A type query in an operand the expression does not evaluate
 /// is an `int` whatever its argument is (§20.6.2). An argument a parameter
 /// above that declaration names is completed first, as one the declaration
-/// names is. The port waits where that declaration, or a parameter above it,
-/// names a port of the body that is not an argument yet, or a variable, a
-/// type or a member of an enum the body declares: none is read from the
-/// scope around, which declares the same name here.
+/// names is, and so is what the body declares above it: a variable, a port
+/// after the port being read and a type parameter. What stands below is
+/// read as the body reads it there, the module's declaration of the same
+/// name. A port written above a variable reads the name as it stood there,
+/// whatever the variable was declared early for. The port waits where that
+/// declaration, or a declaration above it, names an argument that is being
+/// completed, or an event, a type or a member of an enum the body declares:
+/// none is read from the scope around, which declares the same name here.
 #[test]
 fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
     let read = |body: &str| {
@@ -34443,6 +34711,7 @@ fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
     };
     let byte = "logic [7:0]";
     let nibble = "logic [3:0]";
+    let word = "logic [31:0]";
     for (body, types) in [
         // `x` is not declared again, so `a` can be read ahead.
         (
@@ -34540,6 +34809,82 @@ fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
             "input a; input [$bits(a)-1:0] b; reg [7:0] d; reg [A:0] a;",
             &[nibble, nibble],
         ),
+        // A variable the body declares above the completing declaration is
+        // read ahead for it, alone and through a parameter and another
+        // variable.
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] c; reg [$bits(c)-1:0] a;",
+            &[byte, byte],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [3:0] c; reg [$bits(c)-1:0] a;",
+            &[nibble, nibble],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] c; localparam N = $bits(c); \
+             reg [N-1:0] a;",
+            &[byte, byte],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] d; reg [$bits(d)-1:0] c; \
+             reg [$bits(c)-1:0] a;",
+            &[byte, byte],
+        ),
+        // So is a port after the port being read, and a port a variable
+        // declaration or a type parameter of the body completes: `c` is
+        // never read as one bit.
+        (
+            "input a; input [$bits(a)-1:0] b; input [7:0] c; reg [$bits(c)-1:0] a;",
+            &[byte, byte, byte],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; input [7:0] c; localparam N = $bits(c); \
+             reg [N-1:0] a;",
+            &[byte, byte, byte],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; input c; reg [7:0] c; reg [$bits(c)-1:0] a;",
+            &[byte, byte, byte],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; input c; localparam type V = logic [7:0]; V c; \
+             localparam type U = logic [$bits(c)-1:0]; U a;",
+            &[byte, byte, byte],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] c; \
+             localparam type U = logic [$bits(c)-1:0]; U a;",
+            &[byte, byte],
+        ),
+        // The order of the body is kept: `c` stands below the declaration
+        // of `a`, and is the module's there.
+        (
+            "input a; input [$bits(a)-1:0] b; reg [$bits(c)-1:0] a; reg [7:0] c;",
+            &[word, word],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; localparam N = $bits(c); reg [N-1:0] a; \
+             reg [7:0] c;",
+            &[word, word],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; localparam type U = logic [$bits(c)-1:0]; \
+             U a; reg [7:0] c;",
+            &[word, word],
+        ),
+        // A port written above the variable reads the name as it stood
+        // there, the module's `c`, whatever the variable was declared early
+        // for the type of `a`.
+        (
+            "input a; input [$bits(a)+$bits(c)-1:0] b; reg [7:0] c; \
+             localparam type U = logic [$bits(c)-1:0]; U a;",
+            &[byte, "logic [39:0]"],
+        ),
+        (
+            "input a; input [$bits(a)+$bits(c)-1:0] b; input [7:0] c; \
+             localparam type U = logic [$bits(c)-1:0]; U a;",
+            &[byte, "logic [39:0]", byte],
+        ),
     ] {
         let found = read(body);
         assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
@@ -34547,8 +34892,8 @@ fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
     }
 
     let refusal = "a port type that names an argument whose later declaration reads a name of \
-                  the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated \
-                  yet";
+                   the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated \
+                   yet";
     // A circular body: the type of `a` reads the type of `x`, which reads
     // the type of `a`. Each names `a`, at the column given.
     for (body, column) in [
@@ -34556,54 +34901,14 @@ fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
             "input x; input a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a; reg [$bits(a)-1:0] x;",
             36,
         ),
-        // The declaration that completes `a`, and a parameter above it,
-        // read a port of the body the port being read comes before.
-        (
-            "input a; input [$bits(a)-1:0] b; input [7:0] c; reg [$bits(c)-1:0] a;",
-            27,
-        ),
-        (
-            "input a; input [$bits(a)-1:0] b; input [7:0] c; localparam N = $bits(c); \
-             reg [N-1:0] a;",
-            27,
-        ),
         // Circular too: a parameter above the declaration of `a` reads `a`.
         (
             "input a; input [$bits(a)-1:0] b; localparam N = $bits(a) + 1; reg [N-1:0] a;",
             27,
         ),
-        // They read a variable of the body, wherever it stands: the `c` of
-        // the module is another one.
+        // And a variable above it that reads `a`.
         (
-            "input a; input [$bits(a)-1:0] b; reg [7:0] c; reg [$bits(c)-1:0] a;",
-            27,
-        ),
-        (
-            "input a; input [$bits(a)-1:0] b; reg [3:0] c; reg [$bits(c)-1:0] a;",
-            27,
-        ),
-        (
-            "input a; input [$bits(a)-1:0] b; reg [$bits(c)-1:0] a; reg [7:0] c;",
-            27,
-        ),
-        (
-            "input a; input [$bits(a)-1:0] b; reg [7:0] c; localparam N = $bits(c); \
-             reg [N-1:0] a;",
-            27,
-        ),
-        (
-            "input a; input [$bits(a)-1:0] b; localparam N = $bits(c); reg [N-1:0] a; \
-             reg [7:0] c;",
-            27,
-        ),
-        (
-            "input a; input [$bits(a)-1:0] b; reg [7:0] c; \
-             localparam type U = logic [$bits(c)-1:0]; U a;",
-            27,
-        ),
-        // One the module does not declare is reported at the port as well.
-        (
-            "input a; input [$bits(a)-1:0] b; reg [7:0] d; reg [$bits(d)-1:0] a;",
+            "input a; input [$bits(a)-1:0] b; reg [$bits(a)-1:0] c; reg [$bits(c)-1:0] a;",
             27,
         ),
     ] {
@@ -34615,18 +34920,43 @@ fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
             found.render()
         );
     }
-    // The second port of one declaration is a port of the body too.
+    // A variable above the declaration of `a` that reads the port being
+    // read: the port is refused, and the widths the body then reads give no
+    // value.
+    let found =
+        read("input a; input [$bits(a)-1:0] b; reg [$bits(b)-1:0] c; reg [$bits(c)-1:0] a;");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            format!("top.sv:4:27: {refusal}"),
+            "top.sv:4:43: `$bits(b)-1` gave no value".to_owned(),
+            "top.sv:4:65: `$bits(c)-1` gave no value".to_owned(),
+        ],
+        "{}",
+        found.render()
+    );
+    // A range that reads the value of a variable is refused as any is.
+    let found = read("input a; input [$bits(a)-1:0] b; reg [7:0] c; reg [c-1:0] a;");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:4:21: `$bits(a)-1` gave no value".to_owned(),
+            "top.sv:4:56: `c` is a variable: a constant expression may only read \
+             parameters, localparams, specparams, genvars and the members of enums"
+                .to_owned(),
+        ],
+        "{}",
+        found.render()
+    );
+    // The second port of one declaration is a port of the body too, and is
+    // read ahead with the first.
     let found = systemverilog(
         "module top;\n  localparam int c = 0;\n  function automatic int f;\n    \
          input a; input [$bits(a)-1:0] b; input [7:0] d, c; reg [$bits(c)-1:0] a;\n    \
          f = $bits(b);\n  endfunction\n  initial $display(\"%0d\", f(1, 1, 1, 1));\nendmodule\n",
     );
-    assert_eq!(
-        problems(&found, Severity::Error),
-        [format!("top.sv:4:27: {refusal}")],
-        "{}",
-        found.render()
-    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(argument_types(&found, "f"), [byte, byte, byte, byte]);
     // A member of an enum, a type and an event of the body, each reported
     // where it stands or is read besides: none is the module's.
     for declarations in [
@@ -34796,6 +35126,140 @@ fn a_completing_declaration_reads_what_the_body_declares_above_it() {
         let mut expected = vec![format!("top.sv:5:18: {refusal}")];
         expected.extend(rest.iter().map(|problem| (*problem).to_owned()));
         assert_eq!(problems(&found, Severity::Error), expected, "{body}");
+    }
+}
+
+/// A variable the type of an argument reads ahead of the body is declared
+/// once, at its place, and what is wrong with it is reported once: by a
+/// call that reaches the subroutine, and without one where a static
+/// initializer applies it. Its initializer is the subroutine's once, at the
+/// lifetime the subroutine declares. A port read ahead of the port being
+/// read is an argument in the order of the direction declarations. Where
+/// the module declares no `c`, a declaration that reads a `c` the body
+/// declares below it is an error that names `c`, as the body reads it in
+/// its turn.
+#[test]
+fn a_variable_read_ahead_of_the_body_is_declared_once_with_its_initializer() {
+    let ports = "input a;\n    input [$bits(a)-1:0] b;";
+    let read = |module: &str, body: &str, call: &str| {
+        systemverilog(&format!(
+            "module top;\n  {module}\n  function automatic int f;\n    {ports}\n    {body}\n    \
+             f = $bits(b);\n  endfunction\n  initial $display(\"%0d\", {call});\nendmodule\n"
+        ))
+    };
+    // The order of the body is kept, and a `c` the module does not declare
+    // is reported at the declaration that reads it.
+    for body in [
+        "reg [$bits(c)-1:0] a;\n    reg [7:0] c;",
+        "localparam N = $bits(c);\n    reg [N-1:0] a;\n    reg [7:0] c;",
+        "localparam type U = logic [$bits(c)-1:0];\n    U a;\n    reg [7:0] c;",
+    ] {
+        let found = read("", body, "f(1, 1)");
+        let reported = problems(&found, Severity::Error);
+        assert_eq!(
+            reported
+                .iter()
+                .filter(|problem| problem.contains("`c` is not a name this scope knows"))
+                .count(),
+            1,
+            "{body}: {}",
+            found.render()
+        );
+        assert!(
+            reported
+                .iter()
+                .all(|problem| !problem.contains("a port type that names")),
+            "{body}: {}",
+            found.render()
+        );
+    }
+
+    // A port read ahead of the port being read is an argument in the order
+    // of the direction declarations.
+    let found = read(
+        "localparam int c = 3;",
+        "input [7:0] c;\n    reg [$bits(c)-1:0] a;",
+        "f(1, 1, 1)",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let (declared, _) = subroutine(&found, "f");
+    let named: Vec<&str> = declared
+        .arguments
+        .iter()
+        .map(|argument| argument.name.as_str())
+        .collect();
+    assert_eq!(named, ["a", "b", "c"]);
+    assert_eq!(
+        argument_types(&found, "f"),
+        ["logic [7:0]", "logic [7:0]", "logic [7:0]"]
+    );
+
+    // The variable is declared once in the scope of the subroutine, and its
+    // initializer is the subroutine's once, at each lifetime.
+    for lifetime in ["automatic", "static", ""] {
+        let found = systemverilog(&format!(
+            "module top;\n  localparam int c = 3;\n  function {lifetime} int f;\n    {ports}\n    \
+             reg [7:0] c = 5;\n    localparam type U = logic [$bits(c)-1:0];\n    U a;\n    \
+             f = $bits(b) + c;\n  endfunction\n  initial $display(\"%0d\", f(1, 1));\nendmodule\n"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{lifetime}: {}",
+            found.render()
+        );
+        let (declared, _) = subroutine(&found, "f");
+        assert_eq!(declared.automatic, lifetime == "automatic", "{lifetime}");
+        let variables = found
+            .design
+            .scope(declared.own)
+            .objects
+            .iter()
+            .filter(|object| found.design.object(**object).name == "c")
+            .count();
+        assert_eq!(variables, 1, "{lifetime}: {}", found.render());
+        assert_eq!(
+            declared.initializers.len(),
+            1,
+            "{lifetime}: {}",
+            found.render()
+        );
+        let initializer = &declared.initializers[0];
+        assert_eq!(initializer.object, object(&found, "top.f.c"));
+        assert_eq!(
+            expr(&found, initializer.value).kind,
+            ExprKind::Const(Const::int(5, 32, true))
+        );
+    }
+
+    // What is wrong with the variable is reported once: by a call that
+    // reaches the subroutine, and without one where a static initializer
+    // applies it.
+    let missing = "`MISSING` is not a name this scope knows";
+    for (lifetime, call, times) in [
+        ("automatic", "initial $display(\"%0d\", f(1, 1));", 1),
+        ("automatic", "initial $display(\"done\");", 0),
+        ("", "initial $display(\"done\");", 1),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  function {lifetime} int f;\n    {ports}\n    \
+             reg [MISSING-1:0] c = 1;\n    localparam type U = logic [$bits(c)-1:0];\n    U a;\n    \
+             f = $bits(b);\n  endfunction\n  {call}\nendmodule\n"
+        ));
+        let reported = problems(&found, Severity::Error);
+        assert_eq!(
+            reported
+                .iter()
+                .filter(|problem| problem.contains(missing))
+                .count(),
+            times,
+            "{lifetime}, {call}: {}",
+            found.render()
+        );
+        assert!(
+            reported.iter().all(|problem| !problem.contains("twice")),
+            "{lifetime}, {call}: {}",
+            found.render()
+        );
     }
 }
 
