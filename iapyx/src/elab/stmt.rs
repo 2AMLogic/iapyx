@@ -462,7 +462,6 @@ impl Elaborator<'_> {
             objects: Vec::new(),
             loc,
         });
-        self.block_scopes.insert(ctx.scope);
         self.declare_block_names(ctx.scope, node);
         self.procedural_blocks
             .entry((ctx.plan_scope, node.text_range()))
@@ -499,17 +498,21 @@ impl Elaborator<'_> {
         if let Some((label, name)) = label.as_ref().zip(name) {
             let name_loc = self.loc(label);
             // The label shares its parent's namespace, regardless of the
-            // order in which hierarchy objects and processes are lowered.
+            // order in which hierarchy objects and processes are lowered. A
+            // declaration the plan scope lowers to no design object, a
+            // genvar or a generate block among them, is a name of that
+            // scope alone: the label of a block declared in an inner scope,
+            // a named block's or a subroutine body's, hides it (IEEE
+            // 1800-2017 §23.9) and declares nothing twice.
+            let in_plan_scope = self.plan_scopes.get(&ctx.scope) == Some(&ctx.plan_scope);
             let previous = self
                 .design()
                 .lookup(ctx.scope, name)
                 .map(|object| self.design().object(object).loc)
                 .or_else(|| {
-                    if self.block_scopes.contains(&ctx.scope) {
-                        return None;
-                    }
-                    self.hierarchy.scopes[ctx.plan_scope]
-                        .other_declaration(name)
+                    in_plan_scope
+                        .then(|| self.hierarchy.scopes[ctx.plan_scope].other_declaration(name))
+                        .flatten()
                         .map(|node| self.loc(&node))
                 });
             if let Some(previous) = previous {
