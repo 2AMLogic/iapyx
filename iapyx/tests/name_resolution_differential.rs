@@ -243,6 +243,28 @@
 //! covergroup and a dimension (§8.7, §8.11, §18.5.12), and for the calls
 //! without parentheses (§13.5.5).
 //!
+//! The programs with an inline constraint of `randomize()` (IEEE 1800
+//! §18.7, §18.7.1) have Verilator 5.054 for their one reference as well:
+//! Icarus Verilog 13.0 refuses `randomize() with` at syntax. The names of
+//! the constraint are searched in the class of the object being randomized
+//! first, then where the call is written; an identifier list limits the
+//! first search to the names it lists, `this` and `super` name the object
+//! and its base class, and `local::` skips the class for the scope of the
+//! call. Verilator accepts each call on a handle, on an element of an
+//! array, in parentheses, as a statement and on a handle whose type a type
+//! parameter gives, with every member of the class read, and refuses a name
+//! of the class that is not in the identifier list, a list naming no member
+//! of the class, a name declared nowhere, a member the class hides and
+//! `local::` outside a call of `randomize()`; the resolver agrees on each.
+//! It refuses `rand_mode` in the constraint too, which the resolver reports
+//! as a function in a constraint does not change the constraints (§18.5.12).
+//! It refuses three forms the standard allows, the call on a complex
+//! expression `make().randomize() with`, `super` on a handle and
+//! `local::this`, and `local::` in a call on the object of its own class;
+//! there the resolver follows the standard, and
+//! `inline_constraints_match_verilator_or_the_standard` holds each to its
+//! own verdict.
+//!
 //! The programs with a base class a typedef names (IEEE 1800 §6.18, §8.26)
 //! are among `ACCEPTED` and `REJECTED`: a typedef of a class type is
 //! another name of that class, so both references accept a class extending
@@ -10518,6 +10540,366 @@ fn builtin_methods_in_the_body_of_a_class_match_the_references() {
             }),
     );
     check_typed("builtin-methods-in-the-body-of-a-class", &typed);
+}
+
+/// The names of an inline constraint of `randomize()` are searched in the
+/// class of the object being randomized first, then where the call is
+/// written (IEEE 1800 §18.7); an identifier list limits the first search to
+/// the names it lists (§18.7.1), `this` and `super` name the object and its
+/// base class, and `local::` skips the class for the scope of the call.
+/// Icarus Verilog 13.0 refuses `randomize() with` at syntax, so Verilator
+/// 5.054 is the one reference. It accepts the call on a handle, on an
+/// element of an array, in parentheses, as a statement, with a property a
+/// base class declares, an enum literal, a method, a member read through a
+/// property, a property a parameterized base class declares, a handle whose
+/// type a type parameter gives and `local::`, and it refuses the name of a
+/// class that is not in the identifier list, a list naming no member of the
+/// class, a name declared nowhere, a member the class hides and `local::`
+/// outside a call of `randomize()`; the resolver agrees on each, which
+/// `inline_constraints_match_verilator_or_the_standard` holds both to.
+/// Verilator refuses three forms the standard allows: the call on a complex
+/// expression, `make().randomize() with`, `super` on a handle and
+/// `local::this`; there the resolver follows the standard, and the same
+/// test holds each to its verdict.
+#[test]
+fn inline_constraints_match_verilator_or_the_standard() {
+    let class = "class D; rand int d; endclass\n";
+    let call = |declarations: &str, call: &str| {
+        format!(
+            "{class}module top;\n  D q = new;\n  {declarations}int lim = 3;\n  initial void'({call});\nendmodule\n"
+        )
+    };
+    let syntax = "syntax error";
+    let undeclared = "`d` is not declared";
+    check_typed(
+        "inline-constraints",
+        &[
+            Typed {
+                name: "a name of the class and a name of the caller",
+                program: &call("", "q.randomize() with { d > lim; }"),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "this in the constraint",
+                program: &call("", "q.randomize() with { this.d > lim; }"),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "an identifier list",
+                program: &call("", "q.randomize() with (d) { d > lim; }"),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "on an element of an array",
+                program: &call("D arr[2];\n  ", "arr[0].randomize() with { d > lim; }"),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "on a handle in parentheses",
+                program: &call("", "(q).randomize() with { d > lim; }"),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "as a statement",
+                program: &format!(
+                    "{class}module top;\n  D q = new;\n  int lim = 3;\n  initial q.randomize() with {{ d > lim; }};\nendmodule\n"
+                ),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "on the result of a call, which Verilator does not read",
+                program: concat!(
+                    "class D; rand int d; endclass\n",
+                    "module top;\n",
+                    "  int lim = 3;\n",
+                    "  function D make();\n",
+                    "    D r = new;\n",
+                    "    return r;\n",
+                    "  endfunction\n",
+                    "  initial void'(make().randomize() with { d > lim; });\n",
+                    "endmodule\n",
+                ),
+                verilator: "Unsupported: 'randomize() with' on complex expressions",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "a property of a base class, an enum literal, a method and a member through a property",
+                program: concat!(
+                    "class B; int b; endclass\n",
+                    "class H; int e; endclass\n",
+                    "class D extends B;\n",
+                    "  typedef enum { RED, BLUE } color_t;\n",
+                    "  rand int d;\n",
+                    "  H h = new;\n",
+                    "  function int f(int a); return a; endfunction\n",
+                    "endclass\n",
+                    "module top;\n",
+                    "  D q = new;\n",
+                    "  int lim = 3;\n",
+                    "  initial void'(q.randomize() with { b + RED + f(1) + h.e > lim; });\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "a property a parameterized base class declares",
+                program: concat!(
+                    "class txn; rand int addr; endclass\n",
+                    "class seq #(type T = txn);\n",
+                    "  T req;\n",
+                    "endclass\n",
+                    "class driver extends seq #(txn);\n",
+                    "  int lim;\n",
+                    "  function void run();\n",
+                    "    void'(req.randomize() with { addr > lim; });\n",
+                    "  endfunction\n",
+                    "endclass\n",
+                    "module top; driver d = new; initial d.run(); endmodule\n",
+                ),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "a handle whose type a type parameter gives",
+                program: concat!(
+                    "class Z; rand int z; endclass\n",
+                    "class Box #(type T = Z);\n",
+                    "  T u;\n",
+                    "  function void g();\n",
+                    "    void'(u.randomize() with { z > 0; });\n",
+                    "  endfunction\n",
+                    "endclass\n",
+                    "module top; Box#(Z) b = new; initial b.g(); endmodule\n",
+                ),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "local:: in an enclosing scope of the call",
+                program: concat!(
+                    "class D; rand int d; endclass\n",
+                    "module top;\n",
+                    "  D q = new;\n",
+                    "  int lim = 3;\n",
+                    "  initial begin\n",
+                    "    void'(q.randomize() with { d > local::lim; });\n",
+                    "  end\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "local:: through a wildcard import",
+                program: concat!(
+                    "package p;\n",
+                    "  int lim = 5;\n",
+                    "endpackage\n",
+                    "class D; rand int d; endclass\n",
+                    "module top;\n",
+                    "  import p::*;\n",
+                    "  D q = new;\n",
+                    "  initial void'(q.randomize() with { d > local::lim; });\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "local:: naming what the caller does not declare",
+                program: &call("", "q.randomize() with { d > local::d; }"),
+                verilator: "Can't find definition of scope/variable/func: 'd'",
+                iverilog: syntax,
+                ours: &[undeclared],
+            },
+            Typed {
+                name: "a name of the class the caller does not declare",
+                program: &call("", "q.randomize() with { nosuch > lim; }"),
+                verilator: "Can't find definition of variable: 'nosuch'",
+                iverilog: syntax,
+                ours: &["`nosuch` is not declared"],
+            },
+            Typed {
+                name: "this naming a member the class of the object lacks",
+                program: concat!(
+                    "class D; rand int d; endclass\n",
+                    "class C;\n",
+                    "  int lim;\n",
+                    "  D f = new;\n",
+                    "  function void g();\n",
+                    "    void'(f.randomize() with { 1 > this.lim; });\n",
+                    "  endfunction\n",
+                    "endclass\n",
+                    "module top; C c = new; initial c.g(); endmodule\n",
+                ),
+                verilator: "Can't find definition of variable/method: 'lim'",
+                iverilog: syntax,
+                ours: &["`lim` is not declared in class `D` (this.lim)"],
+            },
+            Typed {
+                name: "an identifier list that leaves the name of the class out",
+                program: concat!(
+                    "class D; rand int d; int both; endclass\n",
+                    "module top;\n",
+                    "  D q = new;\n",
+                    "  int lim = 3;\n",
+                    "  int both = 4;\n",
+                    "  initial void'(q.randomize() with (both) { d > lim; });\n",
+                    "endmodule\n",
+                ),
+                verilator: "Can't find definition of variable: 'd'",
+                iverilog: syntax,
+                ours: &[undeclared],
+            },
+            Typed {
+                name: "an empty identifier list",
+                program: &call("", "q.randomize() with () { d > lim; }"),
+                verilator: "Can't find definition of variable: 'd'",
+                iverilog: syntax,
+                ours: &[undeclared],
+            },
+            Typed {
+                name: "an identifier list does not apply to this",
+                program: concat!(
+                    "class D; rand int d; int both; endclass\n",
+                    "module top;\n",
+                    "  D q = new;\n",
+                    "  int lim = 3;\n",
+                    "  int both = 4;\n",
+                    "  initial void'(q.randomize() with (both) { this.d > lim + both; });\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "an identifier list naming no member of the class",
+                program: &call("", "q.randomize() with (nosuch) { this.d > lim; }"),
+                verilator: "is not a member of the randomize() target class",
+                iverilog: syntax,
+                ours: &["`nosuch` is not declared in class `D`"],
+            },
+            Typed {
+                name: "a local member of the class, from outside",
+                program: &call("", "q.randomize() with { d > lim; }")
+                    .replace("class D; rand int d;", "class D; local rand int d;"),
+                verilator: "'d' is hidden as 'local' within this context",
+                iverilog: syntax,
+                ours: &["`d` is `local` in the class `D`"],
+            },
+            Typed {
+                name: "a protected member of the class, from outside",
+                program: &call("", "q.randomize() with { d > lim; }")
+                    .replace("class D; rand int d;", "class D; protected rand int d;"),
+                verilator: "'d' is hidden as 'protected' within this context",
+                iverilog: syntax,
+                ours: &["`d` is `protected` in the class `D`"],
+            },
+            Typed {
+                name: "local:: outside a call of randomize()",
+                program: "module top;\n  int x;\n  int r;\n  initial r = local::x;\nendmodule\n",
+                verilator: "Illegal 'local::' outside 'randomize() with'",
+                iverilog: syntax,
+                ours: &["`local::` is used outside an inline constraint of `randomize()`"],
+            },
+            // A function in a constraint does not change the constraints
+            // (§18.5.12).
+            Typed {
+                name: "rand_mode by name in the constraint",
+                program: &call("", "q.randomize() with { d > rand_mode(0); }"),
+                verilator: "Calling implicit class method 'rand_mode' without being under class",
+                iverilog: syntax,
+                ours: &[
+                    "`rand_mode` changes how an object is randomized, so a constraint does not call it (rand_mode)",
+                ],
+            },
+            Typed {
+                name: "rand_mode on the object in its constraint",
+                program: &call("", "q.randomize() with { d > q.rand_mode(0); }"),
+                verilator: "'rand_mode()' with arguments cannot be called as a function",
+                iverilog: syntax,
+                ours: &[
+                    "`rand_mode` changes how an object is randomized, so a constraint does not call it (q.rand_mode)",
+                ],
+            },
+            Typed {
+                name: "rand_mode after this in the constraint",
+                program: &call("", "q.randomize() with { d > this.rand_mode(0); }"),
+                verilator: "Calling implicit class method 'rand_mode' without being under class",
+                iverilog: syntax,
+                ours: &[
+                    "`rand_mode` changes how an object is randomized, so a constraint does not call it (this.rand_mode)",
+                ],
+            },
+            // The standard allows the three forms Verilator refuses here.
+            Typed {
+                name: "super on a handle",
+                program: concat!(
+                    "class B; int b; endclass\n",
+                    "class D extends B; rand int d; endclass\n",
+                    "module top;\n",
+                    "  D q = new;\n",
+                    "  initial void'(q.randomize() with { super.b > 1; });\n",
+                    "endmodule\n",
+                ),
+                verilator: "'super' used outside class",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "local::this",
+                program: concat!(
+                    "class D; rand int d; endclass\n",
+                    "class C;\n",
+                    "  int lim;\n",
+                    "  D f = new;\n",
+                    "  function void g();\n",
+                    "    void'(f.randomize() with { d > local::this.lim; });\n",
+                    "  endfunction\n",
+                    "endclass\n",
+                    "module top; C c = new; initial c.g(); endmodule\n",
+                ),
+                verilator: "syntax error",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "local:: in a call on the object of its own class",
+                program: concat!(
+                    "class C;\n",
+                    "  rand int x;\n",
+                    "  function void f(int x);\n",
+                    "    if (randomize() with { x > local::x; }) x = 1;\n",
+                    "  endfunction\n",
+                    "endclass\n",
+                    "module top; C c = new; initial c.f(1); endmodule\n",
+                ),
+                verilator: "Illegal 'local::' outside 'randomize() with'",
+                iverilog: syntax,
+                ours: &[],
+            },
+        ],
+    );
 }
 
 /// Icarus Verilog 13.0 refuses a member after the argument list of a call

@@ -3888,6 +3888,652 @@ fn builtin_object_methods_resolve_in_a_method_of_the_class() {
     }
 }
 
+/// A class `D` with the property `d`, a handle `q` of it in `top`, and the
+/// variable `lim` of `top`: the object of the inline constraints below.
+const INLINE_HEAD: &str = concat!(
+    "class D;\n",
+    "  rand int d;\n",
+    "endclass\n",
+    "class A;\n",
+    "  D b = new;\n",
+    "endclass\n",
+    "module top;\n",
+    "  D q = new;\n",
+    "  D arr[2];\n",
+    "  A a = new;\n",
+    "  int lim = 3;\n",
+    "  function D make();\n",
+    "    D r = new;\n",
+    "    return r;\n",
+    "  endfunction\n",
+    "  initial begin\n",
+);
+
+const INLINE_TAIL: &str = concat!("  end\n", "endmodule\n");
+
+/// What the name `name` resolved to in the first occurrence of `context`
+/// in the program, at the first place it is written whole in that.
+fn bound_in(program: &str, design: &Design, context: &str, name: &str) -> Target {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let context_at = program
+        .find(context)
+        .unwrap_or_else(|| panic!("no {context:?} in the program"));
+    let start = program[context_at..]
+        .match_indices(name)
+        .map(|(at, _)| context_at + at)
+        .find(|&at| {
+            !program[..at].chars().next_back().is_some_and(word)
+                && !program[at + name.len()..].chars().next().is_some_and(word)
+        })
+        .unwrap_or_else(|| panic!("no {name:?} in {context:?}"));
+    // A dotted name is one reference, whose node starts before the name.
+    let within = |reference: &iapyx::names::Reference| {
+        let (from, to) = reference.node.text_range().as_usize();
+        from <= start && start < to
+    };
+    design
+        .references()
+        .iter()
+        .find(|reference| within(reference))
+        .and_then(|reference| reference.target)
+        .unwrap_or_else(|| {
+            panic!(
+                "{name:?} in {context:?} did not resolve:\n{}",
+                design.render()
+            )
+        })
+}
+
+/// The scope of the body of the function or the task `name`.
+fn function_scope(design: &Design, name: &str) -> usize {
+    design
+        .scopes()
+        .iter()
+        .position(|scope| {
+            matches!(scope.kind, ScopeKind::Function | ScopeKind::Task)
+                && scope.name.as_deref() == Some(name)
+        })
+        .unwrap_or_else(|| panic!("no function {name:?}"))
+}
+
+/// The names of an inline constraint are searched in the class of the
+/// object being randomized first, then where the call is written (IEEE
+/// 1800 §18.7): `q.randomize() with { d > lim; }` binds `d` to the property
+/// of `D` and `lim` to the variable of `top`. The same on an element of an
+/// array, in parentheses, after a call, as a statement and on a handle that
+/// is a member. A property of a base class, an enum literal, a method and
+/// a member read through a property are read in the class, each as it is
+/// after `this`, and an array method inside the constraint finds its own
+/// iterator. A name neither declares is reported once.
+#[test]
+fn an_inline_constraint_searches_the_class_of_the_object_being_randomized() {
+    let check = |program: &str, constraint: &str| {
+        let design = resolve(program);
+        clean(&design);
+        assert_eq!(
+            bound_in(program, &design, constraint, "d"),
+            Target::Member(symbol_of(&design, "D", "d")),
+            "{constraint}"
+        );
+        assert_eq!(
+            bound_in(program, &design, constraint, "lim"),
+            Target::Symbol(symbol_of(&design, "top", "lim")),
+            "{constraint}"
+        );
+    };
+    for call in [
+        "q.randomize()",
+        "arr[0].randomize()",
+        "(q).randomize()",
+        "make().randomize()",
+        "a.b.randomize()",
+    ] {
+        let constraint = format!("void'({call} with {{ d > lim; }});");
+        check(
+            &format!("{INLINE_HEAD}    {constraint}\n{INLINE_TAIL}"),
+            &constraint,
+        );
+    }
+    let constraint = "q.randomize() with { d > lim; };";
+    check(
+        &format!("{INLINE_HEAD}    {constraint}\n{INLINE_TAIL}"),
+        constraint,
+    );
+    one_error(
+        &resolve(&format!(
+            "{INLINE_HEAD}    void'(q.randomize() with {{ nosuch > lim; }});\n{INLINE_TAIL}"
+        )),
+        &["`nosuch` is not declared"],
+    );
+    // What the class declares.
+    let program = concat!(
+        "class B; int b; endclass\n",
+        "class H; int e; endclass\n",
+        "class D extends B;\n",
+        "  typedef enum { RED, BLUE } color_t;\n",
+        "  rand int d;\n",
+        "  int v[3];\n",
+        "  H h = new;\n",
+        "  function int f(int a); return a; endfunction\n",
+        "endclass\n",
+        "module top;\n",
+        "  D q = new;\n",
+        "  int lim = 3;\n",
+        "  initial void'(q.randomize() with { b + RED + f(1) + h.e + v[0] + v.sum() with (item) > lim; });\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for (name, owner, member) in [
+        ("b", "B", "b"),
+        ("RED", "D", "RED"),
+        ("f", "D", "f"),
+        ("h.e", "H", "e"),
+        ("v[0]", "D", "v"),
+    ] {
+        assert_eq!(
+            bound_in(program, &design, "with { b + RED", name),
+            Target::Member(symbol_of(&design, owner, member)),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        bound_in(program, &design, "with { b + RED", "lim"),
+        Target::Symbol(symbol_of(&design, "top", "lim"))
+    );
+    assert_eq!(
+        bound_in(program, &design, "with (item)", "item"),
+        Target::Builtin
+    );
+    // A property a base class declares with the type of its type parameter,
+    // read in the specialization the derived class extends.
+    let program = concat!(
+        "class txn; rand int addr; endclass\n",
+        "class seq #(type T = txn);\n",
+        "  T req;\n",
+        "endclass\n",
+        "class driver extends seq #(txn);\n",
+        "  int lim;\n",
+        "  function void run();\n",
+        "    void'(req.randomize() with { addr > lim; });\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; driver d = new; initial d.run(); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        bound_in(program, &design, "with { addr > lim; }", "addr"),
+        Target::Member(symbol_of(&design, "txn", "addr"))
+    );
+    assert_eq!(
+        bound_in(program, &design, "with { addr > lim; }", "lim"),
+        Target::Symbol(symbol_of(&design, "driver", "lim"))
+    );
+}
+
+/// A name the class of the object and the scope of the call both declare
+/// binds to the member, and `local::` to the declaration of the call (IEEE
+/// 1800 §18.7, §18.7.1): the examples of both clauses, a call after `this`
+/// and by name in a method whose argument has the name of a property, and
+/// `local::` in an enclosing scope, through a wildcard import and as
+/// `local::this`.
+#[test]
+fn a_name_the_class_and_the_caller_declare_binds_to_the_member_and_local_to_the_caller() {
+    // §18.7: `x` is the property, not the argument of `doit`; `z` is local.
+    let program = concat!(
+        "class B;\n",
+        "  rand int x;\n",
+        "  rand int y;\n",
+        "endclass\n",
+        "function int doit(B f, int x);\n",
+        "  int z = 1;\n",
+        "  int result;\n",
+        "  result = f.randomize() with { x < y + z; };\n",
+        "  return result + x;\n",
+        "endfunction\n",
+        "module top; B f = new; initial doit(f, 2); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let local =
+        |name: &str| Target::Symbol(design.symbols_of(function_scope(&design, "doit"))[name]);
+    assert_eq!(
+        bound_in(program, &design, "with { x < y + z; }", "x"),
+        Target::Member(symbol_of(&design, "B", "x"))
+    );
+    assert_eq!(
+        bound_in(program, &design, "with { x < y + z; }", "y"),
+        Target::Member(symbol_of(&design, "B", "y"))
+    );
+    assert_eq!(
+        bound_in(program, &design, "with { x < y + z; }", "z"),
+        local("z")
+    );
+    assert_eq!(
+        bound_in(program, &design, "return result + x", "x"),
+        local("x")
+    );
+    // §18.7.1: `x` is the property and `local::x` the argument of `F`.
+    let program = concat!(
+        "class C;\n",
+        "  rand int x;\n",
+        "endclass\n",
+        "function int F(C f, int x);\n",
+        "  int result;\n",
+        "  result = f.randomize() with { x < local::x; };\n",
+        "  return result;\n",
+        "endfunction\n",
+        "module top; C c = new; initial F(c, 2); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        bound_in(program, &design, "{ x < local::x; }", "x"),
+        Target::Member(symbol_of(&design, "C", "x"))
+    );
+    assert_eq!(
+        bound_in(program, &design, "local::x", "x"),
+        Target::Symbol(design.symbols_of(function_scope(&design, "F"))["x"])
+    );
+    // In a method whose argument has the name of a property, after `this`
+    // and by name; `local::` names the argument, which Verilator refuses.
+    for call in ["this.randomize()", "randomize()"] {
+        let program = format!(
+            "class C;\n  rand int x;\n  function void f(int x);\n    if ({call} with {{ x > local::x; }}) x = 1;\n  endfunction\nendclass\nmodule top; C c = new; initial c.f(1); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        let argument = || Target::Symbol(design.symbols_of(function_scope(&design, "f"))["x"]);
+        assert_eq!(
+            bound_in(&program, &design, "with { x > local::x; }", "x"),
+            Target::Member(symbol_of(&design, "C", "x")),
+            "{call}"
+        );
+        assert_eq!(
+            bound_in(&program, &design, "local::x", "x"),
+            argument(),
+            "{call}"
+        );
+        assert_eq!(
+            bound_in(&program, &design, "}) x = 1;", "x"),
+            argument(),
+            "{call}"
+        );
+    }
+    // `local::` finds the enclosing scope of the call, a name a wildcard
+    // import supplies, and the object of the scope of the call after
+    // `local::this`.
+    let program = concat!(
+        "package p;\n",
+        "  int imported = 5;\n",
+        "endpackage\n",
+        "class D; rand int d; endclass\n",
+        "class C;\n",
+        "  int lim = 7;\n",
+        "  D f = new;\n",
+        "  function void g(int d);\n",
+        "    void'(f.randomize() with { d > local::this.lim + local::d; });\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top;\n",
+        "  import p::*;\n",
+        "  D q = new;\n",
+        "  int lim = 3;\n",
+        "  initial begin\n",
+        "    void'(q.randomize() with { d > local::lim + local::imported; });\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        bound_in(program, &design, "local::this.lim", "lim"),
+        Target::Symbol(symbol_of(&design, "C", "lim"))
+    );
+    assert_eq!(
+        bound_in(program, &design, "local::d", "d"),
+        Target::Symbol(design.symbols_of(function_scope(&design, "g"))["d"])
+    );
+    assert_eq!(
+        bound_in(program, &design, "local::lim", "lim"),
+        Target::Symbol(symbol_of(&design, "top", "lim"))
+    );
+    assert_eq!(
+        bound_in(program, &design, "local::imported", "imported"),
+        Target::Symbol(
+            design.symbols_of(design.element_by_id(element(&design, "p")).scope)["imported"]
+        )
+    );
+}
+
+/// An identifier list limits the names searched in the class to those it
+/// lists (IEEE 1800 §18.7.1): a name of the class that is not listed is
+/// read where the call is written, and reported when nothing declares it
+/// there; the list does not apply to `this`; a listed name that is no
+/// member of the class is reported in the list.
+#[test]
+fn an_identifier_list_limits_the_names_searched_in_the_class() {
+    let head = concat!(
+        "class D;\n",
+        "  rand int d;\n",
+        "  int both;\n",
+        "endclass\n",
+        "module top;\n",
+        "  D q = new;\n",
+        "  int lim = 3;\n",
+        "  int both = 4;\n",
+        "  initial begin\n",
+    );
+    let tail = concat!("  end\n", "endmodule\n");
+    // Only a listed name is searched in the class.
+    let program = format!("{head}    void'(q.randomize() with (d) {{ d > lim + both; }});\n{tail}");
+    let design = resolve(&program);
+    clean(&design);
+    assert_eq!(
+        bound_in(&program, &design, "{ d > lim + both; }", "d"),
+        Target::Member(symbol_of(&design, "D", "d"))
+    );
+    assert_eq!(
+        bound_in(&program, &design, "{ d > lim + both; }", "lim"),
+        Target::Symbol(symbol_of(&design, "top", "lim"))
+    );
+    assert_eq!(
+        bound_in(&program, &design, "{ d > lim + both; }", "both"),
+        Target::Symbol(symbol_of(&design, "top", "both"))
+    );
+    // A name of the class that is not listed is not searched there.
+    for list in ["(both)", "()"] {
+        let program = format!("{head}    void'(q.randomize() with {list} {{ d > lim; }});\n{tail}");
+        error_at(
+            &program,
+            10,
+            "d >",
+            &["`d` is not declared: no declaration in this scope"],
+        );
+    }
+    // The list does not apply to `this`.
+    let program =
+        format!("{head}    void'(q.randomize() with (both) {{ this.d > lim + both; }});\n{tail}");
+    let design = resolve(&program);
+    clean(&design);
+    assert_eq!(
+        bound_in(&program, &design, "this.d", "d"),
+        Target::Member(symbol_of(&design, "D", "d"))
+    );
+    assert_eq!(
+        bound_in(&program, &design, "lim + both", "both"),
+        Target::Member(symbol_of(&design, "D", "both"))
+    );
+    // A listed name that is no member of the class is reported in the list.
+    let program =
+        format!("{head}    void'(q.randomize() with (nosuch, d) {{ d > lim; }});\n{tail}");
+    error_at(
+        &program,
+        10,
+        "nosuch",
+        &["`nosuch` is not declared in class `D`"],
+    );
+}
+
+/// `local::` is allowed in an inline constraint only (IEEE 1800 Annex A,
+/// footnote 43) and skips the class of the object there (§18.7): a name
+/// only the class declares is reported at `local::`, once, and `local::`
+/// written anywhere else is reported whatever the scope declares.
+#[test]
+fn local_is_allowed_in_an_inline_constraint_only_and_skips_the_class() {
+    let program = concat!(
+        "class D; rand int d; endclass\n",
+        "module top;\n",
+        "  D q = new;\n",
+        "  int lim = 3;\n",
+        "  initial void'(q.randomize() with { d > local::d; });\n",
+        "endmodule\n",
+    );
+    error_at(program, 5, "local::d", &["`d` is not declared"]);
+    for (program, line) in [
+        (
+            concat!(
+                "module top;\n",
+                "  int x;\n",
+                "  int r;\n",
+                "  initial r = local::x;\n",
+                "endmodule\n",
+            ),
+            4,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  int x;\n",
+                "  int r;\n",
+                "  initial begin r = local::x; end\n",
+                "endmodule\n",
+            ),
+            4,
+        ),
+    ] {
+        error_at(
+            program,
+            line,
+            "local::x",
+            &[
+                "`local::` is used outside an inline constraint of `randomize()`",
+                "(local::x)",
+            ],
+        );
+    }
+}
+
+/// `this` and `super` in an inline constraint name the object being
+/// randomized and its base class (IEEE 1800 §18.7), not the object of the
+/// scope the call is written in: a member the class of the object lacks is
+/// reported after `this`, and `super` reads the base class alone, which
+/// Verilator refuses on a handle.
+#[test]
+fn this_and_super_in_an_inline_constraint_name_the_object_being_randomized() {
+    let program = concat!(
+        "class D; rand int d; endclass\n",
+        "class C;\n",
+        "  int lim;\n",
+        "  D f = new;\n",
+        "  function void g();\n",
+        "    void'(f.randomize() with { 1 > this.lim; });\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; C c = new; initial c.g(); endmodule\n",
+    );
+    error_at(
+        program,
+        6,
+        "lim",
+        &["`lim` is not declared in class `D`", "(this.lim)"],
+    );
+    let program = concat!(
+        "class B; int b; endclass\n",
+        "class D extends B;\n",
+        "  rand int d;\n",
+        "  int b;\n",
+        "endclass\n",
+        "module top;\n",
+        "  D q = new;\n",
+        "  initial void'(q.randomize() with { super.b > 1; });\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        bound_in(program, &design, "super.b", "b"),
+        Target::Member(symbol_of(&design, "B", "b"))
+    );
+    let program = program.replace("class B; int b; endclass", "class B; endclass");
+    error_at(
+        &program,
+        8,
+        "b",
+        &["`b` is not declared in class `B`", "(super.b)"],
+    );
+}
+
+/// A function in a constraint does not change the constraints (§18.5.12),
+/// so `rand_mode()` and `constraint_mode()` are reported in an inline
+/// constraint on a handle too, where the class of the object supplies them:
+/// by name, after `this` and on a handle. A function the class declares
+/// under the name is called.
+#[test]
+fn a_mode_method_is_not_called_in_an_inline_constraint_on_a_handle() {
+    for method in ["rand_mode", "constraint_mode"] {
+        for prefix in ["", "this.", "q."] {
+            let call = format!("{prefix}{method}(0)");
+            let program = format!(
+                "class D; rand int d; endclass\nmodule top;\n  D q = new;\n  int lim = 3;\n  initial void'(q.randomize() with {{ d > {call}; }});\nendmodule\n"
+            );
+            one_error(
+                &resolve(&program),
+                &[&format!(
+                    "`{method}` changes how an object is randomized, so a constraint does not call it ({prefix}{method})"
+                )],
+            );
+        }
+        clean(&resolve(&format!(
+            "class D; rand int d; function int {method}(int a); return a; endfunction endclass\nmodule top;\n  D q = new;\n  int lim = 3;\n  initial void'(q.randomize() with {{ d > {method}(0) + this.{method}(1); }});\nendmodule\n"
+        )));
+    }
+}
+
+/// A member the class hides is reported when an inline constraint written
+/// outside the class reads it (IEEE 1800 §8.18), and is read without a
+/// report in a constraint the class writes on its own object.
+#[test]
+fn a_member_hidden_in_the_class_is_reported_from_an_inline_constraint_outside_it() {
+    for qualifier in ["local", "protected"] {
+        let program = format!(
+            "class D;\n  {qualifier} rand int d;\nendclass\nmodule top;\n  D q = new;\n  int lim = 3;\n  initial void'(q.randomize() with {{ d > lim; }});\nendmodule\n"
+        );
+        one_error(
+            &resolve(&program),
+            &[&format!("`d` is `{qualifier}` in the class `D`"), "(d)"],
+        );
+        let program = format!(
+            "class D;\n  {qualifier} rand int d;\n  function void f();\n    if (randomize() with {{ d > 0; }}) d = 1;\n  endfunction\nendclass\nmodule top; D q = new; initial q.f(); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            bound_in(&program, &design, "{ d > 0; }", "d"),
+            Target::Member(symbol_of(&design, "D", "d"))
+        );
+    }
+}
+
+/// A name of an inline constraint whose object has the type a type
+/// parameter gives is read in each specialization of the generic class that
+/// the design uses (IEEE 1800 §8.25, §18.7): in the class of the object
+/// where the type of the specialization has it, and where the call is
+/// written where it has not. The default decides nothing it is not used
+/// for, and a class no specialization of which is used is not read.
+#[test]
+fn an_inline_constraint_through_a_type_parameter_is_read_in_each_specialization() {
+    let classes =
+        "class Hidden; int only_hidden; endclass\nclass Public; int only_public; endclass\n";
+    let class = |default: &str, top: &str| {
+        format!("{classes}class Box #(type T={default});\n  T u;\n  int only_public;\n  function void g(); void'(u.randomize() with {{ only_public > 0; }}); endfunction\nendclass\nmodule top; {top} endmodule\n")
+    };
+    // The default lacks the member; the specialization used has it, and the
+    // name is its member rather than the property of `Box`.
+    let design = resolve(&class("Hidden", "Box#(Public) b = new; initial b.g();"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "only_public"),
+        Target::Member(design.symbols_of(body(&design, "Public"))["only_public"])
+    );
+    // A public default; the specialization used lacks the member, so the
+    // name is the property of `Box`, read where the call is written.
+    let design = resolve(&class("Public", "Box#(Hidden) b = new; initial b.g();"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "only_public"),
+        Target::Symbol(design.symbols_of(body(&design, "Box"))["only_public"])
+    );
+    // The default specialization, used by the name of the class, is read.
+    let design = resolve(&class("Hidden", "Box b = new; initial b.g();"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "only_public"),
+        Target::Symbol(design.symbols_of(body(&design, "Box"))["only_public"])
+    );
+    // Where nothing declares the name, each specialization that lacks the
+    // member reports it once, where the call is written.
+    let bare = |default: &str, top: &str| {
+        format!("{classes}class Box #(type T={default});\n  T u;\n  function void g(); void'(u.randomize() with {{ only_public > 0; }}); endfunction\nendclass\nmodule top; {top} endmodule\n")
+    };
+    error_at(
+        &bare("Public", "Box#(Hidden) b = new; initial b.g();"),
+        5,
+        "only_public",
+        &["`only_public` is not declared"],
+    );
+    error_at(
+        &bare("Hidden", "Box#(Hidden) b = new; initial b.g();"),
+        5,
+        "only_public",
+        &["`only_public` is not declared"],
+    );
+    // Several specializations, each with the member, are all read.
+    let others = format!("{classes}class Other; int only_public; endclass\n");
+    let read = |top: &str| {
+        format!("{others}class Box #(type T=Hidden);\n  T u;\n  function void g(); void'(u.randomize() with {{ only_public > 0; }}); endfunction\nendclass\nmodule top; {top} endmodule\n")
+    };
+    clean(&resolve(&read(
+        "Box#(Public) a = new; Box#(Other) b = new; initial begin a.g(); b.g(); end",
+    )));
+    error_at(
+        &read("Box#(Public) a = new; Box#(Other) b = new; Box#(Hidden) c = new; initial begin a.g(); b.g(); c.g(); end"),
+        6,
+        "only_public",
+        &["`only_public` is not declared"],
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&class("Hidden", "initial $display(1);")));
+    // A dotted name whose first name has the type of the parameter is read
+    // on in each specialization, and as a whole where the call is written
+    // where that type has no member of the name.
+    let dotted = |top: &str| {
+        format!(
+            "{classes}class Box #(type T=Hidden);\n  T u;\n  T h;\n  function void g(); void'(u.randomize() with {{ h.only_public > 0; }}); endfunction\nendclass\nmodule top; {top} endmodule\n"
+        )
+    };
+    let design = resolve(&dotted("Box#(Public) b = new; initial b.g();"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "h.only_public"),
+        Target::Member(design.symbols_of(body(&design, "Public"))["only_public"])
+    );
+    error_at(
+        &dotted("Box#(Hidden) b = new; initial b.g();"),
+        6,
+        "only_public",
+        &["`h` is a variable and has no member `only_public`"],
+    );
+    // An array method on a handle of the type of the parameter inside the
+    // constraint is read in each specialization, with its iterator.
+    let program = concat!(
+        "class Z; int v[3]; endclass\n",
+        "class Box #(type T = Z);\n",
+        "  T u;\n",
+        "  T h;\n",
+        "  function void g();\n",
+        "    void'(u.randomize() with { 1 > h.v.sum() with (item > 0); });\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; Box#(Z) b = new; initial b.g(); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(target(&design, "h.v.sum"), Target::Builtin);
+    assert_eq!(target(&design, "item"), Target::Builtin);
+}
+
 /// A static method has no object of its class (§8.10), so the methods built
 /// into every object are reported when a static method calls them after
 /// `this`, after `super` or by name; on a handle they resolve there.
@@ -4344,6 +4990,22 @@ fn a_foreach_in_a_constraint_declares_its_loop_variables() {
     // The loop variable hides a property of the same name, and binds each
     // of its uses.
     let design = resolve(&class("rand int v[4]; int j;", "foreach (v[j]) v[j] == j;"));
+    clean(&design);
+    let Target::Symbol(symbol) = target(&design, "j") else {
+        panic!("`j` does not name a declaration");
+    };
+    assert_eq!(
+        design.scope(design.symbol(symbol).scope).kind,
+        ScopeKind::Block
+    );
+    // In an inline constraint too, where the members of the object are
+    // otherwise searched first (§18.7).
+    let design = resolve(concat!(
+        "class D; rand int v[4]; int j; endclass\n",
+        "module top; D q = new;\n",
+        "  initial void'(q.randomize() with { foreach (v[j]) v[j] == j; });\n",
+        "endmodule\n",
+    ));
     clean(&design);
     let Target::Symbol(symbol) = target(&design, "j") else {
         panic!("`j` does not name a declaration");
