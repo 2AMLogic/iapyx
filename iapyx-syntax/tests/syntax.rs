@@ -3548,6 +3548,86 @@ fn a_typed_declaration_with_an_unpacked_range_is_still_a_declaration() {
     }
 }
 
+/// The arguments of a system timing check by position (A.7.5.1): a null one
+/// is there without a node, the one after a last comma too, and an event
+/// gives its edge, its signal and its condition apart. An argument after the
+/// events may be a `min:typ:max`, which A.7.5.2 gives a condition, an offset
+/// and the remain-active flag; the limits read it too, as Icarus Verilog 13.0
+/// and Verilator 5.054 do.
+#[test]
+fn the_arguments_of_a_timing_check_are_read_by_position() {
+    let source = concat!(
+        "module m(input d, clk, en); reg n; wire dc, dd;\n",
+        "  specify\n",
+        "    $setuphold(posedge clk &&& en, edge [01, x1] d, 0:0:0, 1:2:3, n, , en ? 1 : 0, dc, dd);\n",
+        "    $nochange(negedge clk, d, -1:0:1, (1:2:3), );\n",
+        "    $width(posedge clk, 1 /* , */ , /* none */ );\n",
+        "    $setup();\n",
+        "  endspecify\n",
+        "endmodule\n",
+    );
+    let parsed = ok(source);
+    assert_eq!(parsed.syntax().text(), source);
+    let checks: Vec<ast::TimingCheck> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::TimingCheck::cast)
+        .collect();
+    let values = |check: &ast::TimingCheck| -> Vec<Option<String>> {
+        check
+            .args()
+            .expect("a closed list")
+            .iter()
+            .map(|arg| Some(arg.as_ref()?.value()?.text().to_owned()))
+            .collect()
+    };
+    let some = |text: &str| Some(text.to_owned());
+    assert_eq!(checks[0].name(), Some("$setuphold"));
+    assert_eq!(
+        values(&checks[0]),
+        [
+            some("clk"),
+            some("d"),
+            some("0:0:0"),
+            some("1:2:3"),
+            some("n"),
+            None,
+            some("en ? 1 : 0"),
+            some("dc"),
+            some("dd"),
+        ]
+    );
+    let events = checks[0].args().unwrap();
+    let (reference, data) = (events[0].as_ref().unwrap(), events[1].as_ref().unwrap());
+    assert_eq!(reference.edge(), Some("posedge"));
+    assert_eq!(reference.condition().unwrap().text(), "en");
+    assert!(reference.edge_specifier().is_none());
+    assert_eq!((data.edge(), data.condition()), (None, None));
+    assert_eq!(data.edge_specifier().unwrap().descriptors().count(), 2);
+    assert_eq!(
+        values(&checks[1]),
+        [
+            some("clk"),
+            some("d"),
+            some("-1:0:1"),
+            some("(1:2:3)"),
+            None
+        ]
+    );
+    assert_eq!(values(&checks[2]), [some("clk"), some("1"), None]);
+    assert!(values(&checks[3]).is_empty());
+
+    // A list without its end is the parser's to report, and has no arguments.
+    let broken = parse("module m; specify $setup(d, posedge clk; endspecify endmodule");
+    assert!(!broken.is_ok());
+    let check = broken
+        .syntax()
+        .descendants()
+        .find_map(ast::TimingCheck::cast)
+        .expect("a timing check");
+    assert!(check.args().is_none());
+}
+
 #[test]
 fn pulse_style_and_show_cancelled_declarations_are_specify_items() {
     let source = "module m (input a, output b, output [1:0] c);\n  specify\n    \

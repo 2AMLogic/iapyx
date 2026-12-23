@@ -1,9 +1,12 @@
-//! The module paths of an elaborated design: what the specify blocks of a
-//! module declare between its ports, by index into the design.
+//! The module paths and the system timing checks of an elaborated design:
+//! what the specify blocks of a module declare between and at its ports,
+//! by index into the design.
+
+use iapyx_value::Bit;
 
 use super::source::Loc;
 use super::stmt::Edge;
-use super::{ExprId, InstanceId, ScopeId};
+use super::{ExprId, InstanceId, ObjectId, ScopeId};
 
 /// The polarity operator of a module path, before its `=>` or `*>`, or of
 /// the data source of an edge-sensitive path, before its `:` (IEEE 1800
@@ -116,4 +119,248 @@ impl ModulePath {
     pub fn is_edge_sensitive(&self) -> bool {
         self.data_source.is_some()
     }
+}
+
+/// Which system timing check a [`TimingCheck`] is (IEEE 1800 §31.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TimingCheckKind {
+    Setup,
+    Hold,
+    SetupHold,
+    Recovery,
+    Removal,
+    RecRem,
+    Skew,
+    TimeSkew,
+    FullSkew,
+    Period,
+    Width,
+    NoChange,
+}
+
+/// What an argument of a system timing check is, by its position (IEEE 1800
+/// A.7.5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TimingCheckArgument {
+    Reference,
+    Data,
+    /// A limit, which is not negative.
+    Limit,
+    /// A limit of `$setuphold` or `$recrem`, which may be negative (IEEE
+    /// 1800 §31.9).
+    SignedLimit,
+    /// The start or the end edge offset of `$nochange`.
+    Offset,
+    Threshold,
+    Notifier,
+    TimestampCondition,
+    TimecheckCondition,
+    DelayedReference,
+    DelayedData,
+    EventBasedFlag,
+    RemainActiveFlag,
+}
+
+impl TimingCheckArgument {
+    /// What the argument is called in a diagnostic.
+    pub fn name(self) -> &'static str {
+        match self {
+            TimingCheckArgument::Reference => "reference event",
+            TimingCheckArgument::Data => "data event",
+            TimingCheckArgument::Limit | TimingCheckArgument::SignedLimit => "limit",
+            TimingCheckArgument::Offset => "edge offset",
+            TimingCheckArgument::Threshold => "threshold",
+            TimingCheckArgument::Notifier => "notifier",
+            TimingCheckArgument::TimestampCondition => "timestamp condition",
+            TimingCheckArgument::TimecheckCondition => "timecheck condition",
+            TimingCheckArgument::DelayedReference => "delayed reference",
+            TimingCheckArgument::DelayedData => "delayed data",
+            TimingCheckArgument::EventBasedFlag => "event-based flag",
+            TimingCheckArgument::RemainActiveFlag => "remain-active flag",
+        }
+    }
+
+    /// Whether every call of the check gives the argument.
+    pub fn is_required(self) -> bool {
+        matches!(
+            self,
+            TimingCheckArgument::Reference
+                | TimingCheckArgument::Data
+                | TimingCheckArgument::Limit
+                | TimingCheckArgument::SignedLimit
+                | TimingCheckArgument::Offset
+        )
+    }
+}
+
+impl TimingCheckKind {
+    pub const ALL: [TimingCheckKind; 12] = [
+        TimingCheckKind::Setup,
+        TimingCheckKind::Hold,
+        TimingCheckKind::SetupHold,
+        TimingCheckKind::Recovery,
+        TimingCheckKind::Removal,
+        TimingCheckKind::RecRem,
+        TimingCheckKind::Skew,
+        TimingCheckKind::TimeSkew,
+        TimingCheckKind::FullSkew,
+        TimingCheckKind::Period,
+        TimingCheckKind::Width,
+        TimingCheckKind::NoChange,
+    ];
+
+    /// The name as it is written, `$setup`.
+    pub fn name(self) -> &'static str {
+        match self {
+            TimingCheckKind::Setup => "$setup",
+            TimingCheckKind::Hold => "$hold",
+            TimingCheckKind::SetupHold => "$setuphold",
+            TimingCheckKind::Recovery => "$recovery",
+            TimingCheckKind::Removal => "$removal",
+            TimingCheckKind::RecRem => "$recrem",
+            TimingCheckKind::Skew => "$skew",
+            TimingCheckKind::TimeSkew => "$timeskew",
+            TimingCheckKind::FullSkew => "$fullskew",
+            TimingCheckKind::Period => "$period",
+            TimingCheckKind::Width => "$width",
+            TimingCheckKind::NoChange => "$nochange",
+        }
+    }
+
+    /// The subclause of IEEE 1800 that defines the check.
+    pub fn clause(self) -> &'static str {
+        match self {
+            TimingCheckKind::Setup => "§31.3.1",
+            TimingCheckKind::Hold => "§31.3.2",
+            TimingCheckKind::SetupHold => "§31.3.3",
+            TimingCheckKind::Removal => "§31.3.4",
+            TimingCheckKind::Recovery => "§31.3.5",
+            TimingCheckKind::RecRem => "§31.3.6",
+            TimingCheckKind::Skew => "§31.4.1",
+            TimingCheckKind::TimeSkew => "§31.4.2",
+            TimingCheckKind::FullSkew => "§31.4.3",
+            TimingCheckKind::Width => "§31.4.4",
+            TimingCheckKind::Period => "§31.4.5",
+            TimingCheckKind::NoChange => "§31.4.6",
+        }
+    }
+
+    /// The check a name written with its `$` calls.
+    pub fn from_name(name: &str) -> Option<TimingCheckKind> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
+    /// The arguments of the check in the order they are written (IEEE 1800
+    /// A.7.5.1). `$setup` alone writes its data event first.
+    pub fn arguments(self) -> &'static [TimingCheckArgument] {
+        use TimingCheckArgument::*;
+        match self {
+            TimingCheckKind::Setup => &[Data, Reference, Limit, Notifier],
+            TimingCheckKind::Hold
+            | TimingCheckKind::Recovery
+            | TimingCheckKind::Removal
+            | TimingCheckKind::Skew => &[Reference, Data, Limit, Notifier],
+            TimingCheckKind::SetupHold | TimingCheckKind::RecRem => &[
+                Reference,
+                Data,
+                SignedLimit,
+                SignedLimit,
+                Notifier,
+                TimestampCondition,
+                TimecheckCondition,
+                DelayedReference,
+                DelayedData,
+            ],
+            TimingCheckKind::TimeSkew => &[
+                Reference,
+                Data,
+                Limit,
+                Notifier,
+                EventBasedFlag,
+                RemainActiveFlag,
+            ],
+            TimingCheckKind::FullSkew => &[
+                Reference,
+                Data,
+                Limit,
+                Limit,
+                Notifier,
+                EventBasedFlag,
+                RemainActiveFlag,
+            ],
+            TimingCheckKind::Period => &[Reference, Limit, Notifier],
+            TimingCheckKind::Width => &[Reference, Limit, Threshold, Notifier],
+            TimingCheckKind::NoChange => &[Reference, Data, Offset, Offset, Notifier],
+        }
+    }
+}
+
+/// One transition an `edge [ ... ]` list names, `01` or `x1` (IEEE 1800
+/// §31.5), as it is written. A `z` is treated as an `x` when the check is
+/// run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeTransition {
+    pub from: Bit,
+    pub to: Bit,
+}
+
+/// The transitions a timing check event is limited to (IEEE 1800 A.7.5.3
+/// `timing_check_event_control`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TimingCheckEdge {
+    /// `posedge`, `negedge` or, in SystemVerilog, a bare `edge`.
+    Edge(Edge),
+    /// `edge [01, x1]`.
+    Transitions(Box<[EdgeTransition]>),
+}
+
+/// An event of a system timing check: a transition of a port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimingCheckEvent {
+    /// The transitions that count; `None` is any.
+    pub edge: Option<TimingCheckEdge>,
+    /// A reference to a port of the instance, or a bit or part select of it
+    /// whose index or bounds are constants of the instance. A transition of
+    /// one or more bits of a vector is one transition (IEEE 1800 §31.8).
+    pub signal: ExprId,
+    /// The condition after `&&&`: the event counts only while its least
+    /// significant bit is true (IEEE 1800 §31.7).
+    pub condition: Option<ExprId>,
+}
+
+/// A system timing check of a specify block (IEEE 1364-2005 clause 15; IEEE
+/// 1800 clause 31), as the instance that holds it reads its arguments. Every
+/// limit, offset, threshold and flag is a constant expression of the
+/// instance, lowered as it is written and possibly a `min:typ:max`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimingCheck {
+    pub instance: InstanceId,
+    /// The scope its names are resolved in: the instance's own.
+    pub scope: ScopeId,
+    pub kind: TimingCheckKind,
+    pub reference: TimingCheckEvent,
+    /// The data event; `None` for `$period`, whose data event is the same
+    /// edge of the reference signal, and for `$width`, whose data event is
+    /// the opposite one (IEEE 1800 §31.4.4, §31.4.5).
+    pub data: Option<TimingCheckEvent>,
+    /// The limits in the order they are written: the setup and the hold
+    /// limit of `$setuphold`, the recovery and the removal limit of
+    /// `$recrem`, the two limits of `$fullskew`, the start and the end edge
+    /// offset of `$nochange`, and one limit for any other check.
+    pub limits: Box<[ExprId]>,
+    /// The threshold of `$width`; zero when it is not given.
+    pub threshold: Option<ExprId>,
+    /// The variable a violation toggles (IEEE 1800 §31.6).
+    pub notifier: Option<ObjectId>,
+    pub timestamp_condition: Option<ExprId>,
+    pub timecheck_condition: Option<ExprId>,
+    /// The signal that carries the reference signal as a negative limit
+    /// delays it, a net or a variable or one bit of it (IEEE 1800 §31.9.1).
+    pub delayed_reference: Option<ExprId>,
+    /// As [`Self::delayed_reference`], for the data signal.
+    pub delayed_data: Option<ExprId>,
+    pub event_based: Option<ExprId>,
+    pub remain_active: Option<ExprId>,
+    /// From the name of the check to the `;`.
+    pub loc: Loc,
 }

@@ -230,7 +230,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use iapyx::design::{
-    Code, Dim, Direction, Element, Found, InstanceId, ObjKind, ProcessKind, Severity, StmtKind,
+    Code, Design, Dim, Direction, Element, Found, InstanceId, ObjKind, ProcessKind, Severity,
+    StmtKind,
 };
 use iapyx::elab::{elaborate, probe, SourceFile};
 use iapyx_syntax::Language;
@@ -3486,11 +3487,11 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
 /// and Verilator 5.054 read a specparam a specify block declares, alone,
 /// with a range, reading a parameter each instance overrides and a specparam
 /// of the body, and elaboration declares it in each instance. With a path
-/// beside it the references and elaboration read the block; with a timing
-/// check or a `PATHPULSE$` specparam beside it the references read the
-/// block, and elaboration reports each item it does not read. Both
-/// references refuse a specparam of a specify block that repeats the name
-/// of a specparam of the body or of a net, a specify block inside a generate
+/// or a timing check beside it the references and elaboration read the block;
+/// with a pulse style declaration or a `PATHPULSE$` specparam beside it the
+/// references read the block, and elaboration reports each item it does not
+/// read. Both references refuse a specparam of a specify block that repeats
+/// the name of a specparam of the body or of a net, a specify block inside a generate
 /// block, and one in an interface, and elaboration refuses each. Three
 /// readings are pinned as the record has them: a specify block written
 /// directly in a generate region, which Icarus Verilog reads and elaboration
@@ -3636,8 +3637,6 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
             Language::SystemVerilog,
             Ours::Unread(&[
                 "a `PATHPULSE$` specparam",
-                "a system timing check",
-                "a system timing check",
                 "a pulse style declaration",
                 "a pulse style declaration",
             ]),
@@ -3936,6 +3935,31 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
 /// The module paths elaboration holds for `top`, as the design writes
 /// them, or what the parser or elaboration reports.
 fn module_paths(source: &str, language: Language) -> Result<Vec<String>, String> {
+    specified(source, language, |design, top| {
+        design
+            .paths_of(top)
+            .map(|path| design.path_text(path))
+            .collect()
+    })
+}
+
+/// As [`module_paths`], for the system timing checks.
+fn timing_checks(source: &str, language: Language) -> Result<Vec<String>, String> {
+    specified(source, language, |design, top| {
+        design
+            .timing_checks_of(top)
+            .map(|check| design.timing_check_text(check))
+            .collect()
+    })
+}
+
+/// What `held` gives of `top` in the elaborated design, or what the parser
+/// or elaboration reports.
+fn specified(
+    source: &str,
+    language: Language,
+    held: impl FnOnce(&Design, InstanceId) -> Vec<String>,
+) -> Result<Vec<String>, String> {
     let parsed = language.parse(source);
     if !parsed.is_ok() {
         return Err(format!("the parser reports: {}", parsed.render("top.sv")));
@@ -3948,10 +3972,7 @@ fn module_paths(source: &str, language: Language) -> Result<Vec<String>, String>
     let Some(Found::Instance(top)) = design.find("top") else {
         return Err("the design has no `top`".to_owned());
     };
-    Ok(design
-        .paths_of(top)
-        .map(|path| design.path_text(path))
-        .collect())
+    Ok(held(design, top))
 }
 
 /// A path declaration of a specify block is a module path of its module
@@ -4398,6 +4419,394 @@ fn module_paths_are_read_as_clause_30_gives_them_beside_the_references() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A system timing check of a specify block is one of its module (IEEE
+/// 1364-2005 clause 15; IEEE 1800 clause 31). Icarus Verilog 13.0 reads the
+/// syntax of each under `-gspecify` and runs none, warning `Timing checks are
+/// not supported.`, and Verilator 5.054 ignores each with `SPECIFYIGN` but
+/// `$setuphold`, whose delayed signals it connects. So the two are oracles
+/// for the syntax A.7.5.1 gives a check and not for the rules of clause 31.
+///
+/// The three read alike the twelve checks with their events, conditions,
+/// notifiers, flags and delayed signals, and a limit written as a
+/// `min:typ:max` without parentheses, which A.7.5.2 derives for an offset and
+/// a condition and not for a limit. Icarus Verilog and elaboration refuse a
+/// check without an argument it needs or with one too many, a comma after
+/// the last argument a check takes, a null threshold of `$width`, an
+/// expression as an event, an edge before a limit, and a name that is no
+/// timing check; of these Verilator refuses the two of `$setuphold`. All
+/// three refuse a delayed signal nothing declares.
+///
+/// Neither reference checks the rest, and elaboration refuses it as clause 31
+/// has it: a name nothing declares, an event that is no port (A.7.3), a
+/// select out of range, an event of `$width` or `$period` without an edge
+/// (§31.4.4, §31.4.5), a reference event of `$nochange` other than a
+/// `posedge` or a `negedge` (§31.4.6), a limit that is no constant (§31.2) or
+/// is negative where the check takes none (§31.3, §31.4), and a notifier
+/// that is no variable (§31.6).
+#[test]
+fn timing_checks_are_read_as_clause_31_gives_them_beside_the_references() {
+    const PORT: &str = "an event of a timing check is a transition of an input, an output or an \
+                        inout port of the module (IEEE 1800 A.7.5.3, A.7.3): `w` is no port";
+    const NOTIFIER: &str = "the notifier of a timing check is a variable (IEEE 1800 §31.6)";
+    const CONSTANT: &str = "`n` is a variable: a constant expression may only read parameters";
+    const NOCHANGE: &str = "the reference event of `$nochange` must be a `posedge` or a \
+                            `negedge` (IEEE 1800 §31.4.6)";
+    const THRESHOLD: &str = "the threshold of `$width` can be left out only with the notifier";
+    /// What a reference does with a check: refuses it or reads it, and what
+    /// it prints.
+    type Reading = (bool, &'static str);
+    const UNSUPPORTED: Reading = (false, "Timing checks are not supported.");
+    const COPIES: Reading = (
+        false,
+        "Delayed reference and data signals become copies of the original reference and data \
+         signals.",
+    );
+    const TYPICAL: Reading = (false, "Choosing typ expression.");
+    const SYNTAX: Reading = (true, "syntax error");
+    const IGNORED: Reading = (false, "SPECIFYIGN");
+    const READ: Reading = (false, "");
+    /// What elaboration does with a check: holds it as it is written, holds
+    /// it written another way, or refuses it with one error at the `@`.
+    enum Ours {
+        Holds,
+        Writes(&'static str),
+        Refuses(&'static str),
+    }
+    use Ours::{Holds, Refuses, Writes};
+    let cases: &[(&str, Ours, Reading, Reading)] = &[
+        // ---- what the three read alike ----
+        ("$setup(d, posedge clk, t, n)", Holds, UNSUPPORTED, IGNORED),
+        (
+            "$hold(posedge clk &&& en, v[2:1], 1)",
+            Holds,
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$recovery(posedge en, posedge clk, 1.5, n)",
+            Holds,
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$removal(posedge en, posedge clk, 0, n)",
+            Holds,
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$skew(posedge clk, negedge io, P)",
+            Holds,
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$timeskew(posedge clk, q, 1, , 1, 0)",
+            Holds,
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$fullskew(posedge clk, d, 1, 2, n, , 1)",
+            Holds,
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        ("$period(posedge clk, 1, n)", Holds, UNSUPPORTED, IGNORED),
+        ("$width(negedge clk, 1)", Holds, UNSUPPORTED, IGNORED),
+        ("$width(posedge clk, 1, 0, n)", Holds, UNSUPPORTED, IGNORED),
+        (
+            "$nochange(posedge clk, d, -1, 1, n)",
+            Holds,
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$setuphold(posedge clk, d, -1, 2, n)",
+            Holds,
+            UNSUPPORTED,
+            READ,
+        ),
+        (
+            "$setuphold(posedge clk, d, 1, 2, n, , en, w, w2[0])",
+            Holds,
+            COPIES,
+            READ,
+        ),
+        (
+            "$recrem(posedge en, posedge clk, 1, -1, , , , w, w)",
+            Holds,
+            COPIES,
+            IGNORED,
+        ),
+        (
+            "$setup(d, posedge clk, 1,)",
+            Writes("$setup(d, posedge clk, 1)"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$setup(d, posedge clk &&& (~en), 1)",
+            Writes("$setup(d, posedge clk &&& ~en, 1)"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        ("$setup(d, posedge clk, 1:2:3)", Holds, TYPICAL, IGNORED),
+        (
+            "$setuphold(posedge clk, d, 0:0:0, 1:2:3, n)",
+            Holds,
+            TYPICAL,
+            READ,
+        ),
+        // ---- what the syntax of A.7.5.1 refuses ----
+        (
+            "@$setup(d, posedge clk)",
+            Refuses("`$setup` is given no limit as its argument 3"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "@$setup(d, , 1)",
+            Refuses("`$setup` is given no reference event"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "@$setup(d, posedge clk, , n)",
+            Refuses("`$setup` is given no limit"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "@$setup(d, posedge clk, 1, n,)",
+            Refuses("`$setup` takes at most 4 arguments"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "$setup(d, posedge clk, 1, n, @n)",
+            Refuses("`$setup` takes at most 4 arguments"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "@$fullskew(posedge clk, d, 1)",
+            Refuses("`$fullskew` is given no limit"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "@$setuphold(posedge clk, d, 1)",
+            Refuses("`$setuphold` is given no limit"),
+            SYNTAX,
+            SYNTAX,
+        ),
+        (
+            "$setuphold(posedge clk, d, 1, 1, , , , w, w, @w)",
+            Refuses("`$setuphold` takes at most 9"),
+            SYNTAX,
+            SYNTAX,
+        ),
+        (
+            "@$width(posedge clk, 1, , n)",
+            Refuses(THRESHOLD),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "@$width(posedge clk, 1,)",
+            Refuses(THRESHOLD),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "$setup(@d & en, posedge clk, 1)",
+            Refuses("an event of a timing check names a signal"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "$setup(d, posedge clk, @posedge en)",
+            Refuses("`posedge` qualifies an event"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "@$foo(d, posedge clk, 1)",
+            Refuses("`$foo` is no system timing check"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "@$display(d)",
+            Refuses("`$display` is no system timing check"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "$setuphold(posedge clk, d, 1, 1, , , , @nope, w)",
+            Refuses("nothing declares `nope`"),
+            (true, "Cannot find: nope"),
+            (true, "Can't find definition of variable: 'nope'"),
+        ),
+        // ---- what clause 31 refuses and neither reference checks ----
+        (
+            "$setup(@nope, posedge clk, 1)",
+            Refuses("nothing declares `nope`"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$setup(d, posedge clk &&& @nope, 1)",
+            Refuses("nothing declares `nope`"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$setup(@w, posedge clk, 1)",
+            Refuses(PORT),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$setup(v@[9], posedge clk, 1)",
+            Refuses("the signal `v[9]` of a timing check is out of range"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$width(@clk, 1)",
+            Refuses("the reference event of `$width` must name an edge"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$period(@clk, 1)",
+            Refuses("the reference event of `$period` must name an edge"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$nochange(@clk, d, 0, 0)",
+            Refuses(NOCHANGE),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$nochange(@edge [01] clk, d, 0, 0)",
+            Refuses(NOCHANGE),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$setup(d, posedge clk, @n)",
+            Refuses(CONSTANT),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$width(posedge clk, 1, @n)",
+            Refuses(CONSTANT),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$setup(d, posedge clk, @-1)",
+            Refuses("the limit of `$setup` must not be negative"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$skew(posedge clk, d, @-1)",
+            Refuses("the limit of `$skew` must not be negative"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$setup(d, posedge clk, 1, @w)",
+            Refuses(NOTIFIER),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$setup(d, posedge clk, 1, @n2[0])",
+            Refuses(NOTIFIER),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$setup(d, posedge clk, 1, @nope)",
+            Refuses("nothing declares `nope`"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+    ];
+    // The check stands alone on line 6, from column 5.
+    const HEAD: &str = concat!(
+        "module top(input d, clk, en, input [3:0] v, inout io, output reg q);\n",
+        "  reg n; reg [1:0] n2; wire w; wire [1:0] w2;\n",
+        "  parameter P = 2;\n",
+        "  specify\n",
+        "    specparam t = 3;\n",
+    );
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "timing-checks");
+    let mut failures = Vec::new();
+    for (index, (marked, mine, icarus, verilator)) in cases.iter().enumerate() {
+        let written = marked.replacen('@', "", 1);
+        let program = format!("{HEAD}    {written};\n  endspecify\nendmodule\n");
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            let result = timing_checks(&program, language);
+            let right = match (mine, &result) {
+                (Holds, Ok(held)) => *held == [written.as_str()],
+                (Writes(other), Ok(held)) => *held == [*other],
+                (Refuses(rule), Err(error)) => {
+                    let column = 5 + marked.find('@').expect("the place of the error");
+                    error.matches(": error: ").count() == 1
+                        && error.contains(&format!("top.sv:6:{column}: error: {rule}"))
+                }
+                _ => false,
+            };
+            if !right {
+                failures.push(format!(
+                    "timing check case {index}, `{written}` read as {language:?}: iapyx gives \
+                     {result:?}"
+                ));
+            }
+        }
+        let source = work.path().join(format!("case{index}.v"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let ((refuses, prints), flags): (Reading, &[&str]) = if *simulator == "iverilog" {
+                (*icarus, &["-g2005", "-gspecify", "-s", "top"])
+            } else {
+                (
+                    *verilator,
+                    &[
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ],
+                )
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let silent = prints.is_empty() && printed.contains("SPECIFYIGN");
+            if accepted == refuses || !printed.contains(prints) || silent {
+                failures.push(format!(
+                    "timing check case {index}, `{written}`: {simulator} {version} reads the \
+                     program otherwise than docs/elaboration-coverage.md records, which expects \
+                     it to {} and to print `{prints}`; make the record again: {printed}",
+                    if refuses { "refuse it" } else { "read it" },
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// `edge [ descriptor {, descriptor} ]` before the event of a timing check
 /// argument is the `edge_control_specifier` of IEEE 1364-2005 A.7.5.3 and
 /// IEEE 1800 A.7.5.3, a form of `timing_check_event_control`
@@ -4406,8 +4815,8 @@ fn module_paths_are_read_as_clause_30_gives_them_beside_the_references() {
 /// comma-separated list with every descriptor, the `x` and `z` transitions
 /// included, with a comment in the argument and a `&&&` condition after
 /// the event; Icarus Verilog is silent and Verilator warns `SPECIFYIGN`.
-/// Elaboration reports each timing check as not elaborated yet, as it does
-/// every timing check. The forms A.7.5.2 and A.7.5.3 do not derive are
+/// Elaboration holds each timing check with its list. The forms A.7.5.2 and
+/// A.7.5.3 do not derive are
 /// syntax errors of the parser, reported once at the construct, and Icarus
 /// Verilog refuses each with a syntax error. Verilator 5.054 reads an empty
 /// list, a list with a missing or trailing comma, and `edge` before a limit
@@ -4419,8 +4828,6 @@ fn module_paths_are_read_as_clause_30_gives_them_beside_the_references() {
 /// rejects it in both modes, and Verilator accepts it in both.
 #[test]
 fn an_edge_control_specifier_in_a_timing_check_is_read_as_the_references_read_it() {
-    const SECTION: &str =
-        " (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31) is not elaborated yet";
     const DESCRIPTOR: &str = "expected an edge descriptor (`01`, `10`, `0x`, `x1`, `1x`, `x0`, \
                               `0z`, `z1`, `1z` or `z0`, with `x` and `z` in either case), found ";
     /// What a reference does with a program: whether it refuses it, and
@@ -4429,15 +4836,15 @@ fn an_edge_control_specifier_in_a_timing_check_is_read_as_the_references_read_it
         refuses: bool,
         prints: &'static str,
     }
-    /// What iapyx does with a program: elaboration reads it and reports
-    /// each of its timing checks as not elaborated yet; or the parser
-    /// refuses it with one diagnostic at its `@`.
+    /// What iapyx does with a program: elaboration reads it and holds the
+    /// timing checks listed; or the parser refuses it with one diagnostic at
+    /// its `@`.
     enum Ours {
-        Unread(usize),
+        Holds(&'static [&'static str]),
         Refuses(String),
-        /// Read as IEEE 1800 with that many unread timing checks, refused
-        /// as IEEE 1364-2005 with the diagnostic.
-        UnreadInSystemVerilog(usize, String),
+        /// Read as IEEE 1800 with the timing checks listed, refused as IEEE
+        /// 1364-2005 with the diagnostic.
+        HoldsInSystemVerilog(&'static [&'static str], String),
     }
     const READS: Reading = Reading {
         refuses: false,
@@ -4467,7 +4874,12 @@ fn an_edge_control_specifier_in_a_timing_check_is_read_as_the_references_read_it
                 "  endspecify\n",
                 "endmodule\n",
             ),
-            Ours::Unread(4),
+            Ours::Holds(&[
+                "$setup(edge [01] a, posedge b, 1)",
+                "$hold(posedge b, edge [01, 10] a, 2)",
+                "$period(edge [01, 10, 0x, x1, 1x, x0, 0z, z1, 1z, z0] a, 3)",
+                "$width(edge [10, 01] a &&& en, 4)",
+            ]),
             READS,
             LINTS,
         ),
@@ -4482,7 +4894,10 @@ fn an_edge_control_specifier_in_a_timing_check_is_read_as_the_references_read_it
                 "  endspecify\n",
                 "endmodule\n",
             ),
-            Ours::Unread(2),
+            Ours::Holds(&[
+                "$setup(edge [0x, x1, 1z, z0] a, posedge b, 1)",
+                "$hold(posedge b, a, 2)",
+            ]),
             SYNTAX,
             LINTS,
         ),
@@ -4536,8 +4951,8 @@ fn an_edge_control_specifier_in_a_timing_check_is_read_as_the_references_read_it
             ),
             // A.7.5.3 of IEEE 1800 lists a bare `edge` beside the list;
             // IEEE 1364-2005 gives the event control the list alone.
-            Ours::UnreadInSystemVerilog(
-                2,
+            Ours::HoldsInSystemVerilog(
+                &["$setup(edge a, posedge b, 1)", "$hold(posedge b, a, 2)"],
                 "`edge` in a timing check takes its edge descriptors in brackets, as `edge [01, 10]`"
                     .to_owned(),
             ),
@@ -4630,42 +5045,28 @@ fn an_edge_control_specifier_in_a_timing_check_is_read_as_the_references_read_it
         });
         let program = marked.replace('@', "");
         for language in [Language::SystemVerilog, Language::Verilog2005] {
-            let result = ours(&program, language);
+            let result = timing_checks(&program, language);
             let split;
             let mine = match mine {
-                Ours::UnreadInSystemVerilog(count, rule) => {
+                Ours::HoldsInSystemVerilog(checks, rule) => {
                     split = if language == Language::Verilog2005 {
                         Ours::Refuses(rule.clone())
                     } else {
-                        Ours::Unread(*count)
+                        Ours::Holds(checks)
                     };
                     &split
                 }
                 other => other,
             };
             match mine {
-                Ours::Unread(count) => match result {
-                    Err(error) => {
-                        let reported = error.lines().count();
-                        let complete = reported == *count
-                            && error.matches("is not elaborated yet").count() == *count
-                            && error
-                                .matches(&format!("a system timing check{SECTION}"))
-                                .count()
-                                == *count;
-                        if !complete {
-                            failures.push(format!(
-                                "edge control case {index} read as {language:?}: iapyx reports \
-                                 otherwise than {count} unread timing checks: {error}"
-                            ));
-                        }
-                    }
-                    Ok(lines) => failures.push(format!(
-                        "edge control case {index} read as {language:?}: iapyx read the program \
-                         whole: {lines:?}"
+                Ours::Holds(checks) => match result {
+                    Ok(held) if held == *checks => {}
+                    other => failures.push(format!(
+                        "edge control case {index} read as {language:?}: iapyx holds otherwise \
+                         than {checks:?}: {other:?}"
                     )),
                 },
-                Ours::UnreadInSystemVerilog(..) => unreachable!("split above"),
+                Ours::HoldsInSystemVerilog(..) => unreachable!("split above"),
                 Ours::Refuses(rule) => match (&result, at) {
                     (Err(error), Some((line, column)))
                         if error.lines().count() == 1

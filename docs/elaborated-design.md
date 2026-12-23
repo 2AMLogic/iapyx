@@ -21,13 +21,14 @@ syntax, so running one never looks at the text it came from.
 | Table | What it holds | Key fields |
 |---|---|---|
 | definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order, a port with the object it binds when the header names it apart from the port or binds the port to a select of it, and with the objects of the concatenation it binds; where it was written |
-| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, the module paths its specify blocks declare, its port connections, the part of its object, or the concatenation of its objects, each port binds where the header gives one, its parameter overrides, its time scale, where it was written |
+| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, the module paths and the system timing checks its specify blocks declare, its port connections, the part of its object, or the concatenation of its objects, each port binds where the header gives one, its parameter overrides, its time scale, where it was written |
 | scopes | An instance's own scope, a generate scope, a named statement block, a block without a name that declares, or the scope of the variables a `for` header declares | name, empty for a loop's scope; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
 | objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge, delay and vector kind; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
 | processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance and scope it runs in |
 | subroutines | A task or a function (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) | name; the scope declaring it and the instance; the scope of its own, holding its arguments with their directions and the default value of an input, the variable a function returns its result through and the variables of its body; whether it is a task or a function and whether the function is `void`; whether it is `automatic`; the statement of its body, or nothing when no call the design lowers reaches it |
 | module paths | A path a specify block declares between ports of its instance (IEEE 1364-2005 clause 14; IEEE 1800 clause 30) | the instance and its scope; the condition, `if (expression)` or `ifnone`, or none; the edge of the source an edge-sensitive path names; the sources and the destinations, each a reference to a port of the instance or a select of one whose index or bounds are constants; the polarity operator; whether the connection is parallel, `=>`, or full, `*>`; the data source of an edge-sensitive path with its polarity; the delays as they are written, one, two, three, six or twelve; where it was written |
+| timing checks | A system timing check a specify block holds (IEEE 1364-2005 clause 15; IEEE 1800 clause 31) | the instance and its scope; which of the twelve checks it is; the reference event and, but for `$period` and `$width`, the data event, each with its edge or its list of transitions, a reference to a port of the instance or a select of one whose index or bounds are constants, and its condition; the limits or the edge offsets as they are written, and the threshold of `$width`; the variable that is its notifier; the timestamp and the timecheck condition and the delayed reference and data signals of `$setuphold` and `$recrem`; the event-based and the remain-active flag of `$timeskew` and `$fullskew`; where it was written |
 | expressions and statements | Trees of indices | see below |
 
 The names in a scope resolve to an object of the instance whatever the
@@ -695,13 +696,13 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   A specparam a specify block declares is one of the instance too, with
   those of the body, and a specify block that declares nothing else is read
   whole (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5). In a specify block, a
-  system timing check and a pulse style declaration are reported
-  where each stands, and a `PATHPULSE$` specparam, whose pulse limits
-  nothing reads, with them. A specify block inside a generate block, in an
-  interface and in a program is an error of the design at its keyword,
-  reported once with its definition, as a specparam is in each (IEEE
-  1364-2005 A.1.4; IEEE 1800 A.1.4, A.1.6 and A.1.7); one written directly
-  in a generate region belongs to the module, as a specparam of one does.
+  pulse style declaration is reported where it stands, and a
+  `PATHPULSE$` specparam, whose pulse limits nothing reads, with it. A
+  specify block inside a generate block, in an interface and in a
+  program is an error of the design at its keyword, reported once with
+  its definition, as a specparam is in each (IEEE 1364-2005 A.1.4; IEEE
+  1800 A.1.4, A.1.6 and A.1.7); one written directly in a generate
+  region belongs to the module, as a specparam of one does.
 - **Module paths.** A path declaration of a specify block is a module
   path of each instance of its module (IEEE 1364-2005 clause 14; IEEE 1800
   §30.4, §30.5), which `Design::paths_of` lists in the order they are
@@ -740,6 +741,29 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `-gspecify` and Verilator 5.054 ignores a specify block, and
   [where the references disagree](elaboration-coverage.md#where-the-references-disagree)
   records what Icarus Verilog reads otherwise.
+- **Timing checks.** A system timing check of a specify block is one of
+  each instance of its module (IEEE 1364-2005 clause 15; IEEE 1800
+  clause 31), which `Design::timing_checks_of` lists in the order they are
+  written and `Design::timing_check_text` writes back. The design holds
+  what the check says and runs nothing: when it is violated, how its
+  notifier toggles, the data event `$period` and `$width` derive and what a
+  negative limit delays are the kernel's. A check takes the arguments
+  A.7.5.1 gives it: one it needs is neither missing nor null, none comes
+  after its last, and `$width` takes a notifier only after a threshold
+  (§31.4.4). An event is a transition of an input, an output or an inout
+  port of the module, or of a constant select of one, a scalar or a vector
+  (A.7.5.3, A.7.3, §31.8), and its condition is an expression of the
+  instance, lowered as any other. The reference event of `$width` and of
+  `$period` names an edge (§31.4.4, §31.4.5), and that of `$nochange` is a
+  `posedge` or a `negedge` (§31.4.6). A limit, an offset, a threshold and a
+  flag are constant expressions that may read specparams (§31.2), each
+  possibly a `min:typ:max`, checked at each corner as a path delay is and
+  kept as it is written; a limit and a threshold are not negative, but for
+  the limits of `$setuphold` and `$recrem` (§31.9). The notifier is a
+  variable, named alone (§31.6), and a delayed signal a net or a variable
+  or one bit of it (A.7.5.2). Anything else is an error at the argument,
+  under the code `timing_check`, and a check that is reported is held by no
+  instance.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over
@@ -1112,5 +1136,5 @@ capsaicin in [sources.md](sources.md), which names the commit read.
 - `iapyx/tests/design_boundary.rs` fails if the `design` module imports
   the syntax tree, which is what keeps the kernel from re-parsing.
 - `cargo run -p iapyx --example elaborate -- --tree FILE...` prints a
-  design from files, for reading one by hand, the module paths of each
-  instance among its lines.
+  design from files, for reading one by hand, the module paths and the
+  timing checks of each instance among its lines.

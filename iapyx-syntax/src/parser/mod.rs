@@ -2750,7 +2750,10 @@ impl<'s> Parser<'s> {
                     self.complete(condition);
                 }
             } else {
-                self.expr();
+                // A.7.5.2 gives a condition, an offset and the remain-active
+                // flag a `min:typ:max`, and a limit an expression alone. The
+                // references read the three values in a limit too.
+                self.mintypmax();
             }
             self.complete(arg);
             if !self.eat(COMMA) {
