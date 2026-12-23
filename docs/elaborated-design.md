@@ -13,7 +13,7 @@ where it reads a construct, and what it shares with
 
 A [`Design`](../iapyx/src/design/mod.rs) owns everything it holds, in
 tables an index points into. The indices are plain `u32` newtypes
-(`InstanceId`, `ObjectId`, `ExprId`, `StmtId`, `ProcessId`), cheap to copy
+(`InstanceId`, `ObjectId`, `ExprId`, `StmtId`, `ProcessId`, `PathId`), cheap to copy
 and free of lifetimes, and every part of the design says where it was
 written. The kernel reads the tables and nothing else: a design holds no
 syntax, so running one never looks at the text it came from.
@@ -21,17 +21,20 @@ syntax, so running one never looks at the text it came from.
 | Table | What it holds | Key fields |
 |---|---|---|
 | definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order, a port with the object it binds when the header names it apart from the port or binds the port to a select of it, and with the objects of the concatenation it binds; where it was written |
-| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, its port connections, the part of its object, or the concatenation of its objects, each port binds where the header gives one, its parameter overrides, its time scale, where it was written |
+| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, the module paths and the system timing checks its specify blocks declare, its port connections, the part of its object, or the concatenation of its objects, each port binds where the header gives one, its parameter overrides, its time scale, where it was written |
 | scopes | An instance's own scope, a generate scope, a named statement block, a block without a name that declares, or the scope of the variables a `for` header declares | name, empty for a loop's scope; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
 | objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge, delay and vector kind; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
 | processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance and scope it runs in |
 | subroutines | A task or a function (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) | name; the scope declaring it and the instance; the scope of its own, holding its arguments with their directions and the default value of an input, the variable a function returns its result through and the variables of its body; whether it is a task or a function and whether the function is `void`; whether it is `automatic`; the statement of its body, or nothing when no call the design lowers reaches it |
+| module paths | A path a specify block declares between ports of its instance (IEEE 1364-2005 clause 14; IEEE 1800 clause 30) | the instance and its scope; the condition, `if (expression)` or `ifnone`, or none; the edge of the source an edge-sensitive path names; the sources and the destinations, each a reference to a port of the instance or a select of one whose index or bounds are constants; the polarity operator; whether the connection is parallel, `=>`, or full, `*>`; the data source of an edge-sensitive path with its polarity; the delays as they are written, one, two, three, six or twelve; where it was written |
+| timing checks | A system timing check a specify block holds (IEEE 1364-2005 clause 15; IEEE 1800 clause 31) | the instance and its scope; which of the twelve checks it is; the reference event and, but for `$period` and `$width`, the data event, each with its edge or its list of transitions, a reference to a port of the instance or a select of one whose index or bounds are constants, and its condition; the limits or the edge offsets as they are written, and the threshold of `$width`; the variable that is its notifier; the timestamp and the timecheck condition and the delayed reference and data signals of `$setuphold` and `$recrem`; the event-based and the remain-active flag of `$timeskew` and `$fullskew`; where it was written |
 | expressions and statements | Trees of indices | see below |
 
 The names in a scope resolve to an object of the instance whatever the
 order of declaration, because a body is read in two passes: the first
-declares, the second lowers. `Design::find` resolves paths such as
+declares, the second lowers. A hierarchical name resolves to an object of
+any instance, when all are lowered. `Design::find` resolves paths such as
 `top.g[1].u.q` through instance and generate scopes. Use `instance_path`,
 `scope_path` and `object_path` to render names.
 
@@ -70,7 +73,7 @@ A continuous assignment is one process per statement, holding each of its
 declaration assignment (`wire w = a;`, `reg r = 0;`) is a continuous
 assignment for a net (IEEE 1364-2005 §6.1). A variable declaration
 uses `Construct::VariableInit` so the kernel can apply its assignment
-before starting procedural blocks (see [scheduling §S4](specs/scheduling.md#s4-initial-values-before-any-process--standard)). A gate instantiation is one instance of the gate's built-in
+before starting procedural blocks (see [scheduling §S4](specs/scheduling.md#s4-initial-values-before-any-process--standard)). The value of a variable initializer, of the initializer of a `for` header's declaration and of a blocking or a nonblocking assignment shall be assignment-compatible with the type of the target (IEEE 1800 §6.22, §7.6): the type of the target is read from the lowered object, an element or a slice of an unpacked array, and the type of the value by the typing layer's evaluator in the scope of the assignment, which also reports a type error inside the value that lowering does not, such as a select of a `real` or an unpacked array as an operand of a concatenation. A scalar into an unpacked array, an unpacked array into a scalar and arrays of different lengths are errors at the value, and the statement or the initializer is held as it is written. A call the evaluator cannot read as a constant function has the type its function returns, and what the evaluator reports of the callee's own declarations stays with the callee. Braces whose value is assigned to an unpacked array are an unpacked array concatenation (IEEE 1800 §10.10), reported as not elaborated yet and not lowered as a concatenation of bits. A gate instantiation is one instance of the gate's built-in
 definition and one process per instance, with the gate's drive strength
 and delay on the process and its terminals, in order, on the instance.
 
@@ -206,20 +209,26 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   expression using the instance's parameter values even when an actual
   supplies the value. An unconnected net port gets a continuous assignment,
   and an unconnected variable port gets an initializer.
-  If `.*` finds no matching name, binding reports the missing name and
-  the unconnected input retains its default assignment.
+  If `.*` finds no matching name, binding reports the missing name, unless
+  the port is an input with a default: that port takes its default and
+  nothing is reported (IEEE 1800 §23.3.2.4). An implicit `.name` connection
+  reports the missing name, the default written or not.
   In a module whose header lists port names, an output variable declared
   in the body can have an initializer. Verilog-2005 requires a constant
   expression (IEEE 1364-2005 A.2.1.2), which can read an earlier
   module-body specparam. SystemVerilog also permits a signal
   reference such as `output reg y = a;`. An initializer on an input, an
   `inout` or an output net is an error at the initializer.
-- **Connections.** Connections bind by order or by name; `.name` stands
-  for `.name(name)` and `.name()` connects nothing; `.*` connects every
-  port left to the object of its name (IEEE 1800 clause 23). More
-  connections than ports, a port the module does not have, a port
-  connected twice, and something that cannot take a value connected to an
-  `output` or `inout` port are reported, as both references report them.
+- **Connections.** Connections bind by order or by name, and the two are
+  not mixed in one instantiation: the first connection written in the
+  other form than the first is an error (IEEE 1800 §23.3.2). `.name`
+  stands for `.name(name)` and `.name()` connects nothing; `.*` connects
+  every port left to the object of its name (IEEE 1800 clause 23). Mixed
+  forms, more connections than ports, a port the module does not have, a
+  port connected twice, and something that cannot take a value connected
+  to an `output` or `inout` port are reported, as both references report
+  them. Which port a connection reaches, and each of these refusals, are
+  read once for elaboration and for name resolution.
 - **Implicit nets.** A name nothing declares in a port expression or on
   the left of a continuous assignment is declared a scalar net of the
   `` `default_nettype `` in force there (IEEE 1364-2005 clause 3; IEEE
@@ -234,9 +243,19 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   constant function: an unsized decimal is 32 signed bits whatever its
   value (IEEE 1364-2005 §5.4.1, Table 5-22), and a time literal is a real
   in the unit of the scale of time of its module (IEEE 1800 §5.8). The
-  lowering pass reads an unsized decimal through the typing layer's reader
-  too, so a process expression and a net declaration assignment hold the
-  32 signed bits a parameter holds. A
+  lowering pass reads an integer literal, sized or unsized, through the
+  typing layer's reader too, `typing::literal::integral_number`, so a
+  process expression and a net declaration assignment hold what a
+  parameter holds and refuse what it refuses: a decimal number that mixes
+  a digit with `x` or `z` or that writes a second `x` or `z` digit, where
+  the grammar writes one, and a based number whose value has no digit
+  (IEEE 1364-2005 §2.5.1, Annex A.8.7). The reader says which rule refuses
+  a literal and whether digits were dropped, and each caller words that
+  itself: the lowering pass reports a size of zero and a literal wider
+  than 1048576 bits in its own words, holds a zero for a literal it
+  refuses, of no bits and of 1048576 bits for those two and of 32
+  otherwise, and warns of a literal with more digits than its size keeps,
+  which the constant evaluator does not. A
   string's escape
   sequences are read by one reader, `iapyx_syntax::string::unescape`,
   which the typing layer, expression elaboration, the plan's constant
@@ -493,7 +512,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   argument name. A named generate or procedural block can hide a function
   in an enclosing scope. Time literals use the module's effective time scale.
   A call to a function declared in a generate block is an error
-  (IEEE 1800 §13.4.3). A function executed by a constant expression,
+  (IEEE 1800 §13.4.3). A type query of one, `$bits(f())` in a range, is
+  not: it calls nothing and reads the type the function returns (§20.6.2),
+  wherever it stands in the expression, and the function is checked without
+  being run. A function executed by a constant expression,
   including through a nested call, is read. When a `defparam` changes the
   hierarchy, function uses come from the final hierarchy and from resolving
   the targets and values of the applied overrides.
@@ -512,22 +534,89 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   none, with the name of the function, in the scope of the subroutine, so
   inside the body the name is the variable and a call of it still names
   the function; a function declared `void` has none. The default value
-  of an input argument (IEEE 1800 §13.5.4) is lowered once per
+  of an input argument (IEEE 1800 §13.5.3) is lowered once per
   declaration, in the scope of the subroutine and as the body is, so it
   names an argument, a variable of the body and the objects of the
   instance as a statement of the body does; `Argument::default` holds it.
+  One rule decides a name in a default that an argument and the scope
+  that declares the subroutine both know, as `P` in `localparam P = 6;`
+  with `function automatic int f(input int P = 2, input int b = P)`: the
+  name is the argument when the argument is declared before the default,
+  and the name of the scope otherwise. A default is written in the
+  subroutine, and of a name referenced there §23.9 says that "if it is
+  declared locally, then the local item shall be used"; an argument
+  declared after the default is not declared yet where the default
+  stands (§6.5). §13.5.3 has the default "evaluated in the scope
+  containing the subroutine declaration each time a call using the
+  default is made", read here as placing the names the subroutine does
+  not declare where it is declared and not where it is called, as the
+  example of that clause shows. Lowering binds the default of `b` to
+  `top.f.P`, so the run-time call `f(7)` passes 7 for `b`. An evaluated constant
+  call reports a variable read at `P` in the default (§13.4.3, §11.2.1).
+  A default of `$bits(P)` reads only the formal's type and gives 32.
+  A call read only for its type, in a type query or an untaken arm, binds
+  no values, so a dimension an argument selects there decides nothing. A
+  call in a skipped operand, as in `0 && f(1)`, binds its arguments to
+  find which statements and arms of its body it would reach. Its defaults
+  are held to the rule of an evaluated call, one the call does not use
+  included, so `0 && f(7)` reports the read of `P` too. A call a function
+  body makes is checked as the same call written in the operand is. In a
+  constant initializer, iapyx accepts `$bits(f(7))` and `1 ? 9 : f(7)`,
+  which type the call alone. Both pinned references diagnose the variable
+  read at `P` in all three.
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records how the pinned references handle each call.
   A default on an `output`, an `inout` or a `ref` argument is not read. A
   variable or an event the body declares is an object of the scope of the
-  subroutine, `top.f.c` for a `c` declared in `f`; its block labels are
+  subroutine, `top.f.c` for a `c` declared in `f`. An initializer of a
+  variable the body declares, `int c = 0`, is the blocking assignment the
+  declaration stands for, lowered once per declaration in the scope of
+  the subroutine and as the body is, so it names an argument, a variable
+  of the body declared before it and the objects of the instance as a
+  statement of the body does. Initializer expressions are lowered after
+  all subroutine signatures in the scope are declared, so forward and
+  recursive calls can bind, and where the subroutine stands among the
+  items of the scope, so they name the implicit nets declared above it.
+  `Subroutine::initializers` holds each with its variable, in the order
+  of the declarations. An initializer on the one variable declaration of
+  a function's return variable, or of an implicitly typed input, output or
+  inout argument declared in the body, initializes that object. The separate
+  variable declaration supplies the argument's type in declaration order,
+  including bounds that name preceding local parameters. Conflicting ranges
+  and signing are errors, and an explicitly typed argument cannot be
+  redeclared. An initializer on a `ref` argument is not supported, and a
+  second variable declaration of a name is a duplicate. The initializer's
+  expression must be assignment-compatible with the variable's type
+  (IEEE 1800 §6.22, §7.6), and a type error inside it is reported. An
+  unpacked array concatenation as the value (§10.10) is not elaborated
+  yet.
+  A `static` subroutine applies them once, before the processes start
+  ([scheduling.md](specs/scheduling.md) §S4), and an `automatic` one at
+  each call, which is the kernel's. Read as Verilog-2005, the `=` is a
+  syntax error reported with the declaration, as Icarus Verilog refuses
+  it where Verilator reads it, and none is held. Its block labels are
   names of that scope, so a `disable` in the body finds them. The lifetime
   written in the declaration is held, and the lifetime of an `automatic`
   module is inherited. The body is lowered once a call the design lowers reaches
-  the subroutine, from a process or from another body, as a process is
+  the subroutine, from a process, a static initializer, or a reachable
+  subroutine's body or automatic initializer, as a process is
   lowered, in the scope of the subroutine: its statement, or a block
   without a name over its statements. A subroutine no call reaches keeps
-  its body out of the design (`Subroutine::body` is `None`) and reports
-  nothing of what it declares: a function only a constant expression
-  calls is read by the constant evaluator alone. A call in an expression
+  its body out of the design (`Subroutine::body` is `None`). Its static
+  initializer diagnostics are reported even then, because the initializers
+  run at startup, and so are those of the arguments, return variable,
+  local variables and parameters of a `static` subroutine that has an
+  initializer, and those of an initialized variable written `static`.
+  The other declaration diagnostics wait until
+  a call reaches the subroutine. A function only a constant expression calls
+  has its body read by the constant evaluator. The rules of a body that
+  need neither a type nor a scope are decided once for the two readers, in
+  `iapyx/src/body_rules.rs`, as `iapyx/src/connections.rs` decides the
+  rules of a connection list for name resolution and for elaboration: a
+  `break` and a `continue` outside a loop, a `return` the subroutine does
+  not return, a timing control in a function and the loop variables of a
+  `foreach`, each reported by the reader that meets the body, where the
+  statement stands and in the words of that reader. A call in an expression
   or as a statement names the subroutine it declares, and the nearest
   declaration supplies it; a task called without parentheses, `nop;`, is
   a call with no arguments. A named argument binds to the argument of its
@@ -547,14 +636,55 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   reads it. An actual of an output or an inout argument shall
   be an lvalue, of a `ref` argument a variable, for a task and for a
   function alike, where Icarus Verilog 13.0 refuses an output, an inout
-  or a `ref` argument of a function and Verilator 5.054 reads it. A task
-  and a function declared `void` cannot be called in an expression. A
-  `return` is held in the body it stands in, a function returning the
-  value written and a task and a `void` function none; outside a body, in
-  a fork-join block of one, or with a value the subroutine does not
-  return, it is an error at the keyword. Read as Verilog-2005, a function
-  cannot be called as a statement (A.6.3), as Icarus Verilog refuses it
-  where Verilator reads it, and `return` names a task nothing declares.
+  or a `ref` argument of a function and Verilator 5.054 reads it. The
+  call writes the actual of an output or an inout, so a parameter, a
+  localparam, a specparam, a genvar in its generate loop and the loop
+  variable of a `foreach` are refused there with the one error an
+  assignment to them gives, by themselves, in a select and in a
+  concatenation (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5). A name that an
+  index of the actual reads is not written. The regressions are
+  `tests/elaboration.rs::an_actual_that_cannot_be_written_is_refused_as_an_assignment_to_it_is`
+  and
+  `tests/elaboration_differential.rs::an_actual_that_cannot_be_written_is_refused_as_the_references_refuse_it`.
+  A task
+  and a function declared `void` cannot be called in an expression, and
+  neither can a system task (IEEE 1364-2005 clause 17; IEEE 1800 clauses
+  20 and 21) nor a system timing check (clause 31): each is reported once
+  at the call, wherever an expression is read, in Verilog-2005 and in
+  SystemVerilog. Called as a statement, with or without its parentheses, a
+  task of the design, a function declared `void` and a system task are
+  read, and so are they in the step of a `for` header, alone or in a list,
+  in SystemVerilog (IEEE 1800 §12.7.1 and A.6.8), which Verilator 5.054
+  runs and Icarus Verilog 13.0 refuses with a syntax error. A function
+  calls no task (§13.4), so in the body of a function a task of the design,
+  called as a statement or in that step, is one error at the call, in
+  Verilog-2005 and in SystemVerilog, but for a call in a
+  `fork ... join_none` block (§13.4.4); Verilator 5.054 refuses the one and
+  reads the other. A system function in an expression is read; a system
+  name the standard does not have may be a function of the user's and is
+  held. A system name in a port connection is a call and declares no
+  implicit net. Where a constant expression reads the call, the constant
+  evaluator reports it, and the call stays one error when a process reads
+  it too, as in the body of a function both call. Nor is an actual that
+  holds the call reported as a whole, for its share of an instance array,
+  for the index of a select or as what an output cannot write. The
+  regressions are
+  `tests/elaboration.rs::a_system_task_called_in_an_expression_is_reported_at_the_call`,
+  `tests/elaboration.rs::a_call_of_a_system_task_is_one_error_whoever_reads_it`,
+  `tests/elaboration.rs::a_task_in_the_step_of_a_for_header_is_refused_in_a_function`
+  and
+  `tests/elaboration.rs::a_task_called_as_a_statement_is_refused_in_a_function`.
+  Icarus Verilog 13.0 refuses the call in a continuous assignment and
+  reads it in a procedural statement without a diagnostic, and Verilator
+  5.054 refuses it with a syntax error, as
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records. A `return` is held in the body it stands in, a function
+  returning the value written and a task and a `void` function none;
+  outside a body, in a fork-join block of one, or with a value the
+  subroutine does not return, it is an error at the keyword. Read as
+  Verilog-2005, a function cannot be called as a statement (A.6.3), as
+  Icarus Verilog refuses it where Verilator reads it, and `return` names a
+  task nothing declares.
   Whether a call copies its actuals back and what a `static` subroutine
   keeps between calls is the kernel's. The regressions are
   `tests/elaboration.rs::a_task_and_a_function_are_held_in_the_design_and_their_calls_name_them`
@@ -563,7 +693,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   a default value of an argument is checked by
   `tests/elaboration.rs::a_default_value_of_an_argument_is_read_in_the_scope_of_the_subroutine_and_used_by_a_call_that_omits_it`
   and
-  `tests/elaboration_differential.rs::default_argument_values_run_as_the_references_run_them`.
+  `tests/elaboration_differential.rs::default_argument_values_run_as_the_references_run_them`;
+  an initializer of a variable a subroutine declares is checked by
+  `tests/elaboration.rs::an_initializer_of_a_variable_a_subroutine_declares_is_lowered_in_its_scope_and_held_with_it`
+  and
+  `tests/elaboration_differential.rs::subroutine_variable_initializers_run_as_the_references_run_them`.
   Constant calls require input ports. In `input integer a, b`, both
   formals are integers. In `input integer a, input b`, `b` is one bit.
   A timing control, parallel block, nonblocking assignment, hierarchical
@@ -606,6 +740,33 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   Verilator 5.054 reads an upward one, and reads a call through a
   hierarchy, where Verilator 5.054 refuses it
   ([where the references disagree](elaboration-coverage.md#where-the-references-disagree)).
+- **Hierarchical names.** A hierarchical name in an expression, `u.x`,
+  `g[1].q`, `b.v`, refers to the object its path leads to (IEEE 1364-2005
+  §12.5 to §12.7; IEEE 1800 §23.6 to §23.9), which another instance can
+  declare. The path can name what is lowered after it, a later instance or
+  an implicit net of one, so lowering holds each name, and resolves them
+  all when every scope has declared what it holds. The first name decides
+  what the name is (§23.7): an object of the scopes around it makes the
+  rest a member of the object, which is an error on a vector and is not
+  read on a structure; any other name starts a path. The first name is
+  searched in the scopes around it up to its module, where the nearest
+  scope of the name is the one the path goes through; then as the name of
+  that module; then in the scopes around each enclosing instance and as
+  the name of its module, outward, where a scope that does not hold the
+  rest of the path does not end the search (§23.8); and last among the
+  top-level modules, where `$root` starts. The index of an instance array
+  or of a loop generate construct is one constant expression of the scope
+  the name is written in. A generate block written without a name, and an
+  object of an automatic task or function, have no hierarchical name
+  (§23.6, §27.6, §6.21). A path that leads to an instance, a block or a
+  task is no value. A bound of a part-select, the width of an indexed one
+  and a replication count are constant expressions and take no hierarchical
+  name, but for the operand of a type query, `$bits(u.x)`. The checks that
+  need the object are made when it is known: whether it can be written,
+  whether its type takes the value and gives one an edge can be detected
+  on. A name that is not found is an error once for the module it is
+  missing from, whatever the instances. `Design::expr_text` writes the
+  path as it was written, with each index by its value.
 - **Specparams.** A module-body specparam is declared in each instance and
   evaluated in the instance's scope. It takes its declared range or the
   type of its initializer. A module-body specparam must precede every
@@ -640,14 +801,131 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   is nested inside a module or interface.
   A specparam a specify block declares is one of the instance too, with
   those of the body, and a specify block that declares nothing else is read
-  whole (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5). In a specify block, a
-  path, a system timing check and a pulse style declaration are reported
-  where each stands, and a `PATHPULSE$` specparam, whose pulse limits
-  nothing reads, with them. A specify block inside a generate block, in an
-  interface and in a program is an error of the design at its keyword,
-  reported once with its definition, as a specparam is in each (IEEE
-  1364-2005 A.1.4; IEEE 1800 A.1.4, A.1.6 and A.1.7); one written directly
-  in a generate region belongs to the module, as a specparam of one does.
+  whole (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5). A `PATHPULSE$`
+  specparam is no constant of the module and declares no name in its scope:
+  its limits belong to the module paths, as *Pulse control* below gives. A
+  specify block inside a generate block, in an interface and in a
+  program is an error of the design at its keyword, reported once with
+  its definition, as a specparam is in each (IEEE 1364-2005 A.1.4; IEEE
+  1800 A.1.4, A.1.6 and A.1.7); one written directly in a generate
+  region belongs to the module, as a specparam of one does.
+- **Module paths.** A path declaration of a specify block is a module
+  path of each instance of its module (IEEE 1364-2005 clause 14; IEEE 1800
+  §30.4, §30.5), which `Design::paths_of` lists in the order they are
+  written and `Design::path_text` writes back. The design holds what the
+  declaration says and runs nothing: which delay a transition takes, the
+  delays to and from `x`, a negative delay read as zero and the pulses a
+  path filters are the kernel's. The source of a path is a net of an input
+  or an inout port and its destination a net or a variable of an output or
+  an inout port (§30.4.1), each a scalar or a vector (§30.4); anything
+  else is an error at the name. A terminal may select a bit or a part of
+  its port (A.7.3): the index and the bounds are constant expressions the
+  instance reads, with its parameters and its specparams, so two instances
+  of one module can hold different selects, and the design holds the
+  values. A part select runs as the range of the declaration does, an
+  indexed one has a positive width and a scalar takes no select (§11.5.1).
+  A select outside the range of the port is an error too: it names no net
+  connected to a port, where the same select in an expression reads `x`.
+  A parallel connection `=>` joins one source and one destination of the
+  same number of bits, and a full connection `*>` joins lists of any
+  (§30.4.5, §30.4.6). An edge-sensitive path gives its destination a data
+  source in parentheses, `(posedge clk => (q +: d))`, with or without the
+  edge, which is `posedge`, `negedge` or, read as IEEE 1800, `edge`
+  (§30.4.3, A.7.4); the data source and the condition of a
+  state-dependent path are expressions of the instance, lowered as any
+  other, and the operators Table 30-1 lists for a condition are not
+  checked. `ifnone` stands before a simple path, and an `ifnone` path and
+  an unconditional simple path that connect the same bit of a source to
+  the same bit of a destination are an error at the later of the two
+  (§30.4.4.4). The delays are one, two, three, six or twelve constant
+  expressions (§30.5.1), each possibly a `min:typ:max`, in parentheses or
+  not (A.7.4 `path_delay_value`); the typing layer's evaluator checks the
+  complete delay at each corner. A delay that reads a net, a variable or a
+  nonconstant system function is an error. The design keeps each valid
+  expression as it is written. A declaration that is reported gives no
+  instance a path. Icarus Verilog 13.0 elaborates paths under
+  `-gspecify` and Verilator 5.054 ignores a specify block, and
+  [where the references disagree](elaboration-coverage.md#where-the-references-disagree)
+  records what Icarus Verilog reads otherwise.
+- **Pulse control.** A `PATHPULSE$` specparam gives the reject and the
+  error limit of the module paths of its module, and a pulse style or a
+  showcancelled declaration says how the outputs it names show a pulse (IEEE
+  1364-2005 §14.6; IEEE 1800 §30.7). `ModulePath::pulse_limits` holds the
+  limits a path takes, `None` when no specparam gives it any and each is the
+  delay, and `Design::pulse_styles_of` lists the declarations of an instance
+  in the order they are written; `Design::pulse_limits_text` and
+  `Design::pulse_style_text` write them back. The design holds what they say
+  and filters nothing: which pulse is rejected, which is an `x` and from
+  when is the kernel's.
+  `PATHPULSE$a$y` names the path declarations whose first input terminal is
+  `a` and whose first output terminal is `y`, and gives its limits to all
+  their paths; `PATHPULSE$` alone gives its limits to every path no other
+  specparam names (§30.7.1). Both may stand in the body of the module or in a
+  specify block, before the paths or after them, so the limits are given
+  once the items of the module are read. The limits are written `(2, 9)`,
+  or as one value, `(3)` or `3`, which is both. A specparam that names other
+  terminals than the first of a declaration is ignored, as the standard has
+  it, and elaboration warns of it; a terminal of a path with a select is none
+  a specparam can name. The two names are an input and an output end of a
+  path by the rules above, whether or not a path connects them. As the name
+  of a port may hold a `$`, `PATHPULSE$a$b$c` is read at each `$` that leaves
+  such an end on both sides, and is an error when two of the readings name
+  paths. A `PATHPULSE$` name is declared once in its module, among the
+  objects, instances, blocks, tasks, functions and genvars whose namespace it
+  shares (§3.13): the later of two declarations is the error, and a limit
+  declared first keeps its paths. A limit is a constant expression, possibly a
+  `min:typ:max` (A.2.4), and the error limit is at least as large as the
+  reject limit at each corner (§30.7). A parameter, a localparam or a
+  specparam a limit names is read at the corner too, from its default or from
+  the override that gives it its value. The standard has
+  no rule for a negative limit, which is held as it is written, as is one
+  with an `x` or a `z`.
+  The outputs of a pulse style or a showcancelled declaration are those a
+  path can have, with their selects, and the declaration comes before every
+  path declaration that names one of their bits as an output (§30.7.4.1,
+  §30.7.4.2). The standard does not say what two declarations that
+  contradict each other for one output mean, and the instance holds both.
+  Anything else is an error, and a declaration that is reported gives nothing
+  to an instance: a name declared twice under the code `duplicate`, a terminal
+  or an output nothing declares under `undeclared`, and what breaks a rule
+  of clause 30 under `path`. The range of a specparam declaration
+  that gives pulse limits is reported as not elaborated yet. Neither
+  reference applies a limit or a style, so
+  [the standard decides](elaboration-coverage.md#where-the-references-disagree)
+  what is an error.
+- **Timing checks.** A system timing check of a specify block is one of
+  each instance of its module (IEEE 1364-2005 clause 15; IEEE 1800
+  clause 31), which `Design::timing_checks_of` lists in the order they are
+  written and `Design::timing_check_text` writes back. The design holds
+  what the check says and runs nothing: when it is violated, how its
+  notifier toggles, the data event `$period` and `$width` derive and what a
+  negative limit delays are the kernel's. A check takes the arguments
+  A.7.5.1 gives it: one it needs is neither missing nor null, none comes
+  after its last, and `$width` takes a notifier only after a threshold
+  (§31.4.4). An event is a transition of an input, an output or an inout
+  port of the module, or of a constant select of one, a scalar or a vector
+  (A.7.5.3, A.7.3, §31.8), and its condition is an expression of the
+  instance, lowered as any other. That condition and those `$setuphold` and
+  `$recrem` take are tested, so none calls a system task, which returns no
+  value and is reported where it is called, as anywhere an expression is
+  read, or computes with a named event, which has none. SystemVerilog
+  compares two events and tests one for true or false (IEEE 1800-2017
+  §15.5.5.3), so `a == b` and `a` are conditions there and `$clog2(a)` is
+  not. The reference event of `$width` and of
+  `$period` names an edge (§31.4.4, §31.4.5), and that of `$nochange` is a
+  `posedge` or a `negedge` (§31.4.6). A limit, an offset, a threshold and a
+  flag are constant expressions that may read specparams (§31.2), each
+  possibly a `min:typ:max`, checked at each corner as a path delay is and
+  kept as it is written; a limit and a threshold are not negative, but for
+  the limits of `$setuphold` and `$recrem` (§31.9), and one with an `x` or a
+  `z` is not taken for a negative number. The notifier is a
+  variable, named alone (§31.6), and a delayed signal a net or a variable
+  or one bit of it (A.7.5.2). The select of an event or of a delayed signal
+  is read at the typical corner alone and held as the constant it gives:
+  `v[(0:1:2)]` is held as `v[1]`, and the design keeps no other corner of
+  it, where a limit keeps its three. Anything else is an error at the argument,
+  under the code `timing_check`, and a check that is reported is held by no
+  instance, one the parser reports among them.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over
@@ -862,7 +1140,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `genvar_initialization`, `genvar_iteration`): a second assignment is a
   syntax error at its comma, which both references make too. A case
   generate construct takes `case` alone, and `casez` or `casex` there is a
-  syntax error at the keyword, which both references make too. In a generate
+  syntax error at the keyword, which both references make too. A generate
+  region is an item of a body: one inside another region or inside a
+  generate block is a syntax error at its `generate` (A.1.4, A.4.2), and its
+  items are read where it stands. The references part on some of these
+  shapes, and a checker may nest regions (A.1.8). In a generate
   case, a real selector or item makes every numeric comparison real. Item
   values are evaluated in source order until the first match. An integral
   operand converts by its own signedness with each X or Z bit read as zero,
@@ -1020,4 +1302,5 @@ capsaicin in [sources.md](sources.md), which names the commit read.
 - `iapyx/tests/design_boundary.rs` fails if the `design` module imports
   the syntax tree, which is what keeps the kernel from re-parsing.
 - `cargo run -p iapyx --example elaborate -- --tree FILE...` prints a
-  design from files, for reading one by hand.
+  design from files, for reading one by hand, the module paths and the
+  timing checks of each instance among its lines.

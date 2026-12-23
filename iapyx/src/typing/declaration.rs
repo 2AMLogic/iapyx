@@ -2,7 +2,9 @@
 //! parameter, a variable, a port, a typedef or a cast writes (IEEE 1364-2005
 //! §3.11, §3.12; IEEE 1800-2017 §6.18, §6.24, §7.2, §7.3, §6.19, §A.2.2.1).
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
@@ -21,9 +23,16 @@ use crate::typing::evaluator::{
 use crate::typing::expr::{index_number, Index};
 use crate::typing::literal::{self, MAX_WIDTH};
 use crate::typing::operators::operator_name;
-use crate::typing::scope::{Binding, MapScope, Resolver};
+use crate::typing::scope::{identifier_key, Binding, FunctionReturnTypes, MapScope, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
+
+/// The operators that compare two type references (IEEE 1800-2017 §6.23), as
+/// a report names them.
+const TYPE_COMPARISONS: &str = "`==`, `!=`, `===` or `!==`";
+
+/// The report of a type reference that stands where a value is read.
+pub(super) const TYPE_AS_VALUE: &str = "`type ( expression )` is a type, not a value: it is compared with another `type ( expression )` by `==`, `!=`, `===` or `!==`, or in a `case`";
 
 /// The parts of a type as a declaration writes them, before the names.
 #[derive(Default)]
@@ -136,7 +145,7 @@ fn enum_name_number(bound: &SyntaxNode) -> Result<i128, (TextRange, String)> {
         );
         return Err((at, message));
     };
-    let literal = literal::integral_number(&number).map_err(|message| (at, message))?;
+    let literal = literal::integral_number(&number).map_err(|error| (at, error.message()))?;
     match index_number(&literal.value, literal.sign) {
         Ok(Some(number)) if number >= 0 => Ok(number),
         Ok(Some(_)) | Err(i128::MIN) => Err((
@@ -175,12 +184,29 @@ fn name_of(node: &SyntaxNode) -> Option<String> {
     node.child_text(SyntaxKind::NAME).map(str::to_owned)
 }
 
+/// The type a parameter declaration writes before its names (IEEE
+/// 1364-2005 §3.11): a signing alone, as `parameter signed P` writes, or
+/// the type it writes, and `None` for the one it does not write.
+fn parameter_type(
+    evaluator: &mut Evaluator<'_>,
+    node: &SyntaxNode,
+) -> (Option<Sign>, Option<DataType>) {
+    let signing = evaluator.signing_only(node);
+    let written = if signing.is_some() {
+        None
+    } else {
+        evaluator.type_in(node)
+    };
+    (signing, written)
+}
+
 impl Evaluator<'_> {
     /// The type that `node` writes before its names: the elements of the
     /// node, up to the first one that is not part of a type, read as a
     /// `data_type` (§A.2.2.1). `None` when the declaration writes no type,
     /// as `parameter P = 1` and `input a` do; the caller decides what that
-    /// means. The keyword that opens the declaration is skipped.
+    /// means. The keyword that opens the declaration is skipped, and so is
+    /// an attribute instance before it.
     pub(crate) fn type_in(&mut self, node: &SyntaxNode) -> Option<DataType> {
         if let Some(reference) = ast::VarDecl::cast(node.clone())
             .filter(|decl| !decl.is_var())
@@ -207,21 +233,17 @@ impl Evaluator<'_> {
     /// The base type started by this formal and whether it leaves the data
     /// type implicit. A bare continuation inherits both from its predecessor.
     pub(super) fn port_base_type(&mut self, port: &ast::TfPort) -> Option<(DataType, bool)> {
+        if port.inherits_type() {
+            return None;
+        }
         let node = port.syntax();
-        let (parts, _) = self.scan_type(
-            node.children_with_tokens()
-                .filter(|e| e.kind() != SyntaxKind::ATTRIBUTE),
-            SyntaxKind::APOSTROPHE,
-        );
+        let (parts, _) = self.scan_type(node.children_with_tokens(), SyntaxKind::APOSTROPHE);
         let kind_written = node.children_with_tokens().any(|element| {
             matches!(element.kind(), SyntaxKind::KW_var | SyntaxKind::NET_TYPE)
                 || element.kind().is_net_type()
         });
         let implicit = !kind_written && parts.implicit_base();
         let ty = if parts.is_empty() {
-            if port.direction().is_none() && !kind_written {
-                return None;
-            }
             DataType::logic()
         } else {
             self.type_of_parts(parts, node.text_range())
@@ -240,7 +262,7 @@ impl Evaluator<'_> {
         let mut parts = TypeParts::default();
         let mut started = false;
         for element in elements {
-            if element.is_trivia() {
+            if element.is_trivia() || element.kind() == SyntaxKind::ATTRIBUTE {
                 continue;
             }
             if element.kind() == end {
@@ -536,12 +558,13 @@ impl Evaluator<'_> {
     }
 
     /// The comparison of two type references, `type(a) == type(b)` and
-    /// `type(a) != type(b)` (IEEE 1800-2017 §6.23), at the binary operator
-    /// `kind` over the operands `lhs` and `rhs` of `node`: one `bit`, `1`
-    /// when the two types match as a type key of an assignment pattern
-    /// matches a slot (§6.22.1) and `0` otherwise, the other way round for
-    /// `!=`. Each operand gives the type of its expression; no value is
-    /// read. `None` when neither operand is a type reference, through its
+    /// `type(a) != type(b)`, or `===` and `!==`, which compare them alike
+    /// (IEEE 1800-2017 §6.23), at the binary operator `kind` over the
+    /// operands `lhs` and `rhs` of `node`: one `bit`, `1` when the two types
+    /// match as a type key of an assignment pattern matches a slot
+    /// (§6.22.1) and `0` otherwise, the other way round for `!=` and `!==`.
+    /// Each operand gives the type of its expression; no value is read.
+    /// `None` when neither operand is a type reference, through its
     /// grouping parentheses. A type reference beside another operator is an
     /// error at the type references, and one beside an operand that is not
     /// a type reference an error at that operand.
@@ -564,8 +587,14 @@ impl Evaluator<'_> {
         if first.is_none() && second.is_none() {
             return None;
         }
-        // A type reference is an operand of `==` and `!=` alone.
-        if !matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE) {
+        // A type reference is an operand of the equality and the case
+        // equality operators alone (footnote 40 of A.8.4).
+        let equal = match kind {
+            SyntaxKind::EQ2 | SyntaxKind::EQ3 => Some(true),
+            SyntaxKind::NE | SyntaxKind::NE3 => Some(false),
+            _ => None,
+        };
+        let Some(equal) = equal else {
             let range = first
                 .iter()
                 .chain(second.iter())
@@ -575,11 +604,11 @@ impl Evaluator<'_> {
             return Some(self.error(
                 range,
                 format!(
-                    "a type reference is compared with another by `==` or `!=`, not with `{}`",
+                    "a type reference is compared with another by {TYPE_COMPARISONS}, not with `{}`",
                     operator_name(kind)
                 ),
             ));
-        }
+        };
         // There the other operand is a type reference too.
         let (first, second) = match (first, second) {
             (Some(first), Some(second)) => (first, second),
@@ -592,26 +621,101 @@ impl Evaluator<'_> {
                 return Some(self.error(
                     range,
                     format!(
-                        "`{}` is not a type reference: `type ( expression )` is compared with another by `==` or `!=`",
+                        "`{}` is not a type reference: `type ( expression )` is compared with another by {TYPE_COMPARISONS}",
                         node.text_at(range)
                     ),
                 ));
             }
         };
-        let mut resolve = |(reference, depth): (SyntaxNode, u32)| {
-            let previous = self.spendings.depth.replace(depth);
-            let ty = self.type_reference(&reference);
-            self.spendings.depth.set(previous);
-            ty
-        };
-        let first = resolve(first);
-        let second = resolve(second);
+        let first = self.compared_type(&first);
+        let second = self.compared_type(&second);
         if first == DataType::Error || second == DataType::Error {
             return Some(Self::poison());
         }
         let same = first.matches_type(&second);
-        let bit = want.then(|| Bit::from_bool(if kind == SyntaxKind::EQ2 { same } else { !same }));
-        Some(flag(bit, true))
+        Some(flag(want.then(|| Bit::from_bool(same == equal)), true))
+    }
+
+    /// The type a type reference [`type_reference_in`] found names, read at
+    /// the depth its grouping parentheses put it at.
+    fn compared_type(&mut self, (reference, depth): &(SyntaxNode, u32)) -> DataType {
+        let previous = self.spendings.depth.replace(*depth);
+        let ty = self.type_reference(reference);
+        self.spendings.depth.set(previous);
+        ty
+    }
+
+    /// The item a `case` over type references selects (IEEE 1800-2017
+    /// §6.23), where `expressions` are the selector and then every item: the
+    /// index of the first item whose type matches the selector's (§6.22.1),
+    /// or none. A type has no bit, so `casez` and `casex` select as `case`
+    /// does. The types after the match are read when `every_item` is set,
+    /// as a constant function reads its items.
+    ///
+    /// `None` when no expression is a type reference: the `case` compares
+    /// values. One beside an expression that is not a type reference is an
+    /// error whichever item would match, at the first item that is unlike
+    /// the selector. `Err` after a report.
+    pub(crate) fn case_of_types(
+        &mut self,
+        expressions: &[&SyntaxNode],
+        every_item: bool,
+    ) -> Option<Result<Option<usize>, ()>> {
+        let depth = self.spendings.depth.get()..self.options.max_depth;
+        let found: Vec<_> = expressions
+            .iter()
+            .map(|node| type_reference_in(&SyntaxElement::Node((*node).clone()), depth.clone()))
+            .collect();
+        if !found.iter().any(|found| matches!(found, Ok(Some(_)))) {
+            return None;
+        }
+        let over_types = matches!(found.first(), Some(Ok(Some(_))));
+        let mut references = Vec::new();
+        for (node, found) in expressions.iter().zip(found) {
+            match found {
+                Ok(Some(reference)) if over_types => references.push(reference),
+                Ok(Some((reference, _))) => {
+                    self.error(reference.text_range(), TYPE_AS_VALUE);
+                    return Some(Err(()));
+                }
+                Ok(None) if over_types => {
+                    self.error(
+                        node.text_range(),
+                        format!(
+                            "`{}` is not a type reference: every item of a `case` over a `type ( expression )` is one",
+                            node.text()
+                        ),
+                    );
+                    return Some(Err(()));
+                }
+                Ok(None) => {}
+                Err(range) => {
+                    self.depth_error(range);
+                    return Some(Err(()));
+                }
+            }
+        }
+        let (selector, items) = references
+            .split_first()
+            .expect("the selector is a type reference");
+        let selector = self.compared_type(selector);
+        if selector == DataType::Error {
+            return Some(Err(()));
+        }
+        let mut selected = None;
+        for (index, item) in items.iter().enumerate() {
+            if selected.is_some() && !every_item {
+                break;
+            }
+            let item = self.compared_type(item);
+            if item == DataType::Error {
+                return Some(Err(()));
+            }
+            if selected.is_none() && selector.matches_type(&item) {
+                selected = Some(index);
+            }
+        }
+        Some(Ok(selected))
     }
 
     fn type_token(&mut self, token: &iapyx_syntax::SyntaxToken, parts: &mut TypeParts) -> TypeStep {
@@ -1205,34 +1309,64 @@ impl Evaluator<'_> {
     /// What one assignment of a parameter declaration declares: the name,
     /// and the parameter's type and value (IEEE 1364-2005 §3.11). A parameter
     /// with neither a written type nor dimensions has the type of its value;
-    /// a type parameter binds a type. `None` when the value is not a constant.
+    /// a type parameter binds a type, and takes no unpacked dimensions (IEEE
+    /// 1800-2017 §A.2.4). `None` when the value is not a constant.
     pub fn parameter(
         &mut self,
         assign: &ast::ParamAssign,
         written: Option<&DataType>,
         signing: Option<Sign>,
+        is_type: bool,
     ) -> Option<(String, Binding)> {
         let node = assign.syntax();
         let name = name_of(node)?;
+        let mut dimensions = node.child_nodes(SyntaxKind::UNPACKED_DIMENSION).peekable();
+        // A type parameter is a `type_assignment`, a name and an optional
+        // data type (IEEE 1800-2017 §A.2.4, §6.20.3): only a value
+        // parameter writes unpacked dimensions after its name. The name is
+        // bound to the error type, so that a read of it reports nothing more.
+        if is_type {
+            if let Some(dimension) = dimensions.peek() {
+                self.diags.error(
+                    dimension.text_range(),
+                    "a type parameter cannot have unpacked dimensions",
+                );
+                return Some((name, Binding::Type(DataType::Error)));
+            }
+        }
+        // A parameter of a header's list may have no default (IEEE 1800-2017
+        // §A.1.3.1, §6.20.1): an instance gives it its value, so here it has
+        // the type its declaration writes and no value.
+        // Dimensions after the name give even an implicit array a logic
+        // element type (§6.20.2, §7.4.2, §10.9), with or without a default.
+        let declared_element = written.cloned().or_else(|| {
+            dimensions
+                .peek()
+                .map(|_| DataType::logic().with_sign(signing.unwrap_or_default()))
+        });
         let Some(value) = assign.value() else {
-            return Some((name.clone(), Binding::variable(DataType::Named(vec![name]))));
+            let ty = self.with_unpackaged(declared_element.unwrap_or(DataType::Error), dimensions);
+            return Some((name, Binding::variable(ty)));
         };
-        if value.kind() == SyntaxKind::DATA_TYPE {
+        if is_type {
+            if value.kind() != SyntaxKind::DATA_TYPE {
+                self.diags
+                    .error(value.text_range(), "a type parameter requires a data type");
+                return None;
+            }
             let ty = self.type_in(&value).unwrap_or(DataType::Error);
             return Some((name, Binding::Type(ty)));
         }
-        // The unpacked dimensions after the name make the parameter an
-        // array (IEEE 1800-2017 §A.2.1.1, §7.4.2).
-        let mut dimensions = node.child_nodes(SyntaxKind::UNPACKED_DIMENSION).peekable();
-        let inferred = written.is_none() && dimensions.peek().is_none();
-        let element = match written {
-            Some(ty) => ty.clone(),
-            // The dimensions make an implicit array type with logic
-            // elements, so the pattern can use it as its target (§6.20.2,
-            // §10.9).
-            None if dimensions.peek().is_some() => {
-                DataType::logic().with_sign(signing.unwrap_or_default())
-            }
+        if value.kind() == SyntaxKind::DATA_TYPE {
+            self.diags.error(
+                value.text_range(),
+                "a value parameter requires a constant expression",
+            );
+            return None;
+        }
+        let inferred = declared_element.is_none();
+        let element = match declared_element {
+            Some(ty) => ty,
             None => {
                 // The type of the value, with the signedness the declaration
                 // writes when it writes one (§3.11: `parameter signed P`).
@@ -1319,7 +1453,10 @@ impl Evaluator<'_> {
     pub(crate) fn signing_only(&mut self, node: &SyntaxNode) -> Option<Sign> {
         let mut signing = None;
         for element in node.children_with_tokens() {
-            if element.is_trivia() || is_declaration_keyword(element.kind()) {
+            if element.is_trivia()
+                || element.kind() == SyntaxKind::ATTRIBUTE
+                || is_declaration_keyword(element.kind())
+            {
                 continue;
             }
             match &element {
@@ -1388,6 +1525,97 @@ enum TypeStep {
     End,
 }
 
+/// Header expressions can call a function declared later in the module. Keep
+/// these declarations available for lookup while ports are bound in order.
+/// The body pass still declares each function, and diagnoses duplicates there.
+struct HeaderFunctions<'a> {
+    module: &'a ast::ModuleDecl,
+    functions: BTreeMap<String, ast::FunctionDecl>,
+    resolved_header: MapScope,
+}
+
+struct PortScope<'a> {
+    declared: &'a MapScope,
+    header: &'a HeaderFunctions<'a>,
+    lexical: RefCell<BTreeMap<String, Rc<MapScope>>>,
+}
+
+/// What one parameter declaration gives its names: the type it writes
+/// before them, a signing alone where it writes one alone, and whether it
+/// is a declaration of type parameters or localparams.
+#[derive(Default)]
+struct ParameterDeclaration {
+    written: Option<DataType>,
+    signing: Option<Sign>,
+    is_type: bool,
+    is_local: bool,
+}
+
+impl HeaderFunctions<'_> {
+    fn scope<'a>(&'a self, declared: &'a MapScope) -> PortScope<'a> {
+        PortScope {
+            declared,
+            header: self,
+            lexical: RefCell::default(),
+        }
+    }
+}
+
+impl Resolver for PortScope<'_> {
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        let [name] = path else { return None };
+        self.declared.get(name).cloned().or_else(|| {
+            self.header
+                .functions
+                .get(identifier_key(name))
+                .cloned()
+                .map(Binding::Function)
+        })
+    }
+
+    fn bindings_at_function(&self, function: &ast::FunctionDecl) -> Option<Rc<MapScope>> {
+        let name = identifier_key(function.name()?);
+        if self.header.functions.get(name) != Some(function) {
+            return None;
+        }
+        if let Some(bindings) = self.lexical.borrow().get(name) {
+            return Some(Rc::clone(bindings));
+        }
+        let mut bindings = self.declared.clone();
+        bindings.include_resolved(&self.header.resolved_header);
+        // Replay the ordinary declaration reader up to this function. The
+        // module body pass owns diagnostics for these declarations.
+        let mut diags = Diagnostics::new();
+        for item in self.header.module.items() {
+            if matches!(&item, ast::Item::Function(decl) if decl == function) {
+                break;
+            }
+            bindings.add_item(&item, &mut diags);
+        }
+        let bindings = Rc::new(bindings);
+        self.lexical
+            .borrow_mut()
+            .insert(name.to_owned(), Rc::clone(&bindings));
+        Some(bindings)
+    }
+
+    fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
+        self.declared.function_return_types()
+    }
+
+    fn is_net(&self, name: &str) -> bool {
+        self.declared.is_net(name)
+    }
+
+    fn is_const_variable(&self, name: &str) -> bool {
+        self.declared.is_const_variable(name)
+    }
+
+    fn time_scale(&self) -> TimeScale {
+        self.declared.time_scale()
+    }
+}
+
 impl MapScope {
     /// Binds what an item of a module body declares in this scope: the
     /// parameters with their values, a typedef and the names of its enum, a
@@ -1404,28 +1632,7 @@ impl MapScope {
             return;
         }
         match item {
-            ast::Item::Param(decl) => {
-                let mut evaluator = Evaluator::new(self, diags);
-                let signing = evaluator.signing_only(decl.syntax());
-                let written = if signing.is_some() {
-                    None
-                } else {
-                    evaluator.type_in(decl.syntax())
-                };
-                // The names of an enum written as the type of the parameters
-                // are the scope's before a value reads them (§6.19).
-                if let Some(ty) = &written {
-                    self.bind_enum(decl.syntax(), ty, diags);
-                }
-                for assign in decl.assignments() {
-                    let mut evaluator = Evaluator::new(self, diags);
-                    if let Some((name, binding)) =
-                        evaluator.parameter(&assign, written.as_ref(), signing)
-                    {
-                        self.declare(&name, binding, name_range(assign.syntax()), diags);
-                    }
-                }
-            }
+            ast::Item::Param(decl) => self.add_parameters(decl, None, diags),
             ast::Item::Specparam(decl) => {
                 let written = Evaluator::new(self, diags).type_in(decl.syntax());
                 if written == Some(DataType::Error) {
@@ -1508,6 +1715,383 @@ impl MapScope {
         }
     }
 
+    /// Declares what a module's header lists, in the order of the header:
+    /// the parameters of its `#( ... )` list, then its ports (IEEE
+    /// 1364-2005 §12.2.1, §3.11, §12.3.3; IEEE 1800-2017 §A.1.3.1,
+    /// §6.20.2, §6.20.3, §23.2.2.2–4). Each parameter is declared as a
+    /// `parameter` or a `localparam` of the body is ([`Self::add_parameters`]):
+    /// by its name, with the type it writes and its default value, a type
+    /// parameter as a type. A default reads the parameters before it.
+    ///
+    /// Each port of an ANSI declaration is declared by its name, with the
+    /// type it declares and its dimensions, as a net or as a variable. A
+    /// port is a variable when its kind is explicitly `var`, its direction
+    /// is `ref`, or it is an output with an explicit data type and no net
+    /// kind. In SystemVerilog `reg` is a data type, so `input reg a` has the
+    /// default input net kind. A bare name inherits the preceding direction,
+    /// type and kind. A port that writes a kind or data type can inherit the
+    /// direction alone.
+    /// Enum names are bound before an initializer reads them (§6.19).
+    /// Input defaults must be constant and are checked against the port type.
+    /// Output variable initializers must be constant in Verilog-2005
+    /// (A.2.1.2). SystemVerilog allows them to read signals.
+    /// Inout and ref ports cannot have a default. A default of a parameter
+    /// and the expressions of a port can call functions declared in the
+    /// module body.
+    /// A header of names declares no port here and a `.name` port binds
+    /// nothing. An interface port is reported as unsupported and binds its
+    /// names and bare continuations to the error type. A name the header
+    /// declares twice is reported at the later declaration and the first
+    /// binding stands.
+    pub fn add_ports(&mut self, module: &ast::ModuleDecl, diags: &mut Diagnostics) {
+        let Some(module_header) = module.header() else {
+            return;
+        };
+        let params: Vec<ast::ParamDecl> = module_header
+            .params()
+            .into_iter()
+            .flat_map(|list| list.declarations())
+            .collect();
+        let ports = module_header.ports();
+        if params.is_empty() && ports.is_none() {
+            return;
+        }
+        // The module's time scale applies to the header as well as the
+        // body (IEEE 1800-2017 §3.14.2, §5.8). Read it before saving the
+        // initial scope used for header retries.
+        for unit in module.timeunits() {
+            self.add_item(&ast::Item::Timeunit(unit), diags);
+        }
+        let mut functions = BTreeMap::new();
+        for item in module.items() {
+            if let ast::Item::Function(function) = item {
+                if let Some(name) = function.name() {
+                    functions
+                        .entry(identifier_key(name).to_owned())
+                        .or_insert(function);
+                }
+            }
+        }
+        let mut header = HeaderFunctions {
+            module,
+            functions,
+            resolved_header: MapScope::new(),
+        };
+        if header.functions.is_empty() {
+            self.read_parameters(&params, &header, diags);
+            if let Some(ports) = &ports {
+                self.read_ports(ports, &header, diags);
+            }
+            return;
+        }
+
+        // A function can query the type of a later port or type parameter.
+        // Retry an unresolved header only while another port type, type
+        // parameter or enum member becomes known.
+        // Only callees see these forward bindings. The header itself and
+        // duplicate diagnostics still use declaration order.
+        let initial = self.clone();
+        loop {
+            let mut pass = Diagnostics::new();
+            self.read_parameters(&params, &header, &mut pass);
+            if let Some(ports) = &ports {
+                self.read_ports(ports, &header, &mut pass);
+            }
+            if !pass.has_errors() || !header.resolved_header.include_resolved(self) {
+                diags.extend(pass);
+                break;
+            }
+            self.clone_from(&initial);
+        }
+    }
+
+    /// Declares, in the order of the list, the parameters a module's
+    /// `#( ... )` list declares (IEEE 1364-2005 §12.2.1; IEEE 1800-2017
+    /// §A.1.3.1), each as the body reads a parameter declaration. An
+    /// element that writes a keyword or data type starts a new type
+    /// declaration; a name alone inherits the preceding type. The active
+    /// parameter keyword persists until the next explicit keyword. Read as
+    /// Verilog-2005, the first element of the list requires `parameter`.
+    /// The module's functions are in scope for a default value.
+    fn read_parameters(
+        &mut self,
+        params: &[ast::ParamDecl],
+        header: &HeaderFunctions<'_>,
+        diags: &mut Diagnostics,
+    ) {
+        let mut declaration = ParameterDeclaration::default();
+        for (index, decl) in params.iter().enumerate() {
+            let keyword = decl.keyword();
+            // A Verilog-2005 list is one of `parameter_declaration`s (IEEE
+            // 1364-2005 §12.2.1, §A.1.3), so its first element writes the
+            // keyword and a name alone can only continue a declaration. A
+            // list that starts with a name is IEEE 1800's
+            // `list_of_param_assignments` (§A.1.3).
+            if index == 0 && keyword.is_none() && !decl.syntax().language().is_systemverilog() {
+                let at = decl.assignments().next().map_or_else(
+                    || decl.syntax().text_range(),
+                    |assign| name_range(assign.syntax()),
+                );
+                diags.error(
+                    at,
+                    "a parameter port list that omits its first `parameter` requires SystemVerilog",
+                );
+            }
+            if let Some(keyword) = keyword {
+                declaration.is_local = keyword == "localparam";
+            } else if let Some(implicit) = decl
+                .syntax()
+                .children_with_tokens()
+                .find(|element| !element.is_trivia() && element.kind() != SyntaxKind::ATTRIBUTE)
+                .filter(|element| {
+                    matches!(element.kind(), SyntaxKind::SIGNING | SyntaxKind::DIMENSION)
+                })
+            {
+                diags.error(
+                    implicit.text_range(),
+                    "an implicit parameter data type requires a parameter or localparam keyword",
+                );
+            }
+            let (signing, written) = self.in_header(Some(header), diags, |evaluator| {
+                parameter_type(evaluator, decl.syntax())
+            });
+            let is_type = decl.is_type();
+            if is_type || keyword.is_some() || written.is_some() || signing.is_some() {
+                declaration.written = written;
+                declaration.signing = signing;
+                declaration.is_type = is_type;
+            }
+            self.bind_parameters(decl, &declaration, Some(header), diags);
+        }
+    }
+
+    /// Binds what a parameter declaration of a body declares (IEEE
+    /// 1364-2005 §3.11; IEEE 1800-2017 §6.20.2, §6.20.3), through
+    /// [`Self::bind_parameters`].
+    fn add_parameters(
+        &mut self,
+        decl: &ast::ParamDecl,
+        functions: Option<&HeaderFunctions<'_>>,
+        diags: &mut Diagnostics,
+    ) {
+        let (signing, written) = self.in_header(functions, diags, |evaluator| {
+            parameter_type(evaluator, decl.syntax())
+        });
+        let declaration = ParameterDeclaration {
+            written,
+            signing,
+            is_type: decl.is_type(),
+            is_local: decl.keyword() == Some("localparam"),
+        };
+        self.bind_parameters(decl, &declaration, functions, diags);
+    }
+
+    /// Binds the assignments of a parameter declaration of the type
+    /// `declaration` writes: each parameter by its name, with its type and
+    /// its default value, and a type parameter as a type. The names of an
+    /// enum written as the type of the parameters are the scope's before a
+    /// value reads them (§6.19). A value reads what the scope has bound
+    /// already. `functions` names the module's functions while its header
+    /// is read, so that a default value can call one declared in the body;
+    /// `None` in the body itself.
+    fn bind_parameters(
+        &mut self,
+        decl: &ast::ParamDecl,
+        declaration: &ParameterDeclaration,
+        functions: Option<&HeaderFunctions<'_>>,
+        diags: &mut Diagnostics,
+    ) {
+        let ParameterDeclaration {
+            written,
+            signing,
+            is_type,
+            is_local,
+        } = declaration;
+        if let Some(ty) = written {
+            self.bind_enum(decl.syntax(), ty, diags);
+        }
+        for assign in decl.assignments() {
+            if assign.value().is_none() {
+                if *is_local {
+                    diags.error(
+                        name_range(assign.syntax()),
+                        "a localparam must have a default",
+                    );
+                } else if !is_type
+                    && written.is_none()
+                    && assign
+                        .syntax()
+                        .child_node(SyntaxKind::UNPACKED_DIMENSION)
+                        .is_none()
+                {
+                    // An overridable value parameter without a type,
+                    // unpacked dimensions or default has no type before
+                    // an instance supplies its value (§6.20.2).
+                    diags.unsupported(
+                        name_range(assign.syntax()),
+                        "a parameter port with neither a type nor a default value",
+                    );
+                }
+            }
+            let binding = self.in_header(functions, diags, |evaluator| {
+                evaluator.parameter(&assign, written.as_ref(), *signing, *is_type)
+            });
+            if let Some((name, binding)) = binding {
+                // An enum written in a type parameter's default introduces
+                // its names in this scope just as a written type does.
+                if let Binding::Type(ty) = &binding {
+                    self.bind_enum(assign.syntax(), ty, diags);
+                }
+                self.declare(&name, binding, name_range(assign.syntax()), diags);
+            }
+        }
+    }
+
+    /// What `body` reads with an evaluator over this scope: as the header
+    /// reads it where `functions` names the module's functions, else as the
+    /// body does. The evaluator is gone when this returns, so the caller
+    /// may then bind what was read.
+    fn in_header<T>(
+        &self,
+        functions: Option<&HeaderFunctions<'_>>,
+        diags: &mut Diagnostics,
+        body: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> T {
+        let Some(functions) = functions else {
+            return body(&mut Evaluator::new(self, diags));
+        };
+        let scope = functions.scope(self);
+        body(&mut Evaluator::new(&scope, diags))
+    }
+
+    /// Adds the values and the types `other` resolved that this scope does
+    /// not bind yet, and whether there was one.
+    fn include_resolved(&mut self, other: &MapScope) -> bool {
+        let mut added = false;
+        for (name, binding) in other.bindings() {
+            let (Binding::Value { ty, .. } | Binding::Type(ty)) = binding else {
+                continue;
+            };
+            if *ty == DataType::Error || self.get(name).is_some() {
+                continue;
+            }
+            if other.is_net(name) {
+                self.insert_net(name, ty.clone());
+            } else {
+                self.insert(name, binding.clone());
+            }
+            added = true;
+        }
+        added
+    }
+
+    fn read_ports(
+        &mut self,
+        ports: &ast::PortList,
+        header: &HeaderFunctions<'_>,
+        diags: &mut Diagnostics,
+    ) {
+        // What the declaration before a name alone declared.
+        let mut inherited: Option<(PortDirection, DataType, Kind)> = None;
+        for node in ports.ports() {
+            let Some(decl) = ast::PortDecl::cast(node.clone()) else {
+                continue;
+            };
+            let written_direction = decl.direction().map(PortDirection::of);
+            let direction = written_direction
+                .or_else(|| inherited.as_ref().map(|port| port.0))
+                .unwrap_or(PortDirection::Inout);
+            let net_type = decl.net_type();
+            let (ty, kind) = if self.port_is_interface(&decl) {
+                diags.unsupported(node.text_range(), "an interface port");
+                (DataType::Error, Kind::Variable)
+            } else {
+                let written = (!decl.is_explicit_port())
+                    .then(|| {
+                        let scope = header.scope(self);
+                        Evaluator::new(&scope, diags).type_in(&node)
+                    })
+                    .flatten();
+                match inherited {
+                    Some((_, ty, kind)) if decl.inherits_type() => (ty, kind),
+                    _ => {
+                        let variable = decl.is_var()
+                            || direction == PortDirection::Ref
+                            || (direction == PortDirection::Output
+                                && (net_type == Some("reg")
+                                    || (net_type.is_none() && writes_a_data_type(&node))));
+                        (
+                            written.unwrap_or_else(DataType::logic),
+                            if variable { Kind::Variable } else { Kind::Net },
+                        )
+                    }
+                }
+            };
+            inherited = Some((direction, ty.clone(), kind));
+            // The names of an enum written as the type of the ports are the
+            // scope's before a default value reads them (§6.19).
+            self.bind_enum(&node, &ty, diags);
+            for item in decl.names() {
+                let scope = header.scope(self);
+                let mut evaluator = Evaluator::new(&scope, diags);
+                let item_type = evaluator.with_dimensions(&ty, &item);
+                if let Some(value) = item.value().filter(|_| item_type != DataType::Error) {
+                    match direction {
+                        PortDirection::Output if node.language().is_systemverilog() => {
+                            evaluator.check_variable_initializer(&value, &item_type)
+                        }
+                        PortDirection::Input | PortDirection::Output => {
+                            let evaluated = evaluator.with_elaboration_constant(|evaluator| {
+                                evaluator.evaluate(&value, Some(&item_type))
+                            });
+                            if evaluated.is_some() {
+                                evaluator.check_constant_expression(&value);
+                            }
+                        }
+                        PortDirection::Inout => diags.error(
+                            value.text_range(),
+                            "an inout port cannot have a default value",
+                        ),
+                        PortDirection::Ref => diags
+                            .error(value.text_range(), "a ref port cannot have a default value"),
+                    }
+                }
+                if let Some(name) = item.name() {
+                    let at = name_range(item.syntax());
+                    if self.declared_twice(name, at, diags) {
+                        continue;
+                    }
+                    match kind {
+                        Kind::Net => self.insert_net(name, item_type),
+                        Kind::Variable | Kind::Const => {
+                            self.insert(name, Binding::variable(item_type));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// An unqualified name can designate an interface or a visible typedef.
+    /// A written direction or kind, a scoped name, or packed dimensions
+    /// leave only the data type interpretation (Annex A.1.3).
+    fn port_is_interface(&self, decl: &ast::PortDecl) -> bool {
+        if decl.is_interface_port() {
+            return true;
+        }
+        if decl.direction().is_some() || decl.net_type().is_some() || decl.is_var() {
+            return false;
+        }
+        let Some(path) = decl
+            .data_type()
+            .and_then(|ty| ty.child(SyntaxKind::PATH_EXPR))
+        else {
+            return false;
+        };
+        matches!(path_of(&path).as_slice(), [name]
+            if decl.ranges().next().is_none() && !matches!(self.get(name), Some(Binding::Type(_))))
+    }
+
     fn add_variables(
         &mut self,
         names: impl IntoIterator<Item = ast::DeclItem>,
@@ -1568,6 +2152,10 @@ struct EnumScope<'a> {
 }
 
 impl Resolver for EnumScope<'_> {
+    fn enclosing(&self) -> Option<&dyn Resolver> {
+        Some(self.outer)
+    }
+
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
         if self.members.get(name).is_some() {
             None
@@ -1584,22 +2172,6 @@ impl Resolver for EnumScope<'_> {
 
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
         self.outer.function(path)
-    }
-
-    fn enter_constant_function(&self, function: &ast::FunctionDecl) -> Result<(), &'static str> {
-        self.outer.enter_constant_function(function)
-    }
-
-    fn time_scale(&self) -> TimeScale {
-        self.outer.time_scale()
-    }
-
-    fn is_constant_function(&self) -> bool {
-        self.outer.is_constant_function()
-    }
-
-    fn declaring_scope(&self) -> Option<&dyn Resolver> {
-        Some(self.outer.declaring_scope().unwrap_or(self.outer))
     }
 }
 
@@ -1620,10 +2192,15 @@ impl Evaluator<'_> {
 /// The enum a declaration writes as its type, when its `data_type` is an
 /// enum declaration and not a type named by a path or a struct with an
 /// enum among its members: a typedef, a variable, a net, a parameter or a
-/// function's return type (IEEE 1800-2017 §6.19).
+/// function's return type, or a type parameter's default (IEEE 1800-2017
+/// §6.19).
 pub(super) fn declares_enum(node: &SyntaxNode) -> Option<ast::EnumDecl> {
-    ast::DataType::cast(node.child_node(SyntaxKind::DATA_TYPE)?)
-        .and_then(|data_type| data_type.enum_decl())
+    let mut data_type = node.child_node(SyntaxKind::DATA_TYPE)?;
+    // A type parameter's default has an extra DATA_TYPE wrapper.
+    while let Some(inner) = data_type.child_node(SyntaxKind::DATA_TYPE) {
+        data_type = inner;
+    }
+    ast::DataType::cast(data_type).and_then(|data_type| data_type.enum_decl())
 }
 
 /// Bind the names of the enum that `ty` is, through the arrays its type
@@ -1687,8 +2264,8 @@ pub(super) fn bind_typedef(
 }
 
 /// The type reference `type ( expression )` that stands as the operand
-/// `element` of a binary operator, through its grouping parentheses, when
-/// it is one (IEEE 1800-2017 §6.23).
+/// `element` of a binary operator, or as an expression of a `case`, through
+/// its grouping parentheses, when it is one (IEEE 1800-2017 §6.23).
 fn type_reference_in(
     element: &SyntaxElement,
     depths: std::ops::Range<u32>,
@@ -1718,4 +2295,39 @@ enum Kind {
     Variable,
     Const,
     Net,
+}
+
+/// The direction a port declares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PortDirection {
+    Input,
+    Output,
+    Inout,
+    Ref,
+}
+
+impl PortDirection {
+    fn of(keyword: &str) -> Self {
+        match keyword {
+            "output" => Self::Output,
+            "inout" => Self::Inout,
+            "ref" => Self::Ref,
+            _ => Self::Input,
+        }
+    }
+}
+
+/// Whether a port declaration writes a data type before its names, as
+/// `output logic q` and `input my_t p` do and `output [7:0] q` does not:
+/// a keyword of a data type or a type written in place or named by a path
+/// (IEEE 1800-2017 §23.2.2.3).
+fn writes_a_data_type(node: &SyntaxNode) -> bool {
+    node.children_with_tokens()
+        .take_while(|element| element.kind() != SyntaxKind::DECL_ITEM)
+        .any(|element| match element {
+            SyntaxElement::Node(child) => child.kind() == SyntaxKind::DATA_TYPE,
+            SyntaxElement::Token(token) => {
+                token.kind().is_data_type_keyword() || token.kind() == SyntaxKind::KW_event
+            }
+        })
 }

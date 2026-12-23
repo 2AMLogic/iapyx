@@ -15,6 +15,23 @@
 //! of its own, as does the `$unit::` forward reference the standard's own
 //! example marks illegal.
 //!
+//! The programs about the loop index of a loop generate block (IEEE 1800
+//! §27.4) are where the references disagree with each other and with the
+//! standard. Each block of the loop holds an implicit localparam of the
+//! genvar's name, and "It can be referenced with a hierarchical name".
+//! Icarus Verilog 13.0 reads `g[1].i` so, for a genvar declared in the loop
+//! header and for one declared before the loop, and Verilator 5.054 refuses
+//! the name, so none of those programs can be in `ACCEPTED`;
+//! `a_loop_index_read_through_a_hierarchical_name_matches_icarus_and_the_standard`
+//! holds each reference to its verdict. A block that also declares its loop
+//! index by name declares it twice: the resolver reports the declaration,
+//! Icarus Verilog 13.0 accepts both forms and Verilator 5.054 refuses each
+//! for a reason of its own, which
+//! `a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_disagree`
+//! records. What the block does not declare, an index that selects no block
+//! and the index of the loop around it, all three refuse; those are in
+//! `REJECTED`.
+//!
 //! The programs with an interface port are about what the expression
 //! connected to the port denotes (IEEE 1800 §25.3), about a generic
 //! interface port, which has the interface its connection names in each
@@ -43,6 +60,14 @@
 //! read them: each refuses every connection past the ports, a blank one
 //! included, and each accepts a connection at an empty slot of a non-ANSI
 //! header, which holds its position.
+//!
+//! The programs about a `.*` written more than once in the connections of
+//! an instance (IEEE 1800 §23.3.2.4; Annex A, footnote 29) are where the
+//! references disagree: Verilator 5.054 refuses each `.*` after the first
+//! and Icarus Verilog 13.0 accepts the list. The standard gives a list one
+//! `.*`, so the resolver reports each where Verilator does, which
+//! `a_repeated_wildcard_connection_follows_the_standard_and_verilator_where_icarus_accepts_it`
+//! holds all three to.
 //!
 //! The programs with a checker (IEEE 1800 §17.2, §17.3) have Verilator
 //! 5.054 as their one reference as well: it connects the formals of a
@@ -122,6 +147,15 @@
 //! typedef of a struct, where the resolver reads the class as it is
 //! written; the same test holds that program to its own verdict.
 //!
+//! An aggregate that a typedef of a specialization gives a type parameter
+//! declares its members once, whether the typedef is the type of a variable
+//! or the base of one class or of two (IEEE 1800 §7.2, §6.19, §8.26).
+//! Verilator 5.054 refuses a field or an enum name declared twice at its
+//! second declaration in each, where the resolver reports it once, which
+//! `aggregates_a_base_typedef_gives_a_type_parameter_agree_with_verilator`
+//! holds both to. It expands the range of an enum name (§6.19.2), which the
+//! resolver reports it does not; the same test holds each to its verdict.
+//!
 //! The programs with `::` after the name of a class (IEEE 1800 §8.7,
 //! §8.10, §8.25.1) have Verilator 5.054 as their one reference as well. It
 //! warns of the unadorned name of a parameterized class before `::` and
@@ -183,6 +217,70 @@
 //! either, its names being declared in the scope of the enum (§6.19);
 //! Verilator 5.054 reports `Unknown built-in enum method` and then an
 //! internal error, so those programs have rule tests only.
+//!
+//! The programs with a method built into a string or into an enum value
+//! called on a value whose members lack it (IEEE 1800 §6.16, §6.19.5) are
+//! among `REJECTED`: the string method `compare`, the enum method `next` and
+//! the array method `size` on a class object, `compare` on a class whose
+//! base classes lack it too and on a packed struct, the string method `len`
+//! on an enum value, and `strlen` and `puts`, methods of no built-in type,
+//! on a string, whose type a local type parameter also names.
+//! Both references refuse each call, Icarus Verilog 13.0 with
+//! `is not a method of class C`, `has no method` or
+//! `is not a string method`, and Verilator 5.054 with
+//! `Class method ... not found`, `Unsupported: Member call on object` or
+//! `Unknown built-in ... method`; the resolver reports each at the method.
+//! The built-ins a receiver does have are
+//! `builtin_methods_a_receiver_does_have_match_the_references`, which holds
+//! each reference to its own verdict: every class has `srandom()`
+//! (§18.13.3), which Verilator accepts and Icarus Verilog 13.0 reports as no
+//! task of the class, and a class whose base is a type parameter of its
+//! header has members lookup does not follow (§8.25), so a string method
+//! called on an object of it is still read by name, which Verilator accepts
+//! and Icarus Verilog 13.0 refuses at syntax, reading no parameterized
+//! class. The same test holds the calls of `strlen` and `puts` a class
+//! declares on a value whose type `type(v)` writes (§6.23), which Verilator
+//! accepts and Icarus Verilog 13.0 refuses at syntax, and a call through a
+//! base that is a type parameter of the module around the class, which both
+//! accept: the resolver reports the base alone.
+//!
+//! The same methods called by a class on its own object, in a method of the
+//! class that is not static, are read after `this`, after `super` and by
+//! name, as they are on a handle (IEEE 1800 §8.10, §18.7, §18.13.3).
+//! Verilator 5.054 accepts each call, and Icarus Verilog 13.0 finds the
+//! method in no class, reads no nested class and no method declared outside
+//! its class and supports no constraint, so it refuses each program; the
+//! resolver follows the standard, and
+//! `builtin_methods_a_class_calls_on_its_own_object_match_the_references`
+//! holds each reference to its own verdict. A static method has no object
+//! (§8.10), and a call after the name of the class or outside a class
+//! names none: both references refuse those and the resolver reports them.
+//! `builtin_methods_in_the_body_of_a_class_match_the_references` does the
+//! same for the other places in a class, an initializer, a constraint, a
+//! covergroup and a dimension (§8.7, §8.11, §18.5.12), and for the calls
+//! without parentheses (§13.5.5).
+//!
+//! The programs with an inline constraint of `randomize()` (IEEE 1800
+//! §18.7, §18.7.1) have Verilator 5.054 for their one reference as well:
+//! Icarus Verilog 13.0 refuses `randomize() with` at syntax. The names of
+//! the constraint are searched in the class of the object being randomized
+//! first, then where the call is written; an identifier list limits the
+//! first search to the names it lists, `this` and `super` name the object
+//! and its base class, and `local::` skips the class for the scope of the
+//! call. Verilator accepts each call on a handle, on an element of an
+//! array, in parentheses, as a statement and on a handle whose type a type
+//! parameter gives, with every member of the class read, and refuses a name
+//! of the class that is not in the identifier list, a list naming no member
+//! of the class, a name declared nowhere, a member the class hides and
+//! `local::` outside a call of `randomize()`; the resolver agrees on each.
+//! It refuses `rand_mode` in the constraint too, which the resolver reports
+//! as a function in a constraint does not change the constraints (§18.5.12).
+//! It refuses three forms the standard allows, the call on a complex
+//! expression `make().randomize() with`, `super` on a handle and
+//! `local::this`, and `local::` in a call on the object of its own class;
+//! there the resolver follows the standard, and
+//! `inline_constraints_match_verilator_or_the_standard` holds each to its
+//! own verdict.
 //!
 //! The programs with a base class a typedef names (IEEE 1800 §6.18, §8.26)
 //! are among `ACCEPTED` and `REJECTED`: a typedef of a class type is
@@ -366,6 +464,103 @@
 //! definition, which Verilator reads for an instance and not for an array
 //! of them; the array has a rule test only.
 //!
+//! The programs with a type parameter declared at the compilation unit
+//! (IEEE 1800 A.1.1, A.1.2), `parameter type T = C;`, have a path written
+//! after it, `T::new` and `T::P`, read from the class its default names,
+//! as it is after a type parameter of a package: the unit is instantiated
+//! nowhere, so nothing gives the parameter another type (§6.20.1). Icarus
+//! Verilog 13.0 reads a typed constructor call through the parameter and
+//! none of the other names after `::` in these programs, so Verilator
+//! 5.054 is the one reference for everything but those calls: it reads
+//! and refuses the same programs,
+//! `names_after_a_type_parameter_of_the_unit_agree_with_verilator`
+//! holding both to, and
+//! `names_after_a_type_parameter_of_the_unit_match_the_references`
+//! holding both references and the resolver to the verdicts of the calls.
+//! Where Verilator differs from the standard, in
+//! `names_after_a_type_parameter_of_the_unit_follow_the_standard_where_verilator_differs`,
+//! the resolver follows the standard. Before, the resolver reported the
+//! parameter as no scope for `::`.
+//!
+//! The programs with a type parameter of an element given a type named
+//! through a type parameter of the element that instantiates it (IEEE 1800
+//! §6.20.3), `child #(.U(T::TD))` in `m #(type T)`, have Verilator 5.054
+//! for their one reference as well, Icarus Verilog 13.0 reading no class:
+//! it reads `U` as the type `TD` names in the class each instantiation of
+//! `m` gives `T`, and refuses a value named through the parameter and a
+//! type that is no scope, `Parameter type pin value isn't a type`; the
+//! resolver agrees on each, which
+//! `types_named_through_a_type_parameter_agree_with_verilator` holds both
+//! to. Before, the resolver reported the override as unsupported.
+//!
+//! The programs whose override writes a parameter assignment on a name of
+//! that path, `child #(.U(T::Inner#(X)::TD))` (IEEE 1800 §6.20.3,
+//! §8.25.1), have no reference that reads them: Verilator 5.054 refuses
+//! each path through the type parameter, `Parameter type pin value isn't a
+//! type`, and then stops on an internal error, and Icarus Verilog 13.0
+//! stops at the nested class with a syntax error. The resolver follows
+//! the standard and gives `U` the type `TD` names in that specialization
+//! of `Inner`. Written through the
+//! class, `Outer::Inner#(X)::TD`, Verilator reads the same programs, and
+//! its verdicts are the resolver's for both spellings;
+//! `types_named_through_a_specialized_class_of_a_type_parameter_follow_the_standard_where_verilator_differs`
+//! holds each to its verdicts. Before, the resolver reported the override
+//! through the parameter as unsupported.
+//!
+//! The programs with a typedef of a type parameter (IEEE 1800 §6.18, §8.25)
+//! have a path written after the typedef, `TD::P` and `TD::new` for
+//! `typedef T TD;`. A typedef is another name of its type, so the path is
+//! read as it is after the parameter itself: in each specialization of the
+//! generic class, in each instantiation of the element, from the default of
+//! a parameter of a package or of the unit (§6.20.1), and after a class
+//! name or a specialization (§8.25.1). Icarus Verilog 13.0 reads a typed
+//! constructor call through the typedef of the unit and none of the other
+//! names, as through the parameter, so Verilator 5.054 is the one
+//! reference for everything but those calls:
+//! `names_after_a_typedef_of_a_type_parameter_agree_with_verilator` holds
+//! both to the verdicts they share,
+//! `names_after_a_typedef_of_a_type_parameter_of_the_unit_match_the_references`
+//! holds both references and the resolver to the verdicts of the calls,
+//! and `names_after_a_typedef_of_a_type_parameter_follow_the_standard_where_verilator_differs`
+//! holds each to its own verdict on the rest. Before, the resolver reported
+//! the typedef as no scope for `::`.
+//!
+//! The programs with a forward typedef (IEEE 1800 §6.18, §8.27) both
+//! references read where no class is written: each accepts a definition
+//! after its forward declaration, and neither refuses a forward declaration
+//! nothing completes until it is used. Icarus Verilog 13.0 refuses a class
+//! defined after a forward declaration as a struct, as the standard does;
+//! Verilator 5.054 accepts it, and `forward_typedefs_match_the_references`
+//! holds each to its verdict. The programs with a class declared after its
+//! forward declaration, and those of an interface class implemented or
+//! extended before its declaration (§8.26.4), have Verilator 5.054 for their
+//! one reference as well: it accepts each, and
+//! `interface_classes_declared_after_their_use_follow_the_standard` holds
+//! the resolver to the standard.
+//!
+//! The programs about the package name space (IEEE 1800 §3.13, §23.7.1)
+//! have a package `p` and another use of its name. Icarus Verilog 13.0
+//! reads `p::N` where nothing else is named `p`, which is in `ACCEPTED`,
+//! and answers `syntax error` to every other one, so Verilator 5.054 is
+//! their one reference. It finds no package by a simple name, as a value,
+//! as a type, after `$unit::` or as an actual of a `bind` directive, lets
+//! a declaration of the compilation unit share the name of a package, and
+//! reads a class of that name before `::`; the resolver agrees on each,
+//! which `package_names_agree_with_verilator` holds both to. It reads the
+//! package before `::` where the scope rules resolve the name to a
+//! variable or a parameter, which §23.7.1 makes the class scope
+//! resolution operator; the resolver reports the name, and
+//! `package_names_hidden_before_the_scope_operator_follow_the_standard`
+//! holds each to its own verdict.
+//!
+//! The programs about the built-in package `std` (IEEE 1800-2017 §26.7) name
+//! its classes, `mailbox`, `semaphore` and `process`. Icarus Verilog 13.0
+//! answers `syntax error` to each, so Verilator 5.054 is their one
+//! reference. `std_classes_agree_with_verilator` holds both to the verdicts
+//! they share, and `std_class_disagreements_with_verilator_follow_the_standard`
+//! holds each to its own on the rest, among them a mailbox with no type
+//! argument and a user package that exports a class `mailbox`.
+//!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there, and the version each simulator
@@ -378,7 +573,13 @@ use std::process::Command;
 use iapyx::names::Design;
 use iapyx_syntax::Language;
 
+#[path = "common/array_base.rs"]
+mod array_base;
+#[path = "common/array_qualifier.rs"]
+mod array_qualifier;
 mod differential_common;
+#[path = "common/nested_type_actual.rs"]
+mod nested_type_actual;
 
 #[path = "../../tools/oracle/scratch.rs"]
 mod oracle_scratch;
@@ -469,6 +670,15 @@ const ACCEPTED: &[(&str, &str)] = &[
             "package p; int v = 1; endpackage\n",
             "module m; import p::*; int v = 2; wire a = v; endmodule\n",
             "module top; m u(); endmodule\n",
+        ),
+    ),
+    // A package is named before `::` where nothing else has its name
+    // (§23.7.1, §26.3).
+    (
+        "a_package_named_before_the_scope_operator",
+        concat!(
+            "package p; parameter int N = 3; endpackage\n",
+            "module top; int x = p::N; initial $display(x); endmodule\n",
         ),
     ),
     (
@@ -721,6 +931,25 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module top; Derived d = new; initial $display(d.get()); endmodule\n",
         ),
     ),
+    // The arguments the header gives the base class are passed on by the
+    // constructor (§8.17). §8.11 does not list them among the places for
+    // `this`, and both references read `this` and `super` there.
+    (
+        "this_in_the_arguments_the_header_gives_the_base_class",
+        concat!(
+            "class B; function new(int a); endfunction endclass\n",
+            "class C extends B(this.x); int x; endclass\n",
+            "module top; C c = new; endmodule\n",
+        ),
+    ),
+    (
+        "super_in_the_arguments_the_header_gives_the_base_class",
+        concat!(
+            "class B; int bx; function new(int a); endfunction endclass\n",
+            "class C extends B(super.bx); endclass\n",
+            "module top; C c = new; endmodule\n",
+        ),
+    ),
     // A member is read through `.` after an instance or a value (IEEE 1800
     // §23.6, §7.2): through a value of a typedef of a typedef, and through
     // an instance named as its module and as the top-level instance, which
@@ -750,6 +979,19 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module top; child u(); int r = top.u.x; endmodule\n",
         ),
     ),
+    // The upward search of the first name goes on through the enclosing
+    // scopes until every name of the path is matched (§23.8): past an
+    // instance array whose index selects none of its elements, to the array
+    // of an enclosing instance of which it selects one.
+    (
+        "upward_name_past_an_instance_array_index_out_of_range",
+        concat!(
+            "module leaf; reg [3:0] x; endmodule\n",
+            "module user; wire [3:0] y; assign y = s[3].x; endmodule\n",
+            "module mid; leaf s [0:1] (); user u(); endmodule\n",
+            "module top; mid m(); leaf s [0:3] (); endmodule\n",
+        ),
+    ),
     // A parameterless array method may omit its parentheses on an array
     // variable (IEEE 1800 A.8.2).
     (
@@ -758,6 +1000,90 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module top; int q[$]; int d[]; int r;\n",
             "  initial begin q.push_back(1); d = new[1]; r = q.size + q.size() + d.size + d.size(); end\n",
             "endmodule\n",
+        ),
+    ),
+    // An upward name written in a class body is searched from each instance
+    // of the element that declares the class (IEEE 1800 §23.8, §23.9): a
+    // class is a scope and not a design element (§3.2), so the search
+    // leaves it in step a). Through the two parents that instantiate the
+    // element the name denotes a different declaration in each.
+    (
+        "an_upward_name_in_a_class_body",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid;\n",
+            "  class C; function int f(); return foo.y; endfunction endclass\n",
+            "  C c = new;\n",
+            "  initial #1 $display(\"y=%0d\", c.f());\n",
+            "endmodule\n",
+            "module top; mid m(); leaf foo(); endmodule\n",
+        ),
+    ),
+    (
+        "a_class_body_names_its_element_and_its_instance_upward",
+        concat!(
+            "module mid;\n",
+            "  int q = 3;\n",
+            "  class C; function int f(); return mid.q + m.q; endfunction endclass\n",
+            "  C c = new;\n",
+            "  initial #1 $display(\"q=%0d\", c.f());\n",
+            "endmodule\n",
+            "module top; mid m(); endmodule\n",
+        ),
+    ),
+    (
+        "an_upward_name_in_a_class_body_through_each_instance",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module leaf7; int y = 7; endmodule\n",
+            "module mid; class C; function int f(); return foo.y; endfunction endclass C c = new; endmodule\n",
+            "module pa; mid m(); leaf foo(); endmodule\n",
+            "module pb; mid m(); leaf7 foo(); endmodule\n",
+            "module top; pa a(); pb b(); initial $display(\"%0d %0d\", a.m.c.f(), b.m.c.f()); endmodule\n",
+        ),
+    ),
+    (
+        "a_class_of_an_interface_searches_upward",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "interface mid; class C; function int f(); return foo.y; endfunction endclass C c = new; endinterface\n",
+            "module top; mid m(); leaf foo(); initial $display(\"%0d\", m.c.f()); endmodule\n",
+        ),
+    ),
+    (
+        "a_class_of_an_element_instantiated_in_a_live_generate_block_searches_upward",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; if (1) begin : g mid m(); leaf foo(); initial $display(\"%0d\", m.c.f()); end endmodule\n",
+            "module mid; class C; function int f(); return foo.y; endfunction endclass C c = new; endmodule\n",
+        ),
+    ),
+    (
+        "a_task_called_upward_from_a_class_body",
+        concat!(
+            "module leaf; task t(); $display(\"t\"); endtask endmodule\n",
+            "module mid; class C; task f(); foo.t(); endtask endclass C c = new; endmodule\n",
+            "module top; mid m(); leaf foo(); initial m.c.f(); endmodule\n",
+        ),
+    ),
+    // A name of a top-level instance is found from `$root` from a class of
+    // the compilation unit, which no instance encloses (§23.8).
+    (
+        "a_top_instance_named_from_a_class_of_the_compilation_unit",
+        concat!(
+            "class C; function int f(); return top.foo.y; endfunction endclass\n",
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); C c = new; initial $display(\"%0d\", c.f()); endmodule\n",
+        ),
+    ),
+    // A declaration of the name is read before the method built into
+    // every object (§18.13.3), an enclosing instance of it included (§23.8).
+    (
+        "an_instance_enclosing_a_class_is_read_before_the_builtin_object_method",
+        concat!(
+            "module leaf; function int len(); return 3; endfunction endmodule\n",
+            "module mid; class C; function int f(); return get_randstate.len(); endfunction endclass C c = new; endmodule\n",
+            "module top; mid m(); leaf get_randstate(); initial $display(\"%0d\", m.c.f()); endmodule\n",
         ),
     ),
 ];
@@ -831,6 +1157,44 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "`l` is a net and has no member `q` (l.q in the instance `top.b.c`)",
             "`l` is not declared in the instance `top.d.c`: ",
         ],
+    ),
+    // "Once a component of the item name matches a structure, union, class
+    // or covergroup object, no further upwards steps shall occur" (§23.8):
+    // the path reached the `q` of the nearest `s`, a structure without `b`.
+    (
+        "upward_name_into_a_struct_past_a_struct_without_the_member",
+        concat!(
+            "module leafb; typedef struct packed {int a; int b;} q_t; q_t q; endmodule\n",
+            "module leafa; typedef struct packed {int a;} q_t; q_t q; endmodule\n",
+            "module user; wire [31:0] y; assign y = s.q.b; endmodule\n",
+            "module mid; leafa s(); user u(); endmodule module top; mid m(); leafb s(); endmodule\n",
+        ),
+        &["`q` is a variable and has no member `b` (s.q.b)"],
+    ),
+    // The first name is found in the scopes of the module the name is
+    // written in (§23.8 a)): the path is decided there, whatever an
+    // enclosing instance declares of the name.
+    (
+        "first_name_of_the_module_itself_decides_the_path",
+        concat!(
+            "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+            "module user; none s(); wire [3:0] y; assign y = s.x; endmodule\n",
+            "module mid; user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+        ),
+        &["`x` is not declared in `s` (s.x)"],
+    ),
+    // A top-level instance with the name of a method built into every
+    // object is what the name refers to in a method of a class (§23.8),
+    // and it does not have the `len` of the string the method returns.
+    (
+        "top_level_instance_named_as_a_builtin_object_method",
+        concat!(
+            "module get_randstate; endmodule\n",
+            "module top; class C; int x;\n",
+            "  function void f(); x = get_randstate.len(); endfunction\n",
+            "endclass C c = new; endmodule\n",
+        ),
+        &["`len` is not declared in `get_randstate` (get_randstate.len)"],
     ),
     // "The port expressions listed for the module instance shall be in the
     // same order as the ports listed in the module declaration" (§23.3.2.1):
@@ -981,6 +1345,56 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
         ),
         &["index 1 of loop generate block `h` is out of range: its blocks are indexed 0 (g[0].h[1].x)"],
     ),
+    // A block of a loop generate construct declares its loop index and what
+    // else it declares, nothing more (§23.6, §27.4), for a genvar declared
+    // in the loop header as for one declared before the loop.
+    (
+        "loop_block_name_not_declared",
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i++) begin : g reg q; end\n",
+            "  initial $display(g[1].nope);\n",
+            "endmodule\n",
+        ),
+        &["`nope` is not declared in loop generate block `g` (g[1].nope)"],
+    ),
+    (
+        "loop_block_over_a_genvar_declared_before_the_loop_name_not_declared",
+        concat!(
+            "module top;\n",
+            "  genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+            "  initial $display(g[1].nope);\n",
+            "endmodule\n",
+        ),
+        &["`nope` is not declared in loop generate block `g` (g[1].nope)"],
+    ),
+    (
+        "loop_index_select_out_of_range_over_a_genvar_declared_before_the_loop",
+        concat!(
+            "module top;\n",
+            "  genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+            "  initial $display(g[5].i);\n",
+            "endmodule\n",
+        ),
+        &[
+            "index 5 of loop generate block `g` is out of range: its blocks are indexed from 0 to 1 (g[5].i)",
+        ],
+    ),
+    (
+        "outer_loop_index_read_in_an_inner_block",
+        concat!(
+            "module top;\n",
+            "  genvar i, j;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (j = 0; j < 2; j = j + 1) begin : h reg q; end\n",
+            "  end\n",
+            "  initial $display(g[1].h[0].i);\n",
+            "endmodule\n",
+        ),
+        &["`i` is not declared in loop generate block `h` (g[1].h[0].i)"],
+    ),
     (
         "instance_array_in_a_loop_out_of_range_through_another_instance",
         concat!(
@@ -1026,6 +1440,75 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "module top; Derived d = new; initial $display(d.f()); endmodule\n",
         ),
         &["`missing` is not declared in class `Base`"],
+    ),
+    // A method built into a string or into an enum value is a member of
+    // neither a class nor an aggregate (§6.16, §6.19.5): called on a class
+    // object, on a class whose base classes lack it too, on a packed struct
+    // or on an enum value, each reference refuses it at the method, and a
+    // string has no `strlen` or `puts` method (§6.16).
+    (
+        "string_method_on_a_class_object",
+        concat!(
+            "class C; int x; endclass\n",
+            "module top; C c = new; int n; initial n = c.compare(c); endmodule\n",
+        ),
+        &["`c` is a variable and has no member `compare` (c.compare)"],
+    ),
+    (
+        "enum_method_on_a_class_object",
+        concat!(
+            "class C; int x; endclass\n",
+            "module top; C c = new; int n; initial n = c.next(); endmodule\n",
+        ),
+        &["`c` is a variable and has no member `next` (c.next)"],
+    ),
+    (
+        "array_method_on_a_class_object",
+        concat!(
+            "class C; int x; endclass\n",
+            "module top; C c = new; int n; initial n = c.size(); endmodule\n",
+        ),
+        &["`c` is a variable and has no member `size` (c.size)"],
+    ),
+    (
+        "string_method_on_a_class_whose_bases_lack_it_too",
+        concat!(
+            "class B; int y; endclass\n",
+            "class C extends B; int x; endclass\n",
+            "module top; C c = new; int n; initial n = c.compare(c); endmodule\n",
+        ),
+        &["`c` is a variable and has no member `compare` (c.compare)"],
+    ),
+    (
+        "string_method_on_a_packed_struct",
+        concat!(
+            "module top; typedef struct packed { int a; int b; } s_t;\n",
+            "  s_t v; int n; initial n = v.compare(\"x\"); endmodule\n",
+        ),
+        &["`v` is a variable and has no member `compare` (v.compare)"],
+    ),
+    (
+        "string_method_on_an_enum_value",
+        concat!(
+            "module top; typedef enum { red, green } color_t;\n",
+            "  color_t c; int n; initial n = c.len(); endmodule\n",
+        ),
+        &["has no member `len`", "(c.len)"],
+    ),
+    (
+        "strlen_on_a_string",
+        "module top; string s; initial $display(s.strlen()); endmodule\n",
+        &["`s` is a variable and has no member `strlen` (s.strlen)"],
+    ),
+    (
+        "puts_on_a_string",
+        "module top; string s; initial s.puts(\"x\"); endmodule\n",
+        &["`s` is a variable and has no member `puts` (s.puts)"],
+    ),
+    (
+        "puts_on_a_string_a_local_type_parameter_names",
+        "module top; localparam type T = string; T s; initial s.puts(\"x\"); endmodule\n",
+        &["`s` is a variable and has no member `puts` (s.puts)"],
     ),
     // A `super.new()` call is the first statement executed in a
     // constructor (§8.15): a call a statement precedes is reported at the
@@ -1171,6 +1654,67 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "module top; pg p(); int r = pg.x; endmodule\n",
         ),
         &["`pg` is not declared", "(pg.x)"],
+    ),
+    // An upward name in a class body that no instance of the declaring
+    // element finds is reported once, and one that only some of them find
+    // in each that does not (IEEE 1800 §23.8). A class in a package or in
+    // the compilation unit no instance encloses has `$root` alone to start
+    // from. A simple name in a class does not reach an enclosing instance
+    // (§23.9), and an enclosing instance the name of a built-in object
+    // method (§18.13.3) resolves to is read without the method.
+    (
+        "an_upward_name_in_a_class_body_one_instance_cannot_find",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid; class C; function int f(); return foo.y; endfunction endclass C c = new; endmodule\n",
+            "module pa; mid m(); leaf foo(); endmodule\n",
+            "module pb; mid m(); endmodule\n",
+            "module top; pa a(); pb b(); endmodule\n",
+        ),
+        &["`foo` is not declared in the instance `top.b.m`: "],
+    ),
+    (
+        "an_upward_name_in_a_class_body_no_instance_finds",
+        concat!(
+            "module mid; class C; function int f(); return foo.y; endfunction endclass C c = new; endmodule\n",
+            "module top; mid m(); endmodule\n",
+        ),
+        &["`foo` is not declared: "],
+    ),
+    (
+        "an_upward_name_in_a_class_of_a_package",
+        concat!(
+            "package pk; class C; function int f(); return foo.y; endfunction endclass endpackage\n",
+            "module leaf; int y = 5; endmodule\n",
+            "module top; import pk::*; leaf foo(); pk::C c = new; initial $display(\"%0d\", c.f()); endmodule\n",
+        ),
+        &["`foo` is not declared: "],
+    ),
+    (
+        "an_upward_name_in_a_class_of_the_compilation_unit",
+        concat!(
+            "class C; function int f(); return foo.y; endfunction endclass\n",
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); C c = new; initial $display(\"%0d\", c.f()); endmodule\n",
+        ),
+        &["`foo` is not declared: "],
+    ),
+    (
+        "an_instance_enclosing_a_class_without_the_builtin_object_method",
+        concat!(
+            "module leaf; endmodule\n",
+            "module mid; class C; function int f(); return get_randstate.len(); endfunction endclass C c = new; endmodule\n",
+            "module top; mid m(); leaf get_randstate(); endmodule\n",
+        ),
+        &["`len` is not declared in `get_randstate` (get_randstate.len)"],
+    ),
+    (
+        "a_simple_name_in_a_class_body_does_not_reach_an_enclosing_instance",
+        concat!(
+            "module mid; class C; function int f(); return z; endfunction endclass C c = new; endmodule\n",
+            "module top; int z; mid m(); endmodule\n",
+        ),
+        &["`z` is not declared: "],
     ),
 ];
 
@@ -1371,6 +1915,158 @@ fn upward_lookup_from_a_live_generate_block_matches_icarus() {
     }
 }
 
+/// "Within the generate block of a loop generate construct, there is an
+/// implicit localparam declaration" of the name of the loop index variable,
+/// and "It can be referenced with a hierarchical name" (§27.4). Icarus
+/// Verilog 13.0 reads it so, for a genvar declared in the loop header and
+/// for one declared before the loop: from the module, from a block of a
+/// nested loop, upward from a child instance and in two loops over one
+/// genvar. Verilator 5.054 refuses each name, so none of these programs can
+/// be in `ACCEPTED`; the resolver follows the standard.
+#[test]
+fn a_loop_index_read_through_a_hierarchical_name_matches_icarus_and_the_standard() {
+    let programs = [
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+                "  initial $display(g[1].i);\n",
+                "endmodule\n",
+            ),
+            "Can't find definition of 'i' in dotted variable/method",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+                "  initial $display(g[1].i);\n",
+                "endmodule\n",
+            ),
+            "Genvar 'i' used outside generate for loop",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i, j;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    for (j = 0; j < 2; j = j + 1) begin : h reg q; end\n",
+                "  end\n",
+                "  initial $display(g[1].h[0].j, g[1].i);\n",
+                "endmodule\n",
+            ),
+            "Can't find definition of 'j' in dotted variable/method",
+        ),
+        (
+            concat!(
+                "module child; integer y; initial y = g[1].i; endmodule\n",
+                "module top;\n",
+                "  genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g child c(); reg q; end\n",
+                "endmodule\n",
+            ),
+            "Can't find definition of 'i' in dotted variable/method",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+                "  for (i = 2; i < 4; i = i + 1) begin : k reg q; end\n",
+                "  initial $display(g[0].i, k[3].i);\n",
+                "endmodule\n",
+            ),
+            "Can't find definition of 'i' in dotted variable/method",
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "loop-index");
+    for (index, (program, verilator_says)) in programs.iter().enumerate() {
+        let ours = ours(program).unwrap();
+        assert!(ours.is_empty(), "case {index}: {ours:?}");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in references() {
+            if name == "iverilog" {
+                iverilog(&source, work.path(), index).unwrap_or_else(|error| {
+                    panic!(
+                        "Icarus Verilog {version} refuses the loop index read through its block: {error}"
+                    )
+                });
+            } else {
+                let error = verilator(&source)
+                    .expect_err("Verilator refuses the loop index read through its block");
+                assert!(error.contains(verilator_says), "{version}: {error}");
+            }
+        }
+    }
+}
+
+/// A block of a loop generate construct that declares its loop index by
+/// name declares the name twice, the block holding "an implicit localparam
+/// declaration" of it (§27.4). The resolver reports the declaration of the
+/// block, for a genvar declared in the loop header and for one declared
+/// before the loop. Icarus Verilog 13.0 accepts both programs. Verilator
+/// 5.054 refuses each for a reason of its own, neither being the standard's:
+/// the duplicate, after which it ends in an internal fault, in the header
+/// form, and `Non-genvar used in generate for` in the other, where it reads
+/// the `reg` of the block as the loop index.
+#[test]
+fn a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_disagree() {
+    let programs = [
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+                "    reg i;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            &[
+                "Duplicate declaration of signal: 'i'",
+                "Verilator internal fault",
+            ][..],
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    reg i;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            &["Non-genvar used in generate for: 'i'"][..],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "loop-index-declared-twice");
+    for (index, (program, verilator_says)) in programs.iter().enumerate() {
+        let ours = ours(program).unwrap();
+        assert_eq!(ours.len(), 1, "case {index}: {ours:?}");
+        assert!(
+            ours[0].contains("`i` is already declared in this scope as a genvar"),
+            "case {index}: {ours:?}"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in references() {
+            if name == "iverilog" {
+                iverilog(&source, work.path(), index).unwrap_or_else(|error| {
+                    panic!("Icarus Verilog {version} refuses the block declaring its loop index: {error}")
+                });
+            } else {
+                let error = verilator(&source)
+                    .expect_err("Verilator refuses the block declaring its loop index");
+                for fragment in *verilator_says {
+                    assert!(
+                        error.contains(fragment),
+                        "{version}: {fragment:?} is not in {error}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The enclosing instance gives x a struct type (§6.20.3, §23.8). Neither
 /// reference binds the upward name, even when every reader has the field.
 #[test]
@@ -1395,6 +2091,276 @@ fn an_upward_value_with_a_struct_type_follows_the_standard() {
         } else {
             let error = verilator(&source).unwrap_err();
             assert!(error.contains("scope/variable: 'x'"), "{version}: {error}");
+        }
+    }
+}
+
+/// A class declared in an element two parents instantiate searches an
+/// upward name in each of them (IEEE 1800 §23.8). The parent that lacks the
+/// name is the instance Icarus Verilog reports, as it does outside a class.
+#[test]
+fn an_upward_name_in_a_class_body_one_instance_cannot_find_names_it_as_icarus_does() {
+    let program = concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module mid; class C; function int f(); return foo.y; endfunction endclass C c = new; endmodule\n",
+        "module pa; mid m(); leaf foo(); endmodule\n",
+        "module pb; mid m(); endmodule\n",
+        "module top; pa a(); pb b(); endmodule\n",
+    );
+    let said = ours(program).unwrap();
+    assert!(
+        said.len() == 1 && said[0].contains("`foo` is not declared in the instance `top.b.m`: "),
+        "{said:?}"
+    );
+    let work = Scratch::new("iapyx-names", "class-upward-instance");
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "iverilog")
+    else {
+        return;
+    };
+    let error = iverilog(&source, work.path(), 0).expect_err("Icarus Verilog refuses the name");
+    assert!(
+        error.contains("Unable to bind wire/reg/memory `foo.y' in `top.b.m.C.f'"),
+        "{version}: {error}"
+    );
+}
+
+/// Icarus Verilog 13.0 reads no nested class, no method declared outside
+/// its class, no parameterized class and no constraint, and it stops with
+/// an assertion failure on a class declared in a generate block, so Verilator
+/// 5.054 is the one reference for an upward name (IEEE 1800 §23.8) read
+/// from a class declared in each of those places. It reads no interface
+/// port either: a generic interface port read in a class body has the
+/// interface of its connection in each instance of the element that
+/// declares the class (§25.3.3), and a member the interface of one
+/// connection lacks is reported in that instance.
+#[test]
+fn an_upward_name_in_a_class_body_agrees_with_verilator() {
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "nested_class",
+            concat!(
+                "module mid; class C; class D; function int f(); return foo.y; endfunction endclass endclass C c = new; endmodule\n",
+                "module top; mid m(); leaf foo(); endmodule\n",
+                "module leaf; int y = 5; endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "method_declared_outside_the_class",
+            concat!(
+                "module mid; class C; extern function int f(); endclass\n",
+                "  function int C::f(); return foo.y; endfunction C c = new; endmodule\n",
+                "module top; mid m(); leaf foo(); endmodule\n",
+                "module leaf; int y = 5; endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "parameterized_class",
+            concat!(
+                "module mid; class C #(int W = 1); function int f(); return foo.y; endfunction endclass C c = new; endmodule\n",
+                "module top; mid m(); leaf foo(); endmodule\n",
+                "module leaf; int y = 5; endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "constraint",
+            concat!(
+                "module mid; class C; rand int x; constraint k { x > foo.y; } endclass C c = new; endmodule\n",
+                "module top; mid m(); leaf foo(); endmodule\n",
+                "module leaf; int y = 5; endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "class_declared_in_a_live_generate_block",
+            concat!(
+                "module leaf; int y = 5; endmodule\n",
+                "module sub; if (1) begin : g class C; function int f(); return foo.y; endfunction endclass end endmodule\n",
+                "module top; sub s(); leaf foo(); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "generic_interface_port_connected",
+            concat!(
+                "interface bus; int x = 8; endinterface\n",
+                "module mid(interface ib); class C; function int f(); return ib.x; endfunction endclass C c = new; endmodule\n",
+                "module top; bus b(); mid m(b); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "generic_interface_port_connected_to_an_interface_without_the_member",
+            concat!(
+                "interface bus; int x = 8; endinterface interface bare; int w; endinterface\n",
+                "module mid(interface ib); class C; function int f(); return ib.x; endfunction endclass C c = new; endmodule\n",
+                "module top; bus b(); mid m(b); bare n(); mid m2(n); endmodule\n",
+            ),
+            &[
+                "Can't find definition of 'x' in dotted variable/method: 'ib.x'",
+                "In instance 'top.m2'",
+            ],
+            &["`x` is not declared in interface `bare` (ib.x in the instance `top.m2`)"],
+        ),
+    ];
+    check_with_verilator("class-upward", programs);
+}
+
+/// A class declared in a generate block that is not elaborated is read in
+/// no instance: only the selected block of a conditional generate construct
+/// is instantiated (IEEE 1800 §27.5), so the name written there is searched
+/// nowhere and reported in none, as the resolver does outside a class.
+/// Verilator 5.054 reads the name and refuses it. Icarus Verilog 13.0 stops
+/// with an assertion failure on the program and gives no verdict.
+#[test]
+fn a_class_in_a_generate_block_that_is_not_elaborated_follows_the_standard() {
+    let program = concat!(
+        "module top;\n",
+        "  if (0) begin : dead class C; function int f(); return nosuch.y; endfunction endclass end\n",
+        "endmodule\n",
+    );
+    assert_eq!(ours(program).unwrap(), Vec::<String>::new());
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let work = Scratch::new("iapyx-names", "class-upward-dead-block");
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    let error = verilator(&source).expect_err("Verilator refuses the name");
+    assert!(
+        error.contains("Can't find definition of scope/variable: 'nosuch'"),
+        "{version}: {error}"
+    );
+}
+
+/// An upward name and what each reference says of it: the fragments of its
+/// refusal, or none when the reference accepts the program.
+struct Upward<'a> {
+    name: &'a str,
+    program: &'a str,
+    icarus: &'a [&'a str],
+    verilator: &'a [&'a str],
+}
+
+/// The upward search of the first name of a path goes on through the
+/// enclosing scopes until every name of the path is matched (§23.8 b), c)).
+/// In each program `user`, under `mid` under `top`, reads a path from `s`;
+/// `mid` has an `s` without what the path reads after it, and a scope
+/// around has one with it. Icarus Verilog 13.0 and Verilator 5.054 stop at
+/// the first `s`: each refuses the instance, the generate block, the
+/// top-level instance and the second parent. Icarus Verilog alone reads on
+/// past a net and past an instance to a task, as the standard does. The
+/// resolver follows the standard and reads the path in each;
+/// `docs/name-resolution-coverage.md` records what each reference says.
+#[test]
+fn an_upward_name_goes_on_past_a_scope_that_lacks_the_rest_of_the_path_follows_the_standard() {
+    let programs = [
+        Upward {
+            name: "an instance without the member",
+            program: concat!(
+                "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+                "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+                "module mid; none s(); user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+            ),
+            icarus: &["Unable to bind wire/reg/memory `s.x' in `top.m.u'"],
+            verilator: &["Can't find definition of 'x' in dotted variable/method: 's.x'"],
+        },
+        Upward {
+            name: "an instance in the generate block around the name",
+            program: concat!(
+                "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+                "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+                "module mid; if (1) begin : g none s(); user u(); end endmodule\n",
+                "module top; mid m(); leaf s(); endmodule\n",
+            ),
+            icarus: &["Unable to bind wire/reg/memory `s.x' in `top.m.g.u'"],
+            verilator: &["Can't find definition of 'x' in dotted variable/method: 's.x'"],
+        },
+        Upward {
+            name: "a top-level instance",
+            program: concat!(
+                "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+                "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+                "module mid; none s(); user u(); endmodule module top; mid m(); endmodule\n",
+                "module s; reg [3:0] x; endmodule\n",
+            ),
+            icarus: &["Unable to bind wire/reg/memory `s.x' in `top.m.u'"],
+            verilator: &["Can't find definition of 'x' in dotted variable/method: 's.x'"],
+        },
+        Upward {
+            name: "the instance of a second parent",
+            program: concat!(
+                "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+                "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+                "module p1; leaf s(); user u(); endmodule module p2; none s(); user u(); endmodule\n",
+                "module top; p1 a(); p2 b(); leaf s(); endmodule\n",
+            ),
+            icarus: &["Unable to bind wire/reg/memory `s.x' in `top.b.u'"],
+            verilator: &["Can't find definition of 'x' in dotted variable/method: 's.x'"],
+        },
+        Upward {
+            name: "a net",
+            program: concat!(
+                "module leaf; reg [3:0] x; endmodule\n",
+                "module mid; wire s; user u(); endmodule\n",
+                "module user; wire [3:0] y; assign y = s.x; endmodule module top; mid m(); leaf s(); endmodule\n",
+            ),
+            icarus: &[],
+            verilator: &["Can't find definition of scope/variable: 's'"],
+        },
+        Upward {
+            name: "an instance without the task",
+            program: concat!(
+                "module leaf; task t; $display(\"t\"); endtask endmodule module none; endmodule\n",
+                "module user; initial s.t; endmodule\n",
+                "module mid; none s(); user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+            ),
+            icarus: &[],
+            verilator: &["Can't find definition of 't' in dotted task/function: 's.t'"],
+        },
+    ];
+    let work = Scratch::new("iapyx-names", "upward-onward");
+    for (index, upward) in programs.iter().enumerate() {
+        let Upward {
+            name,
+            program,
+            icarus: refused_by_icarus,
+            verilator: refused_by_verilator,
+        } = upward;
+        assert_eq!(ours(program).unwrap(), Vec::<String>::new(), "{name}");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (simulator, _, version) in references() {
+            let verdict = if simulator == "iverilog" {
+                iverilog(&source, work.path(), index)
+            } else {
+                verilator(&source)
+            };
+            let expected = if simulator == "iverilog" {
+                refused_by_icarus
+            } else {
+                refused_by_verilator
+            };
+            assert!(
+                verdict_as_expected(&verdict, expected),
+                "{name}: {simulator} {version} says {verdict:?}, not {expected:?}; \
+                 update docs/name-resolution-coverage.md if the reference changed"
+            );
         }
     }
 }
@@ -1481,6 +2447,71 @@ fn a_declaration_after_a_wildcard_import_matches_icarus_and_differs_from_verilat
                         "Verilator {version} rejected the declaration after the reference: {error}"
                     )
                 });
+            }
+        }
+    }
+}
+
+/// "When using .*, however, the default value shall be used if the name does
+/// not exist in the instantiating scope" (§23.3.2.4). Icarus Verilog 13.0
+/// reads it so and accepts the program; Verilator 5.054 refuses the missing
+/// name, as it does for a port with no default, which both references and
+/// the resolver report.
+#[test]
+fn a_wildcard_over_a_defaulted_input_matches_icarus_and_the_standard() {
+    let work = Scratch::new("iapyx-names", "wildcard-default");
+    for (index, (program, clean)) in [
+        (
+            concat!(
+                "module leaf(input logic a, input logic b = 1'b0); endmodule\n",
+                "module top; logic a; leaf u(.*); endmodule\n",
+            ),
+            true,
+        ),
+        (
+            concat!(
+                "module leaf(input logic a, input logic b); endmodule\n",
+                "module top; logic a; leaf u(.*); endmodule\n",
+            ),
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ours = ours(program).unwrap();
+        if clean {
+            assert!(ours.is_empty(), "case {index}: {ours:?}");
+        } else {
+            assert_eq!(ours.len(), 1, "case {index}: {ours:?}");
+            assert!(
+                ours[0].contains("`.*` finds no `b` in scope"),
+                "case {index}: {ours:?}"
+            );
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in references() {
+            if name == "iverilog" {
+                let read = iverilog(&source, work.path(), index);
+                if clean {
+                    read.unwrap_or_else(|error| {
+                        panic!("Icarus Verilog {version} refuses the defaulted input under `.*`: {error}")
+                    });
+                } else {
+                    let error = read.expect_err("Icarus Verilog refuses the unnamed port");
+                    assert!(
+                        error.contains("did not find a matching identifier"),
+                        "{version}: {error}"
+                    );
+                }
+            } else {
+                let error = verilator(&source)
+                    .expect_err("Verilator refuses the name the wildcard does not find");
+                assert!(
+                    error.contains("Can't find definition of variable: 'b'"),
+                    "{version}: {error}"
+                );
             }
         }
     }
@@ -1584,6 +2615,134 @@ fn unit_scope_forms_match_the_references() {
             assert!(
                 verdict_as_expected(&verdict, expected),
                 "case {index} ({name}): {simulator} {version} {verdict:?}"
+            );
+        }
+    }
+}
+
+/// "The .* token shall appear at most once in a list of port connections"
+/// (IEEE 1800-2017 Annex A, footnote 29, on `list_of_port_connections`,
+/// A.4.1.1, and on `list_of_checker_port_connections`, A.4.1.4), and "The
+/// .* token can only appear at most once in the port list" (§23.3.2.4).
+/// Verilator 5.054 refuses each `.*` after the first where it is written,
+/// `Duplicate .* in an instance`, and the resolver reports each at the same
+/// position. Icarus Verilog 13.0 accepts the list in each form it reads,
+/// the instance of a module, of an interface and of a program; a checker
+/// and a `bind` are syntax errors to it. All three read the one `.*`.
+#[test]
+fn a_repeated_wildcard_connection_follows_the_standard_and_verilator_where_icarus_accepts_it() {
+    let leaf = "module leaf(input logic a, input logic b);\nendmodule\n";
+    let top = |instance: &str| format!("module top;\n  logic a, b;\n  {instance}\nendmodule\n");
+    // Each program with the element its instance names, where each `.*`
+    // after the first is written, and whether Icarus Verilog reads the form.
+    let programs: [(&str, String, &str, &[&str], bool); 8] = [
+        (
+            "one_wildcard",
+            format!("{leaf}{}", top("leaf u(.*);")),
+            "leaf",
+            &[],
+            true,
+        ),
+        (
+            "two_wildcards",
+            format!("{leaf}{}", top("leaf u(.*, .*);")),
+            "leaf",
+            &["5:14"],
+            true,
+        ),
+        (
+            "a_wildcard_after_a_named_connection_after_a_wildcard",
+            format!("{leaf}{}", top("leaf u(.*, .a(a), .*);")),
+            "leaf",
+            &["5:21"],
+            true,
+        ),
+        (
+            "three_wildcards",
+            format!("{leaf}{}", top("leaf u(.*, .*, .*);")),
+            "leaf",
+            &["5:14", "5:18"],
+            true,
+        ),
+        (
+            "two_wildcards_of_an_interface_instance",
+            format!(
+                "interface bus(input logic a, input logic b);\nendinterface\n{}",
+                top("bus u(.*, .*);")
+            ),
+            "bus",
+            &["5:13"],
+            true,
+        ),
+        (
+            "two_wildcards_of_a_program_instance",
+            format!(
+                "program prog(input logic a, input logic b);\nendprogram\n{}",
+                top("prog u(.*, .*);")
+            ),
+            "prog",
+            &["5:14"],
+            true,
+        ),
+        (
+            "two_wildcards_of_a_checker_instance",
+            format!(
+                "checker chk(logic a, logic b);\nendchecker\n{}",
+                top("chk u(.*, .*);")
+            ),
+            "chk",
+            &["5:13"],
+            false,
+        ),
+        (
+            "two_wildcards_of_a_bound_instance",
+            format!(
+                "{leaf}module target;\n  logic a, b;\nendmodule\nmodule top;\n  target t();\nendmodule\n\
+                 bind target leaf u(.*, .*);\n"
+            ),
+            "leaf",
+            &["9:24"],
+            false,
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "repeated-wildcard");
+    let simulators = references();
+    for (index, (name, program, element, refused, icarus_reads)) in programs.iter().enumerate() {
+        let expected: Vec<String> = refused
+            .iter()
+            .map(|at| {
+                format!(
+                    "top.sv:{at}: error: `.*` shall appear at most once in the port \
+                     connections of an instance of `{element}`"
+                )
+            })
+            .collect();
+        assert_eq!(
+            ours(program).unwrap(),
+            expected,
+            "case {index} ({name}): make the record of docs/name-resolution-coverage.md again"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &simulators {
+            let (verdict, fragments): (_, Vec<String>) = if *simulator == "iverilog" {
+                let fragments = if *icarus_reads {
+                    Vec::new()
+                } else {
+                    vec!["syntax error".to_owned()]
+                };
+                (iverilog(&source, work.path(), index), fragments)
+            } else {
+                let fragments = refused
+                    .iter()
+                    .map(|at| format!("case{index}.sv:{at}: Duplicate .* in an instance"))
+                    .collect();
+                (verilator(&source), fragments)
+            };
+            assert!(
+                verdict_as_expected(&verdict, &fragments[..]),
+                "case {index} ({name}): {simulator} {version} reads a repeated `.*` otherwise \
+                 than docs/name-resolution-coverage.md records; make the record again: {verdict:?}"
             );
         }
     }
@@ -3630,7 +4789,9 @@ fn a_range_select_reversed_against_the_dimension_is_read_where_verilator_refuses
 /// `function int C::D::m()` in `C`, which each accepts, and on a class named
 /// through its package, `function int pk::G::f()`: each refuses it outside
 /// the package, before the class, with no prototype, with a second body and
-/// through a name the package does not declare as a class. Where they
+/// through a name the package does not declare as a class. Each refuses an
+/// `extern` prototype that no declaration outside the class completes, one
+/// beside a declaration that names another member or class included. Where they
 /// differ is the next test and `a_method_named_through_its_package_follows_the_standard`.
 #[test]
 fn out_of_block_methods_agree_with_verilator() {
@@ -3640,7 +4801,7 @@ fn out_of_block_methods_agree_with_verilator() {
     else {
         return;
     };
-    let programs: &[(&str, &str, &[&str])] = &[
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
             "extern_prototype_with_its_body_outside_the_class",
             concat!(
@@ -3648,6 +4809,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "function int C::m(int i); return i * 2; endfunction\n",
                 "module top; initial begin C c = new; $display(c.m(3)); end endmodule\n",
             ),
+            &[],
             &[],
         ),
         (
@@ -3661,6 +4823,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "extern not found that declares 'none'",
                 "Definition not found for extern prototype 'm'",
             ],
+            &["`C` declares no method `none`", "the method `m` of `C` is declared `extern`"],
         ),
         (
             "second_body_outside_the_class",
@@ -3670,6 +4833,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin C c = new; end endmodule\n",
             ),
             &["Duplicate declaration of function: 'm'"],
+            &["the method `m` of `C` has its body in the class"],
         ),
         (
             "body_of_a_nested_class_method_in_the_scope_of_the_outer_class",
@@ -3678,6 +4842,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "  function int D::m(); return q + r; endfunction endclass\n",
                 "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
             ),
+            &[],
             &[],
         ),
         (
@@ -3688,6 +4853,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
             ),
             &[],
+            &[],
         ),
         (
             "static_property_of_the_outer_class_read_by_name",
@@ -3696,6 +4862,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic C::D d = new; $display(d.f()); end endmodule\n",
             ),
             &[],
+            &[],
         ),
         (
             "property_of_the_outer_class_read_through_a_handle",
@@ -3703,6 +4870,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "class C; int q = 1; class D; C outer; function int f(); return outer.q; endfunction endclass endclass\n",
                 "module top; initial begin automatic C::D d = new; d.outer = new; $display(d.f()); end endmodule\n",
             ),
+            &[],
             &[],
         ),
         (
@@ -3713,6 +4881,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic C c = new; $display(c.f(1)); end endmodule\n",
             ),
             &[],
+            &[],
         ),
         (
             "argument_type_written_in_the_scope_of_the_class",
@@ -3721,6 +4890,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "function int C::f(C::T x); return x + 1; endfunction\n",
                 "module top; initial begin automatic C c = new; $display(c.f(1)); end endmodule\n",
             ),
+            &[],
             &[],
         ),
         (
@@ -3733,6 +4903,7 @@ fn out_of_block_methods_agree_with_verilator() {
             &[
                 "Package/class for 'External definition :: reference' not found: 'E'",
             ],
+            &["`C::E::m` names `E`", "the method `m` of `D` is declared `extern`"],
         ),
         (
             "nested_class_body_with_no_prototype",
@@ -3742,6 +4913,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin $display(1); end endmodule\n",
             ),
             &["extern not found that declares 'm'"],
+            &["`D` declares no method `m`"],
         ),
         (
             "second_body_for_a_nested_class_method",
@@ -3751,6 +4923,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
             ),
             &["Duplicate declaration of function: 'm'"],
+            &["the method `m` of `D` has its body in the class"],
         ),
         (
             "nested_class_body_in_another_scope_than_the_class",
@@ -3763,6 +4936,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "Package/class for 'External definition :: reference' not found: 'C'",
                 "Definition not found for extern prototype 'm'",
             ],
+            &["`C::D::m` is declared in another scope than the class `C`"],
         ),
         (
             "nested_class_body_before_the_class",
@@ -3774,6 +4948,7 @@ fn out_of_block_methods_agree_with_verilator() {
             &[
                 "Package/class for 'External definition :: reference' not found: 'C'",
             ],
+            &["`C::D::m` is declared before the class `C`"],
         ),
         (
             "return_type_the_class_does_not_declare",
@@ -3783,6 +4958,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic C c = new; $display(c.f()); end endmodule\n",
             ),
             &["Can't find typedef/interface: 'T'"],
+            &["`T` is not declared in class `C`"],
         ),
         // A nested class is named through the class that declares it, in
         // that class after its `endclass` (§8.23, §8.24).
@@ -3793,6 +4969,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "  function int C::D::m(); return q + r; endfunction endclass\n",
                 "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
             ),
+            &[],
             &[],
         ),
         // A class is named through its package, `function int pk::G::f()`
@@ -3809,6 +4986,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic pk::G h = new; $display(h.f(1)); end endmodule\n",
             ),
             &["Extern declaration's scope is not a defined class"],
+            &["`pk::G::f` is declared in another scope than the class `G`"],
         ),
         (
             "body_named_through_its_package_with_no_prototype",
@@ -3818,6 +4996,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic pk::G h = new; end endmodule\n",
             ),
             &["Definition not found for extern prototype 'f'"],
+            &["`pk::G` declares no method `none`", "the method `f` of `G` is declared `extern`"],
         ),
         (
             "second_body_named_through_its_package",
@@ -3827,6 +5006,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic pk::G h = new; end endmodule\n",
             ),
             &["Extern declaration's scope is not a defined class"],
+            &["the method `f` of `pk::G` has its body in the class"],
         ),
         (
             "body_named_through_a_name_the_package_does_not_declare_as_a_class",
@@ -3836,6 +5016,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic pk::G h = new; end endmodule\n",
             ),
             &["Package/class for ':: reference' not found: 'Nope'"],
+            &["`pk::Nope::f` names `Nope`", "the method `f` of `G` is declared `extern`"],
         ),
         (
             "body_before_the_class_named_through_its_package",
@@ -3846,6 +5027,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic pk::G h = new; end endmodule\n",
             ),
             &["Extern declaration's scope is not a defined class"],
+            &["`pk::G::f` is declared before the class `G`"],
         ),
         (
             "a_package_alone_before_the_method",
@@ -3855,21 +5037,193 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin automatic pk::G h = new; end endmodule\n",
             ),
             &["Extern declaration's scope is not a defined class"],
+            &["`pk::f` names `pk`, which is a package", "the method `f` of `G` is declared `extern`"],
+        ),
+        // A prototype with no body outside the class (§8.24), which each
+        // refuses at the prototype.
+        (
+            "extern_function_with_no_body",
+            concat!(
+                "class D; extern function int m(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_task_with_no_body",
+            concat!(
+                "class D; extern task m(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_constructor_with_no_body",
+            concat!(
+                "class D; extern function new(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'new'"],
+            &["the method `new` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_static_function_with_no_body",
+            concat!(
+                "class D; extern static function int m(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_virtual_function_with_no_body",
+            concat!(
+                "class D; extern virtual function int m(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_protected_function_with_no_body",
+            concat!(
+                "class D; extern protected function int m(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_local_function_with_no_body",
+            concat!(
+                "class D; extern local function int m(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_with_no_body_in_an_unused_class",
+            concat!(
+                "class D; extern function int m(); endclass\n",
+                "module top; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_with_no_body_in_a_nested_class",
+            concat!(
+                "class C; class D; extern function int m(); endclass endclass\n",
+                "module top; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_with_no_body_in_a_parameterized_class",
+            concat!(
+                "class D #(int N = 1); extern function int m(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_with_no_body_in_a_package",
+            concat!(
+                "package pk; class D; extern function int m(); endclass endpackage\n",
+                "module top; pk::D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_with_no_body_in_a_module",
+            concat!(
+                "module top; class D; extern function int m(); endclass\n",
+                "D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_with_no_body_in_an_interface",
+            concat!(
+                "interface bus; class D; extern function int m(); endclass endinterface\n",
+                "module top; bus b(); endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_with_a_body_in_a_derived_class_alone",
+            concat!(
+                "class D; extern function int m(); endclass\n",
+                "class E extends D; function int m(); return 1; endfunction endclass\n",
+                "module top; E q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "two_extern_methods_with_no_body",
+            concat!(
+                "class D; extern function int m(); extern task t(); endclass\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'", "Definition not found for extern prototype 't'"],
+            &["the method `m` of `D` is declared `extern`", "the method `t` of `D` is declared `extern`"],
+        ),
+        (
+            "body_for_a_method_a_derived_class_inherits",
+            concat!(
+                "class D; extern function int m(); endclass class E extends D; endclass\n",
+                "function int E::m(); return 1; endfunction\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["`E` declares no method `m`", "the method `m` of `D` is declared `extern`"],
+        ),
+        (
+            "extern_function_of_an_interface_class",
+            concat!(
+                "interface class D; extern function int m(); endclass\n",
+                "module top; endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'm'"],
+            &["`m` is a method of interface class `D` that is not pure virtual"],
+        ),
+        (
+            "a_task_for_the_prototype_of_a_function",
+            concat!(
+                "class D; extern function int m(); endclass\n",
+                "task D::m(); endtask\n",
+                "module top; D q = new; endmodule\n",
+            ),
+            &["In prototype for 'm', return data type does not match"],
+            &["the prototype of `m` in `D` is a function"],
+        ),
+        (
+            "pure_virtual_function_with_no_body",
+            concat!(
+                "virtual class D; pure virtual function int m(); endclass\n",
+                "module top; endmodule\n",
+            ),
+            &[],
+            &[],
         ),
     ];
     let work = Scratch::new("iapyx-names", "out-of-block");
     let mut failures = Vec::new();
-    for (index, &(name, program, errors)) in programs.iter().enumerate() {
+    for (index, &(name, program, errors, reported)) in programs.iter().enumerate() {
         let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
         let ours = ours(program);
         eprintln!("case {index} ({name}): {ours:?}");
-        let as_expected = match (&ours, errors.is_empty()) {
-            (Ok(diagnostics), true) => diagnostics.is_empty(),
-            (Ok(diagnostics), false) => diagnostics.len() == 1 && diagnostics[0].contains("::"),
-            (Err(_), _) => false,
-        };
-        if !as_expected {
+        if !ours_as_expected(&ours, reported) {
             failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
         }
         let verdict = verilator(&source);
@@ -3948,6 +5302,486 @@ fn a_method_named_through_its_package_follows_the_standard() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A constraint declared outside its class, `constraint D::k { ... }`
+/// (IEEE 1800 §18.5.1), with what Verilator 5.054 and the resolver report,
+/// each by a fragment, and nothing for a program accepted. Icarus Verilog
+/// 13.0 refuses the prototype of a constraint at syntax, so Verilator is the
+/// one reference. Each program ends with a module `top` that constructs a
+/// `D`, unless it declares `top` itself.
+struct OutsideConstraint<'a> {
+    name: &'a str,
+    program: &'a str,
+    verilator: &'a [&'a str],
+    ours: &'a [&'a str],
+}
+
+/// Holds Verilator and the resolver each to its own verdict on each program.
+fn check_outside_constraints(scratch: &str, programs: &[OutsideConstraint<'_>]) {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let work = Scratch::new("iapyx-names", scratch);
+    let mut failures = Vec::new();
+    for (index, probe) in programs.iter().enumerate() {
+        let name = probe.name;
+        let mut program = probe.program.to_owned();
+        if !program.contains("module top;") {
+            program.push_str("module top; D q = new; endmodule\n");
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        let ours = ours(&program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        if !ours_as_expected(&ours, probe.ours) {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let verdict = verilator(&source);
+        if !verdict_as_expected(&verdict, probe.verilator) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Verilator 5.054 and the resolver agree on a constraint whose block is
+/// written outside its class, in the scope of the class and after it (IEEE
+/// 1800 §18.5.1). Each reads the names of the block in the class, whatever
+/// the enclosing scope declares, and the block declares no name in that
+/// scope. Each refuses a name nothing declares, a block for no prototype, a
+/// second block and one before the class. Each refuses an `extern` prototype
+/// with no block, and accepts the implicit form without one. Where they
+/// differ is `external_constraint_disagreements_with_verilator_follow_the_standard`.
+#[test]
+fn external_constraints_agree_with_verilator() {
+    macro_rules! class {
+        () => {
+            "class D; rand int d; extern constraint k; endclass\n"
+        };
+    }
+    macro_rules! block {
+        () => {
+            "constraint D::k { d > 3; }\n"
+        };
+    }
+    const NO_PROTOTYPE: &str = "extern not found that declares 'k'";
+    const SECOND: &str = "Duplicate declaration of constraint: 'k'";
+    const NO_CLASS: &str = "Package/class for 'External definition :: reference' not found: 'D'";
+    let accepted = |name, program| OutsideConstraint {
+        name,
+        program,
+        verilator: &[],
+        ours: &[],
+    };
+    check_outside_constraints(
+        "external-constraints",
+        &[
+            accepted("a property of the class", concat!(class!(), block!())),
+            accepted(
+                "a property a variable of the unit has the name of",
+                concat!("int d;\n", class!(), block!()),
+            ),
+            accepted(
+                "an inherited property",
+                concat!(
+                    "class B; rand int e; endclass\n",
+                    "class D extends B; rand int d; extern constraint k; endclass\n",
+                    "constraint D::k { d > e; }\n",
+                ),
+            ),
+            accepted(
+                "a local property",
+                concat!(
+                    "class D; local rand int d; extern constraint k; endclass\n",
+                    block!(),
+                ),
+            ),
+            accepted(
+                "an enum literal of the class",
+                concat!(
+                    "class D; typedef enum {A, B} e_t; rand e_t d; extern constraint k; endclass\n",
+                    "constraint D::k { d == A; }\n",
+                ),
+            ),
+            accepted(
+                "a method of the class",
+                concat!(
+                    "class D; rand int d; function int f(); return 3; endfunction\n",
+                    "  extern constraint k; endclass\n",
+                    "constraint D::k { d > f(); }\n",
+                ),
+            ),
+            accepted(
+                "a property through a handle",
+                concat!(
+                    "class H; rand int e; endclass\n",
+                    "class D; rand int d; rand H h; extern constraint k; endclass\n",
+                    "constraint D::k { d > h.e; }\n",
+                ),
+            ),
+            accepted(
+                "this and super",
+                concat!(
+                    "class B; rand int b; endclass\n",
+                    "class D extends B; rand int d; extern constraint k; endclass\n",
+                    "constraint D::k { this.d > super.b; }\n",
+                ),
+            ),
+            accepted(
+                "the implicit prototype",
+                concat!("class D; rand int d; constraint k; endclass\n", block!()),
+            ),
+            accepted(
+                "each form of a constraint",
+                concat!(
+                    "class D; rand int d, e; rand bit b; extern constraint k; endclass\n",
+                    "constraint D::k { solve b before d; b -> d > 3; if (b) e > 1; else e < 1;\n",
+                    "  d inside {1, [4:e]}; soft d > 2; }\n",
+                ),
+            ),
+            accepted(
+                "a parameterized class",
+                concat!(
+                    "class D #(int N = 4); rand int d; extern constraint k; endclass\n",
+                    "constraint D::k { d > N; }\n",
+                ),
+            ),
+            accepted(
+                "a parameter between the class and the block",
+                concat!(
+                    class!(),
+                    "parameter P = 3;\n",
+                    "constraint D::k { d > P; }\n",
+                ),
+            ),
+            accepted(
+                "a class and its block in a package",
+                concat!(
+                    "package pk;\n",
+                    class!(),
+                    block!(),
+                    "endpackage\n",
+                    "module top; pk::D q = new; endmodule\n",
+                ),
+            ),
+            accepted(
+                "a class and its block in a module",
+                concat!(
+                    "module top;\n",
+                    class!(),
+                    block!(),
+                    "D q = new; endmodule\n"
+                ),
+            ),
+            accepted(
+                "two classes with a constraint of one name",
+                concat!(
+                    class!(),
+                    block!(),
+                    "class E; rand int e; extern constraint k; endclass\n",
+                    "constraint E::k { e > 3; }\n",
+                ),
+            ),
+            accepted(
+                "a variable of the scope with the name of the constraint",
+                concat!(class!(), "int k;\n", block!()),
+            ),
+            accepted(
+                "constraint_mode of the constraint",
+                concat!(
+                    class!(),
+                    block!(),
+                    "module top; D q = new; initial q.k.constraint_mode(0); endmodule\n",
+                ),
+            ),
+            OutsideConstraint {
+                name: "a name nothing declares",
+                program: concat!(class!(), "constraint D::k { d > nosuch; }\n"),
+                verilator: &["Can't find definition of variable: 'nosuch'"],
+                ours: &["`nosuch` is not declared"],
+            },
+            OutsideConstraint {
+                name: "a class with no prototype",
+                program: concat!("class D; rand int d; endclass\n", block!()),
+                verilator: &[NO_PROTOTYPE],
+                ours: &["`D` declares no constraint `k`"],
+            },
+            OutsideConstraint {
+                name: "a name that is no class",
+                program: concat!("int D;\n", block!(), "module top; endmodule\n"),
+                verilator: &[NO_CLASS],
+                ours: &["`D::k` names `D`, which the scope does not declare as a class"],
+            },
+            OutsideConstraint {
+                name: "a second block",
+                program: concat!(class!(), block!(), block!()),
+                verilator: &[SECOND],
+                ours: &["`D::k` is declared outside the class again"],
+            },
+            OutsideConstraint {
+                name: "a constraint with its block in the class",
+                program: concat!(
+                    "class D; rand int d; constraint k { d > 1; } endclass\n",
+                    block!(),
+                ),
+                verilator: &[SECOND],
+                ours: &["the constraint `k` of `D` has its block in the class"],
+            },
+            OutsideConstraint {
+                name: "a pure constraint",
+                program: concat!(
+                    "virtual class D; rand int d; pure constraint k; endclass\n",
+                    block!(),
+                    "class E extends D; constraint k { d > 3; } endclass\n",
+                    "module top; E q = new; endmodule\n",
+                ),
+                verilator: &[SECOND],
+                ours: &["the constraint `k` of `D` is pure"],
+            },
+            OutsideConstraint {
+                name: "a block before the class",
+                program: concat!(block!(), class!()),
+                verilator: &[NO_CLASS],
+                ours: &["`D::k` is declared before the class `D`"],
+            },
+            OutsideConstraint {
+                name: "a prototype with no block",
+                program: "class D; rand int d; extern constraint k; endclass\n",
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a static prototype with no block",
+                program: "class D; rand int d; extern static constraint k; endclass\n",
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a prototype with no block in an unused class",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass\n",
+                    "module top; endmodule\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a prototype with no block in a nested class",
+                program: concat!(
+                    "class C; class D; rand int d; extern constraint k; endclass endclass\n",
+                    "module top; endmodule\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a prototype with no block in a parameterized class",
+                program: "class D #(int N = 1); rand int d; extern constraint k; endclass\n",
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a prototype with no block in a package",
+                program: concat!(
+                    "package pk; class D; rand int d; extern constraint k; endclass endpackage\n",
+                    "module top; pk::D q = new; endmodule\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a prototype with no block in a module",
+                program: concat!(
+                    "module top; class D; rand int d; extern constraint k; endclass\n",
+                    "D q = new; endmodule\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a prototype with no block in an interface",
+                program: concat!(
+                    "interface bus; class D; rand int d; extern constraint k; endclass endinterface\n",
+                    "module top; bus b(); endmodule\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a block in a derived class alone",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass\n",
+                    "class E extends D; constraint k { d > 1; } endclass\n",
+                    "module top; E q = new; endmodule\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "two prototypes with no block",
+                program: "class D; rand int d; extern constraint j; extern constraint k; endclass\n",
+                verilator: &["Definition not found for extern prototype 'j'", "Definition not found for extern prototype 'k'"],
+                ours: &["the constraint `j` of `D` is declared `extern`", "the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a block for another name beside a prototype",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass\n",
+                    "constraint D::n { d > 3; }\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'", "extern not found that declares 'n'"],
+                ours: &["`D` declares no constraint `n`", "the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "a block for a constraint a derived class inherits",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass class E extends D; endclass\n",
+                    "constraint E::k { d > 3; }\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["`E` declares no constraint `k`", "the constraint `k` of `D` is declared `extern`"],
+            },
+            OutsideConstraint {
+                name: "an extern constraint of an interface class",
+                program: concat!(
+                    "interface class D; extern constraint k; endclass\n",
+                    "module top; endmodule\n",
+                ),
+                verilator: &["Definition not found for extern prototype 'k'"],
+                ours: &["`k` is a constraint block of interface class `D`"],
+            },
+            accepted(
+                "the implicit prototype with no block",
+                "class D; rand int d; constraint k; endclass\n",
+            ),
+            accepted(
+                "a static implicit prototype with no block",
+                "class D; rand int d; static constraint k; endclass\n",
+            ),
+            accepted(
+                "a pure constraint nothing overrides",
+                concat!(
+                    "virtual class D; rand int d; pure constraint k; endclass\n",
+                    "module top; endmodule\n",
+                ),
+            ),
+            accepted(
+                "static on both the extern prototype and the block",
+                concat!(
+                    "class D; rand int d; extern static constraint k; endclass\n",
+                    "static constraint D::k { d > 3; }\n",
+                ),
+            ),
+            accepted(
+                "static on both the implicit prototype and the block",
+                concat!(
+                    "class D; rand int d; static constraint k; endclass\n",
+                    "static constraint D::k { d > 3; }\n",
+                ),
+            ),
+        ],
+    );
+}
+
+/// Where Verilator 5.054 differs from IEEE 1800-2017 on a constraint
+/// declared outside its class, the resolver follows the standard. §18.5.1:
+/// the block is in the scope of the class, so one in a module for a class
+/// of the compilation unit is outside it; Verilator reads it. A nested
+/// class is declared in the scope of its outer class (§8.23), where its
+/// constraint is completed, and a class is named through its package
+/// (§26.2) and through `$unit` (§3.12.1) there as anywhere, as in
+/// `function int pk::D::m()`; Verilator refuses the first at syntax and the
+/// others as unsupported. §18.5.11: `static` is written on both the prototype
+/// and the block, or on neither; Verilator accepts it on one alone.
+#[test]
+fn external_constraint_disagreements_with_verilator_follow_the_standard() {
+    const UNSUPPORTED: &str = "Unsupported: extern constraint definition with class-in-class";
+    check_outside_constraints(
+        "external-constraints-differ",
+        &[
+            OutsideConstraint {
+                name: "a block in another scope than the class",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass\n",
+                    "module top; constraint D::k { d > 3; }\n",
+                    "D q = new; endmodule\n",
+                ),
+                verilator: &[],
+                ours: &["`D::k` is declared in another scope than the class `D`"],
+            },
+            OutsideConstraint {
+                name: "a nested class, in the class that declares it",
+                program: concat!(
+                    "class C; class D; rand int d; extern constraint k; endclass\n",
+                    "constraint D::k { d > 3; } endclass\n",
+                    "module top; C::D q = new; endmodule\n",
+                ),
+                verilator: &["syntax error, unexpected IDENTIFIER-::"],
+                ours: &[],
+            },
+            OutsideConstraint {
+                name: "a class named through its package",
+                program: concat!(
+                    "package pk; class D; rand int d; extern constraint k; endclass\n",
+                    "constraint pk::D::k { d > 3; } endpackage\n",
+                    "module top; pk::D q = new; endmodule\n",
+                ),
+                verilator: &[UNSUPPORTED],
+                ours: &[],
+            },
+            OutsideConstraint {
+                name: "a class named through the unit",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass\n",
+                    "constraint $unit::D::k { d > 3; }\n",
+                ),
+                verilator: &[UNSUPPORTED],
+                ours: &[],
+            },
+            OutsideConstraint {
+                name: "static on the extern prototype alone",
+                program: concat!(
+                    "class D; rand int d; extern static constraint k; endclass\n",
+                    "constraint D::k { d > 3; }\n",
+                ),
+                verilator: &[],
+                ours: &["the prototype of `k` in `D` is `static` and `D::k` is not"],
+            },
+            OutsideConstraint {
+                name: "static on the implicit prototype alone",
+                program: concat!(
+                    "class D; rand int d; static constraint k; endclass\n",
+                    "constraint D::k { d > 3; }\n",
+                ),
+                verilator: &[],
+                ours: &["the prototype of `k` in `D` is `static` and `D::k` is not"],
+            },
+            OutsideConstraint {
+                name: "static on the block of an extern prototype alone",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass\n",
+                    "static constraint D::k { d > 3; }\n",
+                ),
+                verilator: &[],
+                ours: &["`D::k` is `static` and its prototype in `D` is not"],
+            },
+            OutsideConstraint {
+                name: "static on the block of an implicit prototype alone",
+                program: concat!(
+                    "class D; rand int d; constraint k; endclass\n",
+                    "static constraint D::k { d > 3; }\n",
+                ),
+                verilator: &[],
+                ours: &["`D::k` is `static` and its prototype in `D` is not"],
+            },
+        ],
+    );
+}
+
 /// Icarus Verilog 13.0 reads no class, so Verilator 5.054 is the one
 /// reference for a parameterized class (IEEE 1800 §8.25). It and the
 /// resolver accept a member of a value whose declared type is a type
@@ -3965,12 +5799,6 @@ fn a_method_named_through_its_package_follows_the_standard() {
 /// that rule alone.
 #[test]
 fn parameterized_classes_agree_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     let classes = concat!(
         "class D; int m; endclass\n",
         "class E; int n; endclass\n",
@@ -4222,25 +6050,13 @@ fn parameterized_classes_agree_with_verilator() {
             &["a type parameter override requires a type"],
         ),
     ];
-    let work = Scratch::new("iapyx-names", "parameterized-classes");
-    let mut failures = Vec::new();
-    for (index, &(name, body, errors, ours_expected)) in programs.iter().enumerate() {
-        let program = format!("{classes}{body}");
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, &program).expect("the source");
-        let ours = ours(&program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, errors) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator_by(
+        "parameterized-classes",
+        programs
+            .iter()
+            .map(|&(name, body, errors, ours)| (name, format!("{classes}{body}"), errors, ours)),
+        verilator,
+    );
 }
 
 /// A parameterized base that declares no constructor has an implicit one
@@ -4483,12 +6299,6 @@ fn super_new_placement_disagreements_follow_the_standard() {
 /// instance (§6.20.3); the wording of its refusal is Verilator's own.
 #[test]
 fn aggregates_given_to_type_parameters_agree_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     let classes = concat!(
         "class D; int m; endclass\n",
         "class C #(type T = int); T x; T y; endclass\n",
@@ -4717,40 +6527,114 @@ fn aggregates_given_to_type_parameters_agree_with_verilator() {
             ],
         ),
     ];
-    let work = Scratch::new("iapyx-names", "aggregate-type-parameters");
-    let mut failures = Vec::new();
-    for (index, &(name, body, errors, ours_expected)) in programs.iter().enumerate() {
-        let program = format!("{classes}{body}");
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, &program).expect("the source");
-        let ours = ours(&program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        let as_expected = match &ours {
-            Ok(diagnostics) => {
-                diagnostics.len() == ours_expected.len()
-                    && ours_expected
-                        .iter()
-                        .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)))
-            }
-            Err(_) => false,
-        };
-        if !as_expected {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator(&source);
-        let as_expected = match &verdict {
-            Ok(()) => errors.is_empty(),
-            Err(diagnostics) => {
-                !errors.is_empty() && errors.iter().all(|error| diagnostics.contains(error))
-            }
-        };
-        if !as_expected {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
+    check_with_verilator_by(
+        "aggregate-type-parameters",
+        programs
+            .iter()
+            .map(|&(name, body, errors, ours)| (name, format!("{classes}{body}"), errors, ours)),
+        verilator,
+    );
+}
+
+/// A struct, a union or an enum that a typedef of a specialization gives a
+/// type parameter declares its members where it is written (IEEE 1800 §7.2,
+/// §6.19), whether the typedef is the type of a variable or the base of one
+/// class or of two (§8.26). Verilator 5.054 is the one reference, Icarus
+/// Verilog 13.0 reading no class. In each of the three it refuses a field
+/// or an enum name declared twice at the second declaration, where the
+/// resolver reports it once, and both read a field of a struct whose fields
+/// differ. They disagree on `enum {Z[2]}`, where each is held to its own
+/// verdict: Verilator expands the range (§6.19.2), which the resolver
+/// reports it does not, once in each of the three.
+#[test]
+fn aggregates_a_base_typedef_gives_a_type_parameter_agree_with_verilator() {
+    type Verdicts = (&'static [&'static str], &'static [&'static str]);
+    let readers = [
+        ("no_class_extends_the_typedef", "", "td_t"),
+        (
+            "one_class_extends_the_typedef",
+            "class D extends td_t; endclass\n",
+            "D",
+        ),
+        (
+            "two_classes_extend_the_typedef",
+            "class D extends td_t; endclass\nclass E extends td_t; endclass\n",
+            "D",
+        ),
+    ];
+    let arguments: [(&str, &str, &str, Verdicts); 5] = [
+        (
+            "a_struct_field_declared_twice",
+            "struct packed {int z; int z;}",
+            "d.f.z",
+            (
+                &[
+                    ":2:38: Duplicate declaration of MEMBERDTYPE 'z'",
+                    ":2:31: ... Location of original declaration",
+                ],
+                &["top.sv:2:38: error: `z` is already declared in this scope as a variable; the first declaration is at 2:31"],
+            ),
+        ),
+        (
+            "a_union_member_declared_twice",
+            "union packed {int z; int z;}",
+            "d.f.z",
+            (
+                &[
+                    ":2:37: Duplicate declaration of MEMBERDTYPE 'z'",
+                    ":2:30: ... Location of original declaration",
+                ],
+                &["top.sv:2:37: error: `z` is already declared in this scope as a variable; the first declaration is at 2:30"],
+            ),
+        ),
+        (
+            "an_enum_name_declared_twice",
+            "enum {Z, Z}",
+            "d.f",
+            (
+                &[
+                    ":2:21: Duplicate declaration of enum value: Z",
+                    ":2:18: ... Location of original declaration",
+                ],
+                &["top.sv:2:21: error: `Z` is already declared in this scope as an enum literal; the first declaration is at 2:18"],
+            ),
+        ),
+        // Verilator expands the range (§6.19.2); the resolver does not yet.
+        (
+            "an_enum_name_with_a_range",
+            "enum {Z[2]}",
+            "d.f",
+            (
+                &[],
+                &["top.sv:2:19: error: expanding the range of enum literal `Z` requires constant evaluation"],
+            ),
+        ),
+        (
+            "a_struct_whose_fields_differ",
+            "struct packed {int z; int w;}",
+            "d.f.z",
+            (&[], &[]),
+        ),
+    ];
+    let mut programs = Vec::new();
+    for (argument_name, argument, read, verdicts) in arguments {
+        for (reader, classes, handle) in readers {
+            programs.push((
+                format!("{argument_name}_where_{reader}"),
+                format!(
+                    "class C #(type X = int); X f; endclass\n\
+                     typedef C#({argument}) td_t;\n\
+                     {classes}module top; {handle} d; int y; initial y = {read}; endmodule\n"
+                ),
+                verdicts,
             ));
         }
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let programs: Vec<_> = programs
+        .iter()
+        .map(|(name, program, (errors, ours))| (name.as_str(), program.as_str(), *errors, *ours))
+        .collect();
+    check_with_verilator("aggregates-through-a-base-typedef", &programs);
 }
 
 /// The out-of-block declaration of a parameterized class method may name
@@ -4797,12 +6681,6 @@ fn parameterized_external_method_return_types_agree_with_verilator() {
 /// to its own verdict.
 #[test]
 fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     let classes = concat!(
         "class C #(int p = 1); int a = C::p; extern function int h(); endclass\n",
         "function int C::h(); return C::p; endfunction\n",
@@ -5011,24 +6889,13 @@ fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
             &["`x` is a property of the class `D` that is not static"],
         ),
     ];
-    let work = Scratch::new("iapyx-names", "scope-operator");
-    let mut failures = Vec::new();
-    for (index, (name, program, verilator_expected, ours_expected)) in programs.iter().enumerate() {
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator_strict(&source);
-        if !verdict_as_expected(&verdict, verilator_expected) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator_by(
+        "scope-operator",
+        programs
+            .iter()
+            .map(|(name, program, errors, ours)| (*name, program, *errors, *ours)),
+        verilator_strict,
+    );
 }
 
 /// Where a class member is read (IEEE 1800 §8.10, §8.18). Verilator 5.054
@@ -5050,12 +6917,6 @@ fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
 /// `constructors_declared_local_or_protected_agree_with_verilator`.
 #[test]
 fn class_member_access_agrees_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     let hidden = |member: &str, qualifier: &str| {
         format!("'{member}' is hidden as '{qualifier}' within this context")
     };
@@ -5841,25 +7702,15 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
         };
         programs.push((label, program, verdict));
     }
-    let work = Scratch::new("iapyx-names", "member-access");
-    let mut failures = Vec::new();
-    for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()
-    {
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, verilator_expected) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator_by(
+        "member-access",
+        programs
+            .iter()
+            .map(|(name, program, (verilator_expected, ours_expected))| {
+                (*name, program, verilator_expected, ours_expected)
+            }),
+        verilator,
+    );
 }
 
 /// A constructor declared `local` is called in its class alone, and one
@@ -5886,12 +7737,6 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
 /// fifty-eight programs.
 #[test]
 fn constructors_declared_local_or_protected_agree_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     let hidden = |qualifier: &str| format!("'new' is hidden as '{qualifier}' within this context");
     let ours_hidden =
         |qualifier: &str, owner: &str| format!("`new` is `{qualifier}` in the class `{owner}`");
@@ -6364,25 +8209,15 @@ fn constructors_declared_local_or_protected_agree_with_verilator() {
             if allowed { accepted.clone() } else { refused(hidden("protected"), ours_hidden("protected", "B")) },
         ));
     }
-    let work = Scratch::new("iapyx-names", "constructors");
-    let mut failures = Vec::new();
-    for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()
-    {
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, verilator_expected) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator_by(
+        "constructors",
+        programs
+            .iter()
+            .map(|(name, program, (verilator_expected, ours_expected))| {
+                (*name, program, verilator_expected, ours_expected)
+            }),
+        verilator,
+    );
 }
 
 /// Annex A of IEEE 1800-2017 requires expressions in return statements and
@@ -6500,12 +8335,6 @@ fn a_new_as_a_return_value_or_an_argument_is_refused_at_syntax_by_the_references
 /// type it names; the same test holds that program to its own verdict.
 #[test]
 fn members_after_a_type_or_a_class_name_agree_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     type Verdicts = (Vec<String>, Vec<String>);
     let refused = |verilator: &str, ours: String| (vec![verilator.to_owned()], vec![ours]);
     let accepted: Verdicts = (Vec::new(), Vec::new());
@@ -6708,25 +8537,15 @@ fn members_after_a_type_or_a_class_name_agree_with_verilator() {
             accepted.clone(),
         ),
     ];
-    let work = Scratch::new("iapyx-names", "type-dots");
-    let mut failures = Vec::new();
-    for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()
-    {
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, verilator_expected) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator_by(
+        "type-dots",
+        programs
+            .iter()
+            .map(|(name, program, (verilator_expected, ours_expected))| {
+                (*name, program, verilator_expected, ours_expected)
+            }),
+        verilator,
+    );
 }
 
 /// Where Verilator 5.054 differs from IEEE 1800-2017 on a method of a nested
@@ -7462,9 +9281,13 @@ fn checker_disagreements_with_verilator_follow_the_standard() {
 /// §23.11): the ports and the parameters of the instantiation refer to
 /// objects from the viewpoint of the target, so a name of the scope the
 /// directive is written in is not seen and a hierarchical name is read
-/// from the target; the connections are checked as those of any
-/// instantiation; and an instance name that clashes with a name of the
-/// target is refused.
+/// from the target; a package is named before `::` there, as the package
+/// name space is apart from that of the compilation unit (§3.13), and a
+/// value, a type and a port connection are read through it (§26.3); a
+/// hierarchical name reads the type the directive gives a type parameter
+/// of the instance it binds, written before the directive as after it
+/// (§23.6); the connections are checked as those of any instantiation; and
+/// an instance name that clashes with a name of the target is refused.
 #[test]
 fn bind_directives_agree_with_verilator() {
     check_ports(
@@ -7533,6 +9356,66 @@ fn bind_directives_agree_with_verilator() {
                     "module cpu; parameter P = 4; import p::*; endmodule\n",
                     "module top; parameter P = 8; cpu c(); endmodule\n",
                     "bind cpu sub #(.W(P)) s(V);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_value_read_through_a_package",
+                program: concat!(
+                    "package p; parameter int N = 3; endpackage\n",
+                    "module child #(int W = 1); logic [W-1:0] v; endmodule\n",
+                    "module m; endmodule\n",
+                    "module top; m a(); endmodule\n",
+                    "bind m child #(.W(p::N)) u();\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_type_read_through_a_package",
+                program: concat!(
+                    "package p; typedef struct packed {int c; int d;} t_t; endpackage\n",
+                    "module child #(type U = int); U v; endmodule\n",
+                    "module m; endmodule\n",
+                    "module top; m a(); initial $display(a.u.v.c); endmodule\n",
+                    "bind m child #(.U(p::t_t)) u();\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_port_connection_read_through_a_package",
+                program: concat!(
+                    "package p; logic sig; endpackage\n",
+                    "module child(input logic i); endmodule\n",
+                    "module m; endmodule\n",
+                    "module top; m a(); endmodule\n",
+                    "bind m child u(.i(p::sig));\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_bound_instance_read_before_its_directive",
+                program: concat!(
+                    "package p; typedef struct packed {int c; int d;} t_t; endpackage\n",
+                    "module child #(type U = int); U v; endmodule\n",
+                    "module m; endmodule\n",
+                    "module top; m a(); initial $display(a.u.v.c);\n",
+                    "bind m child #(.U(p::t_t)) u(); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_bound_instance_read_after_its_directive",
+                program: concat!(
+                    "package p; typedef struct packed {int c; int d;} t_t; endpackage\n",
+                    "module child #(type U = int); U v; endmodule\n",
+                    "module m; endmodule\n",
+                    "module top; m a(); bind m child #(.U(p::t_t)) u();\n",
+                    "initial $display(a.u.v.c); endmodule\n",
                 ),
                 verilator: "",
                 ours: &[],
@@ -7716,6 +9599,18 @@ fn bind_disagreements_with_verilator_follow_the_standard() {
                 ),
                 verilator: "",
                 ours: &["`q` is declared in the compilation unit"],
+            },
+            Port {
+                name: "a_typedef_of_the_compilation_unit",
+                program: concat!(
+                    "typedef struct packed {int c; int d;} t_t;\n",
+                    "module sub #(type U = int); U v; endmodule\n",
+                    "module cpu; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub #(.U(t_t)) s();\n",
+                ),
+                verilator: "",
+                ours: &["`t_t` is declared in the compilation unit"],
             },
             Port {
                 name: "a_program_as_the_target_scope",
@@ -8702,12 +10597,6 @@ fn configuration_disagreements_with_the_references_follow_the_standard() {
 /// chain of base classes that is no cycle, both accept.
 #[test]
 fn a_class_that_extends_itself_agrees_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     let itself = "Attempting to extend class 'A' from itself";
     let reported = "`A` extends itself: a class cannot be its own base class";
     let at_class = format!("top.sv:1:17: error: {reported}");
@@ -8736,24 +10625,1166 @@ fn a_class_that_extends_itself_agrees_with_verilator() {
             &[],
         ),
     ];
-    let work = Scratch::new("iapyx-names", "self-extending-class");
-    let mut failures = Vec::new();
-    for (index, &(name, program, errors, ours_expected)) in programs.iter().enumerate() {
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+    check_with_verilator("self-extending-class", programs);
+}
+
+/// An `extends` and an `implements` clause take a class type (IEEE 1800
+/// §8.13, §8.26.2, A.1.2). A typedef that declares a dimension names an
+/// array of class handles (§6.18, §7.4), which is none, and so does a
+/// typedef of that typedef; the scalar typedef names the class. Verilator
+/// 5.054 separates the two in every row: it refuses the array at the name in
+/// the clause and elaborates the scalar. It reads a second typedef of the
+/// array as unsupported, where the standard has no rule against the form.
+///
+/// Icarus Verilog 13.0 separates them where it reads the program: by the
+/// simple name of the typedef, for a fixed-size array and for a second
+/// typedef. It reads no queue, dynamic array or associative array of a
+/// class, and reports that beside the clause. It refuses a typedef named
+/// through a class, a specialization and an interface class at syntax, and
+/// does not find a typedef named through a package, for the scalar as for
+/// the array, so it does not separate the two in those rows.
+#[test]
+fn a_typedef_of_an_array_of_a_class_in_extends_or_implements_matches_the_references() {
+    use array_base::{DIMENSIONS, FORMS};
+
+    let not_found = "Class for 'extends' not found: 'Via'";
+    let no_base = "Base type of D is not a class";
+    let syntax = "syntax error";
+    // The name of a probe, its program, the fragment of what Verilator and
+    // Icarus Verilog say of it, and the diagnostics of the resolver.
+    let mut probes: Vec<(String, String, String, &str, Vec<String>)> = Vec::new();
+    for form in &FORMS {
+        // What Verilator says of the array, and Icarus Verilog of the array
+        // and of the scalar, which Verilator elaborates in every form.
+        let (verilator, iverilog, iverilog_scalar) = match form.name {
+            "simple_name" => (not_found, no_base, ""),
+            "in_a_package" => (not_found, no_base, no_base),
+            "implements" => ("Class for 'implements' not found: 'Via'", syntax, syntax),
+            _ => (not_found, syntax, syntax),
+        };
+        // Verilator reports the array at the typedef in the clause.
+        let array = |name: String, program: String, verilator: &str, iverilog| {
+            let refused = format!(".sv:{}: {verilator}", form.typedef_at(&program));
+            let reported = form.reported("top.sv", &program);
+            (name, program, refused, iverilog, reported)
+        };
+        // Each kind of array by the simple name of the typedef, and a
+        // fixed-size array in the other forms.
+        let simple = form.name == "simple_name";
+        for dimension in &DIMENSIONS[..if simple { DIMENSIONS.len() } else { 1 }] {
+            let name = format!("{}{dimension}", form.name);
+            probes.push(array(name, form.typedef(dimension), verilator, iverilog));
         }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, errors) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
+        let scalar = format!("{}_scalar", form.name);
+        probes.push((
+            scalar,
+            form.typedef(""),
+            String::new(),
+            iverilog_scalar,
+            Vec::new(),
+        ));
+        if simple {
+            probes.push(array(
+                "second_typedef".to_owned(),
+                form.second_typedef(DIMENSIONS[0]),
+                "Unsupported: TYPEDEF 'Via' in 'class extends'",
+                no_base,
+            ));
+            probes.push((
+                "second_typedef_scalar".to_owned(),
+                form.second_typedef(""),
+                String::new(),
+                "",
+                Vec::new(),
             ));
         }
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let reported: Vec<Vec<&str>> = probes
+        .iter()
+        .map(|(.., reported)| reported.iter().map(String::as_str).collect())
+        .collect();
+    let programs: Vec<Typed<'_>> = probes
+        .iter()
+        .zip(&reported)
+        .map(|((name, program, verilator, iverilog, _), ours)| Typed {
+            name,
+            program,
+            verilator,
+            iverilog,
+            ours,
+        })
+        .collect();
+    check_typed("array-typedef-base", &programs);
+}
+
+/// The `extends` clause of a class may name a type parameter of its own
+/// header, `class D #(type T = Via) extends T`, and takes the class a
+/// specialization gives that parameter (IEEE 1800 §8.25); the clause takes a
+/// class type (§8.13, §8.26.2, A.1.2). A specialization that gives the
+/// parameter a typedef of an array of class handles (§6.18, §7.4), or a
+/// built-in type, is refused by Verilator 5.054, `Attempting to extend using
+/// non-class`, at the argument that gives the type: the default in the class
+/// header or the assignment at a use, where the resolver reports the name of
+/// the parameter in the clause. A specialization that gives a class
+/// elaborates.
+///
+/// Icarus Verilog 13.0 stops with a syntax error at the parameterized class
+/// header of every row, the legal ones included, so it does not separate the
+/// rows and only Verilator holds them.
+#[test]
+fn a_base_that_is_a_header_type_parameter_given_no_class_matches_the_references() {
+    use array_base::PARAMETER_FORMS;
+
+    let not_a_class = "Attempting to extend using non-class";
+    let syntax = "syntax error";
+    // The name of a probe, its program, the fragment of what Verilator and
+    // Icarus Verilog say of it, and the diagnostics of the resolver.
+    let mut probes: Vec<(String, String, String, &str, Vec<String>)> = Vec::new();
+    for form in &PARAMETER_FORMS {
+        let program = form.no_class();
+        let refused = format!(".sv:{}: {not_a_class}", form.verilator_at(&program));
+        let reported = form.reported("top.sv", &program);
+        probes.push((
+            format!("{}_no_class", form.name),
+            program,
+            refused,
+            syntax,
+            reported,
+        ));
+        let program = form.a_class();
+        let reported = form.scalar_reported("top.sv", &program);
+        probes.push((
+            format!("{}_a_class", form.name),
+            program,
+            String::new(),
+            syntax,
+            reported,
+        ));
+    }
+    let reported: Vec<Vec<&str>> = probes
+        .iter()
+        .map(|(.., reported)| reported.iter().map(String::as_str).collect())
+        .collect();
+    let programs: Vec<Typed<'_>> = probes
+        .iter()
+        .zip(&reported)
+        .map(|((name, program, verilator, iverilog, _), ours)| Typed {
+            name,
+            program,
+            verilator,
+            iverilog,
+            ours,
+        })
+        .collect();
+    check_typed("type-parameter-base", &programs);
+}
+
+/// Verilator 5.054 locates an interface-class base at the parameter in
+/// `extends T` (§8.26.2). For a package-qualified default it instead
+/// fails lookup for either kind of class. Icarus Verilog 13.0 stops at
+/// syntax for every program in these pairs.
+#[test]
+fn a_header_type_parameter_given_an_interface_class_matches_the_references() {
+    for case in array_base::interface_base_cases() {
+        let (refused, control) = if case.name == "qualified" {
+            (
+                ".sv:2:35: Class for 'extends' not found: 'T'".to_owned(),
+                ".sv:2:34: Class for 'extends' not found: 'T'",
+            )
+        } else {
+            (
+                format!(".sv:{}: Attempting to extend from interface class", case.at),
+                "",
+            )
+        };
+        let reported = format!(
+            "top.sv:{}: error: `T` is given interface class `IC`",
+            case.at
+        );
+        check_typed(
+            &format!("interface-base-{}", case.name),
+            &[
+                Typed {
+                    name: "interface class",
+                    program: &case.interface,
+                    verilator: &refused,
+                    iverilog: "syntax error",
+                    ours: &[&reported],
+                },
+                Typed {
+                    name: "ordinary class",
+                    program: &case.ordinary,
+                    verilator: control,
+                    iverilog: "syntax error",
+                    ours: &[],
+                },
+            ],
+        );
+    }
+}
+
+/// The built-ins a receiver does have are read where the references
+/// disagree (IEEE 1800 §18.13.3): every class has `srandom()`, which
+/// Verilator 5.054 accepts and Icarus Verilog 13.0 reports as no task of
+/// the class; the resolver follows the standard. A class whose base is a
+/// type parameter of its header has members lookup does not follow (§8.25),
+/// so a string method called on an object of it is still read by name:
+/// Verilator accepts the call in the default, in a written specialization
+/// and in a class derived from it, and Icarus Verilog 13.0 reads no
+/// parameterized class and stops at syntax. A base that is a type parameter
+/// of the module is reported at the `extends` clause, where both references
+/// accept it, and the call adds nothing. `strlen` and `puts` are methods a
+/// class can declare, so they are read on a value whose type `type(v)`
+/// writes (§6.23), which Verilator accepts and Icarus Verilog 13.0 does not
+/// parse;
+/// `builtin_methods_a_receiver_does_have_match_the_references` holds each
+/// to its own verdict.
+#[test]
+fn builtin_methods_a_receiver_does_have_match_the_references() {
+    check_typed(
+        "builtin-methods-of-a-receiver",
+        &[
+            Typed {
+                name: "srandom on a class object",
+                program: concat!(
+                    "class C; int x; endclass\n",
+                    "module top; C c = new; initial c.srandom(1); endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "Can't find task srandom in class C",
+                ours: &[],
+            },
+            Typed {
+                name: "a string method through a type-parameter base",
+                program: concat!(
+                    "class A; int y; function int compare(A other); return 0; endfunction endclass\n",
+                    "class D #(type T = A) extends T; endclass\n",
+                    "module top; D d = new; A a; initial $display(d.compare(a)); endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "a string method through a written specialization",
+                program: concat!(
+                    "class A; int y; function int compare(A other); return 0; endfunction endclass\n",
+                    "class D #(type T = int) extends T; endclass\n",
+                    "module top; D#(A) d = new; A a; initial $display(d.compare(a)); endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "a string method through a type-parameter base of an ancestor",
+                program: concat!(
+                    "class A; int y; function int compare(A other); return 0; endfunction endclass\n",
+                    "class D #(type T = A) extends T; endclass\n",
+                    "class E extends D; endclass\n",
+                    "module top; E e = new; A a; initial $display(e.compare(a)); endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "a string method through a type parameter of the module as the base",
+                program: concat!(
+                    "class C; function int len(); return 1; endfunction endclass\n",
+                    "module top #(parameter type T = C); class D extends T; endclass\n",
+                    "  D d; initial begin d = new; $display(d.len()); end endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "",
+                ours: &["`T` is not a class and cannot be extended"],
+            },
+            Typed {
+                name: "strlen and puts of a class on a variable of type(v)",
+                program: concat!(
+                    "class C; function int strlen(); return 1; endfunction\n",
+                    "  function void puts(string s); endfunction endclass\n",
+                    "module top; C v; type(v) x;\n",
+                    "  initial begin x = new; $display(x.strlen()); x.puts(\"x\"); end endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "strlen and puts of a class on a variable of a typedef of type(v)",
+                program: concat!(
+                    "class C; function int strlen(); return 1; endfunction\n",
+                    "  function void puts(string s); endfunction endclass\n",
+                    "module top; C v; typedef type(v) T; T x;\n",
+                    "  initial begin x = new; $display(x.strlen()); x.puts(\"x\"); end endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+        ],
+    );
+}
+
+/// The methods built into every object, called by a class on its own
+/// object in a method of the class that is not static, are read after
+/// `this`, after `super` and by name, as they are on a handle (IEEE 1800
+/// §8.10, §18.7, §18.13.3). Verilator 5.054 accepts each call. Icarus
+/// Verilog 13.0 finds the method in no class, reads no nested class and no
+/// method declared outside its class and supports no constraint, so it
+/// refuses each program; the resolver follows the standard. A static
+/// method has no object (§8.10), and `this.bogus()`, `C::srandom(1)` and a
+/// call outside a class name no object: both references refuse those and
+/// the resolver reports them.
+#[test]
+fn builtin_methods_a_class_calls_on_its_own_object_match_the_references() {
+    let class = concat!(
+        "class C;\n",
+        "  rand int x;\n",
+        "  string s;\n",
+        "  function void f();\n",
+        "    CALLS\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; C c = new; initial c.f(); endmodule\n",
+    );
+    let derived = class.replace("class C;\n", "class B; endclass\nclass C extends B;\n");
+    let constrained = |program: &str| {
+        program.replace("  string s;\n", "  constraint k { x > 0; }\n  string s;\n")
+    };
+    let after_this = concat!(
+        "void'(this.randomize()); this.srandom(1); s = this.get_randstate();\n",
+        "    this.set_randstate(s); this.rand_mode(0);\n",
+    );
+    let by_name = concat!(
+        "void'(randomize()); srandom(1); s = get_randstate();\n",
+        "    set_randstate(s); rand_mode(0);\n",
+    );
+    let after_super = concat!(
+        "void'(super.randomize()); super.srandom(1); s = super.get_randstate();\n",
+        "    super.set_randstate(s); super.rand_mode(0);\n",
+    );
+    let nested = concat!(
+        "class Outer;\n",
+        "  class Inner;\n",
+        "    function void f();\n",
+        "      void'(this.randomize()); void'(randomize()); this.srandom(1); srandom(2);\n",
+        "    endfunction\n",
+        "  endclass\n",
+        "endclass\n",
+        "module top; Outer o = new; endmodule\n",
+    );
+    let outside = concat!(
+        "class C;\n",
+        "  extern function void f();\n",
+        "endclass\n",
+        "function void C::f();\n",
+        "  void'(this.randomize()); void'(randomize()); this.srandom(1); srandom(2);\n",
+        "endfunction\n",
+        "module top; C c = new; initial c.f(); endmodule\n",
+    );
+    check_typed(
+        "builtin-methods-called-on-its-own-object",
+        &[
+            Typed {
+                name: "randomize, srandom, get_randstate, set_randstate and rand_mode after this",
+                program: &class.replace("CALLS", after_this),
+                verilator: "",
+                iverilog: "Can't find task randomize in class C",
+                ours: &[],
+            },
+            Typed {
+                name: "the same by name",
+                program: &class.replace("CALLS", by_name),
+                verilator: "",
+                iverilog: "Enable of unknown task ``randomize''",
+                ours: &[],
+            },
+            Typed {
+                name: "the same after super, in a derived class",
+                program: &derived.replace("CALLS", after_super),
+                verilator: "",
+                iverilog: "Can't find task randomize in class B",
+                ours: &[],
+            },
+            Typed {
+                name: "constraint_mode after this",
+                program: &constrained(&class.replace("CALLS", "this.constraint_mode(0);\n")),
+                verilator: "",
+                iverilog: "sorry: Constraint declarations not supported",
+                ours: &[],
+            },
+            Typed {
+                name: "constraint_mode by name",
+                program: &constrained(&class.replace("CALLS", "constraint_mode(0);\n")),
+                verilator: "",
+                iverilog: "sorry: Constraint declarations not supported",
+                ours: &[],
+            },
+            Typed {
+                name: "constraint_mode after super",
+                program: &constrained(&derived.replace("CALLS", "super.constraint_mode(0);\n")),
+                verilator: "",
+                iverilog: "sorry: Constraint declarations not supported",
+                ours: &[],
+            },
+            Typed {
+                name: "randomize with an inline constraint after this and by name",
+                program: concat!(
+                    "class C;\n",
+                    "  rand int x;\n",
+                    "  function void f();\n",
+                    "    if (this.randomize() with { x > 3; }) x = 1;\n",
+                    "    if (randomize() with { x > 3; }) x = 2;\n",
+                    "  endfunction\n",
+                    "endclass\n",
+                    "module top; C c = new; initial c.f(); endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "in a nested class",
+                program: nested,
+                verilator: "",
+                iverilog: "Invalid class item",
+                ours: &[],
+            },
+            Typed {
+                name: "in a method declared outside the class",
+                program: outside,
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "after this in parentheses",
+                program: &class.replace(
+                    "CALLS",
+                    "void'( (this).randomize() ); (this).srandom(1);\n",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "by name in a static method",
+                program: concat!(
+                    "class C;\n",
+                    "  static function void f(); void'(randomize()); endfunction\n",
+                    "endclass\n",
+                    "module top; C c = new; initial c.f(); endmodule\n",
+                ),
+                verilator: "Cannot call non-static member function 'randomize' without object",
+                iverilog: "Enable of unknown task ``randomize''",
+                ours: &[
+                    "`randomize` is a method of an object of the class `C`, so the static method `f` does not call it without an object (randomize)",
+                ],
+            },
+            Typed {
+                name: "after this in a static method",
+                program: concat!(
+                    "class C;\n",
+                    "  static function void f(); this.srandom(1); endfunction\n",
+                    "endclass\n",
+                    "module top; C c = new; initial c.f(); endmodule\n",
+                ),
+                verilator: "Cannot call non-static member function 'srandom' without object",
+                iverilog: "Can't find task srandom in class C",
+                ours: &[
+                    "`srandom` is a method of an object of the class `C`, so the static method `f` does not call it without an object (this.srandom)",
+                ],
+            },
+            Typed {
+                name: "a method the class does not declare after this",
+                program: &class.replace("CALLS", "this.bogus();\n"),
+                verilator: "Can't find definition of task/function: 'bogus'",
+                iverilog: "Can't find task bogus in class C",
+                ours: &["`bogus` is not declared in class `C` (this.bogus)"],
+            },
+            Typed {
+                name: "after the name of the class, outside the class",
+                program: "class C; endclass\nmodule top; string s; initial C::srandom(1); endmodule\n",
+                verilator: "Calling implicit class method 'srandom' without being under class",
+                iverilog: "syntax error",
+                ours: &["`srandom` is not declared in class `C` (C::srandom)"],
+            },
+            Typed {
+                name: "outside a class",
+                program: "module top; initial begin srandom(1); rand_mode(0); end endmodule\n",
+                verilator: "Calling implicit class method 'srandom' without being under class",
+                iverilog: "Enable of unknown task ``srandom''",
+                ours: &["`srandom` is not declared", "`rand_mode` is not declared"],
+            },
+        ],
+    );
+}
+
+/// Where else in a class the methods built into every object are read, and
+/// how they are read without parentheses (IEEE 1800 §8.7, §8.11, §8.17,
+/// §13.5.5, §18.5.12), each program with the verdict of each reference. Icarus
+/// Verilog 13.0 has none of the methods and reads neither a constraint nor
+/// a covergroup, so it refuses every program. Verilator 5.054 agrees with
+/// the resolver on the initializer of a property, a constraint and a
+/// covergroup, except that it reads `get_randstate()` in the initializer
+/// of a static property, which has no object (§8.9). After it reports a
+/// mode method in a constraint it stops on an internal fault. It reads a
+/// method without parentheses as a statement only, and `randomize` on a
+/// handle too, where §13.5.5 makes them optional in any call.
+///
+/// In the arguments the header gives the base class, Verilator 5.054 stops
+/// on an internal fault at `this.randomize()` and `super.randomize()`. That
+/// is a fault and not a refusal of `this` or `super`: it accepts
+/// `randomize()` by name there, and `get_randstate()` after both.
+#[test]
+fn builtin_methods_in_the_body_of_a_class_match_the_references() {
+    struct Row {
+        name: String,
+        item: String,
+        verilator: &'static str,
+        iverilog: &'static str,
+        ours: Option<String>,
+    }
+    let mut rows = Vec::new();
+    let mut row = |name: &str, item: String, verilator, iverilog, ours: Option<String>| {
+        rows.push(Row {
+            name: name.to_owned(),
+            item,
+            verilator,
+            iverilog,
+            ours,
+        });
+    };
+    let method = |statement: String| format!("function void f(); {statement}; endfunction");
+    let no_object = |method: &str, owner: &str, place: &str, written: &str| {
+        Some(format!(
+            "`{method}` is a method of an object of the class `{owner}`, so {place} does not call it without an object ({written})"
+        ))
+    };
+    let without_object = "Cannot call non-static member function 'randomize' without object";
+    let no_constraint = "sorry: Constraint declarations not supported";
+    let property = "the initializer of the static property `y`";
+    for (prefix, owner) in [("this.", "C"), ("", "C"), ("super.", "B")] {
+        let written = format!("{prefix}randomize");
+        row(
+            "the initializer of a property",
+            format!("int y = {prefix}randomize();"),
+            "",
+            match prefix {
+                "this." => "randomize is not a method of class C",
+                "super." => "randomize is not a method of class B",
+                _ => "No function named `randomize'",
+            },
+            None,
+        );
+        row(
+            "the initializer of a static property",
+            format!("static int y = {prefix}randomize();"),
+            without_object,
+            "No function named",
+            no_object("randomize", owner, property, &written),
+        );
+        row(
+            "a dimension",
+            format!("int a[{prefix}randomize()];"),
+            without_object,
+            "No function named",
+            no_object("randomize", owner, "a constant expression", &written),
+        );
+        row(
+            "a constraint",
+            format!("constraint k {{ x > {prefix}randomize(); }}"),
+            "",
+            no_constraint,
+            None,
+        );
+        for (mode, refused) in [
+            (
+                "rand_mode",
+                "'rand_mode()' with arguments cannot be called as a function",
+            ),
+            (
+                "constraint_mode",
+                "'constraint_mode()' with arguments cannot be called as a function",
+            ),
+        ] {
+            row(
+                "a mode method in a constraint",
+                format!("constraint k {{ {prefix}{mode}(0) > 0; }}"),
+                refused,
+                no_constraint,
+                Some(format!(
+                    "`{mode}` changes how an object is randomized, so a constraint does not call it ({prefix}{mode})"
+                )),
+            );
+        }
+        row(
+            "a mode method in an inline constraint",
+            method(format!(
+                "void'(randomize() with {{ x > {prefix}rand_mode(0); }})"
+            )),
+            "'rand_mode()' with arguments cannot be called as a function",
+            "syntax error",
+            Some(format!(
+                "`rand_mode` changes how an object is randomized, so a constraint does not call it ({prefix}rand_mode)"
+            )),
+        );
+        row(
+            "a covergroup",
+            format!(
+                "covergroup g; coverpoint {prefix}randomize(); endgroup function new(); g = new; endfunction"
+            ),
+            if prefix == "super." {
+                "'super' used on non-extended class"
+            } else {
+                ""
+            },
+            "syntax error",
+            None,
+        );
+        for statement in [
+            format!("{prefix}randomize"),
+            format!("void'({prefix}randomize)"),
+        ] {
+            row(
+                "a statement without parentheses",
+                method(statement),
+                "",
+                "Enable of unknown task",
+                None,
+            );
+        }
+        for (value, verilator) in [
+            (
+                format!("s = {prefix}get_randstate"),
+                "Can't find definition of variable",
+            ),
+            (
+                format!("x = {prefix}randomize"),
+                "Can't find definition of variable",
+            ),
+            (
+                format!("if (!{prefix}randomize) x = 1"),
+                "Can't find definition of variable",
+            ),
+            (
+                format!("x = {prefix}get_randstate.len()"),
+                "Can't find definition of scope/variable",
+            ),
+        ] {
+            row(
+                "a value without parentheses",
+                method(value),
+                verilator,
+                "Unable to elaborate",
+                None,
+            );
+        }
+        row(
+            "a method that needs an argument, without parentheses",
+            method(format!("x = {prefix}srandom")),
+            "Can't find definition of variable",
+            "Unable to elaborate",
+            Some("`srandom` is not declared".to_owned()),
+        );
+    }
+    for (value, verilator) in [
+        ("x = h.randomize", ""),
+        (
+            "s = h.get_randstate",
+            "Member 'get_randstate' not found in class 'C'",
+        ),
+        (
+            "x = h.get_randstate.len()",
+            "Member 'get_randstate' not found in class 'C'",
+        ),
+    ] {
+        row(
+            "a value without parentheses on a handle",
+            format!("C h; {}", method(value.to_owned())),
+            verilator,
+            "Unable to elaborate",
+            None,
+        );
+    }
+    row(
+        "get_randstate() in the initializer of a static property",
+        "static string y = this.get_randstate();".to_owned(),
+        "",
+        "No function named",
+        no_object("get_randstate", "C", property, "this.get_randstate"),
+    );
+    row(
+        "a value without parentheses in a static method",
+        "static string t; static function void f(); t = get_randstate; endfunction".to_owned(),
+        "Can't find definition of variable",
+        "Unable to elaborate",
+        no_object(
+            "get_randstate",
+            "C",
+            "the static method `f`",
+            "get_randstate",
+        ),
+    );
+    row(
+        "a static property of a nested class",
+        "class Inner; static int y = this.randomize(); endclass".to_owned(),
+        without_object,
+        "syntax error",
+        no_object("randomize", "Inner", property, "this.randomize"),
+    );
+    row(
+        "a declaration of the name",
+        "string get_randstate; function void f(); s = get_randstate; x = get_randstate.len(); endfunction"
+            .to_owned(),
+        "",
+        "sorry: Method name nesting is not supported yet",
+        None,
+    );
+    let programs: Vec<(String, String)> = rows
+        .iter()
+        .map(|row| {
+            (
+                format!("{}: {}", row.name, row.item),
+                format!(
+                    "class B; endclass\nclass C extends B;\n  rand int x;\n  string s;\n  {}\nendclass\nmodule top; C c = new; endmodule\n",
+                    row.item
+                ),
+            )
+        })
+        .collect();
+    let ours: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|row| row.ours.as_deref().into_iter().collect())
+        .collect();
+    let fault = "Internal Error";
+    let headers = [
+        ("int", "randomize()", "", "No function named `randomize'"),
+        (
+            "int",
+            "this.randomize()",
+            fault,
+            "randomize is not a method of class C",
+        ),
+        (
+            "int",
+            "super.randomize()",
+            fault,
+            "randomize is not a method of class B",
+        ),
+        (
+            "string",
+            "this.get_randstate()",
+            "",
+            "get_randstate is not a method of class C",
+        ),
+        (
+            "string",
+            "super.get_randstate()",
+            "",
+            "get_randstate is not a method of class B",
+        ),
+    ]
+    .map(|(formal, argument, verilator, iverilog)| {
+        let name = format!("the arguments the header gives the base class: {argument}");
+        let program = format!(
+            "class B; function new({formal} a); endfunction endclass\nclass C extends B({argument}); endclass\nmodule top; C c = new; endmodule\n"
+        );
+        (name, program, verilator, iverilog)
+    });
+    let mut typed: Vec<Typed<'_>> = rows
+        .iter()
+        .zip(&programs)
+        .zip(&ours)
+        .map(|((row, (name, program)), ours)| Typed {
+            name,
+            program,
+            verilator: row.verilator,
+            iverilog: row.iverilog,
+            ours,
+        })
+        .collect();
+    typed.push(Typed {
+        name: "a value without parentheses outside a class",
+        program: "module top; string s; initial s = get_randstate; endmodule\n",
+        verilator: "Can't find definition of variable",
+        iverilog: "Unable to bind wire/reg/memory `get_randstate' in `top'",
+        ours: &["`get_randstate` is not declared"],
+    });
+    typed.extend(
+        headers
+            .iter()
+            .map(|(name, program, verilator, iverilog)| Typed {
+                name,
+                program,
+                verilator,
+                iverilog,
+                ours: &[],
+            }),
+    );
+    check_typed("builtin-methods-in-the-body-of-a-class", &typed);
+}
+
+/// The names of an inline constraint of `randomize()` are searched in the
+/// class of the object being randomized first, then where the call is
+/// written (IEEE 1800 §18.7); an identifier list limits the first search to
+/// the names it lists (§18.7.1), `this` and `super` name the object and its
+/// base class, and `local::` skips the class for the scope of the call.
+/// Icarus Verilog 13.0 refuses `randomize() with` at syntax, so Verilator
+/// 5.054 is the one reference. It accepts the call on a handle, on an
+/// element of an array, in parentheses, as a statement, with a property a
+/// base class declares, an enum literal, a method, a member read through a
+/// property, a property a parameterized base class declares, a handle whose
+/// type a type parameter gives and `local::`, and it refuses the name of a
+/// class that is not in the identifier list, a list naming no member of the
+/// class, a name declared nowhere, a member the class hides and `local::`
+/// outside a call of `randomize()`; the resolver agrees on each, which
+/// `inline_constraints_match_verilator_or_the_standard` holds both to.
+/// Verilator refuses three forms the standard allows: the call on a complex
+/// expression, `make().randomize() with`, `super` on a handle and
+/// `local::this`; there the resolver follows the standard, and the same
+/// test holds each to its verdict.
+#[test]
+fn inline_constraints_match_verilator_or_the_standard() {
+    let class = "class D; rand int d; endclass\n";
+    let call = |declarations: &str, call: &str| {
+        format!(
+            "{class}module top;\n  D q = new;\n  {declarations}int lim = 3;\n  initial void'({call});\nendmodule\n"
+        )
+    };
+    let syntax = "syntax error";
+    let undeclared = "`d` is not declared";
+    check_typed(
+        "inline-constraints",
+        &[
+            Typed {
+                name: "a name of the class and a name of the caller",
+                program: &call("", "q.randomize() with { d > lim; }"),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "this in the constraint",
+                program: &call("", "q.randomize() with { this.d > lim; }"),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "an identifier list",
+                program: &call("", "q.randomize() with (d) { d > lim; }"),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "on an element of an array",
+                program: &call("D arr[2];\n  ", "arr[0].randomize() with { d > lim; }"),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "on a handle in parentheses",
+                program: &call("", "(q).randomize() with { d > lim; }"),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "as a statement",
+                program: &format!(
+                    "{class}module top;\n  D q = new;\n  int lim = 3;\n  initial q.randomize() with {{ d > lim; }};\nendmodule\n"
+                ),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "on the result of a call, which Verilator does not read",
+                program: concat!(
+                    "class D; rand int d; endclass\n",
+                    "module top;\n",
+                    "  int lim = 3;\n",
+                    "  function D make();\n",
+                    "    D r = new;\n",
+                    "    return r;\n",
+                    "  endfunction\n",
+                    "  initial void'(make().randomize() with { d > lim; });\n",
+                    "endmodule\n",
+                ),
+                verilator: "Unsupported: 'randomize() with' on complex expressions",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "a property of a base class, an enum literal, a method and a member through a property",
+                program: concat!(
+                    "class B; int b; endclass\n",
+                    "class H; int e; endclass\n",
+                    "class D extends B;\n",
+                    "  typedef enum { RED, BLUE } color_t;\n",
+                    "  rand int d;\n",
+                    "  H h = new;\n",
+                    "  function int f(int a); return a; endfunction\n",
+                    "endclass\n",
+                    "module top;\n",
+                    "  D q = new;\n",
+                    "  int lim = 3;\n",
+                    "  initial void'(q.randomize() with { b + RED + f(1) + h.e > lim; });\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "a property a parameterized base class declares",
+                program: concat!(
+                    "class txn; rand int addr; endclass\n",
+                    "class seq #(type T = txn);\n",
+                    "  T req;\n",
+                    "endclass\n",
+                    "class driver extends seq #(txn);\n",
+                    "  int lim;\n",
+                    "  function void run();\n",
+                    "    void'(req.randomize() with { addr > lim; });\n",
+                    "  endfunction\n",
+                    "endclass\n",
+                    "module top; driver d = new; initial d.run(); endmodule\n",
+                ),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "a handle whose type a type parameter gives",
+                program: concat!(
+                    "class Z; rand int z; endclass\n",
+                    "class Box #(type T = Z);\n",
+                    "  T u;\n",
+                    "  function void g();\n",
+                    "    void'(u.randomize() with { z > 0; });\n",
+                    "  endfunction\n",
+                    "endclass\n",
+                    "module top; Box#(Z) b = new; initial b.g(); endmodule\n",
+                ),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "local:: in an enclosing scope of the call",
+                program: concat!(
+                    "class D; rand int d; endclass\n",
+                    "module top;\n",
+                    "  D q = new;\n",
+                    "  int lim = 3;\n",
+                    "  initial begin\n",
+                    "    void'(q.randomize() with { d > local::lim; });\n",
+                    "  end\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "local:: through a wildcard import",
+                program: concat!(
+                    "package p;\n",
+                    "  int lim = 5;\n",
+                    "endpackage\n",
+                    "class D; rand int d; endclass\n",
+                    "module top;\n",
+                    "  import p::*;\n",
+                    "  D q = new;\n",
+                    "  initial void'(q.randomize() with { d > local::lim; });\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "local:: naming what the caller does not declare",
+                program: &call("", "q.randomize() with { d > local::d; }"),
+                verilator: "Can't find definition of scope/variable/func: 'd'",
+                iverilog: syntax,
+                ours: &[undeclared],
+            },
+            Typed {
+                name: "a name of the class the caller does not declare",
+                program: &call("", "q.randomize() with { nosuch > lim; }"),
+                verilator: "Can't find definition of variable: 'nosuch'",
+                iverilog: syntax,
+                ours: &["`nosuch` is not declared"],
+            },
+            Typed {
+                name: "this naming a member the class of the object lacks",
+                program: concat!(
+                    "class D; rand int d; endclass\n",
+                    "class C;\n",
+                    "  int lim;\n",
+                    "  D f = new;\n",
+                    "  function void g();\n",
+                    "    void'(f.randomize() with { 1 > this.lim; });\n",
+                    "  endfunction\n",
+                    "endclass\n",
+                    "module top; C c = new; initial c.g(); endmodule\n",
+                ),
+                verilator: "Can't find definition of variable/method: 'lim'",
+                iverilog: syntax,
+                ours: &["`lim` is not declared in class `D` (this.lim)"],
+            },
+            Typed {
+                name: "an identifier list that leaves the name of the class out",
+                program: concat!(
+                    "class D; rand int d; int both; endclass\n",
+                    "module top;\n",
+                    "  D q = new;\n",
+                    "  int lim = 3;\n",
+                    "  int both = 4;\n",
+                    "  initial void'(q.randomize() with (both) { d > lim; });\n",
+                    "endmodule\n",
+                ),
+                verilator: "Can't find definition of variable: 'd'",
+                iverilog: syntax,
+                ours: &[undeclared],
+            },
+            Typed {
+                name: "an empty identifier list",
+                program: &call("", "q.randomize() with () { d > lim; }"),
+                verilator: "Can't find definition of variable: 'd'",
+                iverilog: syntax,
+                ours: &[undeclared],
+            },
+            Typed {
+                name: "an identifier list does not apply to this",
+                program: concat!(
+                    "class D; rand int d; int both; endclass\n",
+                    "module top;\n",
+                    "  D q = new;\n",
+                    "  int lim = 3;\n",
+                    "  int both = 4;\n",
+                    "  initial void'(q.randomize() with (both) { this.d > lim + both; });\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "an identifier list naming no member of the class",
+                program: &call("", "q.randomize() with (nosuch) { this.d > lim; }"),
+                verilator: "is not a member of the randomize() target class",
+                iverilog: syntax,
+                ours: &["`nosuch` is not declared in class `D`"],
+            },
+            Typed {
+                name: "a local member of the class, from outside",
+                program: &call("", "q.randomize() with { d > lim; }")
+                    .replace("class D; rand int d;", "class D; local rand int d;"),
+                verilator: "'d' is hidden as 'local' within this context",
+                iverilog: syntax,
+                ours: &["`d` is `local` in the class `D`"],
+            },
+            Typed {
+                name: "a protected member of the class, from outside",
+                program: &call("", "q.randomize() with { d > lim; }")
+                    .replace("class D; rand int d;", "class D; protected rand int d;"),
+                verilator: "'d' is hidden as 'protected' within this context",
+                iverilog: syntax,
+                ours: &["`d` is `protected` in the class `D`"],
+            },
+            Typed {
+                name: "local:: outside a call of randomize()",
+                program: "module top;\n  int x;\n  int r;\n  initial r = local::x;\nendmodule\n",
+                verilator: "Illegal 'local::' outside 'randomize() with'",
+                iverilog: syntax,
+                ours: &["`local::` is used outside an inline constraint of `randomize()`"],
+            },
+            // A function in a constraint does not change the constraints
+            // (§18.5.12).
+            Typed {
+                name: "rand_mode by name in the constraint",
+                program: &call("", "q.randomize() with { d > rand_mode(0); }"),
+                verilator: "Calling implicit class method 'rand_mode' without being under class",
+                iverilog: syntax,
+                ours: &[
+                    "`rand_mode` changes how an object is randomized, so a constraint does not call it (rand_mode)",
+                ],
+            },
+            Typed {
+                name: "rand_mode on the object in its constraint",
+                program: &call("", "q.randomize() with { d > q.rand_mode(0); }"),
+                verilator: "'rand_mode()' with arguments cannot be called as a function",
+                iverilog: syntax,
+                ours: &[
+                    "`rand_mode` changes how an object is randomized, so a constraint does not call it (q.rand_mode)",
+                ],
+            },
+            Typed {
+                name: "rand_mode after this in the constraint",
+                program: &call("", "q.randomize() with { d > this.rand_mode(0); }"),
+                verilator: "Calling implicit class method 'rand_mode' without being under class",
+                iverilog: syntax,
+                ours: &[
+                    "`rand_mode` changes how an object is randomized, so a constraint does not call it (this.rand_mode)",
+                ],
+            },
+            // The standard allows the three forms Verilator refuses here.
+            Typed {
+                name: "super on a handle",
+                program: concat!(
+                    "class B; int b; endclass\n",
+                    "class D extends B; rand int d; endclass\n",
+                    "module top;\n",
+                    "  D q = new;\n",
+                    "  initial void'(q.randomize() with { super.b > 1; });\n",
+                    "endmodule\n",
+                ),
+                verilator: "'super' used outside class",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "local::this",
+                program: concat!(
+                    "class D; rand int d; endclass\n",
+                    "class C;\n",
+                    "  int lim;\n",
+                    "  D f = new;\n",
+                    "  function void g();\n",
+                    "    void'(f.randomize() with { d > local::this.lim; });\n",
+                    "  endfunction\n",
+                    "endclass\n",
+                    "module top; C c = new; initial c.g(); endmodule\n",
+                ),
+                verilator: "syntax error",
+                iverilog: syntax,
+                ours: &[],
+            },
+            Typed {
+                name: "local:: in a call on the object of its own class",
+                program: concat!(
+                    "class C;\n",
+                    "  rand int x;\n",
+                    "  function void f(int x);\n",
+                    "    if (randomize() with { x > local::x; }) x = 1;\n",
+                    "  endfunction\n",
+                    "endclass\n",
+                    "module top; C c = new; initial c.f(1); endmodule\n",
+                ),
+                verilator: "Illegal 'local::' outside 'randomize() with'",
+                iverilog: syntax,
+                ours: &[],
+            },
+        ],
+    );
 }
 
 /// Icarus Verilog 13.0 refuses a member after the argument list of a call
@@ -8770,12 +11801,6 @@ fn a_class_that_extends_itself_agrees_with_verilator() {
 /// holds both to.
 #[test]
 fn members_after_a_call_agree_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
             "a_property_of_a_class_returned",
@@ -9418,24 +12443,7 @@ fn members_after_a_call_agree_with_verilator() {
             &[],
         ),
     ];
-    let work = Scratch::new("iapyx-names", "member-after-call");
-    let mut failures = Vec::new();
-    for (index, &(name, program, errors, ours_expected)) in programs.iter().enumerate() {
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, errors) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator("member-after-call", programs);
 }
 
 /// A range select of a packed value selects bits of it, which have no
@@ -10114,12 +13122,24 @@ fn members_after_a_signing_cast_are_refused_as_the_references_refuse_the_form() 
     check_typed("member-after-signing-cast", &programs);
 }
 
-/// Runs each program through name resolution and Verilator and collects
-/// what is not as expected of them: name resolution reports one diagnostic
-/// per fragment expected of it, and Verilator elaborates a program nothing
-/// is expected of or refuses one with every fragment expected in its
-/// diagnostics. Without Verilator on `PATH` nothing is compared.
-fn check_with_verilator(tag: &str, programs: &[(&str, &str, &[&str], &[&str])]) {
+/// Runs each program through name resolution and Verilator, the latter by
+/// `lint`, and collects what is not as expected of them: name resolution
+/// reports one diagnostic per fragment expected of it, and Verilator
+/// elaborates a program nothing is expected of or refuses one with every
+/// fragment expected in its diagnostics. The program and the fragments may
+/// be borrowed or owned. Without Verilator on `PATH` nothing is compared.
+fn check_with_verilator_by<'a, I, P, V, E, O, F>(
+    tag: &str,
+    programs: I,
+    lint: fn(&Path) -> Result<(), String>,
+) where
+    I: IntoIterator<Item = (&'a str, P, V, O)>,
+    P: AsRef<str>,
+    V: AsRef<[E]>,
+    E: AsRef<str>,
+    O: AsRef<[F]>,
+    F: AsRef<str>,
+{
     let Some((_, _, version)) = references()
         .into_iter()
         .find(|(name, _, _)| *name == "verilator")
@@ -10128,22 +13148,26 @@ fn check_with_verilator(tag: &str, programs: &[(&str, &str, &[&str], &[&str])]) 
     };
     let work = Scratch::new("iapyx-names", tag);
     let mut failures = Vec::new();
-    for (index, &(name, program, errors, ours_expected)) in programs.iter().enumerate() {
+    for (index, (name, program, errors, ours_expected)) in programs.into_iter().enumerate() {
         let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
+        fs::write(&source, program.as_ref()).expect("the source");
+        let ours = ours(program.as_ref());
         eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
+        if !ours_as_expected(&ours, ours_expected.as_ref()) {
             failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
         }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, errors) {
+        let verdict = lint(&source);
+        if !verdict_as_expected(&verdict, errors.as_ref()) {
             failures.push(format!(
                 "case {index} ({name}): Verilator {version} {verdict:?}"
             ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn check_with_verilator(tag: &str, programs: &[(&str, &str, &[&str], &[&str])]) {
+    check_with_verilator_by(tag, programs.iter().copied(), verilator);
 }
 
 /// A program a hierarchical name reads through an instance of, beside the
@@ -10436,12 +13460,6 @@ fn members_through_instances_with_type_arguments_match_the_references() {
 /// index. The resolver diagnoses both accesses (§8.18, §8.25).
 #[test]
 fn members_through_instances_of_classes_agree_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     const UNSUPPORTED: &str = "Unsupported: Member call on object";
     const HIDDEN: &str = "is hidden as 'local' within this context";
     let handle = |declarations: &str, instances: &str, reads: &str| {
@@ -10629,24 +13647,260 @@ fn members_through_instances_of_classes_agree_with_verilator() {
             &["`v` is a variable and has no member `a` (p.v.a)"],
         ),
     ];
-    let work = Scratch::new("iapyx-names", "instance-type-arguments-classes");
-    let mut failures = Vec::new();
-    for (index, (name, program, errors, ours_expected)) in programs.iter().enumerate() {
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, errors) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator_by(
+        "instance-type-arguments-classes",
+        programs
+            .iter()
+            .map(|(name, program, errors, ours)| (*name, program, *errors, *ours)),
+        verilator,
+    );
+}
+
+/// A type parameter may be given any data type (IEEE 1800 §6.20.3), and a
+/// named type with packed dimensions after it is one (§7.4.1): an element
+/// of a value of the parameter is a value of the named type, and a member is
+/// read in it as it is where the value is declared with the type in place.
+/// Both references read the member through the instance the override is
+/// written for, by name and by position, with two dimensions, with a bound
+/// the instantiating scope declares, through an element that forwards the
+/// parameter and in the body of the element, and both report a member the
+/// struct lacks. Before, the resolver did not keep the dimensions an
+/// override writes after the name, so it read the element as a bit of the
+/// struct and refused the programs both references accept.
+#[test]
+fn members_of_an_element_of_a_type_parameter_given_packed_dimensions_match_the_references() {
+    let read = |declarations: &str, body: &str| {
+        format!("{TYPED_LEAF}{declarations}module top; {body} endmodule\n")
+    };
+    let through = "module m; leaf #(.T(s_t [1:0])) u(); endmodule\n";
+    let programs = [
+        Typed {
+            name: "by_name_through_another_instance",
+            program: &read(through, "m a(); int x = a.u.v[0].a;"),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "by_position",
+            program: &read("", "leaf #(s_t [1:0]) u(); int x = u.v[1].b;"),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "the_type_declared_in_place",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module leaf; s_t [1:0] v; endmodule\n",
+                "module m; leaf u(); endmodule\n",
+                "module top; m a(); int x = a.u.v[0].a; endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "ascending_indexed_part_select",
+            program: &read("", "leaf #(.T(s_t [0+:2])) u();"),
+            verilator: "Data type used where a non-data type is expected",
+            iverilog: "syntax error",
+            ours: &["a packed dimension requires a range"],
+        },
+        Typed {
+            name: "descending_indexed_part_select",
+            program: &read("", "leaf #(s_t [1-:2]) u();"),
+            verilator: "Data type used where a non-data type is expected",
+            iverilog: "syntax error",
+            ours: &["a packed dimension requires a range"],
+        },
+        Typed {
+            name: "single_index_as_a_dimension",
+            program: &read("", "leaf #(.T(s_t [1])) u();"),
+            verilator: "Data type used where a non-data type is expected",
+            iverilog: "",
+            ours: &["a packed dimension requires a range"],
+        },
+        Typed {
+            name: "two_dimensions",
+            program: &read("", "leaf #(s_t [1:0][2:0]) u(); int x = u.v[0][1].a;"),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_bound_the_instantiating_scope_declares",
+            program: &read(
+                "",
+                "parameter N = 2; leaf #(.T(s_t [N-1:0])) u(); int x = u.v[1].a;",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "forwarded_through_another_element",
+            program: &read(
+                "module middle #(type U = int); leaf #(U) u(); endmodule\n",
+                "middle #(s_t [1:0]) m(); int x = m.u.v[0].a;",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "dimensions_after_a_forwarded_parameter",
+            program: &read(
+                "module middle #(type U = int); leaf #(U [1:0]) u(); endmodule\n",
+                "middle #(s_t) m(); int x = m.u.v[0].a;",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "in_the_body_of_the_element",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module leaf #(type T = int); T v; int y = v[0].a; endmodule\n",
+                "module top; leaf #(s_t [1:0]) u(); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_member_the_element_lacks",
+            program: &read(through, "m a(); int x = a.u.v[0].missing;"),
+            verilator: "Member 'missing' not found in structure",
+            iverilog: "Member missing is not a member of struct type of v",
+            ours: &["`v` is a variable and has no member `missing` (a.u.v[0].missing)"],
+        },
+    ];
+    check_typed("type-parameter-packed-dimensions", &programs);
+}
+
+/// A bit-select of a variable is a value. Both references reject it at
+/// the type parameter override (§6.20.3).
+#[test]
+fn a_variable_select_as_a_type_override_is_rejected_by_both_references() {
+    check_typed(
+        "value-as-type-override",
+        &[Typed {
+            name: "variable_select",
+            program: concat!(
+                "typedef struct packed {int fallback;} other;\n",
+                "module leaf #(type T = other [1:0]); T v; endmodule\n",
+                "module top; int q; leaf #(.T(q[1])) u(); leaf d();\n",
+                "int bad = u.v[0].fallback; int good = d.v[0].fallback; endmodule\n",
+            ),
+            verilator: "Parameter type pin value isn't a type: Param 'T' of 'u'",
+            iverilog: "Type parameter `T` value `q['sd1]` is not a type",
+            ours: &[
+                "`q[1]` is a variable, not a type",
+                "`v` is a variable and has no member `fallback` (u.v[0].fallback)",
+            ],
+        }],
+    );
+}
+
+/// The instance gives U the class C, so U::TD names s_t (§6.20.3).
+/// Verilator 5.054 rejects the type override when a packed range follows it.
+#[test]
+fn a_deferred_type_given_packed_dimensions_follows_the_standard() {
+    let program = format!(
+        "{TYPED_LEAF}class C; typedef s_t TD; endclass\n\
+         module m #(type U = C); leaf #(.T(U::TD [1:0])) u(); endmodule\n\
+         module top; m a(); int x = a.u.v[0].a; endmodule"
+    );
+    check_with_verilator(
+        "deferred-type-packed-dimensions",
+        &[(
+            "range_after_a_deferred_type",
+            &program,
+            &["Parameter type pin value isn't a type"],
+            &[],
+        )],
+    );
+}
+
+/// The same rule where Verilator 5.054 is the one reference. A type named
+/// through a class, `C::TD [1:0]`, is given with packed dimensions as a type
+/// of the compilation unit is, and a class is given one as an element is
+/// (IEEE 1800 §6.20.3, §8.25); Icarus Verilog 13.0 reads no class. A packed
+/// array of structs is not a struct (§7.4.1), so a member read before each
+/// dimension the override writes is indexed is refused, in the whole value
+/// and in an element of the outer dimension alone, and each instance keeps
+/// the dimensions of its own instantiation; Icarus Verilog 13.0 fails an
+/// internal assertion on each of those three, so it does not say.
+#[test]
+fn members_of_an_element_of_a_class_scoped_type_given_packed_dimensions_agree_with_verilator() {
+    let read = |declarations: &str, body: &str| {
+        format!("{TYPED_LEAF}{declarations}module top; {body} endmodule\n")
+    };
+    let scoped = "class C; typedef s_t TD; endclass\n";
+    let through =
+        "class C; typedef s_t TD; endclass\nmodule m; leaf #(.T(C::TD [1:0])) u(); endmodule\n";
+    let not_a_struct = "Member selection of non-struct/union object";
+    let (through_another, by_position, lacking, whole, outer, each) = (
+        read(through, "m a(); int x = a.u.v[0].a;"),
+        read(scoped, "leaf #(C::TD [1:0]) u(); int x = u.v[1].b;"),
+        read(through, "m a(); int x = a.u.v[0].missing;"),
+        read("", "leaf #(s_t [1:0]) u(); int x = u.v.a;"),
+        read("", "leaf #(s_t [1:0][2:0]) u(); int x = u.v[0].a;"),
+        read(
+            "",
+            "leaf #(s_t [1:0]) u(); leaf #(s_t) w(); int x = u.v[0].a; int y = w.v[0].a;",
+        ),
+    );
+    check_with_verilator(
+        "type-parameter-packed-dimensions-verilator",
+        &[
+            (
+                "a_class_scoped_type_through_another_instance",
+                &through_another,
+                &[],
+                &[],
+            ),
+            ("a_class_scoped_type_by_position", &by_position, &[], &[]),
+            (
+                "a_member_the_class_scoped_type_lacks",
+                &lacking,
+                &["Member 'missing' not found in structure"],
+                &["`v` is a variable and has no member `missing` (a.u.v[0].missing)"],
+            ),
+            (
+                "a_class_given_the_type",
+                concat!(
+                    "typedef struct packed {int a; int b;} s_t;\n",
+                    "class K #(type U = int); U v;\n",
+                    "  function int f(); return v[0].a; endfunction\n",
+                    "endclass\n",
+                    "module top; K #(s_t [1:0]) k = new; int x = k.v[1].b; endmodule\n",
+                ),
+                &[],
+                &[],
+            ),
+            (
+                "the_whole_value",
+                &whole,
+                &[not_a_struct],
+                &["`v` is a variable and has no member `a` (u.v.a)"],
+            ),
+            (
+                "an_element_of_the_outer_dimension_alone",
+                &outer,
+                &[not_a_struct],
+                &["`v` is a variable and has no member `a` (u.v[0].a)"],
+            ),
+            (
+                "each_instance_with_its_own_dimensions",
+                &each,
+                &["Unsupported: Member call on object"],
+                &["`v` is a variable and has no member `a` (w.v[0].a)"],
+            ),
+        ],
+    );
 }
 
 /// An element with the type parameter `T` whose value `v` has that type,
@@ -11303,7 +14557,13 @@ fn virtual_interfaces_agree_with_verilator() {
             "a_function_result_outside_the_modport",
             &result("f().y"),
             &[&format!("Member 'y' {outside}")],
-            &["`f()` returns `bus`, which has no member `y` (f().y)"],
+            &["`y` is not declared in modport `m` of interface `bus`, the type of `f()` names (f().y)"],
+        ),
+        (
+            "a_function_result_member_the_interface_lacks",
+            &result("f().zz"),
+            &["Member 'zz' not found in interface 'bus'"],
+            &["`zz` is not declared in interface `bus`, of which `f()` is a virtual interface (f().zz)"],
         ),
         (
             "a_typedef_without_a_modport",
@@ -12140,4 +15400,2570 @@ fn names_after_a_type_parameter_follow_the_standard_where_verilator_differs() {
         ),
     ];
     check_with_verilator("type-parameter-scope-disagreements", programs);
+}
+
+/// A type parameter of an element given a type named through a type
+/// parameter of the element that instantiates it, `child #(.U(T::TD))` in
+/// `m #(type T)` (IEEE 1800 §6.20.3): `U` is the type `TD` names in the
+/// class each instantiation of `m` gives `T`. Verilator 5.054 reads it by
+/// name as by position and in the default, and refuses a value named
+/// through the parameter, a member the class lacks and a type that is no
+/// scope, `Parameter type pin value isn't a type`, and a member the type
+/// lacks. Icarus Verilog 13.0 reads no class. Before, the resolver reported
+/// the override as unsupported. A directive that names a target instance
+/// binds into that instance alone (§23.11), so the override is read in the
+/// class that instance gives the parameter: a value in the class of
+/// another instance is no error, and one in its own class is. One such
+/// directive whose name denotes instances of two definitions binds into
+/// each, and its override names the type parameter of each definition
+/// there (§23.11, §6.20.3): a value in the class one of them gives is an
+/// error, whichever definition is declared first. Verilator 5.054 reads
+/// nothing of such a directive, as
+/// `bind_disagreements_with_verilator_follow_the_standard` records, and
+/// accepts each of them; the resolver follows the standard.
+#[test]
+fn types_named_through_a_type_parameter_agree_with_verilator() {
+    let classes = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "typedef struct packed {int c; int d;} t_t;\n",
+        "class C; static int P; typedef s_t TD; endclass\n",
+        "class D; typedef t_t TD; endclass\n",
+        "class E; endclass\n",
+        "module child #(type U = int); U v; endmodule\n",
+    );
+    let program = |actual: &str, instantiations: &str, read: &str| {
+        format!(
+            "{classes}module m #(type T = C); child #({actual}) u(); endmodule\nmodule top; {instantiations} int y = {read}; endmodule\n"
+        )
+    };
+    let (refused, lacks) = (
+        "Parameter type pin value isn't a type",
+        "Member 'a' not found in structure",
+    );
+    // A bound instance is given the type in its target (§23.11).
+    let bound = |class: &str, default: &str| {
+        format!(
+            "typedef struct packed {{int a;}} rec;\ntypedef struct packed {{int b;}} other;\nclass C; typedef {class} TD; endclass\nmodule child #(type U = {default}); U v; int x; initial x = v.a; endmodule\nmodule m #(type T = C); endmodule\nmodule top; m a(); endmodule\nbind m child #(.U(T::TD)) u();\n"
+        )
+    };
+    // A directive that names one of two instances of its target, of which
+    // the class of `b` alone names a variable (§23.11).
+    let bound_into = |instance: &str| {
+        format!(
+            "class C; typedef int TD; endclass\nclass D; static int TD; endclass\nmodule child #(type U = int); U v; endmodule\nmodule m #(type T = C); endmodule\nmodule top; m a(); m #(D) b(); bind {instance} child #(.U(T::TD)) u(); endmodule\n"
+        )
+    };
+    // One directive whose target instance `c` is an instance of `m` under
+    // `h1` and of `n` under `h2`, which give `T` the classes `C` and `D`
+    // (§23.11).
+    let bound_into_two = |d: &str| {
+        format!(
+            "class C; typedef int TD; endclass\nclass D; {d} TD; endclass\nmodule child #(type U = int); U v; endmodule\nmodule m #(type T = C); endmodule\nmodule n #(type T = D); endmodule\nmodule leaf; bind c child #(.U(T::TD)) u(); endmodule\nmodule h1; m c(); leaf l(); endmodule\nmodule h2; n c(); leaf l(); endmodule\nmodule top; h1 a(); h2 b(); endmodule\n"
+        )
+    };
+    let cases: [(&str, String, &[&str], &[&str]); 16] = [
+        ("a_bound_instance", bound("rec", "other"), &[], &[]),
+        (
+            "a_bound_instance_whose_type_lacks_the_member",
+            bound("other", "rec"),
+            &[lacks],
+            &["`v` is a variable and has no member `a` where `U` is `other` (v.a)"],
+        ),
+        (
+            "an_instance_bound_beside_one_whose_class_names_a_value",
+            bound_into("a"),
+            &[],
+            &[],
+        ),
+        (
+            "an_instance_bound_whose_class_names_a_value",
+            bound_into("b"),
+            &[],
+            &["`T::TD` is a variable, not a type"],
+        ),
+        (
+            "instances_of_two_definitions_bound_by_one_directive",
+            bound_into_two("typedef logic"),
+            &[],
+            &[],
+        ),
+        (
+            "one_of_two_definitions_bound_whose_class_names_a_value",
+            bound_into_two("static int"),
+            &[],
+            &["`T::TD` is a variable, not a type"],
+        ),
+        (
+            "the_default",
+            program(".U(T::TD)", "m a();", "a.u.v.a"),
+            &[],
+            &[],
+        ),
+        (
+            "another_class",
+            program(".U(T::TD)", "m #(D) b();", "b.u.v.c"),
+            &[],
+            &[],
+        ),
+        (
+            "each_instance_with_its_own_type",
+            program(".U(T::TD)", "m a(); m #(D) b();", "a.u.v.a + b.u.v.c"),
+            &[],
+            &[],
+        ),
+        ("by_position", program("T::TD", "m a();", "a.u.v.a"), &[], &[]),
+        (
+            "a_nested_value_given_as_a_type",
+            nested_type_actual::program("Ty", "Value"),
+            &[refused],
+            &["`U::P` is a variable, not a type"],
+        ),
+        ("a_nested_type", nested_type_actual::program("Value", "Ty"), &[], &[]),
+        (
+            "a_member_the_type_lacks",
+            program(".U(T::TD)", "m #(D) b();", "b.u.v.a"),
+            &[lacks],
+            &["`v` is a variable and has no member `a` (b.u.v.a)"],
+        ),
+        (
+            "a_value",
+            program(".U(T::P)", "m a();", "0"),
+            &[refused],
+            &["`T::P` is a variable, not a type"],
+        ),
+        (
+            "a_member_the_class_lacks",
+            program(".U(T::TD)", "m #(E) e();", "0"),
+            &[refused],
+            &["`TD` is not declared in class `E` (T::TD)"],
+        ),
+        (
+            "a_type_that_is_no_scope",
+            program(".U(T::TD)", "m #(int) i();", "0"),
+            &[refused],
+            &[
+                "`T` is `int`, which is not a scope; `::` needs a package, a type or a class (T::TD)",
+            ],
+        ),
+    ];
+    let programs: Vec<_> = cases
+        .iter()
+        .map(|(name, program, verilator, ours)| (*name, program.as_str(), *verilator, *ours))
+        .collect();
+    check_with_verilator("type-named-through-a-type-parameter", &programs);
+}
+
+/// IEEE 1800 §6.20.3 and §8.25.1 give the child the specialization written
+/// on the final class name. Verilator 5.054 stops at an unlinked class
+/// through `T` and accepts the equivalent type written through `Outer`.
+/// A struct the argument writes in place declares its fields where it is
+/// written (§7.2): one declared twice is refused through either spelling.
+#[test]
+fn a_dependent_class_override_selects_the_written_specialization() {
+    let program = |children, instances, read| {
+        nested_type_actual::class_override("type X = s_t", children, instances, read)
+    };
+    let explicit = "child #(.U(T::Inner#(t_t))) u();";
+    let default = "child #(.U(T::Inner#())) u();";
+    let two = "child #(.U(T::Inner#(t_t))) u(); child #(.U(T::Inner#(s_t))) v();";
+    let internal = "REFDTYPE 'Inner' not linked to type";
+    let twice = "Duplicate declaration of MEMBERDTYPE 'z'";
+    let no_a = "`f` is a variable and has no member `a` (a.u.h.f.a)";
+    let no_c = "`f` is a variable and has no member `c` (a.u.h.f.c)";
+    let declared = "`z` is already declared in this scope as a variable";
+    check_typed(
+        "dependent-class-override",
+        &[
+            Typed {
+                name: "explicit",
+                program: &program(explicit, "m a();", "a.u.h.f.c"),
+                verilator: internal,
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "explicit_rejects_default_field",
+                program: &program(explicit, "m a();", "a.u.h.f.a"),
+                verilator: internal,
+                iverilog: "syntax error",
+                ours: &[no_a],
+            },
+            Typed {
+                name: "two_children",
+                program: &program(two, "m a();", "a.u.h.f.c + a.v.h.f.a"),
+                verilator: internal,
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "forwarded",
+                program: &program(
+                    "child #(.U(T::Inner#(A))) u();",
+                    "m a(); m #(.A(d_t)) b();",
+                    "a.u.h.f.c + b.u.h.f.d",
+                ),
+                verilator: internal,
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "empty",
+                program: &program(default, "m a();", "a.u.h.f.a"),
+                verilator: internal,
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "empty_rejects_explicit_field",
+                program: &program(default, "m a();", "a.u.h.f.c"),
+                verilator: internal,
+                iverilog: "syntax error",
+                ours: &[no_c],
+            },
+            Typed {
+                name: "through_the_class",
+                program: &program(
+                    "child #(.U(Outer::Inner#(t_t))) u();",
+                    "m a();",
+                    "a.u.h.f.c",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "inline_field_declared_twice",
+                program: &program(
+                    "child #(.U(T::Inner#(struct packed {int z; int z;}))) u();",
+                    "m a();",
+                    "a.u.h.f.z",
+                ),
+                verilator: twice,
+                iverilog: "syntax error",
+                ours: &[declared],
+            },
+            Typed {
+                name: "inline_field_declared_twice_through_the_class",
+                program: &program(
+                    "child #(.U(Outer::Inner#(struct packed {int z; int z;}))) u();",
+                    "m a();",
+                    "a.u.h.f.z",
+                ),
+                verilator: twice,
+                iverilog: "syntax error",
+                ours: &[declared],
+            },
+        ],
+    );
+}
+
+/// A name of the path an override names its type through may write a
+/// parameter assignment, `child #(.U(T::Inner#(X)::TD))` in `m #(type T)`:
+/// a type parameter is given any data type (IEEE 1800 §6.20.3), and `::`
+/// after a specialization of a parameterized class reaches what the class
+/// declares, read in that specialization (§8.25.1), so `U` is the type `TD`
+/// names in `Inner#(X)` of the class each instantiation of `m` gives `T`.
+/// Verilator 5.054 refuses every such path through the type parameter,
+/// whatever it names: `Parameter type pin value isn't a type`, and then an
+/// internal error, `AstNode is not of expected type, but instead has type
+/// 'DOT'`. The resolver follows the standard: it reads two specializations
+/// with their own types, an argument that forwards a type parameter of `m`
+/// in each instance of `m`, and the default specialization written out,
+/// `Inner#()`; both refuse a value so named. Written through the class,
+/// `Outer::Inner#(X)::TD`, Verilator reads the same programs and gives each
+/// instance the type the resolver gives it through either spelling: a
+/// member the type has is read, and one it lacks is refused, `Member 'a'
+/// not found in structure`. A value named through the class ends in the
+/// same internal error. Icarus Verilog 13.0 stops at the nested class with
+/// a syntax error. Before, the resolver reported the override through the
+/// parameter as unsupported.
+#[test]
+fn types_named_through_a_specialized_class_of_a_type_parameter_follow_the_standard_where_verilator_differs(
+) {
+    let classes = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "typedef struct packed {int c; int d;} t_t;\n",
+        "class Outer;\n",
+        "  class Inner #(type X = s_t); typedef X TD; static int V; endclass\n",
+        "endclass\n",
+        "module child #(type U = int); U v; endmodule\n",
+    );
+    let program = |header: &str, body: &str, instantiations: &str, read: &str| {
+        format!(
+            "{classes}module m #(type T = Outer{header}); {body} endmodule\nmodule top; {instantiations} int y = {read}; endmodule\n"
+        )
+    };
+    // One override, through the type parameter `T` or the class `Outer`.
+    let one = |through: &str, assignment: &str, member: &str, read: &str| {
+        program(
+            "",
+            &format!("child #(.U({through}::Inner{assignment}::{member})) u();"),
+            "m a();",
+            read,
+        )
+    };
+    let two = |through: &str| {
+        program(
+            "",
+            &format!(
+                "child #(.U({through}::Inner#(s_t)::TD)) u1(); child #(.U({through}::Inner#(t_t)::TD)) u2();"
+            ),
+            "m a();",
+            "a.u1.v.a + a.u2.v.c",
+        )
+    };
+    let forwarded = |through: &str, read: &str| {
+        program(
+            ", type A = s_t",
+            &format!("child #(.U({through}::Inner#(A)::TD)) u();"),
+            "m a(); m #(.A(t_t)) b();",
+            read,
+        )
+    };
+    // The program of the issue that asked for the form, as it is written.
+    let example = concat!(
+        "class Outer;\n",
+        "  class Inner #(type X = int);\n",
+        "    typedef X TD;\n",
+        "  endclass\n",
+        "endclass\n",
+        "module child #(type U = int); U v; endmodule\n",
+        "module m #(type T = Outer); child #(.U(T::Inner#(byte)::TD)) u(); endmodule\n",
+        "module top; m a(); endmodule\n",
+    );
+    let (refused, internal, lacks) = (
+        "Parameter type pin value isn't a type",
+        "Internal Error",
+        "Member 'a' not found in structure",
+    );
+    let cases: [(&str, String, &[&str], &[&str]); 14] = [
+        ("the_example", example.to_owned(), &[refused, internal], &[]),
+        (
+            "a_specialization",
+            one("T", "#(t_t)", "TD", "a.u.v.c"),
+            &[refused, internal],
+            &[],
+        ),
+        ("two_specializations", two("T"), &[refused, internal], &[]),
+        (
+            "a_forwarded_argument",
+            forwarded("T", "a.u.v.a + b.u.v.c"),
+            &[refused, internal],
+            &[],
+        ),
+        (
+            "the_default_specialization",
+            one("T", "#()", "TD", "a.u.v.a"),
+            &[refused, internal],
+            &[],
+        ),
+        (
+            "a_value",
+            one("T", "#(t_t)", "V", "0"),
+            &[refused, internal],
+            &["`T::Inner::V` is a variable, not a type"],
+        ),
+        (
+            "a_member_the_type_lacks",
+            one("T", "#(t_t)", "TD", "a.u.v.a"),
+            &[refused, internal],
+            &["`v` is a variable and has no member `a` (a.u.v.a)"],
+        ),
+        (
+            "a_specialization_through_the_class",
+            one("Outer", "#(t_t)", "TD", "a.u.v.c"),
+            &[],
+            &[],
+        ),
+        (
+            "two_specializations_through_the_class",
+            two("Outer"),
+            &[],
+            &[],
+        ),
+        (
+            "a_forwarded_argument_through_the_class",
+            forwarded("Outer", "a.u.v.a + b.u.v.c"),
+            &[],
+            &[],
+        ),
+        (
+            "the_default_specialization_through_the_class",
+            one("Outer", "#()", "TD", "a.u.v.a"),
+            &[],
+            &[],
+        ),
+        (
+            "a_value_through_the_class",
+            one("Outer", "#(t_t)", "V", "0"),
+            &[refused, internal],
+            &["`Outer::Inner::V` is a variable, not a type"],
+        ),
+        (
+            "a_member_the_type_lacks_through_the_class",
+            one("Outer", "#(t_t)", "TD", "a.u.v.a"),
+            &[lacks],
+            &["`v` is a variable and has no member `a` (a.u.v.a)"],
+        ),
+        (
+            "a_member_the_forwarded_type_lacks_through_the_class",
+            forwarded("Outer", "b.u.v.a"),
+            &[lacks],
+            &["`v` is a variable and has no member `a` (b.u.v.a)"],
+        ),
+    ];
+    let programs: Vec<_> = cases
+        .iter()
+        .map(|(name, program, verilator, ours)| (*name, program.as_str(), *verilator, *ours))
+        .collect();
+    check_with_verilator(
+        "type-named-through-a-specialized-class-of-a-type-parameter",
+        &programs,
+    );
+}
+
+#[test]
+fn dependent_type_overrides_through_class_aliases_follow_the_standard() {
+    // A typedef or a type parameter supplies the class specialization
+    // (IEEE 1800 §6.20.3, §8.25.1). Verilator 5.054 reads the typedef
+    // through C but refuses the three-name paths through T at the type pin.
+    // Icarus Verilog 13.0 stops at the parameterized class declaration.
+    // An alias of an array of a specialization is no scope (§8.23): Verilator
+    // refuses a typedef that declares the dimension at the alias, as the
+    // resolver does, and the others at the type pin.
+    use nested_type_actual::{
+        array_parameter, array_typedef, bare_class, default_specialization, specialized_parameter,
+        specialized_typedef, TWO_TYPEDEF_INSTANCES,
+    };
+
+    let refused = "Parameter type pin value isn't a type";
+    let no_scope = "Package/class for ':: reference' not found: 'Via'";
+    let array_alias: &[&str] = &[
+        "`Via` is an array type, which is not a scope",
+        "has no member `b`",
+    ];
+    let probe = |name, program, verilator, ours| Typed {
+        name,
+        program,
+        verilator,
+        iverilog: "syntax error",
+        ours,
+    };
+    check_typed("dependent-class-alias", &[
+        probe("typedef", &specialized_typedef("T::Via::TD", "m a();"), refused, &[]),
+        probe("direct_class", &specialized_typedef("C::Via::TD", "m a();"), "", &[]),
+        probe("two_instances", &specialized_typedef("T::Via::TD", TWO_TYPEDEF_INSTANCES), refused, &[]),
+        probe("default_specialization", &default_specialization(""), refused, &[]),
+        probe("class_type_parameter", &specialized_parameter(), refused, &[]),
+        probe("bare_class", &bare_class(), "Reference to parameterized class without #()",
+              &["`Inner` is a parameterized class; outside the class, `::` needs a specialization"]),
+        probe("array_typedef", &array_typedef("typedef Box#(B) Via[2];"), no_scope, array_alias),
+        probe("queue_typedef", &array_typedef("typedef Box#(B) Via[$];"), no_scope, array_alias),
+        probe("typedef_of_an_array_typedef",
+              &array_typedef("typedef Box#(B) Arr[2]; typedef Arr Via;"), refused, array_alias),
+        probe("array_class_type_parameter", &array_parameter(), refused,
+              &["`Y` is an array type, which is not a scope", "has no member `b`"]),
+    ]);
+}
+
+#[test]
+fn names_after_a_type_parameter_of_the_unit_match_the_references() {
+    // A type parameter may be declared at the compilation unit (A.1.1,
+    // A.1.2), `parameter type T = C;`. The unit is instantiated nowhere, so
+    // nothing gives the parameter another type: the names after `::` are
+    // read from the class its default names, as they are after a type
+    // parameter of a package (§6.20.1). Icarus Verilog 13.0 reads a typed
+    // constructor call through the parameter, `T::new`, and none of the
+    // other names after `::` these programs write: it accepts the call,
+    // with and without arguments,
+    // and refuses an abstract class (§8.21), a named argument the
+    // constructor does not declare (§13.5.2.1) and a built-in type given
+    // to the parameter; Verilator 5.054 reads and refuses the same
+    // programs. Before, the resolver reported the parameter as no scope.
+    let typed_virtual = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({written})"
+        )
+    };
+    let programs = [
+        Typed {
+            name: "a_typed_constructor_call_through_the_type_parameter_of_the_unit",
+            program: "class C; endclass\nparameter type T = C;\nmodule top; T item; initial item = T::new(); endmodule\n",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_typed_constructor_call_without_an_argument_list",
+            program: "class C; endclass\nparameter type T = C;\nmodule top; T item; initial item = T::new; endmodule\n",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_typed_constructor_call_with_a_named_argument",
+            program: "class C; int x; function new(int y); x = y; endfunction endclass\nparameter type T = C;\nmodule top; T item; initial begin item = T::new(.y(2)); $display(item.x); end endmodule\n",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_virtual_class_given_to_the_parameter",
+            program: "virtual class V; endclass\nparameter type T = V;\nmodule top; T item; initial item = T::new(); endmodule\n",
+            verilator: "Illegal to call 'new' using an abstract virtual class 'V'",
+            iverilog: "Can not create object of virtual class `V`",
+            ours: &[&typed_virtual("T::new")],
+        },
+        Typed {
+            name: "a_named_argument_the_constructor_does_not_declare",
+            program: "class C; function new(int y); endfunction endclass\nparameter type T = C;\nmodule top; T item; initial item = T::new(.zzz(2)); endmodule\n",
+            verilator: "No such argument 'zzz' in call to function 'new'",
+            iverilog: "No argument called `zzz`",
+            ours: &["argument `zzz` is not declared by `new`"],
+        },
+        Typed {
+            name: "a_built_in_type_given_to_the_parameter",
+            program: "parameter type T = int;\nmodule top; T item; initial item = T::new(); endmodule\n",
+            verilator: "dotted expressions in parameters",
+            iverilog: "Class/null r-value not allowed in this context",
+            ours: &[
+                "`T` is `int`, which is not a scope; `::` needs a package, a type or a class (T::new)",
+            ],
+        },
+    ];
+    check_typed("unit-type-parameter-scope", &programs);
+}
+
+#[test]
+fn names_after_a_type_parameter_of_the_unit_agree_with_verilator() {
+    // The names written after `::` after a type parameter of the
+    // compilation unit are read from the class its default names as they
+    // are after the name of a class (§8.7, §8.10, §8.18, §8.25.1): a typed
+    // constructor call (§8.8), which shall not be abstract (§8.21,
+    // §8.26.5) and whose constructor is called under §8.18; a class
+    // parameter, a static property, a static method, a nested class and a
+    // static member inherited from a base; a member the class lacks; a
+    // member declared `local`; the named arguments of a call; and a member
+    // of the result of a static method (§13.4.1). The path is read in a
+    // module, in a function of the unit, in an interface, in a program, in
+    // a class and in each instantiation of a module with a type parameter.
+    // Verilator 5.054 reads and refuses the same programs. Icarus
+    // Verilog 13.0 reports a syntax error for each of the other names
+    // after `::` these programs write.
+    let typed_interface = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the interface class `I`; an object of an interface class shall not be constructed (§8.26.5, §8.8) ({written})"
+        )
+    };
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_class_parameter_after_the_type_parameter",
+            "class C; parameter P = 3; endclass\nparameter type T = C;\nmodule top; int a; initial a = T::P; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_type_parameter_named_through_the_unit",
+            "class C; static int P = 3; endclass\nparameter type T = C;\nmodule top; int a; initial a = $unit::T::P; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_local_parameter_of_the_unit",
+            "class C; static int P = 3; endclass\nlocalparam type T = C;\nmodule top; int a; initial a = T::P; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_interface_class_given_to_the_parameter",
+            "interface class I; endclass\nparameter type T = I;\nmodule top; T item; initial item = T::new; endmodule\n",
+            &["Illegal to call 'new' using an abstract virtual class 'I'"],
+            &[&typed_interface("T::new")],
+        ),
+        (
+            "a_constructor_declared_local_in_the_class_given",
+            "class C; local function new(); endfunction endclass\nparameter type T = C;\nmodule top; T item; initial item = T::new(); endmodule\n",
+            &["'new' is hidden as 'local' within this context"],
+            &[
+                "`new` is `local` in the class `C`, so it is read in that class alone, and this name is written in module `top` (T::new)",
+            ],
+        ),
+        (
+            "a_constructor_declared_protected_in_the_class_given",
+            "class C; protected function new(); endfunction endclass\nparameter type T = C;\nmodule top; T item; initial item = T::new(); endmodule\n",
+            &["'new' is hidden as 'protected' within this context"],
+            &[
+                "`new` is `protected` in the class `C`, so it is read in that class and in a class derived from it, and this name is written in module `top` (T::new)",
+            ],
+        ),
+        (
+            "a_static_property_and_a_static_method",
+            "class C; static int S = 1; static function int f(); return 4; endfunction endclass\nparameter type T = C;\nmodule top; int a; initial begin a = T::S; a = T::f(); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_nested_class_and_its_static_property",
+            "class C; class N; static int q = 2; endclass endclass\nparameter type T = C;\nmodule top; int a; initial a = T::N::q; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_static_member_inherited_from_a_base_class",
+            "class Base; static int s = 1; endclass\nclass C extends Base; endclass\nparameter type T = C;\nmodule top; int a; initial a = T::s; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_class_given_through_a_typedef",
+            "class C; static int S = 1; endclass\ntypedef C D;\nparameter type T = D;\nmodule top; int a; initial a = T::S; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_member_the_class_does_not_declare",
+            "class C; endclass\nparameter type T = C;\nmodule top; int a; initial a = T::zzz; endmodule\n",
+            &["Can't find definition of scope/variable/func: 'zzz'"],
+            &["`zzz` is not declared in class `C` (T::zzz)"],
+        ),
+        (
+            "a_static_member_declared_local",
+            "class C; local static int l = 1; endclass\nparameter type T = C;\nmodule top; int a; initial a = T::l; endmodule\n",
+            &["'l' is hidden as 'local' within this context"],
+            &[
+                "`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in module `top` (T::l)",
+            ],
+        ),
+        (
+            "a_named_argument_of_a_static_method",
+            "class C; static function int f(int y); return y; endfunction endclass\nparameter type T = C;\nmodule top; int a; initial a = T::f(.zzz(1)); endmodule\n",
+            &["No such argument 'zzz' in call to function 'f'"],
+            &["argument `zzz` is not declared by `f`"],
+        ),
+        (
+            "a_method_that_is_not_static_after_the_type_parameter",
+            "class C; function int g(); return 5; endfunction endclass\nparameter type T = C;\nmodule top; int a; initial a = T::g(); endmodule\n",
+            &["Cannot call non-static member function 'g' without object"],
+            &[
+                "`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (T::g)",
+            ],
+        ),
+        (
+            "a_member_after_a_static_method_called_through_the_parameter",
+            "class R; int good; endclass\nclass C; static function R make(); return null; endfunction endclass\nparameter type T = C;\nmodule top; int a; initial a = T::make().good; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_member_after_the_call_the_result_lacks",
+            "class R; int good; endclass\nclass C; static function R make(); return null; endfunction endclass\nparameter type T = C;\nmodule top; int a; initial a = T::make().missing; endmodule\n",
+            &["Member 'missing' not found in class 'R'"],
+            &["`make()` returns `R`, which has no member `missing`"],
+        ),
+        (
+            "an_array_type_given_to_the_parameter",
+            "class C; endclass\ntypedef C A[2];\nparameter type T = A;\nmodule top; C x; initial x = T::new(); endmodule\n",
+            &["dotted expressions in parameters"],
+            &["`T` is an array type, which is not a scope"],
+        ),
+        (
+            "in_a_function_of_the_unit",
+            "class C; static int P = 3; endclass\nparameter type T = C;\nfunction int f(); return T::P; endfunction\nmodule top; initial $display(f()); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "in_an_interface",
+            "class C; static int P = 3; endclass\nparameter type T = C;\ninterface i; int a; initial a = T::P; endinterface\nmodule top; i u(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "in_a_program",
+            "class C; static int P = 3; endclass\nparameter type T = C;\nprogram pg; int a; initial a = T::P; endprogram\nmodule top; pg p(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "in_a_class",
+            "class C; static int P = 3; endclass\nparameter type T = C;\nclass D; function int f(); return T::P; endfunction endclass\nmodule top; initial $display(1); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "in_each_instantiation_of_a_module_with_a_type_parameter",
+            "class C; static int P = 3; endclass\nparameter type T = C;\nmodule m #(type U = int); int a; initial a = T::P; endmodule\nmodule top; m#(int) u(); m#(C) v(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_value_of_the_type_the_parameter_names",
+            "class C; int x; endclass\nparameter type T = C;\nmodule top; T v; int a; initial a = v.x; endmodule\n",
+            &[],
+            &[],
+        ),
+    ];
+    check_with_verilator("unit-type-parameter-scope-verilator", programs);
+}
+
+#[test]
+fn names_after_a_type_parameter_of_the_unit_follow_the_standard_where_verilator_differs() {
+    // After the name of a class, `::` reaches a member that is not static
+    // only through an implicit object of the class (§8.10), and the names
+    // of an enum are read through the type after `::` (§6.19). The class a
+    // type parameter of the compilation unit names is the one its default
+    // names. Verilator 5.054 reads a property that is not static after the
+    // parameter, as it does after the name of a class, and refuses the
+    // name of an enum, `dotted expressions in parameters`.
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_property_that_is_not_static",
+            "class C; int x; endclass\nparameter type T = C;\nmodule top; int a; initial a = T::x; endmodule\n",
+            &[],
+            &[
+                "`x` is a property of the class `C` that is not static, so it is read through an object, not after `::` outside the class (T::x)",
+            ],
+        ),
+        (
+            "a_nested_class_property_that_is_not_static",
+            "class C; class N; int q = 2; endclass endclass\nparameter type T = C;\nmodule top; int a; initial a = T::N::q; endmodule\n",
+            &[],
+            &[
+                "`q` is a property of the class `N` that is not static, so it is read through an object, not after `::` outside the class (T::N::q)",
+            ],
+        ),
+        (
+            "an_enum_given_to_the_parameter",
+            "typedef enum { RED, BLUE } E;\nparameter type T = E;\nmodule top; int a; initial a = T::RED; endmodule\n",
+            &["dotted expressions in parameters"],
+            &[],
+        ),
+    ];
+    check_with_verilator("unit-type-parameter-scope-disagreements", programs);
+}
+
+#[test]
+fn names_after_a_type_parameter_and_a_class_name_agree_with_verilator() {
+    // A type parameter reached after another scope qualifier, `Box#(C)::T::new`
+    // and `Box::T::new` in `Box`, is the class the specialization written
+    // gives it, or the class each specialization of the receiver class gives
+    // it (IEEE 1800 §8.25, §8.25.1), as a type parameter named first is: the
+    // names after `::` are read in that class as after its name (§8.8,
+    // §8.21, §8.26.5, §8.10, §8.18), and a type that is no scope is
+    // reported at the parameter. The qualifier is read as any scope
+    // qualifier is: a package, whose type parameter cannot be overridden
+    // (§6.20.1), a typedef of a specialization, and the class that declares
+    // a nested class. Verilator 5.054 reads and refuses the same programs.
+    // Icarus Verilog 13.0 reads no class.
+    let typed_virtual = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({written})"
+        )
+    };
+    let refused = "Illegal to call 'new' using an abstract virtual class";
+    let classes = "virtual class V; endclass\ninterface class I; endclass\nclass C; endclass\n";
+    let through = |body: &str, top: &str| {
+        format!(
+            "{classes}class Box #(type T = C); T item; function void make(); {body} endfunction endclass\nmodule top; {top} endmodule\n"
+        )
+    };
+    let statics = "class C; parameter P = 3; static int S = 1; local static int l = 1; static function int f(int y); return y; endfunction function int g(); return 5; endfunction endclass\nclass D; static int d; endclass\n";
+    let members = |body: &str, top: &str| {
+        format!(
+            "{statics}class Box #(type T = C);\n  function void make(); int a; {body} endfunction\nendclass\nmodule top; {top} endmodule\n"
+        )
+    };
+    let defaulted_member = |member: &str| {
+        format!(
+            "class C; int c; endclass\n\
+             class D; int d; endclass\n\
+             class Box #(type T=C, type V=T); endclass\n\
+             class Reader #(type U=C);\n\
+               function int f(); Box#(U)::V v = new; return v.{member}; endfunction\n\
+             endclass\n\
+             module top; Reader#(D) r = new; initial $display(r.f()); endmodule"
+        )
+    };
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_typed_constructor_call_through_a_specialization",
+            &through("C c; c = Box#(C)::T::new();", "Box#(C) b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "a_virtual_class_given_by_the_specialization_written",
+            &through("V v; v = Box#(V)::T::new();", "Box#(C) b = new; initial b.make();"),
+            &[refused],
+            &[&typed_virtual("Box#(V)::T::new")],
+        ),
+        (
+            "the_specialization_written_decides_whatever_the_design_uses",
+            &through("C c; c = Box#(C)::T::new();", "Box#(V) b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "forwarding_the_receiver_parameter_to_a_constructor",
+            &through("item = Box#(T)::T::new();", "Box#(V) b = new; initial b.make();"),
+            &[refused],
+            &[&typed_virtual("Box#(T)::T::new")],
+        ),
+        (
+            "a_static_property_of_the_forwarded_class",
+            &members("a = Box#(T)::T::d;", "Box#(D) b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "a_static_property_only_the_default_class_declares",
+            &members("a = Box#(T)::T::S;", "Box#(D) b = new; initial b.make();"),
+            &["Can't find definition of scope/variable/func: 'S'"],
+            &["`S` is not declared in class `D` (Box#(T)::T::S)"],
+        ),
+        (
+            "a_defaulted_parameter_inherits_the_forwarded_type",
+            &defaulted_member("d"),
+            &[],
+            &[],
+        ),
+        (
+            "a_defaulted_parameter_does_not_keep_the_original_members",
+            &defaulted_member("c"),
+            &["Member 'c' not found in class 'D'"],
+            &["has no member `c` where `U` is `D`"],
+        ),
+        (
+            "the_default_specialization_written",
+            &through("C c; c = Box#()::T::new();", "Box#(V) b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "a_typed_constructor_call_after_the_receiver_class",
+            &through("item = Box::T::new();", "Box#(C) b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "a_virtual_class_given_to_the_receiver_specialization",
+            &through("item = Box::T::new();", "Box#(V) b = new; initial b.make();"),
+            &[refused],
+            &[&typed_virtual("Box::T::new")],
+        ),
+        (
+            "two_specializations_each_giving_an_abstract_class",
+            &through(
+                "item = Box::T::new();",
+                "Box#(V) a = new; Box#(I) b = new; initial begin a.make(); b.make(); end",
+            ),
+            &[refused],
+            &[
+                &typed_virtual("Box::T::new"),
+                "`Box::T::new` constructs an object of the interface class `I`; an object of an interface class shall not be constructed (§8.26.5, §8.8) (Box::T::new)",
+            ],
+        ),
+        (
+            "a_constructor_declared_local_in_the_class_given",
+            "class C; local function new(); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = Box#(C)::T::new(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["'new' is hidden as 'local' within this context"],
+            &[
+                "`new` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (Box#(C)::T::new)",
+            ],
+        ),
+        (
+            "a_named_argument_the_constructor_does_not_declare",
+            "class C; function new(int y); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = Box#(C)::T::new(.zzz(2)); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["No such argument 'zzz' in call to function 'new'"],
+            &["argument `zzz` is not declared by `new`"],
+        ),
+        (
+            "a_built_in_type_given_to_the_parameter",
+            "class Box #(type T = int);\n  function void make(); T item; item = Box#(int)::T::new(); endfunction\nendclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+            &["dotted expressions in parameters"],
+            &[
+                "`T` is `int`, which is not a scope; `::` needs a package, a type or a class (Box#(int)::T::new)",
+            ],
+        ),
+        (
+            "an_array_of_class_handles_cannot_qualify_a_constructor",
+            "class C; endclass\ntypedef C A[2];\nclass Box #(type T = C);\n  function void make(); C x; x = Box#(A)::T::new(); endfunction\nendclass\nmodule top; Box#(A) b = new; initial b.make(); endmodule\n",
+            &["dotted expressions in parameters"],
+            &["`T` is an array type, which is not a scope"],
+        ),
+        (
+            "a_class_parameter_after_a_specialization",
+            &members("a = Box#(C)::T::P;", "Box#(D) b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "a_static_property_after_the_receiver_class",
+            &members("a = Box::T::S;", "Box#(C) b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "a_member_the_class_given_lacks",
+            &members("a = Box#(C)::T::zzz;", "Box#(C) b = new; initial b.make();"),
+            &["Can't find definition of scope/variable/func: 'zzz'"],
+            &["`zzz` is not declared in class `C` (Box#(C)::T::zzz)"],
+        ),
+        (
+            "a_member_a_second_specialization_lacks",
+            &members(
+                "a = Box::T::S;",
+                "Box#(C) a = new; Box#(D) b = new; initial begin a.make(); b.make(); end",
+            ),
+            &["Can't find definition of scope/variable/func: 'S'"],
+            &["`S` is not declared in class `D` (Box::T::S)"],
+        ),
+        (
+            "a_named_argument_of_a_static_method",
+            &members("a = Box::T::f(.zzz(1));", "Box#(C) b = new; initial b.make();"),
+            &["No such argument 'zzz' in call to function 'f'"],
+            &["argument `zzz` is not declared by `f`"],
+        ),
+        (
+            "a_method_that_is_not_static_after_a_specialization",
+            &members("a = Box#(C)::T::g();", "Box#(C) b = new; initial b.make();"),
+            &["Cannot call non-static member function 'g' without object"],
+            &[
+                "`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (Box#(C)::T::g)",
+            ],
+        ),
+        (
+            "a_static_member_declared_local_after_the_receiver_class",
+            &members("a = Box::T::l;", "Box#(C) b = new; initial b.make();"),
+            &["'l' is hidden as 'local' within this context"],
+            &[
+                "`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (Box::T::l)",
+            ],
+        ),
+        (
+            "a_type_parameter_of_a_package",
+            "virtual class V; endclass\nclass C; endclass\npackage p; parameter type T = V; endpackage\nmodule top; V v; initial v = p::T::new(); endmodule\n",
+            &[refused],
+            &[&typed_virtual("p::T::new")],
+        ),
+        (
+            "a_typedef_of_a_specialization",
+            "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); endclass\ntypedef Box#(V) B;\nmodule top; V v; initial v = B::T::new(); endmodule\n",
+            &[refused],
+            &[&typed_virtual("B::T::new")],
+        ),
+        (
+            "through_the_class_that_declares_a_nested_class",
+            "virtual class V; endclass\nclass C; endclass\nclass Outer; class Inner #(type T = C); endclass endclass\nmodule top; V v; initial v = Outer::Inner#(V)::T::new(); endmodule\n",
+            &[refused],
+            &[&typed_virtual("Outer::Inner#(V)::T::new")],
+        ),
+        (
+            "a_nested_class_reaches_the_receiver_specialization",
+            "class C; static int S; endclass\nclass D; endclass\nclass Box #(type T = C);\n  class N; function void f(); int a; a = Box::T::S; endfunction endclass\nendclass\nmodule top; Box#(D)::N n = new; initial n.f(); endmodule\n",
+            &["Can't find definition of scope/variable/func: 'S'"],
+            &["`S` is not declared in class `D` (Box::T::S)"],
+        ),
+        (
+            "a_nested_class_reaching_a_class_that_declares_the_member",
+            "class C; static int S; endclass\nclass Box #(type T = C);\n  class N; function void f(); int a; a = Box::T::S; endfunction endclass\nendclass\nmodule top; Box#(C)::N n = new; initial n.f(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_no_specialization_of_which_is_used",
+            &through("item = Box::T::zzz();", ""),
+            &[],
+            &[],
+        ),
+    ];
+    check_with_verilator("type-parameter-after-scope", programs);
+}
+
+#[test]
+fn qualified_type_parameter_declarations_use_the_written_specialization() {
+    // Both the omitted defaults and inherited type parameters belong to the
+    // explicitly written specialization (§8.25.1, §8.26).
+    let classes = "class C; int c; endclass\nclass D; int d; endclass\n";
+    for (tag, qualifier, receiver, present, absent, class) in [
+        (
+            "forwarded_default",
+            "Box#(T)::V",
+            "Box#(D,C)",
+            "d",
+            "c",
+            "D",
+        ),
+        ("concrete_default", "Box#(D)::V", "Box#(C)", "d", "c", "D"),
+        ("empty_assignment", "Box#()::T", "Box#(D)", "c", "d", "C"),
+        (
+            "empty_assignment_default",
+            "Box#()::V",
+            "Box#(D)",
+            "c",
+            "d",
+            "C",
+        ),
+    ] {
+        let program = |member: &str| {
+            format!(
+                "{classes}class Box #(type T=C, type V=T);\n\
+                   function int f(); {qualifier} v = new; return v.{member}; endfunction\n\
+                 endclass\n\
+                 module top; {receiver} b = new; initial $display(b.f()); endmodule"
+            )
+        };
+        check_with_verilator(
+            tag,
+            &[
+                ("selected_member", &program(present), &[], &[]),
+                (
+                    "member_of_other_specialization",
+                    &program(absent),
+                    &[&format!("Member '{absent}' not found in class '{class}'")],
+                    &[&format!("has no member `{absent}`")],
+                ),
+            ],
+        );
+    }
+
+    for parameter in ["T", "V"] {
+        let program = |member: &str| {
+            format!(
+                "{classes}class Box #(type T=C, type V=T); endclass\n\
+                 class Derived #(type W=C) extends Box#(W); endclass\n\
+                 class Reader #(type U=C);\n\
+                   function int f(); Derived#(U)::{parameter} v = new; return v.{member}; endfunction\n\
+                 endclass\n\
+                 module top; Reader#(D) r = new; initial $display(r.f()); endmodule"
+            )
+        };
+        check_with_verilator(
+            &format!("inherited_{parameter}"),
+            &[
+                ("selected_member", &program("d"), &[], &[]),
+                (
+                    "member_of_other_specialization",
+                    &program("c"),
+                    &["Member 'c' not found in class 'D'"],
+                    &["has no member `c` where `U` is `D`"],
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
+fn names_after_a_type_parameter_and_a_class_name_follow_the_standard_where_verilator_differs() {
+    // After a specialization, `::` reaches a member that is not static only
+    // through an implicit object of the class (IEEE 1800 §8.10); outside the
+    // class, the unadorned name of a parameterized class is not a prefix of
+    // `::` (§8.25.1); and a class derived from the class that declares a
+    // parameter inherits it, so `D::T` is read as `D::s` is for a static
+    // property `D` inherits. Verilator 5.054 reads a property that is not
+    // static after the specialization, passes the unadorned name with a
+    // `NONSTD` warning, and refuses the parameter a derived class inherits.
+    let typed_virtual = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({written})"
+        )
+    };
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_property_that_is_not_static_after_a_specialization",
+            "class C; int x; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = Box#(C)::T::x; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[
+                "`x` is a property of the class `C` that is not static, so it is read through an object, not after `::` outside the class (Box#(C)::T::x)",
+            ],
+        ),
+        (
+            "a_type_parameter_inherited_through_a_derived_class",
+            "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); endclass\nclass D extends Box#(V); endclass\nmodule top; V v; initial v = D::T::new(); endmodule\n",
+            &["Package/class for ':: reference' not found: 'T'"],
+            &[&typed_virtual("D::T::new")],
+        ),
+        (
+            "the_unadorned_name_outside_the_class",
+            "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); endclass\nmodule top; Box#(C) b = new; C c; initial c = Box::T::new(); endmodule\n",
+            &[],
+            &[
+                "`Box` is a parameterized class; outside the class, `::` needs a specialization, `Box#()` or `Box#(...)` (Box::T::new)",
+            ],
+        ),
+    ];
+    check_with_verilator("type-parameter-after-scope-disagreements", programs);
+}
+
+#[test]
+fn names_after_a_typedef_of_a_type_parameter_agree_with_verilator() {
+    // A typedef is another name of its type (IEEE 1800 §6.18), and a type
+    // parameter of a generic class, or of a module, is the class each
+    // specialization or instantiation used gives it (§8.25, §6.20.3): the
+    // names written after `::` after a typedef of the parameter are read
+    // as they are after the parameter itself. Verilator 5.054 reads and
+    // refuses the same programs. Icarus Verilog 13.0 reads no class.
+    let typed_virtual = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({written})"
+        )
+    };
+    let refused = "Illegal to call 'new' using an abstract virtual class";
+    let through = |body: &str, top: &str| {
+        format!(
+            "virtual class V; endclass
+interface class I; endclass
+class C; endclass
+class Box #(type T = C);
+  typedef T TD;
+  T item;
+  function void make(); {body} endfunction
+endclass
+module top; {top} endmodule
+"
+        )
+    };
+    let statics = "class Base; static int s = 1; endclass
+class C extends Base; parameter P = 3; static int S = 1; local static int l = 1; class N; static int q = 2; endclass static function int f(int y); return y; endfunction function int g(); return 5; endfunction endclass
+class D; endclass
+";
+    let members = |typedefs: &str, body: &str, top: &str| {
+        format!(
+            "{statics}class Box #(type T = C);
+  typedef T TD;
+  {typedefs}function void make(); int a; {body} endfunction
+endclass
+module top; {top} endmodule
+"
+        )
+    };
+    let used = "Box#(C) b = new; initial b.make();";
+    let built_in = "`TD` is a typedef of the type parameter `T`, which is `int`, which is not a scope; `::` needs a package, a type or a class (TD::new)";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_typed_constructor_call_through_a_typedef_of_the_type_parameter",
+            &through("T item; item = TD::new();", used),
+            &[],
+            &[],
+        ),
+        (
+            "a_typed_constructor_call_in_the_default_specialization",
+            &through("T item; item = TD::new();", "Box b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "a_typed_constructor_call_with_a_named_argument",
+            "class C; int x; function new(int y); x = y; endfunction endclass\nclass Box #(type T = C);\n  typedef T TD;\n  function void make(); T item; item = TD::new(.y(2)); $display(item.x); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_virtual_class_given_to_the_type_parameter",
+            &through("T item; item = TD::new();", "Box#(V) b = new; initial b.make();"),
+            &[refused],
+            &[&typed_virtual("TD::new")],
+        ),
+        (
+            "a_constructor_declared_local_in_the_class_given",
+            "class C; local function new(); endfunction endclass
+class Box #(type T = C);
+  typedef T TD;
+  function void make(); T item; item = TD::new(); endfunction
+endclass
+module top; Box#(C) b = new; initial b.make(); endmodule
+",
+            &["'new' is hidden as 'local' within this context"],
+            &[
+                "`new` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (TD::new)",
+            ],
+        ),
+        (
+            "a_named_argument_the_constructor_does_not_declare",
+            "class C; function new(int y); endfunction endclass
+class Box #(type T = C);
+  typedef T TD;
+  function void make(); T item; item = TD::new(.zzz(2)); endfunction
+endclass
+module top; Box#(C) b = new; initial b.make(); endmodule
+",
+            &["No such argument 'zzz' in call to function 'new'"],
+            &["argument `zzz` is not declared by `new`"],
+        ),
+        (
+            "a_built_in_type_given_to_the_type_parameter",
+            "class Box #(type T = int);
+  typedef T TD;
+  function void make(); T item; item = TD::new(); endfunction
+endclass
+module top; Box b = new; initial b.make(); endmodule
+",
+            &["dotted expressions in parameters"],
+            &[built_in],
+        ),
+        (
+            "a_class_parameter_after_the_typedef",
+            &members("", "a = TD::P;", used),
+            &[],
+            &[],
+        ),
+        (
+            "a_static_property_after_the_typedef",
+            &members("", "a = TD::S;", used),
+            &[],
+            &[],
+        ),
+        (
+            "a_static_method_after_the_typedef",
+            &members("", "a = TD::f(1);", used),
+            &[],
+            &[],
+        ),
+        (
+            "a_nested_class_and_its_static_property",
+            &members("", "a = TD::N::q;", used),
+            &[],
+            &[],
+        ),
+        (
+            "a_static_member_inherited_from_a_base_class",
+            &members("", "a = TD::s;", used),
+            &[],
+            &[],
+        ),
+        (
+            "the_class_given_through_a_typedef",
+            "class C; static int S = 1; endclass
+typedef C D;
+class Box #(type T = C);
+  typedef T TD;
+  function void make(); int a; a = TD::S; endfunction
+endclass
+module top; Box#(D) b = new; initial b.make(); endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "through_a_typedef_of_the_typedef",
+            &members("typedef TD TD2;
+  ", "a = TD2::P; a = TD2::N::q;", used),
+            &[],
+            &[],
+        ),
+        (
+            "a_parameterized_class_given_as_a_specialization",
+            "class C #(int P = 1); static int s; endclass
+class Box #(type T = C);
+  typedef T TD;
+  function void make(); int a; a = TD::P; a = TD::s; endfunction
+endclass
+module top; Box#(C#(2)) b = new; initial b.make(); endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_method_that_is_not_static_after_the_typedef",
+            &members("", "a = TD::g();", used),
+            &["Cannot call non-static member function 'g' without object"],
+            &[
+                "`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (TD::g)",
+            ],
+        ),
+        (
+            "a_member_the_class_does_not_declare",
+            &members("", "a = TD::zzz;", used),
+            &["Can't find definition of scope/variable/func: 'zzz'"],
+            &["`zzz` is not declared in class `C` (TD::zzz)"],
+        ),
+        (
+            "a_member_a_second_specialization_lacks",
+            &members(
+                "",
+                "a = TD::P;",
+                "Box#(C) a = new; Box#(D) b = new; initial begin a.make(); b.make(); end",
+            ),
+            &["Can't find definition of scope/variable/func: 'P'"],
+            &["`P` is not declared in class `D` (TD::P)"],
+        ),
+        (
+            "a_static_member_declared_local",
+            &members("", "a = TD::l;", used),
+            &["'l' is hidden as 'local' within this context"],
+            &[
+                "`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (TD::l)",
+            ],
+        ),
+        (
+            "a_named_argument_of_a_static_method",
+            &members("", "a = TD::f(.zzz(1));", used),
+            &["No such argument 'zzz' in call to function 'f'"],
+            &["argument `zzz` is not declared by `f`"],
+        ),
+        (
+            "a_typedef_with_a_dimension_of_its_own",
+            &members("typedef T TA[2];
+  ", "a = TA::P;", used),
+            &["Package/class for ':: reference' not found: 'TA'"],
+            &["`TA` is a type; `::` needs a package, a type or a class (TA::P)"],
+        ),
+        (
+            "a_class_no_specialization_of_which_is_used",
+            &members("", "a = TD::zzz;", "initial $display(1);"),
+            &[],
+            &[],
+        ),
+        (
+            "a_type_parameter_of_a_module",
+            "class C; parameter P = 3; endclass
+module m #(type T = C);
+  typedef T TD;
+  int a; initial a = TD::P;
+endmodule
+module top; m#(C) u(); endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_type_parameter_of_a_module_given_a_built_in_type",
+            "class C; parameter P = 3; endclass
+module m #(type T = C);
+  typedef T TD;
+  int a; initial a = TD::P;
+endmodule
+module top; m#(int) u(); endmodule
+",
+            &["dotted expressions in parameters"],
+            &[
+                "`TD` is a typedef of the type parameter `T`, which is `int`, which is not a scope; `::` needs a package, a type or a class (TD::P)",
+            ],
+        ),
+        (
+            "a_typedef_reached_after_a_specialization",
+            "class C; static int P = 3; endclass
+class D; endclass
+class Box #(type T = C);
+  typedef T TD;
+endclass
+module top;
+  Box#(D) b = new;
+  int a = Box#(C)::TD::P;
+endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_typedef_reached_after_a_specialization_whose_class_lacks_the_member",
+            "class C; static int P = 3; endclass
+class D; endclass
+class Box #(type T = C);
+  typedef T TD;
+endclass
+module top;
+  Box#(C) b = new;
+  int a = Box#(D)::TD::P;
+endmodule
+",
+            &["Can't find definition of scope/variable/func: 'P'"],
+            &["`P` is not declared in class `D` (Box#(D)::TD::P)"],
+        ),
+        (
+            "the_receiver_class_named_in_the_class",
+            "class C; static int P = 3; endclass
+class Box #(type T = C);
+  typedef T TD;
+  function void make(); int a; a = Box::TD::P; endfunction
+endclass
+module top; Box#(C) b = new; initial b.make(); endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_derived_from_the_one_that_declares_the_parameter",
+            "class C; static int P = 3; endclass
+class Box #(type T = C);
+  typedef T TD;
+endclass
+class E #(type U = C) extends Box#(U);
+  function void run(); int a; a = TD::P; endfunction
+endclass
+module top; E#(C) e = new; initial e.run(); endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_derived_from_the_one_that_declares_the_parameter_in_a_specialization_whose_class_lacks_the_member",
+            "class C; static int P = 3; endclass
+class D; endclass
+class Box #(type T = C);
+  typedef T TD;
+endclass
+class E #(type U = C) extends Box#(U);
+  function void run(); int a; a = TD::P; endfunction
+endclass
+module top; E#(D) e = new; initial e.run(); endmodule
+",
+            &["Can't find definition of scope/variable/func: 'P'"],
+            &["`P` is not declared in class `D` (TD::P)"],
+        ),
+        (
+            "a_class_nested_in_the_generic_one",
+            "class C; static int P = 3; endclass
+class Outer #(type T = C);
+  typedef T TD;
+  class Inner; int a = TD::P; endclass
+  Inner i = new;
+endclass
+module top; Outer#(C) o = new; initial $display(o.i.a); endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_typedef_of_a_type_parameter_of_a_package",
+            "class C; static int P = 3; endclass
+package pk;
+  parameter type T = C;
+  typedef T TD;
+  static int Q = TD::P;
+endpackage
+module top; int a = pk::TD::P; int b = pk::Q; endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_typedef_of_a_type_parameter_of_the_unit",
+            "class C; parameter P = 3; endclass
+parameter type T = C;
+typedef T TD;
+module top; int a; initial a = TD::P; endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_typedef_of_a_type_parameter_of_the_unit_after_the_unit_named",
+            "class C; parameter P = 3; endclass
+parameter type T = C;
+typedef T TD;
+module top; int a; initial a = $unit::TD::P; endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_typedef_of_a_type_parameter_of_the_unit_in_a_function_of_the_unit",
+            "class C; parameter P = 3; endclass
+parameter type T = C;
+typedef T TD;
+function int f(); return TD::P; endfunction
+module top; initial $display(f()); endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_member_the_class_lacks_after_a_typedef_of_the_unit",
+            "class C; parameter P = 3; endclass
+parameter type T = C;
+typedef T TD;
+module top; int a; initial a = TD::zzz; endmodule
+",
+            &["Can't find definition of scope/variable/func: 'zzz'"],
+            &["`zzz` is not declared in class `C` (TD::zzz)"],
+        ),
+    ];
+    check_with_verilator("typedef-of-type-parameter-scope", programs);
+}
+
+#[test]
+fn names_after_a_typedef_of_a_type_parameter_follow_the_standard_where_verilator_differs() {
+    // After the parameter a typedef names, as after the parameter itself,
+    // `::` reaches a member that is not static only through an implicit
+    // object of the class (IEEE 1800 §8.10), and outside the class the
+    // unadorned name of a parameterized class is not a prefix of `::`
+    // (§8.25.1). Verilator 5.054 reads a property that is not static after
+    // the typedef and passes the unadorned name with a `NONSTD` warning.
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_property_that_is_not_static_after_the_typedef",
+            "class C; int x; endclass
+class Box #(type T = C);
+  typedef T TD;
+  function void make(); int a; a = TD::x; endfunction
+endclass
+module top; Box#(C) b = new; initial b.make(); endmodule
+",
+            &[],
+            &[
+                "`x` is a property of the class `C` that is not static, so it is read through an object, not after `::` outside the class (TD::x)",
+            ],
+        ),
+        (
+            "the_unadorned_name_outside_the_class",
+            "class C; static int P = 3; endclass
+class Box #(type T = C);
+  typedef T TD;
+endclass
+class E extends Box#(C);
+  function void run(); int a; a = Box::TD::P; endfunction
+endclass
+module top; E e = new; initial e.run(); endmodule
+",
+            &[],
+            &[
+                "`Box` is a parameterized class; outside the class, `::` needs a specialization, `Box#()` or `Box#(...)` (Box::TD::P)",
+            ],
+        ),
+    ];
+    check_with_verilator("typedef-of-type-parameter-scope-disagreements", programs);
+}
+
+#[test]
+fn names_after_a_typedef_of_a_type_parameter_of_the_unit_match_the_references() {
+    // A type parameter may be declared at the compilation unit (A.1.1,
+    // A.1.2), and a typedef of it is another name of the type its default
+    // names (§6.18, §6.20.1): a typed constructor call through the typedef
+    // constructs an object of that class (§8.8), whose constructor is
+    // called under §8.18 and whose named arguments name its formals
+    // (§13.5.2.1). Icarus Verilog 13.0 reads the call through the typedef
+    // as it does through the parameter, and reports a syntax error for
+    // every other name after `::`; Verilator 5.054 reads and refuses the
+    // same programs. Before, the resolver reported the typedef as no
+    // scope.
+    let typed_virtual = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({written})"
+        )
+    };
+    let programs = [
+        Typed {
+            name: "a_typed_constructor_call_through_the_typedef_of_the_unit",
+            program: "class C; endclass
+parameter type T = C;
+typedef T TD;
+module top; T item; initial item = TD::new(); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_typed_constructor_call_without_an_argument_list",
+            program: "class C; endclass
+parameter type T = C;
+typedef T TD;
+module top; T item; initial item = TD::new; endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_typed_constructor_call_with_a_named_argument",
+            program: "class C; int x; function new(int y); x = y; endfunction endclass
+parameter type T = C;
+typedef T TD;
+module top; T item; initial begin item = TD::new(.y(2)); $display(item.x); end endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_virtual_class_given_to_the_parameter",
+            program: "virtual class V; endclass
+parameter type T = V;
+typedef T TD;
+module top; T item; initial item = TD::new(); endmodule
+",
+            verilator: "Illegal to call 'new' using an abstract virtual class 'V'",
+            iverilog: "Can not create object of virtual class `V`",
+            ours: &[&typed_virtual("TD::new")],
+        },
+        Typed {
+            name: "a_named_argument_the_constructor_does_not_declare",
+            program: "class C; function new(int y); endfunction endclass
+parameter type T = C;
+typedef T TD;
+module top; T item; initial item = TD::new(.zzz(2)); endmodule
+",
+            verilator: "No such argument 'zzz' in call to function 'new'",
+            iverilog: "No argument called `zzz`",
+            ours: &["argument `zzz` is not declared by `new`"],
+        },
+        Typed {
+            name: "a_built_in_type_given_to_the_parameter",
+            program: "parameter type T = int;
+typedef T TD;
+module top; T item; initial item = TD::new(); endmodule
+",
+            verilator: "dotted expressions in parameters",
+            iverilog: "Class/null r-value not allowed in this context",
+            ours: &[
+                "`TD` is a typedef of the type parameter `T`, which is `int`, which is not a scope; `::` needs a package, a type or a class (TD::new)",
+            ],
+        },
+    ];
+    check_typed("unit-typedef-of-type-parameter-scope", &programs);
+}
+
+/// A forward typedef is completed by the definition of its type in the
+/// same scope (IEEE 1800 §6.18, §8.27), and a forward declaration nothing
+/// completes is an error. Both references accept a definition after its
+/// forward declaration, with the dimensions the definition writes and
+/// whichever of the two writes the name as an escaped identifier; neither
+/// refuses a forward declaration nothing completes until it is used, and
+/// Icarus Verilog 13.0 refuses a definition that does not conform to the
+/// basic data type a forward declaration names, a built-in type, a typedef
+/// of a type that is another and an array among them, and a forward
+/// declaration in a module completed only by a class of the compilation
+/// unit, as the standard does. Verilator 5.054 reads them all. The resolver
+/// follows the standard: it reports the forward declaration nothing
+/// completes and the definition of another basic data type, naming the
+/// declaration that says the other type where Icarus names the first of
+/// the name. Icarus reads no unpacked struct, so the program whose
+/// definition is an array of one has Verilator alone. Before, the resolver
+/// reported every definition after a forward declaration as a second
+/// declaration of the name.
+#[test]
+fn forward_typedefs_match_the_references() {
+    let undefined =
+        "is declared forward as a typedef, and no definition of the type is declared in the scope";
+    let mut chain = String::from("typedef enum E;\ntypedef int A0;\n");
+    for i in 1..=40 {
+        chain.push_str(&format!("typedef A{} A{i};\n", i - 1));
+    }
+    chain.push_str("typedef A40 E;\nmodule top; E e; initial $display(e); endmodule\n");
+    let programs = [
+        Typed {
+            name: "an_enum_defined_after_its_forward_declarations",
+            program: "typedef E;
+typedef enum E;
+typedef enum { ONE, TWO } E;
+module top; E e = ONE; initial $display(e); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "an_array_typedef_defined_after_its_forward_declaration",
+            program: "typedef enum { A, B } E_t;
+typedef F;
+typedef E_t F[2];
+module top; F f; initial $display(f[0]); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_forward_declaration_after_the_definition",
+            program: "typedef struct packed { int a; } S;
+typedef S;
+typedef struct S;
+module top; S s; initial $display(s.a); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_forward_declaration_nothing_completes",
+            program: "typedef S;
+module top; initial $display(1); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[&format!("`S` {undefined}")],
+        },
+        Typed {
+            name: "a_use_of_a_forward_declaration_nothing_completes",
+            program: "typedef S;
+module top; S s; endmodule
+",
+            verilator: "Can't find typedef/interface: 'S'",
+            iverilog: "Undefined type `S`",
+            ours: &[&format!("`S` {undefined}")],
+        },
+        Typed {
+            name: "a_class_defined_after_a_forward_declaration_as_a_struct",
+            program: "typedef struct S;
+class S; int a; endclass
+module top; S s; endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `struct`",
+            ours: &["`S` is defined as a class, but it is declared forward as a struct at 1:16"],
+        },
+        Typed {
+            name: "a_struct_defined_after_a_forward_declaration_as_a_class",
+            program: "typedef class S;
+typedef struct packed { int a; } S;
+module top; S s; initial $display(s.a); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `class`",
+            ours: &["`S` is defined as a struct, but it is declared forward as a class at 1:15"],
+        },
+        Typed {
+            name: "a_forward_declaration_completed_only_in_an_enclosing_scope",
+            program: "class C; endclass
+module top; typedef class C; C c; endmodule
+",
+            verilator: "",
+            iverilog: "Undefined type `C`",
+            ours: &[&format!("`C` {undefined}")],
+        },
+        // The definition gives the type its dimensions: an element of the
+        // array is the struct. Icarus reads no unpacked struct.
+        Typed {
+            name: "an_array_of_structs_defined_after_its_forward_declaration",
+            program: "typedef S;
+typedef struct { int a; } S[2];
+module top; S s; initial $display(s[0].a); endmodule
+",
+            verilator: "",
+            iverilog: "sorry: Unpacked structs not supported",
+            ours: &[],
+        },
+        Typed {
+            name: "a_packed_array_of_structs_defined_after_its_forward_declaration",
+            program: "typedef S;
+typedef struct packed { int a; } [1:0] S;
+module top; S s; initial $display(s[0].a); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        // An escaped identifier is the identifier it escapes.
+        Typed {
+            name: "a_definition_written_as_an_escaped_identifier",
+            program: "typedef S;
+typedef int \\S ;
+module top; S s; initial $display(s); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_forward_class_declaration_written_as_an_escaped_identifier",
+            program: "typedef class \\C ;
+class C; int x; endclass
+module top; C c; initial $display(1); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "an_escaped_typedef_with_a_literal_backslash",
+            program: r"typedef int S;
+typedef \\S ;
+typedef int \\S ;
+module top; S a; \\S b; endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_long_chain_of_aliases_to_a_scalar",
+            program: &chain,
+            verilator: "",
+            iverilog: "It was forward declared as `enum`",
+            ours: &["`E` is defined as a type that is not an enum"],
+        },
+        // A definition of no basic data type does not conform to a forward
+        // declaration that names one, before it or after it.
+        Typed {
+            name: "a_built_in_type_defined_after_a_forward_declaration_as_a_struct",
+            program: "typedef struct S;
+typedef int S;
+module top; S s; initial $display(s); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `struct`",
+            ours: &["`S` is defined as a type that is not a struct, but it is declared forward as a struct at 1:16"],
+        },
+        Typed {
+            name: "a_built_in_type_defined_before_a_forward_declaration_as_a_struct",
+            program: "typedef int S;
+typedef struct S;
+module top; S s; initial $display(s); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `struct`",
+            ours: &["`S` is declared forward as a struct, but it is defined as a type that is not a struct at 1:13"],
+        },
+        Typed {
+            name: "a_built_in_type_defined_after_a_forward_declaration_as_a_class",
+            program: "typedef class S;
+typedef int S;
+module top; S s; initial $display(s); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `class`",
+            ours: &["`S` is defined as a type that is not a class, but it is declared forward as a class at 1:15"],
+        },
+        // A typedef of a named type defines what that type is.
+        Typed {
+            name: "a_typedef_of_a_built_in_type_after_a_forward_declaration_as_an_enum",
+            program: "typedef int T;
+typedef enum E;
+typedef T E;
+module top; E e; initial $display(e); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `enum`",
+            ours: &["`E` is defined as a type that is not an enum, but it is declared forward as an enum at 2:14"],
+        },
+        Typed {
+            name: "a_typedef_of_a_struct_after_a_forward_declaration_as_a_struct",
+            program: "typedef struct packed { int a; } T;
+typedef struct S;
+typedef T S;
+module top; S s; initial $display(s.a); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_typedef_of_an_enum_after_a_forward_declaration_as_a_struct",
+            program: "typedef enum { A, B } T;
+typedef struct S;
+typedef T S;
+module top; S s; initial $display(s); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `struct`",
+            ours: &["`S` is defined as an enum, but it is declared forward as a struct at 2:16"],
+        },
+        Typed {
+            name: "a_typedef_of_a_class_after_a_forward_declaration_as_a_class",
+            program: "typedef class S;
+class C; int x; endclass
+typedef C S;
+module top; S s; initial $display(1); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_typedef_of_a_class_after_a_forward_declaration_as_a_struct",
+            program: "typedef struct S;
+class C; int x; endclass
+typedef C S;
+module top; S s; initial $display(1); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `struct`",
+            ours: &["`S` is defined as a class, but it is declared forward as a struct at 1:16"],
+        },
+        // An array of the basic data type named is not that type.
+        Typed {
+            name: "an_array_of_enums_defined_after_a_forward_declaration_as_an_enum",
+            program: "typedef enum S;
+typedef enum { A, B } S[2];
+module top; S s; initial $display(s[0]); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `enum`",
+            ours: &["`S` is defined as an array, but it is declared forward as an enum at 1:14"],
+        },
+        Typed {
+            name: "a_packed_array_of_structs_defined_after_a_forward_declaration_as_a_struct",
+            program: "typedef struct S;
+typedef struct packed { int a; } [1:0] S;
+module top; S s; initial $display(s[0].a); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `struct`",
+            ours: &["`S` is defined as an array, but it is declared forward as a struct at 1:16"],
+        },
+        // The declaration that names the other basic data type is the one
+        // the resolver gives: the second line of each, where Icarus gives
+        // the first declaration of the name.
+        Typed {
+            name: "an_enum_defined_after_a_forward_declaration_by_name_and_one_as_a_struct",
+            program: "typedef S;
+typedef struct S;
+typedef enum { A } S;
+module top; S s; initial $display(s); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `struct`",
+            ours: &["`S` is defined as an enum, but it is declared forward as a struct at 2:16"],
+        },
+        Typed {
+            name: "a_forward_declaration_as_a_struct_after_the_definition_of_an_enum",
+            program: "typedef S;
+typedef enum { A } S;
+typedef struct S;
+module top; S s; initial $display(s); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `struct`",
+            ours: &["`S` is declared forward as a struct, but it is defined as an enum at 2:20"],
+        },
+    ];
+    check_typed("forward-typedefs", &programs);
+}
+
+/// An interface class shall be declared before it is implemented or
+/// extended, and neither a class nor an interface class takes a forward
+/// typedef of one (IEEE 1800 §8.26.4). Icarus Verilog 13.0 reads no
+/// interface class. Verilator 5.054 accepts a class that implements an
+/// interface class declared after it, an interface class that extends one
+/// and a forward typedef of one; the resolver reports each at the name in
+/// the clause. The same test holds the programs of a forward declaration of
+/// a class, which Verilator accepts, to that verdict.
+#[test]
+fn interface_classes_declared_after_their_use_follow_the_standard() {
+    let later =
+        "an interface class shall be declared before it is implemented or extended (§8.26.4)";
+    let forward = "a class shall not implement a forward typedef for an interface class, nor shall an interface class extend one (§8.26.4)";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "two_classes_that_hold_a_handle_to_each_other",
+            "typedef class C2;
+class C1; C2 c; endclass
+class C2; C1 c; endclass
+module top; initial $display(1); endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_declared_after_its_forward_declaration_and_its_uses",
+            "module top;
+  typedef class C;
+  C#(1, real) v2;
+  C#(.p(2), .T(real)) v3;
+  class C #(parameter p = 2, type T = int);
+  endclass
+endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_forward_declaration_of_an_interface_class_a_class_implements",
+            "typedef interface class D;
+class B implements D; virtual function bit f(); return 0; endfunction endclass
+interface class D; pure virtual function bit f(); endclass
+module top; endmodule
+",
+            &[],
+            &[&format!(
+                "`D` is a forward typedef of an interface class, which `B` implements; {forward}"
+            )],
+        ),
+        (
+            "a_forward_declaration_of_an_interface_class_an_interface_class_extends",
+            "typedef interface class D;
+interface class E extends D; endclass
+interface class D; pure virtual function bit f(); endclass
+module top; endmodule
+",
+            &[],
+            &[&format!(
+                "`D` is a forward typedef of an interface class, which `E` extends; {forward}"
+            )],
+        ),
+        (
+            "an_interface_class_declared_after_the_class_that_implements_it",
+            "package p;
+  class B implements A; virtual function bit f(); return 0; endfunction endclass
+  interface class A; pure virtual function bit f(); endclass
+endpackage
+module top; endmodule
+",
+            &[],
+            &[&format!(
+                "`A` is declared after `B`, which implements it; {later}"
+            )],
+        ),
+        (
+            // At the compilation unit the name is used before its
+            // definition in the unit too (§3.12.1), which the reference
+            // walk reports first.
+            "an_interface_class_declared_after_the_interface_class_that_extends_it",
+            "interface class C extends A; endclass
+interface class A; pure virtual function bit f(); endclass
+module top; endmodule
+",
+            &[],
+            &["`A` is used before its declaration: the design element is declared at 2:1"],
+        ),
+        (
+            "an_interface_class_alias_completed_after_the_clauses",
+            "interface class I; endclass
+typedef interface class Alias;
+class C implements Alias; endclass
+interface class D extends Alias; endclass
+typedef I Alias;
+module top; endmodule
+",
+            &["REFDTYPE 'I' not linked to type"],
+            &[
+                &format!("`Alias` is a forward typedef of an interface class, which `C` implements; {forward}"),
+                &format!("`Alias` is a forward typedef of an interface class, which `D` extends; {forward}"),
+            ],
+        ),
+        (
+            "an_interface_class_alias_completed_before_the_clauses",
+            "interface class I; endclass
+typedef interface class Alias;
+typedef I Alias;
+class C implements Alias; endclass
+interface class D extends Alias; endclass
+module top; endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_forward_declaration_after_the_interface_class",
+            "interface class D; pure virtual function bit f(); endclass
+typedef interface class D;
+class B implements D; virtual function bit f(); return 0; endfunction endclass
+module top; endmodule
+",
+            &[],
+            &[],
+        ),
+    ];
+    check_with_verilator("interface-class-declared", programs);
+}
+
+/// The package name space is apart from the name spaces the search of a
+/// simple name reads (IEEE 1800 §3.13): a package is found by no simple
+/// name, a declaration of the compilation unit can share its name, and the
+/// name before `::` is the package where the scope rules do not resolve it
+/// (§23.7.1). Icarus Verilog 13.0 answers `syntax error` to each of these
+/// programs, so Verilator 5.054 is their one reference, and it agrees.
+#[test]
+fn package_names_agree_with_verilator() {
+    let simple = "`p` is a package, which a simple name does not refer to";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_package_name_as_a_value",
+            "package p; parameter int N = 3; endpackage\nmodule top; int x = p; endmodule\n",
+            &["Can't find definition of variable: 'p'"],
+            &[&format!("top.sv:2:21: error: {simple}")],
+        ),
+        (
+            "a_package_name_as_a_value_in_a_procedural_block",
+            "package p; parameter int N = 3; endpackage\nmodule top; int x; initial begin x = p; $display(p); end endmodule\n",
+            &["Can't find definition of variable: 'p'"],
+            &[
+                &format!("top.sv:2:38: error: {simple}"),
+                &format!("top.sv:2:50: error: {simple}"),
+            ],
+        ),
+        (
+            "a_package_name_as_a_type",
+            "package p; parameter int N = 3; endpackage\nmodule top; p v; endmodule\n",
+            &["Can't find typedef/interface: 'p'"],
+            &[&format!("top.sv:2:13: error: {simple}")],
+        ),
+        (
+            "a_package_name_after_the_unit_scope",
+            "package p; parameter int N = 3; endpackage\nmodule top; int x = $unit::p::N; endmodule\n",
+            &["Package/class for ':: reference' not found: 'p'"],
+            &[&format!("top.sv:2:28: error: {simple}")],
+        ),
+        (
+            "a_package_name_as_an_actual_of_a_bind",
+            concat!(
+                "package p; parameter int N = 3; endpackage\n",
+                "module child #(int W = 1); endmodule\n",
+                "module m; endmodule\n",
+                "module top; m a(); endmodule\n",
+                "bind m child #(.W(p)) u();\n",
+            ),
+            &["Expecting expression to be constant, but variable isn't const: 'p'"],
+            &[&format!("top.sv:5:19: error: {simple}")],
+        ),
+        (
+            "a_package_name_before_a_dot",
+            "package p; parameter int N = 3; endpackage\nmodule top; int x = p.N; initial $display(x); endmodule\n",
+            &["Can't find definition of scope/variable: 'p'"],
+            &["`p` is a package; its names are read with `::` (p.N)"],
+        ),
+        (
+            "a_variable_of_the_unit_with_the_name_of_a_package",
+            "package p; parameter int N = 3; endpackage\nint p;\nmodule top; int x = p; initial $display(x); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_of_the_unit_with_the_name_of_a_package",
+            "package p; parameter int N = 3; endpackage\nclass p; static int M = 7; endclass\nmodule top; int x = p::M; initial $display(x); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_of_the_module_with_the_name_of_a_package",
+            "package p; parameter int N = 3; endpackage\nmodule top; class p; static int M = 7; endclass int x = p::M; initial $display(x); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_import_after_a_variable_with_the_name_of_the_package",
+            "package p; parameter int N = 3; endpackage\nmodule top; int p; int x = p; import p::*; int y = N; initial $display(x, y); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_variable_declared_after_the_package_is_named",
+            "package p; parameter int N = 3; endpackage\nmodule top; int x = p::N; int p; initial $display(x); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_module_with_the_name_of_a_package",
+            "package p; parameter int N = 3; endpackage\nmodule p; endmodule\nmodule top; int x = p::N; initial $display(x); endmodule\n",
+            &[],
+            &[],
+        ),
+    ];
+    check_with_verilator("package-names-agree", programs);
+}
+
+/// "If the prefix name can be resolved using the normal scope resolution
+/// rules, the `::` shall denote the class scope resolution operator.
+/// Otherwise the `::` shall denote the package scope resolution operator"
+/// (IEEE 1800 §23.7.1), and the left operand of the class scope resolution
+/// operator is a class, a covergroup, a coverpoint, a cross, a typedef or
+/// a type parameter (§8.23): a variable or a parameter the scope rules
+/// find is none of them, though a package has its name. Verilator 5.054
+/// reads the package; the resolver reports the name before `::`.
+#[test]
+fn package_names_hidden_before_the_scope_operator_follow_the_standard() {
+    let hidden = "`::` needs a package, a type or a class, and this declaration hides package `p`: a prefix the scope rules resolve is not looked up among the packages (§23.7.1) (p::N)";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_variable_of_the_module",
+            "package p; parameter int N = 3; endpackage\nmodule top; int p; int x = p::N; initial $display(x); endmodule\n",
+            &[],
+            &[&format!("top.sv:2:28: error: `p` is a variable; {hidden}")],
+        ),
+        (
+            "a_parameter_of_the_module",
+            "package p; parameter int N = 3; endpackage\nmodule top; parameter int p = 5; int x = p::N; initial $display(x); endmodule\n",
+            &[],
+            &[&format!("top.sv:2:42: error: `p` is a parameter; {hidden}")],
+        ),
+        (
+            "a_variable_of_the_unit",
+            "package p; parameter int N = 3; endpackage\nint p;\nmodule top; int x = p::N; initial $display(x); endmodule\n",
+            &[],
+            &[&format!("top.sv:3:21: error: `p` is a variable; {hidden}")],
+        ),
+    ];
+    check_with_verilator("package-names-hidden", programs);
+}
+
+/// The classes of the built-in package `std` are read with no declaration
+/// (IEEE 1800-2017 §26.7) and have the methods of §15.3, §15.4 and §9.7 and
+/// no other, and a declaration of the user comes before them. Icarus Verilog
+/// 13.0 answers `syntax error` to each program, so Verilator 5.054 is their
+/// one reference, and it agrees.
+#[test]
+fn std_classes_agree_with_verilator() {
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "the_types",
+            "module top; process p; mailbox #(int) m; semaphore s; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_types_after_std",
+            "module top; std::mailbox #(int) m = new; std::semaphore s = new(1); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_static_method",
+            "module top; initial begin process p; p = process::self(); end endmodule\n",
+            &[],
+            &[],
+        ),
+        ("an_import", "module top; import std::*; endmodule\n", &[], &[]),
+        (
+            "an_import_by_name",
+            "module top; import std::process; process p; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "after_the_unit_scope",
+            "module top; $unit::mailbox #(int) m; initial $unit::process::self().kill(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_methods_of_a_semaphore",
+            "module top; semaphore s = new(1); int i; initial begin s.put(); s.put(2); s.get(); s.get(2); i = s.try_get(); i = s.try_get(2); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_methods_of_a_mailbox",
+            "module top; mailbox #(int) m = new(4); int i; initial begin m.put(1); i = m.try_put(1); m.get(i); i = m.try_get(i); m.peek(i); i = m.try_peek(i); i = m.num(); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_methods_of_a_process",
+            "module top; process p; process::state q; string r; initial begin p = process::self(); q = p.status(); p.kill(); p.await(); p.suspend(); p.resume(); p.srandom(1); r = p.get_randstate(); p.set_randstate(r); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_states_of_a_process",
+            "module top; process p; initial begin p = process::self(); if (p.status() inside {process::FINISHED, process::RUNNING, process::WAITING, process::SUSPENDED, process::KILLED}) $display(p.status().name()); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_base_class",
+            "class S extends semaphore; function new(); super.new(1); endfunction endclass\nclass M extends std::mailbox #(int); endclass\nmodule top; S s = new; M m = new; initial begin s.get(); m.put(1); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_type_argument",
+            "class C #(type T = process); T t; endclass\nmodule sub #(type T = int); mailbox #(T) m = new; endmodule\nmodule top; C c; C #(mailbox #(int)) d; sub #(semaphore) s(); initial c.t.kill(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_cast_an_index_type_and_a_type_query",
+            "module top; process p; int a[process]; initial begin p = process'(null); a[p] = $bits(process); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_package_that_exports_std",
+            "package p; import std::*; export std::*; process a; endpackage\nmodule top; import p::*; process b; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_of_the_unit_and_that_of_std",
+            "class mailbox; int k; endclass\nmodule top; mailbox m = new; std::mailbox #(int) b = new; initial begin m.k = 1; b.put(1); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_of_a_package_imported_in_the_module",
+            "package p; class process; int k; endclass endpackage\nmodule top; import p::*; process a; std::process b; initial begin a.k = 1; b.kill(); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_variable_and_a_module_of_the_name",
+            "module process(input a); endmodule\nmodule top; int semaphore; wire a; process u(a); initial semaphore = 1; std::semaphore s; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_variable_declared_after_the_class_is_used",
+            "module top; mailbox #(int) m; int mailbox; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "no_method_of_a_semaphore",
+            "module top; semaphore s; initial s.peek(1); endmodule\n",
+            &["Class method 'peek' not found in class 'semaphore'"],
+            &["top.sv:1:36: error: `s` is a variable and has no member `peek` (s.peek)"],
+        ),
+        (
+            "no_method_of_a_mailbox",
+            "module top; mailbox #(int) m; initial m.size(); endmodule\n",
+            &["Class method 'size' not found in class 'mailbox#(int)'"],
+            &["top.sv:1:41: error: `m` is a variable and has no member `size` (m.size)"],
+        ),
+        (
+            "no_method_of_a_process",
+            "module top; process p; initial p.stop(); endmodule\n",
+            &["Class method 'stop' not found in class 'process'"],
+            &["top.sv:1:34: error: `p` is a variable and has no member `stop` (p.stop)"],
+        ),
+        (
+            "no_static_method_of_a_process",
+            "module top; initial process::stop(); endmodule\n",
+            &["Can't find definition of task/function: 'stop'"],
+            &["top.sv:1:30: error: `stop` is not declared in class `process` (process::stop)"],
+        ),
+        (
+            "no_function_of_std",
+            "module top; int a; initial std::nosuch(a); endmodule\n",
+            &["Can't find definition of task/function: 'nosuch'"],
+            &["top.sv:1:33: error: `nosuch` is not exported by package `std` (std::nosuch)"],
+        ),
+        (
+            "no_type_of_std",
+            "module top; std::nosuch a; endmodule\n",
+            &["Can't find typedef/interface: 'nosuch'"],
+            &["top.sv:1:18: error: `nosuch` is not exported by package `std` (std::nosuch)"],
+        ),
+        (
+            "an_undeclared_variable",
+            "module top; int x; initial x = process; endmodule\n",
+            &["Data type used where a non-data type is expected: 'process'"],
+            &["top.sv:1:32: error: `process` is not declared"],
+        ),
+        (
+            "a_class_of_the_unit_declared_after_its_use",
+            "module top; mailbox m; endmodule\nclass mailbox; int k; endclass\n",
+            &["Reference to 'mailbox' before declaration"],
+            &["top.sv:1:13: error: `mailbox` is used before its declaration"],
+        ),
+        (
+            "a_method_declared_outside_its_class",
+            "function int mailbox::nosuch(int k); return 1; endfunction\nmodule top; endmodule\n",
+            &["extern not found that declares 'nosuch'"],
+            &["`mailbox::nosuch` is declared in another scope than the class `mailbox`"],
+        ),
+    ];
+    check_with_verilator("std-classes", programs);
+}
+
+/// Where Verilator 5.054 and the resolver differ on the built-in package
+/// `std`, the resolver follows IEEE 1800-2017: a mailbox with no type
+/// argument is typeless (§15.4.9), the names of `std` are available "unless
+/// they are redefined by user code" (§26.7), an object of `process` is not
+/// constructed and its class not extended (§9.7), a `bind` directive does
+/// not see what is imported into `$unit` (§23.11), and an import of a name
+/// into `$unit` after a use that read it from `std` there is illegal (§26.3).
+#[test]
+fn std_class_disagreements_with_verilator_follow_the_standard() {
+    let untyped = "Class parameter type without default value is never given value";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_mailbox_with_no_type_argument",
+            "module top; mailbox m = new; initial m.put(1); endmodule\n",
+            &[untyped],
+            &[],
+        ),
+        (
+            "an_import_of_the_mailbox_by_name",
+            "module top; import std::mailbox; mailbox #(int) m; endmodule\n",
+            &[untyped],
+            &[],
+        ),
+        (
+            "a_user_package_imported_by_wildcard_in_the_unit",
+            "package p; class mailbox; int k; endclass endpackage\nimport p::*;\nmodule top; mailbox m = new; initial m.k = 1; endmodule\n",
+            &[untyped],
+            &[],
+        ),
+        (
+            "a_user_package_imported_by_name_in_the_unit",
+            "package p; class semaphore; int k; endclass endpackage\nimport p::semaphore;\nmodule top; semaphore s = new; initial s.k = 1; endmodule\n",
+            &["Member 'k' not found in class 'semaphore'"],
+            &[],
+        ),
+        (
+            "two_user_packages_that_export_the_name",
+            "package p; class mailbox; endclass endpackage\npackage q; class mailbox; endclass endpackage\nimport p::*; import q::*;\nmodule top; mailbox m; endmodule\n",
+            &[untyped],
+            &["top.sv:4:13: error: `mailbox` is ambiguous: it is exported by `p` and `q`"],
+        ),
+        (
+            "a_class_declared_later_in_the_module",
+            "module top; mailbox m; class mailbox; int k; endclass initial m.k = 1; endmodule\n",
+            &["Reference to 'mailbox' before declaration"],
+            &[],
+        ),
+        (
+            "a_user_package_named_process",
+            "package process; int k; endpackage\nmodule top; initial process::k = 1; endmodule\n",
+            &["Can't find definition of scope/variable/func: 'k'"],
+            &[],
+        ),
+        (
+            "a_user_package_named_std",
+            "package std; int k; endpackage\nmodule top; initial std::k = 1; endmodule\n",
+            &["Redeclaring the 'std' package is not allowed"],
+            &[],
+        ),
+        (
+            "an_interface_named_mailbox_as_the_type_of_a_port",
+            "interface mailbox; logic d; endinterface\nmodule sub(mailbox m); initial m.d = 1; endmodule\nmodule top; mailbox m(); sub s(m); endmodule\n",
+            &[untyped],
+            &[],
+        ),
+        (
+            "an_import_into_the_unit_after_the_use",
+            "package p; class mailbox; int k; endclass endpackage\nmailbox #(int) m;\nimport p::mailbox;\nmodule top; endmodule\n",
+            &[],
+            &["top.sv:2:1: error: `mailbox` is not declared"],
+        ),
+        (
+            "a_variable_used_before_its_declaration",
+            "module top; initial process = 1; int process; endmodule\n",
+            &[],
+            &["top.sv:1:21: error: `process` is used before its declaration"],
+        ),
+        (
+            "a_variable_before_the_type_and_the_scope_operator",
+            "module top; int process; process p; initial process::self(); endmodule\n",
+            &[],
+            &[
+                "top.sv:1:26: error: `process` is a variable, not a type",
+                "top.sv:1:45: error: `process` is a variable; `::` needs a package, a type or a class",
+            ],
+        ),
+        (
+            "a_process_constructed",
+            "module top; process p = new; endmodule\n",
+            &[],
+            &["top.sv:1:25: error: `new` is `local` in the class `process`"],
+        ),
+        (
+            "a_process_extended",
+            "class C extends process; endclass\nmodule top; C c; endmodule\n",
+            &[],
+            &["top.sv:1:17: error: `process` is the built-in class `process`, which cannot be extended (§9.7)"],
+        ),
+        (
+            "an_actual_of_a_bind",
+            "module sub #(type T = int); endmodule\nmodule m; endmodule\nmodule top; m a(); bind m sub #(.T(process)) s(); endmodule\n",
+            &[],
+            &["top.sv:3:36: error: `process` is not declared: a `bind` directive reads its names in its target scope"],
+        ),
+    ];
+    check_with_verilator("std-class-disagreements", programs);
+}
+
+/// The class scope resolution operator takes a class type before `::` (IEEE
+/// 1800-2017 §8.23), and a typedef that declares a dimension names an array
+/// of class handles, which is no class type, whatever the array is: fixed-size,
+/// a queue, dynamic or associative. Verilator 5.054 refuses each form at the
+/// typedef, at the line and column the resolver reports, saying
+/// `Package/class for ':: reference' not found: 'Via'` of a path in an
+/// expression or in a type override, `Package/class for 'class/package
+/// reference' not found: 'Via'` of the type of a declaration, and both of a
+/// path that starts at the typedef. It accepts each form with the scalar
+/// typedef, and so does the resolver. Before, the resolver read the member in
+/// the class of an element and accepted every form.
+///
+/// Verilator does not name a second typedef, of the array typedef: it
+/// refuses the type override at the pin and then stops with an internal
+/// error. The typedef names the array as the first one does (§6.18), so the
+/// resolver reports it at the same place.
+///
+/// Icarus Verilog 13.0 stops with a syntax error on every program, the
+/// scalar ones included, at the parameterized class or at the path, and so
+/// gives no verdict on the name before `::`.
+#[test]
+fn a_typedef_of_an_array_of_a_class_before_the_scope_operator_follows_the_standard() {
+    use array_qualifier::{Form, DIMENSIONS, FORMS, TYPE_OVERRIDE};
+
+    // The line and column of the typedef before `::`, as a diagnostic prints them.
+    let qualifier = |program: &str| {
+        let (index, line) = program
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("Via::"))
+            .expect("the path");
+        format!(
+            "{}:{}",
+            index + 1,
+            line.find("Via::").expect("the path") + 1
+        )
+    };
+    // What the resolver says of a program of a form: the typedef, and the
+    // member read through a value the path gives no type.
+    let ours = |program: &str, form: &Form| {
+        let mut said = vec![format!(
+            "top.sv:{}: error: `Via` is an array type, which is not a scope; `::` needs a package, a type or a class ({})",
+            qualifier(program),
+            form.path
+        )];
+        said.extend(
+            form.read
+                .map(|read| format!("`v` is a variable and has no member `b` ({read})")),
+        );
+        said
+    };
+    // The name of a probe, its program, the fragment of Verilator's refusal
+    // and the fragments of the resolver's diagnostics.
+    let mut probes: Vec<(String, String, String, Vec<String>)> = Vec::new();
+    for form in &FORMS {
+        for dimension in DIMENSIONS {
+            let program = form.typedef(dimension);
+            let refused = format!(".sv:{}: Package/class for '", qualifier(&program));
+            let said = ours(&program, form);
+            probes.push((format!("{}{dimension}", form.name), program, refused, said));
+        }
+        let scalar = format!("{}_scalar", form.name);
+        probes.push((scalar, form.typedef(""), String::new(), Vec::new()));
+    }
+    let second = TYPE_OVERRIDE.second_typedef("[2]");
+    let said = ours(&second, &TYPE_OVERRIDE);
+    let refused = "Parameter type pin value isn't a type";
+    probes.push((
+        "second_typedef".to_owned(),
+        second.clone(),
+        refused.to_owned(),
+        said,
+    ));
+    let scalar = TYPE_OVERRIDE.second_typedef("");
+    probes.push((
+        "second_typedef_scalar".to_owned(),
+        scalar,
+        String::new(),
+        Vec::new(),
+    ));
+
+    let fragments: Vec<Vec<&str>> = probes
+        .iter()
+        .map(|(_, _, _, said)| said.iter().map(String::as_str).collect())
+        .collect();
+    let programs: Vec<Typed<'_>> = probes
+        .iter()
+        .zip(&fragments)
+        .map(|((name, program, verilator, _), ours)| Typed {
+            name,
+            program,
+            verilator,
+            iverilog: "syntax error",
+            ours,
+        })
+        .collect();
+    check_typed("array-typedef-scope", &programs);
+
+    // The second typedef is refused by Verilator without a word of `Via`.
+    if let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    {
+        let work = Scratch::new("iapyx-names", "array-typedef-scope-second");
+        let source = work.path().join("second.sv");
+        fs::write(&source, second).expect("the source");
+        let said = verilator(&source).expect_err("Verilator refuses the second typedef");
+        assert!(
+            said.contains("Internal Error") && !said.contains("'Via'"),
+            "Verilator {version}: {said}"
+        );
+    }
 }

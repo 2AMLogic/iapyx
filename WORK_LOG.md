@@ -10,8 +10,194 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-23
+
+- **PR #939**: fix(syntax): read a generate construct outside a region in Verilog-2005
+- **PR #918**: fix(elab): report a system task called where an expression is read
+- **PR #842**: fix: check a default a constant call does not use
+- **PR #931**: fix(names): read the built-in object methods a class calls on itself
+- **PR #903**: test(typing): hold completing declarations to the order of the body
+- **PR #913**: fix: report a body port beside a task or function port list
+- **PR #924**: fix(syntax): report a generate region nested in a region or a block
+- **PR #923**: refactor(elab): check every constant select of a vector in one place
+- **PR #922**: fix(elab): print a delay that is an expression in parentheses
+- **PR #907**: fix: bind later function arguments before resolving port completions
+- **PR #919**: fix(elab): read every kind of expression as a delay value
+- **PR #908**: feat(elab): read pulse limits and pulse styles into the design
+- **PR #912**: fix(syntax): read the lifetime of a package declaration
+- **PR #917**: fix: print system calls without arguments by their name alone
+- **PR #892**: fix: report built-in methods on a class or struct that lacks them
+- **PR #905**: fix(elab): refuse a fork-join block in the body of a function
+- **PR #891**: fix(elab): let a port type read the body's parameters ahead of it
+- **PR #900**: fix(syntax): parse extern design-unit headers without defining empty bodies
+- **PR #906**: fix(elab): walk long binary expressions without overflowing the stack
+- **PR #819**: fix(typing): read an earlier argument in a default before a name of the declaring scope
+- **PR #899**: fix(syntax): preserve top-level declarations after unclosed module items
+- **PR #860**: feat(elab): read system timing checks into the design
+- **PR #890**: fix(syntax): report a modport's missing port list once
+- **PR #897**: fix(elab): lower a long binary chain without overflowing the stack
+- **PR #886**: fix(elab): cite the governing clauses in return diagnostics
+- **Issue #928** (closed): syntax: a generate construct outside a `generate` region is refused when read as Verilog-2005
+- **Issue #873** (closed): Elaboration: report a system task called in an expression, assign q = $display(d);
+- **Issue #826** (closed): A constant call accepts a default argument value it does not use, where the default is no constant expression
+- **Issue #920** (closed): Name resolution reports randomize, srandom and get_randstate as undeclared when a class calls them on itself
+- **Issue #888** (closed): A second completed function argument loses the body items before it
+- **Issue #909** (closed): A body port declaration on an ANSI-header task or function is dropped without a diagnostic
+- **Issue #921** (closed): elaboration: a generate region nested in a generate region is accepted, and its items are never declared
+- **Issue #911** (closed): Check a constant select of a declared vector in one place: the elaborator's port_select and signal_select repeat the same rule
+- **Issue #914** (closed): Print a delay that is an expression in the parentheses it needs
+- **Issue #901** (closed): A body parameter that reads a later argument is refused when the body completes an earlier one
+- **Issue #916** (closed): A conditional in a delay is dropped from a list of values without a diagnostic
+- **Issue #904** (closed): syntax: a package declared with a lifetime is refused (`package automatic p;`)
+- **Issue #902** (closed): Print zero-argument system functions in a form Verilog-2005 accepts
+- **Issue #876** (closed): Take string and enum method names from the typing layer in name resolution, and stop accepting them on a class or struct that lacks them
+- **Issue #884** (closed): Elaboration accepts a fork-join and a fork-join_any block in a function
+- **Issue #875** (closed): A port type cannot read an argument completed by a declaration that reads a name of the body
+- **Issue #895** (closed): syntax: an unclosed list in a module or interface body reports more per following extern program or config than before #870
+- **Issue #880** (closed): syntax: `extern module` and `extern interface` headers are refused, and so is `extern program` inside a module or an interface
+- **Issue #896** (closed): elab: a long chain of binary operators still overflows the stack outside expression lowering
+- **Issue #791** (closed): A default argument that names an earlier argument reads a module name of the same spelling instead
+- **Issue #869** (closed): syntax: a module item that lacks its closer runs through the packages, primitives and configurations after it
+- **Issue #889** (closed): syntax: a modport declaration missing its port list reports the token twice
+- **Issue #893** (closed): elab: a long binary chain overflows the stack in expression lowering
+- **Issue #883** (closed): Diagnostics of a return cite IEEE 1800 §9.2.3 and §13.5.1 where §9.3.2 and §12.8 hold the rule
+- **Issue #862** (closed): A constant call refuses an argument whose body declaration reads a localparam of the function
+- **PR #881**: fix: read a completed function argument in the scope of its body
+- **Issue #864** (closed): syntax: a class, package, interface or program item that lacks its closer runs to the end of the file
+- **PR #870**: fix(syntax): end an unclosed item body at the next description
+- **Issue #878** (closed): syntax: an attribute before a declaration of a task, function or named block body is refused
+- **PR #885**: fix(syntax): keep an attribute with the body declaration it precedes
+- **Issue #852** (closed): Check the statement rules of a function body with one function shared by elaboration and the constant-function reader
+- **PR #874**: fix: decide the rules of a subroutine body once for both readers
+- **Issue #879** (closed): syntax: an item the loop cannot read is reported twice when an attribute stands before it
+- **PR #882**: fix(syntax): report a retried body item token once
+- **Issue #863** (closed): Let the typing layer's wrapper scopes inherit name-independent Resolver answers: 21 hand-written forwards, and an enum initializer that loses the delay corner
+- **PR #867**: fix(typing): read an enum initializer at the corner of the path delay
+- **Issue #866** (closed): Let one function own the reference flags in elaboration_differential.rs, where 45 Verilator flag lists are written out and 29 are the same
+- **PR #872**: test: let one function own the elaboration tests' reference flags
+- **Issue #678** (closed): Read a parameter's assignment pattern through the typing Evaluator and retire the elaborator's own pattern reader
+- **PR #810**: refactor(elab): evaluate parameter assignment patterns in the declared type
+- **Issue #847** (closed): A port type that reads an earlier argument is refused, where both references read it
+- **PR #855**: fix: read the type of an earlier argument in the type of a port
+- **Issue #861** (closed): Use the trailing comma token directly when elaborating task and function calls
+- **PR #865**: refactor(elab): take the omitted argument's comma from the AST
+- **PR #859**: fix(syntax): end an unclosed statement list at the next description
+- **PR #856**: fix: name the selected modport in function result diagnostics
+- **PR #858**: fix: reject interface classes as specialized base classes
+- **PR #840**: fix: under .*, leave a defaulted input to its default
+- **PR #854**: test(names): call check_with_verilator from nine more tests
+- **PR #823**: feat(elab): read module path declarations into the design
+- **PR #848**: fix: report a type parameter base given a type that is no class
+- **PR #850**: chore: remove redundant Cargo homepage metadata
+- **PR #806**: chore: write each unreleased change as its own changelog.d file
+- **Issue #857** (closed): Read every statement list of the parser with block_statements: the function, task and randsequence copies run past a missing closer to the end of the file
+- **Issue #673** (closed): names: a member outside the modport read through a function result of a virtual interface type is reported naming the interface, not the modport
+- **Issue #851** (closed): names: an interface class given to a header type parameter that is the base is not reported (`class D #(type T = IC) extends T;`)
+- **Issue #833** (closed): A `.*` connection is refused when a defaulted input has no object of its name, where IEEE 1800 uses the default
+- **Issue #853** (closed): Call check_with_verilator from the nine name-resolution differential tests that still hold a copy of its loop and of its Verilator lookup
+- **Issue #798** (closed): names: a base that is a header type parameter given a typedef of an array of a class is not reported (`class D #(type T = Via) extends T;`)
+- **Issue #849** (closed): Drop `homepage` from the Cargo manifests: it repeats `repository`, and cargo warns about it for five crates on every command
+- **Issue #804** (closed): Changelog: write each unreleased entry as its own file, so pull requests stop conflicting at the top of `### Added` and `### Fixed`
+
 ### 2026-12-22
 
+- **PR #846**: test(typing): generate the run-time twin and compare it in one helper
+- **PR #844**: docs: drop ordinals from the differential test's module comment
+- **PR #816**: fix: report a member declared twice through a base typedef
+- **PR #825**: fix: refuse a constant call whose default reads an earlier argument
+- **PR #834**: fix: refuse a repeated .* in the port connections of an instance
+- **Issue #843** (closed): Run the run-time twin of a typing differential module through one helper: twenty tests patch the generated text and repeat the comparison tail
+- **Issue #841** (closed): The differential test's module comment numbers two cases twice
+- **Issue #809** (closed): names: a member declared twice in an inline type argument is not reported when a class extends the typedef of the specialization
+- **Issue #817** (closed): A constant call evaluates a default that names an earlier argument, where both references refuse it
+- **Issue #818** (closed): An instantiation that writes `.*` twice is accepted, where Verilator refuses it
+- **PR #832**: fix: refuse a decimal number that writes a second x or z digit
+- **PR #792**: fix(names): refuse a typedef of an array of a class as a base
+- **PR #838**: fix: preserve declaring scopes in nested function queries
+- **PR #837**: fix(typing): treat unknown bits as zero in shortreal conversions
+- **PR #836**: refactor(names): share the class-member receiver rule between checks
+- **Issue #787** (closed): A decimal number that repeats an x or z digit is accepted where the grammar has one
+- **Issue #779** (closed): names: a class extends a typedef of an array of a class (`class D extends Via;` for `typedef K Via[2];`)
+- **Issue #808** (closed): A type query loses the generate-block scope of a nested function call
+- **Issue #822** (closed): A shortreal variable reads an integral value with x or z bits as NaN, where a real variable reads its known bits
+- **Issue #831** (closed): Share the class-member receiver rule between scoped access and static-method diagnostics
+- **PR #765**: docs: move the long cells of the coverage tables into a block per row
+- **PR #813**: fix: read a type query of a generate-block function for its type
+- **PR #830**: refactor(typing): share discarded-call handling in constant functions
+- **Issue #758** (closed): Coverage tables: move the long cells out of the rows, one statement and one test name per line
+- **Issue #801** (closed): A type query of a function a generate block declares, `$bits(f())` in a declaration range, is refused as a constant call
+- **Issue #829** (closed): Share discarded-call handling between ordinary statements and void casts in constant functions
+- **PR #824**: test: parse workspace members and benchmark names with toml_edit
+- **PR #827**: test(typing): build a typing test's scope and diagnostics in one helper
+- **PR #814**: fix: preserve a shortreal parameter's element through elaboration
+- **PR #767**: fix(names): preserve class specializations in dependent type overrides
+- **PR #799**: fix: keep invalid type overrides from selecting the default
+- **PR #785**: fix(elab): read an integer literal through the typing layer's reader
+- **Issue #821** (closed): Read Cargo.toml and benchmarks.toml through toml_edit in the docs test: drop its two hand-written TOML scanners
+- **Issue #820** (closed): Build a typing test's scope and its diagnostics through one typing_common helper: typing_sv.rs hand-writes the same five lines 113 times
+- **Issue #807** (closed): Preserve the shortreal element type of a parameter through elaboration
+- **Issue #751** (closed): names: read a typedef of a parameterized class in a dependent type override
+- **Issue #783** (closed): names: a variable passed as a type override lets a member bind to the default type
+- **Issue #777** (closed): One reader for an integer literal: the lowering pass's number calls integral_number and drops its own size, base and digit reading
+- **PR #815**: refactor(typing): give the argument matcher the whole argument list
+- **PR #789**: fix: refuse mixed port connections through one shared matcher
+- **PR #803**: docs: record standards-committee material in the sources register
+- **PR #800**: fix: preserve the final class specialization in dependent type overrides
+- **PR #784**: fix(elab): read an instance's overrides from its own value list
+- **PR #802**: docs: retire the two-evaluator page and keep its live rules
+- **Issue #811** (closed): Pass the syntax argument list intact when checking and evaluating constant-function calls
+- **Issue #768** (closed): Match an instance's port connections with one matcher shared by elaboration and name resolution
+- **Issue #793** (closed): docs/sources.md: say whether standards-committee material needs a register row
+- **Issue #770** (closed): names: a specialized class named last in a dependent type override is read as its default specialization
+- **Issue #769** (closed): elab: a parameter value assignment nested in an override is read as an override of the instance
+- **Issue #729** (closed): Remove the finished-migration page docs/constant-evaluators.md, keeping its live statements in the coverage documents
+- **PR #726**: feat(elab): read initializers of variables a task or function declares
+- **PR #780**: fix(names): report a typedef of an array before the scope operator
+- **PR #795**: test: check name-resolution citations in the file they name
+- **PR #786**: fix(names): read a bind's parameter overrides before the name walk
+- **PR #773**: feat(names): read a specialized nested class in a held type override
+- **PR #782**: fix(names): keep packages in their own name space
+- **Issue #772** (closed): names: a typedef of an array of a class qualifies `::` in a path that starts at a class (`C::Via::TD`)
+- **Issue #790** (closed): Check name-resolution test citations in the file they name and drop the test-directory scan
+- **Issue #781** (closed): names: reading a bound instance before its bind directive loses the overridden struct type
+- **Issue #747** (closed): names: resolve an explicitly specialized nested class in a dependent type override
+- **Issue #775** (closed): names: a package name is read as a simple name, and a variable of the same name hides it before `::`
+- **PR #761**: fix(names): keep packed dimensions given to a type parameter
+- **PR #774**: fix(names): resolve inline aggregate fields in each bind target
+- **PR #776**: fix(names): name a package before `::` in a bind directive
+- **Issue #759** (closed): names: a member read through an element of a type parameter given packed dimensions is not resolved
+- **Issue #763** (closed): names: an inline aggregate in a bind override is read in one definition the directive reaches
+- **Issue #771** (closed): names: a name read through a package in a bind directive is reported as a compilation-unit declaration
+- **PR #766**: fix(elab): record what a named override holds in its parentheses
+- **PR #762**: feat(typing): read associative `size`, refuse wildcard key iteration
+- **PR #756**: fix(syntax): reject a comma before the close of a parameter port list
+- **PR #755**: feat(names): complete forward typedefs with their type's definition
+- **PR #754**: refactor(elab): classify a written parameter override in one walk
+- **PR #749**: chore(loom): resync installed Loom to v0.20.165
+- **PR #748**: fix(typing): share signed to-i128 conversion with elaboration
+- **PR #745**: feat(names): read a typedef of a type parameter after `::`
+- **PR #744**: feat(names): give an instance a type named through a type parameter
+- **PR #743**: feat(elab): check assignment types in statements and initializers
+- **PR #741**: feat(typing): declare a header's parameter ports in the flat scope
+- **Issue #764** (closed): elab: a named type override with a packed dimension records the dimension's bound in Override::value
+- **Issue #752** (closed): Parser accepts a trailing comma in a module's parameter port list
+- **Issue #750** (closed): Classify a written parameter override in one syntax-tree walk during elaboration
+- **Issue #746** (closed): Share signed packed-vector to i128 conversion across typing and elaboration
+- **Issue #738** (closed): elab: check assignment types in statements and module-level initializers
+- **Issue #728** (closed): names: give a type parameter a type named through another type parameter (.U(T::TD))
+- **PR #740**: feat(names): read a type parameter of the compilation unit after `::`
+- **PR #737**: refactor(elab): share packed byte extraction with typing for strings
+- **PR #732**: feat(typing): declare a module header's ports in the flat scope
+- **PR #735**: chore(loom): resync installed Loom to v0.20.164
+- **PR #733**: feat(names): read a type parameter reached after a class name
+- **PR #655**: Bump Repo Skills 0.29.23 -> 0.29.29
+- **Issue #736** (closed): Share packed character byte extraction between elaboration and typing
+- **PR #731**: test: read the grammar coverage table through the shared helpers
+- **PR #718**: feat(names): read names written after a type parameter
+- **PR #692**: feat(typing): report a name declared twice in a scope
+- **PR #720**: fix(names): report a super.new() in a non-constructor method
+- **Issue #715** (closed): Read the grammar coverage table through the shared test helpers in iapyx/tests/common
+- **Issue #714** (closed): A super.new() call in a method that is not a constructor is accepted
 - **Issue #719** (closed): fix(typing): refuse a trailing comma that gives a constant function call too many arguments
 - **PR #724**: fix(typing): count a trailing comma in a constant function call
 - **Issue #721** (closed): Share the array-method and associative-iterator fixtures between typing_sv.rs and typing_differential.rs through typing_common

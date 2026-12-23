@@ -76,7 +76,7 @@ pub enum ParamType {
     /// Only `signed` or `unsigned`: the value keeps its width and takes this
     /// signing (IEEE 1364-2005 §12.2.2).
     Signing(Sign),
-    Real,
+    Real(Element),
     /// `string` (IEEE 1800 §6.16).
     String,
     /// A type parameter, whose value is a data type (IEEE 1800 §6.20.3).
@@ -189,9 +189,9 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
 
 /// Every specparam of one `specparam` declaration (IEEE 1364-2005 §3.12;
 /// IEEE 1800 §6.20.5). A range written before the names gives every value
-/// its type; without one a value takes the type of its expression. The
-/// pulse limits of a `PATHPULSE$` specparam are left to be reported where
-/// they stand.
+/// its type; without one a value takes the type of its expression. A
+/// `PATHPULSE$` specparam is no constant: its pulse limits belong to the
+/// module paths, which are read with the specify blocks.
 pub fn collect_specparam(decl: &ast::SpecparamDecl, in_specify: bool) -> Vec<Declared> {
     let node = decl.syntax();
     let ty = if node.child_node(DIMENSION).is_some() {
@@ -301,7 +301,9 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
         }
     }
     match element {
-        Some(Element::Real | Element::ShortReal | Element::RealTime) => ParamType::Real,
+        Some(element @ (Element::Real | Element::ShortReal | Element::RealTime)) => {
+            ParamType::Real(element)
+        }
         Some(Element::String) => ParamType::String,
         Some(element) if element.bits().is_some() => ParamType::Integer {
             element,
@@ -327,7 +329,7 @@ pub(crate) enum ResolvedType {
         two_state: bool,
     },
     Signing(Sign),
-    Real,
+    Real(Element),
     String,
     /// The parameter is a type parameter: its value is a data type.
     Type,
@@ -409,7 +411,9 @@ impl ResolvedType {
     pub(crate) fn of_type(cx: &mut impl Expressions, node: &SyntaxNode, ty: &Type) -> Self {
         let Some(width) = ty.width() else {
             return match ty.element {
-                Element::Real | Element::ShortReal | Element::RealTime => Self::Real,
+                element @ (Element::Real | Element::ShortReal | Element::RealTime) => {
+                    Self::Real(element)
+                }
                 Element::String => Self::String,
                 _ => {
                     unsupported_type(cx, node, "a parameter of a type that holds no value");
@@ -634,7 +638,7 @@ pub(crate) fn resolve_type(
             cx.unsupported_type(node, what);
             ResolvedType::Error
         }
-        ParamType::Real => ResolvedType::Real,
+        ParamType::Real(element) => ResolvedType::Real(*element),
         ParamType::String => ResolvedType::String,
         ParamType::Type => ResolvedType::Type,
         ParamType::Signing(sign) => ResolvedType::Signing(*sign),
@@ -801,7 +805,12 @@ fn evaluate_value(
                 }
             }
         },
-        _ if form == ASSIGN_PATTERN => plain(pattern(cx, &inner, ty, of)),
+        _ if form == ASSIGN_PATTERN => {
+            // A pattern takes its shape from the declaration, including for
+            // an instance override read in the parent's scope (§10.9).
+            let target = const_fn::declared_parameter_type(ty);
+            plain(cx.expression(node, target.as_ref()).value)
+        }
         ResolvedType::Array { .. } => {
             let value = cx.expression(node, None).value;
             match value {
@@ -860,368 +869,6 @@ fn evaluate_value(
             (value, of_type.map(|of_type| of_type && known))
         }
     }
-}
-
-/// An assignment pattern given to a parameter, read in the parameter's
-/// type (IEEE 1800 §10.9). An unpacked array takes one value per element,
-/// by position, by index key or from a replication `N { ... }`, and a
-/// `default` entry gives every other element its value. A packed
-/// parameter, a vector or an integer atom type, takes one value per bit,
-/// the first at the left bound of its range. Each value is converted to the
-/// type of its element. A parameter of any other type takes no pattern,
-/// and a type key and a pattern of both forms are not read yet.
-fn pattern(cx: &mut impl Expressions, node: &SyntaxNode, ty: &ResolvedType, of: Subject) -> Value {
-    let (name, module) = of;
-    // The bounds of the dimension, how many elements it holds, and the type
-    // of one element: a bit for a packed parameter.
-    let bit;
-    let (left, right, count, element, packed) = match ty {
-        ResolvedType::Array {
-            left,
-            right,
-            element,
-        } => {
-            let count = left.abs_diff(*right) as usize + 1;
-            (*left, *right, count, element.as_ref(), false)
-        }
-        ResolvedType::Integral {
-            width,
-            range,
-            two_state,
-            element,
-            ..
-        } if range.is_some() || *width > 1 => {
-            let (left, right) = match (*range, *element) {
-                (Some((left, right)), _) => (left, right),
-                (None, Element::Logic | Element::Bit) => {
-                    return unsupported_type(
-                        cx,
-                        node,
-                        "an assignment pattern for a multidimensional packed parameter",
-                    );
-                }
-                (None, _) => (i128::from(*width) - 1, 0),
-            };
-            bit = ResolvedType::Integral {
-                width: 1,
-                sign: Sign::Unsigned,
-                range: None,
-                two_state: *two_state,
-                element: *element,
-            };
-            (left, right, *width as usize, &bit, true)
-        }
-        _ => {
-            cx.report(
-                node,
-                format!(
-                    "the parameter `{name}` of `{module}` takes no assignment pattern: a pattern gives values to the elements of an unpacked array, a packed array, a vector or an integer atom type"
-                ),
-            );
-            return Value::Error;
-        }
-    };
-    let pattern = ast::AssignPattern::from_syntax(node.clone());
-    let items: Vec<ast::PatternItem> = pattern.items().collect();
-    let keyed = |item: &ast::PatternItem| {
-        item.is_default()
-            || item.key().is_some()
-            || item
-                .syntax()
-                .children_with_tokens()
-                .any(|part| part.kind() == COLON)
-    };
-    // The expression that gives each element its value, from the left
-    // bound; `None` where a keyed pattern gives none yet.
-    let mut values: Vec<Option<SyntaxNode>> = vec![None; count];
-    let mut default = None;
-    if items.iter().all(|item| !keyed(item)) {
-        let mut placed = Vec::new();
-        for item in &items {
-            let Some(value) = value_node(item) else {
-                return unsupported_type(
-                    cx,
-                    item.syntax(),
-                    "this element of an assignment pattern",
-                );
-            };
-            // A replicated entry, `N { values }`: the braces of its list
-            // stand directly inside the pattern's braces, where a
-            // replicated concatenation, a value of its own, is wrapped in
-            // braces of its own.
-            let inner = value.children().next().filter(|_| value.kind() == EXPR);
-            let form = inner.as_ref().unwrap_or(&value);
-            let is_replicated = form.kind() == REPLICATION
-                && !form
-                    .children_with_tokens()
-                    .any(|part| part.kind() == LBRACE);
-            if !is_replicated {
-                placed.push(value);
-                continue;
-            }
-            let replication = ast::Replication::from_syntax(inner.unwrap_or(value));
-            let Some(list) = replication.operand() else {
-                return unsupported_type(
-                    cx,
-                    replication.syntax(),
-                    "a replication in an assignment pattern that repeats a replication",
-                );
-            };
-            let repeated: Vec<SyntaxNode> = ast::exprs(list.syntax()).collect();
-            if repeated.is_empty() {
-                cx.report(
-                    list.syntax(),
-                    "the repeated list of a replication in an assignment pattern shall hold at least one value".to_owned(),
-                );
-                return Value::Error;
-            }
-            let Some(times) = replication.count() else {
-                return unsupported_type(
-                    cx,
-                    replication.syntax(),
-                    "a replication in an assignment pattern with no count",
-                );
-            };
-            let times_value = cx.expression(&times, None).value;
-            let Some(times) = times_value.to_i128().filter(|times| *times >= 0) else {
-                if !matches!(times_value, Value::Error) {
-                    cx.report(
-                        &times,
-                        "the count of a replication in an assignment pattern shall be a constant nonnegative integer".to_owned(),
-                    );
-                }
-                return Value::Error;
-            };
-            let total = placed.len() as u128;
-            if total.saturating_add((times as u128).saturating_mul(repeated.len() as u128))
-                > count as u128
-            {
-                return arity(
-                    cx,
-                    node,
-                    packed,
-                    count,
-                    usize::try_from(times)
-                        .unwrap_or(usize::MAX)
-                        .saturating_mul(repeated.len())
-                        .saturating_add(placed.len()),
-                );
-            }
-            for _ in 0..times {
-                placed.extend(repeated.iter().cloned());
-            }
-        }
-        if placed.len() != count {
-            return arity(cx, node, packed, count, placed.len());
-        }
-        values
-            .iter_mut()
-            .zip(placed)
-            .for_each(|(slot, value)| *slot = Some(value));
-    } else {
-        for item in &items {
-            if !keyed(item) {
-                return unsupported_type(
-                    cx,
-                    item.syntax(),
-                    "an assignment pattern that mixes values with no key and entries with a key",
-                );
-            }
-            let Some(value) = value_node(item) else {
-                return unsupported_type(
-                    cx,
-                    item.syntax(),
-                    "this element of an assignment pattern",
-                );
-            };
-            if item.is_default() {
-                if default.replace(value).is_some() {
-                    cx.report(
-                        item.syntax(),
-                        "an assignment pattern has a `default` entry already".to_owned(),
-                    );
-                    return Value::Error;
-                }
-                continue;
-            }
-            // A type that is one keyword, as `int:`, is a token and no
-            // node, like `default`.
-            let Some(key) = item.key() else {
-                return unsupported_type(cx, item.syntax(), "a type key of an assignment pattern");
-            };
-            if !ast::is_expr(&key) {
-                return unsupported_type(cx, &key, "a type key of an assignment pattern");
-            }
-            let index_value = cx.expression(&key, None).value;
-            let Some(index) = index_value.to_i128() else {
-                if !matches!(index_value, Value::Error) {
-                    cx.report(
-                        &key,
-                        "the index of an entry of an assignment pattern shall be a constant integer".to_owned(),
-                    );
-                }
-                return Value::Error;
-            };
-            // The offset of the index from the left bound, whichever way the
-            // range runs.
-            let offset = if left <= right {
-                index.checked_sub(left)
-            } else {
-                left.checked_sub(index)
-            };
-            let Some(position) = offset
-                .and_then(|offset| usize::try_from(offset).ok())
-                .filter(|position| *position < count)
-            else {
-                cx.report(
-                    &key,
-                    format!("the index `{index}` of an entry of an assignment pattern is outside the declared range `[{left}:{right}]`"),
-                );
-                return Value::Error;
-            };
-            if values[position].replace(value).is_some() {
-                cx.report(
-                    &key,
-                    format!(
-                        "two entries of the assignment pattern give element `{index}` its value"
-                    ),
-                );
-                return Value::Error;
-            }
-        }
-        if let (None, Some(position)) = (&default, values.iter().position(Option::is_none)) {
-            let index = if left <= right {
-                left + position as i128
-            } else {
-                left - position as i128
-            };
-            cx.report(
-                node,
-                format!("the assignment pattern gives no value to element `{index}` and has no `default`"),
-            );
-            return Value::Error;
-        }
-    }
-    // Check the default even if explicit keys fill every slot.
-    let default = default.map(|value| pattern_default(cx, &value, element, of));
-    if matches!(default, Some(Value::Error)) {
-        return Value::Error;
-    }
-    let values = values.into_iter().map(|value| match value {
-        Some(value) => evaluate(cx, &value, element, of).0,
-        None => default
-            .as_ref()
-            .expect("a default for an unfilled slot")
-            .clone(),
-    });
-    if packed {
-        let ResolvedType::Integral { sign, .. } = ty else {
-            unreachable!("a packed parameter")
-        };
-        let mut bits = Vec::with_capacity(count);
-        for value in values {
-            let Value::Int(value, _) = value else {
-                return Value::Error;
-            };
-            bits.push(value.bit(0));
-        }
-        // The declared left bound is the most significant bit in either direction.
-        return Value::Int(Vec4::from_bits(&bits), *sign);
-    }
-    let mut elements = Vec::with_capacity(count);
-    for value in values {
-        // An element that could not be evaluated leaves the array without a value.
-        if matches!(value, Value::Error) {
-            return Value::Error;
-        }
-        elements.push(value);
-    }
-    Value::Array {
-        left,
-        right,
-        elements,
-    }
-}
-
-/// A pattern or array value can initialize an entire unpacked row. A scalar
-/// expression reaches the innermost element and uses that element's width.
-fn pattern_default(
-    cx: &mut impl Expressions,
-    node: &SyntaxNode,
-    ty: &ResolvedType,
-    of: Subject,
-) -> Value {
-    if !matches!(ty, ResolvedType::Array { .. })
-        || const_fn::through_paren(node).kind() == ASSIGN_PATTERN
-    {
-        return evaluate(cx, node, ty, of).0;
-    }
-    let mut leaf = ty;
-    while let ResolvedType::Array { element, .. } = leaf {
-        leaf = element;
-    }
-    let value = cx.expression_in_width(node, leaf.width()).value;
-    fill_default(cx, node, ty, value)
-}
-
-fn fill_default(
-    cx: &mut impl Expressions,
-    node: &SyntaxNode,
-    ty: &ResolvedType,
-    value: Value,
-) -> Value {
-    match (ty, &value) {
-        (
-            ResolvedType::Array {
-                left,
-                right,
-                element,
-            },
-            Value::Int(..) | Value::Real(_) | Value::Str(_),
-        ) => {
-            let item = fill_default(cx, node, element, value);
-            if matches!(item, Value::Error) {
-                return Value::Error;
-            }
-            Value::Array {
-                left: *left,
-                right: *right,
-                elements: vec![item; left.abs_diff(*right) as usize + 1],
-            }
-        }
-        _ => convert(cx, value, ty, node),
-    }
-}
-
-/// A pattern with other than `count` values for a parameter of `count`
-/// elements, or bits: an error at the pattern.
-fn arity(
-    cx: &mut impl Expressions,
-    node: &SyntaxNode,
-    packed: bool,
-    count: usize,
-    values: usize,
-) -> Value {
-    let of = if packed {
-        format!("a packed parameter of {count} bits")
-    } else {
-        format!("an array parameter of {count}")
-    };
-    cx.report(
-        node,
-        format!(
-            "an assignment pattern of {values} {} for {of}",
-            if packed { "values" } else { "elements" }
-        ),
-    );
-    Value::Error
-}
-
-/// The node the evaluator reads the value of an entry of an assignment
-/// pattern through: the last expression of the entry, after its key, with
-/// the `EXPR` wrapper a string literal stands in.
-fn value_node(item: &ast::PatternItem) -> Option<SyntaxNode> {
-    ast::exprs(item.syntax()).last()
 }
 
 /// An integral value as a string: its bytes, the zero bytes dropped wherever
@@ -1339,7 +986,7 @@ pub(crate) fn convert(
             two_state,
             ..
         } => to_integer(cx, value, *width, *sign, *two_state, node),
-        ResolvedType::Real => match value.real() {
+        ResolvedType::Real(element) => match value.real_of(*element) {
             Some(real) => Value::Real(real),
             None => mismatch(cx, value, node, "a real parameter given"),
         },

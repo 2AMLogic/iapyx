@@ -10,8 +10,9 @@ mod timing;
 
 pub(super) use blocks::block_names;
 pub(super) use hierarchy::const_fn::{
-    data_type, expression_resolved, expression_type_resolved, in_width_resolved, lookup_resolved,
-    token_resolved, Declaration, ExpressionResult, Site,
+    data_type, expression_at_corner, expression_resolved, expression_type_resolved,
+    in_width_resolved, lookup_resolved, query_expression_resolved, token_resolved, Declaration,
+    ExpressionResult, Formals, Lowered, Site,
 };
 
 use std::collections::BTreeMap;
@@ -115,6 +116,22 @@ pub struct Parameter {
     pub local: bool,
     pub origin: Origin,
     pub value_loc: Option<crate::design::Loc>,
+    /// What gives the value, for a read under another selection of a
+    /// `min:typ:max` than the typical one `value` is of. `None` for a type
+    /// parameter given a type and for a parameter without a value.
+    pub(super) source: Option<ValueSource>,
+}
+
+/// The expression a parameter takes its value from, and the scope the
+/// expression is read in: the parameter's own for its default, and the one
+/// the instantiation or the `defparam` stands in for an override.
+#[derive(Clone, Debug)]
+pub(super) struct ValueSource {
+    pub(super) expr: iapyx_syntax::SyntaxNode,
+    pub(super) scope: ScopeId,
+    /// A `defparam`, whose value is converted to the type of the parameter
+    /// after it is read.
+    pub(super) defparam: bool,
 }
 
 /// A specparam with its value in one scope (IEEE 1364-2005 §3.12; IEEE 1800
@@ -327,7 +344,7 @@ impl Plan {
             .flat_map(|(file, source)| {
                 let root = source.parse.syntax();
                 ast::SourceFile::from_syntax(root)
-                    .descriptions()
+                    .definitions()
                     .filter_map(|description| {
                         let (kind, node) = match &description {
                             ast::Description::Module(module) => {

@@ -13,8 +13,9 @@ building the kernel.
 
 Status as of 2026-12-21, `main` @ `c3ec3f53`. This file orders the work. It is
 not the evidence: the evidence of record is the coverage documents under
-[`docs/`](docs/), [`CHANGELOG.md`](CHANGELOG.md) and the epics (#7, #12, #17,
-#21, #25). The plan it restates is the README's §Roadmap and the roadmap issue
+[`docs/`](docs/), [`CHANGELOG.md`](CHANGELOG.md) with the changes not yet
+released under `changelog.d/`, and the epics (#7, #12, #17, #21, #25). The
+plan it restates is the README's §Roadmap and the roadmap issue
 #29, which counts its schedule in days and weeks from 2026-12-15.
 `WORK_PLAN.md` is a generated snapshot of the tracker, not direction.
 
@@ -38,7 +39,7 @@ Done and on `main`:
   [`docs/elaborated-design.md`](docs/elaborated-design.md)).
 - **Constant evaluation during elaboration** now uses the typing evaluator in
   the scope of each instance. #526 removed the elaborator's evaluator. All
-  15 sub-issues of #481 are closed ([`docs/constant-evaluators.md`](docs/constant-evaluators.md)).
+  15 sub-issues of #481 are closed ([`docs/elaboration-coverage.md`](docs/elaboration-coverage.md)).
 - **Kernel groundwork** (epic #17, phase 1, two of three): the four-state value
   library `iapyx-value` (#19) and the scheduling specification (#20,
   [`docs/specs/scheduling.md`](docs/specs/scheduling.md)).

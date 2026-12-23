@@ -48,7 +48,11 @@ opens an assignment pattern `'{ ... }` or a cast `int'(x)`, which
 Verilog-2005 reports as a stray `'`; the scope operator `::`; `++` and
 `--`, which Verilog-2005 reads as two signs; the time literal, a number
 and its unit standing directly after it, `1ns`, `2.1ms` (§5.8); the
-equivalence operator `<->` (§11.4.7).
+equivalence operator `<->` (§11.4.7). A unit follows an integer or a
+fixed-point number only (IEEE 1800-2017 A.8.4). After an exponent the
+letters are a name, so `x = 1e3ns;` is a syntax error and `#1e3ns = 1;`
+is a delay of `1e3` and an assignment to `ns`, as both references read
+them.
 
 `&&&` is not among them: both languages read it as one token, the pattern
 guard of IEEE 1800 (§12.6.1) and the condition of a timing-check event in
@@ -194,7 +198,7 @@ the file still parses.
   a declaration; the token after the balanced ranges decides.
 - `pulsestyle_onevent`, `pulsestyle_ondetect`, `showcancelled` and
   `noshowcancelled` are specify items (A.7.1) over a list of output
-  terminals.
+  terminals, which `PulseDecl::keyword` and `PulseDecl::outputs` give.
 - The polarity operator of an edge-sensitive path is read as the single
   `+:` or `-:` token (A.7.4). The grammar spells it as two tokens, but
   `+:` and `-:` are tokens of the language (A.8.3), so maximal munch makes
@@ -211,14 +215,45 @@ the file still parses.
   spelling and without an edge as well, and so does this parser.
 - `specparam PATHPULSE$ = ( reject , error )` is a
   `pulse_control_specparam` (A.2.4): a `specparam` whose simple name
-  begins `PATHPULSE$` and whose value stands in parentheses takes one or
+  begins `PATHPULSE$` and whose whole value stands in parentheses takes one or
   two limits, `PulseControl::reject_limit` and `PulseControl::error_limit`;
-  `PATHPULSE$ = 1` is an ordinary specparam, as the grammar reads it. A
+  `PATHPULSE$ = 1` and `PATHPULSE$ = (3 + 1) * 2` are ordinary specparams, as
+  the grammar reads them. A
   limit is a `constant_mintypmax_expression`, and here the references
   disagree: Icarus Verilog 13.0 reports a syntax error for
   `PATHPULSE$ = (1:2:3, 4:5:6);` and Verilator 5.054 accepts it. This
   parser accepts it, as the standard does, and records the disagreement
   here.
+- A delay without parentheses is a `delay_value` (A.2.2.3): an unsigned
+  number, a real number or an identifier, to which IEEE 1800-2017 adds the
+  time literal, the package scope of a `ps_identifier` (`#pk::P`,
+  `#$unit::P`) and the `1step` of a clocking skew. It is complete by
+  itself, so what follows it is the value of the assignment, the terminals
+  of the gate or the statement: `q <= #D -x;` assigns `-x`, `q <= #D (x);`
+  calls nothing, `q <= #8'd5;` assigns `'d5` after 8, and `and #D (o, x, y);`
+  is a gate without a name. A text macro stands for a delay as well, with
+  its arguments when a `(` follows it. Any other expression is a delay only
+  in parentheses (A.6.5): `#x + y q = 1;`, `#-1 q = 1;`, `#8'd5 q = 1;`,
+  `#a[0] q = 1;` and `wire #1:2:3 w;` are errors, at the first token the
+  delay cannot hold, and both references refuse each. They disagree on an
+  unsized based number and on a hierarchical name: Icarus Verilog 13.0
+  refuses `#'d5 q = 1;`, `#top.t q = 1;` and, as IEEE 1800, `#'1 q = 1;`,
+  and Verilator 5.054 reads them. This parser refuses them, as the grammar
+  does. Both references refuse `#pk::P q = 1;`, which the grammar has, and
+  this parser reads it.
+- An attribute instance before a declaration at the start of the body of
+  a task, a function or a named block belongs to the declaration: IEEE
+  1364-2005 gives the port of a body and of a function's header an
+  instance (A.2.6, A.2.7) and each block item declaration one (A.2.8),
+  and so does IEEE 1800-2017 (A.2.6, A.2.7, A.2.8). The instance is kept
+  inside the `BLOCK_ITEM` of its declaration, as one before a module item
+  is kept inside its `MODULE_ITEM`, and one before the first statement of
+  a body stays with the statement (IEEE 1364-2005 A.6.4; IEEE 1800-2017
+  A.6.3). The references disagree: Icarus Verilog 13.0 reports a syntax
+  error at the instance under `-g2005` and under `-g2012`, and Verilator
+  5.054 reads it as 1364-2005 and as 1800-2017. This parser reads it, as
+  the grammar does, and records the disagreement here and in
+  [`elaboration-coverage.md`](elaboration-coverage.md).
 - A block comment on a compiler-directive line ends the directive's
   arguments for `` `timescale ``, `` `include ``, `` `ifdef `` and the rest
   (§19.3.1). The comment is its own trivia token, so it may span lines, an
@@ -256,6 +291,20 @@ the file still parses.
   nets in this mode. Icarus rejects them. The parser retains the named-type
   extension accepted by Icarus, including `output logic a, b = 1`.
   Verilator requires a declared type for `logic` in Verilog-2005 mode.
+- A comma stands between two elements of a header's parameter port list
+  and none follows the last (IEEE 1364-2005 A.1.3
+  `module_parameter_port_list`, IEEE 1800-2017 A.1.3
+  `parameter_port_list`), so `module m #(parameter N = 2,)();` is an error
+  at the `)` in both languages, and so is the same comma in the header of
+  an interface, a program or a class. Icarus Verilog 13.0 (`-g2005`,
+  `-g2012`) and Verilator 5.054 (`--lint-only`, with `--language
+  1364-2005` for Verilog-2005) refuse it in a module header in both
+  languages and in an interface and a class header, Verilator at the `)`.
+  The empty list `#()` parses in both languages. On
+  `module m #()(); endmodule` the references part: Verilator accepts it in
+  both languages and Icarus Verilog reports a syntax error in both. IEEE
+  1800-2017 has `#( )` as a `parameter_port_list`, and the production of
+  IEEE 1364-2005 has no empty form.
 
 ## Forms of IEEE 1800 that look like gaps
 

@@ -174,6 +174,19 @@ enum PathStart {
     SystemExpr,
 }
 
+/// What a delay without parentheses stands before. An operator after it
+/// opens the value of an assignment, `q <= #D -x;`, and nothing else a
+/// delay stands before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DelayBefore {
+    /// The value of a procedural assignment.
+    Value,
+    /// A statement, the target of a `->>`, the names of a net declaration,
+    /// a continuous assignment, the instances of a gate or the signals of a
+    /// clocking item.
+    Other,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StatementForm {
     Statement,
@@ -319,9 +332,11 @@ impl<'s> Parser<'s> {
     }
 
     /// Consumes the current token when it is `kind`; otherwise records a
-    /// diagnostic and leaves the token.
+    /// diagnostic and leaves the token. The `(` of an attribute instance
+    /// that opens the next description is no `(` of the construct before.
     fn expect(&mut self, kind: SyntaxKind) -> bool {
-        if self.eat(kind) {
+        let opens_description = self.at_attribute() && self.at_end_of_description();
+        if !opens_description && self.eat(kind) {
             return true;
         }
         let expected = if kind.is_keyword() {
@@ -443,15 +458,29 @@ impl<'s> Parser<'s> {
     /// The raw token index where recovery stops. Semicolons and `else`
     /// inside a delimited group (such as an inline constraint) belong to
     /// that group. If its closer is missing, recover at the first such
-    /// boundary so the next statement can still be parsed.
+    /// boundary so the next statement can still be parsed. No construct
+    /// skipped here holds a description, so the scan ends at the next one,
+    /// whatever is still open.
     fn nested_construct_end(&self) -> usize {
         let mut blocks = 0usize;
         let mut delimiters = 0usize;
         let mut fallback = None;
+        // The first of the attribute instances that end at `index`.
+        let mut attributes = None;
         let mut index = self.raw();
         loop {
+            if let Some(end) = self.attribute_end(index) {
+                attributes.get_or_insert(index);
+                index = end;
+                continue;
+            }
+            let attributes = attributes.take();
             let kind = self.tokens[index].kind;
             match kind {
+                _ if self.description_keyword_from(index).is_some() => {
+                    index = attributes.unwrap_or(index);
+                    break;
+                }
                 kind if kind.is_block_start() || kind.is_case_keyword() => blocks += 1,
                 kind if kind.is_block_end() || kind == KW_endcase => {
                     if blocks == 0 {
@@ -543,7 +572,8 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// Whether the current token ends a statement or starts the next one.
+    /// Whether the current token ends a statement or starts the next one,
+    /// or starts the next description, which no statement holds.
     fn at_stmt_boundary(&self) -> bool {
         matches!(
             self.kind(),
@@ -587,6 +617,7 @@ impl<'s> Parser<'s> {
                 | MACRO_CALL
                 | EOF
         ) || (self.is_sv() && self.sv_at_stmt_boundary())
+            || self.at_end_of_description()
     }
 
     /// Skips to the next statement boundary inside an `ERROR` node, eating
@@ -813,13 +844,7 @@ impl<'s> Parser<'s> {
     /// Skips to the next description, or to the end of the file, inside
     /// the node being built.
     fn recover_to_description(&mut self) {
-        while !self.at(EOF) {
-            let next = self.kind_after_attributes();
-            if matches!(next, KW_module | KW_macromodule | KW_primitive | KW_config)
-                || self.is_sv() && matches!(next, KW_interface | KW_package | KW_program)
-            {
-                return;
-            }
+        while !self.at(EOF) && !self.at_end_of_description() {
             self.bump();
         }
     }
@@ -832,34 +857,51 @@ impl<'s> Parser<'s> {
     }
 
     /// The index of the first token after any attribute instances that
-    /// open at the current token; the `EOF` sentinel when one is
-    /// unterminated.
+    /// open at the current token.
     fn index_after_attributes(&self) -> usize {
+        self.index_after_attributes_from(self.raw())
+    }
+
+    /// The index of the first token after any attribute instances that
+    /// open at the token at `index`; the `EOF` sentinel when one is
+    /// unterminated.
+    fn index_after_attributes_from(&self, mut index: usize) -> usize {
+        while self.attribute_opens_at(index) {
+            let Some(end) = self.attribute_end(index) else {
+                return self.tokens.len() - 1;
+            };
+            index = end;
+        }
+        index
+    }
+
+    /// Whether an attribute instance opens at the token at `index`.
+    fn attribute_opens_at(&self, index: usize) -> bool {
+        self.tokens[index].kind == LPAREN
+            && self.tokens.get(index + 1).is_some_and(|t| t.kind == STAR)
+    }
+
+    /// The index of the first token after the attribute instance that opens
+    /// at the token at `index`; `None` when none opens there or it is
+    /// unterminated. An attribute instance holds no other (§5.12 of
+    /// IEEE 1800), so the scan for its `*)` ends at the next `(*` too, and
+    /// a file of unterminated ones is not scanned to its end at each.
+    fn attribute_end(&self, index: usize) -> Option<usize> {
+        if !self.attribute_opens_at(index) {
+            return None;
+        }
         // The last token is the `EOF` sentinel; no scan may step past it.
         let last = self.tokens.len() - 1;
-        let mut index = self.raw();
-        loop {
-            if self.tokens[index].kind == LPAREN
-                && self.tokens.get(index + 1).is_some_and(|t| t.kind == STAR)
-            {
-                index += 2;
-                while index < last
-                    && !(self.tokens[index].kind == STAR && self.tokens[index + 1].kind == RPAREN)
-                {
-                    index += 1;
-                }
-                if index >= last {
-                    // An unterminated attribute instance runs to the end.
-                    return last;
-                }
-                index += 2;
-                while index < last && self.tokens[index].kind.is_trivia() {
-                    index += 1;
-                }
-            } else {
-                return index;
+        let mut end = index + 2;
+        while end < last && !(self.tokens[end].kind == STAR && self.tokens[end + 1].kind == RPAREN)
+        {
+            if self.attribute_opens_at(end) {
+                return None;
             }
+            end += 1;
         }
+        // An unterminated attribute instance runs to the end.
+        (end < last).then(|| self.index_after(end + 1))
     }
 
     /// `attribute_instance* module_keyword [name] [#(params)] [(ports)] ;`
@@ -874,7 +916,34 @@ impl<'s> Parser<'s> {
     fn description(&mut self, kind: SyntaxKind, end: SyntaxKind) {
         let mark = self.start(kind);
         self.attributes();
-        self.bump(); // module, macromodule or interface
+        self.description_header();
+        if self.is_sv() {
+            self.opt_timeunit_decls();
+        }
+        while !self.at_any(&[end, EOF]) && !self.at_description_outside(kind) {
+            self.body_item(kind);
+        }
+        self.expect(end);
+        if self.is_sv() {
+            self.end_label();
+        }
+        self.eat(SEMI);
+        self.complete(mark);
+    }
+
+    /// An external design-unit declaration (§A.1.2 of IEEE 1800). Its
+    /// header has the same grammar as the one that precedes a body.
+    fn extern_declaration(&mut self, kind: SyntaxKind) {
+        let mark = self.start(kind);
+        self.attributes();
+        self.expect(KW_extern);
+        self.attributes();
+        self.description_header();
+        self.complete(mark);
+    }
+
+    fn description_header(&mut self) {
+        self.bump(); // module, macromodule, interface or program
         let header = self.start(MODULE_HEADER);
         self.attributes();
         if self.is_sv() {
@@ -896,26 +965,91 @@ impl<'s> Parser<'s> {
         }
         self.expect(SEMI);
         self.complete(header);
-        if self.is_sv() {
-            self.opt_timeunit_decls();
-        }
-        while !self.at_any(&[end, EOF]) {
-            self.body_item();
-        }
-        self.expect(end);
-        if self.is_sv() {
-            self.end_label();
-        }
-        self.eat(SEMI);
-        self.complete(mark);
     }
 
     /// Whether a new description starts at the current token.
     fn at_end_of_description(&self) -> bool {
-        matches!(
-            self.kind(),
-            KW_module | KW_macromodule | KW_primitive | KW_config
-        ) || (self.is_sv() && matches!(self.kind(), KW_interface | KW_package | KW_program))
+        self.description_keyword().is_some()
+    }
+
+    /// The index of the keyword of the description that opens at the
+    /// current token.
+    fn description_keyword(&self) -> Option<usize> {
+        self.description_keyword_from(self.raw())
+    }
+
+    /// The index of the keyword of the description that opens at the token
+    /// at `index`. The attribute instances before the keyword are part
+    /// of the description, and so is the `extern` of a module, interface
+    /// or program header (§A.1.2 of IEEE 1800).
+    fn description_keyword_from(&self, index: usize) -> Option<usize> {
+        let start = self.index_after_attributes_from(index);
+        if self.tokens[start].kind == KW_extern {
+            return self.extern_header_at(start).map(|(keyword, _)| keyword);
+        }
+        let opens = match self.tokens[start].kind {
+            KW_module | KW_macromodule | KW_primitive | KW_config => true,
+            KW_interface | KW_package | KW_program => self.is_sv(),
+            _ => false,
+        };
+        opens.then_some(start)
+    }
+
+    /// The keyword and declaration kind of an `extern` design-unit header.
+    fn extern_header_at(&self, start: usize) -> Option<(usize, SyntaxKind)> {
+        if self.tokens[start].kind != KW_extern {
+            return None;
+        }
+        let keyword = self.index_after_attributes_from(self.index_after(start));
+        let kind = match self.tokens[keyword].kind {
+            KW_module | KW_macromodule => MODULE_DECL,
+            KW_interface => INTERFACE_DECL,
+            KW_program => PROGRAM_DECL,
+            _ => return None,
+        };
+        Some((keyword, kind))
+    }
+
+    /// The index of the first non-trivia token after the one at `index`,
+    /// which is not the `EOF` sentinel.
+    fn index_after(&self, index: usize) -> usize {
+        let mut next = index + 1;
+        while self.tokens[next].kind.is_trivia() {
+            next += 1;
+        }
+        next
+    }
+
+    /// Whether the items of a `body` that lacks its closer end here: at a
+    /// description that IEEE 1800 does not nest in the body. Generate
+    /// and specify items (§A.4.2, §A.7.1) cannot be descriptions.
+    ///
+    /// The keyword opens a description when a name follows it, after an
+    /// optional lifetime. `interface class` (§A.1.2) and the anonymous
+    /// `program ;` of a package (§A.1.11) are items, and a keyword that
+    /// stands alone is left to the recovery of the item.
+    fn at_description_outside(&self, body: SyntaxKind) -> bool {
+        let Some(keyword) = self.description_keyword() else {
+            return false;
+        };
+        let nests = match body {
+            // §A.1.4 `non_port_module_item`.
+            MODULE_DECL => matches!(
+                self.tokens[keyword].kind,
+                KW_module | KW_macromodule | KW_interface | KW_program
+            ),
+            // §A.1.6 `non_port_interface_item`.
+            INTERFACE_DECL => matches!(self.tokens[keyword].kind, KW_interface | KW_program),
+            _ => false,
+        };
+        if nests {
+            return false;
+        }
+        let mut name = self.index_after(keyword);
+        while self.tokens[name].kind.is_lifetime() {
+            name = self.index_after(name);
+        }
+        matches!(self.tokens[name].kind, IDENT | ESCAPED_IDENT)
     }
 
     /// A name: a simple or an escaped identifier.
@@ -929,7 +1063,11 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `#( parameter ... )` of a module header (§12.2.1).
+    /// `#( parameter ... )` of a module header (§12.2.1), and of an
+    /// interface, a program and a class. A comma stands between two
+    /// elements of the list (A.1.3 `module_parameter_port_list`, IEEE 1800
+    /// A.1.3 `parameter_port_list`), so one before the `)` is an error at
+    /// the `)`; `#()` is the empty list.
     fn param_list_paren(&mut self) {
         let mark = self.start(PARAM_DECL);
         self.expect(HASH);
@@ -939,6 +1077,10 @@ impl<'s> Parser<'s> {
             let before = self.raw();
             self.param_decl_or_assign(&mut type_param);
             if !self.eat(COMMA) || self.raw() == before {
+                break;
+            }
+            if self.at(RPAREN) {
+                self.error("expected a parameter after `,`");
                 break;
             }
         }
@@ -1218,7 +1360,7 @@ impl<'s> Parser<'s> {
                     break;
                 }
                 let arg = self.start(ARG);
-                self.attributes();
+                self.operand_attributes();
                 self.expr();
                 self.complete(arg);
                 if !self.at(COMMA) {
@@ -1242,6 +1384,15 @@ impl<'s> Parser<'s> {
             self.bump();
         }
         self.complete(mark);
+    }
+
+    /// The attribute instances of an operand, an argument, a declarator or
+    /// a structure member. When it is missing, those that open the next
+    /// description are left to the description, which they are part of.
+    fn operand_attributes(&mut self) {
+        if !self.at_end_of_description() {
+            self.attributes();
+        }
     }
 
     /// `attribute_instance*`, kept as nodes of the tree.
@@ -1277,11 +1428,17 @@ impl<'s> Parser<'s> {
 
 impl<'s> Parser<'s> {
     /// One item of a module body (§A.1.4 `module_item`).
-    fn module_item(&mut self) {
-        self.reset_suppress();
+    fn module_item(&mut self, body: SyntaxKind) {
+        self.begin_item();
         let mark = self.start(MODULE_ITEM);
         self.attributes();
-        self.item_content();
+        match (body, self.extern_header_at(self.raw())) {
+            (MODULE_DECL, Some((_, kind)))
+            | (INTERFACE_DECL, Some((_, kind @ (INTERFACE_DECL | PROGRAM_DECL)))) => {
+                self.extern_declaration(kind);
+            }
+            _ => self.item_content(),
+        }
         self.complete(mark);
     }
 
@@ -1294,9 +1451,9 @@ impl<'s> Parser<'s> {
     /// item's node emits the white space before that token, which would
     /// otherwise pass for progress, and the item would be reported a
     /// second time on the next pass.
-    fn body_item(&mut self) {
+    fn body_item(&mut self, body: SyntaxKind) {
         let before = self.raw();
-        self.module_item();
+        self.module_item(body);
         self.report_unread_token("module item");
         self.recover_items();
         if self.raw() == before {
@@ -1334,6 +1491,11 @@ impl<'s> Parser<'s> {
             KW_function => self.function_decl(),
             KW_task => self.task_decl(),
             KW_generate => self.generate_region(GenerateContext::Module),
+            // The generate constructs need no region around them (IEEE
+            // 1364-2005 §12.4, A.1.4; IEEE 1800 §27.3, A.1.4).
+            KW_if => self.generate_if(GenerateContext::Module),
+            kind if kind.is_case_keyword() => self.generate_case(GenerateContext::Module),
+            KW_for => self.generate_for(GenerateContext::Module),
             KW_specify => self.specify_block(),
             kind if kind.is_gate_type() => self.gate_instantiation(),
             IDENT | ESCAPED_IDENT if self.at_typed_declaration() => self.typed_decl(),
@@ -1570,9 +1732,9 @@ impl<'s> Parser<'s> {
     }
 
     /// `specparam [range] name = expr {, ...} ;` (§13.2). A name that
-    /// begins `PATHPULSE$` followed by `= ( ... )` is a
-    /// `pulse_control_specparam` (A.2.4): a reject limit and an optional
-    /// error limit.
+    /// begins `PATHPULSE$` followed by `= ( ... )`, with nothing after the
+    /// parentheses, is a `pulse_control_specparam` (A.2.4): a reject limit
+    /// and an optional error limit.
     fn specparam_decl(&mut self) {
         let mark = self.start(SPECPARAM_DECL);
         self.bump();
@@ -1600,14 +1762,44 @@ impl<'s> Parser<'s> {
     }
 
     /// Whether a `pulse_control_specparam` (A.2.4) is assigned here: a
-    /// simple identifier beginning `PATHPULSE$`, then `= (`. Without the
-    /// parenthesis the name is that of an ordinary specparam, which the
-    /// grammar allows, so the value decides.
+    /// simple identifier beginning `PATHPULSE$`, then `= (`, where the
+    /// parentheses hold the limits. Without them the name is that of an
+    /// ordinary specparam, which the grammar allows, so the value decides.
     fn at_pulse_control(&self) -> bool {
         self.at(IDENT)
             && self.text().starts_with("PATHPULSE$")
             && self.nth(1) == EQ
             && self.nth(2) == LPAREN
+            && self.parentheses_hold_pulse_limits()
+    }
+
+    /// Whether the first parentheses ahead are the list of a
+    /// `pulse_control_specparam` rather than an operand of one expression,
+    /// as those of `(3 + 1) * 2` are: they hold a list, or they are the
+    /// whole of the value. Parentheses nothing closes are reported where the
+    /// list ends.
+    fn parentheses_hold_pulse_limits(&self) -> bool {
+        let mut depth = 0usize;
+        let mut ahead = self.tokens[self.raw()..]
+            .iter()
+            .map(|token| token.kind)
+            .filter(|kind| !kind.is_trivia())
+            .skip_while(|&kind| kind != LPAREN);
+        for kind in ahead.by_ref() {
+            match kind {
+                LPAREN | LBRACKET | LBRACE => depth += 1,
+                RPAREN | RBRACKET | RBRACE => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                COMMA if depth == 1 => return true,
+                SEMI | KW_endspecify | KW_endmodule => return true,
+                _ => {}
+            }
+        }
+        matches!(ahead.next(), None | Some(COMMA | SEMI | EOF))
     }
 
     /// `( reject [, error] )`: the limits of a `PATHPULSE$` specparam
@@ -1629,7 +1821,7 @@ impl<'s> Parser<'s> {
         loop {
             let before = self.raw();
             let item = self.start(DECL_ITEM);
-            self.attributes();
+            self.operand_attributes();
             if self.at_any(&[IDENT, ESCAPED_IDENT]) {
                 self.name();
                 if self.is_sv() {
@@ -1665,9 +1857,9 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `#5`, `#name`, `#(1)`, `#(1,2)`, `#(1,2,3)`, `#(1:2:3)`: a delay
-    /// (§A.2.1.1... §7.12), after a net, a gate, an instance or an
-    /// assignment.
+    /// `#5`, `#name`, `#(1)`, `#(1,2)`, `#(1,2,3)`, `#(1:2:3)`: the delay of
+    /// a net, a continuous assignment or a gate (A.2.2.3 `delay3`): a
+    /// `delay_value`, or one to three `min:typ:max` values in parentheses.
     fn delay(&mut self) {
         let mark = self.start(DELAY);
         self.expect(HASH);
@@ -1684,9 +1876,70 @@ impl<'s> Parser<'s> {
             }
             self.expect(RPAREN);
         } else {
-            self.mintypmax();
+            self.delay_value(DelayBefore::Other);
         }
         self.complete(mark);
+    }
+
+    /// A delay written without parentheses (A.2.2.3 `delay_value`): an
+    /// unsigned number or a real number, in IEEE 1800 with its time unit, an
+    /// identifier, in IEEE 1800 with a package scope or `$unit ::` before
+    /// it, or a text macro that stands for one. It is complete by itself:
+    /// in `q <= #D -x;` the value assigned is `-x`, and in `q <= #8'd5;` it
+    /// is `'d5`. The `step` of `#1step` is read by the clocking skew, the
+    /// one place that takes it.
+    ///
+    /// Any other expression is reported and still read as the delay, so
+    /// that what follows it is read in its place.
+    fn delay_value(&mut self, before: DelayBefore) {
+        let (pos, events) = (self.pos, self.events.len());
+        if self.opt_delay_value() {
+            let goes_on = self.at_binary().is_some()
+                || self.at_any(&[QUESTION, COLON, COLON2, DOT, LBRACKET, BASE]);
+            if before == DelayBefore::Value || !goes_on {
+                return;
+            }
+        }
+        if self.at_expr_start() || self.pos > pos {
+            self.error("a delay that is an expression requires parentheses");
+        } else {
+            self.error(format!("expected a delay, found {}", self.found()));
+        }
+        self.pos = pos;
+        self.events.truncate(events);
+        self.mintypmax();
+    }
+
+    /// Reads a `delay_value` when one starts here, and returns whether one
+    /// did.
+    fn opt_delay_value(&mut self) -> bool {
+        let unit_scope = self.at_unit_scope();
+        if !unit_scope && !self.at_any(&[INT_NUMBER, REAL_NUMBER, IDENT, ESCAPED_IDENT, MACRO_CALL])
+        {
+            return false;
+        }
+        let mark = self.start(EXPR);
+        match self.kind() {
+            INT_NUMBER | REAL_NUMBER => {
+                let number = self.start(NUMBER);
+                self.bump();
+                if self.is_sv() {
+                    self.opt_time_unit();
+                }
+                self.complete(number);
+            }
+            MACRO_CALL => self.primary(),
+            _ => {
+                let path = self.start(PATH_EXPR);
+                self.path_name(unit_scope);
+                if self.is_sv() && self.eat(COLON2) {
+                    self.path_name(false);
+                }
+                self.complete(path);
+            }
+        }
+        self.complete(mark);
+        true
     }
 
     /// `assign [drive_strength] [delay3] lvalue = expr {, ...} ;` (§6.1).
@@ -1760,7 +2013,7 @@ impl<'s> Parser<'s> {
         // `## n` is the cycle delay of the statement that follows, not a
         // delay control of the process (IEEE 1800 §14.13).
         if self.at(AT) || (self.at(HASH) && !(self.is_sv() && self.nth(1) == HASH)) {
-            self.delay_or_event_control();
+            self.delay_or_event_control(DelayBefore::Other);
         }
         self.statement();
         self.complete(mark);
@@ -1776,9 +2029,9 @@ impl<'s> Parser<'s> {
 
     /// `#delay`, `@event` or `repeat (expr) @event` before a statement or
     /// after `=` (§9.2, §9.7).
-    fn delay_or_event_control(&mut self) {
+    fn delay_or_event_control(&mut self, before: DelayBefore) {
         if self.at(HASH) {
-            self.delay_control();
+            self.delay_control(before);
         } else if self.at(AT) {
             self.event_control();
         } else if self.at(KW_repeat) {
@@ -1792,8 +2045,9 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `#delay` or `#(min:typ:max)`: a delay control (§9.7.1... §9.7.3).
-    fn delay_control(&mut self) {
+    /// `#delay` or `#(min:typ:max)`: a delay control (A.6.5): a
+    /// `delay_value`, or an expression in parentheses.
+    fn delay_control(&mut self, before: DelayBefore) {
         let mark = self.start(DELAY_CONTROL);
         self.expect(HASH);
         if self.at_paren_expr() {
@@ -1807,7 +2061,7 @@ impl<'s> Parser<'s> {
             }
             self.expect(RPAREN);
         } else {
-            self.cond_expr(ExprContext::Normal);
+            self.delay_value(before);
         }
         self.complete(mark);
     }
@@ -2127,17 +2381,7 @@ impl<'s> Parser<'s> {
             return;
         }
         self.tf_items();
-        while !self.at_any(&[KW_endfunction, EOF]) {
-            let before = self.raw();
-            self.begin_item();
-            self.statement();
-            self.recover_stmts();
-            if self.raw() == before {
-                let error = self.start(ERROR);
-                self.bump();
-                self.complete(error);
-            }
-        }
+        self.block_statements(&[KW_endfunction]);
         self.expect(KW_endfunction);
         if self.is_sv() {
             self.end_label();
@@ -2167,17 +2411,7 @@ impl<'s> Parser<'s> {
             return;
         }
         self.tf_items();
-        while !self.at_any(&[KW_endtask, EOF]) {
-            let before = self.raw();
-            self.begin_item();
-            self.statement();
-            self.recover_stmts();
-            if self.raw() == before {
-                let error = self.start(ERROR);
-                self.bump();
-                self.complete(error);
-            }
-        }
+        self.block_statements(&[KW_endtask]);
         self.expect(KW_endtask);
         if self.is_sv() {
             self.end_label();
@@ -2269,7 +2503,10 @@ impl<'s> Parser<'s> {
 
     /// The declarations at the start of a task or function body: `input`
     /// and `output` ports, then block items (§10.1.1); in IEEE 1800 the
-    /// block item declarations of any block (§A.6.4).
+    /// block item declarations of any block (§A.6.4). An attribute
+    /// instance belongs to the declaration it precedes (A.2.6, A.2.7,
+    /// A.2.8), which keeps it; one before the first statement stays with
+    /// the statement (A.6.4).
     fn tf_items(&mut self) {
         if self.is_sv() {
             self.sv_tf_items();
@@ -2278,9 +2515,10 @@ impl<'s> Parser<'s> {
         loop {
             let before = self.raw();
             self.reset_suppress();
-            match self.kind() {
+            match self.kind_after_attributes() {
                 KW_input | KW_output | KW_inout => {
                     let item = self.start(BLOCK_ITEM);
+                    self.attributes();
                     self.tf_port(false);
                     // Each name after the first continues the direction and
                     // the type of the port before it (`list_of_port_identifiers`).
@@ -2292,6 +2530,7 @@ impl<'s> Parser<'s> {
                 }
                 KW_reg | KW_integer | KW_real | KW_time | KW_realtime | KW_event => {
                     let item = self.start(BLOCK_ITEM);
+                    self.attributes();
                     if self.at(KW_event) {
                         self.simple_decl(EVENT_DECL);
                     } else {
@@ -2315,6 +2554,7 @@ impl<'s> Parser<'s> {
         self.bump();
         while !self.at_any(&[KW_endgenerate, EOF])
             && !(context == GenerateContext::Checker && self.at_checker_end())
+            && !self.at_description_outside(GENERATE_REGION)
         {
             let before = self.raw();
             self.begin_item();
@@ -2339,10 +2579,26 @@ impl<'s> Parser<'s> {
             KW_for => self.generate_for(context),
             _ if self.at_generate_block() => self.generate_block(context),
             _ if context == GenerateContext::Checker => self.checker_body_item(),
+            KW_generate => self.nested_generate_region(context),
             _ => self.item_content(),
         }
         self.leave_nest();
         self.complete(mark);
+    }
+
+    /// A generate region where a `generate_item` belongs: in a region, in a
+    /// generate block or as a branch. A region is an item of a body, and no
+    /// `generate_item` of a module or an interface derives one (A.1.4, A.4.2;
+    /// IEEE 1800 A.1.4, A.1.6, A.4.2), so it is reported at its keyword. The
+    /// grammar has no rule for the items of a program, where both references
+    /// refuse one in a region. It is read whole all the same, so what follows
+    /// is reported as if it stood in a body.
+    fn nested_generate_region(&mut self, context: GenerateContext) {
+        self.error(
+            "a generate region may not stand inside another generate region or a generate block",
+        );
+        self.reset_suppress();
+        self.generate_region(context);
     }
 
     /// `if (expr) generate_item [else generate_item]` (§12.4.3).
@@ -2352,10 +2608,26 @@ impl<'s> Parser<'s> {
         self.expect(LPAREN);
         self.expr();
         self.expect(RPAREN);
-        self.generate_item(context);
+        self.generate_branch(context);
         if self.eat(KW_else) {
-            self.generate_item(context);
+            self.generate_branch(context);
         }
+        self.complete(mark);
+    }
+
+    /// A branch of a conditional generate construct (A.4.2
+    /// `generate_block_or_null`): a generate item, or a lone `;` for none,
+    /// read as an item that holds the `;` alone. Verilog-2005 gives the null
+    /// one to these branches only, so neither the body of a loop nor an item
+    /// of a region or a block comes here. IEEE 1800 reads a `;` wherever it
+    /// reads an item, so there the item itself takes it.
+    fn generate_branch(&mut self, context: GenerateContext) {
+        if self.is_sv() || !self.at(SEMI) {
+            self.generate_item(context);
+            return;
+        }
+        let mark = self.start(GENERATE_ITEM);
+        self.bump();
         self.complete(mark);
     }
 
@@ -2458,6 +2730,7 @@ impl<'s> Parser<'s> {
         }
         while !self.at_any(&[KW_end, EOF])
             && !(context == GenerateContext::Checker && self.at_checker_end())
+            && !self.at_description_outside(GENERATE_BLOCK)
         {
             let before = self.raw();
             self.begin_item();
@@ -2477,7 +2750,7 @@ impl<'s> Parser<'s> {
     fn specify_block(&mut self) {
         let mark = self.start(SPECIFY_BLOCK);
         self.bump();
-        while !self.at_any(&[KW_endspecify, EOF]) {
+        while !self.at_any(&[KW_endspecify, EOF]) && !self.at_description_outside(SPECIFY_BLOCK) {
             let before = self.raw();
             self.begin_item();
             let item = self.start(SPECIFY_ITEM);
@@ -2508,14 +2781,9 @@ impl<'s> Parser<'s> {
     fn pulse_declaration(&mut self) {
         let mark = self.start(PULSE_DECL);
         self.bump();
-        loop {
-            self.name();
-            if self.at(LBRACKET) {
-                self.select();
-            }
-            if !self.eat(COMMA) {
-                break;
-            }
+        self.path_terminal();
+        while self.eat(COMMA) {
+            self.path_terminal();
         }
         self.expect(SEMI);
         self.complete(mark);
@@ -2546,10 +2814,12 @@ impl<'s> Parser<'s> {
     }
 
     /// A path description: its ends, its polarity and its optional edge.
+    /// The edge identifier is `posedge` or `negedge`, and `edge` too where
+    /// the text is read as IEEE 1800 (A.7.4 `edge_identifier`).
     fn path_desc(&mut self) {
         let mark = self.start(PATH_DESC);
         self.expect(LPAREN);
-        if self.at(KW_posedge) || self.at(KW_negedge) {
+        if self.at(KW_posedge) || self.at(KW_negedge) || (self.is_sv() && self.at(KW_edge)) {
             let edge = self.start(PATH_EDGE);
             self.bump();
             self.complete(edge);
@@ -2593,8 +2863,11 @@ impl<'s> Parser<'s> {
                     self.path_terminal();
                 }
             }
-            if self.eat(COLON) || self.eat(PLUS_COLON) || self.eat(DASH_COLON) {
+            if matches!(self.kind(), COLON | PLUS_COLON | DASH_COLON) {
+                let source = self.start(PATH_DATA_SOURCE);
+                self.bump();
                 self.expr();
+                self.complete(source);
             } else if listed {
                 self.error(format!(
                     "expected `:` and a data source, found {}",
@@ -2608,6 +2881,8 @@ impl<'s> Parser<'s> {
                 self.path_terminal();
             }
         }
+        // Recover a misplaced source as a direct child so elaboration can
+        // diagnose it even when the parenthesized source is present too.
         if self.eat(COLON) {
             self.expr();
         }
@@ -2623,31 +2898,67 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// The delay of a path: one value, or a parenthesised list of two or
-    /// three, each possibly `min:typ:max` (§13.4).
+    /// The delays of a path (A.7.4 `path_delay_value`): a list of values,
+    /// each possibly `min:typ:max`, with or without parentheses around the
+    /// list, `(1, 2)` or `1, 2`. A parenthesis at the start opens the list
+    /// unless it opens the first value alone, `(a + b) * 2` or `(1), 2`.
     fn path_delay_value(&mut self) {
         let mark = self.start(PATH_DELAY_VALUE);
-        if self.at_paren_expr() {
+        let listed = self.at_paren_expr() && !self.paren_opens_operand();
+        if listed {
             self.bump();
-            loop {
-                self.mintypmax();
-                if !self.eat(COMMA) {
-                    break;
-                }
-            }
-            self.expect(RPAREN);
-        } else {
+        }
+        loop {
             self.mintypmax();
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+        if listed {
+            self.expect(RPAREN);
         }
         self.complete(mark);
+    }
+
+    /// Whether the parenthesis at the current token opens an operand of a
+    /// longer value rather than the whole of it: what follows its closing
+    /// parenthesis carries the value or its list on, with a binary
+    /// operator, a `?`, a `:` or a `,`.
+    fn paren_opens_operand(&self) -> bool {
+        // The last token is the `EOF` sentinel; no scan may step past it.
+        let last = self.tokens.len() - 1;
+        let mut depth = 0usize;
+        let mut index = self.raw();
+        while index < last {
+            match self.tokens[index].kind {
+                LPAREN | LBRACKET | LBRACE => depth += 1,
+                RPAREN | RBRACKET | RBRACE => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                // An unclosed parenthesis is reported where the list ends.
+                SEMI | KW_endspecify | KW_endmodule => return false,
+                _ => {}
+            }
+            index += 1;
+        }
+        index = (index + 1).min(last);
+        while index < last && self.tokens[index].kind.is_trivia() {
+            index += 1;
+        }
+        let next = self.tokens[index].kind;
+        matches!(next, COMMA | COLON | QUESTION) || binary_precedence(next).is_some()
     }
 
     /// `$setup(...) ;` and the other system timing checks (§13.5).
     fn timing_check(&mut self) {
         let mark = self.start(TIMING_CHECK);
+        let name = String::from(self.text());
         // IEEE 1800 A.7.5.1 lists the event arguments first. Only they
         // take a timing condition; the limits can be conditional expressions.
-        let event_count = match self.text() {
+        let event_count = match name.as_str() {
             "$period" | "$width" => 1,
             "$setup" | "$hold" | "$setuphold" | "$recovery" | "$removal" | "$recrem" | "$skew"
             | "$timeskew" | "$fullskew" | "$nochange" => 2,
@@ -2699,8 +3010,18 @@ impl<'s> Parser<'s> {
                     self.expr();
                     self.complete(condition);
                 }
-            } else {
+            } else if let Some(refusal) = Self::timing_check_refuses_triple(&name, index) {
                 self.expr();
+                if self.at(COLON) {
+                    self.error(refusal);
+                    let rest = self.start(ERROR);
+                    while self.eat(COLON) {
+                        self.expr();
+                    }
+                    self.complete(rest);
+                }
+            } else {
+                self.mintypmax();
             }
             self.complete(arg);
             if !self.eat(COMMA) {
@@ -2711,6 +3032,50 @@ impl<'s> Parser<'s> {
         self.complete(list);
         self.expect(SEMI);
         self.complete(mark);
+    }
+
+    /// Why the argument of a timing check at `index`, one after its events,
+    /// takes no `min:typ:max` without parentheses; `None` for one that does.
+    /// A.7.5.2 gives a condition, an offset of `$nochange` and the
+    /// remain-active flag a `min:typ:max`, and a limit an expression alone,
+    /// where the references read the three values too. The threshold and the
+    /// event-based flag are a `constant_expression`, where three values take
+    /// parentheses, and the notifier and the delayed signals are names.
+    fn timing_check_refuses_triple(name: &str, index: usize) -> Option<String> {
+        let what = match (name, index) {
+            ("$setup" | "$hold" | "$recovery" | "$removal" | "$skew" | "$timeskew", 2)
+            | ("$setuphold" | "$recrem", 2 | 3 | 5 | 6)
+            | ("$fullskew", 2 | 3 | 6)
+            | ("$timeskew", 5)
+            | ("$nochange", 2 | 3)
+            | ("$period" | "$width", 1) => return None,
+            ("$width", 2) => "threshold",
+            ("$timeskew", 4) | ("$fullskew", 5) => "event-based flag",
+            ("$setup" | "$hold" | "$recovery" | "$removal" | "$skew" | "$timeskew", 3)
+            | ("$setuphold" | "$recrem" | "$fullskew" | "$nochange", 4)
+            | ("$period", 2)
+            | ("$width", 3) => {
+                return Some(format!(
+                    "the notifier of `{name}` is the name of a variable and takes no `min:typ:max`"
+                ))
+            }
+            ("$setuphold" | "$recrem", 7 | 8) => {
+                return Some(format!(
+                    "a delayed signal of `{name}` is the name of a signal and takes no \
+                     `min:typ:max`"
+                ))
+            }
+            _ => {
+                return Some(format!(
+                    "argument {} of `{name}` takes no `min:typ:max`",
+                    index + 1
+                ))
+            }
+        };
+        Some(format!(
+            "the {what} of `{name}` is one expression: a `min:typ:max` there takes parentheses, \
+             `(1:2:3)`"
+        ))
     }
 
     /// `edge [ descriptor {, descriptor} ]`, the edge control specifier
@@ -3170,6 +3535,13 @@ impl<'s> Parser<'s> {
         } else {
             None
         };
+        if self.at_end_of_description() {
+            // The statement is missing, and the attributes here belong to
+            // the description.
+            self.error(format!("expected a statement, found {}", self.found()));
+            self.complete(mark);
+            return;
+        }
         self.attributes();
         if self.enter_nest() {
             // A qualifier belongs at the start of the entire chain (§12.4.2).
@@ -3244,7 +3616,7 @@ impl<'s> Parser<'s> {
                 self.complete(mark);
             }
             HASH | AT => {
-                self.delay_or_event_control();
+                self.delay_or_event_control(DelayBefore::Other);
                 self.statement_or_null();
             }
             KW_wait => {
@@ -3268,7 +3640,7 @@ impl<'s> Parser<'s> {
                 // `->> event`: the nonblocking event trigger of IEEE 1800
                 // (§15.5.1), whose `>` the lexer reads on its own.
                 if self.is_sv() && self.eat(GT) {
-                    self.delay_or_event_control();
+                    self.delay_or_event_control(DelayBefore::Other);
                 }
                 self.hier_name();
                 self.expect(SEMI);
@@ -3405,7 +3777,14 @@ impl<'s> Parser<'s> {
         let label = self.block_header(prefix);
         self.block_items();
         self.block_statements(ends);
-        self.expect(self.kind());
+        // The list may have ended at the next description instead, or at the
+        // end of the file, and neither is the block's to read.
+        let end = if self.at_any(ends) {
+            self.kind()
+        } else {
+            KW_join
+        };
+        self.expect(end);
         if self.is_sv() {
             self.block_end_label(label);
         }
@@ -3453,25 +3832,29 @@ impl<'s> Parser<'s> {
     }
 
     /// The declarations at the start of a block (§9.8.1), in IEEE 1800
-    /// every block item declaration (§A.6.4).
+    /// every block item declaration (§A.6.4). An attribute instance
+    /// belongs to the declaration it precedes (A.2.8), which keeps it; one
+    /// before the first statement stays with the statement (A.6.4).
     fn block_items(&mut self) {
         if self.is_sv() {
             self.sv_block_items();
             return;
         }
-        while self.at_any(&[
-            KW_reg,
-            KW_integer,
-            KW_real,
-            KW_time,
-            KW_realtime,
-            KW_event,
-            KW_parameter,
-            KW_localparam,
-        ]) {
+        while matches!(
+            self.kind_after_attributes(),
+            KW_reg
+                | KW_integer
+                | KW_real
+                | KW_time
+                | KW_realtime
+                | KW_event
+                | KW_parameter
+                | KW_localparam
+        ) {
             let before = self.raw();
             self.reset_suppress();
             let item = self.start(BLOCK_ITEM);
+            self.attributes();
             if self.at(KW_event) {
                 self.simple_decl(EVENT_DECL);
             } else if self.at_any(&[KW_parameter, KW_localparam]) {
@@ -3486,8 +3869,11 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// Statements until one of the `ends` keywords, or `join`, `join_any`
-    /// and `join_none` (§9.8.2).
+    /// The statements of a list, up to one of the tokens of `ends`, which
+    /// the caller reads: the body of a block, a function, a task, a
+    /// `randsequence` production or a clocking statement. No statement
+    /// starts with a keyword that opens a description, so a list that
+    /// lacks its closer ends at the next one, not at the end of the file.
     fn block_statements(&mut self, ends: &[SyntaxKind]) {
         while !ends.contains(&self.kind()) && !self.at(EOF) && !self.at_end_of_description() {
             let before = self.raw();
@@ -3496,7 +3882,12 @@ impl<'s> Parser<'s> {
             self.recover_stmts();
             if self.raw() == before {
                 let error = self.start(ERROR);
+                let closer = self.kind().takes_end_label();
                 self.bump();
+                if closer && self.is_sv() {
+                    // The closer of a body around the list keeps its name.
+                    self.end_label();
+                }
                 self.complete(error);
             }
         }
@@ -3589,10 +3980,11 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// What follows a case arm's colon: a statement, or a generate item.
+    /// What follows a case arm's colon: a statement, or the branch of a
+    /// generate case.
     fn case_body(&mut self, generate: Option<GenerateContext>) {
         if let Some(context) = generate {
-            self.generate_item(context);
+            self.generate_branch(context);
         } else {
             self.statement_or_null();
         }
@@ -3747,7 +4139,7 @@ impl<'s> Parser<'s> {
                 self.retype(mark, BLOCKING_ASSIGN);
                 self.wrap_lvalue(start);
                 self.bump();
-                self.delay_or_event_control();
+                self.delay_or_event_control(DelayBefore::Value);
                 self.expr();
                 self.expect(SEMI);
             }
@@ -3765,7 +4157,7 @@ impl<'s> Parser<'s> {
                 if self.is_sv() && self.at(HASH) && self.nth(1) == HASH {
                     self.statement_cycle_delay();
                 } else {
-                    self.delay_or_event_control();
+                    self.delay_or_event_control(DelayBefore::Value);
                 }
                 self.expr();
                 self.expect(SEMI);
@@ -3857,7 +4249,7 @@ impl<'s> Parser<'s> {
         if self.is_sv() && self.at_any(&[ARROW, EQUIV]) {
             self.open_before(start, BINARY_EXPR);
             self.bump();
-            self.attributes();
+            self.operand_attributes();
             if context == ExprContext::PredicateTerm {
                 self.boolean_expr_in(context);
             } else {
@@ -3876,8 +4268,7 @@ impl<'s> Parser<'s> {
     }
 
     /// A binary chain, then a conditional (§A.8.1, §5.1.13): an expression
-    /// without the implication operators. A delay value is read with it, so
-    /// that `#5 -> ev;` stays a delay and an event trigger.
+    /// without the implication operators.
     fn cond_expr(&mut self, context: ExprContext) {
         if !self.enter() {
             self.error("expression nested too deeply");
@@ -3907,7 +4298,7 @@ impl<'s> Parser<'s> {
         if context != ExprContext::PredicateTerm && self.at(QUESTION) {
             self.retype(mark, CONDITIONAL_EXPR);
             self.bump();
-            self.attributes();
+            self.operand_attributes();
             self.expr();
             self.expect(COLON);
             // Right-associative (§5.1.13): the false branch is itself an
@@ -3953,7 +4344,7 @@ impl<'s> Parser<'s> {
             } else {
                 self.events.insert(lhs_start, Event::Start(BINARY_EXPR));
                 self.bump();
-                self.attributes();
+                self.operand_attributes();
                 self.expr_bp(bp + 1);
                 self.events.push(Event::Finish);
             }
@@ -4015,7 +4406,7 @@ impl<'s> Parser<'s> {
             let mark = self.start(UNARY_EXPR);
             let increment = self.at_any(&[PLUS2, DASH2]).then(|| self.range());
             self.bump();
-            self.attributes();
+            self.operand_attributes();
             let operand = self.events.len();
             self.operand();
             if let Some(operator) = increment {
@@ -4071,7 +4462,7 @@ impl<'s> Parser<'s> {
             LBRACE => self.concat(ConcatContext::Primary),
             // `expression` takes an attribute instance only after an
             // operator (A.8.3).
-            LPAREN if self.at_attribute() => {
+            LPAREN if self.at_attribute() && !self.at_end_of_description() => {
                 self.error(
                     "an attribute instance may stand before an operand only after a unary \
                      operator, a binary operator or the `?` of a conditional",
@@ -4425,7 +4816,7 @@ impl<'s> Parser<'s> {
         let mut first = true;
         while !self.at_any(&[RPAREN, EOF]) {
             let arg = self.start(ARG);
-            self.attributes();
+            self.operand_attributes();
             let system_operand = system && first;
             first = false;
             if empty && self.at(COMMA) {

@@ -623,6 +623,8 @@ pub enum SyntaxKind {
     EDGE_DESCRIPTOR,
     /// One end of a path: a name with an optional select.
     PATH_TERMINAL,
+    /// The separator and data source inside the destination parentheses (A.7.4).
+    PATH_DATA_SOURCE,
     /// `[min:typ:max]` of a path delay.
     PATH_DELAY_VALUE,
     /// A state-dependent path's `if (expr)` condition.
@@ -1340,6 +1342,24 @@ impl SyntaxKind {
                 | Self::KW_endgroup
                 | Self::KW_endchecker
         )
+    }
+
+    /// Whether IEEE 1800 lets `: name` follow a keyword that closes a
+    /// construct, as in `endclass : c` (§9.3.4, §A.1.2, §A.1.5, §A.2.6,
+    /// §A.2.7, §A.2.10, §A.2.11, §A.5.1, §A.6.11).
+    pub fn takes_end_label(self) -> bool {
+        self.is_block_end()
+            || self.is_verification_end()
+            || matches!(
+                self,
+                Self::KW_endmodule
+                    | Self::KW_endinterface
+                    | Self::KW_endpackage
+                    | Self::KW_endprimitive
+                    | Self::KW_endconfig
+                    | Self::KW_endfunction
+                    | Self::KW_endtask
+            )
     }
 
     /// Whether a keyword names a gate type (§7.1) or a switch type (§7.1.5).

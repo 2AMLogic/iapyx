@@ -31,7 +31,7 @@ things from here:
 | Literals | `literal`, `time` | Number and string literals read from their tokens; time units and the scale of time of a scope. |
 | The walk | `evaluator`, `expr`, `operators`, `constructs` | One recursive walk over an expression that gives its type and, when it is constant, its value; the constructs that are not operators (calls, casts, `inside`, streaming, assignment patterns). |
 | Declarations | `declaration` | The type a declaration writes, and the bindings its names make: parameters, specparams, typedefs, variables, a function's return type, and the names of an enum written as the type of any of them. |
-| Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value, `size` of a dynamic array or of a queue, the methods that write one, and `num`, `exists` and `delete` of an associative array. |
+| Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value, `size` of a dynamic array or of a queue, the methods that write one, and the methods of an associative array: `num` and `size`, `exists`, `delete` and the four that find a key. |
 | Names | `scope` | The [`Resolver`](../iapyx/src/typing/scope.rs) boundary and a flat table that answers it. |
 | Diagnostics | `diagnostics` | The errors of the language and the constructs not read yet, each with the range of its text. |
 
@@ -204,10 +204,13 @@ The evaluator also accepts the bare `string` key used in the §10.9.2 example.
 
 A type reference, `type(expression)` in a declaration or a cast, takes the
 self-determined type of its operand without reading a value (§6.23). Two
-type references are compared by `==` and `!=` with the matching above: one
-`bit`, `1` when the two types match and `0` otherwise. A type reference is
-an operand of those two operators alone, and there the other operand is one
-too; anywhere else in an expression it is an error.
+type references are compared by `==` and `!=`, or by `===` and `!==`, with
+the matching above: one `bit`, for `==` and `===` `1` when the two types
+match and `0` otherwise. A generate `case` and the `case` of a constant
+function whose selector and items are all type references take the first
+item whose type matches. A type reference is an operand of those four
+operators and an expression of such a `case` alone, beside other type
+references; anywhere else in an expression it is an error.
 
 Each selected value is evaluated in its destination type. Members of a
 matching type share the result, and an unused entry is skipped. A default
@@ -278,10 +281,16 @@ read in the index type first, as the argument of `exists` is.
 the array holds when the loop starts, in that order. The same loop runs in
 a dimension after the first the loop variables name: `Frame::foreach_selected`
 gives the element the loop variables before it select when that loop
-starts, and the keys are read from it then, in that order. For the wildcard
-index type the keys have no one type to order them by, and the four
-methods and the loop, in the first dimension or in a later one, are
-reported as unsupported where they are written.
+starts, and the keys are read from it then, in that order. An argument of
+an integral type smaller than the index type takes the key truncated to
+fit it, and the call gives -1 in place of 1 (§7.9.8): `narrower_than_index`
+compares the two widths. An array with the wildcard index type shall not be
+used in a `foreach` or with a method that gives an index (§7.8.1), its keys
+having no one type: `Evaluator::method_call` reports the four methods at
+the method name, before their arguments are read, and
+`Frame::foreach_header` the loop at the loop variable of the dimension, in
+the first dimension or in a later one, each an error of the language.
+`size` of an associative array gives what `num` gives (§7.9.1).
 
 The methods that write a dynamic array or a queue are read in a constant
 function alone, where there is a variable to write (§7.10.2; the `delete`
@@ -371,7 +380,11 @@ member of a struct constant is the value stored for it. An index outside the ran
 gives the default value of the element type (§11.5.1, Table 6-7), the same
 value a local of that type starts with in a constant function. An
 aggregate is bounded as a vector is: its values together may hold at most
-2^20 bits. A keyed pattern counts the string bytes in each element before
+2^20 bits. An assignment pattern for a fixed unpacked numeric parameter
+array uses the elaborator's bound of 100,000 elements across all unpacked
+dimensions. Each numeric element may hold up to 2^20 bits. For example,
+a table of 65,536 32-bit words can be initialized by a pattern, including
+in a named instance override. A keyed pattern counts the string bytes in each element before
 copying a default into the array, and in each member before copying a
 default into the struct. An element or member assignment in a constant
 function checks the size of the resulting array or struct, including
@@ -402,12 +415,73 @@ The names of an enum are constants of the enum's type in the scope where
 the enum is declared (IEEE 1800-2017 §6.19), as a typedef's are.
 `declares_enum` in [`declaration.rs`](../iapyx/src/typing/declaration.rs)
 finds an enum written as the type of a declaration, a typedef, a variable,
-a net, a parameter or a function's return type, and `bind_enum_names` binds
+a net, a port of a module's header, a parameter or a function's return type,
+and `bind_enum_names` binds
 its names there before the declaration's own initializer is read; each
 declaration is a type of its own, and the declared name has the type of its
 names. In a constant function a local, a `const` local and a local parameter
 bind them after the declaration and in the block that holds them. An enum
 among the members of a struct binds nothing.
+
+The ports a module's ANSI header declares are the scope's too (IEEE
+1364-2005 §12.3.3; IEEE 1800-2017 §23.2.2.2, §23.2.2.3). `MapScope::add_ports`
+in [`declaration.rs`](../iapyx/src/typing/declaration.rs) declares each by
+its name with the type it writes before its names and the dimensions after
+them. A port is a variable when its kind is explicitly `var`, its direction
+is `ref`, or it is an output with an explicit data type and no net kind.
+`input reg a` uses the default input net kind because `reg` names a data
+type. `input var logic a` declares a variable. `output logic q` and
+`output event ev` declare variables, and `output [7:0] q` declares a net.
+In `output logic [7:0] a, wire b, c`, the written `wire` starts a scalar
+net declaration and `c` inherits it. A visible typedef can supply the data
+type when direction is inherited, as in `output logic a, word_t b`.
+Input defaults must be constant expressions and assignment-compatible
+with the port type (IEEE 1800-2017 §23.2.2.4). Verilog-2005 output
+variable initializers require constant expressions (IEEE 1364-2005 A.2.1.2). SystemVerilog
+output variable initializers can read signals. An `inout` or `ref`
+port cannot have a default. A first net port with no direction defaults to
+`inout`. Header ranges and input defaults can call constant functions
+declared in the module body. Each callee reads the module constants visible
+at its declaration. A port that shares a name with a later function
+keeps its binding, and the function declaration receives the diagnostic.
+The type of a port then answers `$bits` and the array query functions where
+a constant expression is read; its value is not a constant's to read. A
+`.name` port binds nothing. An interface port is reported as unsupported,
+and it and its bare continuations are bound to the error type.
+
+The parameters of the header's `#( ... )` list are read before its ports
+(IEEE 1364-2005 §12.2.1, §3.11; IEEE 1800-2017 §A.1.3.1, §6.20.2,
+§6.20.3), by `read_parameters`, which the same `MapScope::add_ports` calls
+first. Each is bound as the body binds a parameter declaration, through
+`add_parameters` and `bind_parameters`: by its name, with the type it
+writes and its default value, a type parameter as a type. An element of the
+list that writes `parameter` or `localparam` or a full data type starts a
+new type declaration; a name alone inherits the preceding type. The
+keyword remains in effect until the next explicit `parameter` or
+`localparam`, even across a change of data type. A signing or packed
+dimension without a base type requires an explicit parameter keyword. Thus
+`#(parameter int W = 8, N = W + 1)` makes `N` an `int` too. A default reads
+the parameters before it, and can call a constant function of the body as a
+port's range can. The ports and the items of the body then read every
+parameter. An inline enum used as a type parameter's default binds its names
+in the module's scope (§6.19). Header defaults use the module's time unit and
+precision (§3.14.2, §5.8), including on retries. An overridable parameter
+with no default has the type it writes and no value. Unpacked dimensions
+give an otherwise untyped parameter an implicit logic element type even
+without a default. A value parameter with no written type, unpacked
+dimensions or default is reported as unsupported at its name, since an
+instance gives it both type and value. A localparam with no default reports
+an error at its name (§6.20.1). A value parameter requires a constant
+expression as its default, and a type parameter requires a data type
+(§6.20.2, §6.20.3). A type parameter takes no unpacked dimensions after
+its name (§A.2.4): one is reported where it is written, in a header, in a
+body and in a constant function, and the name is bound to the error type.
+Read as Verilog-2005, the first element of the list requires `parameter`
+(IEEE 1364-2005 §12.2.1): a list that starts with a name is reported at
+that name, and its names are still bound. The port declarations of a module
+with a non-ANSI header, which a net or a variable declaration of the body
+completes, are still not read by a flat scope: name resolution's scope tree
+reads those.
 
 A name is declared once in a scope. `MapScope::add_item` reports a second
 declaration of a name at the second declaration and keeps the first
@@ -458,11 +532,25 @@ its size names, each the default value of its type, the elements of the
 array the value in parentheses names, which shall be one array the
 target takes (IEEE 1800-2017 §7.5.1); the size is a constant, known, nonnegative integer. `$` selects
 the last element of a queue, on either side of an assignment (§7.10.1).
-A `case` whose selector, or one of the expressions of an arm, is of the
-string type compares the selector with each of them in order by `==`, by
-their characters as `strings_equal` reads them, and runs the first arm
-that matches (IEEE 1800-2017 §12.5, §6.16); `casez` and `casex` read as
-`case`, a string having no don't-care bit.
+A `case`, a `casez` and a `casex` compare the selector with the expressions
+of the arms in order and run the first arm that matches (IEEE 1800-2017
+§12.5). `CaseComparison`, in `iapyx/src/typing/case.rs`, holds the rule, for
+a constant function and for the generate construct alike (§27.5). It is made
+from the types of all the expressions, gives the context each is read in and
+decides whether two values match:
+
+- integral expressions are read at the width of the longest, and as unsigned
+  when one is unsigned;
+- with a real among them all compare as reals, each integral expression read
+  on its own;
+- with a string among them each is read on its own. A string and an integral
+  value compare by their characters (§6.16), and two integral values by
+  their bits as unsigned values. An `x` or a `z` bit equals no bit of a
+  string, and `casez` and `casex` pass over the bits that are do-not-cares
+  to them (§12.5.1).
+
+A real beside a string and an unpacked array compare with nothing, and are
+reported before any arm is chosen.
 A statement that calls a method of a string that writes it, `s.putc(i, c);`
 or `void'(s.itoa(n));` (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15),
 gives the string it names, a variable of the function, an argument it
@@ -488,17 +576,16 @@ patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a keyed pattern for a dynamic array or a queue, a data
 type as the key of a pattern for an associative array, a `default` that
-reaches into the elements of one), `first`,
-`last`, `next` and `prev` of an associative array with the wildcard index
-type, `new` as an operand of an expression or as an argument of a call, a
+reaches into the elements of one), `new` as an operand of an expression or
+as an argument of a call, a
 slice of a queue on the left-hand side of an assignment with out-of-range
 or reversed bounds or a mismatched source length, a slice written by a
 compound assignment or increment, a select after the slice on the
 left-hand side or a slice on which a writing method is called, a
-`foreach` over an associative array with the wildcard index type, in the
-first dimension the loop variables name or in a later one, or over a
-dynamic array, a queue or an associative array in a dimension that follows
-an empty loop variable,
+`foreach` over a dynamic array, a queue or an associative array in a
+dimension that follows an empty loop variable, a method that writes a
+dynamic array, a queue or an associative array called without its
+parentheses, as `a.delete;`,
 a `case ... matches` statement in a constant function, a statement of a
 constant function that is a cast to `void` of anything but a call or a call
 of a system function, classes, interfaces, tagged unions, randomize, and

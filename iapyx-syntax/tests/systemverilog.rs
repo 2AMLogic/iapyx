@@ -450,6 +450,14 @@ fn the_tokens_ieee_1800_adds() {
         ]
     );
     assert_eq!(kinds("1ns", Language::Verilog2005), vec![INT_NUMBER, IDENT]);
+    // The number of a time literal is an integer or a fixed-point number
+    // (§5.8, A.8.4). One with an exponent takes no unit: the letters after
+    // it are a name.
+    for source in ["1e3ns", "1.5e3ns", "1e-3us", "1E2ps", "1e+3fs", "1e999s"] {
+        assert_eq!(sv_kinds(source), vec![REAL_NUMBER, IDENT], "{source}");
+    }
+    assert_eq!(sv_kinds("1_000ns"), vec![INT_NUMBER, TIME_UNIT]);
+    assert_eq!(sv_kinds("1_0.2_5ns"), vec![REAL_NUMBER, TIME_UNIT]);
     // The maximal munch of `++` and `--` is the language's (§A.8.3).
     assert_eq!(
         sv_kinds("a+++b a---b"),
@@ -467,6 +475,51 @@ fn the_tokens_ieee_1800_adds() {
         kinds("a &&& b a && &b", Language::Verilog2005),
         vec![IDENT, AND3, IDENT, IDENT, AND2, AMP, IDENT]
     );
+}
+
+/// `time_literal` admits an `unsigned_number` or a `fixed_point_number`
+/// before its unit (IEEE 1800-2017 §5.8, A.8.4), so `1e3ns` is the number
+/// `1e3` and the name `ns`: a syntax error where one number is read, and a
+/// delay before an assignment to `ns` where a statement follows.
+#[test]
+fn a_number_with_an_exponent_takes_no_time_unit() {
+    // Each with the token its first diagnostic stands at: the unit, or the
+    // token after it where a name may follow the number.
+    for (item, at) in [
+        ("initial x = 1e3ns;", "ns"),
+        ("initial x = 1e999s;", "s"),
+        ("initial x = 1.5e3ns;", "ns"),
+        ("initial x = 1e-3us;", "us"),
+        ("localparam real P = 1E2ps;", "ps"),
+        ("initial #1e3ns x = 1.0;", "x"),
+        ("assign #1e3ns a = b;", "a"),
+        // The other way round: a unit after an integer is its unit, so no
+        // name is left to assign to.
+        ("initial #1ns = 1;", "="),
+    ] {
+        let source = format!("module top; real x; wire a, b; logic ns; {item} endmodule");
+        let parsed = parse_systemverilog(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        let Some(first) = parsed.diagnostics().first() else {
+            panic!("`{item}` is read without a diagnostic");
+        };
+        let literal = source.find(item).unwrap() + item.find('1').unwrap();
+        let expected = literal + source[literal..].find(at).unwrap();
+        assert_eq!(
+            first.range.as_usize(),
+            (expected, expected + at.len()),
+            "`{item}`\n{}",
+            parsed.render("top.sv")
+        );
+    }
+
+    let parsed = ok("module top; logic ns; initial #1e3ns = 1; endmodule");
+    let delay = node(&parsed, DELAY_CONTROL);
+    assert_eq!(delay.text(), "#1e3");
+    assert!(!ast::Number::cast(node(&parsed, NUMBER))
+        .unwrap()
+        .is_time_literal());
+    assert_eq!(node(&parsed, BLOCKING_ASSIGN).text(), "ns = 1;");
 }
 
 #[test]
@@ -1001,6 +1054,29 @@ fn typedef_declarations_distinguish_forward_declarations_from_definitions() {
         let parsed = ok(&format!("module m; {declaration} endmodule"));
         let typedef = ast::TypedefDecl::cast(node(&parsed, TYPEDEF_DECL)).unwrap();
         assert_eq!(typedef.is_forward(), is_forward, "{declaration}");
+    }
+}
+
+#[test]
+fn a_typedef_declaration_names_the_basic_data_type_it_writes() {
+    for (declaration, basic) in [
+        ("typedef s;", None),
+        ("typedef class c;", Some("class")),
+        ("typedef interface class ic;", Some("interface class")),
+        ("typedef struct s2;", Some("struct")),
+        ("typedef enum e3;", Some("enum")),
+        ("typedef union u4;", Some("union")),
+        ("typedef struct { int member; } s2;", Some("struct")),
+        ("typedef enum { Value } e3;", Some("enum")),
+        ("typedef union { int member; } u4;", Some("union")),
+        ("typedef existing_t alias_t;", None),
+        ("typedef int x;", None),
+        ("typedef logic [3:0] x;", None),
+        ("typedef int x [3];", None),
+    ] {
+        let parsed = ok(&format!("module m; {declaration} endmodule"));
+        let typedef = ast::TypedefDecl::cast(node(&parsed, TYPEDEF_DECL)).unwrap();
+        assert_eq!(typedef.basic_data_type(), basic, "{declaration}");
     }
 }
 
@@ -2560,8 +2636,16 @@ fn functions_and_tasks_with_the_new_port_forms() {
     assert_eq!(functions[1].ports().count(), 0);
     let task = ast::TaskDecl::cast(node(&parsed, TASK_DECL)).unwrap();
     assert!(!task.is_automatic());
-    assert_eq!(task.ports().count(), 2);
-    assert_eq!(task.ports().nth(1).unwrap().direction(), Some("input"));
+    // The body declares `y` beside the list of the header, which is an item
+    // of the body and no port of the task (A.2.7).
+    let ports: Vec<_> = task.ports().collect();
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0].name(), Some("N"));
+    let items: Vec<_> = task.items().collect();
+    assert_eq!(items.len(), 1);
+    let declared = ast::TfPort::cast(items[0].child_node(TF_PORT).unwrap()).unwrap();
+    assert_eq!(declared.name(), Some("y"));
+    assert_eq!(declared.direction(), Some("input"));
 }
 
 #[test]
@@ -3052,7 +3136,7 @@ fn a_list_element_that_reads_nothing_is_reported_once_with_or_without_white_spac
             "package p;\n  interface x;\nendpackage\n",
             "package p;interface x;\nendpackage\n",
             "interface",
-            "expected a module item, found `interface`",
+            "expected `endpackage`, found `interface`",
         ),
         (
             "module m;\n  function f;\n    x = 1;\n    endtask\n  endfunction\nendmodule\n",
@@ -5319,6 +5403,27 @@ fn a_keyword_literal_is_a_present_tagged_payload() {
 }
 
 #[test]
+fn edge_is_an_edge_identifier_of_a_path_in_systemverilog() {
+    // IEEE 1800 A.7.4: `edge_identifier ::= posedge | negedge | edge`.
+    // Read as Verilog-2005 the text keeps the two edges that parser read
+    // before, and `edge` there is a syntax error.
+    let source =
+        "module m (input clk, d, output reg q); specify (edge clk => (q : d)) = (1, 2); endspecify endmodule";
+    let parsed = ok(source);
+    let path = ast::PathDesc::cast(node(&parsed, PATH_DESC)).unwrap();
+    assert_eq!(path.edge(), Some("edge"));
+    assert_eq!(path.edge_node().unwrap().text(), "edge");
+    assert_eq!(
+        path.inputs()
+            .map(|terminal| terminal.name().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        ["clk"]
+    );
+    assert_eq!(path.data_source().unwrap().text(), "d");
+    assert!(!parse(source).is_ok());
+}
+
+#[test]
 fn a_timing_check_event_takes_a_condition_after_triple_ampersand() {
     // `$setup(d, posedge clk &&& en, 1)` (IEEE 1364 §A.7.5.2) reads in both
     // languages; Icarus Verilog 13.0 accepts it in `-g2005` and `-g2012`.
@@ -7111,6 +7216,121 @@ fn attributes_follow_the_operators_of_ieee_1800_and_stand_before_the_arguments_o
     }
 }
 
+/// An attribute instance before a declaration at the start of a task, a
+/// function or a named block belongs to that declaration in IEEE 1800 as
+/// well: `tf_port_declaration` takes one (§A.2.6, §A.2.7) and so does each
+/// `block_item_declaration` (§A.2.8). Icarus Verilog 13.0 (`-g2012`)
+/// reports a syntax error at each instance below and Verilator 5.054
+/// reads each, so the grammar decides. The instance is kept inside the
+/// `BLOCK_ITEM` of its declaration, and one before the first statement of
+/// a body stays with the statement (§A.6.4).
+#[test]
+fn an_attribute_instance_before_a_declaration_of_a_body_belongs_to_the_declaration() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  function automatic int f((* keep *) input int a);\n",
+        "    (* keep *) int x;\n",
+        "    (* keep *) (* full_case *) const logic [7:0] c = 1;\n",
+        "    (* keep *) type (x) t;\n",
+        "    (* keep *) (* note *) typedef int byte_t;\n",
+        "    (* keep *) byte_t b;\n",
+        "    (* keep *) import p::*;\n",
+        "    (* keep *) let big = a > 2;\n",
+        "    (* note *) x = a;\n",
+        "    return x;\n",
+        "  endfunction\n",
+        "  task t;\n",
+        "    (* keep *) input int a;\n",
+        "    (* keep *) output int y;\n",
+        "    (* keep *) ref int r;\n",
+        "    (* keep *) static int s;\n",
+        "    begin : b\n",
+        "      (* keep *) parameter P = 1;\n",
+        "      (* keep *) localparam L = 2;\n",
+        "      (* keep *) event e;\n",
+        "      (* keep *) var logic v;\n",
+        "      (* keep *) enum { A, B } choice;\n",
+        "      lbl: (* note *) v = a;\n",
+        "    end\n",
+        "  endtask\n",
+        "endmodule\n",
+    ));
+    // For each item at the start of a body, the nodes it is made of: the
+    // attribute instances, then its declaration.
+    let opening = |items: Vec<SyntaxNode>| -> Vec<Vec<String>> {
+        items
+            .iter()
+            .map(|item| {
+                item.children()
+                    .map(|child| child.text().to_owned())
+                    .collect()
+            })
+            .collect()
+    };
+    // The attribute of a header port stays inside the `TF_PORT`.
+    let function = ast::FunctionDecl::cast(node(&parsed, FUNCTION_DECL)).unwrap();
+    let port = function.ports().next().unwrap();
+    assert_eq!(port.text(), "(* keep *) input int a");
+    assert_eq!(
+        port.syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* keep *)"
+    );
+    assert_eq!(
+        opening(function.items().collect()),
+        [
+            vec!["(* keep *)", "int x;"],
+            vec!["(* keep *)", "(* full_case *)", "const logic [7:0] c = 1;"],
+            vec!["(* keep *)", "type (x) t;"],
+            vec!["(* keep *)", "(* note *)", "typedef int byte_t;"],
+            vec!["(* keep *)", "byte_t b;"],
+            vec!["(* keep *)", "import p::*;"],
+            vec!["(* keep *)", "let big = a > 2;"],
+        ]
+    );
+    let statements: Vec<Stmt> = function.statements().collect();
+    let texts: Vec<&str> = statements.iter().map(|stmt| stmt.text()).collect();
+    assert_eq!(texts, ["(* note *) x = a;", "return x;"]);
+    assert_eq!(
+        statements[0].syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* note *)"
+    );
+    assert!(statements[1].syntax().child_node(ATTRIBUTE).is_none());
+
+    let task = ast::TaskDecl::cast(node(&parsed, TASK_DECL)).unwrap();
+    assert_eq!(
+        opening(task.items().collect()),
+        [
+            vec!["(* keep *)", "input int a"],
+            vec!["(* keep *)", "output int y"],
+            vec!["(* keep *)", "ref int r"],
+            vec!["(* keep *)", "static int s;"],
+        ]
+    );
+    let statements: Vec<Stmt> = task.statements().collect();
+    assert_eq!(statements.len(), 1);
+    let StmtKind::Seq(block) = statements[0].kind() else {
+        panic!("the body is a named block, {}", statements[0].text())
+    };
+    assert_eq!(block.name(), Some("b"));
+    assert_eq!(
+        opening(block.items().collect()),
+        [
+            vec!["(* keep *)", "parameter P = 1;"],
+            vec!["(* keep *)", "localparam L = 2;"],
+            vec!["(* keep *)", "event e;"],
+            vec!["(* keep *)", "var logic v;"],
+            vec!["(* keep *)", "enum { A, B } choice;"],
+        ]
+    );
+    let statements: Vec<Stmt> = block.statements().collect();
+    assert_eq!(statements.len(), 1);
+    assert_eq!(statements[0].text(), "lbl: (* note *) v = a;");
+    assert_eq!(
+        statements[0].syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* note *)"
+    );
+}
+
 #[test]
 fn qualified_constraints_keep_their_qualifiers() {
     let parsed = ok(concat!(
@@ -7385,6 +7605,70 @@ fn foreach_loop_variable_slots_keep_the_position_of_an_empty_one() {
         slots("module m; initial foreach (inst[0].a[i]) inst[0].a[i] = 0; endmodule"),
         named(&[Some("i")])
     );
+}
+
+#[test]
+fn extern_design_headers_end_at_their_semicolon() {
+    for (keyword, kind) in [
+        ("module", MODULE_DECL),
+        ("macromodule", MODULE_DECL),
+        ("interface", INTERFACE_DECL),
+        ("program", PROGRAM_DECL),
+    ] {
+        for (prefix, header) in [
+            ("extern", "m;"),
+            (
+                "(* keep *) extern",
+                "automatic m #(parameter N = 4)(input logic [N-1:0] a);",
+            ),
+            ("extern (* keep *)", "static m(a, b);"),
+        ] {
+            let declaration = format!("{prefix} {keyword} {header}");
+            let source = format!("{declaration}\nmodule good; wire body; endmodule");
+            let parsed = ok(&source);
+            let file = ast::SourceFile::from_syntax(parsed.syntax());
+            let descriptions: Vec<_> = file.descriptions().collect();
+            assert_eq!(descriptions.len(), 2);
+            assert_eq!(descriptions[0].syntax().kind(), kind);
+            assert_eq!(descriptions[0].name(), Some("m"));
+            assert_eq!(descriptions[0].syntax().text(), declaration);
+            assert_eq!(
+                descriptions[1].syntax().text(),
+                "module good; wire body; endmodule"
+            );
+        }
+    }
+    assert!(parse("module m; reg extern; endmodule").is_ok());
+}
+
+#[test]
+fn extern_design_headers_in_module_and_interface_bodies() {
+    for (outer, end, headers) in [
+        (
+            "module",
+            "endmodule",
+            &["module", "macromodule", "interface", "program"][..],
+        ),
+        ("interface", "endinterface", &["interface", "program"][..]),
+    ] {
+        for keyword in headers {
+            let header = format!("extern {keyword} inner(input a);");
+            let source = format!("{outer} outer; wire a; (* keep *) {header} wire b; {end}");
+            let parsed = ok(&source);
+            let body = parsed.syntax().children().next().unwrap();
+            let items: Vec<_> = body.child_nodes(MODULE_ITEM).map(Item::from_node).collect();
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[1].syntax().text(), header);
+            assert_eq!(items[2].kind(), NET_DECL);
+        }
+    }
+    for item in [
+        "generate extern program p; endgenerate",
+        "if (1) begin : g extern program p; end",
+    ] {
+        let source = format!("module m; {item} endmodule");
+        assert!(!parse_systemverilog(&source).is_ok(), "{source}");
+    }
 }
 
 #[test]
@@ -9330,4 +9614,132 @@ fn a_case_generate_construct_takes_case_not_casez_or_casex() {
     ] {
         ok(source);
     }
+}
+
+/// The delays of a tree, of nets, assignments, gates, statements and
+/// clocking skews.
+fn delays(parsed: &iapyx_syntax::Parse) -> Vec<String> {
+    parsed
+        .syntax()
+        .descendants()
+        .filter(|node| matches!(node.kind(), DELAY | DELAY_CONTROL))
+        .map(|node| node.text().to_string())
+        .collect()
+}
+
+/// IEEE 1800-2017 A.2.2.3 adds the time literal and the package scope to
+/// `delay_value`. The operand after it is the value, the terminals of the
+/// gate or the statement, as in Verilog-2005.
+#[test]
+fn a_bare_delay_of_ieee_1800_ends_before_the_operand_that_follows_it() {
+    for (delay, value) in [
+        ("#1ns", "-x"),
+        ("#1.5ns", "&x"),
+        ("#1", "'b0"),
+        ("#D", "'1"),
+        ("#D", "'{1, 2}"),
+        ("#D", "(x & y)"),
+        ("#D", "x -> y"),
+        ("#pk::P", "(x & y)"),
+        ("#pk::P", "-x"),
+        ("#$unit::U", "-x"),
+        ("#(pk::P)", "-x"),
+    ] {
+        let source = format!("module m; initial q <= {delay} {value}; endmodule");
+        let parsed = ok(&source);
+        assert_eq!(delays(&parsed), [delay], "{source}");
+        let assign = ast::NonblockingAssign::cast(node(&parsed, NONBLOCKING_ASSIGN)).unwrap();
+        assert_eq!(assign.value().unwrap().text(), value, "{source}");
+    }
+    for (item, delay, kind, rest) in [
+        ("initial #D ++i;", "#D", INC_DEC_STMT, "++i;"),
+        ("initial #1 --i;", "#1", INC_DEC_STMT, "--i;"),
+        ("initial #1ns -> e;", "#1ns", EVENT_TRIGGER, "-> e;"),
+        ("initial #pk::P q = 1;", "#pk::P", BLOCKING_ASSIGN, "q = 1;"),
+        (
+            "initial #$unit::U q = 1;",
+            "#$unit::U",
+            BLOCKING_ASSIGN,
+            "q = 1;",
+        ),
+        ("initial ->> #D e;", "#D", EVENT_TRIGGER, "->> #D e;"),
+        ("and #pk::P (o, x, y);", "#pk::P", INSTANCE, "(o, x, y)"),
+        ("wire #pk::P w = -x;", "#pk::P", DECL_ITEM, "w = -x"),
+    ] {
+        let source = format!("module m; {item} endmodule");
+        let parsed = ok(&source);
+        assert_eq!(delays(&parsed), [delay], "{source}");
+        assert_eq!(node(&parsed, kind).text(), rest, "{source}");
+    }
+    let parsed = ok(concat!(
+        "module m(input clk);\n",
+        "  clocking ck @(posedge clk);\n",
+        "    default input #1step output #D;\n",
+        "    input posedge #1ns a;\n",
+        "    output #pk::P b;\n",
+        "    input #(D + 1) c;\n",
+        "  endclocking\n",
+        "endmodule\n",
+    ));
+    assert_eq!(delays(&parsed), ["#1", "#D", "#1ns", "#pk::P", "#(D + 1)"]);
+    assert_eq!(node(&parsed, CLOCKING_SKEW).text(), "#1step");
+}
+
+/// What `delay_value` does not hold needs parentheses in IEEE 1800 too: an
+/// unsized number, a hierarchical name, a name in a class of a package. Each
+/// is reported once, and what follows is read.
+#[test]
+fn a_delay_of_ieee_1800_that_is_an_expression_requires_parentheses() {
+    // The delay, and where in it the diagnostic stands.
+    for (delay, token) in [
+        ("#'1", "'1"),
+        ("#'d5", "'d"),
+        ("#8'd5", "'d"),
+        ("#D + 1", "+"),
+        ("#1ns + 1", "+"),
+        ("#-1", "-"),
+        ("#top.t", "."),
+        ("#pk::C::Q", "::Q"),
+        ("#this.d", "this"),
+        ("#1:2:3", ":"),
+    ] {
+        for (place, closer) in [
+            ("initial @ q = 1;", ""),
+            ("initial ->> @ e;", ""),
+            ("wire @ w;", ""),
+            ("assign @ w = x;", ""),
+            ("and @ g (o, x, y);", ""),
+            ("clocking ck @@(posedge clk); input @ a;", " endclocking"),
+            (
+                "clocking ck @@(posedge clk); default input posedge @;",
+                " output b; endclocking",
+            ),
+        ] {
+            let item = place
+                .replace("@@", "\0")
+                .replacen('@', delay, 1)
+                .replace('\0', "@")
+                + closer;
+            let source = format!("module m;\n  {item}\n  wire tail;\nendmodule\n");
+            let parsed = parse_systemverilog(&source);
+            let column =
+                3 + item.rfind(delay).unwrap() + 1 + delay[1..].find(token).expect("the token");
+            assert_eq!(
+                parsed.render("m.sv"),
+                format!(
+                    "m.sv:2:{column}: error: a delay that is an expression requires parentheses\n"
+                ),
+                "{item}"
+            );
+            assert_eq!(parsed.syntax().text(), source);
+            let last = items(&parsed).pop();
+            assert!(
+                matches!(&last, Some(Item::Net(net)) if net.names()[0].name() == Some("tail")),
+                "{item}"
+            );
+        }
+    }
+    // `#1step` is a clocking skew alone (§14.4).
+    let parsed = parse_systemverilog("module m; initial #1step q = 1; endmodule");
+    assert!(!parsed.is_ok());
 }

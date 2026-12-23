@@ -13,8 +13,10 @@
 mod common;
 
 use common::{
-    declared_in, eval, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, hex, scope_of, scope_of_sv,
-    typed_diags, typed_sv, typed_sv_diags, ARRAY_METHODS, ASSOCIATIVE_ITERATORS,
+    declared_in, eval, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, header_reporting_of, hex,
+    module_reporting_in, module_reporting_sv, scope_of, scope_of_sv, scope_of_sv_params,
+    scope_of_sv_ports, scope_reporting_of, typed_diags, typed_sv, typed_sv_diags, ARRAY_METHODS,
+    ASSOCIATIVE_ITERATORS,
 };
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
@@ -272,7 +274,7 @@ fn a_select_of_a_receiver_of_no_type_names_no_placeholder() {
 /// `type(a) == type(b)` and `type(a) != type(b)` give one `bit` by the
 /// matching rules of IEEE 1800-2017 §6.22.1 (§6.23): `1` when the two types
 /// match as a type key of an assignment pattern matches a slot, and `0`
-/// when they do not.
+/// when they do not. `===` gives what `==` gives, and `!==` what `!=` does.
 #[test]
 fn type_references_compare_by_the_matching_rules() {
     let scope = scope_of_sv(
@@ -289,6 +291,17 @@ fn type_references_compare_by_the_matching_rules() {
          int aa[string]; int ab[string]; int ax[*];",
     );
     let same = |text: &str| eval_sv(&scope, text).to_i128();
+    let compares = |text: &str, matches: i128| {
+        for (operator, expected) in [
+            ("==", matches),
+            ("===", matches),
+            ("!=", 1 - matches),
+            ("!==", 1 - matches),
+        ] {
+            let text = text.replace("==", operator);
+            assert_eq!(same(&text), Some(expected), "`{text}`");
+        }
+    };
     for text in [
         "type(i) == type(int)",
         "type(i) == type(sb)",
@@ -315,7 +328,7 @@ fn type_references_compare_by_the_matching_rules() {
         "type(t) == type(time)",
         "type(logic signed [6:2]) == type(logic signed [6:2])",
     ] {
-        assert_eq!(same(text), Some(1), "`{text}`");
+        compares(text, 1);
     }
     for text in [
         "type(i) == type(n)",
@@ -340,19 +353,20 @@ fn type_references_compare_by_the_matching_rules() {
         "type(ch) == type(i)",
         "type(logic signed [6:2]) == type(logic [5:0])",
     ] {
-        assert_eq!(same(text), Some(0), "`{text}`");
+        compares(text, 0);
     }
-    // `!=` is the other way round, and the result is one `bit`.
-    assert_eq!(same("type(i) != type(n)"), Some(1));
-    assert_eq!(same("type(i) != type(int)"), Some(0));
-    assert_eq!(typed_sv(&scope, "type(i) == type(int)"), DataType::bit());
-    assert_eq!(typed_sv(&scope, "type(i) != type(int)"), DataType::bit());
+    // The result is one `bit`.
+    for operator in ["==", "!=", "===", "!=="] {
+        let text = format!("type(i) {operator} type(int)");
+        assert_eq!(typed_sv(&scope, &text), DataType::bit(), "`{text}`");
+    }
     assert_eq!(same("type(type(i) == type(int)) == type(bit)"), Some(1));
     assert_eq!(same("type(type(i) == type(int)) == type(logic)"), Some(0));
     assert_eq!(same("type(type(i) != type(int)) == type(bit)"), Some(1));
     // Grouping parentheses change nothing.
     assert_eq!(same("(type(i)) == (type(int))"), Some(1));
     assert_eq!(same("(type(n)) != type(int)"), Some(1));
+    assert_eq!(same("(type(i)) === (type(int))"), Some(1));
     // A number literal is of a four-state type whatever its digits (§5.7),
     // so a sum with one is four-state where Verilator 5.054 gives `bit`.
     assert_eq!(same("type(bw + 8'd0) == type(logic [7:0])"), Some(1));
@@ -424,13 +438,17 @@ fn a_type_comparison_reads_no_value_and_stands_in_a_constant_expression() {
          if (type(k) == type(int)) k += 1; \
          if (type(m) != type(int)) k += 2; \
          return (type(i) == type(int)) ? k + 10 : k + 20; endfunction \
+         function automatic int h(); int k; \
+         return {type(k) === type(int), type(k) !== type(int)}; endfunction \
          localparam A = type(i) == type(j); \
          localparam B = (type(i) != type(byte_t)) ? 5 : 6; \
          localparam C = (type(i) == type(int)) + 3; \
          localparam [7:0] D = type(i) == type(int); \
          localparam E = f(0); \
          localparam F = $bits(type(i) == type(int)); \
-         int V = type(i) == type(int);",
+         localparam G = type(i) !== type(j); \
+         localparam H = h(); \
+         int V = type(i) == type(int); int W = type(i) === type(int);",
     );
     let value = |name: &str| eval_sv(&scope, name).to_i128();
     assert_eq!(value("A"), Some(1));
@@ -439,6 +457,8 @@ fn a_type_comparison_reads_no_value_and_stands_in_a_constant_expression() {
     assert_eq!(value("D"), Some(1));
     assert_eq!(value("E"), Some(13));
     assert_eq!(value("F"), Some(1));
+    assert_eq!(value("G"), Some(0));
+    assert_eq!(value("H"), Some(2));
     // A call in the operand gives its return type and is not made: `reads`
     // would report reading the variable `i`.
     for text in [
@@ -464,20 +484,22 @@ fn a_type_comparison_reads_no_value_and_stands_in_a_constant_expression() {
     }
     assert_eq!(typed_sv(&scope, "type(i) == type(int)"), DataType::bit());
     assert_eq!(*scope.get("V").unwrap().ty().unwrap(), DataType::int());
+    assert_eq!(*scope.get("W").unwrap().ty().unwrap(), DataType::int());
 }
 
-/// A type reference is compared with another by `==` or `!=` (IEEE 1800-2017
-/// §6.23): beside another operator it is an error at the type references,
-/// beside an operand that is not a type reference an error at that operand,
-/// and anywhere else in an expression an error at itself. An operand that
-/// breaks a rule of §6.23 is reported there, once.
+/// A type reference is compared with another by an equality or a case
+/// equality operator (IEEE 1800-2017 §6.23, footnote 40 of A.8.4): beside
+/// another operator it is an error at the type references, beside an operand
+/// that is not a type reference an error at that operand, and anywhere else
+/// in an expression an error at itself. An operand that breaks a rule of
+/// §6.23 is reported there, once.
 #[test]
 fn a_type_reference_is_compared_with_another_by_equality_alone() {
     for (declarations, place, message) in [
         (
             "localparam P = type(i) == 3;",
             "3",
-            "`3` is not a type reference: `type ( expression )` is compared with another by `==` or `!=`",
+            "`3` is not a type reference: `type ( expression )` is compared with another by `==`, `!=`, `===` or `!==`",
         ),
         (
             "localparam P = 3 == type(int);",
@@ -495,14 +517,24 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
             "`(3)` is not a type reference",
         ),
         (
-            "localparam P = type(i) === type(int);",
-            "type(i) === type(int)",
-            "a type reference is compared with another by `==` or `!=`, not with `===`",
+            "localparam P = type(i) === 3;",
+            "3",
+            "`3` is not a type reference",
+        ),
+        (
+            "localparam P = 3 !== type(int);",
+            "3",
+            "`3` is not a type reference",
         ),
         (
             "localparam P = type(i) ==? type(int);",
             "type(i) ==? type(int)",
-            "not with `==?`",
+            "a type reference is compared with another by `==`, `!=`, `===` or `!==`, not with `==?`",
+        ),
+        (
+            "localparam P = type(i) !=? type(int);",
+            "type(i) !=? type(int)",
+            "not with `!=?`",
         ),
         (
             "localparam P = type(i) < type(int);",
@@ -556,13 +588,7 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
         ),
     ] {
         let source = format!("module m;\nint i;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{declarations}");
         let errors = diagnostics.errors();
         assert_eq!(errors.len(), 1, "{declarations}: {:?}", diagnostics.messages());
@@ -587,9 +613,14 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
     // In the body of a constant function the same rules hold.
     for (function, place, message) in [
         (
-            "function automatic int f(); int k; return type(k) === type(int); endfunction",
-            "type(k) === type(int)",
-            "not with `===`",
+            "function automatic int f(); int k; return type(k) ==? type(int); endfunction",
+            "type(k) ==? type(int)",
+            "not with `==?`",
+        ),
+        (
+            "function automatic int f(); int k; return type(k) !== 1; endfunction",
+            "1",
+            "is not a type reference",
         ),
         (
             "function automatic int f(); int k; return type(k) == 1; endfunction",
@@ -598,13 +629,7 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
         ),
     ] {
         let source = format!("module m;\n{function};\nlocalparam P = f();\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{function}");
         let errors = diagnostics.errors();
         assert_eq!(errors.len(), 1, "{function}: {:?}", diagnostics.messages());
@@ -647,13 +672,7 @@ fn type_reference_errors_point_to_the_invalid_operand_or_declaration() {
         ("int x; type(x) y;", "type(x)", "requires `var`"),
     ] {
         let source = format!("module m; {declarations} endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -761,11 +780,7 @@ fn a_packed_range_wider_than_the_widest_value_is_reported_not_allocated() {
         let source = format!("module m; {declarations} endmodule");
         let parse = language.parse(&source);
         assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         (scope, diagnostics, parse)
     };
     let struct_t = "typedef struct packed { logic [1048575:0] a; logic b; } T;";
@@ -3838,14 +3853,8 @@ fn implicit_array_parameters_give_positional_patterns_a_type() {
     assert_eq!(eval_sv(&scope, "B[3]").to_i128(), Some(-1));
     assert_eq!(eval_sv(&scope, "B[2]").to_i128(), Some(0));
 
-    let parse =
-        Language::SystemVerilog.parse("module m; localparam A[2] = '{1'b0, missing}; endmodule");
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) =
+        module_reporting_sv("module m; localparam A[2] = '{1'b0, missing}; endmodule");
     assert_eq!(diagnostics.errors().len(), 1, "{:?}", diagnostics.all());
     assert!(scope.get("A").is_none());
 }
@@ -4523,13 +4532,7 @@ fn array_initializers_check_types_without_storing_runtime_arrays() {
         "int source[2]; int target[string] = source;",
         "int source[2][3]; int target[][2] = source;",
     ] {
-        let parse = Language::SystemVerilog.parse(&format!("module m; {declarations} endmodule"));
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&format!("module m; {declarations} endmodule"));
         assert_eq!(diagnostics.errors().len(), 1, "{declarations}");
         assert!(diagnostics.errors()[0]
             .message
@@ -4637,13 +4640,7 @@ fn assignment_pattern_elements_keep_the_declared_enum_type() {
         ),
     ] {
         let source = format!("module m; {enumeration} {declaration} endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declaration}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for node in common::module_items(&parse) {
-            scope.add_item(&node, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -5442,11 +5439,7 @@ fn a_constant_function_iterates_with_foreach() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -5470,28 +5463,13 @@ fn a_constant_function_iterates_with_foreach() {
         }
     }
 
-    // The values of an associative array with the wildcard index type are
-    // not iterated, in the first dimension the loop variables name or in
-    // one nested in another: a loop variable for such a dimension is
-    // reported where it is written. A dynamic array or a queue nested
-    // after an empty loop variable is reported too: the empty slot names
-    // no index of the dimension before it to select the elements of the
-    // nested one.
+    // A dynamic array or a queue nested after an empty loop variable is
+    // reported where its loop variable is written: the empty slot names no
+    // index of the dimension before it to select the elements of the
+    // nested one. An associative array with the wildcard index type takes
+    // no loop variable at all, an error of the language
+    // (`the_wildcard_index_type_takes_no_key_iterator_and_no_foreach`).
     for (locals, statement, context, construct, nested) in [
-        (
-            "int a[*]; int n = 0;",
-            "foreach (a[i]) n++;",
-            "foreach (a[",
-            "an associative array with the index type `*`",
-            "",
-        ),
-        (
-            "int a[2][*]; int n = 0;",
-            "foreach (a[i, j]) n++;",
-            "foreach (a[i, ",
-            "an associative array with the index type `*`",
-            "",
-        ),
         (
             "int a[2][]; int n = 0;",
             "foreach (a[, j]) n++;",
@@ -5513,11 +5491,7 @@ fn a_constant_function_iterates_with_foreach() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{source}"
@@ -5579,11 +5553,7 @@ fn a_constant_function_iterates_with_foreach() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -5619,11 +5589,7 @@ fn a_constant_function_iterates_with_foreach() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{source}"
@@ -5701,11 +5667,7 @@ fn declarations_check_assignment_compatibility_before_conversion() {
         let parse = Language::SystemVerilog
             .parse(&format!("module m; {declarations} {declaration} endmodule"));
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         let [error] = diagnostics.errors() else {
             panic!("{declaration}: {:?}", diagnostics.all());
         };
@@ -5851,11 +5813,7 @@ fn writes_to_struct_members_report_their_target() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -5886,13 +5844,7 @@ fn constant_function_locals_declared_const_reject_writes_at_the_lvalue() {
                 "module m; function automatic int f(); {open} {decl} {statement} \
                  return a[0]; {close} endfunction localparam int P = f(); endmodule"
             );
-            let parse = Language::SystemVerilog.parse(&source);
-            assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = module_reporting_sv(&source);
             assert!(
                 scope.get("P").and_then(Binding::value).is_none(),
                 "{source}"
@@ -6151,11 +6103,7 @@ fn constant_array_writes_diagnose_values_above_the_allocation_limit() {
              {target} = {value}; return a[0]; endfunction localparam int P = f(); endmodule"
         ));
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(scope.get("P").and_then(Binding::value).is_none());
         let [error] = diagnostics.errors() else {
             panic!("{target}: {:?}", diagnostics.all());
@@ -6179,11 +6127,7 @@ fn constant_array_writes_diagnose_values_above_the_allocation_limit() {
          b.m[0] = 5; return b.m[0]; endfunction localparam int P = f(); endmodule",
     );
     assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = scope_reporting_of(&parse);
     assert!(scope.get("P").and_then(Binding::value).is_none());
     let [error] = diagnostics.errors() else {
         panic!("{:?}", diagnostics.all());
@@ -6433,13 +6377,7 @@ fn assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(errors.len(), 1, "{declarations}: {:?}", diagnostics.messages());
         assert!(
@@ -6463,14 +6401,9 @@ fn assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern() {
     }
     // In the body of a constant function the same rules hold, and the call
     // that runs it gives no value.
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(
+    let (scope, diagnostics) = module_reporting_sv(
         "module m;\nfunction automatic int f(); int L[2] = '{1}; return L[0]; endfunction\nlocalparam P = f();\nendmodule\n",
     );
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
     assert!(scope.get("P").is_none());
     assert!(
         diagnostics.errors().iter().any(|error| error
@@ -6707,13 +6640,7 @@ fn keyed_assignment_pattern_charges_for_expanded_strings() {
         let source = format!(
             "module m; localparam string S = \"{bytes}\", Longer = \"{bytes}x\"; {declarations} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -6872,13 +6799,7 @@ fn keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -6920,13 +6841,7 @@ fn keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{function};\nlocalparam P = f();\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{function}");
         assert_eq!(
             diagnostics.errors().len(),
@@ -7203,13 +7118,7 @@ fn keyed_assignment_pattern_charges_for_the_strings_of_a_struct() {
         let source = format!(
             "module m; localparam string S = \"{bytes}\", Longer = \"{bytes}x\"; {declarations} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -7322,13 +7231,7 @@ fn keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern() {
         let source = format!(
             "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n{declarations}\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -7355,12 +7258,7 @@ fn keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern() {
     }
     // A member named twice is an error at the second of the two keys.
     let source = "module m;\ntypedef struct { int a; byte b; } s_t;\nlocalparam s_t S = '{a: 1, b: 2, a: 3};\nendmodule\n";
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     let errors = diagnostics.errors();
     assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
     assert_eq!(
@@ -7394,13 +7292,7 @@ fn keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern() {
         let source = format!(
             "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n{function};\nlocalparam P = f();\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{function}");
         assert_eq!(
             diagnostics.errors().len(),
@@ -7804,11 +7696,7 @@ fn a_forward_typedef_in_a_constant_function_is_reported_at_the_declaration() {
                   typedef struct { int a; } slot_t; return 1; endfunction localparam R = f(); endmodule";
     let parse = Language::SystemVerilog.parse(source);
     assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = scope_reporting_of(&parse);
     assert!(scope.get("R").is_none());
     assert!(
         diagnostics.errors().is_empty(),
@@ -7960,13 +7848,7 @@ fn type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern() 
         let source = format!(
             "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n{declarations}\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -8005,13 +7887,7 @@ fn type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern() 
         let source = format!(
             "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n{function};\nlocalparam P = f();\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{function}");
         assert_eq!(
             diagnostics.errors().len(),
@@ -8332,13 +8208,7 @@ fn type_keyed_array_pattern_errors_point_at_the_key_the_value_or_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -8376,13 +8246,7 @@ fn type_keyed_array_pattern_errors_point_at_the_key_the_value_or_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{function};\nlocalparam P = f();\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{function}");
         assert_eq!(
             diagnostics.errors().len(),
@@ -8625,13 +8489,7 @@ fn type_keys_written_with_dimensions_report_what_breaks_a_rule_where_it_is_writt
         ),
     ] {
         let source = format!("module m;\n{types}{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{declarations}: {:?}",
@@ -8662,13 +8520,7 @@ fn type_keys_written_with_dimensions_report_what_breaks_a_rule_where_it_is_writt
          function automatic int f(); pair_t a[2]; a = '{{T[2]: 1}}; return a[0][1]; endfunction\n\
          localparam P = f();\nendmodule\n"
     );
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(&source);
     assert!(scope.get("P").is_none());
     assert!(
         diagnostics.unsupported_constructs().is_empty(),
@@ -8691,13 +8543,7 @@ fn type_keys_written_with_dimensions_report_what_breaks_a_rule_where_it_is_writt
     // A data type as the key of a pattern for an associative array.
     let source =
         "module m;\n typedef int T; localparam int A[string] = '{T[1:0]: 1, \"x\": 2};\nendmodule\n";
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (_, diagnostics) = module_reporting_sv(source);
     assert!(
         diagnostics.errors().is_empty(),
         "{:?}",
@@ -9020,13 +8866,7 @@ fn recursive_pattern_defaults_check_distinct_enum_declarations_in_either_order()
              localparam int R = f();
              endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(errors.len(), 1, "{fields}: {:?}", diagnostics.messages());
         let error = &errors[0];
@@ -9195,13 +9035,7 @@ fn keys_that_reach_into_aggregate_slots_report_missing_parts_at_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{types}{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -9249,13 +9083,7 @@ fn keys_that_reach_into_aggregate_slots_report_missing_parts_at_the_pattern() {
         let source = format!(
             "module m;\n{types}{outer}function automatic int f(); {body} endfunction\nlocalparam P = f();\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{body}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{body}");
         assert_eq!(
             diagnostics.errors().len(),
@@ -9352,13 +9180,7 @@ fn keyed_assignment_patterns_report_the_first_entry_that_breaks_a_rule() {
             "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n\
              localparam int Z[2] = '{{1, 2}};\n{declarations}\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -9434,13 +9256,7 @@ fn keyed_assignment_patterns_charge_an_entry_before_the_next_is_read() {
              typedef struct {{ {strings} }} a_t;\nlocalparam a_t Row = '{{default: S}};\n\
              {declarations}\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -9495,13 +9311,7 @@ fn an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct() {
         let source = format!(
             "module m;\nlocalparam int Z[2] = '{{1, 2}};\n{declarations}\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -9530,13 +9340,7 @@ fn an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct() {
                         localparam int Z[2] = '{1, 2};\n\
                         localparam s_t S = '{a: 1, b: 2, c: 3, default: Z};\n\
                         s_t V = '{a: 1, b: 2, c: 3, default: Z};\nendmodule\n";
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(declarations);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(declarations);
     assert!(
         diagnostics.messages().is_empty(),
         "{:?}",
@@ -9629,13 +9433,7 @@ fn the_forms_of_an_assignment_pattern_are_reported_before_its_entries() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert_eq!(
             diagnostics.messages().len(),
             1,
@@ -10050,13 +9848,7 @@ fn nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value() {
     ];
     for (declarations, construct, kind, message) in rows {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let reported = match kind {
             "error" => {
                 assert!(
@@ -10114,17 +9906,12 @@ fn nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value() {
     );
     // In the body of a constant function the same rules hold, and the call
     // that runs it gives no value.
-    let parse = Language::SystemVerilog.parse(
+    let (scope, diagnostics) = module_reporting_sv(
         "module m;\ntypedef struct { int a; int b[2]; } q_t;\n\
          function automatic int f(); int L[2][2] = '{'{1, 2, 3}, '{3, 4}}; return L[0][0]; endfunction\n\
          function automatic int g(); q_t L = '{1, '{2, 3, 4}}; return L.a; endfunction\n\
          localparam P = f(); localparam R = g();\nendmodule\n",
     );
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
     assert!(scope.get("P").is_none() && scope.get("R").is_none());
     assert!(
         diagnostics.unsupported_constructs().is_empty(),
@@ -10217,14 +10004,7 @@ fn nested_assignment_patterns_are_bounded_in_depth() {
 /// The declarations of a module body, and the diagnostics reading them
 /// reports: one error, at `construct`, whose message contains `message`.
 fn one_error_at(declarations: &str, construct: &str, message: &str) {
-    let source = format!("module m;\n{declarations}\nendmodule\n");
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (_, diagnostics, source) = scope_reporting(declarations);
     assert_eq!(
         diagnostics.errors().len(),
         1,
@@ -10820,13 +10600,7 @@ fn positional_assignment_patterns_of_packed_struct_constants() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{declarations}: {:?}",
@@ -10901,13 +10675,7 @@ fn keyed_assignment_patterns_of_packed_struct_constants() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{declarations}: {:?}",
@@ -11015,13 +10783,7 @@ fn positional_assignment_patterns_of_vector_constants() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{declarations}: {:?}",
@@ -11099,13 +10861,7 @@ fn keyed_assignment_patterns_of_vector_constants() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{declarations}: {:?}",
@@ -11267,13 +11023,7 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.errors().is_empty(),
             "{declarations}: {:?}",
@@ -11430,13 +11180,7 @@ fn assignment_patterns_type_the_initializers_of_variables() {
         ),
     ] {
         let source = format!("module m;\n{declaration}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declaration}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics
                 .messages()
@@ -12520,13 +12264,7 @@ fn bit_vector_queries_of_an_unpacked_value_are_typed_where_no_value_is_read() {
              return $countones(L) + $isunknown(L); endfunction \
              int N[2] = '{{1, 2}}; {item} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.all().is_empty(),
             "{source}: {:?}",
@@ -12542,13 +12280,7 @@ fn bit_vector_queries_of_an_unpacked_value_are_typed_where_no_value_is_read() {
         );
     }
     let source = "module m;\nstruct { real r; } A[2]; int R = $countones(A);\nendmodule\n";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for element in common::module_items(&parse) {
-        scope.add_item(&element, &mut diagnostics);
-    }
+    let (_, diagnostics) = module_reporting_sv(source);
     assert_eq!(
         diagnostics.messages(),
         ["`$countones` requires a bit-stream expression"]
@@ -12855,13 +12587,7 @@ fn bit_vector_queries_of_a_dynamically_sized_value_are_typed_where_no_value_is_r
              localparam string S = \"A\"; localparam int Q[$] = '{{1, 2}}; localparam int D[] = '{{3, 5}}; \
              localparam int A[int] = '{{1: 1, 2: 2}}; {item} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.all().is_empty(),
             "{source}: {:?}",
@@ -14095,11 +13821,7 @@ fn string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments(
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -14120,11 +13842,7 @@ fn string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments(
                   function void nothing(); endfunction localparam int R = f(); endmodule";
     let parse = Language::SystemVerilog.parse(source);
     assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = scope_reporting_of(&parse);
     assert!(scope.get("R").and_then(Binding::value).is_none());
     let [unsupported] = diagnostics.unsupported_constructs() else {
         panic!("{:?}", diagnostics.all());
@@ -14205,13 +13923,7 @@ fn function_call_statements_require_systemverilog() {
         function integer f(input integer x); begin g(x); f = x; end endfunction
         localparam integer R = f(7); endmodule";
     for language in [Language::Verilog2005, Language::SystemVerilog] {
-        let parse = language.parse(source);
-        assert!(parse.is_ok(), "{}", parse.render("m.v"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_in(language, source);
         let result = scope.get("R").and_then(Binding::value);
         if language.is_systemverilog() {
             assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -14233,13 +13945,7 @@ fn function_call_statements_require_systemverilog() {
 }
 
 fn assert_call_diagnostic(source: &str, at: &str, message: &str) {
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     let [error] = diagnostics.errors() else {
         panic!("{source}: {diagnostics:?}");
     };
@@ -14271,6 +13977,68 @@ fn untaken_call_statements_check_the_callee_body_without_running_it() {
              localparam int R = f(0);"
         ));
         assert_eq!(eval_sv(&scope, "R").to_i128(), Some(7));
+    }
+}
+
+/// A comma that ends the list of arguments of a call written as a statement
+/// of a constant function is an argument the call leaves out, as it is in a
+/// call read for a value (IEEE 1800-2017 A.6.10): `f(x,);` and
+/// `void'(f(x,));`, whether the statement runs or not. The argument left
+/// out takes the default of its port. After the last argument the function
+/// takes it is one argument too many, an error at the call, and after a
+/// named argument it is refused at the comma.
+#[test]
+fn a_trailing_comma_in_a_call_statement_of_a_constant_function_is_an_argument_left_out() {
+    const FUNCTIONS: &str = "function automatic int give(input int a); return a + 1; endfunction
+        function automatic int pair(input int a = 1, input int b = 2); return a + b; endfunction";
+    for c in [0, 1] {
+        for call in ["pair(5,)", "pair(,)"] {
+            for statement in [
+                format!("{call};"),
+                format!("void'({call});"),
+                format!("if (c) {call};"),
+                format!("if (c) void'({call});"),
+            ] {
+                let scope = scope_of_sv(&format!(
+                    "{FUNCTIONS}
+                     function automatic int f(input int c); {statement} return 7; endfunction
+                     localparam int R = f({c});"
+                ));
+                assert_eq!(
+                    eval_sv(&scope, "R").to_i128(),
+                    Some(7),
+                    "{statement} with c = {c}"
+                );
+            }
+        }
+        for (call, at, message) in [
+            ("give(1,)", "give(1,)", "`give` takes at most 1 argument"),
+            (
+                "pair(5, 6,)",
+                "pair(5, 6,)",
+                "`pair` takes at most 2 arguments",
+            ),
+            (
+                "pair(.a(5),)",
+                ",",
+                "a positional argument cannot follow a named argument",
+            ),
+        ] {
+            for statement in [
+                format!("{call};"),
+                format!("void'({call});"),
+                format!("if (c) {call};"),
+                format!("if (c) void'({call});"),
+            ] {
+                let source = format!(
+                    "module m;
+                    {FUNCTIONS}
+                    function automatic int f(input int c); {statement} return 7; endfunction
+                    localparam int R = f({c}); endmodule"
+                );
+                assert_call_diagnostic(&source, at, message);
+            }
+        }
     }
 }
 
@@ -14399,11 +14167,7 @@ fn call_statements_of_a_constant_function_report_what_breaks_a_rule() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -14433,6 +14197,71 @@ fn call_statements_of_a_constant_function_report_what_breaks_a_rule() {
             }
         }
     }
+}
+
+/// The rules of the body of a constant function that need neither a type
+/// nor a scope are those of any function and of any loop (IEEE 1800 §12.8,
+/// §13.4, §13.4.1), decided once for this reader and for elaboration: a
+/// `break` and a `continue` outside a loop and a `return` without a value
+/// are errors where they stand, in a statement that does not run and in a
+/// call that is not made too, as both references refuse them. A `break` and
+/// a `continue` in a loop and a `return` with a value are read.
+#[test]
+fn a_constant_function_reports_a_jump_outside_a_loop_and_a_return_without_a_value() {
+    for (statement, reported, message) in [
+        (
+            "break;",
+            "break;",
+            "a `break` outside a loop in a constant function",
+        ),
+        (
+            "continue;",
+            "continue;",
+            "a `continue` outside a loop in a constant function",
+        ),
+        (
+            "if (0) break;",
+            "break;",
+            "a `break` outside a loop in a constant function",
+        ),
+        (
+            "return;",
+            "return;",
+            "a `return` without a value in a constant function",
+        ),
+        (
+            "if (0) return;",
+            "return;",
+            "a `return` without a value in a constant function",
+        ),
+    ] {
+        for (prefix, call) in [("", "f()"), ("if (0)", "f()"), ("", "1 ? 0 : f()")] {
+            let source = format!(
+                "function automatic int f(); {prefix} {statement} return 1; endfunction \
+                 localparam int R = {call};"
+            );
+            let (found, at) = one_diagnostic(&source);
+            assert!(found.contains(message), "{source}: {found}");
+            assert_eq!(at, reported, "{source}: {found}");
+        }
+    }
+    let scope = scope_of_sv(
+        "function automatic int f(input int n); int s = 0; \
+         for (int i = 0; i < 4; i++) begin if (i == 2) continue; if (i == n) break; s = s + i; end \
+         if (n == 1) return s; return -1; endfunction",
+    );
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "f(1)", &mut diagnostics).and_then(|value| value.to_i128()),
+        Some(0)
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "f(9)", &mut diagnostics).and_then(|value| value.to_i128()),
+        Some(-1)
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
 }
 
 /// A call of a function as a statement of a constant function is typed
@@ -14469,13 +14298,7 @@ fn call_statements_are_typed_where_no_value_is_read() {
              function automatic int f(input int c); {locals} {arms} return x + 7; endfunction \
              localparam int U = f({taken}); endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             scope.get("U").and_then(Binding::value).is_none(),
             "{source}"
@@ -14646,13 +14469,7 @@ fn an_assignment_pattern_as_an_argument_reports_what_breaks_a_rule() {
     let source =
         "module m; function automatic int give(input int a = '{1}); return a; endfunction \
                   localparam int R = give(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(scope.get("R").and_then(Binding::value).is_none());
     let [error] = diagnostics.errors() else {
         panic!("{:?}", diagnostics.all());
@@ -14685,13 +14502,7 @@ fn an_assignment_pattern_as_an_argument_is_typed_where_no_value_is_read() {
                   endfunction \
                   int k; int V = fixed('{1, k}); int Y = member('{k, 2}); \
                   localparam int U = f(0); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
     assert_eq!(
         scope
@@ -14822,11 +14633,7 @@ fn a_void_cast_has_the_type_and_no_value() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(scope.get("P").and_then(Binding::value).is_none(), "{text}");
         let [error] = diagnostics.errors() else {
             panic!("{text}: {:?}", diagnostics.all());
@@ -15754,8 +15561,7 @@ fn clog2_reads_a_real_operand() {
 
 /// An `x` or a `z` bit of an integral argument reads 0 where a mathematical
 /// function or a conversion makes the value a real (IEEE 1364-2005 §4.8.2,
-/// §17.11, §17.4; IEEE 1800-2017 §20.8, §20.4): the standard rounds the
-/// integral value to a real and names no value for an unknown bit. Icarus
+/// §17.11, §17.4; IEEE 1800-2017 §6.12.2, §20.8, §20.4). Icarus
 /// Verilog 13.0 and Verilator 5.054 print `$ln(8'hx1)` as 0, `$ln(X)` for
 /// `localparam X = 4'bx010` as 0.693147, `$itor(8'hx1)` as 1 and `$itor(X)`
 /// as 2; Verilator 5.054 prints the bits of 2.0 for `$realtobits(X)`, where
@@ -16109,6 +15915,49 @@ fn a_call_in_a_local_initializer_counts_toward_the_call_depth() {
         .any(|message| message.contains("deeper than 1")));
 }
 
+#[test]
+fn unused_defaults_preserve_the_callers_evaluation_budget() {
+    let scope = scope_of_sv(
+        "function automatic int count(input int n);
+             int k = 0; repeat (n) k++; return k;
+         endfunction
+         function automatic int g(input int n);
+             if (n == 0) return 0; return 1 + g(n-1);
+         endfunction
+         function automatic int f(input int x=count(200), input int y={count(20){1'b0}}, input int z=g(10));
+             return x;
+         endfunction",
+    );
+    // count(200) exceeds the budget. count(20) fits once, and typing the
+    // replication also needs its count. The last default calls a helper
+    // whose value would exceed the recursion limit.
+    let options = Options {
+        max_steps: 70,
+        max_call_depth: 4,
+        ..Options::default()
+    };
+    for (call, expected) in [("f(count(20), 8, 9)", 20), ("0 && f(1, 8, 9)", 0)] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::with_options(&scope, &mut diagnostics, options)
+            .evaluate(&expr_sv(call), None);
+        assert!(diagnostics.is_empty(), "{call}: {:?}", diagnostics.all());
+        assert_eq!(value.and_then(|v| v.to_i128()), Some(expected), "{call}");
+    }
+    for (call, limit) in [
+        ("f(, 8, 9)", "did not finish within 70 statements"),
+        ("f(1, 8)", "deeper than 4 levels"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::with_options(&scope, &mut diagnostics, options)
+            .evaluate(&expr_sv(call), None);
+        assert!(value.is_none(), "{call}");
+        assert!(
+            diagnostics.messages().iter().any(|m| m.contains(limit)),
+            "{call}: {:?}",
+            diagnostics.all()
+        );
+    }
+}
 #[test]
 fn constant_function_blocks_and_for_loops_restore_shadowed_locals() {
     let scope = scope_of_sv(
@@ -16689,13 +16538,7 @@ fn enums_diagnose_invalid_encodings() {
         ("logic [1:0] { A=1.0 }", "integral constant"),
     ] {
         let source = format!("module m; typedef enum {declaration} e; endmodule");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("enum.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics
                 .messages()
@@ -16927,13 +16770,7 @@ fn enum_name_ranges_report_what_breaks_a_rule_where_it_is_written() {
         ),
     ] {
         let source = format!("module m; {declaration} endmodule");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declaration}: {}", parse.render("enum.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert_eq!(
             diagnostics.all().len(),
             1,
@@ -16969,6 +16806,1820 @@ fn int_enum(names: &[(&str, u128)]) -> DataType {
             .collect::<Vec<_>>()
             .into(),
     })
+}
+
+/// Builds the scope of a module whose header lists `ports`, with what
+/// reading the header and the body `declarations` reports.
+fn ports_reporting(ports: &str, declarations: &str) -> (MapScope, Diagnostics, String) {
+    ports_reporting_in(Language::SystemVerilog, ports, declarations)
+}
+
+fn ports_reporting_in(
+    language: Language,
+    ports: &str,
+    declarations: &str,
+) -> (MapScope, Diagnostics, String) {
+    header_reporting_in(language, &format!("({ports})"), declarations)
+}
+
+/// Builds the scope of a module whose header ends with `header`, the
+/// `#( ... )` and the `( ... )` of it, with what reading the header and the
+/// body `declarations` reports.
+fn header_reporting_in(
+    language: Language,
+    header: &str,
+    declarations: &str,
+) -> (MapScope, Diagnostics, String) {
+    let source = format!("module m{header};\n{declarations}\nendmodule\n");
+    let parse = language.parse(&source);
+    assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+    let (scope, diagnostics) = header_reporting_of(&parse);
+    (scope, diagnostics, source)
+}
+
+/// [`header_reporting_in`] for a header read as IEEE 1800.
+fn header_reporting(header: &str, declarations: &str) -> (MapScope, Diagnostics, String) {
+    header_reporting_in(Language::SystemVerilog, header, declarations)
+}
+
+/// The ports of a module's header are declared in its scope (IEEE 1364-2005
+/// §12.3.3; IEEE 1800-2017 §23.2.2.2, §23.2.2.3): each by its name, with the
+/// type it declares, its packed and unpacked dimensions, as a net or as a
+/// variable. A port is a variable when its kind is `var`, when its
+/// direction is `ref`, or when it is an output with an explicit data type
+/// and no net kind. Other ports use the default net kind. A bare name
+/// inherits the preceding declaration. A port's type answers query functions
+/// in constant expressions, where its signal value cannot be read.
+#[test]
+fn ports_of_a_module_header_are_declared_in_the_scope() {
+    let scope = scope_of_sv_ports(
+        "input logic [7:0] d, output logic [3:0] y, input a, b, c, output [15:0] z, \
+         output wire [7:0] w, output reg [7:0] r, output var logic v, inout wire io, \
+         input bit [1:0][3:0] n, input int i, input byte q [0:3], input signed [7:0] s, \
+         output int unsigned u, input wire logic [3:0] t, input logic [0:7] up, \
+         input int di = 5, output logic [7:0] dy = 8'hAB, ref int x",
+        "localparam int W = $bits(d), L = $left(d), R = $right(d), N = $bits(n), \
+         Q = $size(q), T = $bits(t), U = $left(up), V = $right(up);",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    let net = |name: &str| iapyx::typing::Resolver::is_net(&scope, name);
+    assert_eq!(ty("d"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("y"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(ty("a"), DataType::logic());
+    assert_eq!(ty("b"), DataType::logic());
+    assert_eq!(ty("c"), DataType::logic());
+    assert_eq!(ty("z"), DataType::vector(16, Sign::Unsigned));
+    assert_eq!(ty("w"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("r"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("v"), DataType::logic());
+    assert_eq!(ty("io"), DataType::logic());
+    assert_eq!(
+        ty("n"),
+        vector(
+            ElementType::Bit,
+            Sign::Unsigned,
+            &[Range::new(1, 0), Range::new(3, 0)]
+        )
+    );
+    assert_eq!(ty("i"), DataType::int());
+    assert_eq!(
+        ty("q"),
+        DataType::Array(ArrayType {
+            element: Box::new(vector(ElementType::Byte, Sign::Signed, &[])),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 3))],
+        })
+    );
+    assert_eq!(ty("s"), DataType::vector(8, Sign::Signed));
+    assert_eq!(ty("u"), vector(ElementType::Int, Sign::Unsigned, &[]));
+    assert_eq!(ty("t"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(
+        ty("up"),
+        vector(ElementType::Logic, Sign::Unsigned, &[Range::new(0, 7)])
+    );
+    assert_eq!(ty("di"), DataType::int());
+    assert_eq!(ty("dy"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("x"), DataType::int());
+    // A net is an input, an inout or an output without a data type; the rest
+    // are variables.
+    for name in [
+        "d", "y", "a", "b", "c", "z", "w", "r", "v", "io", "n", "i", "q", "s", "u", "t", "up",
+        "di", "dy", "x",
+    ] {
+        assert_eq!(
+            net(name),
+            !matches!(name, "y" | "r" | "v" | "u" | "dy" | "x"),
+            "{name}"
+        );
+    }
+    // The type of a port answers the query functions where a value is read.
+    for (name, expected) in [
+        ("W", 8),
+        ("L", 7),
+        ("R", 0),
+        ("N", 8),
+        ("Q", 4),
+        ("T", 4),
+        ("U", 0),
+        ("V", 7),
+    ] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+    assert_eq!(typed_sv(&scope, "d"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(typed_sv(&scope, "$bits(q)"), DataType::int());
+    assert_eq!(eval_sv(&scope, "$bits(q)").to_i128(), Some(32));
+    assert_eq!(eval_sv(&scope, "$high(z)").to_i128(), Some(15));
+    // A port has no value for a constant expression to read.
+    for (expression, name) in [("d", "d"), ("q[0] + 1", "q"), ("a ? 1 : 0", "a")] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, expression, &mut diagnostics).is_none());
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains(&format!(
+                    "`{name}` is a variable: a constant expression may only read parameters"
+                ))),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+#[test]
+fn port_ranges_and_input_defaults_can_call_module_functions() {
+    let scope = scope_of_sv_ports(
+        "input wire [width()-1:0] data, input logic [7:0] d = initial_value()",
+        "function automatic int width(); return initial_value() + 1; endfunction
+         function automatic int initial_value(); return 7; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "$bits(data)").to_i128(), Some(8));
+    assert_eq!(
+        scope.get("d"),
+        Some(&Binding::variable(DataType::vector(8, Sign::Unsigned)))
+    );
+}
+
+#[test]
+fn port_header_calls_read_constants_at_the_callee_declaration() {
+    let scope = scope_of_sv_ports(
+        "input logic [3:0] a, input wire [width()-1:0] d = seven()",
+        "localparam int W = 2 * $bits(a);
+         function automatic int width(); return W; endfunction
+         localparam int V = W - 1;
+         function automatic logic [7:0] seven(); return V; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "$bits(d)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "seven()").to_i128(), Some(7));
+}
+
+#[test]
+fn a_port_header_call_resolves_nested_calls_at_their_own_declarations() {
+    let scope = scope_of_sv_ports(
+        "input wire [width()-1:0] d",
+        "function automatic int width(); return nested(); endfunction
+         localparam int W = 8;
+         function automatic int nested(); return W; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "$bits(d)").to_i128(), Some(8));
+
+    for ports in ["input wire [width()-1:0] d", "input wire [7:0] d = width()"] {
+        let (_, diagnostics, source) = ports_reporting(
+            ports,
+            "function automatic int nested(); return LATE; endfunction
+             localparam int LATE = 8;
+             function automatic int width(); return nested(); endfunction",
+        );
+        assert!(
+            diagnostics.errors().iter().any(|error| {
+                error.range.start.as_usize() == source.find("LATE").unwrap()
+                    && error.message.contains("LATE")
+            }),
+            "{ports}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+#[test]
+fn port_header_functions_can_query_later_port_types() {
+    let scope = scope_of_sv_ports(
+        "input wire [first()-1:0] a, input wire [second()-1:0] b, input wire [7:0] c",
+        "localparam int W = $bits(b);
+         function automatic int first(); return W; endfunction
+         function automatic int second(); return $bits(c); endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "$bits(a)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "$bits(b)").to_i128(), Some(8));
+
+    let (_, diagnostics, _) = ports_reporting(
+        "input wire [width()-1:0] d",
+        "function automatic int width(); return $bits(d); endfunction",
+    );
+    assert!(diagnostics.has_errors(), "circular width was accepted");
+}
+
+#[test]
+fn verilog_output_port_initializers_require_constants() {
+    let ports = "input a, output reg b = a, c = a, d = 1";
+    let (_, diagnostics, source) = ports_reporting_in(Language::Verilog2005, ports, "");
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 2, "{:?}", diagnostics.messages());
+    for (error, (offset, _)) in errors.iter().zip(source.match_indices("= a")) {
+        assert_eq!(error.range.start.as_usize(), offset + 2);
+        assert_eq!(error.range.end.as_usize(), offset + 3);
+        assert!(
+            error.message.contains("constant expression"),
+            "{}",
+            error.message
+        );
+    }
+    let (_, diagnostics, _) = ports_reporting(ports, "");
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+}
+
+#[test]
+fn a_port_precedes_a_module_function_of_the_same_name() {
+    let (scope, diagnostics, source) = ports_reporting(
+        "input logic f",
+        "function automatic int f(); return 5; endfunction",
+    );
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
+    assert!(errors[0].message.contains("`f` is declared twice"));
+    assert_eq!(
+        errors[0].range.start.as_usize(),
+        source.find("f()").unwrap()
+    );
+    assert_eq!(scope.get("f"), Some(&Binding::variable(DataType::logic())));
+}
+
+#[test]
+fn a_written_net_kind_starts_a_new_port_declaration() {
+    let scope = scope_of_sv_ports(
+        "output logic [7:0] a, wire b, c, output bit [3:0] d, tri e, f",
+        "",
+    );
+    for (name, width, is_net) in [
+        ("a", 8, false),
+        ("b", 1, true),
+        ("c", 1, true),
+        ("d", 4, false),
+        ("e", 1, true),
+        ("f", 1, true),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(width),
+            "{name}"
+        );
+        assert_eq!(
+            iapyx::typing::Resolver::is_net(&scope, name),
+            is_net,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn port_direction_and_written_kind_determine_whether_a_typed_port_is_a_net() {
+    let scope = scope_of_sv_ports(
+        "input reg a, input var logic b, output event ev, next_ev",
+        "",
+    );
+    for (name, ty, is_net) in [
+        ("a", DataType::logic(), true),
+        ("b", DataType::logic(), false),
+        ("ev", DataType::Event, false),
+        ("next_ev", DataType::Event, false),
+    ] {
+        assert_eq!(scope.get(name), Some(&Binding::variable(ty)), "{name}");
+        assert_eq!(
+            iapyx::typing::Resolver::is_net(&scope, name),
+            is_net,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_typedef_can_start_a_new_port_declaration_with_an_inherited_direction() {
+    let mut scope = scope_of_sv("typedef logic [15:0] word_t;");
+    let source = "module m(output logic a, word_t b, c, var word_t d, wire word_t e, f); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut diagnostics = Diagnostics::new();
+    scope.add_ports(&common::module_decl(&parse), &mut diagnostics);
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    for (name, is_net) in [
+        ("b", false),
+        ("c", false),
+        ("d", false),
+        ("e", true),
+        ("f", true),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(16),
+            "{name}"
+        );
+        assert_eq!(
+            iapyx::typing::Resolver::is_net(&scope, name),
+            is_net,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_input_default_is_constant_and_an_output_initializer_can_read_a_signal() {
+    let scope = scope_of_sv_ports(
+        "input logic [7:0] a, b = $bits(a) == 8, output logic q = a[0]",
+        "",
+    );
+    assert!(scope.get("b").is_some());
+    assert!(scope.get("q").is_some());
+}
+
+/// The ports of a Verilog-2005 header are declared alike (IEEE 1364-2005
+/// §12.3.3): `output reg q` and `output integer n` are variables, a port
+/// written with a net type or with a range alone is a net, and a name alone
+/// is the declaration before it over again.
+#[test]
+fn ports_of_a_verilog_header_are_declared_in_the_scope() {
+    let scope = common::scope_of_ports(
+        "input [7:0] a, b, output reg [7:0] y, output [15:0] z, output integer n, \
+         input wire [3:0] w, output wire [3:0] v, input c",
+        "localparam W = $bits(a), B = $bits(b), Y = $bits(y), Z = $bits(z), N = $bits(n);",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    let net = |name: &str| iapyx::typing::Resolver::is_net(&scope, name);
+    assert_eq!(ty("a"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("b"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("y"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("z"), DataType::vector(16, Sign::Unsigned));
+    assert_eq!(ty("n"), DataType::integer());
+    assert_eq!(ty("w"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(ty("v"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(ty("c"), DataType::logic());
+    for name in ["a", "b", "z", "w", "v", "c"] {
+        assert!(net(name), "{name}");
+    }
+    for name in ["y", "n"] {
+        assert!(!net(name), "{name}");
+    }
+    for (name, expected) in [("W", 8), ("B", 8), ("Y", 8), ("Z", 16), ("N", 32)] {
+        assert_eq!(eval(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+}
+
+/// The names of an enum a module's port declaration writes as its type are
+/// constants of the enum's type in the module's scope, as a variable's are
+/// (IEEE 1800-2017 §6.19, §23.2.2): bound before a default value reads them,
+/// through an array of them and a name alone after the declaration, in a
+/// parameter and in a constant function. A port whose type is a typedef
+/// known to the scope has the typedef's type, and the typedef's names are
+/// bound once.
+#[test]
+fn enums_written_as_the_type_of_a_port_bind_their_names_in_the_scope() {
+    let scope = scope_of_sv_ports(
+        "input enum { A, B = 5, C } p, output enum logic [3:0] { D[2] = 6, F } fd[2], q, \
+         input logic [7:0] d, output enum { G = 3, H } g = H, e, \
+         input enum { K[2] } k = K1",
+        "localparam int N = B + C, M = $bits(p), K = $bits(D1), Q = $bits(fd), S = $size(fd); \
+         function automatic int f(); return B * 10 + H; endfunction \
+         localparam int FB = f();",
+    );
+    let abc = int_enum(&[("A", 0), ("B", 5), ("C", 6)]);
+    let four = DataType::Enum(EnumType {
+        base: Box::new(DataType::vector(4, Sign::Unsigned)),
+        names: [("D0", 6), ("D1", 7), ("F", 8)]
+            .into_iter()
+            .map(|(name, value)| EnumName {
+                name: name.to_owned(),
+                value: Vec4::from_u128(4, value),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    });
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(
+        scope.get("p"),
+        Some(&Binding::variable(abc.clone())),
+        "the port has the enum's type"
+    );
+    assert_eq!(
+        scope.get("B"),
+        Some(&Binding::constant(
+            abc.clone(),
+            Value::Int(Vec4::from_u128(32, 5), Sign::Signed)
+        )),
+        "a name is a constant of the enum's type"
+    );
+    assert_eq!(
+        ty("fd"),
+        DataType::Array(ArrayType {
+            element: Box::new(four.clone()),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+        })
+    );
+    assert_eq!(ty("q"), four);
+    assert_eq!(ty("g"), int_enum(&[("G", 3), ("H", 4)]));
+    assert_eq!(ty("e"), ty("g"));
+    assert_eq!(ty("k"), int_enum(&[("K0", 0), ("K1", 1)]));
+    assert_eq!(typed_sv(&scope, "d"), DataType::vector(8, Sign::Unsigned));
+    for (expression, expected) in [
+        ("A", 0),
+        ("B", 5),
+        ("C", 6),
+        ("N", 11),
+        ("M", 32),
+        ("D0", 6),
+        ("D1", 7),
+        ("F", 8),
+        ("K", 4),
+        ("Q", 8),
+        ("S", 2),
+        ("$bits(D1)", 4),
+        ("A.next()", 5),
+        ("C.prev()", 5),
+        ("p.num()", 3),
+        ("q.num()", 3),
+        ("G", 3),
+        ("H", 4),
+        ("K1", 1),
+        ("FB", 54),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert!(iapyx::typing::Resolver::is_net(&scope, "p"));
+    assert!(!iapyx::typing::Resolver::is_net(&scope, "q"));
+    // A port whose type is a typedef the scope knows before the ports are
+    // read has the typedef's type.
+    let mut scope = scope_of_sv("typedef enum { X = 3, Y } e_t;");
+    let parse = Language::SystemVerilog.parse("module m(output e_t o, input e_t i[2]);");
+    let mut diagnostics = Diagnostics::new();
+    scope.add_ports(&common::module_decl(&parse), &mut diagnostics);
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    let xy = int_enum(&[("X", 3), ("Y", 4)]);
+    assert_eq!(scope.get("o"), Some(&Binding::variable(xy.clone())));
+    assert_eq!(
+        scope.get("i"),
+        Some(&Binding::variable(DataType::Array(ArrayType {
+            element: Box::new(xy),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+        })))
+    );
+    assert_eq!(eval_sv(&scope, "Y").to_i128(), Some(4));
+}
+
+/// What breaks a rule of a port is reported where it is written: a name
+/// two ports declare, a name a port and a declaration of the body declare,
+/// the name of an enum written as a port's type and a port, a default value
+/// that is not a constant or that cannot take the port's type. A `.name`
+/// port binds nothing, a header of names declares no port, and an interface
+/// port is reported as unsupported, its names bound to no type.
+#[test]
+fn ports_of_a_module_header_report_what_breaks_a_rule_where_it_is_written() {
+    for (ports, declarations, construct, message) in [
+        (
+            "input int a, output a",
+            "",
+            "a",
+            "`a` is declared twice in this scope",
+        ),
+        (
+            "input int a",
+            "int a;",
+            "a",
+            "`a` is declared twice in this scope",
+        ),
+        (
+            "input enum { A, B } p",
+            "int A;",
+            "A",
+            "`A` is declared twice in this scope",
+        ),
+        (
+            "input enum { A, B } p, output logic A",
+            "",
+            "A",
+            "`A` is declared twice in this scope",
+        ),
+        ("inout wire q = 7", "", "7", "an inout port cannot have a default value"),
+        ("inout wire q, r = 1 + 2", "", "1 + 2", "an inout port cannot have a default value"),
+        ("wire q = 3", "", "3", "an inout port cannot have a default value"),
+        ("ref int q = 4", "", "4", "a ref port cannot have a default value"),
+        (
+            "input int a = b",
+            "",
+            "b",
+            "`b` is not a name this scope knows",
+        ),
+        (
+            "input logic a, input logic b = a",
+            "",
+            "a",
+            "`a` is a variable: a constant expression may only read",
+        ),
+        (
+            "input logic a, b = a",
+            "",
+            "a",
+            "`a` is a variable: a constant expression may only read",
+        ),
+        (
+            "input enum { A, B } s = 3",
+            "",
+            "3",
+            "`3` is a value of type `logic signed [31:0]`, and the target has type `enum int { A, B }`",
+        ),
+        (
+            "output enum { A, B } s = 3",
+            "",
+            "3",
+            "`3` is a value of type `logic signed [31:0]`, and the target has type `enum int { A, B }`",
+        ),
+    ] {
+        let (scope, diagnostics, source) = ports_reporting(ports, declarations);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0].message.contains(message),
+            "{source}: {}",
+            errors[0].message
+        );
+        let (start, end) = (
+            errors[0].range.start.as_usize(),
+            errors[0].range.end.as_usize(),
+        );
+        assert_eq!(&source[start..end], construct, "{source}");
+        match ports {
+            "input int a, output a" => {
+                assert_eq!(scope.get("a"), Some(&Binding::variable(DataType::int())));
+                assert!(iapyx::typing::Resolver::is_net(&scope, "a"));
+            }
+            "input enum { A, B } p, output logic A" => {
+                assert_eq!(eval_sv(&scope, "A").to_i128(), Some(0));
+            }
+            _ => {}
+        }
+    }
+    // A `.name` port binds nothing, and a header of names declares no port.
+    let (scope, diagnostics, _) = ports_reporting("input .x(y), input int y", "");
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    assert!(scope.get("x").is_none());
+    assert_eq!(scope.get("y"), Some(&Binding::variable(DataType::int())));
+    let (scope, diagnostics, _) = ports_reporting("a, b", "");
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    assert!(scope.get("a").is_none());
+    assert!(scope.get("b").is_none());
+    // An interface port is reported as unsupported where it is written, and
+    // its names are bound to no type, so a use of one reports no unknown name.
+    for (ports, construct, name) in [
+        ("interface b, input int x", "interface b", "b"),
+        ("bus.slave s, input int x", "bus.slave s", "s"),
+        ("interface.slave s, input int x", "interface.slave s", "s"),
+        ("bus s, input int x", "bus s", "s"),
+    ] {
+        let (scope, diagnostics, source) = ports_reporting(ports, "");
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        let unsupported = diagnostics.unsupported_constructs();
+        assert_eq!(
+            unsupported.len(),
+            1,
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            &source[unsupported[0].range.start.as_usize()..unsupported[0].range.end.as_usize()],
+            construct,
+            "{source}"
+        );
+        assert_eq!(
+            scope.get(name),
+            Some(&Binding::variable(DataType::Error)),
+            "{source}"
+        );
+        let mut read = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, name, &mut read).is_none());
+        assert_eq!(
+            read.messages(),
+            [format!(
+                "`{name}` is a variable: a constant expression may only read parameters, \
+                 localparams, specparams, genvars and the members of enums"
+            )],
+            "{source}: the port is no unknown name"
+        );
+    }
+}
+
+#[test]
+fn bare_ports_inherit_the_error_type_of_an_unsupported_interface() {
+    let (scope, diagnostics, source) = ports_reporting(
+        "input logic [7:0] a, bus.master x, b[2], c, input logic d",
+        "",
+    );
+    assert!(
+        diagnostics.errors().is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(diagnostics.unsupported_constructs().len(), 1, "{source}");
+    for name in ["x", "b", "c"] {
+        assert_eq!(
+            scope.get(name),
+            Some(&Binding::variable(DataType::Error)),
+            "{name}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "$bits(a)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "$bits(d)").to_i128(), Some(1));
+}
+
+/// The parameters of a module's `#( ... )` list are constants of its scope
+/// (IEEE 1364-2005 §12.2.1, §3.11; IEEE 1800-2017 §A.1.3.1, §6.20.2,
+/// §6.20.3), declared before its ports and the items of its body: each by
+/// its name, with the type it writes and its default value, as a
+/// `parameter` or a `localparam` of the body is. `parameter` is written once
+/// for the elements that follow it. A type parameter binds a type, and a
+/// name alone after a type parameter binds a type too. An untyped parameter
+/// has the type of its value. A default reads the parameters before it, the
+/// ranges of the ports and the declarations of the body read every one, and
+/// so does a constant function.
+#[test]
+fn parameter_ports_of_a_module_header_are_declared_in_the_scope() {
+    let scope = scope_of_sv_params(
+        "parameter W = 8, N = W + 1, localparam L = W * 2, parameter type T = logic [3:0], \
+         parameter int K = 3, parameter logic [7:0] V = 8'hA5, parameter real R = 1.5, \
+         parameter integer I = -7, parameter signed [3:0] S = -1, parameter bit [3:0] B = 3, \
+         parameter logic [7:0] A [2] = '{8'h01, 8'h23}",
+        "input logic [W-1:0] a, output T y, input logic [N-1:0] b",
+        "localparam int K2 = W + N + L + K + I; \
+         function automatic int f(); return W * 1000 + N * 100 + L; endfunction \
+         localparam int FK = f();",
+    );
+    let thirty_two = DataType::vector(32, Sign::Signed);
+    for (name, value) in [("W", 8), ("N", 9), ("L", 16)] {
+        assert_eq!(
+            scope.get(name),
+            Some(&Binding::constant(
+                thirty_two.clone(),
+                Value::int(value, 32, Sign::Signed)
+            )),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        scope.get("T"),
+        Some(&Binding::Type(DataType::vector(4, Sign::Unsigned))),
+        "a type parameter binds a type"
+    );
+    assert_eq!(
+        scope.get("K"),
+        Some(&Binding::constant(
+            DataType::int(),
+            Value::int(3, 32, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("V"),
+        Some(&Binding::constant(
+            DataType::vector(8, Sign::Unsigned),
+            Value::int(0xA5, 8, Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("R"),
+        Some(&Binding::constant(DataType::real(), Value::Real(1.5)))
+    );
+    assert_eq!(
+        scope.get("I"),
+        Some(&Binding::constant(
+            DataType::integer(),
+            Value::int(-7, 32, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("S"),
+        Some(&Binding::constant(
+            DataType::vector(4, Sign::Signed),
+            Value::int(-1, 4, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("B"),
+        Some(&Binding::constant(
+            vector(ElementType::Bit, Sign::Unsigned, &[Range::new(3, 0)]),
+            Value::int(3, 4, Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("A"),
+        Some(&Binding::constant(
+            DataType::Array(ArrayType {
+                element: Box::new(DataType::vector(8, Sign::Unsigned)),
+                dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+            }),
+            Value::Array(vec![
+                Value::int(0x01, 8, Sign::Unsigned),
+                Value::int(0x23, 8, Sign::Unsigned)
+            ])
+        ))
+    );
+    // The ports read the parameters before them.
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(ty("a"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("y"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(ty("b"), DataType::vector(9, Sign::Unsigned));
+    // The items of the body and a constant function read them alike.
+    assert_eq!(eval_sv(&scope, "K2").to_i128(), Some(29));
+    assert_eq!(eval_sv(&scope, "FK").to_i128(), Some(8916));
+    assert_eq!(eval_sv(&scope, "$bits(V)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "A[1] + A[0]").to_i128(), Some(0x24));
+    assert_eq!(eval_sv(&scope, "$bits(B)").to_i128(), Some(4));
+    assert_eq!(typed_sv(&scope, "S"), DataType::vector(4, Sign::Signed));
+    assert_eq!(eval_sv(&scope, "S < 0").to_i128(), Some(1));
+}
+
+/// The parameters of a Verilog-2005 header are declared alike (IEEE
+/// 1364-2005 §12.2.1, §3.11): `parameter` with an optional `integer`, a
+/// range and `signed`, and a name alone continuing the declaration.
+#[test]
+fn parameter_ports_of_a_verilog_header_are_declared_in_the_scope() {
+    let scope = common::scope_of_params(
+        "parameter W = 8, N = W + 1, parameter integer I = -3, parameter signed [7:0] S = -1, \
+         parameter [3:0] V = 4'hB",
+        "input [W-1:0] a, output [N-1:0] y",
+        "localparam K = W + N + I + S + V; \
+         function f; input integer x; f = W * 10 + N; endfunction \
+         localparam FK = f(0);",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(ty("W"), DataType::vector(32, Sign::Signed));
+    assert_eq!(ty("N"), DataType::vector(32, Sign::Signed));
+    assert_eq!(ty("I"), DataType::integer());
+    assert_eq!(ty("S"), DataType::vector(8, Sign::Signed));
+    assert_eq!(ty("V"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(eval(&scope, "W").to_i128(), Some(8));
+    assert_eq!(eval(&scope, "N").to_i128(), Some(9));
+    assert_eq!(eval(&scope, "I").to_i128(), Some(-3));
+    assert_eq!(eval(&scope, "S").to_i128(), Some(-1));
+    assert_eq!(eval(&scope, "V").to_i128(), Some(0xB));
+    assert_eq!(ty("a"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("y"), DataType::vector(9, Sign::Unsigned));
+    assert_eq!(eval(&scope, "$bits(y)").to_i128(), Some(9));
+    // An unsigned operand makes the sum unsigned, so `S` and `I` add their
+    // bits (IEEE 1364-2005 §5.5.1).
+    assert_eq!(eval(&scope, "K").to_i128(), Some(280));
+    assert_eq!(eval(&scope, "FK").to_i128(), Some(1));
+}
+
+/// A name alone in the list continues the declaration before it and has
+/// its type (IEEE 1364-2005 §12.2.1; IEEE 1800-2017 §A.1.3.1):
+/// `parameter int W = 8'd7, N = W + 32'd1` makes `N` an `int`, and
+/// `parameter signed [7:0] S = -4'd3, T = 8'd9` an eight-bit signed `T`. A
+/// `data_type` alone declares for the names after it too. A keyword, a type
+/// or a signing starts a declaration anew, and an untyped one continues
+/// untyped.
+#[test]
+fn a_name_alone_in_a_parameter_port_list_continues_the_declaration_before_it() {
+    let scope = scope_of_sv_params(
+        "parameter int W = 8'd7, N = W + 32'd1, parameter signed [7:0] S = -4'd3, T = 8'd9, \
+         parameter [3:0] V = 1, U = 9, parameter logic [7:0] P = 8'h0F, Q = P + 32'd1, \
+         parameter real R = 1.5, R2 = 3, parameter unsigned X = -8'sd1, Y = 7, \
+         parameter type TY = logic [3:0], T2 = int, localparam L = 1, M = 2, \
+         parameter K = 5, (* keep *) parameter J = 6, I = 7",
+        "input logic [N-1:0] a",
+        "",
+    );
+    assert_eq!(
+        scope.get("N"),
+        Some(&Binding::constant(
+            DataType::int(),
+            Value::int(8, 32, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("T"),
+        Some(&Binding::constant(
+            DataType::vector(8, Sign::Signed),
+            Value::int(9, 8, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("U"),
+        Some(&Binding::constant(
+            DataType::vector(4, Sign::Unsigned),
+            Value::int(9, 4, Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("Q"),
+        Some(&Binding::constant(
+            DataType::vector(8, Sign::Unsigned),
+            Value::int(16, 8, Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("R2"),
+        Some(&Binding::constant(DataType::real(), Value::Real(3.0)))
+    );
+    assert_eq!(scope.get("T2"), Some(&Binding::Type(DataType::int())));
+    for (name, value) in [("M", 2), ("K", 5), ("J", 6), ("I", 7)] {
+        assert_eq!(
+            scope.get(name),
+            Some(&Binding::constant(
+                DataType::vector(32, Sign::Signed),
+                Value::int(value, 32, Sign::Signed)
+            )),
+            "{name}"
+        );
+    }
+    for (name, bits) in [
+        ("W", 32),
+        ("N", 32),
+        ("S", 8),
+        ("T", 8),
+        ("V", 4),
+        ("U", 4),
+        ("P", 8),
+        ("Q", 8),
+        ("X", 8),
+        ("Y", 32),
+        ("K", 32),
+        ("J", 32),
+        ("I", 32),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(bits),
+            "{name}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "Q").to_i128(), Some(16));
+    assert_eq!(eval_sv(&scope, "$bits(a)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "X").to_i128(), Some(255));
+    assert_eq!(eval_sv(&scope, "Y < 0").to_i128(), Some(0));
+
+    // A `data_type` with no keyword declares for the names after it.
+    let scope = scope_of_sv_params(
+        "int W = 8'd7, N = W + 32'd1, logic [7:0] P = 8'h0F, Q = P + 32'd1",
+        "",
+        "",
+    );
+    assert_eq!(
+        scope.get("N"),
+        Some(&Binding::constant(
+            DataType::int(),
+            Value::int(8, 32, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("Q"),
+        Some(&Binding::constant(
+            DataType::vector(8, Sign::Unsigned),
+            Value::int(16, 8, Sign::Unsigned)
+        ))
+    );
+
+    // Read as Verilog-2005, a range and a signing continue alike.
+    let scope = common::scope_of_params(
+        "parameter signed [7:0] S = -4'd3, T = 8'd9, parameter [3:0] V = 1, W = 9, \
+         parameter integer I = -3, J = 4",
+        "",
+        "",
+    );
+    assert_eq!(
+        scope.get("T"),
+        Some(&Binding::constant(
+            DataType::vector(8, Sign::Signed),
+            Value::int(9, 8, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("W"),
+        Some(&Binding::constant(
+            DataType::vector(4, Sign::Unsigned),
+            Value::int(9, 4, Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("J"),
+        Some(&Binding::constant(
+            DataType::integer(),
+            Value::int(4, 32, Sign::Signed)
+        ))
+    );
+}
+
+/// A default value of a parameter port calls a constant function declared
+/// in the body of the module, as the range of a port does (IEEE 1800-2017
+/// §6.20.2, §13.4): each callee reads the constants visible at its own
+/// declaration, and the type of a port declared after the parameter
+/// through what the header has resolved. A callee that reads a constant
+/// declared after it is an error at that name, and a default whose callee
+/// reads the parameter it gives a value is an error too.
+#[test]
+fn defaults_of_parameter_ports_call_module_functions() {
+    let scope = scope_of_sv_params(
+        "parameter W = width(), N = nbytes(), M = N + W",
+        "input wire [W-1:0] a, input wire [7:0] d = seven()",
+        "localparam int V = 4;
+         function automatic int width(); return V * 2; endfunction
+         function automatic int nbytes(); return $bits(d); endfunction
+         function automatic logic [7:0] seven(); return W - 1; endfunction",
+    );
+    for (expression, expected) in [("$bits(a)", 8), ("N", 8), ("M", 16)] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(
+        scope.get("d"),
+        Some(&Binding::variable(DataType::vector(8, Sign::Unsigned)))
+    );
+
+    for (header, declarations, at, name) in [
+        (
+            "#(parameter W = width())",
+            "function automatic int width(); return LATE; endfunction \
+             localparam int LATE = 8;",
+            "LATE",
+            "LATE",
+        ),
+        (
+            "#(parameter W = f())",
+            "function automatic int f(); return W + 1; endfunction",
+            "W + 1",
+            "W",
+        ),
+    ] {
+        let (_, diagnostics, source) = header_reporting(header, declarations);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(errors[0].range.start.as_usize(), source.find(at).unwrap());
+        assert!(
+            errors[0].message.contains(&format!("`{name}`")),
+            "{}",
+            errors[0].message
+        );
+    }
+}
+
+/// A name that a parameter port and another parameter of the list, a port
+/// or an item of the body both declare is reported at the second
+/// declaration, and the first binding stands, as for any name a scope
+/// declares twice. Both references refuse each of these programs at the
+/// second declaration.
+#[test]
+fn a_name_a_parameter_port_and_a_port_or_the_body_declare_is_reported_at_the_second() {
+    for (header, declarations, second, stands) in [
+        ("#(parameter W = 1, W = 2)", "", "W = 2", ("W", 1)),
+        (
+            "#(parameter W = 1, localparam L = 2, W = 3)",
+            "",
+            "W = 3",
+            ("W", 1),
+        ),
+        (
+            "#(parameter W = 1, parameter type W = logic)",
+            "",
+            "W = logic",
+            ("W", 1),
+        ),
+        (r"#(parameter \W = 1, W = 2)", "", "W = 2", ("W", 1)),
+        ("#(parameter W = 1)(input W)", "", "W)", ("W", 1)),
+        (
+            "#(parameter W = 1)(input logic [7:0] a)",
+            "parameter W = 2;",
+            "W = 2;",
+            ("W", 1),
+        ),
+        (
+            "#(parameter W = 1)",
+            "localparam W = 2;",
+            "W = 2;",
+            ("W", 1),
+        ),
+        ("#(parameter W = 1)", "int W;", "W;", ("W", 1)),
+        ("#(parameter W = 1)", "wire W;", "W;", ("W", 1)),
+        ("#(parameter W = 1)", "typedef logic W;", "W;", ("W", 1)),
+        (
+            "#(parameter f = 1)",
+            "function automatic int f(); return 5; endfunction",
+            "f()",
+            ("f", 1),
+        ),
+        (
+            "#(parameter enum { A, B = 5 } E = A)(input int A)",
+            "",
+            "A);",
+            ("A", 0),
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, declarations);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0]
+                .message
+                .contains("is declared twice in this scope"),
+            "{source}: {}",
+            errors[0].message
+        );
+        // The report starts at the name of the second declaration.
+        assert_eq!(
+            errors[0].range.start.as_usize(),
+            source.find(second).unwrap(),
+            "{source}"
+        );
+        assert_eq!(
+            eval_sv(&scope, stands.0).to_i128(),
+            Some(stands.1),
+            "{source}"
+        );
+    }
+}
+
+/// The names of an enum a parameter port writes as its type are constants
+/// of the enum's type in the module's scope (IEEE 1800-2017 §6.19), bound
+/// before the default reads them, for a parameter declared after it, for a
+/// name alone that continues the declaration, for an item of the body and
+/// for a constant function. A parameter port whose type is a typedef the
+/// scope knows has the typedef's type.
+#[test]
+fn enums_written_as_the_type_of_a_parameter_port_bind_their_names_in_the_scope() {
+    let scope = scope_of_sv_params(
+        "parameter enum { A, B = 5, C } E = B, F = C, \
+         parameter enum logic [3:0] { D[2] = 6, G } H = D1, parameter int N = B + C, \
+         parameter int O = int'(F)",
+        "input logic [7:0] p",
+        "localparam int X = B + C + int'(F), Y = int'(E), Z = A, DB = $bits(D1), HB = $bits(H); \
+         function automatic int f(); return B * 10 + C + int'(F) + G; endfunction \
+         localparam int FX = f();",
+    );
+    let abc = int_enum(&[("A", 0), ("B", 5), ("C", 6)]);
+    let name = |value: u128| Value::Int(Vec4::from_u128(32, value), Sign::Signed);
+    for (binding, value) in [("E", 5), ("F", 6), ("B", 5), ("C", 6), ("A", 0)] {
+        assert_eq!(
+            scope.get(binding),
+            Some(&Binding::constant(abc.clone(), name(value))),
+            "{binding}"
+        );
+    }
+    let four = DataType::Enum(EnumType {
+        base: Box::new(DataType::vector(4, Sign::Unsigned)),
+        names: [("D0", 6), ("D1", 7), ("G", 8)]
+            .into_iter()
+            .map(|(name, value)| EnumName {
+                name: name.to_owned(),
+                value: Vec4::from_u128(4, value),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    });
+    assert_eq!(
+        scope.get("H"),
+        Some(&Binding::constant(
+            four.clone(),
+            Value::Int(Vec4::from_u128(4, 7), Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("D1"),
+        Some(&Binding::constant(
+            four,
+            Value::Int(Vec4::from_u128(4, 7), Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("N"),
+        Some(&Binding::constant(
+            DataType::int(),
+            Value::int(11, 32, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("O"),
+        Some(&Binding::constant(
+            DataType::int(),
+            Value::int(6, 32, Sign::Signed)
+        ))
+    );
+    for (expression, expected) in [
+        ("X", 17),
+        ("Y", 5),
+        ("Z", 0),
+        ("DB", 4),
+        ("HB", 4),
+        ("FX", 70),
+        ("$bits(E)", 32),
+        ("$bits(F)", 32),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+
+    // A typedef the scope knows gives its type.
+    let mut scope = scope_of_sv("typedef enum { X = 3, Y } e_t;");
+    let (header, _) = ("#(parameter e_t P = Y, Q = X)", ());
+    let source = format!("module m{header};\nendmodule\n");
+    let parse = Language::SystemVerilog.parse(&source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut diagnostics = Diagnostics::new();
+    scope.add_ports(&common::module_decl(&parse), &mut diagnostics);
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    let xy = int_enum(&[("X", 3), ("Y", 4)]);
+    assert_eq!(
+        scope.get("P"),
+        Some(&Binding::constant(xy.clone(), name(4)))
+    );
+    assert_eq!(scope.get("Q"), Some(&Binding::constant(xy, name(3))));
+}
+
+/// An enum written as a type parameter's default introduces its enumerators
+/// in the parameter's scope, even when later type parameters name that type.
+#[test]
+fn enum_defaults_of_type_parameter_ports_bind_their_names() {
+    let scope = scope_of_sv_params(
+        "parameter type T = enum { A = 3, B }, U = T, parameter int W = B",
+        "",
+        "localparam U V = A; localparam int N = B;",
+    );
+    let ty = int_enum(&[("A", 3), ("B", 4)]);
+    assert_eq!(scope.get("T"), Some(&Binding::Type(ty.clone())));
+    assert_eq!(scope.get("U"), Some(&Binding::Type(ty.clone())));
+    assert_eq!(
+        scope.get("B"),
+        Some(&Binding::constant(ty, Value::int(4, 32, Sign::Signed)))
+    );
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "V").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "N").to_i128(), Some(4));
+
+    let (scope, diagnostics, source) = header_reporting(
+        "#(parameter int A = 9, parameter type T = enum { A = 3, B })",
+        "",
+    );
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
+    assert_eq!(
+        errors[0].range.start.as_usize(),
+        source.find("A = 3").unwrap()
+    );
+    assert_eq!(eval_sv(&scope, "A").to_i128(), Some(9));
+    assert_eq!(eval_sv(&scope, "B").to_i128(), Some(4));
+}
+
+/// Header and body time literals use the same module time scale, including
+/// when a default must be retried after resolving a later type parameter.
+#[test]
+fn parameter_port_defaults_use_the_module_time_scale() {
+    let scope = scope_of_sv_params(
+        "parameter time W = 2ns",
+        "",
+        "timeunit 1ps; timeprecision 1ps; localparam time V = 2ns;",
+    );
+    assert_eq!(eval_sv(&scope, "W").to_u128(), Some(2000));
+    assert_eq!(eval_sv(&scope, "V").to_u128(), Some(2000));
+
+    let scope = scope_of_sv_params(
+        "parameter time W = 2ns + f(), parameter type T = logic [7:0]",
+        "",
+        "timeunit 1ps / 1ps; function automatic int f(); return $bits(T); endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "W").to_u128(), Some(2008));
+}
+
+/// A localparam cannot obtain a missing default from an instance. This
+/// applies to value and type parameters until an explicit parameter keyword
+/// changes the declaration, including when a different data type is written.
+#[test]
+fn localparam_ports_require_defaults() {
+    for header in [
+        "#(localparam int K)",
+        "#(localparam int P = 1, K)",
+        "#(localparam int P = 1, int K)",
+        "#(localparam int P = 1, type K)",
+        "#(localparam type P = int, byte K)",
+        "#(localparam int P = 1, bit Q = 0, K)",
+        "#(localparam int P = 1, (* keep = 1 *) type K)",
+        "#(localparam K)",
+        "#(localparam type K)",
+        "#(localparam type P = int, K)",
+    ] {
+        let (_, diagnostics, source) = header_reporting(header, "");
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(errors[0].range.start.as_usize(), source.find("K").unwrap());
+        assert!(
+            errors[0].message.contains("localparam"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains("default"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+    }
+
+    let (scope, diagnostics, source) = header_reporting(
+        "#(localparam int P = 1, parameter int K, L, type T, logic [7:0] B)",
+        "",
+    );
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    for name in ["K", "L"] {
+        assert_eq!(scope.get(name), Some(&Binding::variable(DataType::int())));
+    }
+    assert!(scope.get("T").unwrap().value().is_none());
+    assert_eq!(
+        scope.get("B"),
+        Some(&Binding::variable(DataType::vector(8, Sign::Unsigned)))
+    );
+}
+
+/// Only a type parameter can take a data type as its default.
+#[test]
+fn parameter_defaults_must_match_the_declaration_kind() {
+    for (header, body, at) in [
+        ("#(parameter int P = int)", "", "int)"),
+        ("#(parameter int Q = 1, P = int)", "", "int)"),
+        ("#(parameter P = int)", "", "int)"),
+        ("#(parameter type T = int, int P = int)", "", "int)"),
+        ("#(parameter int Q = 1, (* keep = 1 *) P = int)", "", "int)"),
+        ("", "localparam int P = int;", "int;"),
+        ("", "localparam int Q = 1, P = int;", "int;"),
+        ("", "localparam P = int;", "int;"),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, body);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(errors[0].range.start.as_usize(), source.find(at).unwrap());
+        assert!(
+            errors[0].message.contains("value parameter"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(scope.get("P").is_none(), "{source}");
+    }
+
+    let (_, diagnostics, source) = header_reporting(
+        "",
+        "function automatic int f(); localparam int P = int; return 0; endfunction \
+         localparam int R = f();",
+    );
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+    assert_eq!(
+        errors[0].range.start.as_usize(),
+        source.find("int;").unwrap()
+    );
+    assert!(errors[0].message.contains("value parameter"));
+
+    let scope = scope_of_sv_params(
+        "parameter type T = int, U = logic [3:0], type(7) P = 7",
+        "output U y",
+        "localparam type C = int, D = logic; localparam type(P) Q = 8; \
+         function automatic int f(); localparam type X = int; localparam type(P) Y = 9; return X'(Y); endfunction \
+         localparam int R = f();",
+    );
+    assert_eq!(scope.get("T"), Some(&Binding::Type(DataType::int())));
+    assert_eq!(scope.get("C"), Some(&Binding::Type(DataType::int())));
+    assert_eq!(scope.get("D"), Some(&Binding::Type(DataType::logic())));
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(7));
+    assert_eq!(eval_sv(&scope, "Q").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(9));
+}
+
+/// A signing or packed dimension with an implicit base requires an
+/// explicit parameter or localparam keyword (IEEE 1800 Annex A.1.3.1).
+#[test]
+fn implicit_types_of_parameter_ports_require_a_keyword() {
+    for implicit in [
+        "signed",
+        "unsigned",
+        "[3:0]",
+        "signed [3:0]",
+        "unsigned [3:0]",
+    ] {
+        for prefix in [
+            "",
+            "parameter int P = 1, ",
+            "localparam int P = 1, (* keep = 1 *) ",
+        ] {
+            let header = format!("#({prefix}{implicit} K = 2)");
+            let (_, diagnostics, source) = header_reporting(&header, "");
+            let errors = diagnostics.errors();
+            assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+            assert_eq!(
+                errors[0].range.start.as_usize(),
+                source.find(implicit).unwrap()
+            );
+            assert!(
+                errors[0].message.contains("requires"),
+                "{source}: {:?}",
+                diagnostics.messages()
+            );
+            assert!(
+                errors[0].message.contains("keyword"),
+                "{source}: {:?}",
+                diagnostics.messages()
+            );
+        }
+    }
+
+    let scope = scope_of_sv_params(
+        "parameter int P = 1, parameter signed [3:0] K = 2, L = 3, \
+         logic signed [3:0] M = 2, N = 3, localparam [3:0] O = 2, R = 3",
+        "",
+        "",
+    );
+    for name in ["K", "L", "M", "N", "O", "R"] {
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(4)
+        );
+    }
+}
+
+/// A type parameter is a `type_assignment`, a name and an optional data
+/// type (IEEE 1800-2017 §A.2.4, §6.20.3): only the `param_assignment` of a
+/// value parameter writes unpacked dimensions after its name. A dimension
+/// after the name of a type parameter is reported where it is written, in
+/// a header, in a body and in a constant function, and the name is bound
+/// to no type that a later declaration could read.
+#[test]
+fn type_parameters_take_no_unpacked_dimensions() {
+    for (header, body) in [
+        (
+            "#(parameter type A[2] = int, parameter int W = $bits(A))",
+            "",
+        ),
+        ("#(parameter type T = int, A[2] = int)", ""),
+        ("#(type A[2] = int)", ""),
+        ("#(parameter int P = 1, type A[2] = int)", ""),
+        ("#((* keep = 1 *) parameter type A[2] = int)", ""),
+        ("#(parameter type T = int, (* keep = 1 *) A[2] = int)", ""),
+        ("#(localparam type A[2][3] = int)", ""),
+        ("#(parameter type A[] = int)", ""),
+        ("#(parameter type A[$] = int)", ""),
+        ("#(parameter type A[int] = int)", ""),
+        ("#(parameter type A[2] = enum { X, Y })", ""),
+        ("#(parameter type A[2])", ""),
+        ("#(parameter type T, A[2])", ""),
+        (
+            "#(parameter type A[2] = int)",
+            "localparam int W = $bits(A);",
+        ),
+        ("#(parameter type A[2] = int)", "A v;"),
+        (
+            "",
+            "localparam type A[2] = int; localparam int W = $bits(A);",
+        ),
+        ("", "parameter type T = int, A[2] = int;"),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, body);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(
+            errors[0].range.start.as_usize(),
+            source.find("A[").unwrap() + 1,
+            "{source}"
+        );
+        assert!(
+            errors[0].message.contains("type parameter"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains("dimension"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+        assert_eq!(
+            scope.get("A"),
+            Some(&Binding::Type(DataType::Error)),
+            "{source}"
+        );
+        assert!(scope.get("W").is_none(), "{source}");
+        for name in ["X", "Y"] {
+            assert!(scope.get(name).is_none(), "{source}: {name}");
+        }
+    }
+
+    // A localparam still requires its default, reported at the name.
+    let (_, diagnostics, source) = header_reporting("#(localparam type A[2])", "");
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 2, "{source}: {:?}", diagnostics.messages());
+    assert!(errors[0].message.contains("default"), "{source}");
+    assert_eq!(errors[0].range.start.as_usize(), source.find("A[").unwrap());
+    assert!(errors[1].message.contains("dimension"), "{source}");
+    assert_eq!(
+        errors[1].range.start.as_usize(),
+        source.find("A[").unwrap() + 1
+    );
+
+    let (_, diagnostics, source) = header_reporting(
+        "",
+        "function automatic int f(); localparam type X[2] = int; return 0; endfunction \
+         localparam int R = f();",
+    );
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+    assert_eq!(
+        errors[0].range.start.as_usize(),
+        source.find("X[").unwrap() + 1
+    );
+    assert!(errors[0].message.contains("type parameter"));
+    assert!(errors[0].message.contains("dimension"));
+
+    // The dimensions of a value parameter are its own, after a type
+    // parameter too: one of the type the type parameter names, and one that
+    // writes a data type without a keyword.
+    let scope = scope_of_sv_params(
+        "parameter type T = byte, U = int, parameter T A[2] = '{1, 2}, B[3] = '{3, 4, 5}, \
+         shortint C[2] = '{6, 7}, parameter int W = $bits(A) + $bits(B) + $bits(C)",
+        "",
+        "localparam type L = logic [3:0]; localparam L D[2] = '{8, 9}; \
+         localparam int V = $bits(D);",
+    );
+    assert_eq!(
+        scope.get("T"),
+        Some(&Binding::Type(vector(ElementType::Byte, Sign::Signed, &[])))
+    );
+    assert_eq!(scope.get("U"), Some(&Binding::Type(DataType::int())));
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(16 + 24 + 32));
+    assert_eq!(eval_sv(&scope, "$size(B)").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "C[1]").to_i128(), Some(7));
+    assert_eq!(eval_sv(&scope, "V").to_i128(), Some(8));
+}
+
+/// The parameter port list of a Verilog-2005 module is a list of
+/// `parameter_declaration`s (IEEE 1364-2005 §12.2.1, §A.1.3), so its first
+/// element writes `parameter`; a name alone after it continues that
+/// declaration. A list that starts with a name is IEEE 1800's
+/// `list_of_param_assignments` (IEEE 1800-2017 §A.1.3), and read as
+/// Verilog-2005 it is reported at that name, once, with the names still
+/// bound.
+#[test]
+fn a_verilog_header_requires_its_first_parameter_keyword() {
+    for (header, body, at) in [
+        ("#(N=2, M=3)()", "", "N=2"),
+        ("#(N=2, parameter M=3)()", "", "N=2"),
+        ("#(N=2, M=3)(input [N-1:0] a, output [M-1:0] y)", "", "N=2"),
+        ("#(N=2, M=3)", "", "N=2"),
+        ("#((* keep *) N=2, M=3)()", "", "N=2"),
+        ("#(\\N =2, M=3)()", "", "\\N "),
+        (
+            "#(N=f(0), M=3)(input [N-1:0] a)",
+            "function integer f; input integer x; f = x + 2; endfunction",
+            "N=f",
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting_in(Language::Verilog2005, header, body);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(
+            errors[0].range.start.as_usize(),
+            source.find(at).unwrap(),
+            "{source}"
+        );
+        assert!(
+            errors[0].message.contains("`parameter`"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains("SystemVerilog"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+        assert_eq!(eval(&scope, "N").to_i128(), Some(2), "{source}");
+        assert_eq!(eval(&scope, "M").to_i128(), Some(3), "{source}");
+
+        // IEEE 1800 reads the same list without a keyword.
+        let (scope, diagnostics, source) =
+            header_reporting_in(Language::SystemVerilog, header, body);
+        assert!(
+            diagnostics.is_empty(),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(eval_sv(&scope, "N").to_i128(), Some(2), "{source}");
+        assert_eq!(eval_sv(&scope, "M").to_i128(), Some(3), "{source}");
+    }
+
+    // With the keyword the list is valid in both, a name alone continuing it.
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        for header in [
+            "#(parameter N=2, M=3)()",
+            "#(parameter N=2, parameter M=3)()",
+            "#((* keep *) parameter N=2, M=3)(input [N-1:0] a)",
+            "#(parameter integer N=2, M=3)",
+            "#(parameter signed [3:0] N=2, M=3)()",
+        ] {
+            let (scope, diagnostics, source) = header_reporting_in(language, header, "");
+            assert!(
+                diagnostics.is_empty(),
+                "{language:?} {source}: {:?}",
+                diagnostics.messages()
+            );
+            assert_eq!(
+                eval(&scope, "N").to_i128(),
+                Some(2),
+                "{language:?} {source}"
+            );
+            assert_eq!(
+                eval(&scope, "M").to_i128(),
+                Some(3),
+                "{language:?} {source}"
+            );
+        }
+    }
+}
+
+/// What breaks a rule of a parameter port is reported where it is written:
+/// a default that reads a parameter declared after it, a port or a
+/// variable, neither of which a constant expression may read where the
+/// default stands, a type that is not known, and a parameter of a header
+/// without a default, which has the type it writes and no value.
+#[test]
+fn parameter_ports_report_what_breaks_a_rule_where_it_is_written() {
+    for (header, declarations, at, message) in [
+        (
+            "#(parameter W = M, M = 4)",
+            "",
+            "M, M = 4",
+            "`M` is not a name this scope knows",
+        ),
+        (
+            "#(parameter W = v + 1)(input logic [7:0] v)",
+            "",
+            "v + 1",
+            "`v` is not a name this scope knows",
+        ),
+        (
+            "#(parameter W = a[0])",
+            "wire [7:0] a;",
+            "a[0]",
+            "`a` is not a name this scope knows",
+        ),
+        (
+            "#(parameter W = $bits(d))(input logic [7:0] d)",
+            "",
+            "d))(input",
+            "`d` is not a name this scope knows",
+        ),
+        (
+            "#(parameter type T = foo_t)",
+            "",
+            "foo_t",
+            "`foo_t` is not a type this scope knows",
+        ),
+        (
+            "#(parameter foo_t P = 1)",
+            "",
+            "foo_t",
+            "`foo_t` is not a type this scope knows",
+        ),
+        (
+            "#(parameter W = f())",
+            "function automatic int f(input int x); return x; endfunction",
+            "f()",
+            "`f` takes 1 argument, not 0",
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, declarations);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(
+            errors[0].range.start.as_usize(),
+            source.find(at).unwrap(),
+            "{source}"
+        );
+        assert!(
+            errors[0].message.contains(message),
+            "{source}: {}",
+            errors[0].message
+        );
+        assert!(scope.get("W").is_none(), "{source}");
+    }
+
+    // A parameter of a header without a default has the type it writes and
+    // no value: a default that reads it is not a constant expression, and
+    // the type still answers a query. A type parameter without a default
+    // is bound by its name as before. A value parameter with no type
+    // either has no type before an instance gives it a value: that is
+    // reported at its name, and its name is still the scope's.
+    let (scope, diagnostics, source) = header_reporting(
+        "#(parameter int N, parameter logic [7:0] V, parameter U, parameter type T, T2, \
+         parameter signed S, parameter U2 = 8)",
+        "",
+    );
+    assert!(
+        diagnostics.errors().is_empty(),
+        "{:?}",
+        diagnostics.messages()
+    );
+    let unsupported = diagnostics.unsupported_constructs();
+    assert_eq!(unsupported.len(), 2, "{:?}", diagnostics.messages());
+    for (report, name) in unsupported.iter().zip(["U, parameter type", "S,"]) {
+        assert_eq!(report.range.start.as_usize(), source.find(name).unwrap());
+        assert!(
+            report
+                .message
+                .contains("a parameter port with neither a type nor a default value"),
+            "{}",
+            report.message
+        );
+    }
+    assert_eq!(scope.get("N"), Some(&Binding::variable(DataType::int())));
+    assert_eq!(
+        scope.get("V"),
+        Some(&Binding::variable(DataType::vector(8, Sign::Unsigned)))
+    );
+    for name in ["U", "S", "T", "T2"] {
+        assert!(scope.get(name).unwrap().value().is_none(), "{name}");
+    }
+    assert_eq!(eval_sv(&scope, "$bits(N)").to_i128(), Some(32));
+    assert_eq!(eval_sv(&scope, "$bits(V)").to_i128(), Some(8));
+    for name in ["N", "V"] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, &format!("{name} + 1"), &mut diagnostics).is_none());
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains(&format!(
+                    "`{name}` is a variable: a constant expression may only read"
+                ))),
+            "{name}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    // A name twice is still reported at the second, with a value or without.
+    let (_, diagnostics, source) = header_reporting("#(parameter U, parameter U = 8)", "");
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
+    assert_eq!(errors[0].range.start.as_usize(), source.rfind("U").unwrap());
+}
+
+/// A module whose header has no port list, a header of names or an empty
+/// parameter list declares its parameters and no port: each list is read
+/// on its own.
+#[test]
+fn a_header_without_a_port_list_declares_its_parameters_alone() {
+    // No port list.
+    let (scope, diagnostics, source) = header_reporting("#(parameter W = 8, N = W + 1)", "");
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(bound_names(&scope), ["N", "W"]);
+    assert_eq!(eval_sv(&scope, "N").to_i128(), Some(9));
+
+    // A header of names.
+    let (scope, diagnostics, source) = header_reporting("#(parameter W = 8)(a, b)", "");
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(bound_names(&scope), ["W"]);
+
+    // An empty parameter list.
+    let (scope, diagnostics, source) = header_reporting("#()(input logic [7:0] a)", "");
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(bound_names(&scope), ["a"]);
+    assert_eq!(eval_sv(&scope, "$bits(a)").to_i128(), Some(8));
+}
+
+/// An attribute instance before a declaration of a header's list is no
+/// part of its type (IEEE 1800-2017 §A.9.1): the type, the signing and the
+/// word `type` are read past it, and a name alone continues the declared
+/// type.
+#[test]
+fn an_attribute_before_a_parameter_port_leaves_its_type_as_written() {
+    for attribute in ["(* keep *)", "(* keep = 1 *)"] {
+        let header = format!(
+            "#({attribute} parameter logic [3:0] P = 31, Q = P, \
+             {attribute} parameter signed S = 4'hF, \
+             {attribute} parameter type T = logic [7:0])"
+        );
+        let (scope, diagnostics, source) = header_reporting(&header, "");
+        assert!(
+            diagnostics.is_empty(),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        for name in ["P", "Q"] {
+            assert_eq!(
+                scope.get(name),
+                Some(&Binding::constant(
+                    DataType::vector(4, Sign::Unsigned),
+                    Value::int(15, 4, Sign::Unsigned)
+                )),
+                "{source}: {name}"
+            );
+        }
+        assert_eq!(eval_sv(&scope, "S").to_i128(), Some(-1), "{source}");
+        assert_eq!(
+            scope.get("T"),
+            Some(&Binding::Type(DataType::vector(8, Sign::Unsigned))),
+            "{source}"
+        );
+    }
+}
+
+/// The unpacked dimensions after the name of a parameter with no default
+/// are part of its type (IEEE 1800-2017 §A.2.1.1, §6.20.1): a later
+/// default that queries it reads the array.
+#[test]
+fn a_parameter_port_without_a_default_keeps_its_unpacked_dimensions() {
+    let (scope, diagnostics, source) =
+        header_reporting("#(parameter byte A[2], parameter W = $bits(A))", "");
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(16));
+    assert_eq!(eval_sv(&scope, "$size(A)").to_i128(), Some(2));
+
+    let (scope, diagnostics, source) = header_reporting(
+        "#(parameter A[2], B[3], parameter signed C[2][3], parameter int W = $bits(A))",
+        "",
+    );
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    for (name, width) in [("A", 2), ("B", 3), ("C", 6)] {
+        assert_eq!(
+            scope.get(name).unwrap().ty().unwrap().value_bits(),
+            Some(width)
+        );
+        assert!(scope.get(name).unwrap().value().is_none());
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(width as i128)
+        );
+    }
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "$size(A)").to_i128(), Some(2));
+    assert_eq!(
+        typed_sv(&scope, "C[0][0]"),
+        DataType::logic().with_sign(Sign::Signed)
+    );
+}
+
+/// A constant function of the body reads a type parameter the header
+/// declares after the default that calls it, as it reads the type of a
+/// later port.
+#[test]
+fn a_default_calls_a_function_that_reads_a_later_type_parameter() {
+    let (scope, diagnostics, source) = header_reporting(
+        "#(parameter W = f(), parameter type T = logic [7:0])",
+        "function automatic int f(); return $bits(T); endfunction",
+    );
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(8));
+}
+
+/// The names a scope binds, in its order.
+fn bound_names(scope: &MapScope) -> Vec<&str> {
+    scope.bindings().map(|(name, _)| name.as_str()).collect()
 }
 
 /// The names of an enum a declaration writes as its type are constants of
@@ -17216,16 +18867,11 @@ fn enum_names_of_declarations_report_what_breaks_a_rule_where_it_is_written() {
     }
 }
 
-/// Builds the scope of a module body with what it reports.
+/// Builds the scope of a module body with what it reports, and the source
+/// the reported ranges index.
 fn scope_reporting(declarations: &str) -> (MapScope, Diagnostics, String) {
     let source = format!("module m;\n{declarations}\nendmodule\n");
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(&source);
     (scope, diagnostics, source)
 }
 
@@ -17436,7 +19082,7 @@ fn a_constant_function_reports_a_name_declared_twice_in_one_scope() {
             "n",
         ),
         (
-            "function automatic int f(); input [7:0] n; int n; return n; endfunction",
+            "function automatic int f; input [7:0] n; int n; return n; endfunction",
             "f(1)",
             "n",
         ),
@@ -17541,12 +19187,12 @@ fn a_constant_function_reports_a_name_declared_twice_in_one_scope() {
             2,
         ),
         (
-            "function automatic int f(); input n, m; integer n; integer m; return n + m; \
+            "function automatic int f; input n, m; integer n; integer m; return n + m; \
              endfunction localparam int R = f(1, 2);",
             3,
         ),
         (
-            "function automatic int f(); input n; integer n; return n; endfunction \
+            "function automatic int f; input n; integer n; return n; endfunction \
              localparam int R = f(1);",
             1,
         ),
@@ -17557,6 +19203,201 @@ fn a_constant_function_reports_a_name_declared_twice_in_one_scope() {
             Some(value),
             "{declarations}"
         );
+    }
+}
+
+/// A label before a statement names a block around it, and a `disable` of
+/// that name ends the statement, whatever its kind: the statement after it
+/// runs next (IEEE 1800-2017 §9.3.5, §9.6.2). A block inside a `begin ...
+/// end` that declares nothing is found by its own name, as the `begin` opens
+/// no scope (§9.3.4). The values are those Verilator 5.054 gives, for a
+/// constant and at run time alike.
+#[test]
+fn a_disable_in_a_constant_function_ends_the_statement_its_label_names() {
+    for (body, argument, value) in [
+        ("r = 1; x: begin if (n == 3) disable x; r = 2; end", 3, 1),
+        (
+            "x: for (int i = 0; i < 5; i++) begin r = i; if (i == n) disable x; end",
+            3,
+            3,
+        ),
+        (
+            "x: foreach (a[i]) begin r = i; if (i == n) disable x; end",
+            2,
+            2,
+        ),
+        ("r = 1; x: if (n == 3) begin disable x; r = 2; end", 3, 1),
+        (
+            "r = 1; x: case (n) 3: begin disable x; r = 2; end default: r = 5; endcase",
+            3,
+            1,
+        ),
+        ("x: repeat (5) begin r++; if (r == n) disable x; end", 3, 3),
+        (
+            "x: while (r < 9) begin r++; if (r == n) disable x; end",
+            3,
+            3,
+        ),
+        (
+            "x: do begin r++; if (r == n) disable x; end while (r < 9);",
+            3,
+            3,
+        ),
+        ("x: forever begin r++; if (r == n) disable x; end", 3, 3),
+        ("r = n; x: disable x; r++;", 3, 4),
+        // The label of the inner loop, and that of the outer one.
+        (
+            "x: for (int i = 0; i < 5; i++) begin y: for (int j = 0; j < 5; j++) begin \
+             r++; if (j == n) disable y; end end",
+            2,
+            15,
+        ),
+        (
+            "x: for (int i = 0; i < 5; i++) begin y: for (int j = 0; j < 5; j++) begin \
+             r++; if (j == n) disable x; end end",
+            2,
+            3,
+        ),
+        // One pass of a loop, and a block reached through the one around it.
+        (
+            "for (int i = 0; i < 5; i++) x: begin if (i == n) disable x; r += i; end",
+            3,
+            7,
+        ),
+        (
+            "x: begin y: begin r = 1; if (n == 3) disable x.y; r = 2; end r += 10; end",
+            3,
+            11,
+        ),
+        // A `begin` that declares nothing around the block.
+        (
+            "begin begin : W r = 1; if (n == 3) disable W; r = 2; end r += 10; end",
+            3,
+            11,
+        ),
+        // Two loops with a variable of their own each hold one label.
+        (
+            "for (int i = 0; i < 2; i++) x: r += n; for (int i = 0; i < 2; i++) x: r += n;",
+            3,
+            12,
+        ),
+    ] {
+        let declarations = format!(
+            "function automatic int f(input int n); int a[4]; int r; {body} return r; \
+             endfunction localparam int R = f({argument});"
+        );
+        let scope = scope_of_sv(&declarations);
+        assert_eq!(
+            eval_sv(&scope, "R").to_i128(),
+            Some(value),
+            "{declarations}"
+        );
+    }
+}
+
+/// The name of a block is declared in the scope the block stands in, and a
+/// `begin ... end` without a name opens one only where it declares something
+/// (IEEE 1800-2017 §9.3.4): neither it nor a loop without a declaration hides
+/// the name of a block inside it. The name is that of the label before a
+/// statement too (§9.3.5). It hides a name of the scope around the function,
+/// and is declared twice beside another block, a local variable or an
+/// argument of that name.
+#[test]
+fn a_label_in_a_constant_function_declares_its_name_in_the_scope_it_stands_in() {
+    const BLOCK: &str = "`W` names a block, not a value";
+    const TWICE: &str = "`x` is declared twice in this scope";
+    for (body, site, message) in [
+        ("begin begin : W r = 1; end end r = W;", "W; return", BLOCK),
+        (
+            "begin begin begin : W r = 1; end end end r = W;",
+            "W; return",
+            BLOCK,
+        ),
+        ("W: r = 1; r = W;", "W; return", BLOCK),
+        ("if (n == 3) W: r = 1; r = W;", "W; return", BLOCK),
+        (
+            "begin begin : x r = 1; end end begin : x r = 2; end",
+            "x r = 2",
+            TWICE,
+        ),
+        ("x: r = 1; x: r = 2;", "x: r = 2", TWICE),
+        ("begin x: r = 1; end x: r = 2;", "x: r = 2", TWICE),
+        (
+            "repeat (2) begin begin : x r = 1; end end begin : x r = 2; end",
+            "x r = 2",
+            TWICE,
+        ),
+        (
+            "for (r = 0; r < 2; r++) begin x: ; end x: r = 2;",
+            "x: r = 2",
+            TWICE,
+        ),
+        ("begin int x; x: x = 1; end", "x: x = 1", TWICE),
+        (
+            "begin int x; begin begin : x end end end",
+            "x end end",
+            TWICE,
+        ),
+        ("m: r = 1;", "m: r", "`m` is declared twice in this scope"),
+        (
+            "begin begin : m r = 1; end end",
+            "m r = 1",
+            "`m` is declared twice in this scope",
+        ),
+    ] {
+        let (_, diagnostics, source) = scope_reporting(&format!(
+            "localparam int W = 9; function automatic int f(input int n, input int m = 0); int r; \
+             {body} return r; endfunction localparam int R = f(3);"
+        ));
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.messages());
+        };
+        assert_eq!(error.message, message, "{source}");
+        let at = source.find(site).expect("the site");
+        assert_eq!(error.range.as_usize(), (at, at + 1), "{source}");
+    }
+    // A block that declares something is a scope, and keeps the name.
+    let scope = scope_of_sv(
+        "localparam int W = 9; function automatic int f(); int r; \
+         begin int z; begin : W r = 1; end end r += W; return r; endfunction \
+         localparam int R = f();",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(10));
+}
+
+/// A port the body of a function declares when the header lists its ports in
+/// parentheses is no argument of the function, and an empty list is a list
+/// (IEEE 1800-2017 A.2.6). A constant call that fits the header's list has
+/// its value, and one that gives the body port a value gives more arguments
+/// than the function takes, whether the list is empty or not and whether or
+/// not the call is evaluated. Elaboration reports the declaration itself.
+#[test]
+fn a_port_of_the_body_beside_a_port_list_is_no_argument_of_a_constant_call() {
+    for (function, fits, exceeds, count) in [
+        (
+            "function automatic int f(); input [7:0] n; return 5; endfunction",
+            "f()",
+            "f(1)",
+            "0 arguments",
+        ),
+        (
+            "function automatic int f(input int a); input [7:0] n; return a; endfunction",
+            "f(5)",
+            "f(5, 1)",
+            "1 argument",
+        ),
+    ] {
+        let scope = scope_of_sv(&format!("{function} localparam int R = {fits};"));
+        assert_eq!(eval_sv(&scope, "R").to_i128(), Some(5), "{function}");
+        for value in [exceeds.to_owned(), format!("0 ? {exceeds} : 1")] {
+            let (_, diagnostics, source) =
+                scope_reporting(&format!("{function} localparam int R = {value};"));
+            assert_eq!(
+                diagnostics.messages(),
+                [format!("`f` takes at most {count}")],
+                "{source}"
+            );
+        }
     }
 }
 
@@ -17716,11 +19557,17 @@ fn calls_bind_actuals_to_formals_in_both_typing_modes() {
         ("pick(4, .b(8))", 48),
         ("pick(,8)", 28),
         ("pick(.b())", 23),
-        ("from_default(7)", 6),
     ] {
         assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
         assert_eq!(eval_sv(&scope, call).to_i128(), Some(result), "{call}");
     }
+    assert_eq!(typed_sv(&scope, "from_default(7)"), DataType::int());
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "from_default(7)", &mut diagnostics).is_none());
+    assert!(
+        matches!(diagnostics.messages().as_slice(), [message] if message.starts_with("`P` is a variable:")),
+        "{diagnostics:?}"
+    );
     assert_eq!(typed_sv(&scope, "pick(.b(v))"), DataType::int());
     for call in [
         "need(3)",
@@ -17747,6 +19594,409 @@ fn calls_bind_actuals_to_formals_in_both_typing_modes() {
     }
 }
 
+/// A name in a default value that an argument declared before the default
+/// and the declaring scope both know is the argument: a default is written
+/// in the function, where the local item is the one used (IEEE 1800-2017
+/// §23.9), whatever the scope declares by the name: a parameter, a variable,
+/// an array, a type or a function. The other names are read where the
+/// function was declared (§13.5.3). An argument declared after the default
+/// is not declared yet where the default stands (§6.5), so there the name is
+/// the scope's. In a constant call a default may query the type of the
+/// argument, but reading its value is an error (§13.4.3).
+#[test]
+fn a_default_reads_an_earlier_argument_before_a_name_of_the_declaring_scope() {
+    let scope = scope_of_sv(
+        "localparam P = 6; int V; int A [0:7]; typedef byte T; localparam L = 9; \
+         function automatic int G(input int x); return x + 1; endfunction \
+         function automatic int over_parameter(input int P=2, input int b=P); return b; endfunction \
+         function automatic int over_variable(input int V=2, input int b=V); return b; endfunction \
+         function automatic int over_array(input int A=2, input int b=A); return b; endfunction \
+         function automatic int over_type(input int T=2, input int b=$bits(T)); return b; endfunction \
+         function automatic int over_function(input int G=2, input int b=G(1)); return b; endfunction \
+         function automatic int later(input int a=L, input int L=1); return a; endfunction",
+    );
+    for (call, formal) in [
+        ("over_parameter(7)", "P"),
+        ("over_parameter()", "P"),
+        ("over_parameter(.P(7))", "P"),
+        ("over_variable(7)", "V"),
+        ("over_array(7)", "A"),
+        // A call that gives the argument waives nothing (§13.4.3).
+        ("over_parameter(7, 3)", "P"),
+    ] {
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, call, &mut diagnostics).is_none());
+        let messages = diagnostics.messages();
+        assert!(
+            matches!(messages.as_slice(), [message] if message.starts_with(&format!("`{formal}` is a variable:"))),
+            "{call}: {messages:?}"
+        );
+    }
+    for (call, result) in [
+        // The type of the scope is a byte, and the argument an `int`.
+        ("over_type(7)", 32),
+        ("later()", 9),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::int(),
+            "{call}"
+        );
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(result), "{call}");
+    }
+    // An argument hides a function of its name, so the default calls no
+    // function, as in the body of `over_function`.
+    let not_a_function = "`G` is a value of type `int`, not a function";
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "over_function()", &mut diagnostics),
+        DataType::Error
+    );
+    assert_eq!(diagnostics.messages(), [not_a_function]);
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "over_function()", &mut diagnostics).is_none());
+    assert_eq!(diagnostics.messages(), [not_a_function]);
+    // A call that gives the argument checks the default as well (§13.4.3).
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "over_function(3, 4)", &mut diagnostics).is_none());
+    assert_eq!(diagnostics.messages(), [not_a_function]);
+}
+
+#[test]
+fn enum_queries_in_a_default_use_the_type_of_the_earlier_argument() {
+    for outer in ["int a;", "e_t a[2];"] {
+        for (method, result) in [
+            ("first", 2),
+            ("first()", 2),
+            ("last", 7),
+            ("last()", 7),
+            ("num", 3),
+            ("num()", 3),
+        ] {
+            let scope = scope_of_sv(&format!(
+                "typedef enum {{ A=2, B=4, C=7 }} e_t; int i; {outer} \
+                 localparam e_t aa[2] = '{{A, B}}; \
+                 function automatic int f(input e_t a[2], input int b=a[i].{method}, c=$bits(b)); \
+                   return b; endfunction"
+            ));
+            for (call, expected) in [("f(aa)", result), ("0 && f(aa)", 0)] {
+                let mut diagnostics = Diagnostics::new();
+                let value = eval_sv_diags(&scope, call, &mut diagnostics);
+                assert!(
+                    diagnostics.is_empty(),
+                    "{outer} {method} {call}: {diagnostics:?}"
+                );
+                assert_eq!(value.and_then(|v| v.to_i128()), Some(expected), "{call}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_struct_member_in_a_default_requires_a_constant_index_of_the_earlier_argument() {
+    for outer in ["s_t a[2];", "e_t a[2];"] {
+        let scope = scope_of_sv(&format!(
+            "typedef enum {{ A, B }} e_t; typedef struct packed {{ int num; }} s_t; \
+             int i; {outer} localparam s_t aa[2] = '{{32'd1, 32'd2}}; \
+             function automatic int f(input s_t a[2], input int b=a[i].num, input int i=0); \
+               return b; endfunction"
+        ));
+        for (call, variable) in [("f(aa)", "a"), ("0 && f(aa)", "a")] {
+            let mut diagnostics = Diagnostics::new();
+            assert!(
+                eval_sv_diags(&scope, call, &mut diagnostics).is_none(),
+                "{outer} {call}"
+            );
+            assert!(
+                diagnostics
+                    .messages()
+                    .iter()
+                    .any(|message| message.contains(&format!("`{variable}` is a variable"))),
+                "{outer} {call}: {diagnostics:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn validating_a_default_reuses_the_resolved_argument_type() {
+    let scope = scope_of_sv(
+        "function automatic int size(); return 2; endfunction \
+         function automatic int f(input int a[size()], input int b=1); return b; endfunction \
+         localparam int aa[2] = '{1, 2};",
+    );
+    // The supplied call resolves its signature within three statements.
+    // Checking a literal default must fit the same budget.
+    for call in ["0 && f(aa, 1)", "0 && f(aa)"] {
+        let mut diagnostics = Diagnostics::new();
+        let options = Options {
+            max_steps: 3,
+            ..Options::default()
+        };
+        let value = Evaluator::with_options(&scope, &mut diagnostics, options)
+            .evaluate(&expr_sv(call), None);
+        assert!(diagnostics.is_empty(), "{call}: {diagnostics:?}");
+        assert_eq!(value.and_then(|v| v.to_i128()), Some(0), "{call}");
+    }
+}
+
+/// Two calls of one function share the syntax of its defaults, and each
+/// binds the arguments before a default to its own values. In an operand
+/// that is typed but not run, what the arguments of one call leave unread in
+/// a default those of another may read, so each call is checked for itself,
+/// whichever comes first (IEEE 1800-2017 §11.4.7, §11.4.11, §13.5.3): the
+/// arm a conditional leaves, a query that needs a value, the default of a
+/// call the default makes, the body of a call it makes and a query whose
+/// dimension an argument selects. A function that forwards its argument to
+/// the call reads the default as the call itself does. The module's `a` is
+/// 1, and each default reads the argument (§23.9).
+#[test]
+fn each_call_in_an_operand_that_is_not_run_reads_a_default_for_itself() {
+    let scope = scope_of_sv(
+        "localparam int a = 1; int signal; string s; int q [$][4]; \
+         function automatic int by_arm(input int a, input int b = a ? signal : 1); \
+           return b; endfunction \
+         function automatic int by_query(input int a, input int b = a ? $bits(s) : 1); \
+           return b; endfunction \
+         function automatic int by_default(input int a, input int b = by_arm(a)); \
+           return b; endfunction \
+         function automatic int size_of(input int a); return $size(q, a); endfunction \
+         function automatic int by_body(input int a, input int b = size_of(a)); \
+           return b; endfunction \
+         function automatic int via_arm(input int x); return by_arm(x); endfunction \
+         function automatic int via_default(input int x); return by_default(x); endfunction \
+         function automatic int constant(input int b = signal); return b; endfunction \
+         function automatic int reaches(input int a); return a ? constant() : 1; endfunction \
+         function automatic int queries(input int a); return a ? $bits(s) : 1; endfunction \
+         function automatic int via_reaches(input int x); return reaches(x); endfunction \
+         function automatic int via_queries(input int x); return queries(x); endfunction \
+         function automatic int via_size(input int x); return size_of(x); endfunction",
+    );
+    // A default that reads an argument is no constant expression, whatever
+    // the call binds to the argument (§13.4.3, §11.2.1). A call in an arm
+    // the operand leaves reads no default.
+    for (f, other) in [
+        ("by_arm", 0),
+        ("by_query", 0),
+        ("by_default", 0),
+        ("by_body", 2),
+        ("via_arm", 0),
+        ("via_default", 0),
+    ] {
+        for (call, legal) in [
+            (format!("0 && {f}({other})"), false),
+            (format!("0 && {f}(1)"), false),
+            (format!("1 || ({f}({other}) + {f}(1))"), false),
+            (format!("0 -> (1 ? {f}({other}) : 1)"), false),
+            (format!("0 && (0 ? {f}(1) : 1)"), true),
+            (format!("0 && (1 ? 1 : {f}(1))"), true),
+        ] {
+            let mut diagnostics = Diagnostics::new();
+            let value = eval_sv_diags(&scope, &call, &mut diagnostics);
+            assert_eq!(value.is_some(), legal, "{call}: {diagnostics:?}");
+            assert_eq!(diagnostics.is_empty(), legal, "{call}: {diagnostics:?}");
+            assert!(
+                diagnostics
+                    .messages()
+                    .iter()
+                    .all(|message| message.contains("`a` is a variable")),
+                "{call}: {diagnostics:?}"
+            );
+        }
+    }
+    // The argument that leaves the read out, the one that makes it, and the
+    // read that is no constant.
+    for (f, legal, illegal, reported) in [
+        ("reaches", 0, 1, "`signal` is a variable"),
+        ("queries", 0, 1, "`s` is a variable"),
+        ("size_of", 2, 1, "is not constant"),
+        ("via_reaches", 0, 1, "`signal` is a variable"),
+        ("via_queries", 0, 1, "`s` is a variable"),
+        ("via_size", 2, 1, "is not constant"),
+    ] {
+        let (ok, bad) = (format!("{f}({legal})"), format!("{f}({illegal})"));
+        let mut legal_calls = vec![
+            format!("0 && {ok}"),
+            format!("0 && ({ok} + {ok})"),
+            // A call in an arm the operand leaves reads nothing, and takes
+            // no read from the call in the other arm.
+            format!("0 && (0 ? {bad} : {ok})"),
+            format!("0 && (1 ? {ok} : {bad})"),
+        ];
+        let mut illegal_calls = vec![
+            format!("0 && {bad}"),
+            format!("0 && ({ok} + {bad})"),
+            format!("0 && ({bad} + {ok})"),
+            format!("1 || ({ok} + {bad})"),
+            format!("0 -> ({bad} + {ok})"),
+            format!("0 && (1 ? {bad} : {ok})"),
+        ];
+        let (ok, bad) = (format!("{f}({legal} + 0)"), format!("{f}({illegal} + 0)"));
+        legal_calls.push(format!("0 && ({ok} + {ok})"));
+        illegal_calls.push(format!("0 && ({ok} + {bad})"));
+        illegal_calls.push(format!("0 && ({bad} + {ok})"));
+        for call in legal_calls {
+            let mut diagnostics = Diagnostics::new();
+            let value = eval_sv_diags(&scope, &call, &mut diagnostics);
+            assert!(diagnostics.is_empty(), "{call}: {diagnostics:?}");
+            assert_eq!(value.and_then(|v| v.to_i128()), Some(0), "{call}");
+        }
+        for call in illegal_calls {
+            let mut diagnostics = Diagnostics::new();
+            assert!(
+                eval_sv_diags(&scope, &call, &mut diagnostics).is_none(),
+                "{call}"
+            );
+            assert!(
+                diagnostics
+                    .messages()
+                    .iter()
+                    .any(|message| message.contains(reported)),
+                "{call}: {diagnostics:?}"
+            );
+        }
+    }
+    // The value one call returns is the argument of another, whose body
+    // reaches the default with that value.
+    for (call, legal) in [
+        ("0 && reaches(reaches(0) - 1)", true),
+        ("0 && reaches(reaches(0))", false),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, call, &mut diagnostics);
+        assert_eq!(diagnostics.is_empty(), legal, "{call}: {diagnostics:?}");
+        assert_eq!(value.is_some(), legal, "{call}");
+    }
+}
+
+#[test]
+fn typing_defaults_folds_an_actual_only_when_a_value_is_needed() {
+    use iapyx::typing::Resolver;
+    use iapyx_syntax::ast::FunctionDecl;
+    use std::cell::Cell;
+
+    struct Scope {
+        declarations: MapScope,
+        selector_calls: Cell<usize>,
+    }
+    impl Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            self.declarations.lookup(path)
+        }
+        fn enter_constant_function(&self, function: &FunctionDecl) -> Result<(), &'static str> {
+            if function.name() == Some("selector") {
+                self.selector_calls.set(self.selector_calls.get() + 1);
+            }
+            Ok(())
+        }
+    }
+    let scope = Scope {
+        declarations: scope_of_sv(
+            "int q[3][4];
+             function automatic int selector(); return 2; endfunction
+             function automatic int f(input int dim, input int w = $bits(dim),
+                                      input int n = $size(q, dim) + $left(q, dim));
+               return n;
+             endfunction
+             function automatic int in_body(input int dim, input int w = $bits(dim));
+               return $size(q, dim) + $left(q, dim);
+             endfunction",
+        ),
+        selector_calls: Cell::new(0),
+    };
+    // The type of the call needs no dimension. A skipped operand does, to
+    // decide what the queries in the body would read. A default may not read
+    // the argument at all (§13.4.3).
+    for call in ["f(selector(), .n(4))", "f(selector())"] {
+        let mut diagnostics = Diagnostics::new();
+        let ty = Evaluator::new(&scope, &mut diagnostics).type_of(&expr_sv(call));
+        assert!(diagnostics.is_empty(), "{call}: {diagnostics:?}");
+        assert_eq!(ty, DataType::int());
+        assert_eq!(scope.selector_calls.get(), 0, "{call}");
+    }
+    let mut diagnostics = Diagnostics::new();
+    let value =
+        Evaluator::new(&scope, &mut diagnostics).evaluate(&expr_sv("0 && f(selector())"), None);
+    assert!(value.is_none());
+    assert!(
+        diagnostics.messages()[0].starts_with("`dim` is a variable"),
+        "{diagnostics:?}"
+    );
+    scope.selector_calls.set(0);
+    let mut diagnostics = Diagnostics::new();
+    let value = Evaluator::new(&scope, &mut diagnostics)
+        .evaluate(&expr_sv("0 && in_body(selector())"), None);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(value.and_then(|v| v.to_i128()), Some(0));
+    assert!(scope.selector_calls.get() > 0);
+}
+
+#[test]
+fn a_computed_dimension_uses_the_converted_argument_and_the_scope_of_each_default() {
+    let scope = scope_of_sv(
+        "localparam int offset = 1; int q[$][4];
+         function automatic int f(input bit [1:0] a, input int dim = offset + 1,
+                                  input int offset = 3);
+           return $size(q, a + 1) + $size(q, dim);
+         endfunction",
+    );
+    // 4 + offset is 5 at the call site and becomes 1 at the two-bit port.
+    // The default for dim sees the module's offset. Both give fixed
+    // dimension 2.
+    let call = "f(.offset(3), .a(4 + offset))";
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, call, &mut diagnostics),
+        DataType::int()
+    );
+    let value = eval_sv_diags(&scope, &format!("0 && {call}"), &mut diagnostics);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(value.and_then(|v| v.to_i128()), Some(0));
+}
+
+#[test]
+fn repeated_calls_validate_an_unused_default_once() {
+    let scope = scope_of_sv(
+        "function automatic int sum_first(input int n);
+             int acc = 0;
+             for (int i = 1; i <= n; i++) acc += i;
+             return acc;
+         endfunction
+         function automatic int identity(input int x = sum_first(16));
+             return x;
+         endfunction
+         function automatic int total();
+             int acc = 0;
+             for (int i = 0; i < 16; i++) acc += identity(i);
+             return acc;
+         endfunction",
+    );
+    // Both loops fit once. Running sum_first on every call to identity does not.
+    let mut diagnostics = Diagnostics::new();
+    let value = Evaluator::with_options(
+        &scope,
+        &mut diagnostics,
+        Options {
+            max_steps: 200,
+            ..Options::default()
+        },
+    )
+    .evaluate(&expr_sv("total()"), None);
+    assert_eq!(
+        value.and_then(|v| v.to_i128()),
+        Some(120),
+        "{diagnostics:?}"
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 #[test]
 fn function_defaults_follow_the_declared_type() {
     let scope = scope_of_sv(
@@ -17761,6 +20011,37 @@ fn function_defaults_follow_the_declared_type() {
     assert_eq!(eval_sv(&scope, "bare()").to_i128(), Some(0));
     assert!(eval_sv(&scope, "nested()").is_unknown());
     assert_eq!(eval_sv(&scope, "textval()").to_u128(), Some(1));
+}
+
+#[test]
+fn shortreal_assignments_read_unknown_bits_as_zero() {
+    let scope = scope_of_sv(
+        "function automatic real assigned(input logic [63:0] v);
+           shortreal s; s = v; return s; endfunction
+         function automatic real initialized(input logic [3:0] v);
+           shortreal s = v; return s; endfunction
+         function automatic shortreal returned(input logic [3:0] v); return v; endfunction
+         function automatic real argument(input shortreal s); return s; endfunction
+         function automatic real signed_value(input logic signed [3:0] v);
+           shortreal s; s = v; return s; endfunction",
+    );
+    for call in ["assigned", "initialized", "returned", "argument"] {
+        for literal in ["4'b1x01", "4'b1z01"] {
+            let expr = format!("{call}({literal})");
+            assert_eq!(eval_sv(&scope, &expr).as_real(), Some(9.0), "{expr}");
+        }
+    }
+    for (expr, expected) in [
+        ("signed_value(4'sb1x01)", -7.0),
+        ("signed_value(4'sbz101)", 5.0),
+        // The low 1 is just above the binary32 midpoint and is lost in binary64.
+        (
+            "assigned(64'h0080_0000_8000_00x1)",
+            ((1u64 << 55) + (1u64 << 32)) as f64,
+        ),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).as_real(), Some(expected), "{expr}");
+    }
 }
 
 #[test]
@@ -17991,14 +20272,7 @@ fn bits_and_array_queries_take_a_type_keyword() {
 
 /// The errors that declaring `declarations` in a module reports.
 fn declaration_errors(declarations: &str) -> Vec<String> {
-    let source = format!("module m; {declarations} endmodule");
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for node in common::module_items(&parse) {
-        scope.add_item(&node, &mut diagnostics);
-    }
+    let (_, diagnostics) = module_reporting_sv(&format!("module m; {declarations} endmodule"));
     diagnostics.messages().to_vec()
 }
 
@@ -18049,11 +20323,7 @@ fn positional_patterns_diagnose_implicit_real_to_string_conversion() {
     ] {
         let parse = Language::SystemVerilog.parse(&format!("module m; {declarations} endmodule"));
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         let [error] = diagnostics.errors() else {
             panic!("{declarations}: {:?}", diagnostics.all());
         };
@@ -18590,6 +20860,39 @@ fn a_string_case_reports_the_arm_that_cannot_compare() {
     );
 }
 
+/// `casez` and `casex` pass over the `z` bits, and `casex` the `x` bits, of
+/// each integral expression (IEEE 1800-2017 §12.5.1), beside a string too: a
+/// string has no such bit, and an integral expression compared with one may.
+/// Two reals have none, and an unknown bit read as a real is 0.
+#[test]
+fn a_case_with_dont_cares_passes_over_the_bits_of_each_integral_expression() {
+    for (selector, items, case, casez, casex) in [
+        ("8'h15", "8'hz5: return 1;", 0, 1, 1),
+        ("8'h15", "8'hx5: return 1;", 0, 0, 1),
+        ("SB", "16'hzz42: return 1;", 0, 1, 1),
+        ("SB", "16'hxx42: return 1;", 0, 0, 1),
+        ("16'h4z42", "S: return 1;", 0, 1, 1),
+        ("16'h4z43", "S: return 1;", 0, 0, 0),
+        ("8'h15", "S: return 1; 8'hz5: return 2;", 0, 2, 2),
+        ("R", "5.0: return 1;", 1, 1, 1),
+        ("8'h15", "2.5: return 1; 8'hz5: return 2;", 0, 0, 0),
+        ("R", "8'b0000z101: return 1;", 1, 1, 1),
+    ] {
+        for (keyword, expected) in [("case", case), ("casez", casez), ("casex", casex)] {
+            let body = format!("{keyword} ({selector}) {items} default: return 0; endcase");
+            let functions = format!(
+                "localparam string S = \"AB\"; localparam string SB = \"B\"; localparam real R = 5.0; \
+                 function automatic int f(); {body} endfunction"
+            );
+            assert_eq!(
+                eval_sv(&scope_of_sv(&functions), "f()").to_i128(),
+                Some(expected),
+                "{body}"
+            );
+        }
+    }
+}
+
 #[test]
 fn case_rejects_a_type_name_before_selecting_an_arm() {
     for argument in [r#""ok""#, r#""other""#] {
@@ -18772,13 +21075,7 @@ fn case_matches_in_a_constant_function_is_reported_at_the_keyword() {
 }
 
 fn one_unsupported_at(source: &str, construct: &str, message: &str) {
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (_, diagnostics) = module_reporting_sv(source);
     assert!(
         diagnostics.errors().is_empty(),
         "{source}: {:?}",
@@ -19009,19 +21306,14 @@ fn dynamic_arrays_and_queues_have_values() {
     assert_eq!(typed_sv(&scope, "v[i].foo()"), DataType::Error);
 
     // A keyed pattern is reported where it is written.
-    for (declarations, construct, message) in [(
-        "localparam int A[] = '{0: 1, default: 0};",
-        "'{0: 1, default: 0}",
-        "a keyed assignment pattern for a dynamic array or a queue",
-    )] {
+    {
+        let (declarations, construct, message) = (
+            "localparam int A[] = '{0: 1, default: 0};",
+            "'{0: 1, default: 0}",
+            "a keyed assignment pattern for a dynamic array or a queue",
+        );
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         let reported = diagnostics.all();
         assert_eq!(
             reported.len(),
@@ -19046,12 +21338,7 @@ fn dynamic_arrays_and_queues_have_values() {
     // `size` is no method of a fixed-size array: an error at its name.
     let source = "module m; function automatic int f(); int a[2]; return a.size(); endfunction \
                    localparam int R = f(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(scope.get("R").is_none());
     let [error] = diagnostics.errors() else {
         panic!("{:?}", diagnostics.all());
@@ -19187,13 +21474,7 @@ fn a_statement_method_that_does_not_write_a_queue_is_not_reported_as_writing() {
             "module m; function automatic int f(); int q[$]; {statement} return 1; endfunction \
              localparam int R = f(); endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics
                 .unsupported_constructs()
@@ -19217,13 +21498,7 @@ fn a_queue_append_counts_against_the_width_limit() {
          for (int i = 0; i < 3000; i++) q[i] = w; return q.size(); endfunction",
     ] {
         let source = format!("module m; {declarations} localparam int R = f(); endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("R").and_then(Binding::value).is_none(), "{source}");
         assert!(
             diagnostics
@@ -19457,18 +21732,18 @@ fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
         (
             "int a[2][*];",
             "a[i, j]",
-            "associative array with the index type `*`",
+            "shall not iterate an associative array with the wildcard index type `*`",
             "j",
         ),
         (
             "int a[*];",
             "a[i]",
-            "associative array with the index type `*`",
+            "shall not iterate an associative array with the wildcard index type `*`",
             "i",
         ),
     ] {
         for (prefix, call) in [("", "bad()"), ("if (0)", "bad()"), ("", "1 ? 0 : bad()")] {
-            let (source, diagnostics) = reported(&format!(
+            let (_, diagnostics, source) = scope_reporting(&format!(
                 "function automatic int bad(); {declaration} {prefix} foreach ({header}) return 1; \
                  return 0; endfunction localparam int R = {call};"
             ));
@@ -19765,13 +22040,7 @@ fn an_empty_foreach_checks_its_header() {
         "module m; function automatic int f(); {body} endfunction \
          localparam int R = f(); endmodule"
     );
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(&source);
     assert!(
         diagnostics.errors().len() == 1,
         "{body}: {:?}",
@@ -19790,24 +22059,15 @@ fn an_empty_foreach_checks_its_header() {
 /// allocate past it is not allocated.
 #[test]
 fn variable_size_aggregates_count_against_the_width_limit() {
-    for (declarations, name) in [
-        (
-            "function automatic int f(); int d[] = '{1, 2}; int e[2][]; return e[0].size() + d.size(); endfunction \
-             function automatic int g(); int e[2000000][]; return e.size(); endfunction \
-             localparam int R = f(); localparam int S = g();",
-            "S",
-        ),
-    ] {
-        let source = format!("module m; {declarations} endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
-        assert!(scope.get(name).and_then(Binding::value).is_none(), "{name}");
-    }
+    let (declarations, name) = (
+        "function automatic int f(); int d[] = '{1, 2}; int e[2][]; return e[0].size() + d.size(); endfunction \
+         function automatic int g(); int e[2000000][]; return e.size(); endfunction \
+         localparam int R = f(); localparam int S = g();",
+        "S",
+    );
+    let source = format!("module m; {declarations} endmodule");
+    let (scope, _) = module_reporting_sv(&source);
+    assert!(scope.get(name).and_then(Binding::value).is_none(), "{name}");
 }
 
 /// A read of the next queue slot for a compound assignment or increment
@@ -19871,13 +22131,7 @@ fn replacement_of_a_nested_queue_updates_the_width_budget() {
            s.q[0] = w; s.q = '{16{w}}; s.q[16] = w;
            return s.q.size(); endfunction";
     let source = format!("module m; {declarations} localparam int R = f(); endmodule");
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(&source);
     assert!(scope.get("R").and_then(Binding::value).is_none());
     assert!(
         diagnostics
@@ -19908,13 +22162,7 @@ fn keyed_patterns_charge_variable_size_children() {
              {declaration} return 1; endfunction
              localparam int R = f(); endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{declaration}"
@@ -19936,13 +22184,7 @@ fn default_values_charge_fixed_parts_of_variable_size_aggregates() {
          function automatic int f(); s_t a[17]; return a[0].w[0]; endfunction
          function automatic int g(); s_t a[16]; return a[0].w[0]; endfunction
          localparam int R = f(); localparam int S = g(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, _) = module_reporting_sv(source);
     assert!(scope.get("R").and_then(Binding::value).is_none());
     assert_eq!(
         scope
@@ -19976,11 +22218,7 @@ fn array_method_diagnostics_depend_on_the_receiver_and_name() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         let diagnostic = if unsupported {
             assert!(
                 diagnostics.errors().is_empty(),
@@ -20020,13 +22258,7 @@ fn a_pop_read_as_a_condition_is_checked_in_its_element_type() {
          function automatic int f(); rec_t q[$]; rec_t r; r.x = 1; q.push_back(r);
          if (q.pop_front()) return 1; return 0; endfunction
          localparam int R = f(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     let [diagnostic] = diagnostics.errors() else {
         panic!("{:?}", diagnostics.all());
     };
@@ -20165,13 +22397,7 @@ fn methods_write_a_queue_and_a_dynamic_array_in_a_constant_function() {
 #[test]
 fn type_query_operand_and_unevaluable_argument_of_array_methods() {
     fn value(source: &str) -> (Option<i128>, usize) {
-        let parse = Language::SystemVerilog.parse(source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(source);
         let r = scope
             .get("R")
             .and_then(Binding::value)
@@ -20268,11 +22494,7 @@ fn methods_that_write_an_array_do_not_write_a_const_variable() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{source}"
@@ -20293,13 +22515,7 @@ fn methods_that_write_an_array_do_not_write_a_const_variable() {
     // A method that only reads a const queue stays valid.
     let source = "module m; function automatic int f(); const int q[$] = '{1}; return q.size(); \
                   endfunction localparam int R = f(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(diagnostics.all().is_empty(), "{:?}", diagnostics.all());
     assert!(scope.get("R").and_then(Binding::value).is_some());
 }
@@ -20418,11 +22634,7 @@ fn methods_that_write_an_array_report_what_is_not_read() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
         let reported = diagnostics.all();
         assert_eq!(reported.len(), 1, "{body}: {:?}", diagnostics.all());
@@ -20469,11 +22681,7 @@ fn a_pop_outside_a_constant_function_is_reported_as_unsupported() {
     let source = "module m; localparam int Q[$] = '{1}; localparam int R = Q.pop_front(); \
                   localparam int S = Q.size(); endmodule";
     let parse = Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = scope_reporting_of(&parse);
     assert!(scope.get("R").is_none());
     assert_eq!(
         scope
@@ -20592,13 +22800,7 @@ fn a_pop_as_an_operand_is_typed_where_no_value_is_read() {
             "module m; function automatic int f(); int q[$] = '{{3, 7}}; \
              return q.pop_back() + 1; endfunction {item} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.all().is_empty(),
             "{source}: {:?}",
@@ -20631,11 +22833,7 @@ fn a_pop_as_an_operand_is_typed_where_no_value_is_read() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{source}"
@@ -20670,13 +22868,7 @@ fn methods_that_write_an_array_count_against_the_width_limit() {
          for (int i = 0; i < 3000; i++) q.push_back(w); return q.size(); endfunction",
     ] {
         let source = format!("module m; {declarations} localparam int R = f(); endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{source}"
@@ -20917,22 +23109,9 @@ fn the_value_in_parentheses_of_new_gives_the_elements_their_values() {
     }
 }
 
-/// The diagnostics a module body reports, with its source.
-fn reported(body: &str) -> (String, Diagnostics) {
-    let source = format!("module m;\n{body}\nendmodule\n");
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{body}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
-    (source, diagnostics)
-}
-
 /// The one diagnostic of `body`: its message and the text it is about.
 fn one_diagnostic(body: &str) -> (String, String) {
-    let (source, diagnostics) = reported(body);
+    let (_, diagnostics, source) = scope_reporting(body);
     let every = diagnostics.all();
     let [one] = every.as_slice() else {
         panic!("{body}: {:?}", diagnostics.messages())
@@ -21066,7 +23245,7 @@ fn new_reports_what_breaks_a_rule_where_it_is_written() {
     );
     assert_eq!(found, unsupported);
     assert_eq!(at, "new[3]");
-    let (source, diagnostics) = reported(
+    let (_, diagnostics, source) = scope_reporting(
         "function automatic int g(input int d[]); return d.size(); endfunction \
          function automatic int f(); return g(new[2]); endfunction localparam int R = f();",
     );
@@ -21368,7 +23547,8 @@ fn a_dollar_names_no_element_of_another_array() {
         )
     );
     // The `$` reported is the one in the select, after the `[`.
-    let (source, diagnostics) = reported("localparam int D[] = '{3, 7}; localparam int R = D[$];");
+    let (_, diagnostics, source) =
+        scope_reporting("localparam int D[] = '{3, 7}; localparam int R = D[$];");
     let (start, end) = diagnostics.all()[0].range.as_usize();
     assert_eq!(&source[start - 1..end], "[$");
 }
@@ -21738,7 +23918,7 @@ fn a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written() {
     assert_eq!(at, "5");
     // The bounds are read in order, so the first that breaks a rule is the
     // one reported.
-    let (source, diagnostics) = reported(&function("b = q[1'bx:2'bx];"));
+    let (_, diagnostics, source) = scope_reporting(&function("b = q[1'bx:2'bx];"));
     let every = diagnostics.all();
     let [first] = every.as_slice() else {
         panic!("{:?}", diagnostics.messages())
@@ -22007,13 +24187,7 @@ fn a_written_slice_of_a_queue_updates_the_width_budget() {
            full = '{{16{{w}}}}; q = '{{none, none}}; q[0:0] = '{{full}}; q[1:1] = '{{full}};
            return q.size(); endfunction localparam int R = f(); endmodule"
     );
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(&source);
     assert!(scope.get("R").and_then(Binding::value).is_none());
     let unsupported = diagnostics
         .unsupported_constructs()
@@ -22348,6 +24522,11 @@ fn array_queries_report_what_breaks_a_rule_where_it_is_written() {
         (
             "localparam int R = $size(D, 0);",
             "0",
+            "the dimension shall be a positive constant",
+        ),
+        (
+            "localparam int R = $size(D, 127'sh7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF);",
+            "127'sh7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
             "the dimension shall be a positive constant",
         ),
         (
@@ -23286,11 +25465,7 @@ fn associative_array_iterators_check_runtime_initializer_targets() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for element in common::module_items(&parse) {
-                scope.add_item(&element, &mut diagnostics);
-            }
+            let (_, diagnostics) = scope_reporting_of(&parse);
             if valid {
                 assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
             } else {
@@ -23329,11 +25504,7 @@ fn associative_array_iterators_report_a_packed_select_as_their_argument() {
     let check = |source: &str| {
         let parse = Language::SystemVerilog.parse(source);
         assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         let value = scope.get("R").and_then(Binding::value).cloned();
         (parse, diagnostics, value)
     };
@@ -23459,29 +25630,480 @@ fn associative_array_iterators_report_packed_selects_of_qualified_variables() {
     }
 }
 
-/// A wildcard-indexed associative array has no one key type, so a key
-/// iterator in a runtime initializer is unsupported at the method name,
-/// as it is in a constant function (IEEE 1800-2017 §7.8.1).
+/// An associative array with the wildcard index type shall not be used
+/// with a method that gives an index (IEEE 1800-2017 §7.8.1): a key iterator
+/// in a runtime initializer is an error at the method name, as it is in a
+/// constant function.
 #[test]
 fn associative_array_iterators_report_a_wildcard_receiver_in_a_runtime_initializer() {
     for method in ["first", "last", "next", "prev"] {
         let source = format!("module m; int a[*]; int k; int r = a.{method}(k); endmodule");
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
-        let [reported] = diagnostics.all()[..] else {
+        let (_, diagnostics) = scope_reporting_of(&parse);
+        let [reported] = diagnostics.errors() else {
             panic!("{source}: {diagnostics:?}");
         };
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{source}: {diagnostics:?}"
+        );
         let (start, end) = reported.range.as_usize();
         assert_eq!(&parse.source()[start..end], method, "{source}");
         assert!(
             reported.message.contains("index type `*`"),
             "{source}: {reported:?}"
         );
+    }
+}
+
+/// The wildcard index type takes no method that gives an index and no
+/// `foreach` (IEEE 1800-2017 §7.8.1): `first`, `last`, `next` and `prev`
+/// are errors at the method name and a `foreach` at the loop variable of
+/// the dimension, each a rule of the language and no gap of this crate,
+/// so no construct is reported as unsupported. The array is a local, an
+/// argument, a member of a struct or an element of an array; the call is a
+/// statement, `void'( ... )`, an operand or a condition, in a function a
+/// constant reads, in one a conditional does not take and in one the
+/// initializer of a runtime variable calls. The error comes before any
+/// check of the arguments, as for a name that is no method of its
+/// receiver. The other methods of the array, and its elements, are read.
+#[test]
+fn the_wildcard_index_type_takes_no_key_iterator_and_no_foreach() {
+    const WILDCARD: &str = "the wildcard index type `*`";
+    let method = |name: &str| {
+        format!(
+            "the `{name}` method gives an index, and shall not be used with an associative \
+             array with {WILDCARD}"
+        )
+    };
+    let foreach = format!("a `foreach` shall not iterate an associative array with {WILDCARD}");
+    for (locals, body, construct, message) in [
+        (
+            "int a[*]; int k;",
+            "return a.first(k);",
+            "first",
+            method("first"),
+        ),
+        (
+            "int a[*]; int k;",
+            "return a.last(k);",
+            "last",
+            method("last"),
+        ),
+        (
+            "int a[*]; int k;",
+            "return a.next(k);",
+            "next",
+            method("next"),
+        ),
+        (
+            "int a[*]; int k;",
+            "return a.prev(k);",
+            "prev",
+            method("prev"),
+        ),
+        ("int a[*]; int k;", "a.first(k);", "first", method("first")),
+        (
+            "int a[*]; int k;",
+            "void'(a.next(k));",
+            "next",
+            method("next"),
+        ),
+        (
+            "int a[*]; int k;",
+            "if (a.last(k)) return 2;",
+            "last",
+            method("last"),
+        ),
+        (
+            "int a[*]; int k; int r;",
+            "r = 1 + a.prev(k);",
+            "prev",
+            method("prev"),
+        ),
+        // Before the arguments are counted or read, and without parentheses.
+        ("int a[*];", "return a.first();", "first", method("first")),
+        ("int a[*];", "return a.first;", "first", method("first")),
+        ("int a[*];", "return a.next(1, 2);", "next", method("next")),
+        ("int a[*];", "return a.last(7);", "last", method("last")),
+        (
+            "int a[*]; string s;",
+            "return a.prev(s);",
+            "prev",
+            method("prev"),
+        ),
+        // Whatever holds the array.
+        (
+            "int a[2][*]; int k;",
+            "return a[1].first(k);",
+            "first",
+            method("first"),
+        ),
+        (
+            "typedef struct { int a[*]; } h_t; h_t h; int k;",
+            "return h.a.next(k);",
+            "next",
+            method("next"),
+        ),
+        (
+            "typedef int w_t[*]; w_t a; int k;",
+            "return a.last(k);",
+            "last",
+            method("last"),
+        ),
+        (
+            "int a[string][*]; int k;",
+            "return a[\"x\"].prev(k);",
+            "prev",
+            method("prev"),
+        ),
+        // A `foreach`, in the first dimension and in one nested in another.
+        (
+            "int a[*]; int n = 0;",
+            "foreach (a[i]) n++;",
+            "i",
+            foreach.clone(),
+        ),
+        (
+            "int a[2][*]; int n = 0;",
+            "foreach (a[i, j]) n++;",
+            "j",
+            foreach.clone(),
+        ),
+        (
+            "int a[*][2]; int n = 0;",
+            "foreach (a[i, j]) n++;",
+            "i",
+            foreach.clone(),
+        ),
+        (
+            "int a[string][*]; int n = 0;",
+            "foreach (a[i, j]) n++;",
+            "j",
+            foreach.clone(),
+        ),
+        (
+            "typedef struct { int a[*]; } h_t; h_t h; int n = 0;",
+            "foreach (h.a[i]) n++;",
+            "i",
+            foreach.clone(),
+        ),
+    ] {
+        for item in [
+            "localparam int R = f();",
+            "localparam int R = 1 ? 0 : f();",
+            "int R = f();",
+        ] {
+            let source = format!(
+                "module m; function automatic int f(); {locals} {body} return 1; endfunction \
+                 {item} endmodule"
+            );
+            let (_, diagnostics) = module_reporting_sv(&source);
+            // The rule is an error, and nothing is a gap of this crate.
+            assert!(
+                diagnostics.unsupported_constructs().is_empty(),
+                "{source}: {diagnostics:?}"
+            );
+            let every = diagnostics.errors();
+            // A condition is read for its type and again for its value.
+            let condition = body.starts_with("if ");
+            assert!(
+                if condition {
+                    !every.is_empty()
+                } else {
+                    every.len() == 1
+                },
+                "{source}: {every:?}"
+            );
+            let start = source.find(body).unwrap()
+                + body
+                    .find(&format!(".{construct}"))
+                    .map_or_else(|| body.rfind(construct).unwrap(), |dot| dot + 1);
+            for reported in every {
+                assert!(
+                    reported.message.contains(&message),
+                    "{source}: {}",
+                    reported.message
+                );
+                assert_eq!(
+                    reported.range.as_usize(),
+                    (start, start + construct.len()),
+                    "{source}"
+                );
+            }
+        }
+    }
+    // A function of an argument that is a wildcard array is checked alike.
+    let (message, at) = one_diagnostic(
+        "function automatic int g(input int a[*]); int k; return a.first(k); endfunction \
+         function automatic int f(); int a[*]; a[1] = 1; return g(a); endfunction \
+         localparam int R = f();",
+    );
+    assert!(message.contains(&method("first")), "{message}");
+    assert_eq!(at, "first");
+
+    // What gives no index is read: an element by its key, `num`, `size`,
+    // `exists` and `delete`, and a `foreach` over the dimensions of an
+    // element of the array.
+    let scope = scope_of_sv(
+        "function automatic int read();
+           int a[*][2]; int n = 0;
+           a[8'd3][0] = 1; a[3][1] = 2; a[100][0] = 4;
+           foreach (a[3][j]) n = n * 10 + a[3][j];
+           a.delete(100);
+           return n * 1000 + a.num() * 100 + a.size() * 10 + a.exists(8'd3);
+         endfunction",
+    );
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "read()", &mut diagnostics).and_then(|value| value.to_i128()),
+        Some(12_111),
+        "{:?}",
+        diagnostics.all()
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+}
+
+/// `size` gives the number of entries an associative array holds, as `num`
+/// does (IEEE 1800-2017 §7.9.1): an `int`, with or without its parentheses,
+/// of an array that holds none and after each write, `delete` and pattern,
+/// of every index type, over a local, an argument, a member of a struct, an
+/// element of an array and a local parameter, where the function runs and
+/// where no value is read. It takes no argument.
+#[test]
+fn size_counts_the_entries_of_an_associative_array() {
+    let scope = scope_of_sv(&format!(
+        "{}\nint v[string]; int w[*];\n\
+         localparam int A[string] = '{{\"x\": 5, \"y\": 6, default: 7}};\n\
+         localparam int E[int] = '{{}};\n\
+         localparam int N = A.size();",
+        common::ASSOCIATIVE_SIZES
+    ));
+    for (text, expected) in common::ASSOCIATIVE_SIZE_RESULTS {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    // A local parameter holds its entries, which neither reference reads.
+    for (text, expected) in [
+        ("A.size()", 2),
+        ("A.size", 2),
+        ("A.size() == A.num()", 1),
+        ("E.size()", 0),
+        ("N", 2),
+        ("$bits(A.size())", 32),
+        // An `int` is signed: three less than two entries is negative.
+        ("A.size() - 3 < 0", 1),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    // The call is an `int` where no value is read, of a variable too.
+    for text in ["v.size()", "v.size", "w.size()", "A.size()"] {
+        assert_eq!(typed_sv(&scope, text), DataType::int(), "{text}");
+    }
+
+    // In a call a conditional does not take and in the initializer of a
+    // runtime variable, the call is checked and gives no diagnostic.
+    for (item, typed) in [
+        ("localparam int R = 1 ? 0 : f();", Some(0)),
+        ("localparam int R = f();", Some(20)),
+        ("int R = f();", None),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); int a[string]; int w[*]; \
+             a[\"k\"] = 1; a[\"l\"] = 2; return a.size() * 10 + w.size; endfunction {item} endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.is_empty(), "{source}: {:?}", diagnostics.all());
+        assert_eq!(
+            scope
+                .get("R")
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+
+    // `size` takes no argument and no `with` clause: the errors stand where
+    // they are written.
+    for (body, construct, message) in [
+        (
+            "return a.size(1);",
+            "a.size(1)",
+            "the `size` method of an associative array takes no arguments, not 1",
+        ),
+        (
+            "return w.size(1, 2);",
+            "w.size(1, 2)",
+            "the `size` method of an associative array takes no arguments, not 2",
+        ),
+        (
+            "return a.size() with (item > 0);",
+            "with (item > 0)",
+            "`size` does not accept a `with` clause",
+        ),
+    ] {
+        for item in ["localparam int R = f();", "int R = f();"] {
+            let source = format!(
+                "module m; function automatic int f(); int a[string]; int w[*]; {body} \
+                 return 1; endfunction {item} endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+            let (_, diagnostics) = scope_reporting_of(&parse);
+            let every = diagnostics.all();
+            let [reported] = every.as_slice() else {
+                panic!("{source}: {every:?}");
+            };
+            assert!(
+                reported.message.contains(message),
+                "{source}: {}",
+                reported.message
+            );
+            let (start, end) = reported.range.as_usize();
+            assert_eq!(&parse.source()[start..end], construct, "{source}");
+        }
+    }
+}
+
+/// A key iterator whose argument is of an integral type smaller than the
+/// index type gives -1 where it finds a key, and the argument takes the
+/// low bits of the key (IEEE 1800-2017 §7.9.8, whose example is the first
+/// case: `status` -1 and `ix` the low eight bits of 1000, 232). An argument
+/// as wide as the index type or wider gives 1, a call that finds no key
+/// gives 0 and leaves its argument, and `next` and `prev` start from the
+/// value the argument reads, extended to the index type.
+#[test]
+fn a_key_iterator_gives_minus_one_for_an_argument_narrower_than_the_index_type() {
+    let scope = scope_of_sv(
+        r#"typedef enum int { NE0, NE1 = 300 } ne_t;
+           typedef struct { byte b; int i; } pair_t;
+           function automatic int example();
+             string aa[int]; byte ix; int status;
+             aa[1000] = "a";
+             status = aa.first(ix);
+             return status * 1000 - (ix & 8'hff);
+           endfunction
+           function automatic int fits();
+             int a[int]; byte ix; int status;
+             a[5] = 1;
+             status = a.first(ix);
+             return status * 1000 - ix;
+           endfunction
+           function automatic int each();
+             int a[int]; byte ix = 0; int r;
+             a[5] = 1; a[1000] = 2;
+             r = a.last(ix);
+             r = r * 10 + a.prev(ix);
+             r = r * 10 + a.first(ix);
+             r = r * 10 + a.next(ix);
+             return r;
+           endfunction
+           function automatic int none();
+             int a[int]; byte ix = 9; int r;
+             r = a.first(ix);
+             r = r * 10 + a.last(ix);
+             a[3] = 1; ix = 3;
+             r = r * 10 + a.next(ix);
+             r = r * 10 + a.prev(ix);
+             return r * 100 + ix;
+           endfunction
+           function automatic int wide_enough();
+             int a[int]; int same; longint wider; int unsigned other_sign; int r;
+             a[7] = 1;
+             r = a.first(same);
+             r = r * 10 + a.first(wider);
+             r = r * 10 + a.last(other_sign);
+             return r * 10 + int'(wider);
+           endfunction
+           function automatic int from_narrow();
+             int a[int]; byte ix = -1; int r;
+             a[-5] = 1; a[200] = 2; a[255] = 3;
+             r = a.next(ix);
+             return r * 1000 - (ix & 8'hff);
+           endfunction
+           function automatic int bits_and_longs();
+             int a[longint]; int k; shortint s; int r;
+             a[64'h1_0000_0005] = 1;
+             r = a.first(k);
+             r = r * 10 + k;
+             r = r * 10 + a.last(s);
+             return r * 10 - s;
+           endfunction
+           function automatic int packed_key();
+             int a[logic [11:0]]; logic [7:0] k; logic [11:0] full; int r;
+             a[12'hABC] = 1;
+             r = a.first(k);
+             r = r * 1000 - k;
+             return r * 10 + a.first(full);
+           endfunction
+           function automatic int enum_key();
+             int a[ne_t]; ne_t e; int r;
+             a[NE1] = 1;
+             r = a.first(e);
+             return r * 1000 + int'(e);
+           endfunction
+           function automatic int in_a_condition();
+             int a[int]; byte ix; int n = 0;
+             a[1] = 1; a[2] = 2; a[3] = 3;
+             if (a.first(ix)) do n++; while (a.next(ix));
+             return n;
+           endfunction
+           function automatic int strings();
+             int a[string]; string k;
+             a["x"] = 1;
+             return a.first(k);
+           endfunction
+           function automatic int member_and_element();
+             int a[int]; pair_t p; byte ks[2]; int r;
+             a[4] = 1;
+             r = a.first(p.b);
+             r = r * 10 + a.first(p.i);
+             return r * 10 + a.first(ks[1]);
+           endfunction"#,
+    );
+    for (text, expected) in [
+        // -1 and 232, as the example of §7.9.8 gives.
+        ("example()", -1232),
+        // The type decides, whether or not this key fits.
+        ("fits()", -1005),
+        // `last` 1000 -> -1; `prev` from -24 finds none -> 0; `first` 5 ->
+        // -1; `next` from 5 -> 1000 -> -1.
+        ("each()", -1011),
+        ("none()", 3),
+        ("wide_enough()", 1117),
+        // From -1, the next key is 200, whose low byte is 200.
+        ("from_narrow()", -1200),
+        ("bits_and_longs()", -515),
+        ("packed_key()", -11_879),
+        // An enum variable has the width of the index type.
+        ("enum_key()", 1300),
+        ("in_a_condition()", 3),
+        ("strings()", 1),
+        ("member_and_element()", -91),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
     }
 }
 
@@ -23541,13 +26163,7 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
              a.first(s); r = a.next(s); if (a.last(s)) r++; foreach (a[i]) r += a[i]; \
              return r; endfunction {item} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.all().is_empty(),
             "{source}: {:?}",
@@ -23594,8 +26210,8 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
             "int a[*]; int k;",
             "return a.first(k);",
             "first",
-            "the `first` method of an associative array with the index type `*` in a constant \
-             function is not supported yet",
+            "the `first` method gives an index, and shall not be used with an associative \
+             array with the wildcard index type `*`",
         ),
     ] {
         for item in ["localparam int R = f();", "int R = f();"] {
@@ -23605,11 +26221,7 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for element in common::module_items(&parse) {
-                scope.add_item(&element, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -23634,11 +26246,7 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
     let source = "module m; function automatic int f(); int a[string]; int n = 0; \
                   foreach (a[i]) n = n + i; return 1; endfunction int R = f(); endmodule";
     let parse = Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for element in common::module_items(&parse) {
-        scope.add_item(&element, &mut diagnostics);
-    }
+    let (_, diagnostics) = scope_reporting_of(&parse);
     let [reported] = diagnostics.all()[..] else {
         panic!("{:?}", diagnostics.all());
     };
@@ -23668,11 +26276,7 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
              int R = f(); endmodule"
         );
         let parse = Language::SystemVerilog.parse(&source);
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (_, diagnostics) = scope_reporting_of(&parse);
         let [reported] = diagnostics.all()[..] else {
             panic!("{source}: {:?}", diagnostics.all())
         };
@@ -23693,10 +26297,10 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
 /// value where a value is read, a wrong number of arguments, an empty or a
 /// named argument, a key of another type than the index type, a key that is
 /// not integral for the wildcard `*`, an index of another type, a method of
-/// another kind of array, and a write to a `const` array. What is not read
-/// is unsupported where it is written: `first`, `last`, `next` and `prev`
-/// and a `foreach` for the index type `*`, `size` and a `delete` without
-/// parentheses.
+/// another kind of array, a write to a `const` array, and `first`, `last`,
+/// `next` and `prev` and a `foreach` for the wildcard index type `*`
+/// (§7.8.1). What is not read is unsupported where it is written: a
+/// `delete` without parentheses.
 #[test]
 fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
     for (body, construct, message, unsupported) in [
@@ -23800,6 +26404,12 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
         ),
         (
             "q.num();",
+            "num",
+            "`num` is not a method of a value of type `int $ [$]`",
+            false,
+        ),
+        (
+            "void'(q.num());",
             "num",
             "`num` is not a method of a value of type `int $ [$]`",
             false,
@@ -23909,15 +26519,27 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
         (
             "int i; return w.first(i);",
             "first",
-            "the `first` method of an associative array with the index type `*` in a constant \
-             function is not supported yet",
-            true,
+            "the `first` method gives an index, and shall not be used with an associative \
+             array with the wildcard index type `*`",
+            false,
         ),
         (
             "int n = 0; foreach (w[i]) n++;",
             "i",
-            "`foreach` over an associative array with the index type `*` in a constant function \
-             is not supported yet",
+            "a `foreach` shall not iterate an associative array with the wildcard index type `*`",
+            false,
+        ),
+        (
+            "return a.size(1);",
+            "a.size(1)",
+            "the `size` method of an associative array takes no arguments, not 1",
+            false,
+        ),
+        (
+            "a.delete;",
+            "delete",
+            "the `delete` method of an associative array called without parentheses in a \
+             constant function is not supported yet",
             true,
         ),
         (
@@ -23934,11 +26556,7 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
         let reported = diagnostics.all();
         assert_eq!(reported.len(), 1, "{body}: {:?}", reported);
@@ -23977,13 +26595,7 @@ fn associative_array_writes_are_typed_where_no_value_is_read() {
              a[\"y\"] += a[\"x\"]; a.delete(\"y\"); return a.num() + a.exists(\"x\"); endfunction \
              {item} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.all().is_empty(),
             "{source}: {:?}",
@@ -24060,11 +26672,7 @@ fn associative_array_writes_are_typed_where_no_value_is_read() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for element in common::module_items(&parse) {
-                scope.add_item(&element, &mut diagnostics);
-            }
+            let (_, diagnostics) = scope_reporting_of(&parse);
             let [error] = diagnostics.errors() else {
                 panic!("{source}: {:?}", diagnostics.all())
             };
@@ -24088,13 +26696,7 @@ fn a_runtime_initializer_can_call_a_function_with_hierarchical_reads() {
     let source = "module m; int state = 3; \
                   function automatic int f(); return m.state; endfunction \
                   int R = f(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for element in common::module_items(&parse) {
-        scope.add_item(&element, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
     assert_eq!(scope.get("R").and_then(Binding::ty), Some(&DataType::int()));
 }
@@ -24113,13 +26715,7 @@ fn a_runtime_initializer_rejects_writes_to_a_const_associative_array() {
             "module m; function automatic int f(); const int a[int]; {statement} \
              return 0; endfunction int R = f(); endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let [error] = diagnostics.errors() else {
             panic!("{source}: {:?}", diagnostics.all());
         };
@@ -24149,11 +26745,7 @@ fn a_returned_associative_array_value_is_typed_where_no_value_is_read() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for element in common::module_items(&parse) {
-                scope.add_item(&element, &mut diagnostics);
-            }
+            let (_, diagnostics) = scope_reporting_of(&parse);
             let [error] = diagnostics.errors() else {
                 panic!("{source}: {:?}", diagnostics.all())
             };
@@ -24189,13 +26781,7 @@ fn variable_initializers_check_reachable_function_bodies_once() {
     "#;
     for (initializer, errors) in [("type(leaf()) == type(int)", 0), ("recur(n)", 1)] {
         let source = format!("module m; {declarations} int v = {initializer}; endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{diagnostics:?}"
@@ -24219,12 +26805,7 @@ fn associative_arrays_count_their_entries_against_the_width_limit() {
     let source = "module m; function automatic int f(); longint a[longint]; \
                   for (longint i = 0; i < 8193; i++) a[i] = i; return a.num(); endfunction \
                   localparam int R = f(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(
         scope.get("R").and_then(Binding::value).is_none(),
         "{source}"
@@ -24281,13 +26862,7 @@ fn associative_array_missing_row_reports_its_width_at_the_select() {
                      endmodule",
                     body.replace("KEY", key)
                 );
-                let parse = Language::SystemVerilog.parse(&source);
-                assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-                let mut scope = MapScope::new();
-                let mut diagnostics = Diagnostics::new();
-                for item in common::module_items(&parse) {
-                    scope.add_item(&item, &mut diagnostics);
-                }
+                let (scope, diagnostics) = module_reporting_sv(&source);
                 let result = scope.get("R").and_then(Binding::value);
                 if length == 32768 {
                     assert!(diagnostics.is_empty(), "{source}: {:?}", diagnostics.all());
@@ -24750,12 +27325,7 @@ fn a_default_of_an_associative_array_reads_what_verilator_does_not() {
     let source = "module m; function automatic int f(); longint a[longint] = '{default: 1}; \
                   for (longint i = 0; i < 8192; i++) a[i] = i; return a.num(); endfunction \
                   localparam int R = f(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(
         scope.get("R").and_then(Binding::value).is_none(),
         "{source}"
@@ -24918,11 +27488,7 @@ fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{body}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
         let reported = diagnostics.all();
         assert_eq!(reported.len(), 1, "{body}: {:?}", reported);
@@ -24965,13 +27531,7 @@ fn assignment_patterns_for_an_associative_array_are_typed_where_no_value_is_read
              return a.num() + b.num() + c[\"v\"]; endfunction \
              {item} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.all().is_empty(),
             "{source}: {:?}",
@@ -25027,13 +27587,7 @@ fn assignment_patterns_for_an_associative_array_are_typed_where_no_value_is_read
         ),
     ] {
         let source = format!("module m;\n{declaration}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declaration}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let reported = diagnostics.all();
         if message.is_empty() {
             assert!(reported.is_empty(), "{declaration}: {:?}", reported);
@@ -25070,13 +27624,7 @@ fn assignment_patterns_report_duplicate_assoc_keys_where_no_value_is_read() {
                  localparam int R = 1 ? 0 : f(); endmodule"
             ),
         ] {
-            let parse = Language::SystemVerilog.parse(&source);
-            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (_, diagnostics) = module_reporting_sv(&source);
             let [reported] = diagnostics.all()[..] else {
                 panic!("{source}: {:?}", diagnostics.all());
             };
@@ -25171,4 +27719,21 @@ fn a_case_inside_traverses_an_array_item_and_rejects_an_aggregate_selector() {
         "A",
         "the selector of `case ... inside` shall be integral or a string",
     );
+}
+
+/// A declaration of the body that is no argument is read on the way to the
+/// one that completes `a`. The argument has its type all the same, and each
+/// call reports the declaration that has none.
+#[test]
+fn each_call_reports_a_bad_declaration_above_a_completed_argument() {
+    let scope = scope_of_sv(
+        "function automatic int f; input a; reg x [missing:0]; \
+         localparam N = 8; reg [N-1:0] a; f = 1; endfunction",
+    );
+    let missing = "`missing` is not a name this scope knows";
+    for (text, count) in [("$bits(f(1))", 1), ("$bits(f(1)) + $bits(f(2))", 2)] {
+        let mut diagnostics = Diagnostics::new();
+        let _ = typed_diags(&scope, text, &mut diagnostics);
+        assert_eq!(diagnostics.messages(), vec![missing; count], "{text}");
+    }
 }

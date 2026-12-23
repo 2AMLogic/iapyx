@@ -163,21 +163,22 @@ impl Elaborator<'_> {
     /// the select is nested in a concatenation, index or replication count.
     fn selected_scalar(&self, expr: ExprId) -> Option<ObjectId> {
         let design = self.design();
-        let expr = design.expr(expr);
-        if let ExprKind::Select { base, .. } = expr.kind {
-            if let ExprKind::Ref(object) = design.expr(base).kind {
-                let ty = design.r#type(design.object(object).ty);
-                if ty.unpacked.is_empty()
-                    && ty.packed.is_empty()
-                    && matches!(ty.element, Element::Logic | Element::Bit)
-                {
-                    return Some(object);
-                }
+        for expr in design.walk_expr(expr) {
+            let ExprKind::Select { base, .. } = expr.kind else {
+                continue;
+            };
+            let ExprKind::Ref(object) = design.expr(base).kind else {
+                continue;
+            };
+            let ty = design.r#type(design.object(object).ty);
+            if ty.unpacked.is_empty()
+                && ty.packed.is_empty()
+                && matches!(ty.element, Element::Logic | Element::Bit)
+            {
+                return Some(object);
             }
         }
-        expr.operands()
-            .into_iter()
-            .find_map(|operand| self.selected_scalar(operand))
+        None
     }
 
     fn unread(&mut self, actual: ExprId, loc: Loc) -> Share {
@@ -247,7 +248,7 @@ impl Elaborator<'_> {
 
     /// Literals carry their own type. Other constant operands were evaluated
     /// in their original scope during expression lowering.
-    fn design_constant(&self, expr: ExprId) -> Option<i128> {
+    pub(super) fn design_constant(&self, expr: ExprId) -> Option<i128> {
         match &self.design().expr(expr).kind {
             ExprKind::Const(Const::Int { value, signed }) => plan::Value::Int(
                 value.clone(),
@@ -423,23 +424,18 @@ impl Elaborator<'_> {
         }
     }
 
-    /// The range the declaration gives the bits of `object`: its packed
-    /// range, or the bits of an integer atom type. A scalar has no index.
+    /// The range the declaration gives the bits of `object`, when each of its
+    /// indices names one bit: its packed range, or the bits of an integer
+    /// atom type. A scalar has no index.
     fn bit_range(&self, object: ObjectId) -> Option<Dim> {
         let ty = self.design().r#type(self.design().object(object).ty);
-        if ty.is_error() || !ty.unpacked.is_empty() || ty.packed.len() > 1 {
+        if !ty.unpacked.is_empty() || ty.packed.len() > 1 {
             return None;
         }
-        let bits = ty.width()?;
-        if let Some(range) = ty.packed.first() {
-            // A packed array of atoms may still have multiple bits per
-            // index, even when it has only one explicit dimension.
-            return (range.size() == u128::from(bits)).then_some(*range);
-        }
-        match ty.element {
-            Element::Logic | Element::Bit => None,
-            _ => Some(Dim::new(i64::try_from(bits.checked_sub(1)?).ok()?, 0)),
-        }
+        // A packed array of atoms may still have multiple bits per index,
+        // even when it has only one explicit dimension.
+        let bits = u128::from(ty.width()?);
+        ty.select_range().filter(|range| range.size() == bits)
     }
 
     /// The `width` bits of the net or the variable `object`, written as
@@ -491,15 +487,6 @@ impl Elaborator<'_> {
         };
         self.builder.add_expr(Expr {
             kind: ExprKind::Select { base, select },
-            loc,
-        })
-    }
-
-    /// An index of a select as a constant expression.
-    fn index_expr(&mut self, value: i64, loc: Loc) -> ExprId {
-        let width = if i32::try_from(value).is_ok() { 32 } else { 64 };
-        self.builder.add_expr(Expr {
-            kind: ExprKind::Const(Const::int(value as u64, width, true)),
             loc,
         })
     }

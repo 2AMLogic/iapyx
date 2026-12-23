@@ -29,6 +29,7 @@
 pub mod diagnostic;
 pub mod expr;
 pub mod source;
+pub mod specify;
 pub mod stmt;
 pub mod subroutine;
 pub mod types;
@@ -37,10 +38,16 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::typing::scope::identifier_key;
+use iapyx_value::Vec4;
 
 pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
 pub use expr::{BinaryOp, Callee, Const, Expr, ExprKind, Select, UnaryOp};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
+pub use specify::{
+    DataSource, EdgeTransition, ModulePath, PathCondition, PathConnection, Polarity, PulseLimits,
+    PulseStyle, PulseStyleDeclaration, TimingCheck, TimingCheckArgument, TimingCheckEdge,
+    TimingCheckEvent, TimingCheckKind,
+};
 pub use stmt::{
     CaseArm, CaseKind, Delay, Edge, EventControl, Join, LoopVariable, ProcdAssignKind, Qualifier,
     Sensitivity, Stmt, StmtKind, TimingControl,
@@ -49,7 +56,7 @@ pub use types::{
     Charge, Dim, Direction, Drive, Element, NetType, Scale, Strength, TimeScale, TimeUnit, Type,
 };
 
-pub use subroutine::{Argument, Subroutine, SubroutineKind};
+pub use subroutine::{Argument, Initializer, Subroutine, SubroutineKind};
 
 macro_rules! index_type {
     ($(#[$doc:meta])* $name:ident) => {
@@ -108,6 +115,18 @@ index_type!(
 index_type!(
     /// A task or a function of the design.
     SubroutineId
+);
+index_type!(
+    /// A module path of a specify block.
+    PathId
+);
+index_type!(
+    /// A pulse style or a showcancelled declaration of a specify block.
+    PulseStyleId
+);
+index_type!(
+    /// A system timing check of a specify block.
+    TimingCheckId
 );
 
 /// What a definition is.
@@ -286,6 +305,11 @@ pub struct Port {
     pub members: Vec<String>,
     /// `None` for a blank slot or a port with no direction declaration.
     pub direction: Option<Direction>,
+    /// Whether the header declares the input with a default value,
+    /// `input logic a = 1'b0` (IEEE 1800 §23.2.2.4): an instance that
+    /// leaves the port unconnected takes it, and so does a `.*` that finds
+    /// no name of the port in the instantiating scope (§23.3.2.4).
+    pub default: bool,
     pub loc: Loc,
 }
 
@@ -374,6 +398,18 @@ pub struct Instance {
     /// gate, which declares nothing.
     pub scope: Option<ScopeId>,
     pub processes: Vec<ProcessId>,
+    /// The module paths the specify blocks of the instance declare, in
+    /// the order they are written (IEEE 1364-2005 clause 14; IEEE 1800
+    /// clause 30).
+    pub paths: Vec<PathId>,
+    /// The pulse style and showcancelled declarations of the specify blocks
+    /// of the instance, in the order they are written (IEEE 1364-2005
+    /// §14.6.4; IEEE 1800 §30.7.4).
+    pub pulse_styles: Vec<PulseStyleId>,
+    /// The system timing checks the specify blocks of the instance hold, in
+    /// the order they are written (IEEE 1364-2005 clause 15; IEEE 1800
+    /// clause 31).
+    pub timing_checks: Vec<TimingCheckId>,
     pub connections: Vec<Connection>,
     pub params: Vec<Override>,
     pub time_scale: Option<TimeScale>,
@@ -540,6 +576,9 @@ pub struct Design {
     stmts: Vec<Stmt>,
     processes: Vec<Process>,
     subroutines: Vec<Subroutine>,
+    paths: Vec<ModulePath>,
+    pulse_styles: Vec<PulseStyleDeclaration>,
+    timing_checks: Vec<TimingCheck>,
     roots: Vec<InstanceId>,
     /// Where the constructs elaboration could not read were, so a tool
     /// can tell a design nothing is missing from.
@@ -552,6 +591,9 @@ pub struct Design {
     /// 1364-2005 §12.3.2), by instance and by the index of the port in the
     /// ports of its definition: an lvalue in the scope of the instance.
     port_selects: HashMap<(InstanceId, u32), ExprId>,
+    /// The hierarchical name each expression was written as, `u[1].x`, with
+    /// its indexes evaluated: the text of the reference.
+    reference_names: HashMap<ExprId, Box<str>>,
 }
 
 /// Puts a design together, table by table.
@@ -575,11 +617,15 @@ impl Builder {
                 stmts: Vec::new(),
                 processes: Vec::new(),
                 subroutines: Vec::new(),
+                paths: Vec::new(),
+                pulse_styles: Vec::new(),
+                timing_checks: Vec::new(),
                 roots: Vec::new(),
                 unread: Vec::new(),
                 names: HashMap::new(),
                 ref_bindings: HashMap::new(),
                 port_selects: HashMap::new(),
+                reference_names: HashMap::new(),
             },
         }
     }
@@ -615,10 +661,26 @@ impl Builder {
         id
     }
 
+    /// Completes the type of an already declared object.
+    pub fn set_object_type(&mut self, id: ObjectId, ty: TypeId) {
+        self.design.objects[id.index()].ty = ty;
+    }
+
     pub fn add_expr(&mut self, expr: Expr) -> ExprId {
         let id = ExprId::from(self.design.exprs.len() as u32);
         self.design.exprs.push(expr);
         id
+    }
+
+    /// The hierarchical name an expression is written as.
+    pub fn set_reference_name(&mut self, id: ExprId, name: String) {
+        self.design.reference_names.insert(id, name.into());
+    }
+
+    /// Gives a hierarchical name the object it refers to, which can be
+    /// lowered after the expression that names it.
+    pub fn set_reference(&mut self, id: ExprId, object: ObjectId) {
+        self.design.exprs[id.index()].kind = ExprKind::Ref(object);
     }
 
     pub fn add_stmt(&mut self, stmt: Stmt) -> StmtId {
@@ -662,6 +724,7 @@ impl Builder {
             kind: SubroutineKind::Task,
             automatic: false,
             arguments: Vec::new(),
+            initializers: Vec::new(),
             body: None,
             loc: Loc::new(0, 0, 0),
         });
@@ -670,6 +733,40 @@ impl Builder {
 
     pub fn set_subroutine(&mut self, id: SubroutineId, subroutine: Subroutine) {
         self.design.subroutines[id.index()] = subroutine;
+    }
+
+    /// Gives an instance a module path of one of its specify blocks.
+    pub fn add_path(&mut self, path: ModulePath) -> PathId {
+        let id = PathId::from(self.design.paths.len() as u32);
+        self.design.instances[path.instance.index()].paths.push(id);
+        self.design.paths.push(path);
+        id
+    }
+
+    /// Gives a module path the limits of the `PATHPULSE$` specparam it takes.
+    pub fn set_pulse_limits(&mut self, path: PathId, limits: PulseLimits) {
+        self.design.paths[path.index()].pulse_limits = Some(limits);
+    }
+
+    /// Gives an instance a pulse style or a showcancelled declaration of one
+    /// of its specify blocks.
+    pub fn add_pulse_style(&mut self, declaration: PulseStyleDeclaration) -> PulseStyleId {
+        let id = PulseStyleId::from(self.design.pulse_styles.len() as u32);
+        self.design.instances[declaration.instance.index()]
+            .pulse_styles
+            .push(id);
+        self.design.pulse_styles.push(declaration);
+        id
+    }
+
+    /// Gives an instance a system timing check of one of its specify blocks.
+    pub fn add_timing_check(&mut self, check: TimingCheck) -> TimingCheckId {
+        let id = TimingCheckId::from(self.design.timing_checks.len() as u32);
+        self.design.instances[check.instance.index()]
+            .timing_checks
+            .push(id);
+        self.design.timing_checks.push(check);
+        id
     }
 
     pub fn add_instance(&mut self, instance: Instance) -> InstanceId {
@@ -837,6 +934,16 @@ impl Design {
         &self.exprs[id.index()]
     }
 
+    /// Visit an expression and then each operand's subtree in written order.
+    pub(crate) fn walk_expr(&self, root: ExprId) -> impl Iterator<Item = &Expr> {
+        let mut pending = vec![root];
+        std::iter::from_fn(move || {
+            let expr = self.expr(pending.pop()?);
+            pending.extend(expr.operands().into_iter().rev());
+            Some(expr)
+        })
+    }
+
     pub fn stmts(&self) -> &[Stmt] {
         &self.stmts
     }
@@ -870,6 +977,51 @@ impl Design {
             .enumerate()
             .filter(move |(_, subroutine)| subroutine.scope == scope)
             .map(|(index, _)| SubroutineId::from(index as u32))
+    }
+
+    /// The module paths of the design, in the order they were declared,
+    /// an instance at a time.
+    pub fn paths(&self) -> &[ModulePath] {
+        &self.paths
+    }
+
+    pub fn path(&self, id: PathId) -> &ModulePath {
+        &self.paths[id.index()]
+    }
+
+    /// The module paths the specify blocks of an instance declare, in the
+    /// order they are written.
+    pub fn paths_of(&self, instance: InstanceId) -> impl Iterator<Item = PathId> + '_ {
+        self.instance(instance).paths.iter().copied()
+    }
+
+    pub fn pulse_style(&self, id: PulseStyleId) -> &PulseStyleDeclaration {
+        &self.pulse_styles[id.index()]
+    }
+
+    /// The pulse style and showcancelled declarations of the specify blocks
+    /// of an instance, in the order they are written.
+    pub fn pulse_styles_of(&self, instance: InstanceId) -> impl Iterator<Item = PulseStyleId> + '_ {
+        self.instance(instance).pulse_styles.iter().copied()
+    }
+
+    /// The system timing checks of the design, in the order they were
+    /// declared, an instance at a time.
+    pub fn timing_checks(&self) -> &[TimingCheck] {
+        &self.timing_checks
+    }
+
+    pub fn timing_check(&self, id: TimingCheckId) -> &TimingCheck {
+        &self.timing_checks[id.index()]
+    }
+
+    /// The system timing checks the specify blocks of an instance hold, in
+    /// the order they are written.
+    pub fn timing_checks_of(
+        &self,
+        instance: InstanceId,
+    ) -> impl Iterator<Item = TimingCheckId> + '_ {
+        self.instance(instance).timing_checks.iter().copied()
     }
 
     /// The top-level instances, in the order the design lists their
@@ -1049,7 +1201,7 @@ impl Design {
     }
 
     /// The nearest scope with a name, from `scope` outward.
-    fn named_parent(&self, mut scope: Option<ScopeId>) -> Option<ScopeId> {
+    pub(crate) fn named_parent(&self, mut scope: Option<ScopeId>) -> Option<ScopeId> {
         while let Some(id) = scope {
             let found = self.scope(id);
             if !found.name.is_empty() {
@@ -1058,6 +1210,13 @@ impl Design {
             scope = found.parent;
         }
         None
+    }
+
+    /// Whether the path of a named scope goes through the `unnamedblk<n>`
+    /// segment of the block without a name around it, as another scope has
+    /// the plain path ([`Self::scope_path`]).
+    pub(crate) fn has_block_segment(&self, scope: ScopeId) -> bool {
+        self.block_segments.contains_key(&scope)
     }
 
     fn write_path_name(path: &mut String, name: &str) {
@@ -1084,7 +1243,7 @@ impl Design {
     /// The expression as Verilog writes it, for a diagnostic.
     pub fn expr_text(&self, id: ExprId) -> String {
         let mut out = String::new();
-        self.write_expr(&mut out, id, 0);
+        self.write_expr(&mut out, id, 1);
         out
     }
 
@@ -1096,7 +1255,163 @@ impl Design {
         out
     }
 
-    fn write_identifier(out: &mut String, name: &str) {
+    /// The module path as Verilog writes it, without its `;`: its
+    /// condition, its description and its delays, `if (en) (posedge clk =>
+    /// (q +: d)) = (1, 2)`. The delays are in parentheses, which the
+    /// grammar lets a declaration leave out (IEEE 1800 §30.5).
+    pub fn path_text(&self, id: PathId) -> String {
+        let path = self.path(id);
+        let mut out = String::new();
+        match path.condition {
+            PathCondition::Unconditional => {}
+            PathCondition::If(condition) => {
+                out.push_str("if (");
+                self.write_expr(&mut out, condition, 1);
+                out.push_str(") ");
+            }
+            PathCondition::Ifnone => out.push_str("ifnone "),
+        }
+        out.push('(');
+        if let Some(edge) = path.edge {
+            out.push_str(edge.keyword());
+            out.push(' ');
+        }
+        self.write_list(&mut out, &path.sources, 1);
+        out.push(' ');
+        if let Some(polarity) = path.polarity {
+            out.push_str(polarity.symbol());
+        }
+        out.push_str(path.connection.symbol());
+        out.push(' ');
+        match path.data_source {
+            Some(source) => {
+                out.push('(');
+                self.write_list(&mut out, &path.destinations, 1);
+                out.push(' ');
+                if let Some(polarity) = source.polarity {
+                    out.push_str(polarity.symbol());
+                }
+                out.push_str(": ");
+                self.write_expr(&mut out, source.expr, 1);
+                out.push(')');
+            }
+            None => self.write_list(&mut out, &path.destinations, 1),
+        }
+        out.push_str(") = (");
+        self.write_list(&mut out, &path.delays, 0);
+        out.push(')');
+        out
+    }
+
+    /// The pulse limits of a module path as a `PATHPULSE$` specparam gives
+    /// them, `(2, 9)`, or `(3)` for one limit that is both. `None` when no
+    /// specparam gives the path any.
+    pub fn pulse_limits_text(&self, id: PathId) -> Option<String> {
+        let limits = self.path(id).pulse_limits?;
+        let mut written = vec![limits.reject];
+        if limits.error != limits.reject {
+            written.push(limits.error);
+        }
+        let mut out = String::from("(");
+        self.write_list(&mut out, &written, 0);
+        out.push(')');
+        Some(out)
+    }
+
+    /// The pulse style or showcancelled declaration as Verilog writes it,
+    /// without its `;`: `pulsestyle_ondetect q, bus[3:0]`.
+    pub fn pulse_style_text(&self, id: PulseStyleId) -> String {
+        let declaration = self.pulse_style(id);
+        let mut out = format!("{} ", declaration.style.keyword());
+        self.write_list(&mut out, &declaration.outputs, 1);
+        out
+    }
+
+    /// The system timing check as Verilog writes it, without its `;`:
+    /// `$setup(d, posedge clk &&& en, 1, notifier)`. A null argument before
+    /// one that is given is written as nothing between its commas, and the
+    /// null arguments at the end are left out. A `min:typ:max` is written
+    /// without parentheses as a limit or an offset, and in parentheses
+    /// anywhere else: a threshold and an event-based flag take it in them
+    /// alone (IEEE 1800 A.7.5.2).
+    pub fn timing_check_text(&self, id: TimingCheckId) -> String {
+        use TimingCheckArgument as Argument;
+        let check = self.timing_check(id);
+        let mut limits = check.limits.iter().copied();
+        let mut arguments: Vec<String> = Vec::new();
+        for argument in check.kind.arguments() {
+            let value = match argument {
+                Argument::Reference => {
+                    arguments.push(self.timing_check_event_text(&check.reference));
+                    continue;
+                }
+                Argument::Data => {
+                    let event = check.data.as_ref();
+                    arguments.push(
+                        event.map_or_else(String::new, |event| self.timing_check_event_text(event)),
+                    );
+                    continue;
+                }
+                Argument::Notifier => {
+                    let name = check.notifier.map(|notifier| {
+                        let mut name = String::new();
+                        Self::write_identifier(&mut name, &self.object(notifier).name);
+                        name
+                    });
+                    arguments.push(name.unwrap_or_default());
+                    continue;
+                }
+                Argument::Limit | Argument::SignedLimit | Argument::Offset => limits.next(),
+                Argument::Threshold => check.threshold,
+                Argument::TimestampCondition => check.timestamp_condition,
+                Argument::TimecheckCondition => check.timecheck_condition,
+                Argument::DelayedReference => check.delayed_reference,
+                Argument::DelayedData => check.delayed_data,
+                Argument::EventBasedFlag => check.event_based,
+                Argument::RemainActiveFlag => check.remain_active,
+            };
+            let required = match argument {
+                Argument::Limit | Argument::SignedLimit | Argument::Offset => 0,
+                _ => 1,
+            };
+            let mut text = String::new();
+            if let Some(value) = value {
+                self.write_expr(&mut text, value, required);
+            }
+            arguments.push(text);
+        }
+        let given = arguments
+            .iter()
+            .rposition(|argument| !argument.is_empty())
+            .map_or(0, |last| last + 1);
+        format!("{}({})", check.kind.name(), arguments[..given].join(", "))
+    }
+
+    fn timing_check_event_text(&self, event: &TimingCheckEvent) -> String {
+        let mut out = String::new();
+        match &event.edge {
+            None => {}
+            Some(TimingCheckEdge::Edge(edge)) => {
+                out.push_str(edge.keyword());
+                out.push(' ');
+            }
+            Some(TimingCheckEdge::Transitions(transitions)) => {
+                let listed: Vec<String> = transitions
+                    .iter()
+                    .map(|transition| format!("{}{}", transition.from, transition.to))
+                    .collect();
+                out.push_str(&format!("edge [{}] ", listed.join(", ")));
+            }
+        }
+        self.write_expr(&mut out, event.signal, 1);
+        if let Some(condition) = event.condition {
+            out.push_str(" &&& ");
+            self.write_expr(&mut out, condition, 1);
+        }
+        out
+    }
+
+    pub(crate) fn write_identifier(out: &mut String, name: &str) {
         out.push_str(name);
         // An escaped identifier ends at white space (IEEE 1364-2005 §2.7.1).
         if name.starts_with('\\') {
@@ -1108,6 +1423,8 @@ impl Design {
     /// IEEE 1364-2005 §5.1 table; a higher number binds tighter.
     fn precedence(&self, id: ExprId) -> u8 {
         match &self.expr(id).kind {
+            // Only a delay value admits an unparenthesized min:typ:max.
+            ExprKind::MinTypMax { .. } => 0,
             ExprKind::Conditional { .. } => 1,
             ExprKind::Binary { op, .. } => match op {
                 BinaryOp::LogicalOr | BinaryOp::Implies | BinaryOp::Equiv => 2,
@@ -1137,7 +1454,6 @@ impl Design {
             | ExprKind::Replicate { .. }
             | ExprKind::Select { .. }
             | ExprKind::Call { .. }
-            | ExprKind::MinTypMax { .. }
             | ExprKind::Unsupported => 14,
         }
     }
@@ -1149,26 +1465,44 @@ impl Design {
         }
         let expr = self.expr(id);
         match &expr.kind {
+            ExprKind::Ref(_) | ExprKind::Unsupported if self.reference_names.contains_key(&id) => {
+                out.push_str(&self.reference_names[&id]);
+            }
             ExprKind::Unsupported => out.push_str("<unsupported>"),
             ExprKind::Const(value) => self.write_const(out, value),
             ExprKind::Ref(object) => Self::write_identifier(out, &self.object(*object).name),
             ExprKind::Unary { op, operand } => {
                 out.push_str(op.symbol());
                 let mut text = String::new();
-                self.write_expr(&mut text, *operand, 13);
+                // A unary operator applies to a primary (IEEE 1364-2005
+                // A.8.3; IEEE 1800-2017 A.8.3), so a unary operand is
+                // written in parentheses.
+                self.write_expr(&mut text, *operand, 14);
                 // `-` then `-2` must not read as the one token `--`.
                 if text.starts_with(|c| "+-&|^~!<>=*/%".contains(c)) {
                     out.push(' ');
                 }
                 out.push_str(&text);
             }
-            ExprKind::Binary { op, lhs, rhs } => {
+            ExprKind::Binary { .. } => {
                 let level = self.precedence(id);
-                self.write_expr(out, *lhs, level);
-                out.push(' ');
-                out.push_str(op.symbol());
-                out.push(' ');
-                self.write_expr(out, *rhs, level + 1);
+                let mut left = id;
+                let mut rest = Vec::new();
+                // A left operand at the same precedence needs no parentheses.
+                while let ExprKind::Binary { op, lhs, rhs } = self.expr(left).kind {
+                    rest.push((op, rhs));
+                    left = lhs;
+                    if self.precedence(left) != level {
+                        break;
+                    }
+                }
+                self.write_expr(out, left, level);
+                for (op, rhs) in rest.into_iter().rev() {
+                    out.push(' ');
+                    out.push_str(op.symbol());
+                    out.push(' ');
+                    self.write_expr(out, rhs, level + 1);
+                }
             }
             ExprKind::Conditional {
                 cond,
@@ -1183,14 +1517,14 @@ impl Design {
             }
             ExprKind::Concat(parts) => {
                 out.push('{');
-                self.write_list(out, parts);
+                self.write_list(out, parts, 1);
                 out.push('}');
             }
             ExprKind::Replicate { count, parts } => {
                 out.push('{');
                 self.write_expr(out, *count, 14);
                 out.push('{');
-                self.write_list(out, parts);
+                self.write_list(out, parts, 1);
                 out.push_str("}}");
             }
             ExprKind::Select { base, select } => {
@@ -1198,25 +1532,25 @@ impl Design {
                 match select {
                     Select::Bit(index) => {
                         out.push('[');
-                        self.write_expr(out, *index, 0);
+                        self.write_expr(out, *index, 1);
                         out.push(']');
                     }
                     Select::Part { left, right } => {
                         out.push('[');
-                        self.write_expr(out, *left, 0);
+                        self.write_expr(out, *left, 1);
                         out.push(':');
-                        self.write_expr(out, *right, 0);
+                        self.write_expr(out, *right, 1);
                         out.push(']');
                     }
                     Select::Up { base, width } | Select::Down { base, width } => {
                         out.push('[');
-                        self.write_expr(out, *base, 0);
+                        self.write_expr(out, *base, 1);
                         out.push_str(if matches!(select, Select::Up { .. }) {
                             " +: "
                         } else {
                             " -: "
                         });
-                        self.write_expr(out, *width, 0);
+                        self.write_expr(out, *width, 1);
                         out.push(']');
                     }
                 }
@@ -1225,23 +1559,28 @@ impl Design {
                 Callee::System(name) => {
                     out.push('$');
                     out.push_str(name);
-                    out.push('(');
-                    self.write_list(out, args);
-                    out.push(')');
+                    // Verilog-2005 has no empty list of arguments for a system
+                    // function (IEEE 1364-2005 A.8.2), and IEEE 1800 lets the
+                    // parentheses be left out.
+                    if !args.is_empty() {
+                        out.push('(');
+                        self.write_list(out, args, 1);
+                        out.push(')');
+                    }
                 }
                 Callee::Function(id) => {
                     Self::write_identifier(out, &self.subroutine(*id).name);
                     out.push('(');
-                    self.write_list(out, args);
+                    self.write_list(out, args, 1);
                     out.push(')');
                 }
             },
             ExprKind::MinTypMax { min, typ, max } => {
-                self.write_expr(out, *min, 0);
+                self.write_expr(out, *min, 1);
                 out.push(':');
-                self.write_expr(out, *typ, 0);
+                self.write_expr(out, *typ, 1);
                 out.push(':');
-                self.write_expr(out, *max, 0);
+                self.write_expr(out, *max, 1);
             }
         }
         if parens {
@@ -1249,13 +1588,20 @@ impl Design {
         }
     }
 
-    fn write_list(&self, out: &mut String, ids: &[ExprId]) {
+    fn write_list(&self, out: &mut String, ids: &[ExprId], required: u8) {
         for (index, id) in ids.iter().enumerate() {
             if index > 0 {
                 out.push_str(", ");
             }
-            self.write_expr(out, *id, 0);
+            self.write_expr(out, *id, required);
         }
+    }
+
+    /// Whether an integer literal is written as a plain decimal, `5`: it has
+    /// the width and the sign of an unsized literal and holds no more than an
+    /// `int`.
+    fn is_plain_decimal(value: &Vec4, signed: bool) -> bool {
+        value.width() == 32 && signed && value.to_u64().is_some_and(|bits| bits <= i32::MAX as u64)
     }
 
     fn write_const(&self, out: &mut String, value: &Const) {
@@ -1268,7 +1614,7 @@ impl Design {
                     Some(bits) => {
                         // A sized decimal carries the unsigned magnitude of its
                         // bit pattern; signedness is encoded by 's in the base.
-                        if width != 32 || !signed || bits > i32::MAX as u64 {
+                        if !Self::is_plain_decimal(value, *signed) {
                             out.push_str(&width.to_string());
                             out.push('\'');
                             if *signed {
@@ -1294,11 +1640,21 @@ impl Design {
                 out.push(bit.as_char());
             }
             Const::Real(value) => {
-                // A real keeps its decimal point, or `1.0` reads as an integer.
-                let text = value.to_string();
-                out.push_str(&text);
-                if text.chars().all(|c| c.is_ascii_digit() || c == '-') {
-                    out.push_str(".0");
+                if value.is_infinite() {
+                    // No literal spells an infinity (IEEE 1364-2005 A.8.7),
+                    // and `inf` is a name: it prints as the literal Icarus
+                    // Verilog 13.0 and Verilator 5.054 overflow to one.
+                    if value.is_sign_negative() {
+                        out.push('-');
+                    }
+                    out.push_str("1e999");
+                } else {
+                    // A real keeps its decimal point, or `1.0` reads as an integer.
+                    let text = value.to_string();
+                    out.push_str(&text);
+                    if text.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                        out.push_str(".0");
+                    }
                 }
             }
             Const::Str(bytes) => {
@@ -1315,7 +1671,18 @@ impl Design {
                 out.push('"');
             }
             Const::Time { value, unit } => {
-                out.push_str(&value.to_string());
+                if value.is_infinite() {
+                    // Icarus Verilog 13.0 and Verilator 5.054 refuse an
+                    // exponent before a unit, so the literal that overflows,
+                    // `10^309`, is written in its digits.
+                    if value.is_sign_negative() {
+                        out.push('-');
+                    }
+                    out.push('1');
+                    out.extend(std::iter::repeat_n('0', 309));
+                } else {
+                    out.push_str(&value.to_string());
+                }
                 out.push_str(unit.name());
             }
             Const::Type(ty) => out.push_str(&self.r#type(*ty).name()),
@@ -1405,7 +1772,7 @@ impl Design {
                 out.push(')');
                 for arm in arms.iter() {
                     out.push(' ');
-                    self.write_list(out, &arm.patterns);
+                    self.write_list(out, &arm.patterns, 1);
                     out.push_str(": ");
                     match arm.body {
                         Some(body) => self.write_stmt(out, body),
@@ -1558,7 +1925,7 @@ impl Design {
                 out.push_str("return");
                 if let Some(value) = value {
                     out.push(' ');
-                    self.write_expr(out, *value, 0);
+                    self.write_expr(out, *value, 1);
                 }
                 out.push(';');
             }
@@ -1575,13 +1942,41 @@ impl Design {
         }
     }
 
+    /// Whether a delay of one value is written as `expr_text` gives it, with
+    /// no parentheses around it: `delay_value` is a name, a number or a
+    /// `min:typ:max`, which takes its own from `expr_text` (IEEE 1364-2005
+    /// A.2.2.3; IEEE 1800 A.2.2.3 adds the time literal). Any other
+    /// expression delays only in parentheses, and so does a hierarchical
+    /// name: the name of a `delay_value` is one identifier, not a path.
+    fn is_delay_value(&self, id: ExprId) -> bool {
+        match &self.expr(id).kind {
+            ExprKind::Ref(_) => !self.reference_names.contains_key(&id),
+            ExprKind::MinTypMax { .. } => true,
+            ExprKind::Const(constant) => match constant {
+                Const::Int { value, signed } => Self::is_plain_decimal(value, *signed),
+                Const::Real(number) | Const::Time { value: number, .. } => {
+                    number.is_sign_positive()
+                }
+                Const::Fill(_) | Const::Str(_) | Const::Type(_) | Const::Array(_) => false,
+            },
+            ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Conditional { .. }
+            | ExprKind::Concat(_)
+            | ExprKind::Replicate { .. }
+            | ExprKind::Select { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::Unsupported => false,
+        }
+    }
+
     fn write_delay(&self, out: &mut String, delay: &Delay) {
         out.push('#');
-        if delay.values.len() == 1 {
+        if delay.values.len() == 1 && self.is_delay_value(delay.values[0]) {
             out.push_str(&self.expr_text(delay.values[0]));
         } else {
             out.push('(');
-            self.write_list(out, &delay.values);
+            self.write_list(out, &delay.values, 0);
             out.push(')');
         }
     }
@@ -1589,7 +1984,7 @@ impl Design {
     fn write_event(&self, out: &mut String, control: &EventControl) {
         if let Some(count) = control.repeat {
             out.push_str("repeat (");
-            self.write_expr(out, count, 0);
+            self.write_expr(out, count, 1);
             out.push_str(") ");
         }
         out.push('@');

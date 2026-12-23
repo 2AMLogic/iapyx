@@ -10,10 +10,11 @@ use iapyx_value::{Bit, Sign, Vec4};
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, PackedArrayType, Range, VectorType,
 };
+use crate::typing::declaration::TYPE_AS_VALUE;
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_width, Context, Evaluated, Evaluator, LookupSite, OperandState, SelectorRead,
-    Unwrapped, SELF,
+    Unwrapped, ValueProbe, SELF,
 };
 use crate::typing::literal;
 use crate::typing::methods::{
@@ -509,7 +510,7 @@ impl Evaluator<'_> {
             context,
             want,
             declaration_scope: std::ptr::eq(self.scope, self.constant_scope),
-            probing_constant: self.probing_constant,
+            value_probe: self.value_probe,
             in_type_reference: self.in_type_reference,
         };
         let reads = self.selector_reads.as_ref().unwrap().clone();
@@ -561,10 +562,9 @@ impl Evaluator<'_> {
                 is_type: true,
                 state: OperandState::Typed,
             },
-            Some(ExprKind::Type(reference)) => self.error(
-                reference.syntax().text_range(),
-                "`type ( expression )` is a type, not a value: it is compared with another `type ( expression )` by `==` or `!=`",
-            ),
+            Some(ExprKind::Type(reference)) => {
+                self.error(reference.syntax().text_range(), TYPE_AS_VALUE)
+            }
             Some(ExprKind::Inside(inside)) => self.inside(&inside, want),
             Some(ExprKind::Streaming(streaming)) => self.streaming(&streaming, want),
             Some(ExprKind::Macro(macro_item)) => self.unsupported(
@@ -661,9 +661,9 @@ impl Evaluator<'_> {
 
     /// Reads a constant index expression on its own.
     pub(crate) fn index(&mut self, node: &SyntaxNode) -> Index {
-        let probing_constant = std::mem::take(&mut self.probing_constant);
+        let value_probe = std::mem::take(&mut self.value_probe);
         let index = self.index_element(&SyntaxElement::Node(node.clone()));
-        self.probing_constant = probing_constant;
+        self.value_probe = value_probe;
         index
     }
 
@@ -891,7 +891,7 @@ impl Evaluator<'_> {
                 state: OperandState::Literal,
                 ..self.integral(read.value, read.width, read.sign, ctx)
             },
-            Err(message) => self.error(node.text_range(), message),
+            Err(error) => self.error(node.text_range(), error.message()),
         }
     }
 
@@ -1166,12 +1166,17 @@ impl Evaluator<'_> {
                     self.unsupported(node.text_range(), "a name in another scope")
                 }
             } else {
+                // The body of a constant function refuses a name that is no
+                // value to read, as a genvar outside its loop, as what it is.
+                let name = names.first().copied().unwrap_or_default();
+                let non_value = self
+                    .scope
+                    .is_constant_function()
+                    .then(|| self.scope.non_value_error(name))
+                    .flatten();
                 self.error(
                     node.text_range(),
-                    format!(
-                        "`{}` is not a name this scope knows",
-                        names.first().copied().unwrap_or_default()
-                    ),
+                    non_value.unwrap_or_else(|| format!("`{name}` is not a name this scope knows")),
                 )
             };
         };
@@ -1432,6 +1437,12 @@ impl Evaluator<'_> {
             }
             *holder = None;
             return self.named_method(ty, value, select, want);
+        }
+        if !want && write_at.is_none() {
+            if let Some((_, slice_type)) = self.fixed_slices.iter().find(|(node, _)| node == select)
+            {
+                return Evaluated::new(slice_type.clone(), None);
+            }
         }
         let selected = if select.kind() == SyntaxKind::PATH_NAME {
             self.member_selection(ty, select)
@@ -1816,7 +1827,7 @@ impl Evaluator<'_> {
     ) -> Result<Option<T>, Evaluated> {
         let mut diagnostics = Diagnostics::new();
         let mut probe = self.in_constant_scope();
-        probe.probing_constant = true;
+        probe.value_probe = Some(ValueProbe::DeclarationConstant);
         probe.diags = &mut diagnostics;
         let result = read(&mut probe);
         if diagnostics.failed_constant_probe() {
@@ -1901,18 +1912,7 @@ impl PackedLayout {
             Some(base) => (base, plus),
             None => (self.range.right, !ascending),
         };
-        // Keep the full width even when an out-of-range endpoint exceeds i128.
-        let low = if is_low {
-            bound.min(i128::MAX - span)
-        } else {
-            bound.saturating_sub(span)
-        };
-        let high = low + span;
-        if ascending {
-            Range::new(low, high)
-        } else {
-            Range::new(high, low)
-        }
+        self.range.indexed_slice(bound, span, is_low)
     }
 
     /// An index removes the first dimension. A slice of a packed array

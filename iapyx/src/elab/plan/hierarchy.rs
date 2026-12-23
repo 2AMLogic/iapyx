@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use iapyx_syntax::ast::{self, AstNode, GenerateKind, Item};
 use iapyx_syntax::syntax_kind::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
-use iapyx_value::{width::expression_sign, Bit};
 
 use super::hierarchy::const_fn::ExpressionResult;
 use super::param::{self, Declared, Expressions, ParamType, Read, ResolvedType};
@@ -19,9 +18,10 @@ use super::value::Value;
 use super::{
     loc, render_path, scope_path, ArrayElement, Code, DefinitionKind, Diagnostic,
     GenerateConstruct, Loc, Origin, Parameter, Scope, ScopeId, ScopeKind, ScopeSegment, Section,
-    Specparam,
+    Specparam, ValueSource,
 };
 use crate::typing::data_type::DataType;
+use crate::typing::{CaseComparison, DontCares, SELF};
 
 /// The most iterations a loop generate construct may take, and the most
 /// elements an instance array may have, before elaboration reports it.
@@ -66,6 +66,28 @@ impl ParamState {
             type_calls: Vec::new(),
         }
     }
+
+    /// What gives the parameter of the scope `id` its value, where
+    /// `defparam_scopes` holds the scope each defparam stands in.
+    fn source(&self, id: ScopeId, defparam_scopes: &[Option<ScopeId>]) -> Option<ValueSource> {
+        let (expr, scope, defparam) = match &self.given {
+            Some(Given::Instance {
+                value: GivenValue::Expr(node),
+                scope,
+            }) => (node, *scope, false),
+            Some(Given::Instance { .. }) => return None,
+            Some(Given::Defparam { index, .. }) => {
+                let (expr, _) = self.origin_node.as_ref()?;
+                (expr, (*defparam_scopes.get(*index)?)?, true)
+            }
+            None => (self.declared.default.as_ref()?, id, false),
+        };
+        Some(ValueSource {
+            expr: expr.clone(),
+            scope,
+            defparam,
+        })
+    }
 }
 
 /// A specparam of one scope while the scope is elaborated.
@@ -107,6 +129,8 @@ enum Given {
     /// A `defparam`'s value, and whether the type an untyped parameter takes
     /// from it is two-state, read where the `defparam` is.
     Defparam {
+        /// Its index in [`Builder::defparams`].
+        index: usize,
         value: Value,
         two_state: bool,
     },
@@ -265,12 +289,26 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         ran: HashSet::new(),
     };
     builder.pass(design, roots);
+    // The scope each defparam stands in, once the defparams are applied.
+    let mut defparam_scopes = Vec::new();
     if !builder.defparams.is_empty() {
+        let written_in: Vec<Vec<ScopeSegment>> = builder
+            .defparams
+            .iter()
+            .map(|defparam| builder.scope_key(defparam.scope))
+            .collect();
         builder.resolve_defparams(design);
         builder.diagnostics.clear();
         builder.ran.clear();
         builder.applying = true;
         builder.pass(design, roots);
+        let scopes: BTreeMap<Vec<ScopeSegment>, ScopeId> = (0..builder.scopes.len())
+            .map(|id| (builder.scope_key(id), id))
+            .collect();
+        defparam_scopes = written_in
+            .iter()
+            .map(|key| scopes.get(key).copied())
+            .collect();
         let applied = builder.applied.clone();
         let unapplied: Vec<(SyntaxNode, usize, String)> = builder
             .defparam_values
@@ -298,11 +336,13 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
     design.scopes = builder
         .scopes
         .into_iter()
-        .map(|state| Scope {
+        .enumerate()
+        .map(|(id, state)| Scope {
             params: state
                 .params
                 .into_iter()
                 .map(|param| Parameter {
+                    source: param.source(id, &defparam_scopes),
                     name: param.declared.name.clone(),
                     declared: param.declared.clone(),
                     value: param.resolved.unwrap_or(Value::Error),
@@ -469,6 +509,33 @@ impl Context<'_> {
         }
     }
 
+    /// The value of an expression of a generate `case`, read in the context
+    /// `comparison` gives it.
+    fn compared(
+        &mut self,
+        node: &SyntaxNode,
+        comparison: CaseComparison,
+    ) -> Result<crate::typing::Value, TextRange> {
+        let read = const_fn::expression(self, node, None, comparison.context());
+        match self.record(read).value {
+            Value::Error => Err(node.text_range()),
+            value => const_fn::typed_value(&value).ok_or_else(|| self.uncompared(node)),
+        }
+    }
+
+    /// Reports an expression of a generate `case` that does not compare with
+    /// the others, and gives its place.
+    fn uncompared(&mut self, node: &SyntaxNode) -> TextRange {
+        let file = self.builder.file(self.scope);
+        self.builder.unsupported(
+            node,
+            file,
+            Section::Generate,
+            "not supported yet: comparing different types in a generate case",
+        );
+        node.text_range()
+    }
+
     /// Reports an error of a constant expression at `range`.
     fn report_range(&mut self, range: TextRange, message: String) {
         let file = self.builder.file(self.scope);
@@ -494,7 +561,7 @@ impl Context<'_> {
 
 impl Expressions for Context<'_> {
     fn expression(&mut self, node: &SyntaxNode, target: Option<&DataType>) -> Read {
-        let read = const_fn::expression(self, node, target);
+        let read = const_fn::expression(self, node, target, SELF);
         self.record(read)
     }
 
@@ -722,7 +789,9 @@ impl Builder {
         // parameter stands. Convert a stored defparam using the type resolved
         // here, since another defparam can change its bounds.
         let value = match given {
-            Some(Given::Defparam { value, two_state }) => {
+            Some(Given::Defparam {
+                value, two_state, ..
+            }) => {
                 let value = param::convert(&mut cx, value, &ty, &decl);
                 Some((value, Some(two_state)))
             }
@@ -1097,6 +1166,7 @@ impl Builder {
                 }
                 self.applied.insert(*index);
                 param.given = Some(Given::Defparam {
+                    index: *index,
                     value: value.clone(),
                     two_state: *two_state,
                 });
@@ -1479,59 +1549,42 @@ impl Builder {
                     scope,
                     in_specparam: false,
                 };
-                let selector = cx.expression(&selector_node, None).value;
-                if matches!(selector, Value::Error) {
-                    return Err(selector_node.text_range());
-                }
-                let any_real = matches!(selector, Value::Real(_))
-                    || const_fn::has_real_case_item(&mut cx, &generate);
-                let mut chosen = None;
                 let mut default = None;
-                'arms: for arm in generate.arms() {
+                let mut items = Vec::new();
+                for arm in generate.arms() {
+                    let item = arm.child_node(GENERATE_ITEM);
                     if arm.kind() == CASE_DEFAULT {
-                        default = arm.child_node(GENERATE_ITEM);
+                        default = item;
                         continue;
                     }
-                    for pattern in ast::CaseItem::from_syntax(arm.clone()).patterns() {
-                        let item = cx.expression(&pattern, None).value;
-                        if matches!(item, Value::Error) {
-                            return Err(pattern.text_range());
-                        }
-                        // The arms compare with the case equality (IEEE 1364-2005 §12.4.3).
-                        let matches = match (&selector, &item) {
-                            // With a real among the operands every comparison is of
-                            // reals, an integral operand read by its own sign with
-                            // an x or z bit as 0.
-                            (Value::Int(..) | Value::Real(_), Value::Int(..) | Value::Real(_))
-                                if any_real =>
-                            {
-                                selector
-                                    .real()
-                                    .zip(item.real())
-                                    .is_some_and(|(a, b)| a == b)
-                            }
-                            (Value::Int(a, a_sign), Value::Int(b, b_sign)) => {
-                                a.case_eq(b, expression_sign([*a_sign, *b_sign])) == Bit::One
-                            }
-                            (Value::Str(a), Value::Str(b)) => a == b,
-                            // A packed character constant compares by its string
-                            // value (IEEE 1800 §6.16). An x or z prevents a match.
-                            (string @ Value::Str(_), Value::Int(bits, _))
-                            | (Value::Int(bits, _), string @ Value::Str(_)) => {
-                                Value::string_from_bits(bits).as_ref() == Some(string)
-                            }
-                            _ => {
-                                self.unsupported(&pattern, file, Section::Generate, "not supported yet: comparing different types in a generate case");
-                                return Err(pattern.text_range());
-                            }
-                        };
-                        if matches {
-                            chosen = arm.child_node(GENERATE_ITEM);
-                            break 'arms;
+                    for pattern in ast::CaseItem::from_syntax(arm).patterns() {
+                        items.push((pattern, item.clone()));
+                    }
+                }
+                let expressions: Vec<_> = std::iter::once(&selector_node)
+                    .chain(items.iter().map(|(pattern, _)| pattern))
+                    .collect();
+                // The items after the first that matches are not read.
+                let mut chosen = None;
+                if let Some(selected) = const_fn::case_of_types(&mut cx, &expressions) {
+                    chosen = selected?.map(|index| items[index].1.clone());
+                } else {
+                    let comparison =
+                        CaseComparison::of(&const_fn::case_types(&mut cx, &expressions))
+                            .map_err(|index| cx.uncompared(expressions[index]))?;
+                    let selector = cx.compared(&selector_node, comparison)?;
+                    for (pattern, item) in &items {
+                        let value = cx.compared(pattern, comparison)?;
+                        if comparison
+                            .matches(&selector, &value, DontCares::None)
+                            .ok_or_else(|| cx.uncompared(pattern))?
+                        {
+                            chosen = Some(item.clone());
+                            break;
                         }
                     }
                 }
-                if let Some(item) = chosen.or(default) {
+                if let Some(item) = chosen.unwrap_or(default) {
                     self.generate_item(
                         design,
                         scope,
@@ -1979,13 +2032,18 @@ impl Builder {
         }
     }
 
+    /// The overrides an instantiation writes: the values of its own list.
+    /// A list nested in one of them, the `#(8)` of `.T(C#(8))` or of
+    /// `.W(C#(8)::P)`, holds the values of the class it specializes (IEEE
+    /// 1800-2017 §8.25) and no override of the instance.
     fn parse_overrides(&mut self, scope: ScopeId, params: &SyntaxNode) -> Vec<Override> {
         let file = self.file(scope);
         let mut overrides = Vec::new();
-        for value in params
-            .descendants()
-            .filter(|node| node.kind() == PARAM_VALUE)
-        {
+        let values = params
+            .child_node(PARAM_VALUE_LIST)
+            .into_iter()
+            .flat_map(|list| list.child_nodes(PARAM_VALUE));
+        for value in values {
             let named = value.first_token().is_some_and(|token| token.kind() == DOT);
             let name = if named {
                 value.child_text(NAME).map(super::simple_name)

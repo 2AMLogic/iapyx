@@ -45,6 +45,23 @@ impl Range {
         self.left < self.right
     }
 
+    /// The bounds of a constant indexed slice in declaration order (§7.4.6).
+    /// The span is the positive width minus one. `+:` starts at the low index.
+    pub(crate) fn indexed_slice(self, base: i128, span: i128, plus: bool) -> Self {
+        // Keep the full width even when an out-of-range endpoint exceeds i128.
+        let low = if plus {
+            base.min(i128::MAX - span)
+        } else {
+            base.saturating_sub(span)
+        };
+        let high = low + span;
+        if self.is_ascending() {
+            Range::new(low, high)
+        } else {
+            Range::new(high, low)
+        }
+    }
+
     /// The position of an index in the order of the range, counting from
     /// its left bound: `Some(0)` for the left bound itself, and `None` for
     /// an index outside the range (IEEE 1364-2005 §3.10: the left bound is
@@ -758,6 +775,37 @@ impl DataType {
             (Self::Struct(_), Self::Struct(_)) => self.matches_type(from),
             _ => self == from,
         }
+    }
+
+    /// Assignment compatibility of the types before conversion (IEEE
+    /// 1800-2017 §6.16, §6.19.3, §6.22).
+    pub(crate) fn incompatible_assignment_from(&self, source: &Self) -> bool {
+        if *source == DataType::Error {
+            return false;
+        }
+        if (matches!(self, DataType::Enum(_)) && !self.matches_type(source))
+            || (*self == DataType::String && source.is_real())
+            || (*source == DataType::String && (self.is_integral() || self.is_real()))
+        {
+            return true;
+        }
+        // A chandle, an event or a void takes only its own type, with or
+        // without a value (IEEE 1800-2017 §6.14), and a value of type
+        // `void`, the call of a function declared `void` or a cast to
+        // `void`, gives no other type a value (§13.4).
+        if (matches!(self, DataType::Chandle | DataType::Event | DataType::Void)
+            || *source == DataType::Void)
+            && !matches!(*source, DataType::Named(_))
+            && *source != *self
+        {
+            return true;
+        }
+        if (self.is_aggregate() || source.is_aggregate())
+            && !self.accepts_aggregate_assignment(source)
+        {
+            return true;
+        }
+        false
     }
 
     /// Declared compatibility for an aggregate assignment (§6.22, §7.6).

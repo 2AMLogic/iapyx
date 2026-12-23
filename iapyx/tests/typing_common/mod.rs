@@ -1,5 +1,6 @@
 //! The fixtures of the typing tests: a scope built from the declarations of
-//! one module, and readers for an expression's type and value.
+//! one module, alone or with what building it reports, and readers for an
+//! expression's type and value.
 #![allow(dead_code)]
 
 use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, Sign, Value};
@@ -25,24 +26,122 @@ pub fn scope_of_sv(decls: &str) -> MapScope {
     fixture(decls, Language::SystemVerilog).scope
 }
 
+/// [`scope_of`] for a module whose header lists `ports` (IEEE 1364-2005
+/// §12.3.3): the ports are declared in the scope before the items of the body.
+pub fn scope_of_ports(ports: &str, decls: &str) -> MapScope {
+    fixture_with_ports(ports, decls, Language::Verilog2005).scope
+}
+
+/// [`scope_of_sv`] for a module whose header lists `ports` (IEEE 1800-2017
+/// §23.2.2): the ports are declared in the scope before the items of the body.
+pub fn scope_of_sv_ports(ports: &str, decls: &str) -> MapScope {
+    fixture_with_ports(ports, decls, Language::SystemVerilog).scope
+}
+
+/// [`scope_of`] for a module whose header lists `params` in its `#( ... )`
+/// (IEEE 1364-2005 §12.2.1) and `ports` (§12.3.3): the parameters and the
+/// ports are declared in the scope before the items of the body.
+pub fn scope_of_params(params: &str, ports: &str, decls: &str) -> MapScope {
+    fixture_with_header(params, ports, decls, Language::Verilog2005).scope
+}
+
+/// [`scope_of_sv`] for a module whose header lists `params` in its `#( ... )`
+/// (IEEE 1800-2017 §A.1.3.1) and `ports` (§23.2.2): the parameters and the
+/// ports are declared in the scope before the items of the body.
+pub fn scope_of_sv_params(params: &str, ports: &str, decls: &str) -> MapScope {
+    fixture_with_header(params, ports, decls, Language::SystemVerilog).scope
+}
+
 fn fixture(decls: &str, language: Language) -> Fixture {
-    let parse = language.parse(&format!("module m;\n{decls}\nendmodule\n"));
+    fixture_with_header("", "", decls, language)
+}
+
+fn fixture_with_ports(ports: &str, decls: &str, language: Language) -> Fixture {
+    fixture_with_header("", ports, decls, language)
+}
+
+fn fixture_with_header(params: &str, ports: &str, decls: &str, language: Language) -> Fixture {
+    let mut header = String::new();
+    if !params.is_empty() {
+        header.push_str(&format!("#({params})"));
+    }
+    if !ports.is_empty() {
+        header.push_str(&format!("({ports})"));
+    }
+    let source = format!("module m{header};\n{decls}\nendmodule\n");
+    let parse = language.parse(&source);
     assert!(
         parse.is_ok(),
         "the declarations do not parse:\n{}",
         parse.render("fixture.v")
     );
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = header_reporting_of(&parse);
     assert!(
         !diagnostics.has_errors(),
         "the declarations do not elaborate:\n{}",
         diagnostics.render("fixture.v", parse.source(), parse.line_index())
     );
     Fixture { scope, language }
+}
+
+/// The scope `source` makes, the whole source of one module read in
+/// `language`, with what building it reports: the builder of a test that
+/// reads a diagnostic, where [`scope_of`] and its siblings assert that there
+/// is no error. Nothing is added to `source`, so a reported range indexes the
+/// text the test holds. The source shall parse; a test that reads its parse
+/// again, or whose source does not parse, calls [`scope_reporting_of`].
+pub fn module_reporting_in(language: Language, source: &str) -> (MapScope, Diagnostics) {
+    let parse = language.parse(source);
+    assert!(
+        parse.is_ok(),
+        "{source}\ndoes not parse:\n{}",
+        parse.render("fixture.v")
+    );
+    scope_reporting_of(&parse)
+}
+
+/// [`module_reporting_in`] for a source read as IEEE 1800.
+pub fn module_reporting_sv(source: &str) -> (MapScope, Diagnostics) {
+    module_reporting_in(Language::SystemVerilog, source)
+}
+
+/// The scope the body of the module in `parse` makes, with what building it
+/// reports: its items and its timeunit declarations, in source order. The
+/// ports of the header are not declared; [`header_reporting_of`] declares
+/// them first.
+pub fn scope_reporting_of(parse: &iapyx_syntax::Parse) -> (MapScope, Diagnostics) {
+    reporting(parse, false)
+}
+
+/// [`scope_reporting_of`] for a module whose header declares parameters or
+/// ports (IEEE 1800-2017 §23.2.2): they are declared in the scope before the
+/// items of the body.
+pub fn header_reporting_of(parse: &iapyx_syntax::Parse) -> (MapScope, Diagnostics) {
+    reporting(parse, true)
+}
+
+/// How every typing test gets from a parsed module to a scope: the header,
+/// where `header` asks for it, then the body.
+fn reporting(parse: &iapyx_syntax::Parse, header: bool) -> (MapScope, Diagnostics) {
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    if header {
+        scope.add_ports(&module_decl(parse), &mut diagnostics);
+    }
+    for item in module_items(parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    (scope, diagnostics)
+}
+
+pub(super) fn module_decl(parse: &iapyx_syntax::Parse) -> ast::ModuleDecl {
+    ast::ModuleDecl::cast(
+        parse
+            .syntax()
+            .child_node(SyntaxKind::MODULE_DECL)
+            .expect("a module"),
+    )
+    .expect("a module declaration")
 }
 
 /// The type `Evaluator::type_of_declaration` gives the declaration `text`,
@@ -55,13 +154,7 @@ pub fn declared_in(scope: &MapScope, language: Language, text: &str) -> DataType
 }
 
 pub(super) fn module_items(parse: &iapyx_syntax::Parse) -> Vec<ast::Item> {
-    let module = ast::ModuleDecl::cast(
-        parse
-            .syntax()
-            .child_node(SyntaxKind::MODULE_DECL)
-            .expect("a module"),
-    )
-    .expect("a module declaration");
+    let module = module_decl(parse);
     // The items of the body and its timeunit declarations, in source order.
     module
         .syntax()
@@ -909,6 +1002,93 @@ function automatic int temporary_key();
   return 10*found + a.num();
 endfunction
 "#;
+
+/// The functions that count the entries of an associative array with `size`
+/// (IEEE 1800-2017 §7.9.1), which gives what `num` gives: of a string, an
+/// `int`, a `byte` and a `longint` index type and of the wildcard `*`, over a
+/// local, an argument, a member of a struct, an element of an array and an
+/// entry that is a queue, with and without its parentheses, after a write, a
+/// `delete` and a pattern, and in a condition. Verilator 5.054 reads the same
+/// bodies at run time.
+pub const ASSOCIATIVE_SIZES: &str = r#"typedef struct { int a[string]; int z; } sz_holder_t;
+function automatic int sz_strings();
+  int a[string]; int r;
+  r = a.size();
+  a["x"] = 1; a["y"] = 2; a["x"] = 5;
+  return r * 100 + a.size() * 10 + a.num();
+endfunction
+function automatic int sz_wildcard();
+  int a[*];
+  a[3] = 1; a[8'd3] = 2; a[100] = 5;
+  return a.size() * 10 + a.num();
+endfunction
+function automatic int sz_bare();
+  int a[int];
+  a[3] = 1; a[4] = 2;
+  return a.size * 10 + a.num;
+endfunction
+function automatic int sz_deleted();
+  int a[int]; int r;
+  a[3] = 1; a[4] = 2; a[9] = 3;
+  a.delete(4);
+  r = a.size();
+  a.delete();
+  return r * 10 + a.size();
+endfunction
+function automatic int sz_member();
+  sz_holder_t h;
+  h.a["p"] = 1; h.a["q"] = 2; h.a["r"] = 3;
+  return h.a.size();
+endfunction
+function automatic int sz_nested();
+  int a[2][string];
+  a[1]["x"] = 1; a[1]["y"] = 2; a[0]["z"] = 3;
+  return a[0].size() * 10 + a[1].size();
+endfunction
+function automatic int sz_pattern();
+  int a[string] = '{"x": 1, "y": 2, default: 9};
+  return a.size();
+endfunction
+function automatic int sz_argument(input int a[string]);
+  return a.size();
+endfunction
+function automatic int sz_call();
+  int a[string];
+  a["k"] = 7; a["j"] = 6;
+  return sz_argument(a) * 10 + a.size();
+endfunction
+function automatic int sz_width();
+  int a[longint];
+  a[64'h1_0000_0000] = 1; a[0] = 2;
+  return $bits(a.size()) * 10 + a.size();
+endfunction
+function automatic int sz_condition();
+  int a[byte]; int n = 0;
+  while (a.size() < 3) begin a[n] = n; n++; end
+  if (a.size() == 3) n += 10;
+  return n;
+endfunction
+function automatic int sz_queue_entry();
+  int a[string][$];
+  a["x"].push_back(3); a["x"].push_back(4); a["y"].push_back(5);
+  return a.size() * 10 + a["x"].size();
+endfunction
+"#;
+
+/// What each function of [`ASSOCIATIVE_SIZES`] gives.
+pub const ASSOCIATIVE_SIZE_RESULTS: [(&str, i128); 11] = [
+    ("sz_strings()", 22),
+    ("sz_wildcard()", 22),
+    ("sz_bare()", 22),
+    ("sz_deleted()", 20),
+    ("sz_member()", 3),
+    ("sz_nested()", 12),
+    ("sz_pattern()", 2),
+    ("sz_call()", 22),
+    ("sz_width()", 322),
+    ("sz_condition()", 13),
+    ("sz_queue_entry()", 22),
+];
 
 /// The functions that give an associative array its entries by an
 /// assignment pattern (IEEE 1800-2017 §10.9.2, §7.8), in a constant

@@ -33,8 +33,8 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
 use typing_common::{
     ARRAY_METHODS, ASSOCIATIVE_DEFAULTS, ASSOCIATIVE_DEFAULT_RESULTS, ASSOCIATIVE_ITERATORS,
-    ASSOCIATIVE_KEYS, ASSOCIATIVE_PATTERNS, NESTED_KEYS, NESTED_ROWS, PATTERN_ARGUMENTS,
-    POP_OPERANDS,
+    ASSOCIATIVE_KEYS, ASSOCIATIVE_PATTERNS, ASSOCIATIVE_SIZES, ASSOCIATIVE_SIZE_RESULTS,
+    NESTED_KEYS, NESTED_ROWS, PATTERN_ARGUMENTS, POP_OPERANDS,
 };
 
 #[path = "../../tools/oracle/iverilog.rs"]
@@ -348,6 +348,7 @@ fn systemverilog_cases() -> Vec<Case> {
         "(4'd15 + 4'd1) inside {8'd16}",
         "set_nested()",
         "default_locals()",
+        "shortreal_assigned()",
         "named_args(.b(8), .a(4))",
         "named_args(.b(8))",
         "u4 inside {[4'd5:4'd12]}",
@@ -937,7 +938,75 @@ const ELEMENT_ARRAYS: &str = "typedef enum logic [1:0] { qa_e0, qa_e1, qa_e2 } q
 
 /// The module a set of cases is written into.
 pub fn module(fixture: &Fixture<'_>, cases: &[Case]) -> String {
-    let mut source = String::from("`timescale 1ns/1ps\nmodule top;\n");
+    module_with_header("", "", fixture, cases)
+}
+
+/// [`module`] for a module whose header lists `ports` (IEEE 1800-2017
+/// §23.2.2), whose types the cases read.
+fn module_with_ports(ports: &str, fixture: &Fixture<'_>, cases: &[Case]) -> String {
+    module_with_header("", ports, fixture, cases)
+}
+
+/// [`module`] for a module whose header lists `params` in its `#( ... )`
+/// (IEEE 1800-2017 §A.1.3.1) and `ports` (§23.2.2), whose values and types
+/// the cases read.
+fn module_with_header(params: &str, ports: &str, fixture: &Fixture<'_>, cases: &[Case]) -> String {
+    module_declaring(CONSTANTS, params, ports, fixture, cases)
+}
+
+/// What stands before `R<n>`, `C<n>` and `S<n>` where a case is declared as
+/// three constants: the first has the type of its expression (IEEE 1800-2017
+/// §6.20.2), the others twelve unsigned bits and twenty signed ones.
+const CONSTANTS: [&str; 3] = [
+    "localparam",
+    "localparam [11:0]",
+    "localparam signed [19:0]",
+];
+
+/// What stands before them where a case is declared as three variables. A
+/// variable does not take the type of its initial value as an untyped
+/// constant does, so `R<n>` is declared an `int`.
+const VARIABLES: [&str; 3] = ["int", "logic [11:0]", "logic signed [19:0]"];
+
+/// The run-time twin of [`module`]: the same module with each case declared
+/// as three variables in place of three constants. A variable gets its
+/// initial value before any `initial` procedure starts (IEEE 1800-2017
+/// §6.8), so a reference runs the function a case calls at run time and
+/// prints the line the constants would give. It is the module for function
+/// bodies a reference does not evaluate where a constant is needed.
+///
+/// The twin requires two things of a fixture. The result of every case has
+/// the type `int` on its own: that is the type `R<n>` is declared with here,
+/// where this crate reads the type of the expression from [`module`]. And
+/// the reference reads the fixture's own declarations as they are written:
+/// the three declarations of a case are all that differs from [`module`], so
+/// a constant of the fixture stays a constant. A test whose reference does
+/// not read one rewrites it in the text this returns and gives the text to
+/// [`compare_twin`].
+fn runtime_module(fixture: &Fixture<'_>, cases: &[Case]) -> String {
+    module_declaring(VARIABLES, "", "", fixture, cases)
+}
+
+/// [`module_with_header`] with what stands before the three declarations of
+/// a case given by `declared`: [`CONSTANTS`] or [`VARIABLES`].
+fn module_declaring(
+    declared: [&str; 3],
+    params: &str,
+    ports: &str,
+    fixture: &Fixture<'_>,
+    cases: &[Case],
+) -> String {
+    let mut source = String::from("`timescale 1ns/1ps\n");
+    source.push_str("module top");
+    if !params.is_empty() {
+        source.push_str(&format!("#({params})"));
+    }
+    if ports.is_empty() {
+        source.push(';');
+    } else {
+        source.push_str(&format!("({ports});"));
+    }
+    source.push('\n');
     source.push_str(fixture.declarations);
     source.push('\n');
     source.push_str(fixture.functions);
@@ -957,10 +1026,12 @@ pub fn module(fixture: &Fixture<'_>, cases: &[Case]) -> String {
         source.push_str(AGGREGATES);
     }
     source.push('\n');
+    let [own, narrow, wide] = declared;
     for case in cases {
         source.push_str(&format!(
-            "localparam R{} = ({}); localparam [11:0] C{} = ({}); localparam signed [19:0] S{} = ({});\n",
-            case.id, case.text, case.id, case.text, case.id, case.text
+            "{own} R{id} = ({text}); {narrow} C{id} = ({text}); {wide} S{id} = ({text});\n",
+            id = case.id,
+            text = case.text
         ));
     }
     source.push_str("initial begin\n");
@@ -1047,6 +1118,11 @@ fn read_module(
     .expect("a module declaration");
     let mut expressions = BTreeMap::new();
     let mut reported = Vec::new();
+    // The parameters and the ports of the header are the scope's before
+    // the items of the body.
+    scope.add_ports(&module, &mut diagnostics);
+    reported.extend(diagnostics.messages());
+    diagnostics = Diagnostics::new();
     for item in module.items() {
         if let ast::Item::Param(decl) = &item {
             for assign in decl.assignments() {
@@ -1193,6 +1269,59 @@ fn run_verilator(dir: &Scratch, name: &str, source: &str) -> String {
     )
 }
 
+/// Compares the cases with each of `references` at run time: runs
+/// [`runtime_module`] in the reference and compares what it prints with what
+/// this crate reads from [`module`], in every field of every case. It prints
+/// the number of comparisons, which `counted` words, and the number of
+/// mismatches, and fails with every mismatch. `tag` names the scratch
+/// directory, which no other test shares, and with `_` for `-` the file in
+/// it. The test has found each reference with `have_reference` before.
+fn compare_at_runtime(
+    references: &[&str],
+    tag: &str,
+    counted: &str,
+    fixture: &Fixture<'_>,
+    cases: &[Case],
+) {
+    let runtime = runtime_module(fixture, cases);
+    compare_twin(references, tag, counted, fixture, cases, &runtime);
+}
+
+/// [`compare_at_runtime`] with the twin given as `runtime`, for a test that
+/// rewrote the text of [`runtime_module`]. Where there is more than one
+/// reference, the line printed for each names it.
+fn compare_twin(
+    references: &[&str],
+    tag: &str,
+    counted: &str,
+    fixture: &Fixture<'_>,
+    cases: &[Case],
+    runtime: &str,
+) {
+    let source = module(fixture, cases);
+    let dir = Scratch::new("iapyx-typing-differential", tag);
+    let stem = tag.replace('-', "_");
+    for &name in references {
+        let output = match name {
+            "iverilog" => run_iverilog(&dir, &stem, runtime),
+            "verilator" => run_verilator(&dir, &stem, runtime),
+            _ => panic!("`{name}` is not a reference this suite runs"),
+        };
+        let (mismatches, comparisons) = compare(name, fixture, cases, &source, &output, true);
+        assert_eq!(comparisons, cases.len());
+        let against = if references.len() > 1 {
+            format!(" against {name}")
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "{comparisons} {counted}, {} mismatches{against}",
+            mismatches.len()
+        );
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+}
+
 /// Whether the case has a real value, which the bits both references print
 /// do not describe. The mathematical functions and `$itor` give reals, and so
 /// does `half`; a case is chosen by its text alone, never by what this crate
@@ -1235,6 +1364,7 @@ const SV: Fixture = Fixture {
     functions: "function automatic logic [7:0] set_nested(); logic [1:0][3:0] v; \
                 v=0; v[1][2]=1'b1; return v; endfunction \
                 function automatic logic default_locals(); bit y; return y; endfunction \
+                function automatic integer shortreal_assigned(); shortreal s; s = 4'b1x01; return s; endfunction \
                 function automatic int named_args(input int a=2, input int b=3); return 10*a+b; endfunction",
 };
 
@@ -1430,6 +1560,46 @@ fn foreach_loop_cases() -> Vec<Case> {
     })
     .collect()
 }
+
+/// Constant functions with a label before a statement, and a `disable` that
+/// ends the statement it names (IEEE 1800-2017 §9.3.5, §9.6.2). Icarus
+/// Verilog 13.0 does not parse a label there, so only Verilator 5.054 reads
+/// these.
+const STATEMENT_LABELS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "",
+    functions: "function automatic int lb_begin(input int n); int r; r = 1; \
+                x: begin if (n == 3) disable x; r = 2; end return r; endfunction \
+                function automatic int lb_for(input int n); int r; \
+                x: for (int i = 0; i < 5; i++) begin r = i; if (i == n) disable x; end return r; endfunction \
+                function automatic int lb_foreach(input int n); int a[4]; int r; \
+                x: foreach (a[i]) begin r = i; if (i == n) disable x; end return r; endfunction \
+                function automatic int lb_if(input int n); int r; r = 1; \
+                x: if (n == 3) begin disable x; r = 2; end return r; endfunction \
+                function automatic int lb_case(input int n); int r; r = 1; \
+                x: case (n) 3: begin disable x; r = 2; end default: r = 5; endcase return r; endfunction \
+                function automatic int lb_repeat(input int n); int r; \
+                x: repeat (5) begin r++; if (r == n) disable x; end return r; endfunction \
+                function automatic int lb_while(input int n); int r; \
+                x: while (r < 9) begin r++; if (r == n) disable x; end return r; endfunction \
+                function automatic int lb_do(input int n); int r; \
+                x: do begin r++; if (r == n) disable x; end while (r < 9); return r; endfunction \
+                function automatic int lb_forever(input int n); int r; \
+                x: forever begin r++; if (r == n) disable x; end return r; endfunction \
+                function automatic int lb_inner(input int n); int r; \
+                x: for (int i = 0; i < 5; i++) begin y: for (int j = 0; j < 5; j++) begin \
+                r++; if (j == n) disable y; end end return r; endfunction \
+                function automatic int lb_outer(input int n); int r; \
+                x: for (int i = 0; i < 5; i++) begin y: for (int j = 0; j < 5; j++) begin \
+                r++; if (j == n) disable x; end end return r; endfunction \
+                function automatic int lb_path(input int n); int r; \
+                x: begin y: begin r = 1; if (n == 3) disable x.y; r = 2; end r += 10; end return r; endfunction \
+                function automatic int lb_pass(input int n); int r; \
+                for (int i = 0; i < 5; i++) x: begin if (i == n) disable x; r += i; end return r; endfunction \
+                function automatic int lb_self(input int n); int r; r = n; x: disable x; r++; return r; endfunction \
+                function automatic int lb_twice(input int n); int r; for (int i = 0; i < 2; i++) x: r += n; \
+                for (int i = 0; i < 2; i++) x: r += n; return r; endfunction",
+};
 
 /// Constant functions with a `foreach` over an array of several dimensions,
 /// with an empty loop variable, over an argument, over a constant of the
@@ -1754,6 +1924,11 @@ const TYPE_COMPARISONS: Fixture = Fixture {
         if (type(m) != type(int)) r += 10; \
         if (type(i) == type(integer)) r += 100; \
         return r; endfunction \
+        function automatic int tc_eq_fn(); int k; logic [7:0] m; int r = 0; \
+        if (type(k) === type(int)) r += 1; \
+        if (type(m) !== type(int)) r += 10; \
+        if (type(i) === type(integer)) r += 100; \
+        return r; endfunction \
         function automatic struct packed { bit b; } fs(); return '0; endfunction \
         function automatic struct packed { bit b; } gs(); return '0; endfunction \
         function automatic union packed { bit b; } fu(); return '0; endfunction \
@@ -1824,6 +1999,17 @@ fn type_reference_comparisons_match_verilator() {
         "type(fe()) == type(fe())",
         "type(fs()) == type(gs())",
         "tc_fn()",
+        "type(i) === type(int)",
+        "type(i) !== type(int)",
+        "type(i) === type(n)",
+        "type(i) !== type(n)",
+        "type(sample) === type(bit signed [2:6])",
+        "type(sample) !== type(bit signed [6:2])",
+        "type(x) === type(z)",
+        "type(x) === type(y)",
+        "(type(i) !== type(n)) ? 5 : 6",
+        "type(type(i) === type(int)) === type(bit)",
+        "tc_eq_fn()",
     ]
     .iter()
     .enumerate()
@@ -2039,25 +2225,12 @@ fn isunknown_of_dynamically_sized_values_match_verilator_at_runtime() {
         "1 ? dq_queue() : 9",
         "dq_queue() + dq_dynamic()",
     ]);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "dynamic-queries");
-    let output = run_verilator(&dir, "dynamic_queries", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    eprintln!(
-        "{comparisons} comparisons of `$isunknown` of a dynamically sized bit-stream, {} mismatches",
-        mismatches.len()
-    );
-    for mismatch in mismatches.iter().take(25) {
-        eprintln!("{mismatch}");
-    }
-    assert!(
-        mismatches.is_empty(),
-        "{} mismatches against Verilator",
-        mismatches.len()
+    compare_at_runtime(
+        &["verilator"],
+        "dynamic-queries",
+        "comparisons of `$isunknown` of a dynamically sized bit-stream",
+        &fixture,
+        &cases,
     );
 }
 
@@ -2303,6 +2476,266 @@ fn names_declared_afresh_in_a_function_match_both_references() {
         mismatches.len()
     );
 }
+
+/// The ports of a module's header in parameter initializers (IEEE
+/// 1364-2005 §12.3.3; IEEE 1800-2017 §6.19, §23.2.2): the names of an enum
+/// written as a port's type are constants of the enum's type in the module,
+/// and the type of a port answers `$bits` and the array query functions.
+/// Both references read them alike. Neither reads a method of an enum
+/// called on one of its names in a constant expression, as `A.next()`, and
+/// Icarus Verilog 13.0 stops on an assertion there.
+const PORT_TYPES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam integer W = 2 * $bits(y);",
+    functions: "function automatic integer width(); width = W; endfunction
+        function automatic logic [7:0] seven(); return W - 1; endfunction",
+};
+
+/// The header the cases of the ports read.
+const PORT_HEADER: &str = "input enum { A, B = 5, C } p, input logic [width()-1:0] d, \
+    input logic [3:0][2:0] m, input byte n = seven(), output logic [3:0] y, wire b, c, \
+    output logic [7:0] z, tri e, f";
+
+#[test]
+fn ports_of_a_header_match_both_references() {
+    let needs_both = "the run compares the ports of a module's header with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let cases = cases_of(&[
+        "A",
+        "B",
+        "C",
+        "$bits(p)",
+        "$size(d)",
+        "$left(d)",
+        "$right(d)",
+        "$high(d)",
+        "$low(d)",
+        "$bits(m)",
+        "$bits(n)",
+        "$bits(B)",
+        "B == 5",
+        "C == 6",
+        "$bits(y)",
+        "$bits(b)",
+        "$bits(c)",
+        "$bits(z)",
+        "$bits(e)",
+        "$bits(f)",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "ports");
+    let source = module_with_ports(PORT_HEADER, &PORT_TYPES, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "ports", &source)),
+        ("verilator", run_verilator(&dir, "ports", &source)),
+    ] {
+        let (found, count) = compare(name, &PORT_TYPES, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of the ports of a module's header, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+/// The module of the cases of a header's parameters, with nothing of its own.
+const PARAMETER_TYPES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "",
+    functions: "",
+};
+
+/// The parameters of a module's `#( ... )` list (IEEE 1364-2005 §12.2.1,
+/// §3.11; IEEE 1800-2017 §A.1.3.1, §6.20.2, §6.20.3): an untyped parameter,
+/// typed parameters that read it, a `localparam`, a type parameter whose
+/// type a port takes, integer atom types, a signing, a packed range and a
+/// name alone after a ranged declaration, each where the instance leaves it
+/// its default value.
+const PARAMETERS: &str = "parameter W = 8, parameter int N = W + 1, localparam int L = W * 2, \
+    parameter type T = logic [3:0], parameter int K = 3, parameter integer I = -7, \
+    parameter signed [3:0] S = -1, parameter bit [3:0] B = 3, parameter logic [7:0] V = 8'hA5, \
+    parameter int unsigned U = -1, parameter [3:0] F = 4'hB, G = 9, \
+    parameter signed [7:0] H = -4'd3, J = 8'd9";
+
+/// The ports of that header, whose ranges read its parameters.
+const PARAMETER_PORTS: &str = "input logic [W-1:0] a, output T y, input logic [N-1:0] b";
+
+/// The parameters of a header that the ports then read by type and by
+/// range. Both references read them alike. An untyped parameter whose
+/// default is a sum or a product is left to the Verilator run: Icarus
+/// Verilog 13.0 keeps the carry of the operation past the width of Table
+/// 5-22, as the record of disagreements says.
+#[test]
+fn parameter_ports_of_a_header_match_both_references() {
+    let needs_both = "the run compares the parameters of a module's header with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let cases = cases_of(&[
+        "W", "N", "L", "K", "I", "S", "$bits(B)", "$bits(V)", "V", "U", "$bits(U)", "F",
+        "$bits(F)", "G", "$bits(G)", "H", "J", "$bits(J)", "$bits(a)", "$bits(y)", "$bits(b)",
+        "T'(8'h5)",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "parameters");
+    let source = module_with_header(PARAMETERS, PARAMETER_PORTS, &PARAMETER_TYPES, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "parameters", &source)),
+        ("verilator", run_verilator(&dir, "parameters", &source)),
+    ] {
+        let (found, count) = compare(name, &PARAMETER_TYPES, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of the parameters of a module's header, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+/// An inline enum in a type parameter default introduces its names in
+/// the module scope (IEEE 1800-2017 §6.19).
+#[test]
+fn parameter_ports_enum_defaults_match_both_references() {
+    let needs_both = "the run compares enumerators of a type parameter with both references";
+    if !have_reference("iverilog", needs_both) || !have_reference("verilator", needs_both) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: "",
+    };
+    let cases = cases_of(&["A", "B", "W"]);
+    let dir = Scratch::new("iapyx-typing-differential", "enum_parameter_defaults");
+    let source = module_with_header(
+        "parameter type T = enum { A = 3, B }, parameter int W = B",
+        "",
+        &fixture,
+        &cases,
+    );
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "enum_defaults", &source)),
+        ("verilator", run_verilator(&dir, "enum_defaults", &source)),
+    ] {
+        let (mismatches, comparisons) = compare(name, &fixture, &cases, &source, &output, true);
+        assert_eq!(comparisons, cases.len());
+        assert!(mismatches.is_empty(), "{name}: {mismatches:?}");
+    }
+}
+
+/// Both time literals belong to the same time scope (§3.14.2, §5.8).
+/// Without a timescale directive Icarus Verilog 13.0 gives W=0, V=2000,
+/// while Verilator 5.054 gives W=V=2000.
+#[test]
+fn parameter_ports_use_module_timeunit_like_verilator() {
+    let needs_verilator = "the run compares time literals of a module's header with Verilator";
+    if !have_reference("verilator", needs_verilator) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "timeunit 1ps; timeprecision 1ps; localparam time V = 2ns;",
+        functions: "",
+    };
+    let cases = cases_of(&["W", "V"]);
+    let dir = Scratch::new("iapyx-typing-differential", "parameter_timeunit");
+    let source = module_with_header("parameter time W = 2ns", "", &fixture, &cases);
+    let source = source.strip_prefix("`timescale 1ns/1ps\n").unwrap();
+    let output = run_verilator(&dir, "parameter_timeunit", source);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+/// Unpacked array and struct parameters of a header, a name continuing a
+/// typed declaration, an enum written as a parameter's type and an untyped
+/// parameter whose default sums (IEEE 1800-2017 §6.19, §6.20.2, §A.1.3.1).
+/// Icarus Verilog 13.0 reports `sorry: unpacked array parameters are not
+/// supported yet` and `sorry: Unpacked structs not supported.`, so Verilator
+/// 5.054 is the one reference. Neither reads a method of an enum on one of
+/// its names in a constant expression, as `AB.num()`.
+#[test]
+fn aggregate_parameter_ports_of_a_header_match_verilator() {
+    let needs_verilator =
+        "the run compares aggregate parameters of a module's header with Verilator";
+    if !have_reference("verilator", needs_verilator) {
+        return;
+    }
+    let cases = cases_of(&[
+        "AV[1]",
+        "$bits(AV)",
+        "AS.a",
+        "AS2.b",
+        "$bits(AS)",
+        "AL[0]",
+        "AM[1]",
+        "$bits(AL)",
+        "AE",
+        "AF",
+        "AB + AC",
+        "N",
+        "$bits(N)",
+        "L",
+        "$bits(L)",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "aggregate_parameters");
+    let source = module_with_header(AGGREGATE_PARAMETERS, "", &PARAMETER_TYPES, &cases);
+    let output = run_verilator(&dir, "aggregate_parameters", &source);
+    let (mismatches, comparisons) = compare(
+        "verilator",
+        &PARAMETER_TYPES,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{comparisons} comparisons of aggregate parameters of a module's header with Verilator, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// The aggregate and enum parameters of a header (IEEE 1800-2017 §6.19,
+/// §6.20.2, §A.1.3.1).
+const AGGREGATE_PARAMETERS: &str = "parameter W = 8, N = W + 1, L = W * 2, \
+    parameter logic [7:0] AV[2] = '{8'h01, 8'h23}, \
+    parameter struct { int a; byte b; } AS = '{1, 2}, AS2 = '{3, 4}, \
+    parameter byte AL[2] = '{5, 6}, AM[2] = AL, \
+    parameter enum { AA = 3, AB = 5, AC } AE = AB, AF = AC";
 
 /// The assignment patterns for a packed value that both references read
 /// (IEEE 1800-2017 §10.9): a positional pattern for a packed struct, one
@@ -3132,18 +3565,16 @@ fn indexed_string_writes_match_verilator_at_runtime() {
         r#"bump("abc", 1)"#,
         r#"bump("abc", 3)"#,
     ]);
-    let source = module(&fixture, &cases);
     // Verilator 5.054 evaluates the same function bodies at run time but
     // rejects the indexed lvalue in a parameter initializer (GETCREFN).
     // All self-determined results in this fixture have the return type int.
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "indexed-string-writes");
-    let output = run_verilator(&dir, "indexed_string_writes", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    compare_at_runtime(
+        &["verilator"],
+        "indexed-string-writes",
+        "calls that write a character of a string by index",
+        &fixture,
+        &cases,
+    );
 }
 
 /// Parameter initializers that compare a concatenation with an operand of
@@ -5059,15 +5490,13 @@ fn dynamic_arrays_and_queues_match_verilator_at_runtime() {
         "each()",
         "emptied()",
     ]);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "dynamic-arrays");
-    let output = run_verilator(&dir, "dynamic_arrays", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    compare_at_runtime(
+        &["verilator"],
+        "dynamic-arrays",
+        "calls that read or write a dynamic array or a queue",
+        &fixture,
+        &cases,
+    );
 }
 
 /// The methods that write a dynamic array and a queue in a constant
@@ -5139,19 +5568,13 @@ fn methods_that_write_an_array_match_verilator_at_runtime() {
         "nested_member()",
         "nested_fixed()",
     ]);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "array-methods");
-    let output = run_verilator(&dir, "array_methods", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    eprintln!(
-        "{comparisons} calls of a method that writes an array, {} mismatches",
-        mismatches.len()
+    compare_at_runtime(
+        &["verilator"],
+        "array-methods",
+        "calls of a method that writes an array",
+        &fixture,
+        &cases,
     );
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 /// A `pop_front` or `pop_back` written as an operand of a larger expression
@@ -5211,19 +5634,13 @@ fn pops_as_operands_of_a_larger_expression_match_verilator_at_runtime() {
         "last_inner_queue()",
         "slice_after_pop()",
     ]);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "pop-operands");
-    let output = run_verilator(&dir, "pop_operands", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    eprintln!(
-        "{comparisons} calls of a pop as an operand of a larger expression, {} mismatches",
-        mismatches.len()
+    compare_at_runtime(
+        &["verilator"],
+        "pop-operands",
+        "calls of a pop as an operand of a larger expression",
+        &fixture,
+        &cases,
     );
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 /// The functions that give a dynamic array its elements with `new` and
@@ -5365,23 +5782,13 @@ fn new_gives_a_dynamic_array_its_elements_as_both_references_do_at_runtime() {
         functions: NEW_BOTH,
     };
     let cases = cases_of(&NEW_BOTH_CASES);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "new-both");
-    for (name, output) in [
-        ("iverilog", run_iverilog(&dir, "new_both", &runtime)),
-        ("verilator", run_verilator(&dir, "new_both", &runtime)),
-    ] {
-        let (mismatches, comparisons) = compare(name, &fixture, &cases, &source, &output, true);
-        assert_eq!(comparisons, cases.len());
-        eprintln!(
-            "{comparisons} calls of `new` with a size, {} mismatches against {name}",
-            mismatches.len()
-        );
-        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-    }
+    compare_at_runtime(
+        &["iverilog", "verilator"],
+        "new-both",
+        "calls of `new` with a size",
+        &fixture,
+        &cases,
+    );
 }
 
 /// The size of `new` is read in the context of a `longint` (IEEE 1800-2017
@@ -5404,15 +5811,13 @@ fn the_size_of_new_is_read_in_a_wide_context_as_icarus_verilog_does_at_runtime()
                     endfunction",
     };
     let cases = cases_of(&["new_wide_size()"]);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "new-wide-size");
-    let output = run_iverilog(&dir, "new_wide_size", &runtime);
-    let (mismatches, comparisons) = compare("iverilog", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    compare_at_runtime(
+        &["iverilog"],
+        "new-wide-size",
+        "calls of `new` with a size read in a wide context",
+        &fixture,
+        &cases,
+    );
 }
 
 /// The last element of a queue through `$`, and `new` for elements and
@@ -5628,19 +6033,13 @@ fn the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_run
         "new_from_fixed_empty()",
         "new_then_queue_last()",
     ]);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "last-element");
-    let output = run_verilator(&dir, "last_element", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    eprintln!(
-        "{comparisons} calls of the last element of a queue and of the other forms of `new`, {} mismatches",
-        mismatches.len()
+    compare_at_runtime(
+        &["verilator"],
+        "last-element",
+        "calls of the last element of a queue and of the other forms of `new`",
+        &fixture,
+        &cases,
     );
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 /// A slice of a queue in a constant function (IEEE 1800-2017 §7.10.1):
@@ -5816,19 +6215,13 @@ fn queue_slices_match_verilator_at_runtime() {
         "slice_bounds(1)",
         "slice_bounds(2)",
     ]);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "queue-slices");
-    let output = run_verilator(&dir, "queue_slices", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    eprintln!(
-        "{comparisons} calls that slice a queue, {} mismatches",
-        mismatches.len()
+    compare_at_runtime(
+        &["verilator"],
+        "queue-slices",
+        "calls that slice a queue",
+        &fixture,
+        &cases,
     );
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 /// Compare in-range queue slice writes (IEEE 1800-2017 §7.10.1) with the
@@ -6019,19 +6412,13 @@ fn queue_slices_written_match_verilator_at_runtime() {
         "write_from_dynamic()",
         "write_from_queue()",
     ]);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "queue-slices-written");
-    let output = run_verilator(&dir, "queue_slices_written", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    eprintln!(
-        "{comparisons} calls that write a slice of a queue, {} mismatches",
-        mismatches.len()
+    compare_at_runtime(
+        &["verilator"],
+        "queue-slices-written",
+        "calls that write a slice of a queue",
+        &fixture,
+        &cases,
     );
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 /// 1800-2017 §20.7, §7.5.1, §7.10.1): `$size`, `$left`, `$right`, `$high`,
 /// `$low` and `$increment` read the outermost dimension from the elements
@@ -6211,25 +6598,12 @@ fn array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime() {
         "one_q()",
         "dims()",
     ]);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "array-queries");
-    let output = run_verilator(&dir, "array_queries", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    eprintln!(
-        "{comparisons} calls that query a dynamic array or a queue, {} mismatches",
-        mismatches.len()
-    );
-    for mismatch in mismatches.iter().take(25) {
-        eprintln!("{mismatch}");
-    }
-    assert!(
-        mismatches.is_empty(),
-        "{} mismatches against Verilator",
-        mismatches.len()
+    compare_at_runtime(
+        &["verilator"],
+        "array-queries",
+        "calls that query a dynamic array or a queue",
+        &fixture,
+        &cases,
     );
 }
 
@@ -6448,25 +6822,12 @@ fn associative_arrays_match_verilator_at_runtime() {
         "copy_in()",
         "deleted_entry()",
     ]);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "associative-arrays");
-    let output = run_verilator(&dir, "associative_arrays", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    eprintln!(
-        "{comparisons} calls that read or write an associative array, {} mismatches",
-        mismatches.len()
-    );
-    for mismatch in mismatches.iter().take(25) {
-        eprintln!("{mismatch}");
-    }
-    assert!(
-        mismatches.is_empty(),
-        "{} mismatches against Verilator",
-        mismatches.len()
+    compare_at_runtime(
+        &["verilator"],
+        "associative-arrays",
+        "calls that read or write an associative array",
+        &fixture,
+        &cases,
     );
 }
 
@@ -6518,25 +6879,12 @@ fn associative_array_iterators_match_verilator_at_runtime() {
         "statement()",
         "walked()",
     ]);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "associative-iterators");
-    let output = run_verilator(&dir, "associative_iterators", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    eprintln!(
-        "{comparisons} calls that find a key of an associative array, {} mismatches",
-        mismatches.len()
-    );
-    for mismatch in mismatches.iter().take(25) {
-        eprintln!("{mismatch}");
-    }
-    assert!(
-        mismatches.is_empty(),
-        "{} mismatches against Verilator",
-        mismatches.len()
+    compare_at_runtime(
+        &["verilator"],
+        "associative-iterators",
+        "calls that find a key of an associative array",
+        &fixture,
+        &cases,
     );
 }
 
@@ -6585,30 +6933,18 @@ fn foreach_over_nested_dynamic_arrays_and_queues_match_verilator_at_runtime() {
         "leaves_with_return()",
         "packed_after()",
     ]);
-    let source = module(&fixture, &cases);
     // The constant of two dynamic dimensions is a variable initialized
     // where it is declared in the reference, which reads no constant of
     // either type: a call that passes it to a function is compared with
     // nothing.
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam int A[][]", "int A[][]")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "nested-foreach");
-    let output = run_verilator(&dir, "nested_foreach", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    eprintln!(
-        "{comparisons} calls of a foreach over a nested dynamic array or queue, {} mismatches",
-        mismatches.len()
-    );
-    for mismatch in mismatches.iter().take(25) {
-        eprintln!("{mismatch}");
-    }
-    assert!(
-        mismatches.is_empty(),
-        "{} mismatches against Verilator",
-        mismatches.len()
+    let runtime = runtime_module(&fixture, &cases).replace("localparam int A[][]", "int A[][]");
+    compare_twin(
+        &["verilator"],
+        "nested-foreach",
+        "calls of a foreach over a nested dynamic array or queue",
+        &fixture,
+        &cases,
+        &runtime,
     );
 }
 
@@ -6640,25 +6976,12 @@ fn foreach_over_associative_arrays_match_verilator_at_runtime() {
         "fe_call()",
         "fe_shadow()",
     ]);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "foreach-associative");
-    let output = run_verilator(&dir, "foreach_associative", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    eprintln!(
-        "{comparisons} calls that iterate an associative array, {} mismatches",
-        mismatches.len()
-    );
-    for mismatch in mismatches.iter().take(25) {
-        eprintln!("{mismatch}");
-    }
-    assert!(
-        mismatches.is_empty(),
-        "{} mismatches against Verilator",
-        mismatches.len()
+    compare_at_runtime(
+        &["verilator"],
+        "foreach-associative",
+        "calls that iterate an associative array",
+        &fixture,
+        &cases,
     );
 }
 
@@ -6724,25 +7047,12 @@ fn foreach_over_nested_associative_arrays_match_verilator_at_runtime() {
         "untaken(0)",
         "untaken(1)",
     ]);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "foreach-nested-associative");
-    let output = run_verilator(&dir, "foreach_nested_associative", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    eprintln!(
-        "{comparisons} calls that iterate an associative array nested in another dimension, {} mismatches",
-        mismatches.len()
-    );
-    for mismatch in mismatches.iter().take(25) {
-        eprintln!("{mismatch}");
-    }
-    assert!(
-        mismatches.is_empty(),
-        "{} mismatches against Verilator",
-        mismatches.len()
+    compare_at_runtime(
+        &["verilator"],
+        "foreach-nested-associative",
+        "calls that iterate an associative array nested in another dimension",
+        &fixture,
+        &cases,
     );
 }
 
@@ -6798,25 +7108,12 @@ fn assignment_patterns_for_associative_arrays_match_verilator_at_runtime() {
         "ap_deleted()",
         "ap_parameter_key()",
     ]);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "assoc-patterns");
-    let output = run_verilator(&dir, "assoc_patterns", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    eprintln!(
-        "{comparisons} calls that give an associative array its entries by a pattern, {} mismatches",
-        mismatches.len()
-    );
-    for mismatch in mismatches.iter().take(25) {
-        eprintln!("{mismatch}");
-    }
-    assert!(
-        mismatches.is_empty(),
-        "{} mismatches against Verilator",
-        mismatches.len()
+    compare_at_runtime(
+        &["verilator"],
+        "assoc-patterns",
+        "calls that give an associative array its entries by a pattern",
+        &fixture,
+        &cases,
     );
 }
 
@@ -6855,25 +7152,178 @@ fn defaults_of_associative_array_patterns_match_verilator_at_runtime() {
         .map(|(call, _)| *call)
         .collect();
     let cases = cases_of(&calls);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "assoc-defaults");
-    let output = run_verilator(&dir, "assoc_defaults", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    eprintln!(
-        "{comparisons} calls that read the default of an associative array, {} mismatches",
-        mismatches.len()
+    compare_at_runtime(
+        &["verilator"],
+        "assoc-defaults",
+        "calls that read the default of an associative array",
+        &fixture,
+        &cases,
     );
-    for mismatch in mismatches.iter().take(25) {
-        eprintln!("{mismatch}");
+}
+
+/// `size` of an associative array in a constant function (IEEE 1800-2017
+/// §7.9.1): the number of entries the array holds, as `num` gives, an `int`,
+/// with and without its parentheses, of a string, an `int`, a `byte` and a
+/// `longint` index type and of the wildcard `*`, over a local, an argument,
+/// a member of a struct, an element of an array and an entry that is a
+/// queue, of an array that holds none, after a write, a `delete` of a key
+/// and of every entry and a pattern with a `default`, in a condition and
+/// under `$bits`. Verilator 5.054 reads the same function bodies at run
+/// time; Icarus Verilog 13.0 reads no associative array, and neither
+/// reference reads a constant of the type, so `A.size()` of a local
+/// parameter is in `tests/typing_sv.rs` alone. All self-determined results
+/// in this fixture have the return type `int`.
+#[test]
+fn size_of_associative_arrays_matches_verilator_at_runtime() {
+    if !have_reference("verilator", "compare the size of associative arrays") {
+        return;
     }
-    assert!(
-        mismatches.is_empty(),
-        "{} mismatches against Verilator",
-        mismatches.len()
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: ASSOCIATIVE_SIZES,
+    };
+    let calls: Vec<&str> = ASSOCIATIVE_SIZE_RESULTS
+        .iter()
+        .map(|(call, _)| *call)
+        .collect();
+    let cases = cases_of(&calls);
+    compare_at_runtime(
+        &["verilator"],
+        "assoc-sizes",
+        "calls that count the entries of an associative array with `size`",
+        &fixture,
+        &cases,
+    );
+}
+
+/// An associative array with the wildcard index type shall not be used in
+/// a `foreach` or with a method that gives an index (IEEE 1800-2017
+/// §7.8.1): Verilator 5.054 refuses `first`, `last`, `next` and `prev` of
+/// one (`Array method 'first' not legal on wildcard associative arrays`)
+/// and a `foreach` over one (`Illegal 'foreach' loop on WILDCARDARRAYDTYPE
+/// data type`), and this crate reports each as an error of the language at
+/// the method name or at the loop variable, and nothing as unsupported.
+/// What the reference says is matched by the word `wildcard` alone, its
+/// wording being its own. Icarus Verilog 13.0 does not parse `int a[*]`, so
+/// what it refuses is the declaration and it is not asked.
+#[test]
+fn verilator_refuses_a_key_iterator_and_a_foreach_for_the_wildcard_index_type() {
+    if !have_reference(
+        "verilator",
+        "compare what the wildcard index type of an associative array refuses",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "assoc-wildcard");
+    let mut refused = 0;
+    for (name, body, at) in [
+        ("first", "int k; a[3] = 1; return a.first(k);", "first"),
+        ("last", "int k; a[3] = 1; return a.last(k);", "last"),
+        ("next", "int k = 0; a[3] = 1; return a.next(k);", "next"),
+        ("prev", "int k = 9; a[3] = 1; return a.prev(k);", "prev"),
+        (
+            "foreach",
+            "int n = 0; a[3] = 1; foreach (a[i]) n++; return n;",
+            "i",
+        ),
+    ] {
+        let function = format!("function automatic int f(); int a[*]; {body} endfunction");
+        // This crate: one error of the language, where the construct is
+        // written, and no construct reported as unsupported.
+        let source = format!("module m;\n{function}\nlocalparam int R = f();\nendmodule\n");
+        let (_, diagnostics) = typing_common::module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{name}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{name}: {diagnostics:?}");
+        };
+        assert!(
+            error.message.contains("wildcard index type `*`"),
+            "{name}: {}",
+            error.message
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{name}: {}", error.message);
+
+        // The reference: it refuses the same function called at run time.
+        let runtime = format!(
+            "module m;\n{function}\ninitial begin $display(\"%0d\", f()); $finish; end\nendmodule\n"
+        );
+        let file = dir.path().join(format!("wildcard_{name}.sv"));
+        std::fs::write(&file, runtime).unwrap();
+        let out = std::process::Command::new("verilator")
+            .args([
+                "--lint-only",
+                "-Wno-fatal",
+                "-Wno-lint",
+                "-Wno-style",
+                "--Mdir",
+            ])
+            .arg(dir.path().join(format!("wildcard_{name}_obj")))
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run verilator");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{name}: Verilator reads the function:\n{said}"
+        );
+        assert!(
+            said.to_ascii_lowercase().contains("wildcard"),
+            "{name}: Verilator refuses the function for another reason:\n{said}"
+        );
+        refused += 1;
+    }
+    eprintln!(
+        "{refused} uses of the wildcard index type refused by Verilator and reported as errors here"
+    );
+    assert_eq!(refused, 5);
+}
+
+/// A `disable` ends the statement its label names in a constant function as
+/// it does where Verilator calls the function at run time, for each kind of
+/// statement, with a call that reaches the `disable` and one that does not.
+#[test]
+fn a_disable_of_a_labelled_statement_matches_verilator_at_runtime() {
+    if !have_reference("verilator", "compare the labels of statements") {
+        return;
+    }
+    let cases = cases_of(&[
+        "lb_begin(3)",
+        "lb_begin(1)",
+        "lb_for(3)",
+        "lb_for(9)",
+        "lb_foreach(2)",
+        "lb_foreach(9)",
+        "lb_if(3)",
+        "lb_if(1)",
+        "lb_case(3)",
+        "lb_case(1)",
+        "lb_repeat(3)",
+        "lb_repeat(9)",
+        "lb_while(3)",
+        "lb_while(0)",
+        "lb_do(3)",
+        "lb_do(0)",
+        "lb_forever(3)",
+        "lb_inner(2)",
+        "lb_outer(2)",
+        "lb_path(3)",
+        "lb_path(1)",
+        "lb_pass(3)",
+        "lb_self(3)",
+        "lb_twice(3)",
+    ]);
+    compare_at_runtime(
+        &["verilator"],
+        "statement-labels",
+        "calls that disable a labelled statement",
+        &STATEMENT_LABELS,
+        &cases,
     );
 }
 
@@ -6915,24 +7365,11 @@ fn assignment_patterns_as_call_arguments_match_verilator_at_runtime() {
         "pa_in_a_branch(0)",
         "pa_by_name()",
     ]);
-    let source = module(&fixture, &cases);
-    let runtime = source
-        .replace("localparam R", "int R")
-        .replace("localparam ", "logic ");
-    let dir = Scratch::new("iapyx-typing-differential", "pattern-arguments");
-    let output = run_verilator(&dir, "pattern_arguments", &runtime);
-    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
-    assert_eq!(comparisons, cases.len());
-    eprintln!(
-        "{comparisons} calls that pass an assignment pattern as an argument, {} mismatches",
-        mismatches.len()
-    );
-    for mismatch in mismatches.iter().take(25) {
-        eprintln!("{mismatch}");
-    }
-    assert!(
-        mismatches.is_empty(),
-        "{} mismatches against Verilator",
-        mismatches.len()
+    compare_at_runtime(
+        &["verilator"],
+        "pattern-arguments",
+        "calls that pass an assignment pattern as an argument",
+        &fixture,
+        &cases,
     );
 }

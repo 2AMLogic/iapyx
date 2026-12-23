@@ -4,7 +4,10 @@
 //!
 //! The bits of an integral value are a [`Vec4`] of `iapyx-value`, so `x`
 //! and `z` travel through constant expressions the way they do through the
-//! operators of the standard. A real that an unknown bit produced is NaN.
+//! operators of the standard. Numeric conversion to a real treats each
+//! unknown integral bit as zero (IEEE 1800-2017 §6.12.2).
+
+use std::borrow::Cow;
 
 use iapyx_value::{Bit, Sign, Vec4};
 
@@ -117,16 +120,13 @@ impl Value {
         }
     }
 
-    /// The real, or the integral value read as a real: by its sign, an `x`
-    /// or a `z` bit of it reading 0, as Icarus Verilog 13.0 and Verilator
-    /// 5.054 read it (IEEE 1364-2005 §4.8.2 rounds the integral value to a
-    /// real and names no value for an unknown bit). `None` for a string and
-    /// an aggregate.
+    /// The real value, or the integral value converted with its own sign.
+    /// Each `x` or `z` bit reads as zero (IEEE 1800-2017 §6.12.2).
+    /// Returns `None` for strings and aggregates.
     pub fn as_real(&self) -> Option<f64> {
         match self {
             Value::Real(real) => Some(*real),
-            Value::Int(bits, sign) if bits.is_two_state() => Some(real_of_bits(bits, *sign)),
-            Value::Int(bits, sign) => Some(real_of_bits(&collapse_unknown(bits), *sign)),
+            Value::Int(bits, sign) => Some(real_of_bits(&bits_for_real(bits), *sign)),
             Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => None,
         }
     }
@@ -327,14 +327,9 @@ impl Value {
     /// every bit is known and it fits in 128.
     pub fn to_i128(&self) -> Option<i128> {
         let bits = self.bits()?;
-        let magnitude = bits.to_u128()?;
         match self {
-            Value::Int(_, Sign::Signed)
-                if bits.width() < 128 && magnitude >> (bits.width() - 1) & 1 == 1 =>
-            {
-                Some(magnitude as i128 - (1i128 << bits.width()))
-            }
-            _ => Some(magnitude as i128),
+            Value::Int(_, Sign::Signed) => signed_i128(bits),
+            _ => Some(bits.to_u128()? as i128),
         }
     }
 
@@ -454,7 +449,7 @@ impl Value {
             DataType::Real(_) if self.is_aggregate() => self.clone(),
             DataType::Real(RealType::Shortreal) => {
                 let rounded = match self {
-                    Value::Int(bits, sign) => shortreal_of_bits(bits, *sign),
+                    Value::Int(bits, sign) => shortreal_of_bits(&bits_for_real(bits), *sign),
                     Value::Real(real) => *real as f32,
                     Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => {
                         f32::NAN
@@ -496,9 +491,6 @@ impl Value {
     /// Any other value is converted as an assignment converts it.
     pub(crate) fn cast_to_real(&self, target: &DataType) -> Value {
         match self {
-            Value::Int(bits, sign) if !bits.is_two_state() => {
-                Value::Int(collapse_unknown(bits), *sign).convert_to(target)
-            }
             Value::Str(bytes) => Value::Int(
                 convert_string_bits(bytes, 8 * bytes.len().max(1) as u32),
                 Sign::Unsigned,
@@ -727,12 +719,19 @@ fn allocated_parts(ty: &DataType) -> Option<u128> {
     }
 }
 
-/// Round an integer directly to binary32. Rounding via binary64 can lose
+/// Integral-to-real conversion treats each unknown bit as zero before
+/// interpreting the sign or rounding to either precision (IEEE 1800-2017 §6.12.2).
+fn bits_for_real(bits: &Vec4) -> Cow<'_, Vec4> {
+    if bits.is_two_state() {
+        Cow::Borrowed(bits)
+    } else {
+        Cow::Owned(collapse_unknown(bits))
+    }
+}
+
+/// Round a known integer directly to binary32. Rounding via binary64 can lose
 /// the bit that decides which side of a binary32 midpoint the integer is on.
 fn shortreal_of_bits(bits: &Vec4, sign: Sign) -> f32 {
-    if !bits.is_two_state() {
-        return f32::NAN;
-    }
     let negative = sign.is_signed() && bits.width() > 0 && bits.bit(bits.width() - 1) == Bit::One;
     let absolute;
     let magnitude = if negative {
@@ -831,8 +830,8 @@ pub(crate) fn collapse_unknown(bits: &Vec4) -> Vec4 {
 
 /// The bytes of an integral value, most significant first, without the
 /// zero bytes a string does not hold (IEEE 1800-2017 §6.16): a byte that
-/// is 0 gives no character.
-fn bytes_of(bits: &Vec4) -> Vec<u8> {
+/// is 0 gives no character. A bit that is not 1 reads as 0.
+pub(crate) fn bytes_of(bits: &Vec4) -> Vec<u8> {
     // Bytes are aligned at bit zero, so a short group stands at the high end
     // and is padded with zeros there.
     (0..bits.width().div_ceil(8))
@@ -846,6 +845,25 @@ fn bytes_of(bits: &Vec4) -> Vec<u8> {
         })
         .filter(|byte| *byte != 0)
         .collect()
+}
+
+/// The bits of a signed integral value as an `i128`, read as two's
+/// complement in their own width (IEEE 1364-2005 §5.5.1): the sign bit
+/// fills the bits above the value, and a value of 128 bits keeps its bits,
+/// its top bit the sign. `None` for an `x` or a `z` bit or a value wider
+/// than 128 bits ([`Vec4::to_u128`]). The caller reads an unsigned value
+/// by its bits itself.
+pub(crate) fn signed_i128(bits: &Vec4) -> Option<i128> {
+    let unsigned = bits.to_u128()?;
+    let width = bits.width();
+    if width == 128 {
+        return Some(unsigned as i128);
+    }
+    if width > 0 && unsigned >> (width - 1) & 1 == 1 {
+        Some((unsigned | (!0u128 << width)) as i128)
+    } else {
+        Some(unsigned as i128)
+    }
 }
 
 impl core::fmt::Display for Value {
@@ -901,6 +919,54 @@ mod tests {
         assert!(Value::unknown(4, Sign::Signed).is_unknown());
         assert_eq!(Value::unknown(4, Sign::Signed).width(), Some(4));
         assert_eq!(Value::unknown(4, Sign::Signed).sign(), Some(Sign::Signed));
+        // The sign bit is read at every width a value may have: -1 is every
+        // bit set, at one bit as at 128, and a value of no bit is 0.
+        for width in [1, 31, 32, 63, 64, 65, 126, 127, 128] {
+            assert_eq!(
+                Value::int(-1, width, Sign::Signed).to_i128(),
+                Some(-1),
+                "signed, {width} bits"
+            );
+        }
+        for width in [0, 1, 126, 127, 128] {
+            assert_eq!(
+                Value::int(0, width, Sign::Signed).to_i128(),
+                Some(0),
+                "signed, {width} bits"
+            );
+        }
+        assert_eq!(
+            Value::int(-(1 << 126), 127, Sign::Signed).to_i128(),
+            Some(-(1 << 126))
+        );
+        assert_eq!(
+            Value::int(i128::MIN, 128, Sign::Signed).to_i128(),
+            Some(i128::MIN)
+        );
+        assert_eq!(
+            Value::int(i128::MAX, 128, Sign::Signed).to_i128(),
+            Some(i128::MAX)
+        );
+        // An unsigned value is read by its bits whatever its top bit: a
+        // value of 128 bits is read as the `i128` of the same bits.
+        assert_eq!(Value::int(-1, 8, Sign::Unsigned).to_i128(), Some(255));
+        assert_eq!(
+            Value::int(-1, 127, Sign::Unsigned).to_i128(),
+            Some(i128::MAX)
+        );
+        assert_eq!(Value::int(-1, 128, Sign::Unsigned).to_i128(), Some(-1));
+        assert_eq!(Value::int(0, 0, Sign::Unsigned).to_i128(), Some(0));
+        // An unknown bit or a width past 128 gives no number.
+        for width in [1, 127, 128] {
+            assert_eq!(
+                Value::unknown(width, Sign::Signed).to_i128(),
+                None,
+                "unknown, {width} bits"
+            );
+        }
+        assert_eq!(Value::int(-1, 129, Sign::Signed).to_i128(), None);
+        assert_eq!(Value::int(-1, 129, Sign::Unsigned).to_i128(), None);
+        assert_eq!(Value::unknown(129, Sign::Signed).to_i128(), None);
     }
 
     #[test]

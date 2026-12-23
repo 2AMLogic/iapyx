@@ -8,15 +8,17 @@ use iapyx_syntax::ast::{self, AstNode, Expr as Written};
 use iapyx_syntax::SyntaxElement::{Node, Token};
 use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::{SyntaxNode, SyntaxToken};
-use iapyx_value::{Bit, Sign};
+use iapyx_value::{Bit, Sign, Vec4};
 
+use super::hierarchical::{HierarchicalNames, Typed};
 use super::{plan, Ctx, Elaborator};
 use crate::design::{
-    BinaryOp, Callee, Code, Const, Element, Expr, ExprId, ExprKind, Loc, ObjectId, Section, Select,
-    TimeUnit, UnaryOp, VectorKind,
+    BinaryOp, Callee, Code, Const, Diagnostic, Element, Expr, ExprId, ExprKind, Loc, ObjectId,
+    Section, Select, Severity, SubroutineKind, TimeUnit, TimingCheckKind, UnaryOp, VectorKind,
 };
-use crate::typing::literal::{self, digits, MAX_WIDTH};
-use crate::typing::system::{dynamic_bit_stream_operand, BitQuery};
+use crate::typing::data_type::{ArrayDimension, DataType, Range};
+use crate::typing::literal::{self, LiteralError, MAX_WIDTH};
+use crate::typing::system::{dynamic_bit_stream_operand, is_array_query, is_system_task, BitQuery};
 
 impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
@@ -58,7 +60,9 @@ impl Elaborator<'_> {
             },
             UNARY_EXPR => {
                 let unary = ast::UnaryExpr::from_syntax(node.clone());
-                let (Some(text), Some(operand)) = (unary.op(), unary.operand()) else {
+                // The operand is a node, or a string literal, which is a
+                // token of the operator's node.
+                let (Some(text), Some(operand)) = (unary.op(), ast::first_expr(node)) else {
                     self.unsupported(Section::SvExpressions, loc, "a unary operator");
                     return self.unread_expr(loc);
                 };
@@ -66,26 +70,13 @@ impl Elaborator<'_> {
                     self.unsupported(Section::SvExpressions, loc, "a unary operator");
                     return self.unread_expr(loc);
                 };
-                let operand = self.lower_expr(ctx, &operand);
+                let operand = self.written(ctx, &operand);
                 self.builder.add_expr(Expr {
                     kind: ExprKind::Unary { op, operand },
                     loc,
                 })
             }
-            BINARY_EXPR => {
-                let operands = self.operands(ctx, node, 2);
-                let binary = ast::BinaryExpr::from_syntax(node.clone());
-                let Some(op) = binary.op_token().and_then(|token| binary_op(token.kind())) else {
-                    self.unsupported(Section::SvExpressions, loc, "a binary operator");
-                    return self.unread_expr(loc);
-                };
-                let kind = ExprKind::Binary {
-                    op,
-                    lhs: operands[0],
-                    rhs: operands[1],
-                };
-                self.builder.add_expr(Expr { kind, loc })
-            }
+            BINARY_EXPR => self.binary(ctx, node),
             CONDITIONAL_EXPR => {
                 let operands = self.operands(ctx, node, 3);
                 let kind = ExprKind::Conditional {
@@ -103,11 +94,11 @@ impl Elaborator<'_> {
                 }
                 let kind = ExprKind::Concat(parts.into_boxed_slice());
                 let concat = self.builder.add_expr(Expr { kind, loc });
-                self.selects(ctx, node, concat, loc)
+                self.selects(ctx, node.child_nodes(SELECT), concat, loc)
             }
             REPLICATION => self.replication(ctx, node),
             CALL => {
-                let kind = self.call(ctx, node);
+                let kind = self.call(ctx, node, false);
                 self.builder.add_expr(Expr { kind, loc })
             }
             MIN_TYP_MAX => {
@@ -149,9 +140,56 @@ impl Elaborator<'_> {
         })
     }
 
-    /// The `count` operands of a node, each lowered; a missing operand is
+    /// A binary operator with its operands, and the operators its left
+    /// operand is a chain of. Operators of one precedence group to the left
+    /// (IEEE 1364-2005 §5.1.2; IEEE 1800 §11.3.2), so `a + b + c + ...` is a
+    /// tree as deep as it is long, which the parser reads without a limit.
+    /// The operators still to lower sit in a list, not in one stack frame
+    /// each; every other nesting of expressions is bounded by the parser.
+    fn binary(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        // From the outermost operator inward, each with the operands after
+        // its left one.
+        let mut chain = Vec::new();
+        let mut node = node.clone();
+        let mut left = loop {
+            let mut written = self.written_operands(&node, 2).into_iter();
+            let first = written.next();
+            chain.push((node, written));
+            match first {
+                Some(Written::Node(ast::ExprKind::Binary(inner))) => {
+                    node = inner.syntax().clone();
+                }
+                first => break first.map(|first| self.written(ctx, &first)),
+            }
+        };
+        while let Some((node, written)) = chain.pop() {
+            let loc = self.loc(&node);
+            let mut operands: Vec<ExprId> = left.into_iter().collect();
+            operands.extend(written.map(|expr| self.written(ctx, &expr)));
+            while operands.len() < 2 {
+                operands.push(self.unread_expr(loc));
+            }
+            let binary = ast::BinaryExpr::from_syntax(node);
+            let op = binary.op_token().and_then(|token| binary_op(token.kind()));
+            let kind = match op {
+                Some(op) => ExprKind::Binary {
+                    op,
+                    lhs: operands[0],
+                    rhs: operands[1],
+                },
+                None => {
+                    self.unsupported(Section::SvExpressions, loc, "a binary operator");
+                    ExprKind::Unsupported
+                }
+            };
+            left = Some(self.builder.add_expr(Expr { kind, loc }));
+        }
+        left.expect("the chain holds the operator it starts from")
+    }
+
+    /// The operands of a node as written; a count other than `count` is
     /// reported.
-    fn operands(&mut self, ctx: Ctx, node: &SyntaxNode, count: usize) -> Vec<ExprId> {
+    fn written_operands(&mut self, node: &SyntaxNode, count: usize) -> Vec<Written> {
         let written: Vec<Written> = ast::all_exprs(node.clone()).collect();
         if written.len() != count {
             let loc = self.loc(node);
@@ -161,8 +199,17 @@ impl Elaborator<'_> {
                 "an expression with a missing operand",
             );
         }
-        let mut operands: Vec<ExprId> =
-            written.iter().map(|expr| self.written(ctx, expr)).collect();
+        written
+    }
+
+    /// The `count` operands of a node, each lowered; a missing operand is
+    /// reported.
+    fn operands(&mut self, ctx: Ctx, node: &SyntaxNode, count: usize) -> Vec<ExprId> {
+        let mut operands: Vec<ExprId> = self
+            .written_operands(node, count)
+            .iter()
+            .map(|expr| self.written(ctx, expr))
+            .collect();
         while operands.len() < count {
             operands.push(self.unread_expr(self.loc(node)));
         }
@@ -193,7 +240,10 @@ impl Elaborator<'_> {
         let loc = self.loc(node);
         let replication = ast::Replication::from_syntax(node.clone());
         let (count, operand) = match (replication.count(), replication.operand()) {
-            (Some(count), Some(operand)) => (self.select_or_count_operand(ctx, &count), operand),
+            (Some(count), Some(operand)) => (
+                self.select_or_count_operand(ctx.constant_operand(), &count),
+                operand,
+            ),
             _ => {
                 self.unsupported(Section::Expressions, loc, "a replication");
                 return self.unread_expr(loc);
@@ -211,7 +261,7 @@ impl Elaborator<'_> {
             },
             loc,
         });
-        self.selects(ctx, node, replication, loc)
+        self.selects(ctx, node.child_nodes(SELECT), replication, loc)
     }
 
     // ---- names ----------------------------------------------------------
@@ -222,6 +272,9 @@ impl Elaborator<'_> {
         let path = ast::PathExpr::from_syntax(node.clone());
         let loc = self.loc(node);
         let segments: Vec<String> = path.segments().collect();
+        if segments.len() > 1 {
+            return self.dotted_name(ctx, node, loc);
+        }
         if path.is_system() {
             let name = segments.first().map_or_else(String::new, |name| {
                 name.strip_prefix('$').unwrap_or(name).to_owned()
@@ -230,6 +283,7 @@ impl Elaborator<'_> {
                 self.unsupported(Section::SystemCalls, loc, "a select of a system name");
                 return self.unread_expr(loc);
             }
+            self.system_task_in_an_expression(&name, loc);
             return self.builder.add_expr(Expr {
                 kind: ExprKind::Call {
                     callee: Callee::System(name),
@@ -238,11 +292,10 @@ impl Elaborator<'_> {
                 loc,
             });
         }
-        if segments.len() != 1 {
-            self.unsupported(Section::Names, loc, "a hierarchical reference");
+        let Some(name) = segments.first() else {
+            self.unsupported(Section::Expressions, loc, "an empty name");
             return self.unread_expr(loc);
-        }
-        let name = segments[0].as_str();
+        };
         let Some(object) = self.expression_object(ctx, name, loc) else {
             return self.unread_expr(loc);
         };
@@ -250,18 +303,24 @@ impl Elaborator<'_> {
             kind: ExprKind::Ref(object),
             loc,
         });
-        self.selects(ctx, node, base, loc)
+        self.selects(ctx, node.child_nodes(SELECT), base, loc)
     }
 
     /// The `[ ... ]` after a name, a concatenation or a replication, each a
     /// select of what precedes it. The operands of a concatenation or of a
     /// replication are one unsigned vector (IEEE 1800-2017 Annex A.8.1,
     /// A.8.4; §11.4.12), read as a select reads a name (§11.5.1).
-    fn selects(&mut self, ctx: Ctx, node: &SyntaxNode, base: ExprId, loc: Loc) -> ExprId {
+    pub(super) fn selects(
+        &mut self,
+        ctx: Ctx,
+        selects: impl Iterator<Item = SyntaxNode>,
+        base: ExprId,
+        loc: Loc,
+    ) -> ExprId {
         let mut id = base;
         let mut refused = false;
         let unpacked = self.unpacked_dimensions(base);
-        for (index, select) in node.child_nodes(SELECT).enumerate() {
+        for (index, select) in selects.enumerate() {
             let select_loc = self.loc(&select);
             // The first select past the unpacked dimensions is a packed
             // select; it is reported once for the name.
@@ -285,7 +344,7 @@ impl Elaborator<'_> {
 
     /// The unpacked dimensions of the object `base` names, 0 for anything
     /// else: a select of a `vectored` net reads a whole word before them.
-    fn unpacked_dimensions(&self, base: ExprId) -> usize {
+    pub(super) fn unpacked_dimensions(&self, base: ExprId) -> usize {
         match self.design().expr(base).kind {
             ExprKind::Ref(object) => {
                 let ty = self.design().object(object).ty;
@@ -299,7 +358,7 @@ impl Elaborator<'_> {
     /// let an implementation restrict it (IEEE 1364-2005 §4.3.2; IEEE
     /// 1800-2023 §6.9.2), and iapyx does. Reports it once and says whether
     /// it did; the expression keeps the select.
-    fn refuse_select_of_vectored_net(&mut self, base: ExprId, loc: Loc) -> bool {
+    pub(super) fn refuse_select_of_vectored_net(&mut self, base: ExprId, loc: Loc) -> bool {
         let name = match self.design().expr(base).kind {
             ExprKind::Ref(object) if self.is_vectored_net(object) => {
                 self.design().object(object).name.clone()
@@ -358,20 +417,35 @@ impl Elaborator<'_> {
     /// What one `[ ... ]` after a name selects. In a process expression a
     /// specparam can supply a constant part-select operand or width, or the
     /// index or base (IEEE 1800 §11.5.1 and A.8.4).
-    fn select(&mut self, ctx: Ctx, node: &SyntaxNode, _base: ExprId) -> Option<Select> {
-        let bounds: Vec<SyntaxNode> = ast::exprs(node).collect();
-        let mut operands = Vec::new();
-        for bound in &bounds {
-            operands.push(self.select_or_count_operand(ctx, bound));
-        }
-        match operands.as_slice() {
-            [index] => Some(Select::Bit(*index)),
-            [first, second] => {
-                let token = node
-                    .children_with_tokens()
-                    .find(|element| matches!(element.kind(), PLUS_COLON | DASH_COLON))
-                    .map(|token| token.kind());
-                Some(match token {
+    fn select(&mut self, ctx: Ctx, node: &SyntaxNode, base: ExprId) -> Option<Select> {
+        let written: Vec<SyntaxNode> = ast::exprs(node).collect();
+        let token = node
+            .children_with_tokens()
+            .find(|element| matches!(element.kind(), PLUS_COLON | DASH_COLON))
+            .map(|token| token.kind());
+        // The bounds of a part-select and the width of an indexed one are
+        // constant expressions; an index and a base are not.
+        let constants_from = match written.len() {
+            2 => usize::from(token.is_some()),
+            _ => written.len(),
+        };
+        let bounds: Vec<_> = written
+            .into_iter()
+            .enumerate()
+            .map(|(position, bound)| {
+                let ctx = if position >= constants_from {
+                    ctx.constant_operand()
+                } else {
+                    ctx
+                };
+                let operand = self.select_or_count_operand(ctx, &bound);
+                (bound, operand)
+            })
+            .collect();
+        match bounds.as_slice() {
+            [(_, index)] => Some(Select::Bit(*index)),
+            [(_, first), (_, second)] => {
+                let select = match token {
                     Some(PLUS_COLON) => Select::Up {
                         base: *first,
                         width: *second,
@@ -384,7 +458,11 @@ impl Elaborator<'_> {
                         left: *first,
                         right: *second,
                     },
-                })
+                };
+                if ctx.initializer.is_some() {
+                    self.check_initializer_slice(ctx, node, base, &bounds, &select);
+                }
+                Some(select)
             }
             _ => {
                 let loc = self.loc(node);
@@ -398,8 +476,9 @@ impl Elaborator<'_> {
 
     /// A call: a system task or function by name, or a task or a function
     /// of the design by the name it is declared under. A call through a
-    /// hierarchy is not read.
-    fn call(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprKind {
+    /// hierarchy is not read. `statement` reads the call where nothing
+    /// takes its value, so a task may stand there.
+    fn call(&mut self, ctx: Ctx, node: &SyntaxNode, statement: bool) -> ExprKind {
         let call = ast::Call::from_syntax(node.clone());
         let loc = self.loc(node);
         let Some(callee) = call.callee() else {
@@ -421,7 +500,10 @@ impl Elaborator<'_> {
                     self.unsupported(Section::SvExpressions, arg_loc, "a named argument");
                 }
                 match arg.expr() {
-                    Some(written) => args.push(self.call_argument(ctx, &callee, &written)),
+                    Some(written) => {
+                        let first = args.is_empty();
+                        args.push(self.call_argument(ctx, &callee, &written, first));
+                    }
                     None => {
                         self.unsupported(Section::SvExpressions, arg_loc, "an argument");
                         args.push(self.unread_expr(arg_loc));
@@ -429,7 +511,10 @@ impl Elaborator<'_> {
                 }
             }
             if let Callee::System(name) = &callee {
-                self.check_bit_query_operand(name, &args);
+                self.check_bit_query_operand(ctx, name, &args);
+                if !statement {
+                    self.system_task_in_an_expression(name, loc);
+                }
             }
             return ExprKind::Call {
                 callee,
@@ -447,11 +532,56 @@ impl Elaborator<'_> {
         }
         let verilog_2005 = !node.language().is_systemverilog();
         let list = call.args();
-        let id = self.user_call(ctx, &path, list, loc, false, verilog_2005);
+        let id = self.user_call(ctx, &path, list, loc, statement, verilog_2005);
         self.design().expr(id).kind.clone()
     }
 
-    fn call_argument(&mut self, ctx: Ctx, callee: &Callee, written: &Written) -> ExprId {
+    /// A call whose value nothing reads: a subroutine called as a statement
+    /// (IEEE 1364-2005 §10.2.2; IEEE 1800 A.6.9) or the step of a `for`
+    /// header (IEEE 1800 A.6.8), where a task stands.
+    pub(super) fn call_statement(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let loc = self.loc(node);
+        let kind = self.call(ctx, node, true);
+        self.builder.add_expr(Expr { kind, loc })
+    }
+
+    /// A call of a system task, or of a system timing check, read where an
+    /// expression is: one error at the call, with the code a task of the
+    /// design called in an expression has, which `user_call` reports there.
+    fn system_task_in_an_expression(&mut self, name: &str, loc: Loc) {
+        if returns_no_value(name) {
+            let what = if is_system_task(name) {
+                "system task"
+            } else {
+                "system timing check"
+            };
+            self.refuse_call(
+                loc,
+                format!("`${name}` is a {what} and cannot be called in an expression"),
+            );
+        }
+    }
+
+    /// Whether an expression holds a call of a system task, or of a system
+    /// timing check, which the lowering of the call reported.
+    pub(super) fn calls_a_system_task(&self, expr: ExprId) -> bool {
+        self.design().walk_expr(expr).any(|expr| {
+            matches!(
+                &expr.kind,
+                ExprKind::Call { callee: Callee::System(name), .. } if returns_no_value(name)
+            )
+        })
+    }
+
+    /// An argument of a system task or function; `first` says it is the
+    /// first of the call.
+    fn call_argument(
+        &mut self,
+        ctx: Ctx,
+        callee: &Callee,
+        written: &Written,
+        first: bool,
+    ) -> ExprId {
         // System tasks can take an instance scope directly, as in `$dumpvars(0, u)`.
         if let (Callee::System(_), Some(name)) = (callee, written.node().and_then(simple_name)) {
             let loc = self.range(written.text_range());
@@ -465,7 +595,22 @@ impl Elaborator<'_> {
                 return self.unread_expr(loc);
             }
         }
-        self.written(ctx, written)
+        let ctx = match callee {
+            // A data query reads the type of its operand and no value, so
+            // the operand of a constant one can be any name (IEEE 1800
+            // §20.6, §20.7).
+            Callee::System(name)
+                if first
+                    && (matches!(name.as_str(), "bits" | "typename") || is_array_query(name))
+                    && matches!(ctx.names, HierarchicalNames::Refused(_)) =>
+            {
+                ctx.with_names(HierarchicalNames::Read)
+            }
+            _ => ctx,
+        };
+        let expr = self.written(ctx, written);
+        self.pass_reference(expr);
+        expr
     }
 
     /// A string or array of strings is a dynamically sized bit-stream
@@ -473,14 +618,22 @@ impl Elaborator<'_> {
     /// operand in a process expression as unsupported: the lowering reads no
     /// bit-stream of a string, where a constant expression reads it through
     /// the typing layer's evaluator.
-    fn check_bit_query_operand(&mut self, name: &str, args: &[ExprId]) {
+    fn check_bit_query_operand(&mut self, ctx: Ctx, name: &str, args: &[ExprId]) {
         if BitQuery::from_name(name).is_none() && name != "countbits" {
             return;
         }
         let Some(operand) = args.first() else {
             return;
         };
-        let expr = self.design().expr(*operand);
+        if self.is_reference(*operand) {
+            self.check_bit_query_later(ctx, name, *operand);
+        } else {
+            self.check_string_operand(name, *operand);
+        }
+    }
+
+    pub(super) fn check_string_operand(&mut self, name: &str, operand: ExprId) {
+        let expr = self.design().expr(operand);
         let ExprKind::Ref(object) = expr.kind else {
             return;
         };
@@ -528,7 +681,6 @@ impl Elaborator<'_> {
         let real = tokens.iter().find(|token| token.kind() == REAL_NUMBER);
         let unit = tokens.iter().find(|token| token.kind() == TIME_UNIT);
         let unbased = tokens.iter().find(|token| token.kind() == UNBASED);
-        let base = tokens.iter().find(|token| token.kind() == BASE);
         if let Some(unit) = unit {
             // A time literal, `1ns` or `2.1ms` (IEEE 1800 §5.8).
             let number = tokens
@@ -576,76 +728,241 @@ impl Elaborator<'_> {
             };
             return Const::Fill(bit);
         }
-        let Some(base) = base else {
-            let text = tokens
-                .iter()
-                .find(|token| token.kind() == INT_NUMBER)
-                .map_or("0", |token| token.text());
-            // An unsized decimal is 32 signed bits whatever its value, read
-            // by the typing layer's reader as the constant evaluators read
-            // it (IEEE 1364-2005 §5.4.1, Table 5-22; IEEE 1800 §5.7.1).
-            return match literal::decimal(text) {
-                Ok(read) => Const::Int {
+        // An integer literal, sized or unsized, is read by the typing
+        // layer's reader, as the constant evaluators read it, so a net
+        // declaration assignment and a process expression hold what a
+        // parameter holds and refuse what it refuses: an unsized decimal
+        // is 32 signed bits whatever its value (IEEE 1364-2005 §5.4.1,
+        // Table 5-22; IEEE 1800 §5.7.1), and a based number takes its
+        // size, its base and its digits (IEEE 1364-2005 §2.5.1).
+        match literal::integral_number(&ast::Number::from_syntax(node.clone())) {
+            Ok(read) => {
+                if read.truncated {
+                    let mut warning = Diagnostic::error(
+                        Code::Literal,
+                        loc,
+                        "the literal has more digits than its size keeps".to_owned(),
+                    );
+                    warning.severity = Severity::Warning;
+                    self.report(warning);
+                }
+                Const::Int {
                     value: read.value,
                     signed: read.sign == Sign::Signed,
-                },
-                Err(error) => {
-                    self.error(Code::Literal, loc, error.message());
-                    Const::int(0, 32, true)
                 }
-            };
+            }
+            Err(error) => {
+                // The zero a refused literal reads as has no bits when its
+                // size is zero, the widest a value may have when it is
+                // wider than that, and the 32 bits of an unsized number
+                // otherwise.
+                let (message, width) = match error {
+                    LiteralError::ZeroSize => ("an integer literal has size zero".to_owned(), 0),
+                    LiteralError::TooWide(_) | LiteralError::BadSize(_) => (
+                        format!("an integer literal of more than {MAX_WIDTH} bits"),
+                        MAX_WIDTH,
+                    ),
+                    LiteralError::BadDigit
+                    | LiteralError::ExtraUnknown
+                    | LiteralError::BadBase(_) => (error.message(), 32),
+                };
+                self.error(Code::Literal, loc, message);
+                Const::Int {
+                    value: Vec4::zero(width),
+                    signed: false,
+                }
+            }
+        }
+    }
+
+    // ---- assignment types ----------------------------------------------
+
+    /// The declared type of an object as the typing layer reads it.
+    pub(crate) fn object_type(&self, object: ObjectId) -> DataType {
+        plan::data_type(self.design().r#type(self.design().object(object).ty))
+    }
+
+    /// The type a lowered expression holds where lowering knows it: the
+    /// declared type of an object, the element an index of an unpacked
+    /// array names, or the elements a slice of one of fixed size takes
+    /// (IEEE 1800 §7.6).
+    pub(crate) fn stored_type(&self, expr: ExprId) -> Option<DataType> {
+        match &self.design().expr(expr).kind {
+            ExprKind::Ref(id) => Some(self.object_type(*id)),
+            ExprKind::Select { base, select } => {
+                let DataType::Array(mut array) = self.stored_type(*base)? else {
+                    return None;
+                };
+                let ArrayDimension::Fixed(_) = array.dims.first()? else {
+                    return None;
+                };
+                let constant = |expr: &ExprId| self.design_constant(*expr);
+                let length = match select {
+                    Select::Bit(_) => return Some(array.element_type()),
+                    Select::Part { left, right } => constant(left)?
+                        .checked_sub(constant(right)?)?
+                        .checked_abs()?
+                        .checked_add(1)?,
+                    Select::Up { width, .. } | Select::Down { width, .. } => constant(width)?,
+                };
+                array.dims[0] = ArrayDimension::Fixed(Range {
+                    left: 0,
+                    right: length.checked_sub(1).filter(|right| *right >= 0)?,
+                });
+                Some(DataType::Array(array))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the expression is written in braces, or a branch of it is.
+    pub(super) fn is_concatenation(&self, expr: ExprId) -> bool {
+        match &self.design().expr(expr).kind {
+            ExprKind::Concat(_) | ExprKind::Replicate { .. } => true,
+            ExprKind::Conditional {
+                then, otherwise, ..
+            } => self.is_concatenation(*then) || self.is_concatenation(*otherwise),
+            _ => false,
+        }
+    }
+
+    /// Whether the expression takes a slice of an unpacked array, which the
+    /// typing evaluator does not read, or an operand of it does.
+    fn has_array_slice(&self, expr: ExprId) -> bool {
+        self.design().walk_expr(expr).any(|expr| match expr.kind {
+            ExprKind::Select {
+                base,
+                select: Select::Part { .. } | Select::Up { .. } | Select::Down { .. },
+            } => matches!(self.stored_type(base), Some(DataType::Array(_))),
+            _ => false,
+        })
+    }
+
+    /// Whether an error was reported inside `loc`, held back for a call or
+    /// not.
+    fn reported_in(&self, loc: Loc) -> bool {
+        let within = |diagnostic: &Diagnostic| {
+            diagnostic.severity == Severity::Error
+                && diagnostic.loc.is_some_and(|at| loc.contains(at))
         };
-        let text = base.text();
-        let signed = text.contains(['s', 'S']);
-        let radix = match text.as_bytes().last() {
-            Some(b'b' | b'B') => 2,
-            Some(b'o' | b'O') => 8,
-            Some(b'd' | b'D') => 10,
-            _ => 16,
+        self.diagnostics.iter().any(within)
+            || self
+                .deferring
+                .as_ref()
+                .is_some_and(|deferred| deferred.iter().any(within))
+    }
+
+    /// A variable takes a value assignment-compatible with its type (IEEE
+    /// 1800 §6.22, §7.6), in a statement and in an initializer. The type of
+    /// the target is read from what lowering holds, and the type of the
+    /// value from the typing layer's evaluator in the scope of the target,
+    /// which also finds the type errors inside the value that lowering
+    /// does not. Only a known type of the value is compared.
+    pub(crate) fn check_assignment_type(
+        &mut self,
+        ctx: Ctx,
+        lhs: ExprId,
+        value: &SyntaxNode,
+        rhs: ExprId,
+    ) {
+        if matches!(self.design().expr(rhs).kind, ExprKind::Unsupported) && !self.is_reference(rhs)
+        {
+            return;
+        }
+        // The type of a hierarchical name, or of a select of one, is known
+        // when the name is resolved.
+        let target = match self.stored_type(lhs) {
+            Some(DataType::Error) => return,
+            Some(ty) => Typed::Known(ty),
+            None if self.awaits_type(lhs) => Typed::Awaited(lhs),
+            None => return,
         };
-        let size = node
-            .child_text(NUMBER_SIZE)
-            .map(|size| size.replace('_', "").parse::<u32>().unwrap_or(u32::MAX));
-        let text = node.child_text(NUMBER_VALUE).unwrap_or_default();
-        if matches!(size, Some(0)) {
+        let loc = self.loc(value);
+        // The braces give the elements of an unpacked array (§10.10), which
+        // the lowered concatenation of bits does not hold.
+        if matches!(target, Typed::Known(DataType::Array(_))) && self.is_concatenation(rhs) {
+            self.unsupported(
+                Section::SvAssignments,
+                loc,
+                "an unpacked array concatenation",
+            );
+            return;
+        }
+        let site = plan::Site {
+            reference: Some(loc),
+            in_specparam: true,
+            declaration: &|name| self.procedural_declaration(ctx, name, loc),
+        };
+        let queried = plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, value, site);
+        // Lowering reports a name that resolves to nothing and a construct
+        // it does not read. A slice of an unpacked array is typed from what
+        // is lowered, and what the evaluator says of its expression is not
+        // an error of the source.
+        if let Err(found) = &queried {
+            if !self.has_array_slice(rhs) && !self.reported_in(loc) {
+                for diagnostic in found {
+                    // A call the evaluator reads as a constant function
+                    // reports what the callee declares; that is the
+                    // callee's, where the callee stands.
+                    if diagnostic.code == Code::Unsupported
+                        || self.reads_reference_at(diagnostic.loc)
+                    {
+                        continue;
+                    }
+                    if let Some(at) = diagnostic.loc.filter(|at| loc.contains(*at)) {
+                        self.error(Code::Assignment, at, diagnostic.message.clone());
+                    }
+                }
+            }
+        }
+        // Only a known type of the value is compared: a call the evaluator
+        // could not read has the type its function returns.
+        let source = match queried {
+            Ok(ty) => Some(ty),
+            Err(_) => match &self.design().expr(rhs).kind {
+                ExprKind::Call {
+                    callee: Callee::Function(id),
+                    ..
+                } => match self.design().subroutine(*id).kind {
+                    SubroutineKind::Function { returns: Some(id) } => Some(self.object_type(id)),
+                    _ => None,
+                },
+                _ => self.stored_type(rhs),
+            },
+        };
+        let source = if self.awaits_type(rhs) {
+            Some(Typed::Awaited(rhs))
+        } else {
+            source.map(Typed::Known)
+        };
+        match (target, source) {
+            (Typed::Known(target), Some(Typed::Known(source))) => {
+                self.compare_assignment_types(&target, &source, loc, value.text());
+            }
+            (Typed::Known(_), None) => {}
+            (target, source) => {
+                let braces = self.is_concatenation(rhs);
+                self.check_assignment_later(ctx, target, source, braces, value);
+            }
+        }
+    }
+
+    /// Reports a value that is not assignment-compatible with its target.
+    pub(super) fn compare_assignment_types(
+        &mut self,
+        target: &DataType,
+        source: &DataType,
+        loc: Loc,
+        value: &str,
+    ) {
+        if target.incompatible_assignment_from(source) {
             self.error(
-                Code::Literal,
+                Code::Assignment,
                 loc,
-                "an integer literal has size zero".to_owned(),
+                format!(
+                    "`{value}` is a value of type `{source}`, and the target has type `{target}`"
+                ),
             );
-        }
-        if matches!(size, Some(size) if size > MAX_WIDTH) {
-            self.error(
-                Code::Literal,
-                loc,
-                format!("an integer literal of more than {MAX_WIDTH} bits"),
-            );
-        }
-        let limit = size.unwrap_or(MAX_WIDTH).min(MAX_WIDTH);
-        let bits = digits::based(text, radix, limit, |ch| {
-            let message = if radix == 10 {
-                format!("`{ch}` is not a decimal digit")
-            } else if ch.is_ascii_hexdigit() {
-                format!("`{ch}` is not a digit of the literal's base")
-            } else {
-                format!("`{ch}` is not a digit of the literal")
-            };
-            self.error(Code::Literal, loc, message);
-        });
-        let needed = bits.len() as u32;
-        let width = size.unwrap_or(needed.max(32)).min(MAX_WIDTH);
-        if size.is_some_and(|size| size < needed) {
-            let mut warning = crate::design::Diagnostic::error(
-                Code::Literal,
-                loc,
-                "the literal has more digits than its size keeps".to_owned(),
-            );
-            warning.severity = crate::design::Severity::Warning;
-            self.report(warning);
-        }
-        Const::Int {
-            value: digits::fit(&bits, width),
-            signed,
         }
     }
 }
@@ -657,6 +974,15 @@ pub(crate) fn simple_name(node: &SyntaxNode) -> Option<&str> {
         && node.child_nodes(PATH_NAME).count() == 1)
         .then(|| node.child_text(PATH_NAME))
         .flatten()
+}
+
+/// Whether a system name, without its `$`, names a call that returns no
+/// value: a system task (IEEE 1364-2005 clause 17; IEEE 1800 clauses 20
+/// and 21), or a system timing check, which a specify block alone holds
+/// (IEEE 1364-2005 clause 15; IEEE 1800 clause 31). Each is a statement.
+/// A name the standard does not have may be a function of the user's.
+pub(super) fn returns_no_value(name: &str) -> bool {
+    is_system_task(name) || TimingCheckKind::from_name(&format!("${name}")).is_some()
 }
 
 /// A unary operator's keyword.
