@@ -154,6 +154,14 @@ impl Resolver for Locals<'_> {
         }
     }
 
+    fn non_value_error(&self, name: &str) -> Option<String> {
+        if self.bindings.borrow().contains_key(identifier_key(name)) {
+            None
+        } else {
+            self.parent.non_value_error(name)
+        }
+    }
+
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         let (name, rest) = path.split_first()?;
         let bindings = self.bindings.borrow();
@@ -245,6 +253,7 @@ impl ArgumentValues<'_> {
                         spendings: &spendings,
                         ..*self
                     }),
+                    default: Some((self.ports, *index)),
                     ..*scope
                 };
                 let supplied = self.actuals[*index].as_ref();
@@ -299,6 +308,11 @@ struct BoundArguments<'a> {
     values: Option<ArgumentValues<'a>>,
     /// The call is read for its value, as a constant function call.
     constant_call: bool,
+    /// The ports of the function and the position of the one whose default
+    /// is read in this scope. An argument declared after it is not declared
+    /// yet where the default stands (IEEE 1800-2017 §6.5). `None` where the
+    /// scope reads no default, as for the type of a port.
+    default: Option<(&'a [ast::TfPort], usize)>,
 }
 
 impl BoundArguments<'_> {
@@ -313,6 +327,25 @@ impl BoundArguments<'_> {
         }
         Some(binding)
     }
+
+    /// The error of the default of the port at `position` when it names an
+    /// argument declared after it. The argument is not declared yet where the
+    /// default stands (IEEE 1800-2017 §6.5), so a name the declaring scope
+    /// declares is read there, as the search of §23.9 continues, and one
+    /// nothing declares names nothing yet.
+    fn declared_after_default(
+        &self,
+        ports: &[ast::TfPort],
+        position: usize,
+        name: &str,
+    ) -> Option<String> {
+        let later = ports[position + 1..].iter().any(|port| {
+            port.name()
+                .is_some_and(|declared| identifier_key(declared) == identifier_key(name))
+        });
+        (later && !self.parent.declares(name))
+            .then(|| used_before_declaration(name, ports[position].name()))
+    }
 }
 
 impl Resolver for BoundArguments<'_> {
@@ -322,10 +355,22 @@ impl Resolver for BoundArguments<'_> {
 
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
         if self.argument(name).is_some() {
-            None
-        } else {
-            self.parent.reference_error(name, at)
+            return None;
         }
+        if let Some(error) = self.parent.reference_error(name, at) {
+            return Some(error);
+        }
+        // A default is that of a constant function whatever the call (§13.4.3).
+        let (ports, position) = self.default?;
+        self.declared_after_default(ports, position, name)
+            .or_else(|| self.parent.non_value_error(name))
+    }
+
+    fn non_value_error(&self, name: &str) -> Option<String> {
+        self.argument(name)
+            .is_none()
+            .then(|| self.parent.non_value_error(name))
+            .flatten()
     }
 
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
@@ -392,6 +437,20 @@ impl Resolver for BoundArguments<'_> {
     fn is_net(&self, name: &str) -> bool {
         self.argument(name).is_none() && self.parent.is_net(name)
     }
+}
+
+/// The error of a default that names an argument of its function declared
+/// after it: the argument is not declared yet where the default stands
+/// (IEEE 1800-2017 §6.5).
+fn used_before_declaration(name: &str, argument: Option<&str>) -> String {
+    let default = argument.map_or_else(
+        || "the default of an argument".to_owned(),
+        |argument| format!("the default of argument `{argument}`"),
+    );
+    format!(
+        "`{name}` is used before its declaration: {default} reads an argument declared after it \
+         (IEEE 1800-2017 §6.5)"
+    )
 }
 
 /// What running a statement ended in: the flow, or `Err` when a diagnostic
@@ -628,7 +687,7 @@ impl<'a> Evaluator<'a> {
         let range = function.syntax().text_range();
         if let Some(types) = inner.port_types(function, &ports, scope, range) {
             let mut arguments = BTreeMap::new();
-            for (port, ty) in ports.iter().zip(types) {
+            for (position, (port, ty)) in ports.iter().zip(types).enumerate() {
                 let (Some(name), Some(ty)) = (port.name(), ty) else {
                     continue;
                 };
@@ -638,6 +697,7 @@ impl<'a> Evaluator<'a> {
                         bound: &arguments,
                         values: None,
                         constant_call: true,
+                        default: Some((&ports, position)),
                     };
                     let typed =
                         inner
@@ -1266,6 +1326,7 @@ impl<'a> Evaluator<'a> {
                 // constant expression. The private frame of a skipped call
                 // refuses what the call itself would.
                 constant_call: want && self.value_probe != Some(ValueProbe::SkippedOperand),
+                default: Some((&ports, position)),
             };
             let value_probe = self.value_probe;
             let evaluated = match supplied {
