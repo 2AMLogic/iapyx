@@ -13058,6 +13058,106 @@ fn an_infinite_real_or_time_literal_is_printed_as_the_references_read_it() {
     }
 }
 
+/// The number of a time literal is an integer or a fixed-point number
+/// (IEEE 1800-2017 §5.8, A.8.4), so a number with an exponent takes no unit:
+/// `1e3ns` is the number `1e3` and the name `ns`. Both references refuse it
+/// with a syntax error where one number is read, as each is an error here,
+/// and both read `#1e3ns = 1;` as a delay of `1e3` before an assignment to a
+/// variable `ns`, which elaboration holds as they run it.
+#[test]
+fn a_number_with_an_exponent_takes_no_time_unit_as_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "exponent-unit");
+    let module = |items: &str| {
+        format!(
+            "module top;\n  timeunit 1ns; timeprecision 1ps;\n  real x;\n  logic b;\n  \
+             wire a;\n  logic ns = 0;\n{items}endmodule\n"
+        )
+    };
+    let mut failures = Vec::new();
+    // Each item, and whether both references read it. The ones they read
+    // show that the module around the others is not what is refused.
+    for (index, (item, read)) in [
+        ("initial x = 1e3ns;", false),
+        ("initial x = 1e999s;", false),
+        ("initial x = 1.5e3ns;", false),
+        ("initial x = 1e-3us;", false),
+        ("localparam real P = 1E2ps;", false),
+        ("initial #1e3ns x = 1.0;", false),
+        ("assign #1e3ns a = b;", false),
+        ("initial #1ns = 1;", false),
+        ("initial #1e3ns = 1;", true),
+        ("initial x = 1ns;", true),
+        ("initial x = 2.1ms;", true),
+        ("initial x = 1.5e3;", true),
+        ("initial #1e3 x = 1.0;", true),
+        ("initial #1ns x = 1.0;", true),
+        ("assign #1ns a = b;", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = module(&format!("  {item}\n"));
+        let parsed = Language::SystemVerilog.parse(&program);
+        if read {
+            let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+            if !found.diagnostics.is_empty() || !found.design.is_complete() {
+                failures.push(format!("`{item}`: iapyx refuses it: {}", found.render()));
+            }
+        } else if parsed.is_ok() {
+            failures.push(format!("`{item}`: iapyx reads it"));
+        }
+        let source = work.path().join(format!("item{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let model = work.path().join(format!("item{index}.vvp"));
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            if accepted != read || (!read && !printed.contains("syntax error")) {
+                failures.push(format!(
+                    "`{item}`: {simulator} {version} was expected to {}: {printed}",
+                    if read {
+                        "read it"
+                    } else {
+                        "refuse it with a syntax error"
+                    }
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // The delay is the whole of `1e3`, and `ns` is assigned after it.
+    let program = module(concat!(
+        "  initial #1e3ns = 1;\n",
+        "  initial begin\n",
+        "    #999 $display(\"t=%0d ns=%b\", $time, ns);\n",
+        "    #2 $display(\"t=%0d ns=%b\", $time, ns);\n",
+        "    $finish(0);\n",
+        "  end\n",
+    ));
+    let held = lowered_statements(&program);
+    assert!(
+        held.iter().any(|body| body == "#1000.0 ns = 1;"),
+        "elaboration holds the delay and the assignment otherwise: {held:?}"
+    );
+    let source = work.path().join("delay.sv");
+    fs::write(&source, &program).expect("the source");
+    for (simulator, _path, version) in &references {
+        let printed = if *simulator == "iverilog" {
+            run_iverilog(&source, work.path(), 0)
+        } else {
+            run_verilator(&source, work.path(), 0)
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        assert_eq!(
+            lines(&printed),
+            ["t=1001 ns=1", "t=999 ns=0"],
+            "{simulator} {version} runs `#1e3ns = 1;` otherwise: {printed}"
+        );
+    }
+}
+
 /// Each fixture pairs a loop with a `break` or a `continue` (IEEE 1800
 /// §12.8) with the same loop written without it: a named block a `disable`
 /// leaves, for a `continue`, a condition of the loop or a block around it,
