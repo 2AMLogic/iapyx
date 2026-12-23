@@ -199,6 +199,19 @@ const ARRAY_METHODS_WITH_ARGUMENTS: &[&str] = &[
     "prev",
 ];
 
+/// Whether `name` is a method built into every object: `randomize()` and
+/// `get_randstate()` are read with or without parentheses, the others
+/// only as calls (IEEE 1800 §18.8, §18.9, §18.13.3). A declaration of the
+/// name is read before it.
+fn object_method(name: &str, call: bool) -> bool {
+    matches!(name, "get_randstate" | "randomize")
+        || (call
+            && matches!(
+                name,
+                "set_randstate" | "srandom" | "rand_mode" | "constraint_mode"
+            ))
+}
+
 /// A path supplied as an operand or connection, possibly in parentheses.
 fn expression_path(expr: &ast::Expr) -> Option<SyntaxNode> {
     let mut value = expr.clone();
@@ -11274,6 +11287,14 @@ impl Builder {
                         resolved
                     }
                     Err(miss) => {
+                        // A method built into every object, called by name
+                        // in a method of a class, is called on the object of
+                        // the class (§8.10, §18.13.3).
+                        if matches!(miss, Miss::NotFound)
+                            && self.called_object_method(scope, &first.text, usage)
+                        {
+                            return Resolved::single(Some(Target::Builtin), None);
+                        }
                         self.miss(file, node, &first.text, miss);
                         Resolved::single(None, None)
                     }
@@ -14787,11 +14808,13 @@ impl Builder {
             .filter(|&id| self.elements[id].kind == ElementKind::Class)
     }
 
-    /// The static method a name written at `scope` is in, and its class
-    /// (IEEE 1800 §8.10): `None` outside a method, in a method that is not
-    /// static and in a property initializer. The body of a method declared
-    /// outside its class is in the scope of its prototype (§8.24).
-    fn static_method(&self, scope: ScopeId) -> Option<(SymbolId, ElementId)> {
+    /// The method of a class a name written at `scope` is in: that of the
+    /// innermost function or task around the scope, when a class declares
+    /// it (IEEE 1800 §8.10). `None` outside a method, in a property
+    /// initializer or a constraint block of a class, and in a function or a
+    /// task no class declares. The body of a method declared outside its
+    /// class is in the scope of its prototype (§8.24).
+    fn method_of_class(&self, scope: ScopeId) -> Option<SymbolId> {
         for id in std::iter::successors(Some(scope), |&id| self.scopes[id].parent) {
             let current = &self.scopes[id];
             if current.kind == ScopeKind::Class {
@@ -14799,14 +14822,37 @@ impl Builder {
             }
             if matches!(current.kind, ScopeKind::Function | ScopeKind::Task) {
                 let method = current.owner?;
-                if !self.is_static_member(method) {
-                    return None;
-                }
-                let class = self.scopes[self.symbols[method].scope].element?;
-                return Some((method, class));
+                return self.scopes[self.symbols[method].scope]
+                    .element
+                    .filter(|&element| self.elements[element].kind == ElementKind::Class)
+                    .map(|_| method);
             }
         }
         None
+    }
+
+    /// The static method a name written at `scope` is in, and its class
+    /// (IEEE 1800 §8.10): `None` outside a method, in a method that is not
+    /// static and in a property initializer.
+    fn static_method(&self, scope: ScopeId) -> Option<(SymbolId, ElementId)> {
+        let method = self.method_of_class(scope)?;
+        if !self.is_static_member(method) {
+            return None;
+        }
+        Some((method, self.scopes[self.symbols[method].scope].element?))
+    }
+
+    /// Whether a name called by name at `scope` is a method built into
+    /// every object, which a method of a class that is not static calls on
+    /// the object of its class as `this.name()` does (IEEE 1800 §8.10,
+    /// §18.13.3): not outside a class, and not in a static method, which
+    /// has no object. A declaration of the name is read first.
+    fn called_object_method(&self, scope: ScopeId, name: &str, usage: PathUse) -> bool {
+        usage == PathUse::Call
+            && object_method(name, true)
+            && self
+                .method_of_class(scope)
+                .is_some_and(|method| !self.is_static_member(method))
     }
 
     /// A static method has no object of its class, so a property or a
@@ -14969,6 +15015,52 @@ impl Builder {
             && !self.scopes[scope].symbols.contains_key("new")
     }
 
+    /// A method built into every object, read after `this` or `super`
+    /// (§8.11, §8.15) in the class whose scope is `scope`, which declares
+    /// none of that name (IEEE 1800 §18.8, §18.9, §18.13.3): it is a method
+    /// of the object of the class, which a static method has none of
+    /// (§8.10), so in one it is reported at the name. Elsewhere it is a
+    /// built-in.
+    fn own_object_method(
+        &mut self,
+        scope: ScopeId,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+        written_in: ScopeId,
+    ) -> Option<Cursor> {
+        let Some((method, _)) = self.static_method(written_in) else {
+            return Some(Cursor::Builtin);
+        };
+        let owner = self.scopes[scope].element.map_or_else(
+            || "a class".to_owned(),
+            |class| format!("the class `{}`", self.elements[class].name),
+        );
+        let method = &self.symbols[method].name;
+        self.error(
+            file,
+            segment.node.text_range(),
+            format!(
+                "`{}` is a method of an object of {owner}, so the static method `{method}` does not call it without an object ({text})",
+                segment.text
+            ),
+        );
+        None
+    }
+
+    /// The member `name` of the scope `scope`: one it declares or, in a
+    /// class, one a base class declares (§8.25).
+    fn scope_declared(&self, scope: ScopeId, name: &str) -> Option<SymbolId> {
+        self.scopes[scope].symbols.get(name).copied().or_else(|| {
+            (self.scopes[scope].kind == ScopeKind::Class)
+                .then(|| self.scopes[scope].element)
+                .flatten()
+                .and_then(|element| self.tables().class_member(element, name))
+        })
+    }
+
+    /// The member of the scope `scope` a path reads after `this`, `super`
+    /// or `::`, reported where the scope declares none.
     fn scope_member(
         &mut self,
         scope: ScopeId,
@@ -14976,17 +15068,7 @@ impl Builder {
         file: FileId,
         text: impl fmt::Display,
     ) -> Option<SymbolId> {
-        let found = self.scopes[scope]
-            .symbols
-            .get(&segment.text)
-            .copied()
-            .or_else(|| {
-                (self.scopes[scope].kind == ScopeKind::Class)
-                    .then(|| self.scopes[scope].element)
-                    .flatten()
-                    .and_then(|element| self.tables().class_member(element, &segment.text))
-            });
-        let Some(found) = found else {
+        let Some(found) = self.scope_declared(scope, &segment.text) else {
             let where_ = self.describe_scope(scope);
             self.error(
                 file,
@@ -15317,10 +15399,18 @@ impl Builder {
             // `::` reads it: a static method has no object of its class
             // (§8.10), and the class the name is written in holds the
             // member's access qualifier or does not (§8.18). A `new` the
-            // class does not declare is its implicit one (§8.7).
+            // class does not declare is its implicit one (§8.7), and a
+            // method built into every object is a member of the object of
+            // the class.
             Cursor::Scope(scope, instance) => {
                 if self.implicit_new(scope, segment) {
                     return Some(Cursor::Builtin);
+                }
+                if self.scopes[scope].kind == ScopeKind::Class
+                    && object_method(&segment.text, is_call)
+                    && self.scope_declared(scope, &segment.text).is_none()
+                {
+                    return self.own_object_method(scope, segment, file, text, written_in);
                 }
                 self.scope_member(scope, segment, file, text)
                     .and_then(|symbol| {
@@ -16442,15 +16532,11 @@ impl Builder {
         ) {
             return Ok(cursor);
         }
-        // `srandom` is built into every object, and takes the seed it is
-        // given (IEEE 1800 §18.13.3).
+        // The methods built into every object are members of a class
+        // object: `srandom` takes the seed it is given (IEEE 1800
+        // §18.13.3).
         if members.is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Class)
-            && (matches!(name, "get_randstate" | "randomize")
-                || (call
-                    && matches!(
-                        name,
-                        "set_randstate" | "srandom" | "rand_mode" | "constraint_mode"
-                    )))
+            && object_method(name, call)
         {
             return Ok(Cursor::Builtin);
         }

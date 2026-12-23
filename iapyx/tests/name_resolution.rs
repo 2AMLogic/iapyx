@@ -3525,6 +3525,261 @@ fn builtin_methods_a_receiver_does_have_still_resolve() {
     }
 }
 
+/// The methods built into every object, each as it is called and by name.
+const BUILTIN_OBJECT_METHODS: [(&str, &str); 6] = [
+    ("randomize()", "randomize"),
+    ("srandom(1)", "srandom"),
+    ("get_randstate()", "get_randstate"),
+    ("set_randstate(s)", "set_randstate"),
+    ("rand_mode(0)", "rand_mode"),
+    ("constraint_mode(0)", "constraint_mode"),
+];
+
+/// The methods built into every object are read in a method of a class
+/// that is not static as they are on a handle (§18.8, §18.9, §18.13.3):
+/// after `this`, after `super` and by name, where the object is the one of
+/// the class. A derived class, a nested class, a method declared outside
+/// its class and `randomize()` with an inline constraint (§18.7) read them
+/// the same way.
+#[test]
+fn builtin_object_methods_resolve_in_a_method_of_the_class() {
+    let builtin = |program: &str, name: &str| {
+        let design = resolve(program);
+        clean(&design);
+        assert_eq!(target(&design, name), Target::Builtin, "{program}");
+    };
+    for (call, method) in BUILTIN_OBJECT_METHODS {
+        for prefix in ["this.", "super.", ""] {
+            let written = format!("{prefix}{call}");
+            builtin(
+                &format!(
+                    concat!(
+                        "class B; endclass\n",
+                        "class C extends B;\n",
+                        "  rand int x;\n",
+                        "  constraint k {{ x > 0; }}\n",
+                        "  string s;\n",
+                        "  function void f();\n",
+                        "    {written};\n",
+                        "  endfunction\n",
+                        "endclass\n",
+                        "module top; C c = new; initial c.f(); endmodule\n",
+                    ),
+                    written = written
+                ),
+                &format!("{prefix}{method}"),
+            );
+        }
+        for prefix in ["this.", ""] {
+            let written = format!("{prefix}{call}");
+            builtin(
+                &format!(
+                    concat!(
+                        "class Outer;\n",
+                        "  class Inner;\n",
+                        "    rand int x;\n",
+                        "    constraint k {{ x > 0; }}\n",
+                        "    string s;\n",
+                        "    function void f();\n",
+                        "      {written};\n",
+                        "    endfunction\n",
+                        "  endclass\n",
+                        "endclass\n",
+                        "module top; Outer o = new; endmodule\n",
+                    ),
+                    written = written
+                ),
+                &format!("{prefix}{method}"),
+            );
+            builtin(
+                &format!(
+                    concat!(
+                        "class C;\n",
+                        "  rand int x;\n",
+                        "  constraint k {{ x > 0; }}\n",
+                        "  string s;\n",
+                        "  extern function void f();\n",
+                        "endclass\n",
+                        "function void C::f();\n",
+                        "  {written};\n",
+                        "endfunction\n",
+                        "module top; C c = new; initial c.f(); endmodule\n",
+                    ),
+                    written = written
+                ),
+                &format!("{prefix}{method}"),
+            );
+        }
+    }
+    // An inline constraint is part of the call, and its names are read in
+    // the class.
+    let program = concat!(
+        "class C;\n",
+        "  rand int x;\n",
+        "  function void f();\n",
+        "    if (randomize() with { x > 3; }) x = 1;\n",
+        "    if (this.randomize() with { x > 3; }) x = 2;\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; C c = new; initial c.f(); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for name in ["randomize", "this.randomize"] {
+        assert_eq!(target(&design, name), Target::Builtin, "{name}");
+    }
+    one_error(
+        &resolve(&program.replace("x > 3; }) x = 2", "y > 3; }) x = 2")),
+        &["`y` is not declared"],
+    );
+    // `this` in parentheses names the same object.
+    let program = concat!(
+        "class C;\n",
+        "  function void f();\n",
+        "    void'( (this).randomize() ); (this).srandom(1);\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; C c = new; initial c.f(); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for chain in ["(this).randomize", "(this).srandom"] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Builtin),
+            "{chain}"
+        );
+    }
+}
+
+/// A static method has no object of its class (§8.10), so the methods built
+/// into every object are reported when a static method calls them after
+/// `this`, after `super` or by name; on a handle they resolve there.
+#[test]
+fn a_static_method_does_not_call_a_builtin_object_method_without_an_object() {
+    let head = concat!(
+        "class B; endclass\n",
+        "class C extends B;\n",
+        "  rand int x;\n",
+        "  constraint k { x > 0; }\n",
+        "  static function void f(C c);\n",
+        "    string s;\n",
+    );
+    let tail = "  endfunction\nendclass\nmodule top; C c = new; initial c.f(c); endmodule\n";
+    for (call, method) in BUILTIN_OBJECT_METHODS {
+        for (prefix, owner) in [("this.", "C"), ("super.", "B"), ("", "")] {
+            let written = format!("{prefix}{call}");
+            let program = format!("{head}    {written};\n{tail}");
+            if prefix.is_empty() {
+                one_error(
+                    &resolve(&program),
+                    &[&format!("`{method}` is not declared")],
+                );
+            } else {
+                one_error(
+                    &resolve(&program),
+                    &[&format!(
+                        "`{method}` is a method of an object of the class `{owner}`, so the static method `f` does not call it without an object ({prefix}{method})"
+                    )],
+                );
+            }
+        }
+        clean(&resolve(&format!("{head}    c.{call};\n{tail}")));
+    }
+}
+
+/// The methods built into every object are members of an object only: after
+/// `this` a name the class does not declare is reported, the methods of
+/// other types included, and after `::` and outside a class the built-ins
+/// are reported as names nothing declares.
+#[test]
+fn a_builtin_object_method_is_not_read_without_an_object() {
+    let class = concat!(
+        "class C;\n",
+        "  rand int x;\n",
+        "  constraint k { x > 0; }\n",
+        "  string s;\n",
+        "  function void f();\n",
+        "    CALL;\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; C c = new; initial c.f(); endmodule\n",
+    );
+    for (call, path) in [
+        ("this.bogus()", "this.bogus"),
+        ("this.len()", "this.len"),
+        ("this.strlen()", "this.strlen"),
+    ] {
+        let name = &path[5..];
+        one_error(
+            &resolve(&class.replace("CALL", call)),
+            &[&format!("`{name}` is not declared in class `C` ({path})")],
+        );
+    }
+    let outside = concat!(
+        "class C; endclass\n",
+        "module top;\n",
+        "  C c = new;\n",
+        "  string s;\n",
+        "  initial begin\n",
+        "    CALL;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    for (call, method) in BUILTIN_OBJECT_METHODS {
+        one_error(
+            &resolve(&outside.replace("CALL", &format!("C::{call}"))),
+            &[&format!(
+                "`{method}` is not declared in class `C` (C::{method})"
+            )],
+        );
+        let outside_class = "module top; string s; initial CALL; endmodule\n";
+        one_error(
+            &resolve(&outside_class.replace("CALL", call)),
+            &[&format!("`{method}` is not declared")],
+        );
+    }
+}
+
+/// A method the class declares under the name of one of the methods built
+/// into every object is the declaration that is called, after `this`, after
+/// `super` and by name, a method of its base included.
+#[test]
+fn a_method_declared_under_the_name_of_a_builtin_object_method_resolves_to_it() {
+    let design = resolve(concat!(
+        "class B;\n",
+        "  function int randomize(); return 1; endfunction\n",
+        "  function void srandom(int seed); endfunction\n",
+        "endclass\n",
+        "class C extends B;\n",
+        "  function string get_randstate(); return \"a\"; endfunction\n",
+        "  string s;\n",
+        "  function void f();\n",
+        "    void'(this.randomize()); void'(randomize());\n",
+        "    this.srandom(1); srandom(2); void'(super.randomize());\n",
+        "    s = this.get_randstate(); s = get_randstate();\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; C c = new; initial c.f(); endmodule\n",
+    ));
+    clean(&design);
+    for (written, owner, name) in [
+        ("this.randomize", "B", "randomize"),
+        ("randomize", "B", "randomize"),
+        ("super.randomize", "B", "randomize"),
+        ("this.srandom", "B", "srandom"),
+        ("srandom", "B", "srandom"),
+        ("this.get_randstate", "C", "get_randstate"),
+        ("get_randstate", "C", "get_randstate"),
+    ] {
+        assert_eq!(
+            target(&design, written),
+            Target::Symbol(symbol_of(&design, owner, name)),
+            "{written}"
+        );
+    }
+}
+
 #[test]
 fn unread_base_keeps_inherited_strlen_and_puts_calls() {
     let design = resolve(concat!(
