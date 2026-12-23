@@ -124,6 +124,10 @@ pub(crate) struct Ctx {
     array_actual: bool,
     /// The enclosing subroutine while lowering a declaration initializer.
     initializer: Option<SubroutineId>,
+    /// The statements are of the body of a function, outside a
+    /// `fork ... join_none` block, which may hold any statement a task may
+    /// (IEEE 1800 §13.4, §13.4.4).
+    in_function: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +241,13 @@ pub(crate) struct Elaborator<'a> {
     /// The diagnostics already reported, by severity, code, position and
     /// message.
     reported: std::collections::HashSet<(Severity, Code, Option<Loc>, String)>,
+    /// Where each error reported begins, by unit.
+    errors_at: std::collections::HashSet<(u32, u32)>,
+    /// Where each call of a task that stands where a task cannot begins
+    /// ([`Self::refuse_call`]): it is one error, from the constant
+    /// evaluator, which can report the name alone, or from the lowering,
+    /// whichever reads the call first.
+    refused_calls: std::collections::HashSet<(u32, u32)>,
     /// The tasks and functions whose bodies are being lowered, innermost
     /// last: the subroutine a `return` stands in.
     bodies: Vec<SubroutineId>,
@@ -313,6 +324,8 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         block_scopes: std::collections::HashSet::new(),
         procedural_blocks: HashMap::new(),
         reported: std::collections::HashSet::new(),
+        errors_at: std::collections::HashSet::new(),
+        refused_calls: std::collections::HashSet::new(),
         bodies: Vec::new(),
         called: std::collections::HashSet::new(),
         deferred: HashMap::new(),
@@ -455,6 +468,24 @@ impl Elaborator<'_> {
         self.report(Diagnostic::error(code, loc, message));
     }
 
+    /// Reports a call of a task that stands where a task cannot, once: a
+    /// constant expression that reads the same call, in a parameter or in
+    /// the body of a function both a parameter and a process call, can
+    /// report it as well, before or after.
+    pub(crate) fn refuse_call(&mut self, loc: Loc, message: String) {
+        self.refused_calls.insert((loc.unit, loc.start));
+        self.error(Code::Call, loc, message);
+    }
+
+    /// Reports what is wrong with an actual as a whole, unless it holds a
+    /// call of a system task: the lowering of the call reported it, and the
+    /// call is the one error of the actual.
+    pub(crate) fn actual_error(&mut self, actual: ExprId, code: Code, message: String) {
+        if !self.calls_a_system_task(actual) {
+            self.error(code, self.design().expr(actual).loc, message);
+        }
+    }
+
     /// A construct elaboration does not read yet.
     pub(crate) fn unsupported(&mut self, section: Section, loc: Loc, what: &str) {
         self.report(Diagnostic::unsupported(section, loc, what));
@@ -484,6 +515,12 @@ impl Elaborator<'_> {
             // Reported once when a call reaches the subroutine.
             deferred.push(diagnostic);
             return true;
+        }
+        if let (Severity::Error, Some(loc)) = (diagnostic.severity, diagnostic.loc) {
+            let at = (loc.unit, loc.start);
+            if !self.errors_at.insert(at) && self.refused_calls.contains(&at) {
+                return false;
+            }
         }
         let key = (
             diagnostic.severity,
@@ -665,161 +702,121 @@ impl Elaborator<'_> {
         );
     }
 
-    /// Report external headers and check specparam placement in each
-    /// written body, including nested and uninstantiated declarations, and
-    /// check where each task and function declares its ports.
+    /// Report external headers and check where each specparam and each
+    /// specify block of a written definition stands, in source order: in a
+    /// branch no instance takes and in a definition no instance reaches
+    /// too, not only where the block is elaborated. The walk carries the
+    /// place around each node, `None` in the body of a module and outside
+    /// a definition, where the rule has nothing to report; the items of a
+    /// generate region are the body's own. A misplaced specify block is
+    /// reported at its keyword and not entered, so the specparams it holds
+    /// are not reported too. Lowering skips a misplaced item
+    /// ([`Self::no_place_for_specparams`]) and reports none again. Where
+    /// each task and function declares its ports is checked in the same
+    /// walk, in a package, a checker and a class too, whose other items it
+    /// does not read. The stack is explicit: the walk passes through
+    /// expressions, which nest as deep as an operator chain is long.
     fn check_design_declarations(&mut self, root: &SyntaxNode) {
-        for node in root.descendants() {
-            let (section, outside) = match node.kind() {
-                MODULE_DECL => (Section::Hierarchy, None),
-                INTERFACE_DECL => (Section::Interfaces, Some("an interface")),
-                PROGRAM_DECL => (Section::Programs, Some("a program")),
-                FUNCTION_DECL | TASK_DECL => {
-                    self.refuse_body_ports_beside_a_list(&node);
+        let mut pending: Vec<(SyntaxNode, Option<Place>)> = vec![(root.clone(), None)];
+        while let Some((node, place)) = pending.pop() {
+            let place = match node.kind() {
+                kind @ (MODULE_DECL | INTERFACE_DECL | PROGRAM_DECL) => {
+                    if let Some(keyword) = ast::extern_header_keyword(&node) {
+                        let section = match kind {
+                            INTERFACE_DECL => Section::Interfaces,
+                            PROGRAM_DECL => Section::Programs,
+                            _ => Section::Hierarchy,
+                        };
+                        self.unsupported(
+                            section,
+                            self.loc(&node),
+                            &format!("an `extern {keyword}` header"),
+                        );
+                        continue;
+                    }
+                    match kind {
+                        INTERFACE_DECL => Some(Place::OutsideModule("an interface")),
+                        PROGRAM_DECL => Some(Place::OutsideModule("a program")),
+                        _ => None,
+                    }
+                }
+                // Not elaborated yet, and reported whole: the placement rule
+                // is not applied in one, and the grammar of a task or of a
+                // function still is.
+                PACKAGE_DECL | CHECKER_DECL | CLASS_DECL => {
+                    for inner in node.descendants() {
+                        if matches!(inner.kind(), FUNCTION_DECL | TASK_DECL) {
+                            self.refuse_body_ports_beside_a_list(&inner);
+                        }
+                    }
                     continue;
                 }
-                _ => continue,
+                FUNCTION_DECL | TASK_DECL => {
+                    self.refuse_body_ports_beside_a_list(&node);
+                    place
+                }
+                GENERATE_IF | GENERATE_CASE | GENERATE_FOR | GENERATE_BLOCK => {
+                    Some(Place::GenerateBlock)
+                }
+                SPECIFY_BLOCK => {
+                    if let Some(place) = place {
+                        self.report(
+                            Diagnostic::error(
+                                Code::Parameter,
+                                self.word_loc(&node),
+                                place.specify_message(),
+                            )
+                            .in_section(Section::Specify),
+                        );
+                    }
+                    continue;
+                }
+                SPECPARAM_DECL => {
+                    if let Some(place) = place {
+                        for assign in ast::SpecparamDecl::from_syntax(node.clone()).assignments() {
+                            self.report(
+                                Diagnostic::error(
+                                    Code::Parameter,
+                                    self.loc(assign.syntax()),
+                                    place.specparam_message(),
+                                )
+                                .in_section(Section::Specify),
+                            );
+                        }
+                    }
+                    continue;
+                }
+                _ => place,
             };
-            if let Some(keyword) = ast::extern_header_keyword(&node) {
-                self.unsupported(
-                    section,
-                    self.loc(&node),
-                    &format!("an `extern {keyword}` header"),
-                );
-                continue;
-            }
-            let definition = ModuleDecl::from_syntax(node);
-            self.specparams_in_generate_blocks(&definition);
-            if let Some(outside) = outside {
-                self.specparams_in_interface_or_program(&definition, outside);
-            }
+            // The stack visits the last child pushed first, so the children
+            // are pushed in reverse.
+            let before = pending.len();
+            pending.extend(node.children().map(|child| (child, place)));
+            pending[before..].reverse();
         }
     }
 
-    /// A specparam is declared in the body of a module or in a specify
-    /// block (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and both references
-    /// refuse one inside a generate block wherever it stands. So the
-    /// construct is reported with its definition, once: in a branch no
-    /// instance takes and in a module no instance reaches too, not only
-    /// where the block is elaborated. The items of a generate region are
-    /// the module's own, so the walk starts inside a construct.
-    fn specparams_in_generate_blocks(&mut self, definition: &ModuleDecl) {
-        let mut found = Vec::new();
-        for item in definition.items() {
-            match item {
-                Item::Generate(region) => {
-                    for item in region.items() {
-                        specify_items_in(item.syntax(), false, &mut found);
-                    }
-                }
-                Item::GenerateConstruct(node) => specify_items_in(&node, true, &mut found),
-                _ => {}
-            }
-        }
-        for item in found {
-            match item {
-                Item::Specify(block) => {
-                    self.specify_in_generate_block(self.word_loc(block.syntax()))
-                }
-                Item::Specparam(decl) => {
-                    for assign in decl.assignments() {
-                        self.specparam_in_generate_block(self.loc(assign.syntax()));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// A specparam inside a generate block, where its assignment stands.
-    fn specparam_in_generate_block(&mut self, loc: Loc) {
-        self.report(
-            Diagnostic::error(Code::Parameter, loc, SPECPARAM_IN_GENERATE_BLOCK.to_owned())
-                .in_section(Section::Specify),
-        );
-    }
-
-    /// A specify block inside a generate block, at its keyword. No item of a
-    /// generate block is one (IEEE 1364-2005 A.1.4 and A.4.2; IEEE 1800
-    /// A.1.4 and A.4.2), and both references refuse it, as they refuse a
-    /// specparam there.
-    fn specify_in_generate_block(&mut self, loc: Loc) {
-        self.report(
-            Diagnostic::error(Code::Parameter, loc, SPECIFY_IN_GENERATE_BLOCK.to_owned())
-                .in_section(Section::Specify),
-        );
-    }
-
-    /// The specparams an interface or a program declares in its body, or
-    /// directly in a generate region of it, whose items are the body's own,
-    /// and a specify block it declares there. Only a module is a root, so a
-    /// definition no instance reaches is never lowered: its specparams and
-    /// its specify blocks are reported with the definition instead, each
-    /// once. A specparam inside a generate block is
-    /// [`Self::specparams_in_generate_blocks`]'s.
-    fn specparams_in_interface_or_program(&mut self, definition: &ModuleDecl, outside: &str) {
-        let items = definition.items().flat_map(|item| match item {
-            Item::Generate(region) => region.items().map(|item| item.kind()).collect(),
-            item => vec![ast::GenerateKind::Item(item)],
-        });
-        for item in items {
-            match item {
-                ast::GenerateKind::Item(Item::Specparam(decl)) => {
-                    for assign in decl.assignments() {
-                        self.specparam_in_interface_or_program(self.loc(assign.syntax()), outside);
-                    }
-                }
-                ast::GenerateKind::Item(Item::Specify(block)) => {
-                    self.specify_in_interface_or_program(self.word_loc(block.syntax()), outside);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// A specparam declared in an interface or in a program, where its
-    /// assignment stands.
-    fn specparam_in_interface_or_program(&mut self, loc: Loc, outside: &str) {
-        self.report(
-            Diagnostic::error(
-                Code::Parameter,
-                loc,
-                specparam_outside_a_module_message(outside),
-            )
-            .in_section(Section::Specify),
-        );
-    }
-
-    /// A specify block declared in an interface or in a program, at its
-    /// keyword. A specify block is an item of a module alone (IEEE 1364-2005
-    /// A.1.4; IEEE 1800 A.1.4), and no item of an interface or of a program
-    /// is one (IEEE 1800 A.1.6 and A.1.7).
-    fn specify_in_interface_or_program(&mut self, loc: Loc, outside: &str) {
-        self.report(
-            Diagnostic::error(
-                Code::Parameter,
-                loc,
-                specify_block_outside_a_module_message(outside),
-            )
-            .in_section(Section::Specify),
-        );
-    }
-
-    /// Whether the scope an instance's items are lowered in is that of an
-    /// interface or of a program: what neither a specparam nor a specify
-    /// block may be declared in.
-    fn specparam_outside_module(&self, ctx: Ctx) -> Option<&'static str> {
+    /// Whether the scope an instance's items are lowered in is no place
+    /// for a specparam or for a specify block: a generate block, an
+    /// interface or a program, which the definition reported
+    /// ([`Self::check_design_declarations`]). Lowering only skips the item
+    /// there: the paths of a misplaced specify block are not lowered, and
+    /// a `PATHPULSE$` specparam there is not reported a second time.
+    fn no_place_for_specparams(&self, ctx: Ctx) -> bool {
         let scope = &self.hierarchy.scopes[ctx.plan_scope];
         let definition = match &scope.kind {
+            plan::ScopeKind::Generate { .. } => return true,
             plan::ScopeKind::Instance { definition } => *definition,
-            plan::ScopeKind::Top => self.hierarchy.definition(&scope.name)?,
-            _ => return None,
+            plan::ScopeKind::Top => match self.hierarchy.definition(&scope.name) {
+                Some(definition) => definition,
+                None => return false,
+            },
+            _ => return false,
         };
-        match self.hierarchy.definitions[definition].kind {
-            plan::DefinitionKind::Interface => Some("an interface"),
-            plan::DefinitionKind::Program => Some("a program"),
-            _ => None,
-        }
+        matches!(
+            self.hierarchy.definitions[definition].kind,
+            plan::DefinitionKind::Interface | plan::DefinitionKind::Program
+        )
     }
 
     /// A user-defined primitive: a definition to instantiate, whose body
@@ -1234,6 +1231,7 @@ impl Elaborator<'_> {
                         in_process: false,
                         array_actual: false,
                         initializer: None,
+                        in_function: false,
                     },
                     None,
                 )
@@ -1322,6 +1320,7 @@ impl Elaborator<'_> {
                     in_process: false,
                     array_actual: false,
                     initializer: None,
+                    in_function: false,
                 };
                 self.builder.set_scope(instance, own_scope);
                 self.builder.set_time_scale(instance, definition.time_scale);
@@ -1879,12 +1878,14 @@ impl Elaborator<'_> {
 
     /// The expression on the left of an assignment or in a port
     /// connection. A simple name nothing declares there is an implicit
-    /// net.
+    /// net, but for the name of a system task or function, which is a call.
     pub(crate) fn lvalue(&mut self, ctx: Ctx, node: &SyntaxNode, implicit: bool) -> ExprId {
         let loc = self.loc(node);
         let simple = expr::simple_name(node);
         if implicit
-            && simple.is_some_and(|name| self.declarations_named(ctx, name).next().is_none())
+            && simple.is_some_and(|name| {
+                !name.starts_with('$') && self.declarations_named(ctx, name).next().is_none()
+            })
         {
             let name = simple.unwrap_or_default();
             return match self.implicit_net(ctx, name, loc) {
@@ -2059,45 +2060,33 @@ impl Elaborator<'_> {
 
     /// A specparam declaration. An assignment the hierarchy pass read is
     /// declared with its value before the body is lowered. One it did not
-    /// read is reported where it stands: inside a generate block, or in an
-    /// interface or a program, it is an error of the design, not a gap. A
-    /// specparam is declared in the body of a module or in a specify block.
-    /// Icarus also accepts one in a program, where we follow Verilator.
-    /// The definition reported each already, so the same report here leaves one
-    /// diagnostic (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5). A `PATHPULSE$`
-    /// specparam is one the hierarchy pass leaves out: it gives pulse limits
-    /// to module paths ([`Self::pulse_specparam`]).
+    /// read is reported where it stands. A specparam is declared in the
+    /// body of a module or in a specify block (IEEE 1364-2005 §3.12; IEEE
+    /// 1800 §6.20.5); one inside a generate block, in an interface or in a
+    /// program was reported with its definition and is skipped. Icarus
+    /// also accepts one in a program, where we follow Verilator. A
+    /// `PATHPULSE$` specparam is one the hierarchy pass leaves out: it gives
+    /// pulse limits to module paths ([`Self::pulse_specparam`]).
     fn specparam_declaration(
         &mut self,
         ctx: Ctx,
         decl: &ast::SpecparamDecl,
         paths: &mut specify::PathDeclarations,
     ) {
-        let scope = &self.hierarchy.scopes[ctx.plan_scope];
-        let unread: Vec<ast::SpecparamAssign> = decl
-            .assignments()
-            .filter(|assign| {
-                !scope
-                    .specparams
-                    .iter()
-                    .any(|specparam| specparam.declared.decl == *assign.syntax())
-            })
-            .collect();
-        let in_generate = matches!(scope.kind, plan::ScopeKind::Generate { .. });
-        let outside = if in_generate {
-            None
-        } else {
-            self.specparam_outside_module(ctx)
-        };
-        for assign in unread {
-            let loc = self.loc(assign.syntax());
-            if in_generate {
-                self.specparam_in_generate_block(loc);
-            } else if let Some(outside) = outside {
-                self.specparam_in_interface_or_program(loc, outside);
-            } else if assign.is_pulse_limit() {
-                self.pulse_specparam(ctx, decl, &assign, paths);
+        if self.no_place_for_specparams(ctx) {
+            return;
+        }
+        let hierarchy = self.hierarchy;
+        let scope = &hierarchy.scopes[ctx.plan_scope];
+        for assign in decl.assignments() {
+            let read = scope
+                .specparams
+                .iter()
+                .any(|specparam| specparam.declared.decl == *assign.syntax());
+            if read || !assign.is_pulse_limit() {
+                continue;
             }
+            self.pulse_specparam(ctx, decl, &assign, paths);
         }
     }
 
@@ -2110,14 +2099,14 @@ impl Elaborator<'_> {
     /// showcancelled declaration ([`Self::pulse_style_declaration`]).
     /// Inside a generate block, in an interface and in a program the block
     /// is an error of the design, which the definition reported at its
-    /// keyword; nothing it holds is reported again.
+    /// keyword; nothing it holds is lowered or reported again.
     fn specify_block(
         &mut self,
         ctx: Ctx,
         block: &ast::SpecifyBlock,
         paths: &mut specify::PathDeclarations,
     ) {
-        if self.specify_block_misplaced(ctx) {
+        if self.no_place_for_specparams(ctx) {
             return;
         }
         for item in block.items() {
@@ -2129,15 +2118,6 @@ impl Elaborator<'_> {
                 ast::SpecifyKind::Error(_) => {}
             }
         }
-    }
-
-    /// Whether the scope a specify block stands in is no place for one: a
-    /// generate block, an interface or a program.
-    fn specify_block_misplaced(&self, ctx: Ctx) -> bool {
-        matches!(
-            self.hierarchy.scopes[ctx.plan_scope].kind,
-            plan::ScopeKind::Generate { .. }
-        ) || self.specparam_outside_module(ctx).is_some()
     }
 
     /// An item elaboration does not read, under its section.
@@ -2214,6 +2194,40 @@ fn specparam_outside_a_module_message(outside: &str) -> String {
     )
 }
 
+/// A place a specparam and a specify block may not be declared in. A
+/// specparam is declared in the body of a module or in a specify block
+/// (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and a specify block is an item
+/// of a module (IEEE 1364-2005 A.1.4; IEEE 1800 A.1.4).
+#[derive(Clone, Copy)]
+enum Place {
+    /// Inside a generate construct or a generate block, in any branch or
+    /// item of it: no item of a generate block is one (IEEE 1364-2005 A.1.4,
+    /// A.4.2; IEEE 1800 A.1.4, A.4.2).
+    GenerateBlock,
+    /// The body of an interface or of a program: no item of either is a
+    /// specparam or a specify block (IEEE 1800 A.1.6, A.1.7). The text names
+    /// the definition, `an interface` or `a program`.
+    OutsideModule(&'static str),
+}
+
+impl Place {
+    /// The rule a specparam declared here breaks.
+    fn specparam_message(self) -> String {
+        match self {
+            Place::GenerateBlock => SPECPARAM_IN_GENERATE_BLOCK.to_owned(),
+            Place::OutsideModule(outside) => specparam_outside_a_module_message(outside),
+        }
+    }
+
+    /// The rule a specify block declared here breaks.
+    fn specify_message(self) -> String {
+        match self {
+            Place::GenerateBlock => SPECIFY_IN_GENERATE_BLOCK.to_owned(),
+            Place::OutsideModule(outside) => specify_block_outside_a_module_message(outside),
+        }
+    }
+}
+
 /// The rule an initializer of a port declared in the body of a module breaks.
 /// IEEE 1364-2005 A.2.1.2 lists names alone for an `input`, an `inout` and an
 /// `output` net, and gives an initializer to an output variable alone; IEEE
@@ -2242,67 +2256,6 @@ fn port_initializer_message(
             ),
             None => format!("the non-ANSI port `{name}` takes no initializer (IEEE 1800 A.2.1.2)"),
         },
-    }
-}
-
-/// The specparam declarations and the specify blocks inside the generate
-/// blocks a node holds: each branch of a conditional, each arm of a case,
-/// the body of a loop and each item of a block, the ones an instance takes
-/// and the ones it does not. Either is inside a generate block once a
-/// construct or a block is entered; an item a generate region holds directly
-/// belongs to the body around it, where a specparam and a specify block are
-/// declared.
-fn specify_items_in(node: &SyntaxNode, in_block: bool, found: &mut Vec<Item>) {
-    match node.kind() {
-        GENERATE_IF => {
-            let generate = ast::GenerateIf::from_syntax(node.clone());
-            for item in [generate.then_item(), generate.else_item()]
-                .into_iter()
-                .flatten()
-            {
-                specify_items_in(item.syntax(), true, found);
-            }
-        }
-        GENERATE_CASE => {
-            let generate = ast::GenerateCase::from_syntax(node.clone());
-            for item in generate
-                .arms()
-                .filter_map(|arm| arm.child_node(GENERATE_ITEM))
-            {
-                specify_items_in(&item, true, found);
-            }
-        }
-        GENERATE_FOR => {
-            let generate = ast::GenerateFor::from_syntax(node.clone());
-            if let Some(body) = generate.body() {
-                specify_items_in(&body, true, found);
-            }
-        }
-        GENERATE_BLOCK => {
-            for item in ast::GenerateBlock::from_syntax(node.clone()).items() {
-                specify_items_in(item.syntax(), true, found);
-            }
-        }
-        GENERATE_ITEM => match ast::GenerateItem::from_syntax(node.clone()).kind() {
-            ast::GenerateKind::If(generate) => specify_items_in(generate.syntax(), true, found),
-            ast::GenerateKind::Case(generate) => specify_items_in(generate.syntax(), true, found),
-            ast::GenerateKind::For(generate) => specify_items_in(generate.syntax(), true, found),
-            ast::GenerateKind::Block(block) => specify_items_in(block.syntax(), true, found),
-            ast::GenerateKind::Item(Item::GenerateConstruct(inner)) => {
-                specify_items_in(&inner, true, found)
-            }
-            // A generate region inside a generate block is still inside it.
-            ast::GenerateKind::Item(Item::Generate(region)) => {
-                for item in region.items() {
-                    specify_items_in(item.syntax(), in_block, found);
-                }
-            }
-            ast::GenerateKind::Item(item @ (Item::Specparam(_) | Item::Specify(_))) if in_block => {
-                found.push(item)
-            }
-            ast::GenerateKind::Item(_) | ast::GenerateKind::CheckerItem(_) => {}
-        },
-        _ => {}
     }
 }
 

@@ -227,6 +227,18 @@
 //! base that is a type parameter of the module around the class, which both
 //! accept: the resolver reports the base alone.
 //!
+//! The same methods called by a class on its own object, in a method of the
+//! class that is not static, are read after `this`, after `super` and by
+//! name, as they are on a handle (IEEE 1800 §8.10, §18.7, §18.13.3).
+//! Verilator 5.054 accepts each call, and Icarus Verilog 13.0 finds the
+//! method in no class, reads no nested class and no method declared outside
+//! its class and supports no constraint, so it refuses each program; the
+//! resolver follows the standard, and
+//! `builtin_methods_a_class_calls_on_its_own_object_match_the_references`
+//! holds each reference to its own verdict. A static method has no object
+//! (§8.10), and a call after the name of the class or outside a class
+//! names none: both references refuse those and the resolver reports them.
+//!
 //! The programs with a base class a typedef names (IEEE 1800 §6.18, §8.26)
 //! are among `ACCEPTED` and `REJECTED`: a typedef of a class type is
 //! another name of that class, so both references accept a class extending
@@ -9652,6 +9664,199 @@ fn builtin_methods_a_receiver_does_have_match_the_references() {
                 verilator: "",
                 iverilog: "syntax error",
                 ours: &[],
+            },
+        ],
+    );
+}
+
+/// The methods built into every object, called by a class on its own
+/// object in a method of the class that is not static, are read after
+/// `this`, after `super` and by name, as they are on a handle (IEEE 1800
+/// §8.10, §18.7, §18.13.3). Verilator 5.054 accepts each call. Icarus
+/// Verilog 13.0 finds the method in no class, reads no nested class and no
+/// method declared outside its class and supports no constraint, so it
+/// refuses each program; the resolver follows the standard. A static
+/// method has no object (§8.10), and `this.bogus()`, `C::srandom(1)` and a
+/// call outside a class name no object: both references refuse those and
+/// the resolver reports them.
+#[test]
+fn builtin_methods_a_class_calls_on_its_own_object_match_the_references() {
+    let class = concat!(
+        "class C;\n",
+        "  rand int x;\n",
+        "  string s;\n",
+        "  function void f();\n",
+        "    CALLS\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; C c = new; initial c.f(); endmodule\n",
+    );
+    let derived = class.replace("class C;\n", "class B; endclass\nclass C extends B;\n");
+    let constrained = |program: &str| {
+        program.replace("  string s;\n", "  constraint k { x > 0; }\n  string s;\n")
+    };
+    let after_this = concat!(
+        "void'(this.randomize()); this.srandom(1); s = this.get_randstate();\n",
+        "    this.set_randstate(s); this.rand_mode(0);\n",
+    );
+    let by_name = concat!(
+        "void'(randomize()); srandom(1); s = get_randstate();\n",
+        "    set_randstate(s); rand_mode(0);\n",
+    );
+    let after_super = concat!(
+        "void'(super.randomize()); super.srandom(1); s = super.get_randstate();\n",
+        "    super.set_randstate(s); super.rand_mode(0);\n",
+    );
+    let nested = concat!(
+        "class Outer;\n",
+        "  class Inner;\n",
+        "    function void f();\n",
+        "      void'(this.randomize()); void'(randomize()); this.srandom(1); srandom(2);\n",
+        "    endfunction\n",
+        "  endclass\n",
+        "endclass\n",
+        "module top; Outer o = new; endmodule\n",
+    );
+    let outside = concat!(
+        "class C;\n",
+        "  extern function void f();\n",
+        "endclass\n",
+        "function void C::f();\n",
+        "  void'(this.randomize()); void'(randomize()); this.srandom(1); srandom(2);\n",
+        "endfunction\n",
+        "module top; C c = new; initial c.f(); endmodule\n",
+    );
+    check_typed(
+        "builtin-methods-called-on-its-own-object",
+        &[
+            Typed {
+                name: "randomize, srandom, get_randstate, set_randstate and rand_mode after this",
+                program: &class.replace("CALLS", after_this),
+                verilator: "",
+                iverilog: "Can't find task randomize in class C",
+                ours: &[],
+            },
+            Typed {
+                name: "the same by name",
+                program: &class.replace("CALLS", by_name),
+                verilator: "",
+                iverilog: "Enable of unknown task ``randomize''",
+                ours: &[],
+            },
+            Typed {
+                name: "the same after super, in a derived class",
+                program: &derived.replace("CALLS", after_super),
+                verilator: "",
+                iverilog: "Can't find task randomize in class B",
+                ours: &[],
+            },
+            Typed {
+                name: "constraint_mode after this",
+                program: &constrained(&class.replace("CALLS", "this.constraint_mode(0);\n")),
+                verilator: "",
+                iverilog: "sorry: Constraint declarations not supported",
+                ours: &[],
+            },
+            Typed {
+                name: "constraint_mode by name",
+                program: &constrained(&class.replace("CALLS", "constraint_mode(0);\n")),
+                verilator: "",
+                iverilog: "sorry: Constraint declarations not supported",
+                ours: &[],
+            },
+            Typed {
+                name: "constraint_mode after super",
+                program: &constrained(&derived.replace("CALLS", "super.constraint_mode(0);\n")),
+                verilator: "",
+                iverilog: "sorry: Constraint declarations not supported",
+                ours: &[],
+            },
+            Typed {
+                name: "randomize with an inline constraint after this and by name",
+                program: concat!(
+                    "class C;\n",
+                    "  rand int x;\n",
+                    "  function void f();\n",
+                    "    if (this.randomize() with { x > 3; }) x = 1;\n",
+                    "    if (randomize() with { x > 3; }) x = 2;\n",
+                    "  endfunction\n",
+                    "endclass\n",
+                    "module top; C c = new; initial c.f(); endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "in a nested class",
+                program: nested,
+                verilator: "",
+                iverilog: "Invalid class item",
+                ours: &[],
+            },
+            Typed {
+                name: "in a method declared outside the class",
+                program: outside,
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "after this in parentheses",
+                program: &class.replace(
+                    "CALLS",
+                    "void'( (this).randomize() ); (this).srandom(1);\n",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "by name in a static method",
+                program: concat!(
+                    "class C;\n",
+                    "  static function void f(); void'(randomize()); endfunction\n",
+                    "endclass\n",
+                    "module top; C c = new; initial c.f(); endmodule\n",
+                ),
+                verilator: "Cannot call non-static member function 'randomize' without object",
+                iverilog: "Enable of unknown task ``randomize''",
+                ours: &["`randomize` is not declared"],
+            },
+            Typed {
+                name: "after this in a static method",
+                program: concat!(
+                    "class C;\n",
+                    "  static function void f(); this.srandom(1); endfunction\n",
+                    "endclass\n",
+                    "module top; C c = new; initial c.f(); endmodule\n",
+                ),
+                verilator: "Cannot call non-static member function 'srandom' without object",
+                iverilog: "Can't find task srandom in class C",
+                ours: &[
+                    "`srandom` is a method of an object of the class `C`, so the static method `f` does not call it without an object (this.srandom)",
+                ],
+            },
+            Typed {
+                name: "a method the class does not declare after this",
+                program: &class.replace("CALLS", "this.bogus();\n"),
+                verilator: "Can't find definition of task/function: 'bogus'",
+                iverilog: "Can't find task bogus in class C",
+                ours: &["`bogus` is not declared in class `C` (this.bogus)"],
+            },
+            Typed {
+                name: "after the name of the class, outside the class",
+                program: "class C; endclass\nmodule top; string s; initial C::srandom(1); endmodule\n",
+                verilator: "Calling implicit class method 'srandom' without being under class",
+                iverilog: "syntax error",
+                ours: &["`srandom` is not declared in class `C` (C::srandom)"],
+            },
+            Typed {
+                name: "outside a class",
+                program: "module top; initial begin srandom(1); rand_mode(0); end endmodule\n",
+                verilator: "Calling implicit class method 'srandom' without being under class",
+                iverilog: "Enable of unknown task ``srandom''",
+                ours: &["`srandom` is not declared", "`rand_mode` is not declared"],
             },
         ],
     );

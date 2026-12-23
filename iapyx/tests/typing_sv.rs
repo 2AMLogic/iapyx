@@ -15881,6 +15881,49 @@ fn a_call_in_a_local_initializer_counts_toward_the_call_depth() {
 }
 
 #[test]
+fn unused_defaults_preserve_the_callers_evaluation_budget() {
+    let scope = scope_of_sv(
+        "function automatic int count(input int n);
+             int k = 0; repeat (n) k++; return k;
+         endfunction
+         function automatic int g(input int n);
+             if (n == 0) return 0; return 1 + g(n-1);
+         endfunction
+         function automatic int f(input int x=count(200), input int y={count(20){1'b0}}, input int z=g(10));
+             return x;
+         endfunction",
+    );
+    // count(200) exceeds the budget. count(20) fits once, and typing the
+    // replication also needs its count. The last default calls a helper
+    // whose value would exceed the recursion limit.
+    let options = Options {
+        max_steps: 70,
+        max_call_depth: 4,
+        ..Options::default()
+    };
+    for (call, expected) in [("f(count(20), 8, 9)", 20), ("0 && f(1, 8, 9)", 0)] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::with_options(&scope, &mut diagnostics, options)
+            .evaluate(&expr_sv(call), None);
+        assert!(diagnostics.is_empty(), "{call}: {:?}", diagnostics.all());
+        assert_eq!(value.and_then(|v| v.to_i128()), Some(expected), "{call}");
+    }
+    for (call, limit) in [
+        ("f(, 8, 9)", "did not finish within 70 statements"),
+        ("f(1, 8)", "deeper than 4 levels"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::with_options(&scope, &mut diagnostics, options)
+            .evaluate(&expr_sv(call), None);
+        assert!(value.is_none(), "{call}");
+        assert!(
+            diagnostics.messages().iter().any(|m| m.contains(limit)),
+            "{call}: {:?}",
+            diagnostics.all()
+        );
+    }
+}
+#[test]
 fn constant_function_blocks_and_for_loops_restore_shadowed_locals() {
     let scope = scope_of_sv(
         "function automatic int shadow(input int x); int sum; sum = 0; \
@@ -19384,6 +19427,8 @@ fn a_default_reads_an_earlier_argument_before_a_name_of_the_declaring_scope() {
         ("over_parameter(.P(7))", "P"),
         ("over_variable(7)", "V"),
         ("over_array(7)", "A"),
+        // A call that gives the argument waives nothing (§13.4.3).
+        ("over_parameter(7, 3)", "P"),
     ] {
         assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
         let mut diagnostics = Diagnostics::new();
@@ -19395,7 +19440,6 @@ fn a_default_reads_an_earlier_argument_before_a_name_of_the_declaring_scope() {
         );
     }
     for (call, result) in [
-        ("over_parameter(7, 3)", 3),
         // The type of the scope is a byte, and the argument an `int`.
         ("over_type(7)", 32),
         ("later()", 9),
@@ -19425,8 +19469,10 @@ fn a_default_reads_an_earlier_argument_before_a_name_of_the_declaring_scope() {
     let mut diagnostics = Diagnostics::new();
     assert!(eval_sv_diags(&scope, "over_function()", &mut diagnostics).is_none());
     assert_eq!(diagnostics.messages(), [not_a_function]);
-    // A call that gives the argument reads no default.
-    assert_eq!(eval_sv(&scope, "over_function(3, 4)").to_i128(), Some(4));
+    // A call that gives the argument checks the default as well (§13.4.3).
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "over_function(3, 4)", &mut diagnostics).is_none());
+    assert_eq!(diagnostics.messages(), [not_a_function]);
 }
 
 #[test]
@@ -19468,7 +19514,7 @@ fn a_struct_member_in_a_default_requires_a_constant_index_of_the_earlier_argumen
              function automatic int f(input s_t a[2], input int b=a[i].num, input int i=0); \
                return b; endfunction"
         ));
-        for (call, variable) in [("f(aa)", "a"), ("0 && f(aa)", "i")] {
+        for (call, variable) in [("f(aa)", "a"), ("0 && f(aa)", "a")] {
             let mut diagnostics = Diagnostics::new();
             assert!(
                 eval_sv_diags(&scope, call, &mut diagnostics).is_none(),
@@ -19530,27 +19576,56 @@ fn each_call_in_an_operand_that_is_not_run_reads_a_default_for_itself() {
          function automatic int size_of(input int a); return $size(q, a); endfunction \
          function automatic int by_body(input int a, input int b = size_of(a)); \
            return b; endfunction \
-         function automatic int by_dimension(input int a, input int b = $size(q, a)); \
-           return b; endfunction \
          function automatic int via_arm(input int x); return by_arm(x); endfunction \
-         function automatic int via_query(input int x); return by_query(x); endfunction \
          function automatic int via_default(input int x); return by_default(x); endfunction \
-         function automatic int via_body(input int x); return by_body(x); endfunction \
-         function automatic int via_dimension(input int x); return by_dimension(x); endfunction",
+         function automatic int constant(input int b = signal); return b; endfunction \
+         function automatic int reaches(input int a); return a ? constant() : 1; endfunction \
+         function automatic int queries(input int a); return a ? $bits(s) : 1; endfunction \
+         function automatic int via_reaches(input int x); return reaches(x); endfunction \
+         function automatic int via_queries(input int x); return queries(x); endfunction \
+         function automatic int via_size(input int x); return size_of(x); endfunction",
     );
+    // A default that reads an argument is no constant expression, whatever
+    // the call binds to the argument (§13.4.3, §11.2.1). A call in an arm
+    // the operand leaves reads no default.
+    for (f, other) in [
+        ("by_arm", 0),
+        ("by_query", 0),
+        ("by_default", 0),
+        ("by_body", 2),
+        ("via_arm", 0),
+        ("via_default", 0),
+    ] {
+        for (call, legal) in [
+            (format!("0 && {f}({other})"), false),
+            (format!("0 && {f}(1)"), false),
+            (format!("1 || ({f}({other}) + {f}(1))"), false),
+            (format!("0 -> (1 ? {f}({other}) : 1)"), false),
+            (format!("0 && (0 ? {f}(1) : 1)"), true),
+            (format!("0 && (1 ? 1 : {f}(1))"), true),
+        ] {
+            let mut diagnostics = Diagnostics::new();
+            let value = eval_sv_diags(&scope, &call, &mut diagnostics);
+            assert_eq!(value.is_some(), legal, "{call}: {diagnostics:?}");
+            assert_eq!(diagnostics.is_empty(), legal, "{call}: {diagnostics:?}");
+            assert!(
+                diagnostics
+                    .messages()
+                    .iter()
+                    .all(|message| message.contains("`a` is a variable")),
+                "{call}: {diagnostics:?}"
+            );
+        }
+    }
     // The argument that leaves the read out, the one that makes it, and the
     // read that is no constant.
     for (f, legal, illegal, reported) in [
-        ("by_arm", 0, 1, "`signal` is a variable"),
-        ("by_query", 0, 1, "`s` is a variable"),
-        ("by_default", 0, 1, "`signal` is a variable"),
-        ("by_body", 2, 1, "is not constant"),
-        ("by_dimension", 2, 1, "`q` is a variable"),
-        ("via_arm", 0, 1, "`signal` is a variable"),
-        ("via_query", 0, 1, "`s` is a variable"),
-        ("via_default", 0, 1, "`signal` is a variable"),
-        ("via_body", 2, 1, "is not constant"),
-        ("via_dimension", 2, 1, "is not constant"),
+        ("reaches", 0, 1, "`signal` is a variable"),
+        ("queries", 0, 1, "`s` is a variable"),
+        ("size_of", 2, 1, "is not constant"),
+        ("via_reaches", 0, 1, "`signal` is a variable"),
+        ("via_queries", 0, 1, "`s` is a variable"),
+        ("via_size", 2, 1, "is not constant"),
     ] {
         let (ok, bad) = (format!("{f}({legal})"), format!("{f}({illegal})"));
         let mut legal_calls = vec![
@@ -19594,11 +19669,11 @@ fn each_call_in_an_operand_that_is_not_run_reads_a_default_for_itself() {
             );
         }
     }
-    // The value one call returns is the argument of another, which reads
-    // the default with that value.
+    // The value one call returns is the argument of another, whose body
+    // reaches the default with that value.
     for (call, legal) in [
-        ("0 && by_arm(by_arm(0) - 1)", true),
-        ("0 && by_arm(by_arm(0))", false),
+        ("0 && reaches(reaches(0) - 1)", true),
+        ("0 && reaches(reaches(0))", false),
     ] {
         let mut diagnostics = Diagnostics::new();
         let value = eval_sv_diags(&scope, call, &mut diagnostics);
@@ -19635,12 +19710,16 @@ fn typing_defaults_folds_an_actual_only_when_a_value_is_needed() {
              function automatic int f(input int dim, input int w = $bits(dim),
                                       input int n = $size(q, dim) + $left(q, dim));
                return n;
+             endfunction
+             function automatic int in_body(input int dim, input int w = $bits(dim));
+               return $size(q, dim) + $left(q, dim);
              endfunction",
         ),
         selector_calls: Cell::new(0),
     };
     // The type of the call needs no dimension. A skipped operand does, to
-    // decide what the queries in the default would read.
+    // decide what the queries in the body would read. A default may not read
+    // the argument at all (§13.4.3).
     for call in ["f(selector(), .n(4))", "f(selector())"] {
         let mut diagnostics = Diagnostics::new();
         let ty = Evaluator::new(&scope, &mut diagnostics).type_of(&expr_sv(call));
@@ -19651,6 +19730,15 @@ fn typing_defaults_folds_an_actual_only_when_a_value_is_needed() {
     let mut diagnostics = Diagnostics::new();
     let value =
         Evaluator::new(&scope, &mut diagnostics).evaluate(&expr_sv("0 && f(selector())"), None);
+    assert!(value.is_none());
+    assert!(
+        diagnostics.messages()[0].starts_with("`dim` is a variable"),
+        "{diagnostics:?}"
+    );
+    scope.selector_calls.set(0);
+    let mut diagnostics = Diagnostics::new();
+    let value = Evaluator::new(&scope, &mut diagnostics)
+        .evaluate(&expr_sv("0 && in_body(selector())"), None);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(value.and_then(|v| v.to_i128()), Some(0));
     assert!(scope.selector_calls.get() > 0);
@@ -19660,13 +19748,14 @@ fn typing_defaults_folds_an_actual_only_when_a_value_is_needed() {
 fn a_computed_dimension_uses_the_converted_argument_and_the_scope_of_each_default() {
     let scope = scope_of_sv(
         "localparam int offset = 1; int q[$][4];
-         function automatic int f(input bit [1:0] a, input int dim = a + offset,
-                                  input int offset = 3, input int n = $size(q, dim));
-           return n;
+         function automatic int f(input bit [1:0] a, input int dim = offset + 1,
+                                  input int offset = 3);
+           return $size(q, a + 1) + $size(q, dim);
          endfunction",
     );
     // 4 + offset is 5 at the call site and becomes 1 at the two-bit port.
-    // The default for dim sees the module's offset, giving fixed dimension 2.
+    // The default for dim sees the module's offset. Both give fixed
+    // dimension 2.
     let call = "f(.offset(3), .a(4 + offset))";
     let mut diagnostics = Diagnostics::new();
     assert_eq!(
@@ -19676,6 +19765,42 @@ fn a_computed_dimension_uses_the_converted_argument_and_the_scope_of_each_defaul
     let value = eval_sv_diags(&scope, &format!("0 && {call}"), &mut diagnostics);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     assert_eq!(value.and_then(|v| v.to_i128()), Some(0));
+}
+
+#[test]
+fn repeated_calls_validate_an_unused_default_once() {
+    let scope = scope_of_sv(
+        "function automatic int sum_first(input int n);
+             int acc = 0;
+             for (int i = 1; i <= n; i++) acc += i;
+             return acc;
+         endfunction
+         function automatic int identity(input int x = sum_first(16));
+             return x;
+         endfunction
+         function automatic int total();
+             int acc = 0;
+             for (int i = 0; i < 16; i++) acc += identity(i);
+             return acc;
+         endfunction",
+    );
+    // Both loops fit once. Running sum_first on every call to identity does not.
+    let mut diagnostics = Diagnostics::new();
+    let value = Evaluator::with_options(
+        &scope,
+        &mut diagnostics,
+        Options {
+            max_steps: 200,
+            ..Options::default()
+        },
+    )
+    .evaluate(&expr_sv("total()"), None);
+    assert_eq!(
+        value.and_then(|v| v.to_i128()),
+        Some(120),
+        "{diagnostics:?}"
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 #[test]
