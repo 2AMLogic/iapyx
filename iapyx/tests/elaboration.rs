@@ -34691,10 +34691,14 @@ fn a_non_ansi_port_type_reads_the_completed_type_of_an_argument_before_it() {
 /// §11.6.1). A type query in an operand the expression does not evaluate
 /// is an `int` whatever its argument is (§20.6.2). An argument a parameter
 /// above that declaration names is completed first, as one the declaration
-/// names is. The port waits where that declaration, or a parameter above it,
-/// names a port of the body that is not an argument yet, or a variable, a
-/// type or a member of an enum the body declares: none is read from the
-/// scope around, which declares the same name here.
+/// names is, and so is what the body declares above it: a variable, a port
+/// after the port being read and a type parameter. What stands below is
+/// read as the body reads it there, the module's declaration of the same
+/// name. A port written above a variable reads the name as it stood there,
+/// whatever the variable was declared early for. The port waits where that
+/// declaration, or a declaration above it, names an argument that is being
+/// completed, or an event, a type or a member of an enum the body declares:
+/// none is read from the scope around, which declares the same name here.
 #[test]
 fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
     let read = |body: &str| {
@@ -34707,6 +34711,7 @@ fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
     };
     let byte = "logic [7:0]";
     let nibble = "logic [3:0]";
+    let word = "logic [31:0]";
     for (body, types) in [
         // `x` is not declared again, so `a` can be read ahead.
         (
@@ -34804,6 +34809,82 @@ fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
             "input a; input [$bits(a)-1:0] b; reg [7:0] d; reg [A:0] a;",
             &[nibble, nibble],
         ),
+        // A variable the body declares above the completing declaration is
+        // read ahead for it, alone and through a parameter and another
+        // variable.
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] c; reg [$bits(c)-1:0] a;",
+            &[byte, byte],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [3:0] c; reg [$bits(c)-1:0] a;",
+            &[nibble, nibble],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] c; localparam N = $bits(c); \
+             reg [N-1:0] a;",
+            &[byte, byte],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] d; reg [$bits(d)-1:0] c; \
+             reg [$bits(c)-1:0] a;",
+            &[byte, byte],
+        ),
+        // So is a port after the port being read, and a port a variable
+        // declaration or a type parameter of the body completes: `c` is
+        // never read as one bit.
+        (
+            "input a; input [$bits(a)-1:0] b; input [7:0] c; reg [$bits(c)-1:0] a;",
+            &[byte, byte, byte],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; input [7:0] c; localparam N = $bits(c); \
+             reg [N-1:0] a;",
+            &[byte, byte, byte],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; input c; reg [7:0] c; reg [$bits(c)-1:0] a;",
+            &[byte, byte, byte],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; input c; localparam type V = logic [7:0]; V c; \
+             localparam type U = logic [$bits(c)-1:0]; U a;",
+            &[byte, byte, byte],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [7:0] c; \
+             localparam type U = logic [$bits(c)-1:0]; U a;",
+            &[byte, byte],
+        ),
+        // The order of the body is kept: `c` stands below the declaration
+        // of `a`, and is the module's there.
+        (
+            "input a; input [$bits(a)-1:0] b; reg [$bits(c)-1:0] a; reg [7:0] c;",
+            &[word, word],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; localparam N = $bits(c); reg [N-1:0] a; \
+             reg [7:0] c;",
+            &[word, word],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; localparam type U = logic [$bits(c)-1:0]; \
+             U a; reg [7:0] c;",
+            &[word, word],
+        ),
+        // A port written above the variable reads the name as it stood
+        // there, the module's `c`, whatever the variable was declared early
+        // for the type of `a`.
+        (
+            "input a; input [$bits(a)+$bits(c)-1:0] b; reg [7:0] c; \
+             localparam type U = logic [$bits(c)-1:0]; U a;",
+            &[byte, "logic [39:0]"],
+        ),
+        (
+            "input a; input [$bits(a)+$bits(c)-1:0] b; input [7:0] c; \
+             localparam type U = logic [$bits(c)-1:0]; U a;",
+            &[byte, "logic [39:0]", byte],
+        ),
     ] {
         let found = read(body);
         assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
@@ -34811,8 +34892,8 @@ fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
     }
 
     let refusal = "a port type that names an argument whose later declaration reads a name of \
-                  the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated \
-                  yet";
+                   the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated \
+                   yet";
     // A circular body: the type of `a` reads the type of `x`, which reads
     // the type of `a`. Each names `a`, at the column given.
     for (body, column) in [
@@ -34820,54 +34901,14 @@ fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
             "input x; input a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a; reg [$bits(a)-1:0] x;",
             36,
         ),
-        // The declaration that completes `a`, and a parameter above it,
-        // read a port of the body the port being read comes before.
-        (
-            "input a; input [$bits(a)-1:0] b; input [7:0] c; reg [$bits(c)-1:0] a;",
-            27,
-        ),
-        (
-            "input a; input [$bits(a)-1:0] b; input [7:0] c; localparam N = $bits(c); \
-             reg [N-1:0] a;",
-            27,
-        ),
         // Circular too: a parameter above the declaration of `a` reads `a`.
         (
             "input a; input [$bits(a)-1:0] b; localparam N = $bits(a) + 1; reg [N-1:0] a;",
             27,
         ),
-        // They read a variable of the body, wherever it stands: the `c` of
-        // the module is another one.
+        // And a variable above it that reads `a`.
         (
-            "input a; input [$bits(a)-1:0] b; reg [7:0] c; reg [$bits(c)-1:0] a;",
-            27,
-        ),
-        (
-            "input a; input [$bits(a)-1:0] b; reg [3:0] c; reg [$bits(c)-1:0] a;",
-            27,
-        ),
-        (
-            "input a; input [$bits(a)-1:0] b; reg [$bits(c)-1:0] a; reg [7:0] c;",
-            27,
-        ),
-        (
-            "input a; input [$bits(a)-1:0] b; reg [7:0] c; localparam N = $bits(c); \
-             reg [N-1:0] a;",
-            27,
-        ),
-        (
-            "input a; input [$bits(a)-1:0] b; localparam N = $bits(c); reg [N-1:0] a; \
-             reg [7:0] c;",
-            27,
-        ),
-        (
-            "input a; input [$bits(a)-1:0] b; reg [7:0] c; \
-             localparam type U = logic [$bits(c)-1:0]; U a;",
-            27,
-        ),
-        // One the module does not declare is reported at the port as well.
-        (
-            "input a; input [$bits(a)-1:0] b; reg [7:0] d; reg [$bits(d)-1:0] a;",
+            "input a; input [$bits(a)-1:0] b; reg [$bits(a)-1:0] c; reg [$bits(c)-1:0] a;",
             27,
         ),
     ] {
@@ -34879,18 +34920,43 @@ fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
             found.render()
         );
     }
-    // The second port of one declaration is a port of the body too.
+    // A variable above the declaration of `a` that reads the port being
+    // read: the port is refused, and the widths the body then reads give no
+    // value.
+    let found =
+        read("input a; input [$bits(a)-1:0] b; reg [$bits(b)-1:0] c; reg [$bits(c)-1:0] a;");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            format!("top.sv:4:27: {refusal}"),
+            "top.sv:4:43: `$bits(b)-1` gave no value".to_owned(),
+            "top.sv:4:65: `$bits(c)-1` gave no value".to_owned(),
+        ],
+        "{}",
+        found.render()
+    );
+    // A range that reads the value of a variable is refused as any is.
+    let found = read("input a; input [$bits(a)-1:0] b; reg [7:0] c; reg [c-1:0] a;");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:4:21: `$bits(a)-1` gave no value".to_owned(),
+            "top.sv:4:56: `c` is a variable: a constant expression may only read \
+             parameters, localparams, specparams, genvars and the members of enums"
+                .to_owned(),
+        ],
+        "{}",
+        found.render()
+    );
+    // The second port of one declaration is a port of the body too, and is
+    // read ahead with the first.
     let found = systemverilog(
         "module top;\n  localparam int c = 0;\n  function automatic int f;\n    \
          input a; input [$bits(a)-1:0] b; input [7:0] d, c; reg [$bits(c)-1:0] a;\n    \
          f = $bits(b);\n  endfunction\n  initial $display(\"%0d\", f(1, 1, 1, 1));\nendmodule\n",
     );
-    assert_eq!(
-        problems(&found, Severity::Error),
-        [format!("top.sv:4:27: {refusal}")],
-        "{}",
-        found.render()
-    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(argument_types(&found, "f"), [byte, byte, byte, byte]);
     // A member of an enum, a type and an event of the body, each reported
     // where it stands or is read besides: none is the module's.
     for declarations in [
@@ -35060,6 +35126,140 @@ fn a_completing_declaration_reads_what_the_body_declares_above_it() {
         let mut expected = vec![format!("top.sv:5:18: {refusal}")];
         expected.extend(rest.iter().map(|problem| (*problem).to_owned()));
         assert_eq!(problems(&found, Severity::Error), expected, "{body}");
+    }
+}
+
+/// A variable the type of an argument reads ahead of the body is declared
+/// once, at its place, and what is wrong with it is reported once: by a
+/// call that reaches the subroutine, and without one where a static
+/// initializer applies it. Its initializer is the subroutine's once, at the
+/// lifetime the subroutine declares. A port read ahead of the port being
+/// read is an argument in the order of the direction declarations. Where
+/// the module declares no `c`, a declaration that reads a `c` the body
+/// declares below it is an error that names `c`, as the body reads it in
+/// its turn.
+#[test]
+fn a_variable_read_ahead_of_the_body_is_declared_once_with_its_initializer() {
+    let ports = "input a;\n    input [$bits(a)-1:0] b;";
+    let read = |module: &str, body: &str, call: &str| {
+        systemverilog(&format!(
+            "module top;\n  {module}\n  function automatic int f;\n    {ports}\n    {body}\n    \
+             f = $bits(b);\n  endfunction\n  initial $display(\"%0d\", {call});\nendmodule\n"
+        ))
+    };
+    // The order of the body is kept, and a `c` the module does not declare
+    // is reported at the declaration that reads it.
+    for body in [
+        "reg [$bits(c)-1:0] a;\n    reg [7:0] c;",
+        "localparam N = $bits(c);\n    reg [N-1:0] a;\n    reg [7:0] c;",
+        "localparam type U = logic [$bits(c)-1:0];\n    U a;\n    reg [7:0] c;",
+    ] {
+        let found = read("", body, "f(1, 1)");
+        let reported = problems(&found, Severity::Error);
+        assert_eq!(
+            reported
+                .iter()
+                .filter(|problem| problem.contains("`c` is not a name this scope knows"))
+                .count(),
+            1,
+            "{body}: {}",
+            found.render()
+        );
+        assert!(
+            reported
+                .iter()
+                .all(|problem| !problem.contains("a port type that names")),
+            "{body}: {}",
+            found.render()
+        );
+    }
+
+    // A port read ahead of the port being read is an argument in the order
+    // of the direction declarations.
+    let found = read(
+        "localparam int c = 3;",
+        "input [7:0] c;\n    reg [$bits(c)-1:0] a;",
+        "f(1, 1, 1)",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let (declared, _) = subroutine(&found, "f");
+    let named: Vec<&str> = declared
+        .arguments
+        .iter()
+        .map(|argument| argument.name.as_str())
+        .collect();
+    assert_eq!(named, ["a", "b", "c"]);
+    assert_eq!(
+        argument_types(&found, "f"),
+        ["logic [7:0]", "logic [7:0]", "logic [7:0]"]
+    );
+
+    // The variable is declared once in the scope of the subroutine, and its
+    // initializer is the subroutine's once, at each lifetime.
+    for lifetime in ["automatic", "static", ""] {
+        let found = systemverilog(&format!(
+            "module top;\n  localparam int c = 3;\n  function {lifetime} int f;\n    {ports}\n    \
+             reg [7:0] c = 5;\n    localparam type U = logic [$bits(c)-1:0];\n    U a;\n    \
+             f = $bits(b) + c;\n  endfunction\n  initial $display(\"%0d\", f(1, 1));\nendmodule\n"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{lifetime}: {}",
+            found.render()
+        );
+        let (declared, _) = subroutine(&found, "f");
+        assert_eq!(declared.automatic, lifetime == "automatic", "{lifetime}");
+        let variables = found
+            .design
+            .scope(declared.own)
+            .objects
+            .iter()
+            .filter(|object| found.design.object(**object).name == "c")
+            .count();
+        assert_eq!(variables, 1, "{lifetime}: {}", found.render());
+        assert_eq!(
+            declared.initializers.len(),
+            1,
+            "{lifetime}: {}",
+            found.render()
+        );
+        let initializer = &declared.initializers[0];
+        assert_eq!(initializer.object, object(&found, "top.f.c"));
+        assert_eq!(
+            expr(&found, initializer.value).kind,
+            ExprKind::Const(Const::int(5, 32, true))
+        );
+    }
+
+    // What is wrong with the variable is reported once: by a call that
+    // reaches the subroutine, and without one where a static initializer
+    // applies it.
+    let missing = "`MISSING` is not a name this scope knows";
+    for (lifetime, call, times) in [
+        ("automatic", "initial $display(\"%0d\", f(1, 1));", 1),
+        ("automatic", "initial $display(\"done\");", 0),
+        ("", "initial $display(\"done\");", 1),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  function {lifetime} int f;\n    {ports}\n    \
+             reg [MISSING-1:0] c = 1;\n    localparam type U = logic [$bits(c)-1:0];\n    U a;\n    \
+             f = $bits(b);\n  endfunction\n  {call}\nendmodule\n"
+        ));
+        let reported = problems(&found, Severity::Error);
+        assert_eq!(
+            reported
+                .iter()
+                .filter(|problem| problem.contains(missing))
+                .count(),
+            times,
+            "{lifetime}, {call}: {}",
+            found.render()
+        );
+        assert!(
+            reported.iter().all(|problem| !problem.contains("twice")),
+            "{lifetime}, {call}: {}",
+            found.render()
+        );
     }
 }
 
