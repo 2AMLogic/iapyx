@@ -472,6 +472,31 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
         ),
         Language::SystemVerilog,
     ),
+    // "It is not possible to have two nested loop generate constructs that
+    // use the same genvar" (§27.4): the index of the loop around is an
+    // implicit localparam inside its block. A nested loop whose header
+    // declares a genvar of its own uses another one, and two loops side by
+    // side over one genvar and two nested ones over two genvars are legal.
+    (
+        "nested and side-by-side loop generate constructs over one genvar",
+        concat!(
+            "module top;\n",
+            "  genvar i, j;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar i = 0; i < 2; i = i + 1) begin : h\n",
+            "      initial $display(\"h %m %0d\", i);\n",
+            "    end\n",
+            "    for (j = 0; j < 2; j = j + 1) begin : k\n",
+            "      initial $display(\"k %m %0d %0d\", i, j);\n",
+            "    end\n",
+            "  end\n",
+            "  for (i = 2; i < 4; i = i + 1) begin : s\n",
+            "    initial $display(\"s %m %0d\", i);\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
     (
         "packed parameter contexts and selects",
         concat!(
@@ -1748,6 +1773,43 @@ const REJECTED: &[&str] = &[
         "module top;\n",
         "  for (genvar i = 0; i < 1; i++) begin : g end\n",
         "  for (genvar j = 1; j < 2; j++) begin : g end\n",
+        "endmodule\n",
+    ),
+    // Two nested loop generate constructs cannot use one genvar (§27.4),
+    // for a genvar declared before the loop around and for one its header
+    // declares; the generate blocks and the conditionals between the two
+    // loops do not end the nesting, nor does a single item of the loop
+    // around.
+    concat!(
+        "module top;\n",
+        "  genvar i;\n",
+        "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+        "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+        "  end\n",
+        "endmodule\n",
+    ),
+    concat!(
+        "module top;\n",
+        "  genvar i;\n",
+        "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+        "    if (1) begin : c\n",
+        "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+        "    end\n",
+        "  end\n",
+        "endmodule\n",
+    ),
+    concat!(
+        "module top;\n",
+        "  genvar i;\n",
+        "  for (i = 0; i < 2; i = i + 1)\n",
+        "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+        "endmodule\n",
+    ),
+    concat!(
+        "module top;\n",
+        "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+        "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+        "  end\n",
         "endmodule\n",
     ),
     concat!(
@@ -21552,4 +21614,76 @@ fn hierarchical_names_the_references_refuse_or_read_apart_are_recorded() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// "It is not possible to have two nested loop generate constructs that use
+/// the same genvar" (IEEE 1800-2017 §27.4): the index of a loop is an
+/// implicit localparam inside each block of it. The nesting is a property of
+/// the source, so elaboration refuses a loop around one of no iteration
+/// before it runs, for a genvar declared before it and for one its header
+/// declares, and makes no block of it. Verilator 5.054 refuses each program
+/// at the loop around, and Icarus Verilog 13.0 accepts each: the loop around
+/// runs no iteration, so it never reads the nested one. The disagreement is
+/// recorded in `docs/elaboration-coverage.md`.
+#[test]
+fn a_nested_loop_over_one_genvar_in_a_loop_of_no_iteration_is_refused_as_verilator_refuses_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "nested-loop-no-iteration");
+    let changed = "reads a loop nested in a loop of no iteration otherwise than \
+                   docs/elaboration-coverage.md records; make the record again";
+    for (index, (program, at)) in [
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i;\n",
+                "  for (i = 0; i < 0; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "4:10",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 0; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "3:10",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = work.path().join(format!("case{index}.sv"));
+        let model = work.path().join(format!("case{index}.vvp"));
+        fs::write(&source, program).expect("the source");
+        let parsed = Language::SystemVerilog.parse(program);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert_eq!(
+            elaborated.render(),
+            format!(
+                "top.sv:{at}: error: `i` is the index of an enclosing loop generate construct: \
+                 two nested loop generate constructs cannot use the same genvar (IEEE 1800 §27.4)\n"
+            ),
+            "iapyx {changed}"
+        );
+        assert!(
+            elaborated.design.find("top.g[0]").is_none(),
+            "iapyx {changed}"
+        );
+        for (simulator, _path, version) in &references {
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            let as_recorded = if *simulator == "iverilog" {
+                accepted
+            } else {
+                !accepted && printed.contains("For loop doesn't have genvar index, or is malformed")
+            };
+            assert!(as_recorded, "{simulator} {version} {changed}: {printed}");
+        }
+    }
 }

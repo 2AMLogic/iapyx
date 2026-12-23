@@ -2937,8 +2937,28 @@ impl Builder {
                         // localparam of the genvar's name (§27.4), for a
                         // genvar declared in the loop header as for one
                         // declared before the loop.
+                        let at = node.text_range();
                         self.declare(inner, &text, SymbolKind::Genvar, node, file);
-                        self.loop_indices.insert(inner, text);
+                        self.loop_indices.insert(inner, text.clone());
+                        // Inside a block of the loop that name is the
+                        // localparam, so a loop nested in the block cannot
+                        // use the same genvar (§27.4). A loop whose header
+                        // declares a genvar of its own can.
+                        let declares = spec.child_node(BLOCKING_ASSIGN).is_some_and(|init| {
+                            init.descendant_tokens()
+                                .any(|token| token.kind() == KW_genvar)
+                        });
+                        if !declares && self.enclosing_loop(scope, &text) {
+                            self.error(
+                                file,
+                                at,
+                                format!(
+                                    "`{text}` is the index of an enclosing loop generate \
+                                     construct: two nested loop generate constructs cannot use \
+                                     the same genvar"
+                                ),
+                            );
+                        }
                     }
                 }
                 if let Some(block) = block {
@@ -2954,6 +2974,29 @@ impl Builder {
             }
             _ => {}
         }
+    }
+
+    /// Whether a loop generate construct whose index is `name` encloses
+    /// `scope`: the generate blocks and the conditionals between the two
+    /// loops do not end the nesting, and a design element does (§27.4).
+    fn enclosing_loop(&self, scope: ScopeId, name: &str) -> bool {
+        let mut current = Some(scope);
+        while let Some(id) = current {
+            match self.scopes[id].kind {
+                ScopeKind::GenerateLoop | ScopeKind::GenerateBlock => {
+                    if self
+                        .loop_indices
+                        .get(&id)
+                        .is_some_and(|declared| declared == name)
+                    {
+                        return true;
+                    }
+                    current = self.scopes[id].parent;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     // Directly nested conditionals (including else-if) form one set of
