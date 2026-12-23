@@ -626,6 +626,19 @@ pub(crate) struct Builder {
     /// Whether this walk reported a nesting past the limit, so that it
     /// reports one once.
     pub(super) depth_reported: bool,
+    /// The scope of the loop variables of each `foreach` of a constraint
+    /// (IEEE 1800 §18.5.8.1), by where it is written and the scope it is
+    /// written in. The third pass declares it where it reads the loop, and
+    /// a later pass reads the same scope.
+    pub(super) constraint_loops: BTreeMap<ReadAt, ScopeId>,
+    /// Each call of the `randomize` built into every object, by where its
+    /// name is written (IEEE 1800 §18.11): the scope of the class of the
+    /// object, and whether the type of the object depends on a type
+    /// parameter, which reads the arguments in each specialization.
+    pub(super) randomized: BTreeMap<resolve::Use, resolve::Randomized>,
+    /// Each call of the scope randomize function, by where its name is
+    /// written (IEEE 1800 §18.12).
+    pub(super) scope_randomize: BTreeSet<resolve::Use>,
 }
 
 /// The body name in an explicit header port of the form `.external(internal)`.
@@ -738,6 +751,9 @@ impl Builder {
             walk_depth: 0,
             walk_depth_limit: resolve::MAX_WALK_DEPTH,
             depth_reported: false,
+            constraint_loops: BTreeMap::new(),
+            randomized: BTreeMap::new(),
+            scope_randomize: BTreeSet::new(),
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();
@@ -799,7 +815,7 @@ impl Builder {
         }
     }
 
-    fn new_scope(
+    pub(super) fn new_scope(
         &mut self,
         kind: ScopeKind,
         name: Option<String>,
