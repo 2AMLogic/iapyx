@@ -517,6 +517,39 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
         ),
         Language::SystemVerilog,
     ),
+    // An escaped identifier whose characters are those of a simple one is
+    // that identifier (IEEE 1800-2017 §5.6.1): a loop generate construct
+    // reads `\i` and `i` as one genvar in its header, for a genvar declared
+    // before it and for one the header declares, and in the block of the
+    // loop, where the index is read under either spelling.
+    (
+        "an escaped and a plain spelling of one genvar in loop generate constructs",
+        concat!(
+            "module top;\n",
+            "  genvar i, j;\n",
+            "  genvar \\k ;\n",
+            "  for (\\i = 0; i < 2; i = i + 1) begin : a\n",
+            "    initial $display(\"a %m %0d\", \\i );\n",
+            "  end\n",
+            "  for (j = 0; j < 2; \\j = j + 1) begin : b\n",
+            "    initial $display(\"b %m %0d\", j);\n",
+            "  end\n",
+            "  for (\\k = 0; \\k < 2; \\k = \\k + 1) begin : c\n",
+            "    initial $display(\"c %m %0d %0d\", k, \\k );\n",
+            "  end\n",
+            "  for (genvar \\m = 0; m < 2; m = \\m + 1) begin : d\n",
+            "    initial $display(\"d %m %0d\", m);\n",
+            "  end\n",
+            "  for (i = 2; i < 4; i = i + 1) begin : e\n",
+            "    initial $display(\"e %m %0d\", \\i );\n",
+            "    for (genvar \\i = 0; \\i < 2; \\i = \\i + 1) begin : f\n",
+            "      initial $display(\"f %m %0d\", i);\n",
+            "    end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
     (
         "packed parameter contexts and selects",
         concat!(
@@ -1828,6 +1861,32 @@ const REJECTED: &[&str] = &[
     concat!(
         "module top;\n",
         "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+        "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+        "  end\n",
+        "endmodule\n",
+    ),
+    // The same with the genvar escaped (IEEE 1800-2017 §5.6.1), in the
+    // header of the loop around, in that of the nested loop, and in that of
+    // a loop declaring it.
+    concat!(
+        "module top;\n",
+        "  genvar i;\n",
+        "  for (\\i = 0; \\i < 2; \\i = \\i + 1) begin : g\n",
+        "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+        "  end\n",
+        "endmodule\n",
+    ),
+    concat!(
+        "module top;\n",
+        "  genvar \\i ;\n",
+        "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+        "    for (\\i = 0; \\i < 2; \\i = \\i + 1) begin : h reg q; end\n",
+        "  end\n",
+        "endmodule\n",
+    ),
+    concat!(
+        "module top;\n",
+        "  for (genvar \\i = 0; \\i < 2; \\i = \\i + 1) begin : g\n",
         "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
         "  end\n",
         "endmodule\n",
@@ -14573,6 +14632,280 @@ fn the_delay_and_the_strength_of_a_primitive_instance_are_read_as_the_references
                 failures.push(format!(
                     "`{item}`: {simulator} {version} was recorded to {} it: {output}",
                     if reads { "read" } else { "refuse" }
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A `#value` after the name of a module is its first ordered parameter
+/// value where the value is a number, a form Annex A gives the instance of
+/// a primitive alone (`udp_instantiation`). Icarus Verilog 13.0 and
+/// Verilator 5.054 print the same lines for `sub #5 u1 ();`, for a real
+/// that rounds to the nearest integer, several instances and an instance
+/// array under the one value, and for the form after the name of a program,
+/// in IEEE 1364-2005 and in IEEE 1800 alike, as elaboration does. They
+/// disagree on a name and on a time literal, which Verilator reads and
+/// Icarus Verilog refuses with a syntax error: elaboration refuses them
+/// too, and says to write the value in parentheses. Both refuse `#(1:2:3)`,
+/// a `min:typ:max` that IEEE 1800 derives as an ordered value, and the
+/// package scope of a `ps_identifier`, which elaboration refuses as well.
+/// `elaboration-coverage.md` records the disagreements.
+#[test]
+fn a_bare_number_after_the_name_of_a_module_is_its_first_parameter_value_as_the_references_read_it()
+{
+    use Language::{SystemVerilog, Verilog2005};
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "bare-parameter-value");
+    let module = |item: &str| {
+        format!(
+            "module sub #(parameter P = 1, parameter Q = 2) ();\n\
+             \x20 initial $display(\"%m P=%0d Q=%0d\", P, Q);\n\
+             endmodule\n\
+             module top;\n\
+             \x20 parameter W = 7;\n\
+             \x20 {item}\n\
+             endmodule\n"
+        )
+    };
+    // What a reader prints for a program; `None` refuses it.
+    type Read<'a> = Option<&'a [&'a str]>;
+    // A program of the comparison, and what each reader makes of it.
+    struct Case<'a> {
+        language: Language,
+        program: String,
+        // What iapyx prints, and a text of its report where it refuses.
+        here: Read<'a>,
+        refusal: Option<&'a str>,
+        icarus: Read<'a>,
+        verilator: Read<'a>,
+    }
+    const NUMBERS: &[&str] = &[
+        "top.p1 P=5 Q=2",
+        "top.u1 P=5 Q=2",
+        "top.u2 P=2 Q=2",
+        "top.u3 P=6 Q=2",
+        "top.u4 P=1 Q=2",
+        "top.u5 P=2 Q=2",
+        "top.u6 P=5 Q=2",
+        "top.u7 P=5 Q=2",
+        "top.u8[0] P=5 Q=2",
+        "top.u8[1] P=5 Q=2",
+    ];
+    const NUMBERS_WRITTEN: &str = "sub #5 u1 (); sub #1.5 u2 (); sub #5.5 u3 (); \
+         sub #0.5 u4 (); sub #1.5e0 u5 (); sub #5 u6 (), u7 (); sub #5 u8 [1:0] (); \
+         sub #(5) p1 ();";
+    const PROGRAM: &str = "program prog #(parameter P = 1) ();\n\
+         \x20 initial $display(\"%m P=%0d\", P);\n\
+         endprogram\n\
+         module top;\n\
+         \x20 prog #5 p1 ();\n\
+         \x20 prog #1.5 p2 ();\n\
+         endmodule\n";
+    let both = Some(NUMBERS);
+    let program_lines = &["top.p1 P=5", "top.p2 P=2"];
+    let cases = [
+        Case {
+            language: Verilog2005,
+            program: module(NUMBERS_WRITTEN),
+            here: both,
+            refusal: None,
+            icarus: both,
+            verilator: both,
+        },
+        Case {
+            language: SystemVerilog,
+            program: module(NUMBERS_WRITTEN),
+            here: both,
+            refusal: None,
+            icarus: both,
+            verilator: both,
+        },
+        Case {
+            language: Verilog2005,
+            program: module("sub #W u1 ();"),
+            here: None,
+            refusal: Some("`#W` is not read as the parameter value of an instance"),
+            icarus: None,
+            verilator: Some(&["top.u1 P=7 Q=2"]),
+        },
+        Case {
+            language: SystemVerilog,
+            program: module("sub #W u1 (); sub #1ns u2 ();"),
+            here: None,
+            refusal: Some("`#1ns` is not read as the parameter value of an instance"),
+            icarus: None,
+            verilator: Some(&["top.u1 P=7 Q=2", "top.u2 P=1000 Q=2"]),
+        },
+        Case {
+            language: SystemVerilog,
+            program: module("sub #(1:2:3) u1 ();"),
+            here: None,
+            refusal: Some("a `min:typ:max` is not read as the parameter value of an instance"),
+            icarus: None,
+            verilator: None,
+        },
+        Case {
+            language: SystemVerilog,
+            program: "package pk;\n  parameter P = 4;\nendpackage\n".to_owned()
+                + &module("sub #pk::P u1 ();"),
+            here: None,
+            refusal: Some("`#pk::P` is not read as the parameter value of an instance"),
+            icarus: None,
+            verilator: None,
+        },
+        // The scheduling of a program is not elaborated yet; its instances
+        // take their parameters all the same, and the probe prints them.
+        Case {
+            language: SystemVerilog,
+            program: PROGRAM.to_owned(),
+            here: Some(program_lines),
+            refusal: None,
+            icarus: Some(program_lines),
+            verilator: Some(program_lines),
+        },
+    ];
+    let count = cases.len();
+    let run = |simulator: &str, source: &Path, language: Language, index: usize| {
+        let output = match (simulator, language) {
+            ("iverilog", Verilog2005) => run_iverilog_as("-g2005", source, work.path(), index),
+            ("iverilog", _) => run_iverilog(source, work.path(), index),
+            (_, Verilog2005) => run_verilator_as(Some("1364-2005"), source, work.path(), index),
+            (_, _) => run_verilator(source, work.path(), index),
+        };
+        output.map(|output| lines(&output))
+    };
+    let mut failures = Vec::new();
+    for (index, case) in cases.iter().enumerate() {
+        let Case {
+            language,
+            program,
+            here,
+            refusal,
+            icarus,
+            verilator,
+        } = case;
+        let source = work.path().join(format!(
+            "case{index}.{}",
+            if *language == Verilog2005 { "v" } else { "sv" }
+        ));
+        fs::write(&source, program).expect("the source");
+        let read = if program == PROGRAM {
+            let files = vec![SourceFile::new("top.sv", language.parse(program))];
+            let mut found = probe::lines(files, Some("top")).expect("the probes print");
+            found.sort();
+            Ok(found)
+        } else {
+            ours(program, *language)
+        };
+        match (read, here) {
+            (Ok(found), Some(expected)) if found == *expected => {}
+            (Ok(found), Some(expected)) => failures.push(format!(
+                "case {index}: iapyx prints {found:?}, recorded {expected:?}"
+            )),
+            (Ok(found), None) => {
+                failures.push(format!("case {index}: iapyx reads the program: {found:?}"))
+            }
+            (Err(error), None) if refusal.is_none_or(|text| error.contains(text)) => {}
+            (Err(error), None) => failures.push(format!(
+                "case {index}: iapyx refuses the program otherwise than recorded: {error}"
+            )),
+            (Err(error), Some(_)) => failures.push(format!("case {index}: iapyx: {error}")),
+        }
+        for (simulator, _path, version) in &references {
+            let recorded = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            let reference = run(simulator, &source, *language, index);
+            match (reference, recorded) {
+                (Ok(found), Some(expected)) if found == *expected => {}
+                (Ok(found), Some(expected)) => failures.push(format!(
+                    "case {index} against {simulator} {version}: it prints {found:?}, \
+                     recorded {expected:?}"
+                )),
+                (Ok(found), None) => failures.push(format!(
+                    "case {index} against {simulator} {version}: it reads the program: {found:?}"
+                )),
+                (Err(error), None) if error.contains("syntax error") => {}
+                (Err(error), None) => failures.push(format!(
+                    "case {index} against {simulator} {version}: it refuses the program \
+                     without a syntax error: {error}"
+                )),
+                (Err(error), Some(_)) => failures.push(format!(
+                    "case {index} against {simulator} {version}: it was recorded to read the \
+                     program: {error}"
+                )),
+            }
+        }
+    }
+
+    // Both references read the bare number after the name of an interface
+    // as they do after a module's. The semantics of an interface are not
+    // elaborated yet, and its reading is in
+    // `tests/elaboration.rs::a_bare_number_after_the_name_of_an_interface_and_of_a_program_is_read`.
+    let interface = "interface ifc #(parameter P = 1) ();\n\
+                     \x20 function automatic void show;\n\
+                     \x20   $display(\"%m P=%0d\", P);\n\
+                     \x20 endfunction\n\
+                     endinterface\n\
+                     module top;\n\
+                     \x20 ifc #5 i1 ();\n\
+                     \x20 ifc #1.5 i2 ();\n\
+                     \x20 initial i1.show();\n\
+                     \x20 initial i2.show();\n\
+                     endmodule\n";
+    let source = work.path().join(format!("case{count}.sv"));
+    fs::write(&source, interface).expect("the source");
+    let expected = ["top.i1.show P=5", "top.i2.show P=2"];
+    for (simulator, _path, version) in &references {
+        let reference = run(simulator, &source, SystemVerilog, count);
+        match reference {
+            Ok(found) if found == expected => {}
+            Ok(found) => failures.push(format!(
+                "case {count}, an interface, against {simulator} {version}: it prints {found:?}, \
+                 recorded {expected:?}"
+            )),
+            Err(error) => failures.push(format!(
+                "case {count}, an interface, against {simulator} {version}: it was recorded to \
+                 read the program: {error}"
+            )),
+        }
+    }
+
+    // Any other expression without parentheses is a syntax error for the
+    // parser and for both references, as it is wherever a delay stands.
+    let refused = [
+        "sub #-1 u1 ();",
+        "sub #1 + 1 u1 ();",
+        "sub #8'd5 u1 ();",
+        "sub #W[0] u1 ();",
+        "sub #top.W u1 ();",
+        "sub #1step u1 ();",
+    ];
+    let both_languages = refused
+        .iter()
+        .flat_map(|item| [(Verilog2005, *item), (SystemVerilog, *item)]);
+    for (index, (language, item)) in (count + 1..).zip(both_languages) {
+        let program = module(item);
+        if language.parse(&program).is_ok() {
+            failures.push(format!("case {index} (`{item}`): the parser reads it"));
+        }
+        let source = work.path().join(format!(
+            "case{index}.{}",
+            if language == Verilog2005 { "v" } else { "sv" }
+        ));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let flags = reference_flags(simulator, language);
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            if accepted || !printed.contains("syntax error") {
+                failures.push(format!(
+                    "case {index} (`{item}`) against {simulator} {version}: it was recorded to \
+                     refuse it with a syntax error: {printed}"
                 ));
             }
         }

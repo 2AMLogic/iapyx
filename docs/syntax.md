@@ -254,9 +254,9 @@ the file still parses.
   value may be a `min:typ:max` (A.4.1.1 `ordered_parameter_assignment`, A.10
   `param_expression`), so `sub #(1:2:3) u1 (a);` is also a module's override;
   IEEE 1364-2005 has no such reading, since it gives the value an
-  `expression`. Both references refuse the override. A `DELAY` or a drive
-  strength on an instance of a module, interface or program, `sub #5 u1 (a);`
-  too, is reported by elaboration rather than dropped (#1016).
+  `expression`. Both references refuse the override, and elaboration
+  refuses it on an instance of a module, an interface or a program, as it
+  refuses a drive strength there.
   `Instantiation::drive_strength` and `Instantiation::delay` give them. The
   references disagree with each other and with the grammar here, in both
   languages: Icarus Verilog 13.0 reads `ud #1 (o, x, y);`, an instance
@@ -272,6 +272,24 @@ the file still parses.
   `delay2` ([`sources.md`](sources.md)). A `bind` instantiation takes
   parameter values only (§23.11), so it reads neither a drive strength nor
   a delay.
+- A `#value` without parentheses after the name of a module, an interface
+  or a program is the first ordered parameter value of each instance where
+  the value is a number: `sub #5 u1 (a);` sets `P` to 5, and a real rounds
+  to an integer parameter as `#( ... )` rounds it, several instances and an
+  instance array under the one value alike. Annex A gives the form to the
+  instance of a primitive alone (A.5 `delay2`); Icarus Verilog 13.0 and
+  Verilator 5.054 read it so, in IEEE 1364-2005 and in IEEE 1800, and so
+  does elaboration. They disagree on a name and on a time literal,
+  `sub #W u1 (a);` and `sub #1ns u1 (a);`, which Verilator reads and Icarus
+  Verilog refuses with a syntax error: elaboration refuses both and says to
+  write the value in parentheses, `#(W)`, as it refuses the package scope
+  of a `ps_identifier` there, `sub #pk::P u1 (a);`, which both references
+  refuse. A `min:typ:max` in parentheses, `sub #(1:2:3) u1 (a);`, which
+  IEEE 1800 derives as an ordered value and IEEE 1364-2005 does not, both
+  references refuse, and so does elaboration.
+  `Instantiation::param_values` gives the values, and
+  [`elaboration-coverage.md`](elaboration-coverage.md#where-the-references-disagree)
+  records the disagreements.
 - An attribute instance before a declaration at the start of the body of
   a task, a function or a named block belongs to the declaration: IEEE
   1364-2005 gives the port of a body and of a function's header an

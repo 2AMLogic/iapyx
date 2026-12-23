@@ -1360,7 +1360,9 @@ pub(in crate::elab) fn lookup_resolved(
 }
 
 /// The diagnostics of one read through the typing layer, as elaboration
-/// reports them: an error of the language under `Code::Parameter`, an
+/// reports them: an error of the language under `Code::Parameter`, a name a
+/// constant function declares twice under `Code::Duplicate` in the section
+/// of the typing layer, which tells it from what the hierarchy reports, an
 /// escape a string literal writes that no standard defines under
 /// `Code::Literal`, and a construct iapyx does not read yet under
 /// `Code::Unsupported`.
@@ -1369,6 +1371,14 @@ fn reports(file: usize, evaluation: &Evaluation, diagnostics: &Diagnostics) -> V
         .errors()
         .iter()
         .map(|diagnostic| {
+            if diagnostics.is_declared_twice(diagnostic) {
+                return Diagnostic::error(
+                    Code::Duplicate,
+                    loc(file, diagnostic.range),
+                    diagnostic.message.clone(),
+                )
+                .in_section(Section::Typing);
+            }
             Diagnostic::error(
                 Code::Parameter,
                 loc(file, diagnostic.range),

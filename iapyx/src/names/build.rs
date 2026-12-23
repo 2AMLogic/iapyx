@@ -1637,10 +1637,12 @@ impl Builder {
             Item::Instantiation(instantiation) => {
                 let gate = instantiation.is_gate();
                 let target = instantiation.syntax().child_node(PATH_EXPR);
-                let mut parameterized_instantiation = instantiation
-                    .syntax()
-                    .child_node(PARAM_VALUE_ASSIGNMENT)
-                    .map(|_| instantiation.syntax().clone());
+                // The bare `#value` counts as a value here, though it is
+                // the delay of a primitive's instance: no primitive has a
+                // type parameter.
+                let mut parameterized_instantiation =
+                    (!instantiation.param_values(false).is_empty())
+                        .then(|| instantiation.syntax().clone());
                 for instance in instantiation.instances() {
                     let Some(name) = instance.name().map(str::to_owned) else {
                         continue;
