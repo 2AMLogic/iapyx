@@ -1203,7 +1203,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A qualified instance member needs an implicit object of the declaring class or a derived class.
 - A nested class supplies its own object (§8.23).
 - The methods built into every object, `randomize()`, `srandom()` (§18.13.3), `get_randstate()`, `set_randstate()`, `rand_mode()` (§18.8) and `constraint_mode()` (§18.9), are read in a method of a class that is not static as they are on a handle: after `this` (§8.11), in parentheses or not, after `super` and by name, where they are methods of the object of the class, in a derived class, in a nested class, in a method declared outside the class and with an inline constraint (§18.7).
-- They are read the same way wherever else a class has an object: in the initializer of a property that is not static, which runs while the object is constructed (§8.7), in a constraint and in a covergroup of the class (§8.11), and in the arguments the header gives the base class, which the constructor passes on (§8.17).
+- They are read the same way wherever else a class has an object: in the initializer of a property that is not static, which runs while the object is constructed (§8.7), in a constraint and in a covergroup of the class (§8.11), and in the arguments the header gives the base class, which the constructor passes on (§8.17): `this` and `super` are read in those arguments, before a member the class or its base declares as before one of these methods.
 - `randomize` and `get_randstate` take no argument (§18.6.1, §18.13.4), so by name too they are called without parentheses (§13.5.5), as a statement, as a value and with a member of the result after them, `get_randstate.len()`;
 - a name that is assigned, triggered, disabled, iterated over by a `foreach` or written as the key of an assignment pattern is no call and is reported as declared nowhere.
 - A constraint, an inline one included, does not call `rand_mode` or `constraint_mode` on the object, as a function in a constraint does not change the constraints (§18.5.12): both are reported at the name.
@@ -1250,7 +1250,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Neither reference reads a method declared outside its class named through `$unit`, so that form has no agreeing reference and the standard decides.
 - A method built into every object is not read after the name of the class, `C::randomize()` written in a method of `C`, which Verilator 5.054 accepts and Icarus Verilog 13.0 refuses at syntax;
 - whether the standard reads it is not checked.
-- §8.11 does not list the initializer of a property among the places for `this`, and the resolver reads `int y = this.x;` and `int y = this.randomize();` there, as the object exists by then (§8.7): both references accept the first, and Verilator 5.054 the second.
+- §8.11 lists neither the initializer of a property nor the arguments the header gives the base class among the places for `this`, and the resolver reads it in both, as the object exists by then (§8.7) and its constructor passes the arguments on (§8.17).
+- In the initializer, both references accept `int y = this.x;`, and Verilator 5.054 accepts `int y = this.randomize();`.
+- In the arguments, both references accept `extends B(this.x)` and `extends B(super.bx)`, and Verilator 5.054 accepts `extends B(this.get_randstate())` and stops on an internal fault at `extends B(this.randomize())`, which is no refusal of `this`.
+- Icarus Verilog 13.0 has none of the methods built into every object, so it refuses `randomize()` and `get_randstate()` in both places.
 - A property or a method of the class that is not static is not reported in the initializer of a static property when it is named by name or after `this`, `static int y = this.f();` and `static int y = f();`, which Verilator 5.054 refuses, and Icarus Verilog 13.0 refuses the first and crashes on the second;
 - after `::` it is reported.
 - Verilator 5.054 faults on `extends C#(D)::Inner` (`Extended class is unresolved`), so that form has no differential probe and the standard decides.
@@ -2021,7 +2024,9 @@ refused probe among `REJECTED`, with both references, the accepted ones
 in `builtin_methods_a_receiver_does_have_match_the_references`, and the
 calls a class makes on its own object in
 `builtin_methods_a_class_calls_on_its_own_object_match_the_references` and
-`builtin_methods_in_the_body_of_a_class_match_the_references`.
+`builtin_methods_in_the_body_of_a_class_match_the_references`. The
+properties read in the arguments a class header gives its base class are
+among `ACCEPTED`, with both references.
 
 | Probe | Verilator 5.054 | Icarus 13.0 | Resolver |
 |---|---|---|---|
@@ -2047,6 +2052,9 @@ calls a class makes on its own object in
 | `randomize() with { x > this.rand_mode(0); }`, and the same by name and after `super` | Reject, `'rand_mode()' with arguments cannot be called as a function` | Reject, `syntax error` | Reject at `rand_mode` (§18.5.12) |
 | `covergroup g; coverpoint this.randomize(); endgroup` in the class, and the same by name and after `super` | Accept, and after `super` reject, `'super' used on non-extended class` | Reject, `syntax error` | Accept: §8.11 allows `this` in a covergroup of a class, and `super` names the same object (§8.15) |
 | `class C extends B(randomize());` | Accept | Reject, ``No function named `randomize'`` | Accept: the constructor passes the arguments on (§8.17) |
+| `class C extends B(this.x);`, `x` a property of `C`, and `class C extends B(super.bx);`, `bx` a property of `B` | Accept | Accept | Accept: §8.11 does not list the arguments among the places for `this`, and both references read it there |
+| `class C extends B(this.randomize());`, and the same after `super` | Internal fault, `Internal Error`, which is no refusal | Reject, `randomize is not a method of class C`, and after `super` the same of class `B` | Accept, as `extends B(randomize())` is |
+| `class C extends B(this.get_randstate());`, the constructor of `B` taking a string, and the same after `super` | Accept | Reject, `get_randstate is not a method of class C`, and after `super` the same of class `B` | Accept, as `extends B(this.x)` is |
 | `randomize;` and `void'(randomize);` in a method, and the same after `this` and `super` | Accept | Reject, `Enable of unknown task` | Accept (§13.5.5) |
 | `s = get_randstate;`, `x = randomize;`, `if (!randomize) x = 1;` and `x = get_randstate.len();` in a method, and the same after `this` and `super` | Reject, `Can't find definition of variable: 'get_randstate'`, and `Can't find definition of scope/variable` for the last | Reject, ``Unable to bind wire/reg/memory `get_randstate'`` by name and `Class C has no property get_randstate.` after `this` | Accept: the parentheses of a class method that takes no argument are optional (§13.5.5) |
 | `x = h.randomize;`, `s = h.get_randstate;` and `x = h.get_randstate.len();` on a handle | Accept the first, reject the others, `Member 'get_randstate' not found in class 'C'` | Reject, `sorry: Nested member path not yet supported for class properties.`, and `sorry: Method name nesting is not supported yet.` for the last | Accept (§13.5.5) |
