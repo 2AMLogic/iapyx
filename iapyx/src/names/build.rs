@@ -2941,12 +2941,11 @@ impl Builder {
                     if let Some((node, text)) =
                         genvar.and_then(|node| path::identifier(&node).map(|text| (node, text)))
                     {
-                        if spec
-                            .descendant_tokens()
-                            .any(|token| token.kind() == KW_genvar)
-                        {
-                            self.declare(inner, &text, SymbolKind::Genvar, node, file);
-                        }
+                        // Each block of the loop declares an implicit
+                        // localparam of the genvar's name (§27.4), for a
+                        // genvar declared in the loop header as for one
+                        // declared before the loop.
+                        self.declare(inner, &text, SymbolKind::Genvar, node, file);
                         self.loop_indices.insert(inner, text);
                     }
                 }

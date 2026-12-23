@@ -15,6 +15,23 @@
 //! of its own, as does the `$unit::` forward reference the standard's own
 //! example marks illegal.
 //!
+//! The programs about the loop index of a loop generate block (IEEE 1800
+//! §27.4) are where the references disagree with each other and with the
+//! standard. Each block of the loop holds an implicit localparam of the
+//! genvar's name, and "It can be referenced with a hierarchical name".
+//! Icarus Verilog 13.0 reads `g[1].i` so, for a genvar declared in the loop
+//! header and for one declared before the loop, and Verilator 5.054 refuses
+//! the name, so none of those programs can be in `ACCEPTED`;
+//! `a_loop_index_read_through_a_hierarchical_name_matches_icarus_and_the_standard`
+//! holds each reference to its verdict. A block that also declares its loop
+//! index by name declares it twice: the resolver reports the declaration,
+//! Icarus Verilog 13.0 accepts both forms and Verilator 5.054 refuses each
+//! for a reason of its own, which
+//! `a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_disagree`
+//! records. What the block does not declare, an index that selects no block
+//! and the index of the loop around it, all three refuse; those are in
+//! `REJECTED`.
+//!
 //! The programs with an interface port are about what the expression
 //! connected to the port denotes (IEEE 1800 §25.3), about a generic
 //! interface port, which has the interface its connection names in each
@@ -1152,6 +1169,56 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
         ),
         &["index 1 of loop generate block `h` is out of range: its blocks are indexed 0 (g[0].h[1].x)"],
     ),
+    // A block of a loop generate construct declares its loop index and what
+    // else it declares, nothing more (§23.6, §27.4), for a genvar declared
+    // in the loop header as for one declared before the loop.
+    (
+        "loop_block_name_not_declared",
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i++) begin : g reg q; end\n",
+            "  initial $display(g[1].nope);\n",
+            "endmodule\n",
+        ),
+        &["`nope` is not declared in loop generate block `g` (g[1].nope)"],
+    ),
+    (
+        "loop_block_over_a_genvar_declared_before_the_loop_name_not_declared",
+        concat!(
+            "module top;\n",
+            "  genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+            "  initial $display(g[1].nope);\n",
+            "endmodule\n",
+        ),
+        &["`nope` is not declared in loop generate block `g` (g[1].nope)"],
+    ),
+    (
+        "loop_index_select_out_of_range_over_a_genvar_declared_before_the_loop",
+        concat!(
+            "module top;\n",
+            "  genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+            "  initial $display(g[5].i);\n",
+            "endmodule\n",
+        ),
+        &[
+            "index 5 of loop generate block `g` is out of range: its blocks are indexed from 0 to 1 (g[5].i)",
+        ],
+    ),
+    (
+        "outer_loop_index_read_in_an_inner_block",
+        concat!(
+            "module top;\n",
+            "  genvar i, j;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (j = 0; j < 2; j = j + 1) begin : h reg q; end\n",
+            "  end\n",
+            "  initial $display(g[1].h[0].i);\n",
+            "endmodule\n",
+        ),
+        &["`i` is not declared in loop generate block `h` (g[1].h[0].i)"],
+    ),
     (
         "instance_array_in_a_loop_out_of_range_through_another_instance",
         concat!(
@@ -1607,6 +1674,158 @@ fn upward_lookup_from_a_live_generate_block_matches_icarus() {
         } else {
             let error = verilator(&source).expect_err("Verilator rejects the upward reference");
             assert!(error.contains("scope/variable: 'l'"), "{version}: {error}");
+        }
+    }
+}
+
+/// "Within the generate block of a loop generate construct, there is an
+/// implicit localparam declaration" of the name of the loop index variable,
+/// and "It can be referenced with a hierarchical name" (§27.4). Icarus
+/// Verilog 13.0 reads it so, for a genvar declared in the loop header and
+/// for one declared before the loop: from the module, from a block of a
+/// nested loop, upward from a child instance and in two loops over one
+/// genvar. Verilator 5.054 refuses each name, so none of these programs can
+/// be in `ACCEPTED`; the resolver follows the standard.
+#[test]
+fn a_loop_index_read_through_a_hierarchical_name_matches_icarus_and_the_standard() {
+    let programs = [
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+                "  initial $display(g[1].i);\n",
+                "endmodule\n",
+            ),
+            "Can't find definition of 'i' in dotted variable/method",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+                "  initial $display(g[1].i);\n",
+                "endmodule\n",
+            ),
+            "Genvar 'i' used outside generate for loop",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i, j;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    for (j = 0; j < 2; j = j + 1) begin : h reg q; end\n",
+                "  end\n",
+                "  initial $display(g[1].h[0].j, g[1].i);\n",
+                "endmodule\n",
+            ),
+            "Can't find definition of 'j' in dotted variable/method",
+        ),
+        (
+            concat!(
+                "module child; integer y; initial y = g[1].i; endmodule\n",
+                "module top;\n",
+                "  genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g child c(); reg q; end\n",
+                "endmodule\n",
+            ),
+            "Can't find definition of 'i' in dotted variable/method",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+                "  for (i = 2; i < 4; i = i + 1) begin : k reg q; end\n",
+                "  initial $display(g[0].i, k[3].i);\n",
+                "endmodule\n",
+            ),
+            "Can't find definition of 'i' in dotted variable/method",
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "loop-index");
+    for (index, (program, verilator_says)) in programs.iter().enumerate() {
+        let ours = ours(program).unwrap();
+        assert!(ours.is_empty(), "case {index}: {ours:?}");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in references() {
+            if name == "iverilog" {
+                iverilog(&source, work.path(), index).unwrap_or_else(|error| {
+                    panic!(
+                        "Icarus Verilog {version} refuses the loop index read through its block: {error}"
+                    )
+                });
+            } else {
+                let error = verilator(&source)
+                    .expect_err("Verilator refuses the loop index read through its block");
+                assert!(error.contains(verilator_says), "{version}: {error}");
+            }
+        }
+    }
+}
+
+/// A block of a loop generate construct that declares its loop index by
+/// name declares the name twice, the block holding "an implicit localparam
+/// declaration" of it (§27.4). The resolver reports the declaration of the
+/// block, for a genvar declared in the loop header and for one declared
+/// before the loop. Icarus Verilog 13.0 accepts both programs. Verilator
+/// 5.054 refuses each for a reason of its own, neither being the standard's:
+/// the duplicate, after which it ends in an internal fault, in the header
+/// form, and `Non-genvar used in generate for` in the other, where it reads
+/// the `reg` of the block as the loop index.
+#[test]
+fn a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_disagree() {
+    let programs = [
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+                "    reg i;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            &[
+                "Duplicate declaration of signal: 'i'",
+                "Verilator internal fault",
+            ][..],
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    reg i;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            &["Non-genvar used in generate for: 'i'"][..],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "loop-index-declared-twice");
+    for (index, (program, verilator_says)) in programs.iter().enumerate() {
+        let ours = ours(program).unwrap();
+        assert_eq!(ours.len(), 1, "case {index}: {ours:?}");
+        assert!(
+            ours[0].contains("`i` is already declared in this scope as a genvar"),
+            "case {index}: {ours:?}"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in references() {
+            if name == "iverilog" {
+                iverilog(&source, work.path(), index).unwrap_or_else(|error| {
+                    panic!("Icarus Verilog {version} refuses the block declaring its loop index: {error}")
+                });
+            } else {
+                let error = verilator(&source)
+                    .expect_err("Verilator refuses the block declaring its loop index");
+                for fragment in *verilator_says {
+                    assert!(
+                        error.contains(fragment),
+                        "{version}: {fragment:?} is not in {error}"
+                    );
+                }
+            }
         }
     }
 }
