@@ -9,7 +9,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range, StructType};
 use crate::typing::evaluator::{
-    checked_total, checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF,
+    checked_total, checked_width, Context, Evaluated, Evaluator, PatternOrigin, Unwrapped, SELF,
 };
 use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index};
 use crate::typing::literal::MAX_WIDTH;
@@ -1389,7 +1389,7 @@ impl Evaluator<'_> {
         mut resolve: impl FnMut(&mut Self, &SyntaxNode, &[bool]) -> Result<ResolvedKey<'t>, Evaluated>,
     ) -> Result<Keyed<'i>, Evaluated> {
         let node = pattern.syntax();
-        let declared_bits = target.value_bits();
+        let declared_bits = self.pattern_origin.declared_bits(target);
         let bits = declared_bits.unwrap_or(0);
         if let Err(message) = checked_total(bits, "the constant") {
             return Err(self.error(node.text_range(), message));
@@ -1522,7 +1522,7 @@ impl Evaluator<'_> {
                 "an element of an assignment pattern has no value",
             ));
         };
-        if !has_subparts || is_pattern(&value) {
+        if !has_subparts || entry_kind(&value) == Some(SyntaxKind::ASSIGN_PATTERN) {
             return Ok(Fallback::Whole(item));
         }
         let ty = self.pattern_expr(&value, SELF, false).ty;
@@ -1816,7 +1816,7 @@ impl Evaluator<'_> {
             Ok(placed) => placed,
             Err(reported) => return reported,
         };
-        let declared_bits = target.value_bits();
+        let declared_bits = self.pattern_origin.declared_bits(target);
         // A variable-size aggregate has no declared width: what it stores is
         // counted instead.
         let mut bits = declared_bits.unwrap_or(0);
@@ -2018,7 +2018,9 @@ impl Evaluator<'_> {
     /// §10.9.2).
     fn value_for(&mut self, value: &ast::Expr, ty: &DataType, want: bool) -> Evaluated {
         if let Some(inner) = value.node() {
-            if let Some(evaluated) = self.assignment_pattern(inner, Some(ty), want) {
+            if let Some(evaluated) =
+                self.assignment_pattern_in(inner, Some(ty), want, self.pattern_origin)
+            {
                 return evaluated;
             }
         }
@@ -2032,7 +2034,21 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
-        if evaluated.incompatible_assignment(ty, want) {
+        // As for a scalar parameter, a named string supplies its bytes, but
+        // a string concatenation or replication must itself fit a packed
+        // target (IEEE 1800-2017 §6.16, §11.4.12).
+        let parameter = matches!(self.pattern_origin, PatternOrigin::Parameter);
+        let numeric_from_string = parameter
+            && evaluated.ty == DataType::String
+            && match ty {
+                DataType::Vector(_) => !matches!(
+                    entry_kind(value),
+                    Some(SyntaxKind::CONCAT | SyntaxKind::REPLICATION)
+                ),
+                DataType::Real(_) => true,
+                _ => false,
+            };
+        if !numeric_from_string && evaluated.incompatible_assignment(ty, want) {
             return self.mismatch(range, text, &evaluated.ty, ty);
         }
         if !want {
@@ -2041,7 +2057,19 @@ impl Evaluator<'_> {
         let Some(value) = evaluated.value else {
             return Self::poison();
         };
-        let converted = value.convert_to(ty);
+        // Check before string conversion drops unknown bits, as for a scalar
+        // string parameter. Report the expression even for a keyed entry.
+        if parameter
+            && *ty == DataType::String
+            && value.bits().is_some_and(|bits| !bits.is_two_state())
+        {
+            return self.error(range, "a string parameter given a value with x or z bits");
+        }
+        let converted = if numeric_from_string && ty.is_real() {
+            value.cast_to_real(ty)
+        } else {
+            value.convert_to(ty)
+        };
         if !converted.fits(ty) {
             return self.mismatch(range, text, &evaluated.ty, ty);
         }
@@ -2256,22 +2284,17 @@ fn repetition(item: &ast::PatternItem) -> Option<ast::Replication> {
     .then(|| ast::Replication::from_syntax(inner.clone()))
 }
 
-/// Whether the value of an entry of an assignment pattern is a pattern of
-/// its own, through grouping parentheses (IEEE 1800-2017 §10.9.2).
-fn is_pattern(value: &ast::Expr) -> bool {
-    let Some(mut node) = value.node().cloned() else {
-        return false;
-    };
+/// The outer expression of a pattern entry, through grouping parentheses.
+fn entry_kind(value: &ast::Expr) -> Option<SyntaxKind> {
+    let mut node = value.node()?.clone();
     while node.kind() == SyntaxKind::PAREN_EXPR {
-        let Some(inner) = ast::ParenExpr::cast(node.clone()).and_then(|paren| paren.inner()) else {
-            return false;
-        };
+        let inner = ast::ParenExpr::from_syntax(node).inner()?;
         let Unwrapped::Node(inner) = Evaluator::unwrap(&inner) else {
-            return false;
+            return None;
         };
         node = inner;
     }
-    node.kind() == SyntaxKind::ASSIGN_PATTERN
+    Some(node.kind())
 }
 
 /// A bare identifier can name a struct member, a typedef, or an array index.
