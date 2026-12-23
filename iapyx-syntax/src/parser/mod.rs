@@ -2257,7 +2257,10 @@ impl<'s> Parser<'s> {
 
     /// The declarations at the start of a task or function body: `input`
     /// and `output` ports, then block items (§10.1.1); in IEEE 1800 the
-    /// block item declarations of any block (§A.6.4).
+    /// block item declarations of any block (§A.6.4). An attribute
+    /// instance belongs to the declaration it precedes (A.2.6, A.2.7,
+    /// A.2.8), which keeps it; one before the first statement stays with
+    /// the statement (A.6.4).
     fn tf_items(&mut self) {
         if self.is_sv() {
             self.sv_tf_items();
@@ -2266,9 +2269,10 @@ impl<'s> Parser<'s> {
         loop {
             let before = self.raw();
             self.reset_suppress();
-            match self.kind() {
+            match self.kind_after_attributes() {
                 KW_input | KW_output | KW_inout => {
                     let item = self.start(BLOCK_ITEM);
+                    self.attributes();
                     self.tf_port(false);
                     // Each name after the first continues the direction and
                     // the type of the port before it (`list_of_port_identifiers`).
@@ -2280,6 +2284,7 @@ impl<'s> Parser<'s> {
                 }
                 KW_reg | KW_integer | KW_real | KW_time | KW_realtime | KW_event => {
                     let item = self.start(BLOCK_ITEM);
+                    self.attributes();
                     if self.at(KW_event) {
                         self.simple_decl(EVENT_DECL);
                     } else {
@@ -3483,25 +3488,29 @@ impl<'s> Parser<'s> {
     }
 
     /// The declarations at the start of a block (§9.8.1), in IEEE 1800
-    /// every block item declaration (§A.6.4).
+    /// every block item declaration (§A.6.4). An attribute instance
+    /// belongs to the declaration it precedes (A.2.8), which keeps it; one
+    /// before the first statement stays with the statement (A.6.4).
     fn block_items(&mut self) {
         if self.is_sv() {
             self.sv_block_items();
             return;
         }
-        while self.at_any(&[
-            KW_reg,
-            KW_integer,
-            KW_real,
-            KW_time,
-            KW_realtime,
-            KW_event,
-            KW_parameter,
-            KW_localparam,
-        ]) {
+        while matches!(
+            self.kind_after_attributes(),
+            KW_reg
+                | KW_integer
+                | KW_real
+                | KW_time
+                | KW_realtime
+                | KW_event
+                | KW_parameter
+                | KW_localparam
+        ) {
             let before = self.raw();
             self.reset_suppress();
             let item = self.start(BLOCK_ITEM);
+            self.attributes();
             if self.at(KW_event) {
                 self.simple_decl(EVENT_DECL);
             } else if self.at_any(&[KW_parameter, KW_localparam]) {

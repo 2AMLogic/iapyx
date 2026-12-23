@@ -1144,7 +1144,8 @@ impl Elaborator<'_> {
                 Some(formal) => !self.complete_ahead(ctx, node, formal, formals, completing),
                 None => node
                     .child_nodes(BLOCK_ITEM)
-                    .flat_map(|item| item.descendants())
+                    .flat_map(|item| item.child_after_attributes())
+                    .flat_map(|decl| decl.descendants())
                     .filter(|declared| declared.kind() == NAME)
                     .any(|declared| is_named(&declared, identifier_key(name))),
             });
@@ -1210,7 +1211,7 @@ impl Elaborator<'_> {
         let mut startup = Vec::new();
         let mut declared_variables = HashSet::new();
         for item in node.child_nodes(BLOCK_ITEM) {
-            let Some(decl) = item.children().next() else {
+            let Some(decl) = item.child_after_attributes() else {
                 continue;
             };
             let loc = self.loc(&item);

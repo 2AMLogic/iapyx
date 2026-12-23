@@ -3176,6 +3176,104 @@ fn an_attribute_instance_before_an_operand_is_reported_and_the_operand_kept() {
     }
 }
 
+/// An attribute instance before a declaration at the start of a task, a
+/// function or a named block belongs to that declaration: the body port
+/// takes one (IEEE 1364-2005 A.2.6 `tf_input_declaration`, A.2.7
+/// `tf_output_declaration` and `tf_inout_declaration`), and so does each
+/// `block_item_declaration` (A.2.8). Icarus Verilog 13.0 (`-g2005`,
+/// `-g2012`) reports a syntax error at each instance below and Verilator
+/// 5.054 reads each, so the grammar decides. The instance is kept inside
+/// the `BLOCK_ITEM` of its declaration, and one before the first statement
+/// of a body stays with the statement (A.6.4).
+#[test]
+fn an_attribute_instance_before_a_declaration_of_a_body_belongs_to_the_declaration() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  function [15:0] f;\n",
+        "    (* keep *) input [7:0] a;\n",
+        "    (* keep *) (* full_case *) reg [7:0] x;\n",
+        "    (* note *) x = a;\n",
+        "    f = x;\n",
+        "  endfunction\n",
+        "  task t;\n",
+        "    (* keep *) input [7:0] a;\n",
+        "    (* keep *) output [7:0] y;\n",
+        "    (* keep *) integer i;\n",
+        "    begin : b\n",
+        "      (* keep *) reg [7:0] x;\n",
+        "      (* keep *) event e;\n",
+        "      (* keep *) parameter P = 1;\n",
+        "      (* keep *) localparam L = 2;\n",
+        "      (* note *) x = a;\n",
+        "    end\n",
+        "    y = x;\n",
+        "  endtask\n",
+        "endmodule\n",
+    ));
+    // For each item at the start of a body, the nodes it is made of: the
+    // attribute instances, then its declaration.
+    let opening = |items: Vec<SyntaxNode>| -> Vec<Vec<String>> {
+        items
+            .iter()
+            .map(|item| {
+                item.children()
+                    .map(|child| child.text().to_owned())
+                    .collect()
+            })
+            .collect()
+    };
+    let function =
+        ast::FunctionDecl::cast(parsed.syntax().descendant(FUNCTION_DECL).unwrap()).unwrap();
+    assert_eq!(
+        opening(function.items().collect()),
+        [
+            vec!["(* keep *)", "input [7:0] a"],
+            vec!["(* keep *)", "(* full_case *)", "reg [7:0] x;"],
+        ]
+    );
+    let statements: Vec<Stmt> = function.statements().collect();
+    let texts: Vec<&str> = statements.iter().map(|stmt| stmt.text()).collect();
+    assert_eq!(texts, ["(* note *) x = a;", "f = x;"]);
+    assert_eq!(
+        statements[0].syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* note *)"
+    );
+    assert!(statements[1].syntax().child_node(ATTRIBUTE).is_none());
+
+    let task = ast::TaskDecl::cast(parsed.syntax().descendant(TASK_DECL).unwrap()).unwrap();
+    assert_eq!(
+        opening(task.items().collect()),
+        [
+            vec!["(* keep *)", "input [7:0] a"],
+            vec!["(* keep *)", "output [7:0] y"],
+            vec!["(* keep *)", "integer i;"],
+        ]
+    );
+    let statements: Vec<Stmt> = task.statements().collect();
+    assert_eq!(statements.len(), 2);
+    assert_eq!(statements[1].text(), "y = x;");
+    let StmtKind::Seq(block) = statements[0].kind() else {
+        panic!("the body is a named block, {}", statements[0].text())
+    };
+    assert_eq!(block.name(), Some("b"));
+    assert_eq!(
+        opening(block.items().collect()),
+        [
+            vec!["(* keep *)", "reg [7:0] x;"],
+            vec!["(* keep *)", "event e;"],
+            vec!["(* keep *)", "parameter P = 1;"],
+            vec!["(* keep *)", "localparam L = 2;"],
+        ]
+    );
+    let statements: Vec<Stmt> = block.statements().collect();
+    assert_eq!(statements.len(), 1);
+    assert_eq!(statements[0].text(), "(* note *) x = a;");
+    assert_eq!(
+        statements[0].syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* note *)"
+    );
+}
+
 #[test]
 fn a_backslash_ending_a_string_at_the_end_of_the_file_round_trips() {
     for source in [
