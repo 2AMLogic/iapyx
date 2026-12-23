@@ -31075,7 +31075,7 @@ fn a_port_declared_in_the_body_beside_a_port_list_is_reported_at_the_declaration
     // The items of the module, the languages they are read as, and the
     // line, the column and the message of each report.
     type Case<'a> = (String, &'a [Language], &'a [(u32, u32, &'a str)]);
-    let cases: [Case<'_>; 12] = [
+    let cases: [Case<'_>; 15] = [
         // The body port stands first, and a call gives the listed port.
         (
             format!("{F}  initial r = f(3);\n"),
@@ -31117,6 +31117,59 @@ fn a_port_declared_in_the_body_beside_a_port_list_is_reported_at_the_declaration
             .to_owned(),
             &[Language::SystemVerilog],
             &[(4, 5, TASK)],
+        ),
+        // A call that gives the port beside an empty list a value gives an
+        // argument the header does not list, as `f(3, 4)` does below.
+        (
+            concat!(
+                "  task t();\n",
+                "    input [7:0] b;\n",
+                "    r = 1;\n",
+                "  endtask\n",
+                "  initial t(1);\n",
+            )
+            .to_owned(),
+            &[Language::SystemVerilog],
+            &[
+                (4, 5, TASK),
+                (
+                    7,
+                    11,
+                    "the task `t` takes no arguments, and the call gives 1",
+                ),
+            ],
+        ),
+        (
+            concat!(
+                "  function [7:0] f();\n",
+                "    input [7:0] b;\n",
+                "    f = 1;\n",
+                "  endfunction\n",
+                "  initial r = f(1);\n",
+            )
+            .to_owned(),
+            &[Language::SystemVerilog],
+            &[
+                (4, 5, FUNCTION),
+                (
+                    7,
+                    15,
+                    "the function `f` takes no arguments, and the call gives 1",
+                ),
+            ],
+        ),
+        (
+            concat!(
+                "  function [7:0] f();\n",
+                "    input [7:0] b;\n",
+                "    f = 1;\n",
+                "  endfunction\n",
+                "  localparam P = f();\n",
+                "  localparam Q = f(1);\n",
+            )
+            .to_owned(),
+            &[Language::SystemVerilog],
+            &[(8, 18, "`f` takes at most 0 arguments"), (4, 5, FUNCTION)],
         ),
         // One declaration of two ports, and a second declaration.
         (

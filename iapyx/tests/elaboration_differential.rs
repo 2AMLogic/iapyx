@@ -15225,7 +15225,7 @@ fn a_port_declared_in_the_body_beside_a_port_list_is_refused_as_icarus_refuses_i
     // the program is read as, and the error Verilator gives, `None` where
     // it reads the program.
     type Case<'a> = (&'a str, u32, &'a [Language], Option<&'a str>);
-    let cases: [Case<'_>; 10] = [
+    let cases: [Case<'_>; 12] = [
         (
             "  function [7:0] f(input [3:0] a);\n    input [7:0] b;\n    f = a;\n  endfunction\n  \
              initial r = f(3);\n",
@@ -15261,6 +15261,20 @@ fn a_port_declared_in_the_body_beside_a_port_list_is_refused_as_icarus_refuses_i
             4,
             sv,
             MISSING,
+        ),
+        // The call gives the port beside an empty list a value.
+        (
+            "  task t();\n    input [7:0] b;\n    r = b;\n  endtask\n  initial t(1);\n",
+            4,
+            sv,
+            None,
+        ),
+        (
+            "  function [7:0] f();\n    input [7:0] b;\n    f = b;\n  endfunction\n  \
+             localparam P = f(1);\n",
+            4,
+            sv,
+            None,
         ),
         // The call gives the body port a value.
         (

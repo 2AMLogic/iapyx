@@ -8,4 +8,6 @@
   alone (IEEE 1800-2017 A.2.6, A.2.7). Icarus Verilog 13.0 reports the
   syntax error and Verilator 5.054 adds the port to the list; the
   standard decides. The arguments are now the ones the header lists in a
-  process and in a constant expression alike.
+  process and in a constant expression alike, so a call that gives the
+  body port a value, `f(3, 4)` here or `f(1)` after an empty list, is
+  refused for its argument count as well.
