@@ -411,6 +411,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - a name that resolves in one instance and not in another is reported in each instance that does not find it, and one no instance finds is reported once.
 - When those instances give different types to the same declaration, each reader selects the member in its enclosing instance’s type, including a type forwarded through another instantiation (§6.20.3).
 - Lookup uses the active generate branches and nonempty loops in each instantiation, and skips references whose enclosing scope has no sites.
+- A reference whose first name is an instance found where the name is written is skipped the same way: in a block that is not elaborated, or in an element instantiated only in such blocks, it is in no instance and nothing of its path is checked, a member that does not exist included; in a block that is elaborated it is read in that instance (§27.5).
 - An instance array and a declaration repeated by a generate loop each have one static site.
 - A class declared in a generate block that is not elaborated is read in no instance, as a name outside a class is: only the selected block of a conditional generate construct is instantiated (§27.5). Verilator 5.054 reads the name, a disagreement recorded with the upward reference probes below.
 - See the upward reference probes below.
@@ -421,6 +422,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `search_upward`
 - `follow_each`
 - `choose`
+- `head`
 - `reference_sites`
 
 **Tests**
@@ -450,6 +452,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_upward_value_uses_the_type_forwarded_to_the_declaring_instance`
 - `tests/name_resolution.rs::each_instance_goes_on_through_its_own_enclosing_instances`
 - `tests/name_resolution.rs::the_upward_search_goes_on_from_a_generate_block_and_to_a_top_level_instance`
+- `tests/name_resolution.rs::a_name_through_a_local_instance_in_an_inactive_block_is_read_in_no_instance`
+- `tests/name_resolution.rs::the_same_name_is_read_in_each_instance_whose_block_is_elaborated`
+- `tests/name_resolution.rs::an_element_instantiated_only_in_an_inactive_block_reads_its_names_in_no_instance`
+- `tests/name_resolution.rs::a_member_through_an_instance_in_an_inactive_block_is_not_checked`
+- `tests/name_resolution.rs::a_select_of_a_name_through_an_instance_in_an_inactive_block_is_read_where_it_is_written`
 
 ### §23.6
 
@@ -510,6 +517,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Conditional alternatives may share a label, including directly nested conditional branches.
 - Each branch has a distinct scope, including a single unlabelled item in an `if` or `case`.
 - A string-literal condition is true unless every byte is zero, so it selects an arm as a vector condition does (§5.9, §11.4.7, §27.5).
+- A block that is not elaborated is in no instance, so a hierarchical name written in it is read in none and nothing of its path is checked; the same holds in an element instantiated only in such blocks (§23.8, §27.5).
 
 **What is not resolved**
 
@@ -546,6 +554,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_string_literal_generate_condition_selects_the_arm_its_vector_value_decides`
 - `tests/name_resolution.rs::a_single_item_generate_loop_has_its_own_genvar_and_body_scope`
 - `tests/name_resolution.rs::hierarchical_descent_requires_one_single_index_per_dimension`
+- `tests/name_resolution.rs::a_name_through_a_local_instance_in_an_inactive_block_is_read_in_no_instance`
+- `tests/name_resolution.rs::an_element_instantiated_only_in_an_inactive_block_reads_its_names_in_no_instance`
+- `tests/name_resolution.rs::a_member_through_an_instance_in_an_inactive_block_is_not_checked`
 
 ### §23.3.2, §23.10
 
@@ -2377,6 +2388,50 @@ accept and those both refuse.
 | A class declared in a generate block that is not elaborated reads `nosuch.y` | Accept. Only the selected block is instantiated (§27.5), so no instance reads the name. | No verdict: an assertion failure | Reject, cannot find `nosuch`; the resolver follows the standard |
 | `ib.x` in a class of `mid(interface ib)`, `top` passing `bus b()` | Accept. The port has the interface of its connection in each instance of the element that declares the class (§25.3.3). | No verdict: a syntax error at the port | Accept |
 | The same, and `mid m2(n)` passing an interface without `x` | Reject at `x`, in `top.m2` alone. | No verdict: a syntax error at the port | Reject, `In instance 'top.m2'` |
+
+## Names read through an instance in a block that is not elaborated, against the pinned simulators
+
+A conditional generate construct selects at most one generate block of a
+set of alternatives by a constant expression and instantiates it (IEEE
+1800-2017 §27.5), and a loop generate construct instantiates a block for
+each iteration (§27.4). A hierarchical name is read in an instance (§23.8),
+and a block that is not instantiated is in none: the resolver reads nothing
+of the path written there. The row "A child occurs only in an inactive
+branch" above records it for a first name an upward search finds, and the
+same holds for an instance the lexical scopes find. The path is not read
+at all, so a member that does not exist is not reported either; checking it
+against the declaration of the instantiated module would make a lexical
+first name stricter than an upward one.
+
+Each probe below has the one top `top`; `leaf` declares `int y`, and `foo`
+is an instance of it. Icarus Verilog 13.0 ran with `-g2012 -s top`. Verilator
+ran with `--lint-only --timing -Wno-fatal --top-module top` as Verilator
+5.054 for the first four programs when the gap was filed, and as the
+unpinned local 5.050 in place of the pinned release for every program on
+2026-12-23. `iapyx/tests/name_resolution_differential.rs` has the first
+seven programs in `ACCEPTED`, the rule tests of
+`iapyx/tests/name_resolution.rs` hold the eighth, and
+`a_member_through_an_instance_in_an_inactive_block_follows_icarus` holds each
+reference to its own verdict on the four programs of the last three rows.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator |
+|---|---|---|---|
+| `foo` in `top`, the read `foo.y` in `if (0) begin : g` | Accept. The read is in no instance; nothing of its path is checked (§23.8, §27.5). | Accept | Accept |
+| `foo` and the read both in the block | Accept, by the same rule. | Accept | Accept |
+| `for (genvar i = 0; i < 0; i++) begin : g`: a loop of no iteration | Accept, by the same rule (§27.4, §27.5). | Accept | Accept |
+| `if (P) begin : g` in `mid #(int P = 0)`, instantiated with its default | Accept, by the same rule. | Accept | Accept |
+| `child`, which reads `foo.y`, instantiated only in a block that is not elaborated | Accept. The element is in no instance. | Accept | Accept |
+| An array of instances, `foo[0].y` | Accept, by the same rule. | Accept | Accept |
+| An instance of an interface, `b.y` | Accept, by the same rule. | Accept | Accept |
+| `mid #(1)` and `mid #(0)` both instantiated | The read is in `top.a` alone, the one instance whose block is elaborated. | Accept | Accept |
+| `foo.nosuch` in the block, `foo` in the block or in `top` | Accept. Nothing of the path is checked, as for an upward first name (§23.8, §27.5). | Accept | Reject, `Can't find definition of 'nosuch' in dotted variable/method` |
+| `foo.nosuch` in `mid`, which `top` instantiates in the block | Accept, by the same rule: an upward first name in no instance. | Accept | Reject, `Can't find definition of 'nosuch' in dotted variable/method` |
+| `foo.nosuch` in an `if (1)` block | Reject. The read is in `top.g`, which has no such member. | Reject, ``Unable to bind wire/reg/memory `foo.nosuch' in `top.g'`` | Reject, `Can't find definition of 'nosuch' in dotted variable/method` |
+
+The member of a named block is read where the block is declared, in an
+elaborated block or not: `h.nosuch` in a block that is not elaborated is
+reported as it is in one that is, and `iapyx/tests/name_resolution.rs::a_member_through_an_instance_in_an_inactive_block_is_not_checked`
+holds both.
 
 ## Generate condition probes against the pinned simulators
 

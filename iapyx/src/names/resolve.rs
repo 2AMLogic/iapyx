@@ -14580,6 +14580,14 @@ impl Builder {
                 Head::Each(self.generic_port(scope, file, text, first, symbol, site))
             }
             Ok(symbol) => match &self.symbols[symbol].kind {
+                // An instance is read in an instance of the element that
+                // declares it. A reference in a block that is not
+                // elaborated, or in an element instantiated only in such
+                // blocks, is in no instance (§27.5): nothing of its path
+                // is read, as for an upward reference there.
+                SymbolKind::Instance { .. } if self.reference_sites(scope, &site).is_empty() => {
+                    Head::Each(Vec::new())
+                }
                 SymbolKind::Instance { .. }
                 | SymbolKind::Scope
                 | SymbolKind::InterfacePort { .. } => {
