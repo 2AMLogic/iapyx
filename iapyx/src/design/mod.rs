@@ -918,6 +918,16 @@ impl Design {
         &self.exprs[id.index()]
     }
 
+    /// Visit an expression and then each operand's subtree in written order.
+    pub(crate) fn walk_expr(&self, root: ExprId) -> impl Iterator<Item = &Expr> {
+        let mut pending = vec![root];
+        std::iter::from_fn(move || {
+            let expr = self.expr(pending.pop()?);
+            pending.extend(expr.operands().into_iter().rev());
+            Some(expr)
+        })
+    }
+
     pub fn stmts(&self) -> &[Stmt] {
         &self.stmts
     }
@@ -1445,13 +1455,25 @@ impl Design {
                 }
                 out.push_str(&text);
             }
-            ExprKind::Binary { op, lhs, rhs } => {
+            ExprKind::Binary { .. } => {
                 let level = self.precedence(id);
-                self.write_expr(out, *lhs, level);
-                out.push(' ');
-                out.push_str(op.symbol());
-                out.push(' ');
-                self.write_expr(out, *rhs, level + 1);
+                let mut left = id;
+                let mut rest = Vec::new();
+                // A left operand at the same precedence needs no parentheses.
+                while let ExprKind::Binary { op, lhs, rhs } = self.expr(left).kind {
+                    rest.push((op, rhs));
+                    left = lhs;
+                    if self.precedence(left) != level {
+                        break;
+                    }
+                }
+                self.write_expr(out, left, level);
+                for (op, rhs) in rest.into_iter().rev() {
+                    out.push(' ');
+                    out.push_str(op.symbol());
+                    out.push(' ');
+                    self.write_expr(out, rhs, level + 1);
+                }
             }
             ExprKind::Conditional {
                 cond,

@@ -981,12 +981,12 @@ impl Builder {
         id
     }
 
-    /// The first pass: every description of every file, by name.
+    /// The first pass: every compilation-unit definition, by name.
     fn collect_elements(&mut self) {
         for file in 0..self.files.len() {
             let root = self.files[file].parse.syntax();
             let source = ast::SourceFile::cast(root).expect("the root is a source file");
-            for description in source.descriptions() {
+            for description in source.definitions() {
                 let kind = match &description {
                     Description::Module(module) => {
                         if module.keyword() == Some("macromodule") {
@@ -1712,6 +1712,7 @@ impl Builder {
             | Item::DefaultDisable(_)
             | Item::Assertion(_)
             | Item::Dpi(_)
+            | Item::ExternHeader(_)
             | Item::Error(_) => {}
         }
     }

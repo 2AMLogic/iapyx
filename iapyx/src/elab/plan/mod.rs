@@ -344,7 +344,7 @@ impl Plan {
             .flat_map(|(file, source)| {
                 let root = source.parse.syntax();
                 ast::SourceFile::from_syntax(root)
-                    .descriptions()
+                    .definitions()
                     .filter_map(|description| {
                         let (kind, node) = match &description {
                             ast::Description::Module(module) => {
