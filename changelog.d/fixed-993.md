@@ -7,7 +7,7 @@
   the two `let` forms. A formal that writes a type keeps its members, and
   `T a, b` gives `b` the type `T` in a property and in a sequence. The port
   list of a `let` is read by its own rule (§A.2.11): `let f(untyped a)`
-  parses, where it was a syntax error, and a direction before the name of a
-  formal is reported once. The member is not checked against the actual of
+  parses, where it was a syntax error, and a direction, `const ref` included,
+  or a `var` before the name of a formal is reported once. The member is not checked against the actual of
   a use, which `docs/name-resolution-coverage.md` lists under what is not
   resolved.
