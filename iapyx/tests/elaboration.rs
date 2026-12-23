@@ -211,6 +211,86 @@ fn expression(found: &Elaborated, id: ExprId, out: &mut Vec<iapyx::design::Objec
 // ---- what a design holds --------------------------------------------------
 
 #[test]
+fn extern_headers_leave_the_definition_and_its_body_to_elaboration() {
+    for (keyword, end) in [
+        ("module", "endmodule"),
+        ("macromodule", "endmodule"),
+        ("interface", "endinterface"),
+        ("program", "endprogram"),
+    ] {
+        let header = format!("extern {keyword} unit();");
+        let input = format!(
+            "{header}\n{keyword} unit(); int member; {end}\nmodule top; unit u(); endmodule"
+        );
+        let result = systemverilog(&input);
+        let at_header: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.loc.is_some_and(|loc| loc.start == 0))
+            .collect();
+        assert_eq!(at_header.len(), 1, "{}", result.render());
+        assert_eq!(at_header[0].code, Code::Unsupported);
+        assert!(at_header[0].message.contains(&format!("extern {keyword}")));
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|d| d.code == Code::Unsupported),
+            "{}",
+            result.render()
+        );
+        object(&result, "top.u.member");
+    }
+}
+
+#[test]
+fn extern_headers_are_reported_once_even_in_unused_or_repeated_bodies() {
+    let input = concat!(
+        "extern module missing();\n",
+        "module leaf;\n",
+        "  extern module a;\n",
+        "  extern macromodule b;\n",
+        "  extern interface c;\n",
+        "  extern program d;\n",
+        "endmodule\n",
+        "interface unused;\n",
+        "  extern interface e;\n",
+        "  extern program f;\n",
+        "endinterface\n",
+        "module top; missing absent(); leaf first(), second(); endmodule\n",
+    );
+    let file = SourceFile::with_source(
+        Language::SystemVerilog.parse(input),
+        SourceUnit::file("top.sv", Arc::from(input)),
+    );
+    let result = elaborate(vec![file], Some("top"));
+    let mut headers: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == Code::Unsupported && d.message.contains("extern"))
+        .map(|d| {
+            let loc = d.loc.unwrap();
+            &input[loc.start as usize..loc.end as usize]
+        })
+        .collect();
+    headers.sort_unstable();
+    let mut expected: Vec<_> = input
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("extern"))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(headers, expected, "{}", result.render());
+    assert!(!result.design.defs().iter().any(|def| def.name == "missing"));
+    assert!(result.design.find("top.absent").is_none());
+    assert!(
+        result.render().contains("defines no module `missing`"),
+        "{}",
+        result.render()
+    );
+}
+
+#[test]
 fn a_design_holds_its_instances_their_objects_and_their_processes() {
     let found = plain(concat!(
         "module top(input wire clk, input wire [3:0] d, output reg [3:0] q, output wire y);\n",

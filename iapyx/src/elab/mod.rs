@@ -354,7 +354,7 @@ impl Elaborator<'_> {
                 self.report(diagnostic);
             }
             self.collect_directives(&root);
-            self.check_specparam_placement(&root);
+            self.check_design_declarations(&root);
             self.collect_definitions(&root);
             self.units.push(std::mem::take(&mut self.unit_directives));
         }
@@ -568,6 +568,7 @@ impl Elaborator<'_> {
     fn collect_definitions(&mut self, root: &SyntaxNode) {
         for node in root.children() {
             match node.kind() {
+                _ if ast::extern_header_keyword(&node).is_some() => continue,
                 MODULE_DECL => self.add_module(node),
                 UDP_DECL => self.add_primitive(node),
                 CONFIG_DECL => {
@@ -655,16 +656,24 @@ impl Elaborator<'_> {
         );
     }
 
-    /// Check each written body, including nested declarations and bodies
-    /// whose name was already registered by an extern declaration.
-    fn check_specparam_placement(&mut self, root: &SyntaxNode) {
+    /// Report external headers and check specparam placement in each
+    /// written body, including nested and uninstantiated declarations.
+    fn check_design_declarations(&mut self, root: &SyntaxNode) {
         for node in root.descendants() {
-            let outside = match node.kind() {
-                MODULE_DECL => None,
-                INTERFACE_DECL => Some("an interface"),
-                PROGRAM_DECL => Some("a program"),
+            let (section, outside) = match node.kind() {
+                MODULE_DECL => (Section::Hierarchy, None),
+                INTERFACE_DECL => (Section::Interfaces, Some("an interface")),
+                PROGRAM_DECL => (Section::Programs, Some("a program")),
                 _ => continue,
             };
+            if let Some(keyword) = ast::extern_header_keyword(&node) {
+                self.unsupported(
+                    section,
+                    self.loc(&node),
+                    &format!("an `extern {keyword}` header"),
+                );
+                continue;
+            }
             let definition = ModuleDecl::from_syntax(node);
             self.specparams_in_generate_blocks(&definition);
             if let Some(outside) = outside {
@@ -1960,7 +1969,7 @@ impl Elaborator<'_> {
             Item::Macro(_) => {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
             }
-            Item::Error(_) => {}
+            Item::ExternHeader(_) | Item::Error(_) => {}
             _ => self.unread_item(item, loc),
         }
     }
