@@ -111,9 +111,8 @@ impl Value {
     /// with an `x` or a `z` reading 0 (IEEE 1364-2005 §4.8.2), as Icarus
     /// Verilog 13.0 and Verilator 5.054 read `8'hx1 + 0.5` as 1.5; a real as
     /// it is; and a string by its bytes, the unsigned constant it stands for
-    /// (IEEE 1364-2005 §2.6.1). A `real` or a `realtime` parameter and a real
-    /// generate-case comparison use this conversion. `None` for a value that
-    /// is no number.
+    /// (IEEE 1364-2005 §2.6.1). A `real` or a `realtime` parameter uses this
+    /// conversion. `None` for a value that is no number.
     pub(super) fn real(&self) -> Option<f64> {
         use crate::typing::Value as Typed;
         match self {

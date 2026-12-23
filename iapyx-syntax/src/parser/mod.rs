@@ -174,6 +174,19 @@ enum PathStart {
     SystemExpr,
 }
 
+/// What a delay without parentheses stands before. An operator after it
+/// opens the value of an assignment, `q <= #D -x;`, and nothing else a
+/// delay stands before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DelayBefore {
+    /// The value of a procedural assignment.
+    Value,
+    /// A statement, the target of a `->>`, the names of a net declaration,
+    /// a continuous assignment, the instances of a gate or the signals of a
+    /// clocking item.
+    Other,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StatementForm {
     Statement,
@@ -1844,9 +1857,9 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `#5`, `#name`, `#(1)`, `#(1,2)`, `#(1,2,3)`, `#(1:2:3)`: a delay
-    /// (§A.2.1.1... §7.12), after a net, a gate, an instance or an
-    /// assignment.
+    /// `#5`, `#name`, `#(1)`, `#(1,2)`, `#(1,2,3)`, `#(1:2:3)`: the delay of
+    /// a net, a continuous assignment or a gate (A.2.2.3 `delay3`): a
+    /// `delay_value`, or one to three `min:typ:max` values in parentheses.
     fn delay(&mut self) {
         let mark = self.start(DELAY);
         self.expect(HASH);
@@ -1863,9 +1876,70 @@ impl<'s> Parser<'s> {
             }
             self.expect(RPAREN);
         } else {
-            self.mintypmax();
+            self.delay_value(DelayBefore::Other);
         }
         self.complete(mark);
+    }
+
+    /// A delay written without parentheses (A.2.2.3 `delay_value`): an
+    /// unsigned number or a real number, in IEEE 1800 with its time unit, an
+    /// identifier, in IEEE 1800 with a package scope or `$unit ::` before
+    /// it, or a text macro that stands for one. It is complete by itself:
+    /// in `q <= #D -x;` the value assigned is `-x`, and in `q <= #8'd5;` it
+    /// is `'d5`. The `step` of `#1step` is read by the clocking skew, the
+    /// one place that takes it.
+    ///
+    /// Any other expression is reported and still read as the delay, so
+    /// that what follows it is read in its place.
+    fn delay_value(&mut self, before: DelayBefore) {
+        let (pos, events) = (self.pos, self.events.len());
+        if self.opt_delay_value() {
+            let goes_on = self.at_binary().is_some()
+                || self.at_any(&[QUESTION, COLON, COLON2, DOT, LBRACKET, BASE]);
+            if before == DelayBefore::Value || !goes_on {
+                return;
+            }
+        }
+        if self.at_expr_start() || self.pos > pos {
+            self.error("a delay that is an expression requires parentheses");
+        } else {
+            self.error(format!("expected a delay, found {}", self.found()));
+        }
+        self.pos = pos;
+        self.events.truncate(events);
+        self.mintypmax();
+    }
+
+    /// Reads a `delay_value` when one starts here, and returns whether one
+    /// did.
+    fn opt_delay_value(&mut self) -> bool {
+        let unit_scope = self.at_unit_scope();
+        if !unit_scope && !self.at_any(&[INT_NUMBER, REAL_NUMBER, IDENT, ESCAPED_IDENT, MACRO_CALL])
+        {
+            return false;
+        }
+        let mark = self.start(EXPR);
+        match self.kind() {
+            INT_NUMBER | REAL_NUMBER => {
+                let number = self.start(NUMBER);
+                self.bump();
+                if self.is_sv() {
+                    self.opt_time_unit();
+                }
+                self.complete(number);
+            }
+            MACRO_CALL => self.primary(),
+            _ => {
+                let path = self.start(PATH_EXPR);
+                self.path_name(unit_scope);
+                if self.is_sv() && self.eat(COLON2) {
+                    self.path_name(false);
+                }
+                self.complete(path);
+            }
+        }
+        self.complete(mark);
+        true
     }
 
     /// `assign [drive_strength] [delay3] lvalue = expr {, ...} ;` (§6.1).
@@ -1939,7 +2013,7 @@ impl<'s> Parser<'s> {
         // `## n` is the cycle delay of the statement that follows, not a
         // delay control of the process (IEEE 1800 §14.13).
         if self.at(AT) || (self.at(HASH) && !(self.is_sv() && self.nth(1) == HASH)) {
-            self.delay_or_event_control();
+            self.delay_or_event_control(DelayBefore::Other);
         }
         self.statement();
         self.complete(mark);
@@ -1955,9 +2029,9 @@ impl<'s> Parser<'s> {
 
     /// `#delay`, `@event` or `repeat (expr) @event` before a statement or
     /// after `=` (§9.2, §9.7).
-    fn delay_or_event_control(&mut self) {
+    fn delay_or_event_control(&mut self, before: DelayBefore) {
         if self.at(HASH) {
-            self.delay_control();
+            self.delay_control(before);
         } else if self.at(AT) {
             self.event_control();
         } else if self.at(KW_repeat) {
@@ -1971,8 +2045,9 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `#delay` or `#(min:typ:max)`: a delay control (§9.7.1... §9.7.3).
-    fn delay_control(&mut self) {
+    /// `#delay` or `#(min:typ:max)`: a delay control (A.6.5): a
+    /// `delay_value`, or an expression in parentheses.
+    fn delay_control(&mut self, before: DelayBefore) {
         let mark = self.start(DELAY_CONTROL);
         self.expect(HASH);
         if self.at_paren_expr() {
@@ -1986,7 +2061,7 @@ impl<'s> Parser<'s> {
             }
             self.expect(RPAREN);
         } else {
-            self.cond_expr(ExprContext::Normal);
+            self.delay_value(before);
         }
         self.complete(mark);
     }
@@ -3518,7 +3593,7 @@ impl<'s> Parser<'s> {
                 self.complete(mark);
             }
             HASH | AT => {
-                self.delay_or_event_control();
+                self.delay_or_event_control(DelayBefore::Other);
                 self.statement_or_null();
             }
             KW_wait => {
@@ -3542,7 +3617,7 @@ impl<'s> Parser<'s> {
                 // `->> event`: the nonblocking event trigger of IEEE 1800
                 // (§15.5.1), whose `>` the lexer reads on its own.
                 if self.is_sv() && self.eat(GT) {
-                    self.delay_or_event_control();
+                    self.delay_or_event_control(DelayBefore::Other);
                 }
                 self.hier_name();
                 self.expect(SEMI);
@@ -4036,7 +4111,7 @@ impl<'s> Parser<'s> {
                 self.retype(mark, BLOCKING_ASSIGN);
                 self.wrap_lvalue(start);
                 self.bump();
-                self.delay_or_event_control();
+                self.delay_or_event_control(DelayBefore::Value);
                 self.expr();
                 self.expect(SEMI);
             }
@@ -4054,7 +4129,7 @@ impl<'s> Parser<'s> {
                 if self.is_sv() && self.at(HASH) && self.nth(1) == HASH {
                     self.statement_cycle_delay();
                 } else {
-                    self.delay_or_event_control();
+                    self.delay_or_event_control(DelayBefore::Value);
                 }
                 self.expr();
                 self.expect(SEMI);
@@ -4165,8 +4240,7 @@ impl<'s> Parser<'s> {
     }
 
     /// A binary chain, then a conditional (§A.8.1, §5.1.13): an expression
-    /// without the implication operators. A delay value is read with it, so
-    /// that `#5 -> ev;` stays a delay and an event trigger.
+    /// without the implication operators.
     fn cond_expr(&mut self, context: ExprContext) {
         if !self.enter() {
             self.error("expression nested too deeply");

@@ -23,7 +23,9 @@ use alloc::format;
 use crate::green::Event;
 use crate::syntax_kind::SyntaxKind::{self, *};
 
-use super::{is_compound_assignment, AssertionContext, ExprContext, GenerateContext, Parser};
+use super::{
+    is_compound_assignment, AssertionContext, DelayBefore, ExprContext, GenerateContext, Parser,
+};
 
 impl<'s> Parser<'s> {
     // ---- program blocks ------------------------------------------------------
@@ -1821,7 +1823,7 @@ impl<'s> Parser<'s> {
             self.bump();
         }
         if self.at(HASH) {
-            self.delay_control();
+            self.delay_control(DelayBefore::Other);
             // `#1step`: the time check unit of an input skew (§14.4),
             // which the lexer reads as the number `1` and an identifier.
             self.eat_step();
