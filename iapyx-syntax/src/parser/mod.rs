@@ -2533,10 +2533,26 @@ impl<'s> Parser<'s> {
         self.expect(LPAREN);
         self.expr();
         self.expect(RPAREN);
-        self.generate_item(context);
+        self.generate_branch(context);
         if self.eat(KW_else) {
-            self.generate_item(context);
+            self.generate_branch(context);
         }
+        self.complete(mark);
+    }
+
+    /// A branch of a conditional generate construct (A.4.2
+    /// `generate_block_or_null`): a generate item, or a lone `;` for none,
+    /// read as an item that holds the `;` alone. Verilog-2005 gives the null
+    /// one to these branches only, so neither the body of a loop nor an item
+    /// of a region or a block comes here. IEEE 1800 reads a `;` wherever it
+    /// reads an item, so there the item itself takes it.
+    fn generate_branch(&mut self, context: GenerateContext) {
+        if self.is_sv() || !self.at(SEMI) {
+            self.generate_item(context);
+            return;
+        }
+        let mark = self.start(GENERATE_ITEM);
+        self.bump();
         self.complete(mark);
     }
 
@@ -3889,10 +3905,11 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// What follows a case arm's colon: a statement, or a generate item.
+    /// What follows a case arm's colon: a statement, or the branch of a
+    /// generate case.
     fn case_body(&mut self, generate: Option<GenerateContext>) {
         if let Some(context) = generate {
-            self.generate_item(context);
+            self.generate_branch(context);
         } else {
             self.statement_or_null();
         }
