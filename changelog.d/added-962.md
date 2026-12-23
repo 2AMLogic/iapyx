@@ -6,5 +6,5 @@
   A declaration of the user with one of these names comes first, and a
   variable of such a name left undeclared is still reported. A process
   constructed with `new` and a class that extends `process` are reported
-  (§9.7). `std::randomize` is not supported yet. Verilator 5.054 refuses a
-  mailbox with no type argument, which §15.4.9 allows.
+  (§9.7). Verilator 5.054 refuses a mailbox with no type argument, which
+  §15.4.9 allows.

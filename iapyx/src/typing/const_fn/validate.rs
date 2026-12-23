@@ -509,9 +509,9 @@ fn referenced_bodies(
                         );
                     }
                 }
-                let default_scope = super::BoundArguments {
+                let default_scope = super::SignatureScope {
                     parent: lexical.resolver(),
-                    bound: &bound,
+                    names: super::SignatureNames::Arguments(&bound),
                     values: None,
                     constant_call: false,
                     default: Some((&ports, index)),

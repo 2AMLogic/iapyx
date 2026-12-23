@@ -37904,6 +37904,413 @@ fn read_as_verilog_2005_a_function_called_as_a_statement_is_an_error() {
     );
 }
 
+#[test]
+fn subroutine_body_ports_read_the_declarations_before_them() {
+    for read in [plain, systemverilog] {
+        for (outer, declarations, arguments, name, width) in [
+            ("", "parameter N = 4; input [N-1:0] a;", "21", "a", 4),
+            ("", "parameter N=8; input [N-1:0] a;", "5", "a", 8),
+            (
+                "",
+                "input [7:0] a; parameter N=8; reg [N-1:0] x;",
+                "5",
+                "a",
+                8,
+            ),
+            (
+                "",
+                "integer a; localparam N=$bits(a); input a; input [N-1:0] b;",
+                "1,21",
+                "b",
+                32,
+            ),
+            (
+                "localparam N = 2;",
+                "parameter N = 4; input [N-1:0] a;",
+                "21",
+                "a",
+                4,
+            ),
+            (
+                "",
+                "parameter N = 2; localparam M = N * 2; input [M-1:0] a;",
+                "21",
+                "a",
+                4,
+            ),
+            (
+                "",
+                "input [3:0] a; localparam N = $bits(a); input [N-1:0] b;",
+                "1,21",
+                "b",
+                4,
+            ),
+            (
+                "",
+                "input a; integer a; localparam N = $bits(a)/8; input [N-1:0] b;",
+                "1,21",
+                "b",
+                4,
+            ),
+            (
+                "",
+                "input a; localparam N = $bits(a)+3; integer a; input [N-1:0] b;",
+                "1,21",
+                "b",
+                35,
+            ),
+            (
+                "",
+                "reg [3:0] x; localparam N = $bits(x); input [N-1:0] a;",
+                "21",
+                "a",
+                4,
+            ),
+            (
+                "",
+                "input a; localparam N = $bits(a)+3; integer a; reg [N-1:0] x;",
+                "1",
+                "x",
+                35,
+            ),
+            (
+                "localparam N = 2;",
+                "input [N-1:0] a; parameter N = 4;",
+                "21",
+                "a",
+                2,
+            ),
+            ("", "integer a; input a;", "21", "a", 32),
+            ("", "reg [3:0] a; input [3:0] a;", "21", "a", 4),
+            (
+                "",
+                "input a; reg [$bits(a)-1:0] x; localparam N=$bits(x); integer a; input [N-1:0] b;",
+                "1,21",
+                "b",
+                32,
+            ),
+        ] {
+            let found = read(&format!(
+                "module top; {outer} function [15:0] f; {declarations}
+                f = {name}; endfunction initial $display(f({arguments})); endmodule"
+            ));
+            assert!(
+                found.diagnostics.is_empty(),
+                "{declarations}: {}",
+                found.render()
+            );
+            let (routine, _) = subroutine(&found, "f");
+            let id = found.design.lookup(routine.own, name).unwrap();
+            assert_eq!(
+                found.design.r#type(found.design.object(id).ty).width(),
+                Some(width),
+                "{declarations}"
+            );
+        }
+        let found = read(
+            "module top; task t; reg [7:0] x; input [7:0] a; x=a; endtask initial t(5); endmodule",
+        );
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(argument_types(&found, "t"), ["logic [7:0]"]);
+        let found = read(
+            "module top; localparam N=2; function [N-1:0] f; parameter N=4;
+            input [7:0] a; f=a; endfunction task t; parameter N=4; input [N-1:0] a;
+            $display(f(a)); endtask initial t(21); endmodule",
+        );
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(argument_types(&found, "t"), ["logic [3:0]"]);
+        let (f, _) = subroutine(&found, "f");
+        let result = found.design.lookup(f.own, "f").unwrap();
+        assert_eq!(
+            found.design.r#type(found.design.object(result).ty).width(),
+            Some(2)
+        );
+    }
+}
+
+#[test]
+fn subroutine_body_ports_size_constant_calls() {
+    for read in [plain, systemverilog] {
+        for (outer, declarations) in [
+            ("", "parameter N = 4; input [N-1:0] a;"),
+            ("localparam N = 2;", "parameter N = 4; input [N-1:0] a;"),
+            ("", "reg [3:0] x; localparam N = $bits(x); input [N-1:0] a;"),
+            (
+                "localparam N = 4;",
+                "reg [N-1:0] a; parameter N = 2; input [3:0] a;",
+            ),
+        ] {
+            let found = read(&format!(
+                "module top; {outer} function [15:0] f; {declarations}
+                f = a; endfunction wire [f(21)-1:0] w; endmodule"
+            ));
+            assert!(
+                found.diagnostics.is_empty(),
+                "{declarations}: {}",
+                found.render()
+            );
+            let w = found.design.object(object(&found, "top.w"));
+            assert_eq!(found.design.r#type(w.ty).width(), Some(5));
+        }
+        let recursive = read(
+            "module top; function [7:0] f; parameter N=f(1);
+            input [N-1:0] a; f=a; endfunction wire [f(21):0] w; endmodule",
+        );
+        assert!(recursive.has_errors(), "{}", recursive.render());
+    }
+}
+
+/// A port reads the declarations above it, and the declaration that
+/// completes a port reads those above itself, which can stand below the next
+/// port. A constant call reads both as the lowered function does.
+#[test]
+fn subroutine_body_ports_and_their_completions_read_the_declarations_above_each() {
+    for read in [plain, systemverilog] {
+        for (declarations, arguments, a, b) in [
+            // `N` is the module's in `b` and the function's in `a`.
+            (
+                "input a; input [N-1:0] b; parameter N = 2; reg [N-1:0] a;",
+                "1,1",
+                2,
+                3,
+            ),
+            (
+                "input a; parameter N = 2; input [N-1:0] b; reg [N-1:0] a;",
+                "1,1",
+                2,
+                2,
+            ),
+            // `b` names a declaration that waits for `a`, so it waits too.
+            (
+                "input a; localparam M = $bits(a); input [M-1:0] b; input [7:0] c;
+                reg [$bits(c)-1:0] a;",
+                "1,1,1",
+                8,
+                8,
+            ),
+            (
+                "input a; reg [$bits(a)-1:0] v; input [$bits(v)-1:0] b; input [7:0] c;
+                reg [$bits(c)-1:0] a;",
+                "1,1,1",
+                8,
+                8,
+            ),
+            // A variable declared below `b` does not hide the module's `N`.
+            (
+                "input a; input [N-1:0] b; reg [6:0] N; reg [1:0] a;",
+                "1,1",
+                2,
+                3,
+            ),
+            // The declaration of `x` is read on the way to that of `a`, and
+            // `M` stays there for `b`.
+            (
+                "input a; input x; input b; reg [1:0] x; reg [2:0] a;
+                localparam M = 5; reg [M-1:0] b;",
+                "1,1,1",
+                3,
+                5,
+            ),
+            // The declaration that completes `a` declares `q` too.
+            (
+                "input a; input b; reg [1:0] a, q; reg [$bits(q)+2:0] b;",
+                "1,1",
+                2,
+                5,
+            ),
+            // `b` needs `a`, whose declaration reads `J` below `b`. The
+            // parameters above `b` are read once, in their place.
+            (
+                "input a; localparam M = 1; localparam K = 2; input [$bits(a)-1:0] b;
+                localparam J = K + 3; reg [J-1:0] a;",
+                "1,1",
+                5,
+                5,
+            ),
+            // Two ports each need a declaration below the next one, and the
+            // second reads the parameter read ahead for the first.
+            (
+                "input x; input a; input [$bits(x)-1:0] y; localparam J = 5; reg [J-1:0] x;
+                input [$bits(a)-1:0] b; localparam L = J + 1; reg [L-1:0] a;",
+                "1,1,1,1",
+                6,
+                6,
+            ),
+            // `N` is read ahead for `a` and stays the module's in `b`.
+            (
+                "input a; input [$bits(a)-1:0] y; input [N-1:0] b; localparam N = 6;
+                reg [N-1:0] a;",
+                "1,1,1",
+                6,
+                3,
+            ),
+            // A variable, and an argument its declaration completes, above
+            // the port that needs `a`.
+            (
+                "input a; reg [7:0] c; input [$bits(a)-1:0] b; reg [$bits(c)-1:0] a;",
+                "1,1",
+                8,
+                8,
+            ),
+            (
+                "reg [3:0] c; input a; input [$bits(a)-1:0] b; input c;
+                localparam J = $bits(c); reg [J-1:0] a;",
+                "1,1,1",
+                4,
+                4,
+            ),
+            // A parameter of the body sizes `b`, whose width completes `a`
+            // above it.
+            (
+                "parameter W = 4; input a; input [W-1:0] b; localparam J = $bits(b);
+                reg [J-1:0] a;",
+                "1,1",
+                4,
+                4,
+            ),
+            // `b` keeps the module's `N` when a declaration below reads it.
+            (
+                "input a; input [N-1:0] b; parameter N = 2; localparam J = $bits(b);
+                reg [J-1:0] a;",
+                "1,1",
+                3,
+                3,
+            ),
+            // `J` reads the type `a` has once the body completes it, from
+            // the declaration below `J` and the port above it.
+            (
+                "input [7:0] c; input a; localparam J = $bits(a) + 1; input [J-1:0] b;
+                reg [$bits(c)-1:0] a;",
+                "1,1,1",
+                8,
+                9,
+            ),
+        ] {
+            let found = read(&format!(
+                "module top; localparam N = 3; function integer f; {declarations}
+                f = 100 * $bits(a) + $bits(b); endfunction
+                wire [f({arguments}):1] w; endmodule"
+            ));
+            assert!(
+                found.diagnostics.is_empty(),
+                "{declarations}: {}",
+                found.render()
+            );
+            let (routine, _) = subroutine(&found, "f");
+            for (name, width) in [("a", a), ("b", b)] {
+                let id = found.design.lookup(routine.own, name).unwrap();
+                assert_eq!(
+                    found.design.r#type(found.design.object(id).ty).width(),
+                    Some(width),
+                    "{declarations}: `{name}`"
+                );
+            }
+            let w = found.design.object(object(&found, "top.w"));
+            assert_eq!(
+                found.design.r#type(w.ty).width(),
+                Some(100 * a + b),
+                "{declarations}: the constant call"
+            );
+        }
+    }
+}
+
+/// A port waits for the declaration that completes an argument it names,
+/// and that declaration reads a port after the waiting one: the argument of
+/// the function, not the module's `c`. A name the body declares between the
+/// two is not one the waiting port reads.
+#[test]
+fn a_constant_call_reads_a_port_after_the_one_that_waits() {
+    for read in [plain, systemverilog] {
+        for (declarations, b) in [
+            (
+                "input a; input [$bits(a)-1:0] b; input [7:0] c; reg [$bits(c)-1:0] a;",
+                8,
+            ),
+            (
+                "input a; input [$bits(a)+N-1:0] b; localparam N = 5; input [N-1:0] c;
+                reg [$bits(c)-1:0] a;",
+                8,
+            ),
+        ] {
+            let found = read(&format!(
+                "module top; localparam N = 3; localparam c = 0; function integer f;
+                {declarations} f = $bits(b); endfunction wire [f(1,1,1):1] w; endmodule"
+            ));
+            let w = found.design.object(object(&found, "top.w"));
+            assert_eq!(
+                found.design.r#type(w.ty).width(),
+                Some(b),
+                "{declarations}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
+#[test]
+fn subroutine_body_ports_diagnose_names_in_constant_call_ranges() {
+    let readers: [(Reader, &str); 2] = [(plain, "top.v"), (systemverilog, "top.sv")];
+    for (read, file) in readers {
+        for (bound, message) in [
+            ("ZZZ", "`ZZZ` is not a name this scope knows"),
+            (
+                "s.Q",
+                "`s.Q` is a hierarchical name: a constant expression reads none \
+                 (IEEE 1800-2017 §6.20.2, §11.2.1)",
+            ),
+        ] {
+            for (declaration, column) in [
+                (format!("input [{bound}-1:0] a;"), 8),
+                (format!("reg [{bound}-1:0] a; input a;"), 6),
+                (format!("parameter N={bound}; input [N-1:0] a;"), 13),
+            ] {
+                let found = read(&format!(
+                    "module sub; parameter Q = 3; endmodule\n\
+                     module top; sub s();\n\
+                     function [15:0] f;\n\
+                     {declaration}\n\
+                     f = a; endfunction\n\
+                     wire [f(21)-1:0] w; endmodule"
+                ));
+                assert_eq!(
+                    problems(&found, Severity::Error),
+                    [format!("{file}:4:{column}: {message}")],
+                    "{declaration}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn subroutine_body_ports_report_conflicts_and_invalid_parameters_once() {
+    for read in [plain, systemverilog] {
+        for (declarations, diagnostic) in [
+            ("parameter a=4; input [3:0] a;", "`a` is declared twice"),
+            ("parameter N=missing; input [N-1:0] a;", "missing"),
+        ] {
+            let found = read(&format!(
+                "module top; function f; {declarations} f=a; endfunction
+                initial $display(f(5)); endmodule"
+            ));
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(
+                errors.iter().filter(|e| e.contains(diagnostic)).count(),
+                1,
+                "{errors:?}"
+            );
+            assert!(
+                errors.iter().all(|e| !e.contains("takes no arguments")),
+                "{errors:?}"
+            );
+            if declarations.starts_with("parameter a") {
+                assert_eq!(errors.len(), 1, "{errors:?}");
+            }
+        }
+    }
+}
+
 // ---- a long expression ------------------------------------------------------
 
 fn with_long_binary_chain(stack_mib: usize, check: impl FnOnce(&str) + Send + 'static) {
