@@ -519,20 +519,20 @@ impl Context<'_> {
         let read = const_fn::expression(self, node, None, comparison.context());
         match self.record(read).value {
             Value::Error => Err(node.text_range()),
-            value => const_fn::typed_value(&value).ok_or_else(|| self.uncompared(node)),
+            Value::Type(ty) => Err(self.uncompared(node, format!("`{ty}` is a type, not a value"))),
+            value => const_fn::typed_value(&value).ok_or_else(|| {
+                self.uncompared(
+                    node,
+                    "an unpacked array cannot be compared in a `case`".to_owned(),
+                )
+            }),
         }
     }
 
-    /// Reports an expression of a generate `case` that does not compare with
-    /// the others, and gives its place.
-    fn uncompared(&mut self, node: &SyntaxNode) -> TextRange {
-        let file = self.builder.file(self.scope);
-        self.builder.unsupported(
-            node,
-            file,
-            Section::Generate,
-            "not supported yet: comparing different types in a generate case",
-        );
+    /// Reports an expression of a generate `case` that no comparison reads,
+    /// with the rule it breaks, and gives its place.
+    fn uncompared(&mut self, node: &SyntaxNode, rule: String) -> TextRange {
+        self.report(node, rule);
         node.text_range()
     }
 
@@ -1569,15 +1569,22 @@ impl Builder {
                 if let Some(selected) = const_fn::case_of_types(&mut cx, &expressions) {
                     chosen = selected?.map(|index| items[index].1.clone());
                 } else {
-                    let comparison =
-                        CaseComparison::of(&const_fn::case_types(&mut cx, &expressions))
-                            .map_err(|index| cx.uncompared(expressions[index]))?;
+                    let types = const_fn::case_types(&mut cx, &expressions);
+                    let comparison = CaseComparison::of(&types).map_err(|index| {
+                        cx.uncompared(expressions[index], CaseComparison::refused(&types, index))
+                    })?;
                     let selector = cx.compared(&selector_node, comparison)?;
                     for (pattern, item) in &items {
                         let value = cx.compared(pattern, comparison)?;
                         if comparison
                             .matches(&selector, &value, DontCares::None)
-                            .ok_or_else(|| cx.uncompared(pattern))?
+                            .ok_or_else(|| {
+                                cx.uncompared(
+                                    pattern,
+                                    "an arm of a generate `case` cannot be compared with its selector"
+                                        .to_owned(),
+                                )
+                            })?
                         {
                             chosen = Some(item.clone());
                             break;
