@@ -201,6 +201,26 @@
 //! Verilator 5.054 reports `Unknown built-in enum method` and then an
 //! internal error, so those programs have rule tests only.
 //!
+//! The programs with a method built into a string or into an enum value
+//! called on a value whose members lack it (IEEE 1800 §6.16, §6.19.5) are
+//! among `REJECTED`: a class object, a class whose base classes lack the
+//! method too, a packed struct and an enum value have no `compare`, `len`,
+//! `next` or `size` method, and a string has no `strlen` or `puts` method.
+//! Both references refuse each call, Icarus Verilog 13.0 with
+//! `is not a method of class C`, `has no method` or
+//! `is not a string method`, and Verilator 5.054 with
+//! `Class method ... not found`, `Unsupported: Member call on object` or
+//! `Unknown built-in ... method`; the resolver reports each at the method.
+//! The built-ins a receiver does have are
+//! `builtin_methods_a_receiver_does_have_match_the_references`, which holds
+//! each reference to its own verdict: every class has `srandom()`
+//! (§18.13.3), which Verilator accepts and Icarus Verilog 13.0 reports as no
+//! task of the class, and a class whose base is a type parameter of its
+//! header has members lookup does not follow (§8.25), so a string method
+//! called on an object of it is still read by name, which Verilator accepts
+//! and Icarus Verilog 13.0 refuses at syntax, reading no parameterized
+//! class.
+//!
 //! The programs with a base class a typedef names (IEEE 1800 §6.18, §8.26)
 //! are among `ACCEPTED` and `REJECTED`: a typedef of a class type is
 //! another name of that class, so both references accept a class extending
@@ -1147,6 +1167,70 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "module top; Derived d = new; initial $display(d.f()); endmodule\n",
         ),
         &["`missing` is not declared in class `Base`"],
+    ),
+    // A method built into a string or into an enum value is a member of
+    // neither a class nor an aggregate (§6.16, §6.19.5): called on a class
+    // object, on a class whose base classes lack it too, on a packed struct
+    // or on an enum value, each reference refuses it at the method, and a
+    // string has no `strlen` or `puts` method (§6.16).
+    (
+        "string_method_on_a_class_object",
+        concat!(
+            "class C; int x; endclass\n",
+            "module top; C c = new; int n; initial n = c.compare(c); endmodule\n",
+        ),
+        &["`c` is a variable and has no member `compare` (c.compare)"],
+    ),
+    (
+        "enum_method_on_a_class_object",
+        concat!(
+            "class C; int x; endclass\n",
+            "module top; C c = new; int n; initial n = c.next(); endmodule\n",
+        ),
+        &["`c` is a variable and has no member `next` (c.next)"],
+    ),
+    (
+        "array_method_on_a_class_object",
+        concat!(
+            "class C; int x; endclass\n",
+            "module top; C c = new; int n; initial n = c.size(); endmodule\n",
+        ),
+        &["`c` is a variable and has no member `size` (c.size)"],
+    ),
+    (
+        "string_method_on_a_class_whose_bases_lack_it_too",
+        concat!(
+            "class B; int y; endclass\n",
+            "class C extends B; int x; endclass\n",
+            "module top; C c = new; int n; initial n = c.compare(c); endmodule\n",
+        ),
+        &["`c` is a variable and has no member `compare` (c.compare)"],
+    ),
+    (
+        "string_method_on_a_packed_struct",
+        concat!(
+            "module top; typedef struct packed { int a; int b; } s_t;\n",
+            "  s_t v; int n; initial n = v.compare(\"x\"); endmodule\n",
+        ),
+        &["`v` is a variable and has no member `compare` (v.compare)"],
+    ),
+    (
+        "string_method_on_an_enum_value",
+        concat!(
+            "module top; typedef enum { red, green } color_t;\n",
+            "  color_t c; int n; initial n = c.len(); endmodule\n",
+        ),
+        &["has no member `len`", "(c.len)"],
+    ),
+    (
+        "strlen_on_a_string",
+        "module top; string s; initial $display(s.strlen()); endmodule\n",
+        &["`s` is a variable and has no member `strlen` (s.strlen)"],
+    ),
+    (
+        "puts_on_a_string",
+        "module top; string s; initial s.puts(\"x\"); endmodule\n",
+        &["`s` is a variable and has no member `puts` (s.puts)"],
     ),
     // A `super.new()` call is the first statement executed in a
     // constructor (§8.15): a call a statement precedes is reported at the
@@ -9301,6 +9385,70 @@ fn a_header_type_parameter_given_an_interface_class_matches_the_references() {
             ],
         );
     }
+}
+
+/// The built-ins a receiver does have are read where the references
+/// disagree (IEEE 1800 §18.13.3): every class has `srandom()`, which
+/// Verilator 5.054 accepts and Icarus Verilog 13.0 reports as no task of
+/// the class; the resolver follows the standard. A class whose base is a
+/// type parameter of its header has members lookup does not follow (§8.25),
+/// so a string method called on an object of it is still read by name:
+/// Verilator accepts the call in the default, in a written specialization
+/// and in a class derived from it, and Icarus Verilog 13.0 reads no
+/// parameterized class and stops at syntax;
+/// `builtin_methods_a_receiver_does_have_match_the_references` holds each
+/// to its own verdict.
+#[test]
+fn builtin_methods_a_receiver_does_have_match_the_references() {
+    check_typed(
+        "builtin-methods-of-a-receiver",
+        &[
+            Typed {
+                name: "srandom on a class object",
+                program: concat!(
+                    "class C; int x; endclass\n",
+                    "module top; C c = new; initial c.srandom(1); endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "Can't find task srandom in class C",
+                ours: &[],
+            },
+            Typed {
+                name: "a string method through a type-parameter base",
+                program: concat!(
+                    "class A; int y; function int compare(A other); return 0; endfunction endclass\n",
+                    "class D #(type T = A) extends T; endclass\n",
+                    "module top; D d = new; A a; initial $display(d.compare(a)); endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "a string method through a written specialization",
+                program: concat!(
+                    "class A; int y; function int compare(A other); return 0; endfunction endclass\n",
+                    "class D #(type T = int) extends T; endclass\n",
+                    "module top; D#(A) d = new; A a; initial $display(d.compare(a)); endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "a string method through a type-parameter base of an ancestor",
+                program: concat!(
+                    "class A; int y; function int compare(A other); return 0; endfunction endclass\n",
+                    "class D #(type T = A) extends T; endclass\n",
+                    "class E extends D; endclass\n",
+                    "module top; E e = new; A a; initial $display(e.compare(a)); endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+        ],
+    );
 }
 
 /// Icarus Verilog 13.0 refuses a member after the argument list of a call

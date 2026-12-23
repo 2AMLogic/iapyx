@@ -3372,6 +3372,135 @@ fn a_call_of_a_builtin_method_is_not_a_name() {
     assert_eq!(target(&design, "a.size"), Target::Builtin);
 }
 
+/// A method built into a string or into an enum value is a member of
+/// neither a class nor an aggregate (IEEE 1800 §6.16, §6.19.5): called on a
+/// class object, on a class whose base classes lack it too, on a packed
+/// struct or on an enum value, it is reported at the method, as a member
+/// the value does not have is. A string has no `strlen` or `puts` method.
+#[test]
+fn builtin_methods_are_reported_on_a_value_whose_members_lack_them() {
+    // The diagnostic is at the method name, and quotes the path.
+    let reported = |program: &str, line: usize, receiver: char, call: &str| {
+        let name = call.split('(').next().unwrap();
+        one_error_at(
+            program,
+            line,
+            call,
+            &[
+                format!("has no member `{name}`"),
+                format!("({receiver}.{name})"),
+            ],
+        );
+    };
+    // A class object, and a class whose base classes lack the method too.
+    let class = "class C; int x; endclass\n";
+    let derived = "class B; int y; endclass\nclass C extends B; int x; endclass\n";
+    for head in [class, derived] {
+        let line = head.lines().count() + 1;
+        for call in [
+            "compare(c)",
+            "len()",
+            "name()",
+            "next()",
+            "size()",
+            "push_back(1)",
+        ] {
+            let program =
+                format!("{head}module top; C c = new; int n; initial n = c.{call}; endmodule\n");
+            reported(&program, line, 'c', call);
+        }
+    }
+    let struct_head = "module top;\n  typedef struct packed { int a; int b; } s_t;\n";
+    for call in ["compare(\"x\")", "len()"] {
+        let program = format!("{struct_head}  s_t v; int n; initial n = v.{call}; endmodule\n");
+        reported(&program, 3, 'v', call);
+    }
+    let enum_head = "module top;\n  typedef enum { red, green } color_t;\n";
+    for call in ["len()", "compare(\"x\")", "size()"] {
+        let program = format!("{enum_head}  color_t c; int n; initial n = c.{call}; endmodule\n");
+        reported(&program, 3, 'c', call);
+    }
+    for call in ["strlen()", "puts(\"x\")"] {
+        let program = format!("module top;\n  string s; initial $display(s.{call}); endmodule\n");
+        reported(&program, 2, 's', call);
+    }
+}
+
+/// The built-ins a receiver does have still resolve: `srandom` on a class
+/// object (§18.13.3), the six enum methods on an enum value with or without
+/// parentheses (§6.19.5), the methods of a string, one that takes an
+/// argument when it is called and one that takes none with or without
+/// parentheses (§6.16), and a string method called on a class whose base
+/// is a type parameter, which lookup does not follow (§8.25).
+#[test]
+fn builtin_methods_a_receiver_does_have_still_resolve() {
+    let design = resolve(
+        "class C; int x; endclass\nmodule top; C c = new; initial c.srandom(1); endmodule\n",
+    );
+    clean(&design);
+    assert_eq!(target(&design, "c.srandom"), Target::Builtin);
+
+    for method in ["first", "last", "next", "prev", "num", "name"] {
+        for suffix in ["", "()"] {
+            let read = format!("c.{method}{suffix}");
+            let program = format!(
+                "module top; typedef enum {{ red, green }} color_t; color_t c; int n; initial n = {read}; endmodule\n"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(
+                target(&design, &format!("c.{method}")),
+                Target::Builtin,
+                "{program}"
+            );
+        }
+    }
+
+    // A method of a string that takes an argument is read as one only when
+    // it is called; one that takes none is read without an argument list.
+    let string = "module top; string s, t; initial $display(READ); endmodule\n";
+    for read in [
+        "s.getc(0)",
+        "s.substr(0, 1)",
+        "s.compare(t)",
+        "s.icompare(t)",
+        "s.len",
+        "s.len()",
+    ] {
+        let program = string.replace("READ", read);
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            target(&design, read.split('(').next().unwrap()),
+            Target::Builtin,
+            "{program}"
+        );
+    }
+    for bare in ["s.getc", "s.substr", "s.compare"] {
+        let program = string.replace("READ", bare);
+        let name = &bare[2..];
+        one_error_at(
+            &program,
+            1,
+            name,
+            &[format!("has no member `{name}`"), format!("({bare})")],
+        );
+    }
+
+    let head = concat!(
+        "class A; int y; function int compare(A other); return 0; endfunction endclass\n",
+        "class D #(type T = A) extends T; endclass\n",
+    );
+    for (derived, class) in [("", "D"), ("class E extends D; endclass\n", "E")] {
+        let program = format!(
+            "{head}{derived}module top; {class} d = new; A a; initial $display(d.compare(a)); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, "d.compare"), Target::Builtin, "{program}");
+    }
+}
+
 #[test]
 fn array_methods_without_parentheses_resolve_on_variables_of_aggregate_arrays() {
     // An array variable whose element type has members reads a parameterless

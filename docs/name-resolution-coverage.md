@@ -895,7 +895,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A class lets an instance of it qualify the names of an enum the class declares (§8.5).
 - A typedef names a type and no object (§6.18), so a member is not read through `.` after the name of a type, of a struct, of a union or of an enum, at `$unit`, through an import, in a method of a class, after a chain of typedefs or after a scope qualifier that names the type;
 - a value of the type reads its members.
-- The resolver recognizes named built-ins and diagnoses unrecognized array methods.
+- The resolver recognizes the built-in methods of a string and of an enum value by the names the typing layer reads them by, and diagnoses unrecognized array methods.
+- A built-in method is recognized by its name alone only on a receiver whose members are not all known; on a value whose members lack it, a class object, a class whose base classes lack it too, a struct, a union, an enum value, a covergroup, a coverpoint or a virtual interface, it is reported at the method as a member the value does not have is, `strlen` and `puts` on a string included, which are methods of nothing (§6.16).
 - All six enum methods resolve on an enum value with or without parentheses, even when a literal has the same name (§6.19.5).
 - A member, a method or a select may follow the argument list of a call (A.8.1), and the result of a function has the type its header declares (§13.4.1): `make().x`, `u.f(1).g()` and `make().x.y` read the member in that type as the member of a value is read, each member of a chain in the type of the one before it.
 - A member the type lacks is reported naming what the call returns;
@@ -937,9 +938,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Parentheses preserve the iterator element and associative key types, including their selects and specializations, as in `(item).x`, `(item.index).x`, `(item.index()).x` and `(item).index.x`.
 - A locator on an array cast reads the index in the associative key type of the cast array.
 - Returned class objects expose `get_randstate`, `set_randstate`, `randomize`, `rand_mode` and `constraint_mode`.
+- A class object exposes `srandom` as well, which is built into every object and takes the seed it is given (§18.13.3).
 - Random properties and named constraints expose their respective mode methods (§18.8, §18.9).
 - A predicate can refer to a package or class through `::` even when the iterator has the same name.
-- Built-in string methods that take no arguments are recognized with or without parentheses (§6.16).
+- A string method that takes no argument is recognized with or without parentheses, and one that takes an argument only when it is called (§6.16).
 - An enum written as a return type declares its literals in the scope enclosing the function (§6.19).
 - An upward call checks the member in every instance that resolves the callee (§23.8).
 - Selections through `option` and `type_option` follow the coverage level (§19.7).
@@ -960,7 +962,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **What is not resolved**
 
 - Expression-derived types other than the type a function's header declares for the result of a call, the type of a name and the type a cast names are not computed: a member of a parenthesized operator expression, `(v + w).a`, of a modport alias expression, of the result of a call that names no function of the design, and of a result of an interface type.
-- Checking whether a known built-in applies to a specific receiver needs type analysis.
+- Whether a known built-in applies to a receiver whose members are not all known needs type analysis. Such a receiver is a value of a built-in type, where `s.first()` and `s.srandom(1)` on a string and `x.len()` on an `int` resolve; a value whose type a type parameter is given and that is not read as members; the result of a call that names no function of the design; and an object of a class whose base is a type parameter, which lookup does not follow (§8.25), where `d.len()` on `class D #(type T = A) extends T` resolves though `A` declares no `len`. On each of these a string method, an enum method that is called, an array method and a called `srandom` are read by name.
 - Enum literal ranges report that expansion requires constant evaluation.
 
 **Read by**
@@ -990,6 +992,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::enum_diagnostics_only_suggest_visible_literals`
 - `tests/name_resolution.rs::a_member_a_value_does_not_have_is_reported`
 - `tests/name_resolution.rs::a_call_of_a_builtin_method_is_not_a_name`
+- `tests/name_resolution.rs::builtin_methods_are_reported_on_a_value_whose_members_lack_them`
+- `tests/name_resolution.rs::builtin_methods_a_receiver_does_have_still_resolve`
 - `tests/name_resolution.rs::qualified_types_and_alias_chains_keep_the_original_members`
 - `tests/name_resolution.rs::nested_aggregate_members_keep_their_declared_types`
 - `tests/name_resolution.rs::package_enum_literals_are_importable_with_their_declaration_identity`
@@ -1958,6 +1962,28 @@ Icarus looked for `reverse` in the element class. A manual control with
 `$size(f)` on the same declaration compiled and printed `2` under `vvp`. IEEE 1800 A.8.2 permits
 both spellings, and §7.12 gives these methods to the array. Verilator and
 the resolver accept the valid calls and reject the misspellings.
+
+## Built-in method probes against the pinned simulators
+
+These probes used Icarus Verilog 13.0 (`-g2012 -s top`) and Verilator 5.054
+(`--lint-only --timing -Wno-fatal --top-module top`), the versions in
+`tools/oracle/pins.toml`. A method built into a string (IEEE 1800-2017
+§6.16) or into an enum value (§6.19.5) is a member of neither a class nor
+an aggregate, and a string has no `strlen` or `puts` method.
+`iapyx/tests/name_resolution_differential.rs` runs one program of each
+refused probe among `REJECTED`, with both references, and the accepted ones
+in `builtin_methods_a_receiver_does_have_match_the_references`.
+
+| Probe | Verilator 5.054 | Icarus 13.0 | Resolver |
+|---|---|---|---|
+| `class C; int x; endclass`, `c.compare(c)`, `c.next()` and `c.size()` on a `C` object | Reject, `Class method 'compare' not found in class 'C'`, and the same for `next` and `size` | Reject, `compare is not a method of class C.`, and the same for `next` and `size` | Reject at the method |
+| `class C extends B`, neither declaring `compare`, `c.compare(c)` | Reject, `Class method 'compare' not found in class 'C'` | Reject, `compare is not a method of class C.` | Reject at `compare` |
+| `s_t v;`, `s_t` a packed struct, `v.compare("x")` and `v.len()` | Reject, `Unsupported: Member call on object`, as for `v.bogus()` | Reject, `Object top.v has no method "compare(...)"`, and the same for `len` | Reject at the method |
+| `color_t c;`, `color_t` an enum, `c.len()` | Reject, `Unknown built-in enum method 'len'` | Reject, `Unknown enumeration method c.len.len().` | Reject at `len` |
+| `string s; s.strlen()` and `s.puts("x")` | Reject, `Unknown built-in string method 'strlen'`, and the same for `puts` | Reject, `Method strlen is not a string method.` for the first, and `Enable of unknown task` for `s.puts` | Reject at the method |
+| `C c = new; c.srandom(1)` | Accept | Reject, `Can't find task srandom in class C` | Accept: every class has `srandom()` (§18.13.3), which Icarus Verilog 13.0 does not read |
+| `class D #(type T = A) extends T`, `d.compare(a)` | Accept | Syntax error: it reads no parameterized class | Accept: lookup does not follow the base (§8.25), so the members of the object are not all known |
+| The same class, `d.len()`, `A` declaring no `len` | Reject, `Class method 'len' not found in class 'D#(class A)'` | Syntax error | Accept, by the gap above |
 
 ## Upward reference probes against the pinned simulators
 

@@ -41,6 +41,7 @@ use super::{
     Target, TextRange, ROOT,
 };
 use crate::connections::{match_connections, Matches, Reached, Wildcard};
+use crate::typing::methods::{EnumMethod, Method, StringMethod};
 
 /// Why an argument of a class parameter assignment is given to no parameter
 /// of the class (IEEE 1800 §8.25).
@@ -143,14 +144,6 @@ impl Clause {
 /// Each distinct base in an `extends` list and the first name that binds it.
 type BaseList = BTreeMap<ElementId, TextRange>;
 
-/// Enum methods can be called with no arguments and no parentheses (§6.19.5).
-const ENUM_METHODS: &[&str] = &["first", "last", "next", "prev", "num", "name"];
-
-/// The string methods taking no arguments (§6.16) can omit parentheses.
-const PARAMETERLESS_STRING_METHODS: &[&str] = &[
-    "len", "toupper", "tolower", "atoi", "atohex", "atooct", "atobin", "atoreal",
-];
-
 /// Array methods callable without an argument list or predicate (A.8.2).
 const PARAMETERLESS_ARRAY_METHODS: &[&str] = &[
     "size",
@@ -204,12 +197,6 @@ const ARRAY_METHODS_WITH_ARGUMENTS: &[&str] = &[
     "last",
     "next",
     "prev",
-];
-
-/// Other methods recognized by name when called.
-const BUILTIN_METHODS: &[&str] = &[
-    "srandom", "itoa", "hextoa", "octtoa", "bintoa", "realtoa", "strlen", "puts", "getc", "putc",
-    "substr", "compare", "icompare",
 ];
 
 /// A path supplied as an operand or connection, possibly in parentheses.
@@ -16394,8 +16381,12 @@ impl Builder {
                 return Ok(cursor);
             }
         }
-        let enum_method = ENUM_METHODS.contains(&name);
-        if enum_method && members.is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Enum) {
+        let method = StringMethod::from_name(name)
+            .map(Method::String)
+            .or_else(|| EnumMethod::from_name(name).map(Method::Enum));
+        if matches!(method, Some(Method::Enum(_)))
+            && members.is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Enum)
+        {
             return Ok(Cursor::Builtin);
         }
         // The components of the interface a virtual interface is of, as
@@ -16419,9 +16410,15 @@ impl Builder {
         ) {
             return Ok(cursor);
         }
+        // `srandom` is built into every object, and takes the seed it is
+        // given (IEEE 1800 §18.13.3).
         if members.is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Class)
             && (matches!(name, "get_randstate" | "randomize")
-                || (call && matches!(name, "set_randstate" | "rand_mode" | "constraint_mode")))
+                || (call
+                    && matches!(
+                        name,
+                        "set_randstate" | "srandom" | "rand_mode" | "constraint_mode"
+                    )))
         {
             return Ok(Cursor::Builtin);
         }
@@ -16432,16 +16429,54 @@ impl Builder {
         {
             return Ok(Cursor::Builtin);
         }
-        // When no declared member matches, recognize known built-ins as
-        // before. Which methods apply to a concrete type is checked by
-        // type analysis.
-        let string_method = PARAMETERLESS_STRING_METHODS.contains(&name);
-        ((call && (enum_method || string_method || BUILTIN_METHODS.contains(&name)))
-            || (members.is_none() && string_method)
+        // When no declared member matches, a known built-in is recognized
+        // by its name alone only where the members of the receiver are not
+        // all known: which methods a value of such a type has is checked by
+        // type analysis. A method that takes an argument is read as one only
+        // when it is called; the others need no argument list.
+        let unread = members.is_none_or(|scope| self.unread_base(scope));
+        let parameterless =
+            matches!(method, Some(method @ Method::String(_)) if !method.takes_arguments());
+        let recognized = array_method
             || array_call
-            || (array_method && members.is_none()))
-        .then_some(Cursor::Builtin)
-        .ok_or(members)
+            || parameterless
+            || (call && (method.is_some() || name == "srandom"));
+        (unread && recognized)
+            .then_some(Cursor::Builtin)
+            .ok_or(members)
+    }
+
+    /// Whether the class whose members the scope `scope` holds has a base
+    /// whose members are not read: an `extends` clause naming a type
+    /// parameter of its header, in the class itself or in an ancestor of it
+    /// (IEEE 1800 §8.25), which member lookup does not follow.
+    fn unread_base(&self, scope: ScopeId) -> bool {
+        if self.scopes[scope].kind != ScopeKind::Class || self.dependent_bases.is_empty() {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![scope];
+        while let Some(scope) = pending.pop() {
+            let Some(class) = self.scopes[scope].element else {
+                continue;
+            };
+            if !seen.insert(class) {
+                continue;
+            }
+            if self
+                .dependent_bases
+                .iter()
+                .any(|base| base.element == class)
+            {
+                return true;
+            }
+            pending.extend(
+                self.elements[class]
+                    .bases()
+                    .map(|base| self.elements[base].scope),
+            );
+        }
+        false
     }
 
     /// The cursor of a member every value at a coverage `level` has, when
