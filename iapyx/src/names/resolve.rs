@@ -16000,21 +16000,13 @@ impl Builder {
         match cursor {
             // The scope randomize function of the built-in package (§18.12).
             Cursor::Package(package)
-                if Some(package) == self.std && segment.text == "randomize" =>
+                if Some(package) == self.std && segment.text == builtin::RANDOMIZE =>
             {
                 self.scope_randomize.insert(Use::at(file, &segment.node));
                 Some(Cursor::Builtin)
             }
             Cursor::Package(package) => match exported(&self.tables(), package, &segment.text) {
                 Some(symbol) => self.cursor_of(symbol, None),
-                None if Some(package) == self.std && segment.text == builtin::RANDOMIZE => {
-                    let message = format!(
-                        "`{}` of the built-in package `std` is not supported yet (§18.12) ({path})",
-                        segment.text
-                    );
-                    self.error(file, segment.node.text_range(), message);
-                    None
-                }
                 None => {
                     let name = self.elements[package].name.clone();
                     self.error(

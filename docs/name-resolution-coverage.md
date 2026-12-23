@@ -41,7 +41,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §23.7, §6.20.5 | not started |
 | §26.3–§26.6 | done |
 | §3.13, §23.7.1, §8.23 | done |
-| §26.7, §9.7, §15.3, §15.4 | partial |
+| §26.7, §9.7, §15.3, §15.4 | done |
 | §23.8 | done |
 | §23.8 | done |
 | §23.6 | done |
@@ -328,11 +328,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A call of `new` for a process and a class that extends `process` are errors (§9.7).
 - A `bind` directive does not see what is imported into `$unit` (§23.11), so it reads a class of `std` after `std::` alone.
 - A file read as Verilog-2005 has no package `std`.
+- `std::randomize` is the scope randomize function, which is read where it is called by the rules of §18.12.
 - See the pinned simulator results below.
-
-**What is not resolved**
-
-- `std::randomize` (§18.12) is reported as not supported yet.
 
 **Read by**
 
@@ -1926,7 +1923,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-31 rows: 15 done, 15 partial, 1 not started.
+31 rows: 16 done, 14 partial, 1 not started.
 
 ## Package probes against the pinned simulators
 
@@ -2785,7 +2782,7 @@ Verilator disagrees on these, and the resolver follows the standard:
 | `function int randomize(int x);` in the module and `randomize(a)` | A declaration of the user named `randomize` comes first (§26.7). | Internal error, `Classless rand-thing should have failed in V3LinkDot` |
 
 `randomize_names_agree_with_verilator` holds Verilator 5.054 and the
-resolver to the verdicts of the first fourteen rows, and
+resolver to the verdicts of the first thirteen rows, and
 `randomize_disagreements_with_verilator_follow_the_standard` holds each to
 its own verdict on the next seven.
 

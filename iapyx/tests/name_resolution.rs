@@ -11725,11 +11725,6 @@ endmodule
             "`nosuch` is not exported by package `std` (std::nosuch)",
         ),
         (
-            "int a; initial void'(std::randomize(a));",
-            "randomize",
-            "`randomize` of the built-in package `std` is not supported yet (§18.12)",
-        ),
-        (
             "std::nosuch a;",
             "nosuch",
             "`nosuch` is not exported by package `std` (std::nosuch)",
