@@ -9173,13 +9173,12 @@ fn a_cycle_among_specparams_and_a_repeated_name_are_reported() {
 /// specparam there is an error of the design, not a construct elaboration
 /// has yet to read: it is an error at each of its assignments, reported
 /// once with its definition, in an interface or a program no instance
-/// reaches too, directly in a generate region of either, in a generate
-/// region nested in one, and before the pulse limits of a `PATHPULSE$`
-/// specparam are missed. Icarus Verilog 13.0 refuses it in an interface and
-/// Verilator 5.054 refuses it in each (`elaboration_differential.rs`). The
-/// specparam of a module body in the same design is declared with its value
-/// and read by the delay, and an interface or a program that declares none
-/// reports nothing of the kind.
+/// reaches too, directly in a generate region of either, and before the
+/// pulse limits of a `PATHPULSE$` specparam are missed. Icarus Verilog
+/// 13.0 refuses it in an interface and Verilator 5.054 refuses it in each
+/// (`elaboration_differential.rs`). The specparam of a module body in the
+/// same design is declared with its value and read by the delay, and an
+/// interface or a program that declares none reports nothing of the kind.
 #[test]
 fn a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement() {
     const RULE: &str = "a specparam may not be declared in {}: a specparam is declared in the \
@@ -9281,13 +9280,6 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement(
                 "module top; pg p(); endmodule\n",
             ),
             "a program",
-        ),
-        (
-            concat!(
-                "interface itf; generate generate specparam @d = 5; endgenerate endgenerate endinterface\n",
-                "module top; itf i(); endmodule\n",
-            ),
-            "an interface",
         ),
         (
             concat!(
@@ -9855,8 +9847,9 @@ fn a_specify_block_inside_a_generate_block_is_rejected_as_an_invalid_placement()
 
 /// A specify block is inside a generate block wherever a generate region
 /// stands between: a region nested in a block does not hide it, whichever
-/// branch the condition takes. Icarus Verilog 13.0 refuses the block and
-/// Verilator 5.054 refuses the nested region.
+/// branch the condition takes. The region is an error of its own, at its
+/// `generate`. Icarus Verilog 13.0 refuses the block and Verilator 5.054
+/// refuses the nested region.
 #[test]
 fn a_specify_block_in_a_generate_region_inside_a_generate_block_is_rejected() {
     for condition in ["1", "0"] {
@@ -9865,13 +9858,158 @@ fn a_specify_block_in_a_generate_region_inside_a_generate_block_is_rejected() {
         );
         let found = systemverilog(&program);
         let errors = problems(&found, Severity::Error);
-        assert_eq!(errors.len(), 1, "{program}\n{}", found.render());
+        let [region, block] = errors.as_slice() else {
+            panic!("two errors: {program}\n{}", found.render())
+        };
+        assert_eq!(
+            *region,
+            format!("top.sv:1:30: {NESTED_REGION}"),
+            "{program}"
+        );
         assert!(
-            errors[0].contains("a specify block may not be declared inside a generate block"),
+            block.starts_with(
+                "top.sv:1:39: a specify block may not be declared inside a generate block"
+            ),
             "{program}\n{}",
             found.render()
         );
-        assert!(errors[0].starts_with("top.sv:1:"), "{errors:?}");
+    }
+}
+
+const NESTED_REGION: &str =
+    "a generate region may not stand inside another generate region or a generate block";
+
+/// A generate region is an item of a module body and not of a region or of a
+/// generate block (IEEE 1364-2005 A.1.4, A.4.2; IEEE 1800 A.1.4, A.4.2). One
+/// that stands there is reported at its `generate`, and its items are read
+/// where it stands, so that a name they declare is found and an instance of
+/// nothing is reported: neither is lost without a word.
+#[test]
+fn a_nested_generate_region_is_reported_and_its_items_are_declared() {
+    for (program, nested, rest) in [
+        (
+            "module top(output w);\n  generate generate wire t = 1; endgenerate endgenerate\n  assign w = t;\nendmodule\n",
+            &["2:12"][..],
+            &[][..],
+        ),
+        (
+            "module top(output w);\n  generate generate wire t = 1; endgenerate endgenerate\n  assign w = 1;\nendmodule\n",
+            &["2:12"],
+            &[],
+        ),
+        (
+            "module top(output w);\n  generate generate generate wire t = 1; endgenerate endgenerate endgenerate\n  assign w = t;\nendmodule\n",
+            &["2:12", "2:21"],
+            &[],
+        ),
+        (
+            "module top;\n  generate if (1) begin : g generate wire t; endgenerate wire u; assign u = t; end endgenerate\nendmodule\n",
+            &["2:29"],
+            &[],
+        ),
+        (
+            "module top;\n  generate generate nosuch u(); endgenerate endgenerate\nendmodule\n",
+            &["2:12"],
+            &["2:21: the design defines no module `nosuch`"],
+        ),
+    ] {
+        for (file, found) in [("top.v", plain(program)), ("top.sv", systemverilog(program))] {
+            let expected: Vec<String> = nested
+                .iter()
+                .map(|at| format!("{file}:{at}: {NESTED_REGION}"))
+                .chain(rest.iter().map(|error| format!("{file}:{error}")))
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                expected,
+                "{program}\n{}",
+                found.render()
+            );
+        }
+    }
+    // A generate construct that stands in the body, as IEEE 1800 allows.
+    for (program, nested) in [
+        (
+            "module top;\n  if (1) begin : g generate wire t = 1; endgenerate wire u; assign u = t; end\nendmodule\n",
+            &["2:20"][..],
+        ),
+        (
+            "module top;\n  if (0) begin : g generate wire t = 1; endgenerate wire u; assign u = t; end\nendmodule\n",
+            &["2:20"],
+        ),
+        (
+            "module top;\n  case (1) 0: generate wire t; endgenerate default: begin generate wire t; endgenerate wire u = t; end endcase\nendmodule\n",
+            &["2:15", "2:59"],
+        ),
+        (
+            "module top;\n  for (genvar i = 0; i < 2; i++) begin : g generate wire t = 1; endgenerate wire u = t; end\nendmodule\n",
+            &["2:44"],
+        ),
+        (
+            "module top;\n  if (1) generate wire t = 1; endgenerate else generate wire t = 0; endgenerate\nendmodule\n",
+            &["2:10", "2:48"],
+        ),
+    ] {
+        let found = systemverilog(program);
+        let expected: Vec<String> = nested
+            .iter()
+            .map(|at| format!("top.sv:{at}: {NESTED_REGION}"))
+            .collect();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            expected,
+            "{program}\n{}",
+            found.render()
+        );
+    }
+}
+
+/// But for the error at its `generate`, a design with a nested generate
+/// region is the design without the keywords of that region: every other
+/// error is the same one, at the same place.
+#[test]
+fn a_nested_generate_region_reads_as_its_items_written_without_it() {
+    for (program, at) in [
+        // A non-ANSI port whose type an item of the region declares.
+        (
+            "module top(p);\n  generate <generate> typedef logic [3:0] n_t; <endgenerate> endgenerate\n  input n_t p;\nendmodule\n",
+            "2:12",
+        ),
+        // A parameter, a function and a generate construct of the region.
+        (
+            "module top;\n  generate <generate> parameter P = 2; function automatic int f(int x); return x + P; endfunction\n  if (P == 2) begin : g wire [f(1):0] w; end <endgenerate> endgenerate\nendmodule\n",
+            "2:12",
+        ),
+        // A name two items declare, one of them in the region.
+        (
+            "module top;\n  generate wire t; <generate> wire t; <endgenerate> endgenerate\nendmodule\n",
+            "2:20",
+        ),
+        // A specify block, which a region of the body may hold.
+        (
+            "module top(input a, output b);\n  generate <generate> specify specparam d = 2; endspecify <endgenerate> endgenerate\n  assign #d b = a;\nendmodule\n",
+            "2:12",
+        ),
+        // A specparam of an interface, which no region of it may hold.
+        (
+            "interface itf;\n  generate <generate> specparam d = 5; <endgenerate> endgenerate\nendinterface\nmodule top; itf i(); endmodule\n",
+            "2:12",
+        ),
+    ] {
+        let nested = program.replace(['<', '>'], "");
+        // Spaces as wide as the keywords keep every other token in place.
+        let flat = program
+            .replace("<generate>", &" ".repeat("generate".len()))
+            .replace("<endgenerate>", &" ".repeat("endgenerate".len()));
+        let mut expected = problems(&systemverilog(&flat), Severity::Error);
+        expected.insert(0, format!("top.sv:{at}: {NESTED_REGION}"));
+        let found = systemverilog(&nested);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            expected,
+            "{nested}\n{}",
+            found.render()
+        );
     }
 }
 
@@ -16935,6 +17073,112 @@ fn expression_text_reparses_to_the_same_expression() {
     assert!(again.diagnostics.is_empty(), "{}", again.render());
 }
 
+/// A delay of one value prints as the grammar reads it (IEEE 1364-2005
+/// A.2.2.3 `delay_value`; IEEE 1800-2017 A.2.2.3, which adds the time
+/// literal): a name, a number and a `min:typ:max` as before, and any other
+/// expression in the parentheses a `delay_control` gives it. Before, the
+/// tree printed `#r + b r = 1;` for `#(r + b) r = 1;`, which both
+/// references refuse (`elaboration_differential.rs`).
+#[test]
+fn a_delay_that_is_an_expression_is_written_in_parentheses() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg r, b;\n",
+        "  reg [3:0] a;\n",
+        "  reg [7:0] m [1:0];\n",
+        "  integer t;\n",
+        "  parameter [7:0] P = 8'd5;\n",
+        "  function [7:0] f;\n",
+        "    input [7:0] x;\n",
+        "    f = x;\n",
+        "  endfunction\n",
+        "  initial begin\n",
+        "    #(r + b) r = 1;\n",
+        "    #(8'd5) r = 1;\n",
+        "    #(4'b1x) r = 1;\n",
+        "    #(-1) r = 1;\n",
+        "    #(-t) r = 1;\n",
+        "    #(\"a\") r = 1;\n",
+        "    #(a[0]) r = 1;\n",
+        "    #(a[3:0]) r = 1;\n",
+        "    #(m[1]) r = 1;\n",
+        "    #({r, b}) r = 1;\n",
+        "    #(f(2)) r = 1;\n",
+        "    #((r ? 1 : 2)) r = 1;\n",
+        "    #(2147483648) r = 1;\n",
+        "    #P r = 1;\n",
+        "    #5 r = 1;\n",
+        "    #1.5 r = 1;\n",
+        "    #t r = 1;\n",
+        "    #(1:2:3) r = 1;\n",
+        "    #(t + 1:2:3) r = 1;\n",
+        "    #(1, 2) r = 1;\n",
+        "    #(1, 2, 3) r = 1;\n",
+        "    r = #(r + b) b;\n",
+        "    r <= #(r + b) b;\n",
+        "    r = #5 b;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        statements(&found, "top"),
+        [
+            "#(r + b) r = 1;",
+            "#(8'd5) r = 1;",
+            "#(4'b001x) r = 1;",
+            "#(-1) r = 1;",
+            "#(-t) r = 1;",
+            "#(\"a\") r = 1;",
+            "#(a[0]) r = 1;",
+            "#(a[3:0]) r = 1;",
+            "#(m[1]) r = 1;",
+            "#({r, b}) r = 1;",
+            "#(f(2)) r = 1;",
+            "#(r ? 1 : 2) r = 1;",
+            "#(32'sd2147483648) r = 1;",
+            "#P r = 1;",
+            "#5 r = 1;",
+            "#1.5 r = 1;",
+            "#t r = 1;",
+            "#(1:2:3) r = 1;",
+            "#(t + 1:2:3) r = 1;",
+            "#(1, 2) r = 1;",
+            "#(1, 2, 3) r = 1;",
+            "r = #(r + b) b;",
+            "r <= #(r + b) b;",
+            "r = #5 b;",
+        ]
+    );
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  reg r, b;\n",
+        "  integer t;\n",
+        "  event e;\n",
+        "  initial begin\n",
+        "    #1ns r = 1;\n",
+        "    #(1.5ns) r = 1;\n",
+        "    #('1) r = 1;\n",
+        "    ->> #(r + b) e;\n",
+        "    ->> #5 e;\n",
+        "    ->> #t e;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        statements(&found, "top"),
+        [
+            "#1ns r = 1;",
+            "#1.5ns r = 1;",
+            "#('1) r = 1;",
+            "->> #(r + b) e;",
+            "->> #5 e;",
+            "->> #t e;",
+        ]
+    );
+}
+
 #[test]
 fn a_comment_after_a_timescale_directive_is_not_part_of_it() {
     let found = preprocessed(
@@ -17286,7 +17530,7 @@ fn a_select_in_a_port_of_the_header_reads_the_parameters_of_each_instance() {
         );
     }
     // An index a parameter of one instance puts beyond the range is
-    // reported in that instance alone, at the index.
+    // reported in that instance alone, at the select.
     let found = plain(concat!(
         "module leaf #(parameter I = 1)(bus[I]);\n",
         "  input [3:0] bus;\n",
@@ -17300,7 +17544,10 @@ fn a_select_in_a_port_of_the_header_reads_the_parameters_of_each_instance() {
     let errors = problems(&found, Severity::Error);
     assert_eq!(
         errors,
-        ["top.v:1:36: index 7 of the port reference `bus` is out of range: 3 to 0".to_owned()],
+        [
+            "top.v:1:35: the port `bus[7]` of the header is out of range: `bus` is declared `3:0`"
+                .to_owned()
+        ],
         "{errors:#?}"
     );
     assert_eq!(selects(&found, "top.u"), [Some("bus[1]".to_owned())]);
@@ -17472,31 +17719,31 @@ fn a_select_in_a_port_of_the_header_is_checked_against_the_range_of_its_object()
     for (module, message) in [
         (
             "module leaf(u[0:1]); input [3:0] u; endmodule",
-            "the part select `u[0:1]` of the header is reversed: `u` is declared `3:0`",
+            "the port `u[0:1]` of the header is reversed: `u` is declared `3:0` (IEEE 1800 §11.5.1)",
         ),
         (
             "module leaf(u[3:2]); input [0:3] u; endmodule",
-            "the part select `u[3:2]` of the header is reversed: `u` is declared `0:3`",
+            "the port `u[3:2]` of the header is reversed: `u` is declared `0:3` (IEEE 1800 §11.5.1)",
         ),
         (
             "module leaf(a[7]); input [3:0] a; endmodule",
-            "index 7 of the port reference `a` is out of range: 3 to 0",
+            "the port `a[7]` of the header is out of range: `a` is declared `3:0`",
         ),
         (
             "module leaf(.SEL(a[-1])); input [3:0] a; endmodule",
-            "index -1 of the port reference `a` is out of range: 3 to 0",
+            "the port `a[-1]` of the header is out of range: `a` is declared `3:0`",
         ),
         (
             "module leaf(a[5:0]); input [3:0] a; endmodule",
-            "the part select `a[5:0]` of the header is out of range: 3 to 0",
+            "the port `a[5:0]` of the header is out of range: `a` is declared `3:0`",
         ),
         (
             "module leaf(a[0:4]); input [3:0] a; endmodule",
-            "the part select `a[0:4]` of the header is out of range: 3 to 0",
+            "the port `a[0:4]` of the header is out of range: `a` is declared `3:0`",
         ),
         (
             "module leaf(y[32]); output y; integer y; endmodule",
-            "index 32 of the port reference `y` is out of range: 31 to 0",
+            "the port `y[32]` of the header is out of range: `y` is declared `31:0`",
         ),
         (
             "module leaf(s[0]); input s; endmodule",
@@ -17559,7 +17806,7 @@ fn a_select_in_a_port_of_the_header_is_checked_against_the_range_of_its_object()
     assert_eq!(
         errors,
         [
-            "top.v:1:15: index 7 of the port reference `a` is out of range: 3 to 0".to_owned(),
+            "top.v:1:14: the port `a[7]` of the header is out of range: `a` is declared `3:0`".to_owned(),
             "top.v:1:23: a second select in the port of the header for `m`: a port reference takes one".to_owned(),
         ],
         "{errors:#?}"
@@ -17941,7 +18188,10 @@ fn a_concatenation_in_a_port_of_the_header_reads_the_parameters_of_each_instance
     let errors = problems(&found, Severity::Error);
     assert_eq!(
         errors,
-        ["top.v:1:39: index 7 of the port reference `a` is out of range: 1 to 0".to_owned()],
+        [
+            "top.v:1:38: the port `a[7]` of the header is out of range: `a` is declared `1:0`"
+                .to_owned()
+        ],
         "{errors:#?}"
     );
     assert_eq!(selects(&found, "top.u"), [Some("{a[1], b}".to_owned())]);
@@ -17995,7 +18245,7 @@ fn a_concatenation_in_a_port_of_the_header_is_checked_against_the_declarations_o
         ),
         (
             "module leaf(.CX({b[5], c})); input [1:0] b; input c; endmodule",
-            "index 5 of the port reference `b` is out of range: 1 to 0".to_owned(),
+            "the port `b[5]` of the header is out of range: `b` is declared `1:0`".to_owned(),
         ),
         (
             "module leaf({b, m[1]}); input b; input [1:0] m [0:1]; endmodule",
@@ -18049,7 +18299,7 @@ fn a_concatenation_in_a_port_of_the_header_is_checked_against_the_declarations_o
         errors,
         [
             "top.v:1:21: a port reference must be a simple name with an optional bit or part select".to_owned(),
-            "top.v:1:35: index 9 of the port reference `d` is out of range: 1 to 0".to_owned(),
+            "top.v:1:34: the port `d[9]` of the header is out of range: `d` is declared `1:0`".to_owned(),
         ],
         "{errors:#?}"
     );
@@ -32241,6 +32491,391 @@ fn a_default_value_that_is_not_read_or_names_nothing_is_reported_where_it_is_wri
             "{}",
             found.render()
         );
+    }
+}
+
+/// A port the body of a task or a function declares when the header lists
+/// its ports in parentheses, even an empty list, is one syntax error at the
+/// declaration (IEEE 1800-2017 A.2.6, A.2.7), in both languages and whether
+/// or not a call reaches the subroutine. The arguments are the ones the
+/// header lists, for a call in a process and for one in a constant
+/// expression, so a call that gives those is not reported again, and one
+/// that gives the body port a value is refused.
+#[test]
+fn a_port_declared_in_the_body_beside_a_port_list_is_reported_at_the_declaration() {
+    const FUNCTION: &str = "a function whose header lists its ports in parentheses declares no \
+                            port in its body (IEEE 1800-2017 A.2.6)";
+    const TASK: &str = "a task whose header lists its ports in parentheses declares no port in \
+                        its body (IEEE 1800-2017 A.2.7)";
+    const F: &str = concat!(
+        "  function [7:0] f(input [3:0] a);\n",
+        "    input [7:0] b;\n",
+        "    f = a;\n",
+        "  endfunction\n",
+    );
+    const T: &str = concat!(
+        "  task t(input [3:0] a);\n",
+        "    input [7:0] b;\n",
+        "    r = a;\n",
+        "  endtask\n",
+    );
+    let both: &[Language] = &[Language::Verilog2005, Language::SystemVerilog];
+    let read = |items: &str, language: Language| {
+        let source = format!("module top;\n  reg [7:0] r;\n{items}endmodule\n");
+        match language {
+            Language::Verilog2005 => plain(&source),
+            Language::SystemVerilog => systemverilog(&source),
+        }
+    };
+    // The items of the module, the languages they are read as, and the
+    // line, the column and the message of each report.
+    type Case<'a> = (String, &'a [Language], &'a [(u32, u32, &'a str)]);
+    let cases: [Case<'_>; 15] = [
+        // The body port stands first, and a call gives the listed port.
+        (
+            format!("{F}  initial r = f(3);\n"),
+            both,
+            &[(4, 5, FUNCTION)],
+        ),
+        (format!("{T}  initial t(3);\n"), both, &[(4, 5, TASK)]),
+        // Nothing calls the subroutine.
+        (F.to_owned(), both, &[(4, 5, FUNCTION)]),
+        (T.to_owned(), both, &[(4, 5, TASK)]),
+        // After a variable of the body, which Verilog-2005 reads.
+        (
+            concat!(
+                "  function [7:0] f(input [3:0] a);\n",
+                "    reg [7:0] c;\n",
+                "    input [7:0] b;\n",
+                "    f = a;\n",
+                "  endfunction\n",
+                "  task t(input [3:0] a);\n",
+                "    reg [7:0] c;\n",
+                "    input [7:0] b;\n",
+                "    r = a;\n",
+                "  endtask\n",
+                "  initial begin r = f(3); t(3); end\n",
+            )
+            .to_owned(),
+            &[Language::Verilog2005],
+            &[(5, 5, FUNCTION), (10, 5, TASK)],
+        ),
+        // A list with no port in it.
+        (
+            concat!(
+                "  task t();\n",
+                "    input [7:0] b;\n",
+                "    r = 1;\n",
+                "  endtask\n",
+                "  initial t();\n",
+            )
+            .to_owned(),
+            &[Language::SystemVerilog],
+            &[(4, 5, TASK)],
+        ),
+        // A call that gives the port beside an empty list a value gives an
+        // argument the header does not list, as `f(3, 4)` does below.
+        (
+            concat!(
+                "  task t();\n",
+                "    input [7:0] b;\n",
+                "    r = 1;\n",
+                "  endtask\n",
+                "  initial t(1);\n",
+            )
+            .to_owned(),
+            &[Language::SystemVerilog],
+            &[
+                (4, 5, TASK),
+                (
+                    7,
+                    11,
+                    "the task `t` takes no arguments, and the call gives 1",
+                ),
+            ],
+        ),
+        (
+            concat!(
+                "  function [7:0] f();\n",
+                "    input [7:0] b;\n",
+                "    f = 1;\n",
+                "  endfunction\n",
+                "  initial r = f(1);\n",
+            )
+            .to_owned(),
+            &[Language::SystemVerilog],
+            &[
+                (4, 5, FUNCTION),
+                (
+                    7,
+                    15,
+                    "the function `f` takes no arguments, and the call gives 1",
+                ),
+            ],
+        ),
+        (
+            concat!(
+                "  function [7:0] f();\n",
+                "    input [7:0] b;\n",
+                "    f = 1;\n",
+                "  endfunction\n",
+                "  localparam P = f();\n",
+                "  localparam Q = f(1);\n",
+            )
+            .to_owned(),
+            &[Language::SystemVerilog],
+            &[(4, 5, FUNCTION), (8, 18, "`f` takes at most 0 arguments")],
+        ),
+        // One declaration of two ports, and a second declaration.
+        (
+            concat!(
+                "  task t(input [3:0] a);\n",
+                "    input [7:0] b, c;\n",
+                "    output d;\n",
+                "    r = a;\n",
+                "  endtask\n",
+                "  initial t(3);\n",
+            )
+            .to_owned(),
+            both,
+            &[(4, 5, TASK), (5, 5, TASK)],
+        ),
+        // The body declares the name the header lists again.
+        (
+            concat!(
+                "  function [7:0] f(input [3:0] a);\n",
+                "    input [7:0] a;\n",
+                "    f = a;\n",
+                "  endfunction\n",
+                "  localparam P = f(3);\n",
+                "  initial r = f(3);\n",
+            )
+            .to_owned(),
+            both,
+            &[(4, 5, FUNCTION)],
+        ),
+        // A call in a constant expression.
+        (
+            format!("{F}  localparam P = f(3);\n"),
+            both,
+            &[(4, 5, FUNCTION)],
+        ),
+        (
+            format!("{F}  localparam Q = f(3, 4);\n"),
+            both,
+            &[(4, 5, FUNCTION), (7, 18, "`f` takes at most 1 argument")],
+        ),
+        // A call in a process that gives the body port a value.
+        (
+            format!("{F}  initial r = f(3, 4);\n"),
+            both,
+            &[
+                (4, 5, FUNCTION),
+                (
+                    7,
+                    15,
+                    "the function `f` takes 1 argument, and the call gives 2",
+                ),
+            ],
+        ),
+        // The ports of a body whose header has no list are its arguments.
+        (
+            concat!(
+                "  function [7:0] f;\n",
+                "    input [3:0] a;\n",
+                "    input [7:0] b;\n",
+                "    f = a + b;\n",
+                "  endfunction\n",
+                "  localparam P = f(3, 4);\n",
+                "  initial r = f(3, 4);\n",
+            )
+            .to_owned(),
+            both,
+            &[],
+        ),
+    ];
+    for (items, languages, wanted) in &cases {
+        for language in *languages {
+            let found = read(items, *language);
+            let file = match language {
+                Language::Verilog2005 => "top.v",
+                Language::SystemVerilog => "top.sv",
+            };
+            let wanted: Vec<String> = wanted
+                .iter()
+                .map(|(line, column, message)| format!("{file}:{line}:{column}: {message}"))
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                wanted,
+                "{language:?}\n{items}\n{}",
+                found.render()
+            );
+            for diagnostic in &found.diagnostics {
+                if [FUNCTION, TASK].contains(&diagnostic.message.as_str()) {
+                    assert_eq!(diagnostic.code, Code::Syntax, "{}", found.render());
+                }
+            }
+        }
+    }
+    // The rest of the subroutine elaborates: its arguments are the ones the
+    // header lists, its body is lowered, and a constant call has its value.
+    for language in both {
+        let found = read(
+            &format!("{F}{T}  localparam P = f(3);\n  reg [P-1:0] x;\n  initial begin r = f(3); t(3); end\n"),
+            *language,
+        );
+        for name in ["f", "t"] {
+            let (declared, id) = subroutine(&found, name);
+            assert!(declared.body.is_some(), "{name}: {}", found.render());
+            assert_eq!(
+                arguments(&found, id),
+                [format!("input logic [3:0] top.{name}.a")]
+            );
+        }
+        let x = found.design.object(object(&found, "top.x")).ty;
+        assert_eq!(found.design.r#type(x).to_string(), "logic [2:0]");
+        assert!(found.design.is_complete(), "{}", found.render());
+    }
+    // A module elaborated for two instances reports the declaration once.
+    let found = systemverilog(&format!(
+        "module leaf;\n  reg [7:0] r;\n{F}  initial r = f(3);\nendmodule\n\
+         module top; leaf u(); leaf v(); endmodule\n"
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.sv:4:5: {FUNCTION}")],
+        "{}",
+        found.render()
+    );
+}
+
+/// Where a task or a function may declare its ports is a rule of the
+/// grammar, which applies to a declaration elaboration never reaches: in a
+/// generate branch the design does not take, in a loop that runs no
+/// iteration, in a definition no instance reaches, and in a class, a
+/// package or a checker. The declaration is reported once wherever it
+/// stands.
+#[test]
+fn a_port_declared_in_the_body_beside_a_port_list_is_reported_where_nothing_elaborates_it() {
+    let message = |what: &str, clause: &str| {
+        format!(
+            "a {what} whose header lists its ports in parentheses declares no port in its body \
+             (IEEE 1800-2017 {clause})"
+        )
+    };
+    // The syntax errors alone: a class and a package are not elaborated yet.
+    let syntax = |source: &str, language: Language| -> Vec<String> {
+        let found = match language {
+            Language::Verilog2005 => plain(source),
+            Language::SystemVerilog => systemverilog(source),
+        };
+        found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == Code::Syntax)
+            .map(|diagnostic| {
+                let position = found.design.position(diagnostic.loc.unwrap()).unwrap();
+                format!("{position}: {}", diagnostic.message)
+            })
+            .collect()
+    };
+    let both: &[Language] = &[Language::Verilog2005, Language::SystemVerilog];
+    let sv: &[Language] = &[Language::SystemVerilog];
+    const F: &str = "function f(input a);\n    input b;\n    f = a;\n  endfunction\n";
+    const T: &str = "task t(input a);\n    input b;\n    ;\n  endtask\n";
+    const NEW: &str = "function new(input a);\n    input b;\n    ;\n  endfunction\n";
+    // What stands before and after the declaration, and the languages the
+    // program is read as.
+    let around: [(&str, &str, &[Language]); 11] = [
+        (
+            "module top; generate if (0) begin : g\n  ",
+            "end endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module top; generate if (1) begin : g\n  ",
+            "end endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module top; generate if (1) begin : h end else begin : g\n  ",
+            "end endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module top; generate case (1) 0: begin : g\n  ",
+            "end endcase endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module top; genvar i; generate for (i = 0; i < 0; i = i + 1) begin : g\n  ",
+            "end endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module top; genvar i; generate for (i = 0; i < 2; i = i + 1) begin : g\n  ",
+            "end endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module leaf;\n  ",
+            "endmodule\nmodule top; generate if (0) begin : g leaf u(); end endgenerate \
+             endmodule\n",
+            both,
+        ),
+        (
+            "interface i;\n  ",
+            "endinterface\nmodule top; endmodule\n",
+            sv,
+        ),
+        ("package p;\n  ", "endpackage\nmodule top; endmodule\n", sv),
+        ("", "module top; endmodule\n", sv),
+        ("module top; class c;\n  ", "endclass endmodule\n", sv),
+    ];
+    let mut cases = Vec::new();
+    for (before, after, languages) in around {
+        for (declaration, what, clause) in [(F, "function", "A.2.6"), (T, "task", "A.2.7")] {
+            cases.push((before, declaration, after, languages, message(what, clause)));
+        }
+    }
+    // A constructor has a production of its own.
+    cases.push((
+        "module top; class c;\n  ",
+        NEW,
+        "endclass endmodule\n",
+        sv,
+        message("function", "A.1.9"),
+    ));
+    // A checker declares functions and no task (A.1.8).
+    cases.push((
+        "checker k;\n  ",
+        F,
+        "endchecker\nmodule top; endmodule\n",
+        sv,
+        message("function", "A.2.6"),
+    ));
+    for (before, declaration, after, languages, message) in &cases {
+        for language in *languages {
+            let source = format!("{before}{declaration}{after}");
+            let file = match language {
+                Language::Verilog2005 => "top.v",
+                Language::SystemVerilog => "top.sv",
+            };
+            // The body port is on the line after the header's.
+            let line = before.matches('\n').count() + 2;
+            assert_eq!(
+                syntax(&source, *language),
+                [format!("{file}:{line}:5: {message}")],
+                "{language:?}\n{source}"
+            );
+            let without = source.replacen("    input b;\n", "", 1);
+            assert_eq!(
+                syntax(&without, *language),
+                Vec::<String>::new(),
+                "{language:?}\n{without}"
+            );
+        }
     }
 }
 

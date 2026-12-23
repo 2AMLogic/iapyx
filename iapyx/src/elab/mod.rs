@@ -17,6 +17,7 @@ pub mod decl;
 pub mod expr;
 pub mod items;
 mod pulse;
+mod select;
 mod specify;
 pub mod stmt;
 pub(crate) mod subroutine;
@@ -673,9 +674,11 @@ impl Elaborator<'_> {
     /// generate region are the body's own. A misplaced specify block is
     /// reported at its keyword and not entered, so the specparams it holds
     /// are not reported too. Lowering skips a misplaced item
-    /// ([`Self::no_place_for_specparams`]) and reports none again. The
-    /// stack is explicit: the walk passes through expressions, which nest
-    /// as deep as an operator chain is long.
+    /// ([`Self::no_place_for_specparams`]) and reports none again. Where
+    /// each task and function declares its ports is checked in the same
+    /// walk, in a package, a checker and a class too, whose other items it
+    /// does not read. The stack is explicit: the walk passes through
+    /// expressions, which nest as deep as an operator chain is long.
     fn check_design_declarations(&mut self, root: &SyntaxNode) {
         let mut pending: Vec<(SyntaxNode, Option<Place>)> = vec![(root.clone(), None)];
         while let Some((node, place)) = pending.pop() {
@@ -700,8 +703,21 @@ impl Elaborator<'_> {
                         _ => None,
                     }
                 }
-                // Not elaborated yet, and reported whole.
-                PACKAGE_DECL | CHECKER_DECL | CLASS_DECL => continue,
+                // Not elaborated yet, and reported whole: the placement rule
+                // is not applied in one, and the grammar of a task or of a
+                // function still is.
+                PACKAGE_DECL | CHECKER_DECL | CLASS_DECL => {
+                    for inner in node.descendants() {
+                        if matches!(inner.kind(), FUNCTION_DECL | TASK_DECL) {
+                            self.refuse_body_ports_beside_a_list(&inner);
+                        }
+                    }
+                    continue;
+                }
+                FUNCTION_DECL | TASK_DECL => {
+                    self.refuse_body_ports_beside_a_list(&node);
+                    place
+                }
                 GENERATE_IF | GENERATE_CASE | GENERATE_FOR | GENERATE_BLOCK => {
                     Some(Place::GenerateBlock)
                 }
