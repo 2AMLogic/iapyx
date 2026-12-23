@@ -2067,6 +2067,89 @@ fn a_path_that_reaches_a_structure_after_its_first_name_goes_no_further_up() {
     );
 }
 
+/// "Once a component of the item name matches the name of a structure,
+/// union, class or covergroup object, no further upwards steps shall occur,
+/// even if the item name does not find a match" (§23.8 b)). The rule holds
+/// wherever the path fails after the object, not only in the object itself.
+/// `user` reads `s.h.a.<member>.P`. In the nearest `s`, an instance of
+/// `near`, `h` is a class handle and `a` its virtual interface, whose
+/// modport, function and generate block have no `P`; in the `s` of `top`, an
+/// instance of `far`, `h`, `a` and the member are instances that reach the
+/// `P` of `leaf`. The path is reported at `P` from the nearest `s`, and
+/// reads the `P` of the `s` of `top` only when `mid` has no `s`.
+#[test]
+fn a_path_that_reached_a_class_object_goes_no_further_up_whatever_scope_it_fails_in() {
+    let program = |interface: &str, inner: &str, member: &str, near: &str| {
+        format!(
+            "interface bus; int n; modport mp(input n); {interface} endinterface\n\
+             class Box; virtual bus a; endclass\n\
+             module near; Box h = new; endmodule module leaf; int P = 3; endmodule\n\
+             module inner; leaf mp(); {inner} endmodule\n\
+             module outer; inner a(); endmodule module far; outer h(); endmodule\n\
+             module user; initial #1 $display(\"%0d\", s.h.a.{member}.P); endmodule\n\
+             module mid; {near} user u(); endmodule module top; mid m(); far s(); endmodule\n"
+        )
+    };
+    let cases = [
+        (
+            "a modport",
+            "",
+            "",
+            "mp",
+            "`mp` is a modport and has no member `P`",
+        ),
+        (
+            "a function",
+            "function void fn(); endfunction ",
+            "leaf fn(); ",
+            "fn",
+            "`P` is not declared in `fn`",
+        ),
+        (
+            "a generate block",
+            "if (1) begin : gb int q; end ",
+            "leaf gb(); ",
+            "gb",
+            "`P` is not declared in generate block `gb`",
+        ),
+    ];
+    for (what, interface, inner, member, reported) in cases {
+        let path = format!("s.h.a.{member}.P");
+        one_error_at(
+            &program(interface, inner, member, "near s();"),
+            6,
+            "P)",
+            &[format!("{reported} ({path})")],
+        );
+        // Without the instance that holds the class object, the nearest `s`
+        // is the one of `top`, which reads the whole path down to the `P`
+        // of the instance the member denotes there.
+        let design = resolve(&program(interface, inner, member, ""));
+        clean(&design);
+        let found = reference(&design, &path);
+        let read_in = instance_at(&design, &format!("top.s.h.a.{member}"));
+        assert_eq!(
+            (found.target, found.instance),
+            (
+                Some(Target::Symbol(
+                    *design.symbols_of(body(&design, "leaf")).get("P").unwrap()
+                )),
+                Some(read_in)
+            ),
+            "{what}: {path}"
+        );
+        assert_eq!(
+            found.sites,
+            [Site {
+                instance: instance_at(&design, "top.m.u"),
+                target: Some(target(&design, &path)),
+                descended: Some(read_in),
+            }],
+            "{what}: {path}"
+        );
+    }
+}
+
 #[test]
 fn a_path_no_enclosing_scope_completes_is_reported_where_the_nearest_scope_fails() {
     let design = resolve(concat!(

@@ -2365,6 +2365,116 @@ fn an_upward_name_goes_on_past_a_scope_that_lacks_the_rest_of_the_path_follows_t
     }
 }
 
+/// A path that reached a class object after its first name takes no further
+/// upward step, whatever scope the path fails in behind the object (§23.8
+/// b)). In each program `user`, under `mid` under `top`, reads
+/// `s.h.a.<member>.P`: `mid` instantiates `near s()`, whose `h` is a class
+/// handle whose virtual interface `a` has a `member` without `P`, and `top`
+/// instantiates `far s()`, whose `h`, `a` and `member` are instances that
+/// reach the `P` of `leaf`. Verilator 5.054 refuses the modport at `P`, as
+/// the resolver does. It reads the function as a call and refuses a member
+/// of its result, and it stops with an internal error on the generate
+/// block: neither is a verdict on the rule, which the standard decides.
+/// Icarus Verilog 13.0 reads no virtual interface property of a class, so
+/// it gives no verdict. Without `near s()` in `mid` the path is read from
+/// the `s` of `top`: the resolver and Verilator accept it.
+#[test]
+fn a_path_that_reached_a_class_object_takes_no_further_upward_step_follows_the_standard() {
+    fn program(interface: &str, inner: &str, member: &str, near: bool) -> String {
+        format!(
+            "interface bus; int n; modport mp(input n); {interface} endinterface\n\
+             class Box; virtual bus a; endclass\n\
+             module near; Box h = new; endmodule module leaf; int P = 3; endmodule\n\
+             module inner; leaf mp(); {inner} endmodule\n\
+             module outer; inner a(); endmodule module far; outer h(); endmodule\n\
+             module user; initial #1 $display(\"%0d\", s.h.a.{member}.P); endmodule\n\
+             module mid; {} user u(); endmodule module top; mid m(); far s(); endmodule\n",
+            if near { "near s();" } else { "" }
+        )
+    }
+    let cases = [
+        (
+            "a modport of the interface",
+            "",
+            "",
+            "mp",
+            "Member 'P' not found in interface 'bus'",
+            "`mp` is a modport and has no member `P` (s.h.a.mp.P)",
+        ),
+        (
+            "a function of the interface",
+            "function void fn(); endfunction ",
+            "leaf fn(); ",
+            "fn",
+            "Member selection of non-struct/union object 'METHODCALL 'fn''",
+            "`P` is not declared in `fn` (s.h.a.fn.P)",
+        ),
+        (
+            "a generate block of the interface",
+            "if (1) begin : gb int q; end ",
+            "leaf gb(); ",
+            "gb",
+            "Internal Error",
+            "`P` is not declared in generate block `gb` (s.h.a.gb.P)",
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "class-object-upward");
+    for (index, (name, interface, inner, member, verilator_says, reported)) in
+        cases.iter().enumerate()
+    {
+        let nearest = program(interface, inner, member, true);
+        assert!(
+            ours_as_expected(&ours(&nearest), &[reported]),
+            "{name}: {:?}",
+            ours(&nearest)
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &nearest).unwrap();
+        for (simulator, _, version) in references() {
+            let verdict = if simulator == "iverilog" {
+                iverilog(&source, work.path(), index)
+            } else {
+                verilator(&source)
+            };
+            let expected: &[&str] = if simulator == "iverilog" {
+                &["syntax error"]
+            } else {
+                &[verilator_says]
+            };
+            assert!(
+                verdict_as_expected(&verdict, expected),
+                "{name}: {simulator} {version} says {verdict:?}, not {expected:?}; \
+                 update docs/name-resolution-coverage.md if the reference changed"
+            );
+        }
+        // Without the instance that holds the class object, the nearest `s`
+        // is the one of `top`, which reads the whole path.
+        let far = program(interface, inner, member, false);
+        assert_eq!(
+            ours(&far).unwrap(),
+            Vec::<String>::new(),
+            "{name}: without `near s()`"
+        );
+        fs::write(&source, &far).unwrap();
+        for (simulator, _, version) in references() {
+            let verdict = if simulator == "iverilog" {
+                iverilog(&source, work.path(), index)
+            } else {
+                verilator(&source)
+            };
+            let expected: &[&str] = if simulator == "iverilog" {
+                &["syntax error"]
+            } else {
+                &[]
+            };
+            assert!(
+                verdict_as_expected(&verdict, expected),
+                "{name}: without `near s()`: {simulator} {version} says {verdict:?}"
+            );
+        }
+    }
+}
+
 /// A net or a variable is declared before it is used, wherever the use is
 /// (§6.5). Icarus Verilog follows the clause and refuses each program.
 /// Verilator 5.054 reads a name as visible in its whole scope and accepts
