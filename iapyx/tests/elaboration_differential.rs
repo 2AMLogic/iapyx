@@ -23406,10 +23406,7 @@ fn hierarchical_names_the_references_refuse_or_read_apart_are_recorded() {
         (
             "a path from `$root` as the target of a `defparam`",
             "module top; leaf u(); defparam $root.top.u.P = 3; endmodule\n".to_owned(),
-            vec![format!(
-                "2:32: a defparam target that starts at `$root` ({}) is not elaborated yet",
-                Section::Parameters.citation()
-            )],
+            Vec::new(),
             Err("syntax error"),
             Err("syntax error, unexpected $root"),
         ),
