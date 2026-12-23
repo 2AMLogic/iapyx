@@ -226,6 +226,9 @@ impl Evaluator<'_> {
     /// The base type started by this formal and whether it leaves the data
     /// type implicit. A bare continuation inherits both from its predecessor.
     pub(super) fn port_base_type(&mut self, port: &ast::TfPort) -> Option<(DataType, bool)> {
+        if port.inherits_type() {
+            return None;
+        }
         let node = port.syntax();
         let (parts, _) = self.scan_type(node.children_with_tokens(), SyntaxKind::APOSTROPHE);
         let kind_written = node.children_with_tokens().any(|element| {
@@ -234,9 +237,6 @@ impl Evaluator<'_> {
         });
         let implicit = !kind_written && parts.implicit_base();
         let ty = if parts.is_empty() {
-            if port.direction().is_none() && !kind_written {
-                return None;
-            }
             DataType::logic()
         } else {
             self.type_of_parts(parts, node.text_range())
@@ -1923,12 +1923,8 @@ impl MapScope {
                         Evaluator::new(&scope, diags).type_in(&node)
                     })
                     .flatten();
-                let alone = written_direction.is_none()
-                    && written.is_none()
-                    && net_type.is_none()
-                    && !decl.is_var();
                 match inherited {
-                    Some((_, ty, kind)) if alone => (ty, kind),
+                    Some((_, ty, kind)) if decl.inherits_type() => (ty, kind),
                     _ => {
                         let variable = decl.is_var()
                             || direction == PortDirection::Ref
