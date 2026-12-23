@@ -7,12 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T14:04:18Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T16:18:18Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#689**: fix(preproc): let an include find a path that is not a regular file *(held: champion critical-file hold)*
 
 ## Very Important
 
@@ -51,35 +51,21 @@ Issues currently being built (`loom:building`).
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
 - **#687**: preproc: `include "/dev/null"` is refused as not found, where both references read an empty file
-- **#877**: A port after another declaration in a task or function body is refused, and so is a body `parameter` in Verilog-2005
-- **#942**: Parser: read a $root path as the target of an assignment
-- **#959**: Name resolution: declare the loop variables of a foreach in a constraint, and read q.randomize(d) and std::randomize
-- **#978**: The underscore in a time literal, `1_000ns`, is a reference disagreement that `elaboration-coverage.md` does not record
-- **#985**: syntax: a user-defined primitive with a bare delay, `ud #1 u1 (o, x, y);`, is refused and both references read it
-- **#986**: fix(elab): report an illegal generate case as an error, not an unsupported construct
-- **#989**: names: an instance declared beside a class is not read by its name from the class body
 - **#993**: names: a member read on an untyped formal of a let, property, sequence or checker is refused
-- **#996**: A declaration erroneous for another reason makes a constant call report a circle that is not there
-- **#997**: A constant function reads a block's name standing before the block as the enclosing scope's name
-- **#1000**: names: an upward search goes on past a class object when the path fails in a scope behind it (`s.h.a.mp.P`)
-- **#1003**: names: a name read through an instance in a generate block that is not elaborated is refused
-- **#1006**: Elaboration: report an event trigger whose operand is not a named event
-- **#1008**: Parser: an event trigger on an element of an event array, -> e[1];, is a syntax error
-- **#1009**: Name resolution: super in an inline constraint of a class with no base is reported twice
-- **#1011**: names, elab: nested loop generate constructs over one genvar are accepted (§27.4)
+- **#995**: A parameter that collides with an argument is reported twice when a function is both constant-called and called
+- **#1013**: syntax: a primitive instance with one terminal is read, and udp_instance needs an output and at least one input
+- **#1016**: elab: read `#5` and `#(1:2:3)` after a module name as parameter values
+- **#1028**: elab: `timeunit 1_0ns;` is refused, though a time literal admits an underscore
+- **#1034**: Elaboration refuses an escaped identifier as the genvar in a loop generate header
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#689**: fix(preproc): let an include find a path that is not a regular file
-- **#887**: fix: resolve interleaved task and function declarations in source order
-- **#982**: fix(names): read constraint foreach variables and randomize arguments
-- **#1005**: fix: read the drive strength and the delay of a primitive instance
-- **#1012**: fix: report super in an inline constraint of a class with no base once
-- **#1015**: fix: add no false circle after an erroneous constant declaration
-- **#1018**: test: pin an underscore in a time literal the references read apart
 - **#1020**: fix: read a member of an untyped formal of a let or an assertion
+- **#1031**: feat(elab): hold a scope named as an argument of a system task
+- **#1032**: fix: read an underscore in the number of a timeunit declaration
+- **#1037**: fix: match escaped and plain spellings of a genvar in generate loops
 
 ## Approved (Awaiting Merge)
 
@@ -87,6 +73,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 - **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11
 - **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249
+- **#689**: fix(preproc): let an include find a path that is not a regular file — closes #687 *(held: champion critical-file hold)*
 
 ## Proposed
 
@@ -95,22 +82,12 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#877**: A port after another declaration in a task or function body is refused, and so is a body `parameter` in Verilog-2005 *(curated)*
-- **#942**: Parser: read a $root path as the target of an assignment *(curated)*
-- **#959**: Name resolution: declare the loop variables of a foreach in a constraint, and read q.randomize(d) and std::randomize *(curated)*
-- **#978**: The underscore in a time literal, `1_000ns`, is a reference disagreement that `elaboration-coverage.md` does not record *(curated)*
-- **#985**: syntax: a user-defined primitive with a bare delay, `ud #1 u1 (o, x, y);`, is refused and both references read it *(curated)*
-- **#986**: fix(elab): report an illegal generate case as an error, not an unsupported construct *(curated)*
-- **#989**: names: an instance declared beside a class is not read by its name from the class body *(curated)*
 - **#993**: names: a member read on an untyped formal of a let, property, sequence or checker is refused *(curated)*
-- **#996**: A declaration erroneous for another reason makes a constant call report a circle that is not there *(curated)*
-- **#997**: A constant function reads a block's name standing before the block as the enclosing scope's name *(curated)*
-- **#1000**: names: an upward search goes on past a class object when the path fails in a scope behind it (`s.h.a.mp.P`) *(curated)*
-- **#1003**: names: a name read through an instance in a generate block that is not elaborated is refused *(curated)*
-- **#1006**: Elaboration: report an event trigger whose operand is not a named event *(curated)*
-- **#1008**: Parser: an event trigger on an element of an event array, -> e[1];, is a syntax error *(curated)*
-- **#1009**: Name resolution: super in an inline constraint of a class with no base is reported twice *(curated)*
-- **#1011**: names, elab: nested loop generate constructs over one genvar are accepted (§27.4) *(curated)*
+- **#995**: A parameter that collides with an argument is reported twice when a function is both constant-called and called *(curated)*
+- **#1013**: syntax: a primitive instance with one terminal is read, and udp_instance needs an output and at least one input *(curated)*
+- **#1016**: elab: read `#5` and `#(1:2:3)` after a module name as parameter values *(curated)*
+- **#1028**: elab: `timeunit 1_0ns;` is refused, though a time literal admits an underscore *(curated)*
+- **#1034**: Elaboration refuses an escaped identifier as the genvar in a loop generate header *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -133,15 +110,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
+| Operator merge-risk holds | 1 |
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 23 |
-| Held, no other bucket | 10 |
-| PRs awaiting review | 8 |
-| Approved PRs awaiting merge | 2 |
-| Curated | 19 |
+| In Progress (`loom:building`) | 13 |
+| Held, no other bucket | 6 |
+| PRs awaiting review | 4 |
+| Approved PRs awaiting merge | 3 |
+| Curated | 9 |
 | Architect / Hermit proposals | 6 |
 | Active epics | 5 |
 <!-- guide:plan-body:end -->
