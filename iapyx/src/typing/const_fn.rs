@@ -187,6 +187,17 @@ impl Resolver for Locals<'_> {
         )
     }
 
+    fn is_unvalued_local(&self, name: &str) -> bool {
+        match self.bindings.borrow().get(identifier_key(name)) {
+            Some(
+                Local::Variable(binding, _)
+                | Local::FunctionResult(binding, _)
+                | Local::ReadOnly(binding),
+            ) => !self.read_values || matches!(binding, Binding::Value { value: None, .. }),
+            Some(Local::ConstantOrType(_)) | None => false,
+        }
+    }
+
     /// The function's own name is a variable of the frame; a call of it is
     /// still a call of the function.
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
@@ -226,9 +237,9 @@ impl Resolver for Locals<'_> {
     }
 }
 
-/// Values a type-only call may need to bind its defaults or to determine
-/// which reads a skipped operand would make. Each call caches folds of its
-/// own actuals. A default's type lookups never need to populate this cache.
+/// Values that determine which reads a call in a skipped operand would make.
+/// Each call caches folds of its own actuals. A default's type lookups never
+/// need to populate this cache.
 #[derive(Clone, Copy)]
 struct ArgumentValues<'a> {
     caller: &'a dyn Resolver,
@@ -300,8 +311,9 @@ impl ArgumentValues<'_> {
 /// (§13.4.3), and a variable is no operand of one (§11.2.1), so a call read
 /// for its value gives the default the type of an argument and not its
 /// value (`constant_call`): `$bits(a)` is read, and `a + 1` is refused at
-/// the name. A call read for its type alone, or lowered to run, reads the
-/// default with what it bound.
+/// the name. A call read for its type alone binds no values, so a dimension
+/// an argument selects stays unknown. A call in a skipped operand reads the
+/// default with the values it would bind.
 struct BoundArguments<'a> {
     parent: &'a dyn Resolver,
     bound: &'a BTreeMap<String, Binding>,
@@ -400,6 +412,14 @@ impl Resolver for BoundArguments<'_> {
 
     fn is_const_variable(&self, name: &str) -> bool {
         self.argument(name).is_none() && self.parent.is_const_variable(name)
+    }
+
+    fn is_unvalued_local(&self, name: &str) -> bool {
+        self.argument(name).is_some()
+            && matches!(
+                self.lookup(&[name]),
+                Some(Binding::Value { value: None, .. })
+            )
     }
 
     fn is_net(&self, name: &str) -> bool {
@@ -1036,7 +1056,7 @@ impl<'a> Evaluator<'a> {
             }
         }
         let fold = !want && self.folding_skipped_predicates();
-        let by_name = (fold || (!want && actuals.iter().any(Option::is_none))).then(|| {
+        let by_name = fold.then(|| {
             ports
                 .iter()
                 .enumerate()
@@ -1073,9 +1093,12 @@ impl<'a> Evaluator<'a> {
                     by_name,
                 }),
                 // A skipped operand may need the run-time result to determine
-                // which arm it would read. Its probe never supplies a constant
-                // expression value.
-                constant_call: want && self.value_probe != Some(ValueProbe::SkippedOperand),
+                // which arm it would read, and a skipped call runs its body in
+                // a private frame for the same reason. Neither probe supplies
+                // a constant expression value.
+                constant_call: want
+                    && self.value_probe != Some(ValueProbe::SkippedOperand)
+                    && self.skipped_call_probe.is_none(),
             };
             let read_default = |evaluator: &mut Self, default: &SyntaxNode| -> Evaluated {
                 let value_probe = evaluator.value_probe;
@@ -1129,7 +1152,12 @@ impl<'a> Evaluator<'a> {
                     .values
                     .and_then(|values| values.value(key, &port_type, &default_scope))
             } else {
-                evaluated.value.map(|value| value.convert_to(&port_type))
+                // A call read for its type binds no values, whether or not
+                // typing an actual happened to find one.
+                evaluated
+                    .value
+                    .filter(|_| want)
+                    .map(|value| value.convert_to(&port_type))
             };
             variables.insert(
                 key.to_owned(),

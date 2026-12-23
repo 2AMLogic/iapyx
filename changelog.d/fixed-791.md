@@ -5,4 +5,6 @@
   `from_default(7)` binds `b` to the supplied 7. A constant call reports
   the variable read at `P` in the default (§13.4.3). A default of
   `$bits(P)` reads the formal's type and is valid in either context.
-  Each call in a skipped operand checks its defaults with its own arguments.
+  Each call in a skipped operand checks its defaults with its own arguments,
+  whether the operand or a function body makes the call. Typing a function
+  body accepts a query such as `$size(q, x)` whose dimension is an argument.

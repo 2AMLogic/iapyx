@@ -292,6 +292,9 @@ pub(super) struct SkippedReads {
     /// A failed read may need a branch predicate's result. Try validating
     /// both arms before spending any calls to distinguish them.
     pub has_deferred_predicate: bool,
+    /// A read failed in a default of a call whose enclosing body was not
+    /// typed yet. A predicate of the default may leave the read out.
+    pub untyped_default: Cell<bool>,
     pub fold_predicates: bool,
 }
 
@@ -402,10 +405,7 @@ impl SkippedReads {
         // Before the fold every site is typed with no call bound: the
         // skipped expression's own and the uses of defaults.
         if !self.fold_predicates
-            && (self
-                .sites
-                .iter()
-                .any(|(_, site)| !site.deferred_dimensions.is_empty())
+            && (self.has_deferred_dimensions()
                 || (self.has_deferred_predicate
                     && !self.pending_call_site_selectors.borrow().is_empty()))
         {
@@ -413,6 +413,12 @@ impl SkippedReads {
             return true;
         }
         self.fold_call_site_selectors()
+    }
+
+    fn has_deferred_dimensions(&self) -> bool {
+        self.sites
+            .iter()
+            .any(|(_, site)| !site.deferred_dimensions.is_empty())
     }
 
     fn fold_call_site_selectors(&mut self) -> bool {
@@ -510,7 +516,11 @@ impl SkippedReads {
     /// Resolve conditional reachability before evaluating any deferred
     /// query selector: the entire query may be in an untaken arm.
     pub fn retry(&mut self, range: TextRange) -> bool {
-        if self.has_deferred_predicate && !self.fold_predicates {
+        if !self.fold_predicates
+            && (self.has_deferred_predicate
+                || self.untyped_default.get()
+                || self.has_deferred_dimensions())
+        {
             self.begin_predicate_fold();
             return true;
         }

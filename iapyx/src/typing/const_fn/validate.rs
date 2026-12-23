@@ -336,13 +336,35 @@ fn referenced_bodies(
             // references it (IEEE 1800-2017 §23.9).
             calls.push((callee, lexical.declaring_scope(), caller));
         };
-        for callee in callees.drain(..) {
+        // Before any predicate is folded, every body is typed at the root,
+        // so what a call in one reads in its defaults is recorded there.
+        let body = body.or_else(|| {
+            reads
+                .filter(|reads| !reads.fold_predicates)
+                .map(|reads| (reads, Vec::new()))
+        });
+        // A call whose value nothing reads leaves the calls in its body
+        // unread too. The first pass still checks their defaults: it walks a
+        // body once for all of its calls, and one of those may be read.
+        let body_unread = !needs_body_values && reads.is_none_or(|reads| reads.fold_predicates);
+        for mut callee in callees.drain(..) {
+            if body_unread && callee.access == Access::Read {
+                callee.access = Access::UntakenRead;
+            }
             reach(callee, body.clone());
         }
         let formals = caller
             .as_ref()
             .and_then(|(reads, path)| reads.default_formals(path, &call.node))
             .unwrap_or_default();
+        // A default shall be constant whichever function makes the call, so
+        // a call in a body reads it as a call in the operand does. A call
+        // that no value is read of reads no value of its default.
+        let default_access = match call.access {
+            Access::Read => Access::Constant,
+            Access::UntakenRead => Access::Names,
+            access => access,
+        };
         for (index, default) in call.defaults {
             // Each call reads a default it uses with its own arguments, and
             // typing recorded what it found there for this call alone. An
@@ -354,7 +376,7 @@ fn referenced_bodies(
             });
             let key = (
                 default.clone(),
-                call.access,
+                default_access,
                 frame.as_ref().map(|(_, path)| path.clone()),
             );
             if !checked_defaults.contains(&key) {
@@ -380,8 +402,8 @@ fn referenced_bodies(
                     values: None,
                     constant_call: false,
                 };
-                walk(
-                    vec![Visit::Node(default, call.access)],
+                let checked = walk(
+                    vec![Visit::Node(default, default_access)],
                     earlier,
                     &default_scope,
                     WalkSite::FunctionBody(
@@ -390,7 +412,15 @@ fn referenced_bodies(
                             .map(|(reads, path)| (*reads, Some(path.as_slice()))),
                     ),
                     Some(&mut callees),
-                )?;
+                );
+                if let (Err(_), Some((reads, path))) = (&checked, &frame) {
+                    // The body that makes the call has yet to be typed, so
+                    // the arms of the default are not known.
+                    if !reads.has_site(path) {
+                        reads.untyped_default.set(true);
+                    }
+                }
+                checked?;
                 // A call in the default is made by this use of it.
                 for callee in callees.drain(..) {
                     reach(callee, frame.clone());

@@ -19413,8 +19413,9 @@ fn validating_a_default_reuses_the_resolved_argument_type() {
 /// whichever comes first (IEEE 1800-2017 §11.4.7, §11.4.11, §13.5.3): the
 /// arm a conditional leaves, a query that needs a value, the default of a
 /// call the default makes, the body of a call it makes and a query whose
-/// dimension an argument selects. The module's `a` is 1, and each default
-/// reads the argument (§23.9).
+/// dimension an argument selects. A function that forwards its argument to
+/// the call reads the default as the call itself does. The module's `a` is
+/// 1, and each default reads the argument (§23.9).
 #[test]
 fn each_call_in_an_operand_that_is_not_run_reads_a_default_for_itself() {
     let scope = scope_of_sv(
@@ -19429,7 +19430,12 @@ fn each_call_in_an_operand_that_is_not_run_reads_a_default_for_itself() {
          function automatic int by_body(input int a, input int b = size_of(a)); \
            return b; endfunction \
          function automatic int by_dimension(input int a, input int b = $size(q, a)); \
-           return b; endfunction",
+           return b; endfunction \
+         function automatic int via_arm(input int x); return by_arm(x); endfunction \
+         function automatic int via_query(input int x); return by_query(x); endfunction \
+         function automatic int via_default(input int x); return by_default(x); endfunction \
+         function automatic int via_body(input int x); return by_body(x); endfunction \
+         function automatic int via_dimension(input int x); return by_dimension(x); endfunction",
     );
     // The argument that leaves the read out, the one that makes it, and the
     // read that is no constant.
@@ -19439,6 +19445,11 @@ fn each_call_in_an_operand_that_is_not_run_reads_a_default_for_itself() {
         ("by_default", 0, 1, "`signal` is a variable"),
         ("by_body", 2, 1, "is not constant"),
         ("by_dimension", 2, 1, "`q` is a variable"),
+        ("via_arm", 0, 1, "`signal` is a variable"),
+        ("via_query", 0, 1, "`s` is a variable"),
+        ("via_default", 0, 1, "`signal` is a variable"),
+        ("via_body", 2, 1, "is not constant"),
+        ("via_dimension", 2, 1, "is not constant"),
     ] {
         let (ok, bad) = (format!("{f}({legal})"), format!("{f}({illegal})"));
         let mut legal_calls = vec![
@@ -19527,13 +19538,21 @@ fn typing_defaults_folds_an_actual_only_when_a_value_is_needed() {
         ),
         selector_calls: Cell::new(0),
     };
-    for (call, expected) in [("f(selector(), .n(4))", 0), ("f(selector())", 1)] {
+    // The type of the call needs no dimension. A skipped operand does, to
+    // decide what the queries in the default would read.
+    for call in ["f(selector(), .n(4))", "f(selector())"] {
         let mut diagnostics = Diagnostics::new();
         let ty = Evaluator::new(&scope, &mut diagnostics).type_of(&expr_sv(call));
         assert!(diagnostics.is_empty(), "{call}: {diagnostics:?}");
         assert_eq!(ty, DataType::int());
-        assert_eq!(scope.selector_calls.get(), expected, "{call}");
+        assert_eq!(scope.selector_calls.get(), 0, "{call}");
     }
+    let mut diagnostics = Diagnostics::new();
+    let value =
+        Evaluator::new(&scope, &mut diagnostics).evaluate(&expr_sv("0 && f(selector())"), None);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(value.and_then(|v| v.to_i128()), Some(0));
+    assert!(scope.selector_calls.get() > 0);
 }
 
 #[test]

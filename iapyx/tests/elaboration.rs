@@ -29221,6 +29221,75 @@ fn each_call_that_is_not_run_checks_a_default_with_its_own_arguments() {
     }
 }
 
+/// A call that a function body makes reads its default as the same call in
+/// the operand does, whether the body passes a literal or its own argument
+/// and however many functions stand between them. In a skipped operand
+/// `f(1)` reads the first arm, so the read there shall be constant, and
+/// `f(0)` leaves it (IEEE 1800-2017 §11.4.7, §11.4.11, §13.4.3). A type
+/// query and an untaken arm read no value of the default at all.
+#[test]
+fn a_call_in_a_function_body_that_is_not_run_reads_a_default_as_a_direct_call_does() {
+    for (arm, variable) in [("$bits(s)", "s"), ("signal_value", "signal_value")] {
+        for (call, read) in [
+            ("f(1)", true),
+            ("f(0)", false),
+            ("one()", true),
+            ("zero()", false),
+            ("outer_one()", true),
+            ("outer_zero()", false),
+            ("forward(1)", true),
+            ("forward(0)", false),
+            ("by_default(1)", true),
+            ("by_default(0)", false),
+            // The body leaves the arm or the statement that makes the call.
+            ("untaken_arm()", false),
+            ("untaken_statement()", false),
+            ("(zero() + one())", true),
+            ("(one() + zero())", true),
+        ] {
+            for (initializer, illegal) in [
+                (format!("0 && {call}"), read),
+                (format!("$bits({call})"), false),
+                (format!("1 ? 9 : {call}"), false),
+                // A call nothing reads takes no read from one that is, on
+                // either side of it.
+                (format!("0 && $bits({call})"), false),
+                (format!("0 && (0 ? {call} : 1)"), false),
+                (format!("0 && ((0 ? {call} : 1) + {call})"), read),
+                (format!("0 && ({call} + (0 ? {call} : 1))"), read),
+            ] {
+                let found = systemverilog(&format!(
+                    "module top; int a; string s; int signal_value; \
+                     function automatic int f(input int a, input int b = a ? {arm} : 1); \
+                       return b; endfunction \
+                     function automatic int one(); return f(1); endfunction \
+                     function automatic int zero(); return f(0); endfunction \
+                     function automatic int outer_one(); return one(); endfunction \
+                     function automatic int outer_zero(); return zero(); endfunction \
+                     function automatic int forward(input int x); return f(x); endfunction \
+                     function automatic int by_default(input int x, input int y = f(x)); \
+                       return y; endfunction \
+                     function automatic int untaken_arm(); return 0 ? f(1) : 1; endfunction \
+                     function automatic int untaken_statement(); \
+                       if (0) return f(1); return 1; endfunction \
+                     localparam int Q = {initializer}; endmodule"
+                ));
+                let errors = problems(&found, Severity::Error);
+                if illegal {
+                    let reported = format!("`{variable}` is a variable");
+                    assert!(
+                        !errors.is_empty() && errors.iter().all(|error| error.contains(&reported)),
+                        "{arm} {initializer}: {}",
+                        found.render()
+                    );
+                } else {
+                    assert!(errors.is_empty(), "{arm} {initializer}: {}", found.render());
+                }
+            }
+        }
+    }
+}
+
 /// A default is a subroutine's, and a subroutine is declared in each
 /// instance: the default of an instance names the parameters and the
 /// variables of that instance.
