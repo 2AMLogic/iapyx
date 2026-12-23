@@ -2,29 +2,20 @@
 
 use std::collections::{HashMap, HashSet};
 
-use iapyx_syntax::ast::{opened_scope, AstNode, GenerateKind, Item};
-use iapyx_syntax::SyntaxKind::{
-    ATTRIBUTE, BLOCK_ITEM, DECL_ITEM, EXPR, LVALUE, NAME, PARAM_ASSIGN,
-};
+use iapyx_syntax::ast::{self, opened_scope, AstNode, GenerateKind, Item};
+use iapyx_syntax::SyntaxKind::{BLOCK_ITEM, DECL_ITEM, NAME, PARAM_ASSIGN};
 use iapyx_syntax::{SyntaxNode, TextRange};
 
 use super::{simple_name, Plan, ScopeId};
 
-/// The block labels declared directly inside this process, block or loop, in
-/// source order. A control statement or a plain begin/end can wrap a label
-/// without introducing a scope.
+/// The names of the blocks the scope of `container` declares, in source
+/// order ([`ast::block_names`]). A control statement or a plain begin/end
+/// can wrap a label without introducing a scope.
 pub(in crate::elab) fn block_names(container: &SyntaxNode) -> Vec<SyntaxNode> {
-    let mut names = Vec::new();
-    let mut pending: Vec<_> = container.children().collect();
-    while let Some(node) = pending.pop() {
-        if let Some((_, label)) = opened_scope(&node) {
-            names.extend(label);
-        } else if !matches!(node.kind(), EXPR | LVALUE | ATTRIBUTE) {
-            pending.extend(node.children());
-        }
-    }
-    names.reverse();
-    names
+    ast::block_names(container)
+        .into_iter()
+        .map(|(_, label)| label)
+        .collect()
 }
 
 /// The blocks and loop headers that open scopes, in source order, each with

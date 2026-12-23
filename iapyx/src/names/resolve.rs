@@ -1276,9 +1276,9 @@ struct Resolved {
     /// parameters of its class (§8.25.1): the bindings a typedef or a
     /// static property read through `C#(D)::` is declared against.
     scope_arguments: ClassBindings,
-    /// A path that did not resolve stopped in a value it reached after its
+    /// A path that did not resolve after it reached a value past its
     /// first name, after which the upward search takes no further step
-    /// (§23.8).
+    /// wherever the path fails (§23.8).
     stopped: bool,
 }
 
@@ -12957,6 +12957,7 @@ impl Builder {
         let mut through = None;
         let mut array = None;
         let mut stopped = false;
+        let mut reached_object = false;
         let mut iterations: Vec<Iteration> = Vec::new();
         let specialized = (usage.retains_receiver() || upward_owner.is_some())
             && self.plan.is_some()
@@ -13359,9 +13360,10 @@ impl Builder {
             };
             // Once a name after the first matched an object, a structure, a
             // union, a class or a covergroup, no further upwards step is
-            // taken even if the next name finds no match (§23.8).
-            stopped =
-                stepped.is_none() && link == Link::Member && index > 1 && self.is_object(&current);
+            // taken even if the item name does not find a match (§23.8),
+            // in the object or in a scope the path reads on to through it.
+            reached_object |= link == Link::Member && index > 1 && self.is_object(&current);
+            stopped = stepped.is_none() && reached_object;
             // A member held for the specializations of a generic class, one
             // of a value whose type a type parameter gives, ends the read
             // of the path here: the names after it are read in each
@@ -13520,11 +13522,11 @@ impl Builder {
         }
     }
 
-    /// Whether a failed member of `cursor` ends the upward search of the
-    /// path (§23.8): the path reached an object after its first name, a
-    /// member of a value or a value itself. An instance, a subprogram, a
-    /// block and a view of an interface are scopes, which the search goes
-    /// on past.
+    /// Whether `cursor` is an object a path reached after its first name,
+    /// which ends its upward search wherever the path fails after it
+    /// (§23.8): a member of a value or a value itself. An instance, a
+    /// subprogram, a block and a view of an interface are scopes, which the
+    /// search goes on past.
     fn is_object(&self, cursor: &Cursor) -> bool {
         match cursor {
             Cursor::Member(_) => true,
@@ -14616,13 +14618,17 @@ impl Builder {
     }
 
     /// A local instance or scope can lead to a differently connected port
-    /// in each instance of the enclosing element (§25.3).
+    /// in each instance of the enclosing element (§25.3). A class has no
+    /// instances of its own, so a name written in its body is read in each
+    /// instance of the module or generate block that declares the class
+    /// (§23.8 step a).
     fn downward(
         &self,
         scope: ScopeId,
         site: Option<InstanceId>,
         cursor: impl Fn(Option<InstanceId>) -> Option<Cursor>,
     ) -> Head {
+        let scope = self.scope_outside_classes(scope);
         let sites = self.sites(scope);
         if site.is_none() && sites.len() > 1 {
             return Head::Downward(
@@ -17964,6 +17970,9 @@ impl Builder {
                 self.note_randomized(&cursor, segment, file, ty.scope, held);
                 return Some(cursor);
             }
+            // A member of an untyped formal argument has the type of the
+            // actual at each use, which is not read here (§11.12, §16.8).
+            Err(None) if self.untyped_formal(symbol) => return None,
             Err(_) if held => return None,
             Err(members) => members,
         };
@@ -18396,11 +18405,9 @@ impl Builder {
         false
     }
 
-    /// Whether the declaration of `symbol` writes the keyword of a built-in
-    /// type. A formal argument, a port or a parameter that writes its name
-    /// alone has the type of the one before it in its list (IEEE 1800
-    /// §6.20.1, §13.3, §23.2.2.3).
-    fn declares_built_in_type(&self, symbol: SymbolId) -> bool {
+    /// The declarators of the list `symbol` is one of, from the first of
+    /// the list to the one of `symbol` itself. `None` when no list holds it.
+    fn list_entries(&self, symbol: SymbolId) -> Option<Vec<SyntaxNode>> {
         let declared = &self.symbols[symbol];
         let start = declared.node.text_range().start;
         let named = matches!(declared.node.kind(), DECL_ITEM | PARAM_ASSIGN);
@@ -18408,12 +18415,9 @@ impl Builder {
         // The type is written beside a declarator, in the node that holds
         // it, and a node does not know the one it is in.
         let entry = loop {
-            let Some(child) = list
+            let child = list
                 .children()
-                .find(|child| child.text_range().contains(start))
-            else {
-                return false;
-            };
+                .find(|child| child.text_range().contains(start))?;
             let found = if named {
                 child.children().any(|item| item == declared.node)
             } else {
@@ -18424,11 +18428,62 @@ impl Builder {
             }
             list = child;
         };
-        let entries: Vec<SyntaxNode> = list
-            .child_nodes(entry.kind())
-            .take_while(|other| other.text_range().start <= entry.text_range().start)
-            .collect();
-        entries.iter().rev().find_map(writes_built_in_type) == Some(true)
+        Some(
+            list.child_nodes(entry.kind())
+                .take_while(|other| other.text_range().start <= entry.text_range().start)
+                .collect(),
+        )
+    }
+
+    /// Whether the declaration of `symbol` writes the keyword of a built-in
+    /// type. A formal argument, a port or a parameter that writes its name
+    /// alone has the type of the one before it in its list (IEEE 1800
+    /// §6.20.1, §13.3, §23.2.2.3).
+    fn declares_built_in_type(&self, symbol: SymbolId) -> bool {
+        self.list_entries(symbol).is_some_and(|entries| {
+            entries.iter().rev().find_map(writes_built_in_type) == Some(true)
+        })
+    }
+
+    /// Whether `symbol` is an untyped formal argument of a `let`, a
+    /// property, a sequence or a checker (IEEE 1800 §11.12, §16.8, §16.12,
+    /// §17.2): it is declared `untyped`, or writes no type before its name
+    /// as no formal before it in its list does. Its type is that of the
+    /// actual at each use, so none of its members is read in the declaration.
+    fn untyped_formal(&self, symbol: SymbolId) -> bool {
+        let declared = &self.symbols[symbol];
+        if declared.node.kind() != TF_PORT {
+            return false;
+        }
+        let scope = &self.scopes[declared.scope];
+        let assertion = match scope.kind {
+            ScopeKind::Checker => true,
+            ScopeKind::Block => scope.owner.is_some_and(|owner| {
+                matches!(
+                    self.symbols[owner].kind,
+                    SymbolKind::Let | SymbolKind::Property | SymbolKind::Sequence
+                )
+            }),
+            _ => false,
+        };
+        if !assertion {
+            return false;
+        }
+        let Some(entries) = self.list_entries(symbol) else {
+            return false;
+        };
+        for entry in entries.iter().rev() {
+            let Some(port) = ast::TfPort::cast(entry.clone()) else {
+                return false;
+            };
+            if port.is_untyped() {
+                return true;
+            }
+            if port.writes_type() {
+                return false;
+            }
+        }
+        true
     }
 
     /// The cursor of a member every value at a coverage `level` has, when

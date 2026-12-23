@@ -1050,7 +1050,18 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   ready;`, lowered as the control of an assignment is (IEEE 1800 §15.5.1):
   `StmtKind::Trigger` carries `nonblocking` and `control`, a `->` holds its
   event alone, and the expressions of the control are expressions of the
-  statement. The event is made in the nonblocking assign region of the time
+  statement. The event a `->` or a `->>` names is a named event (IEEE
+  1364-2005 §9.7.2; IEEE 1800 §15.5.1): the type of the operand decides and
+  not the kind of its declaration, so a formal argument of a task declared
+  `event` is read, and a net, a variable and a constant are errors at the
+  operand, through a hierarchy as in the scope of the trigger, where the
+  name is resolved once the design is lowered; a whole array of events is
+  not one event, and an operand elaboration cannot read keeps its own
+  diagnostic alone. Icarus Verilog 13.0 refuses a net, a variable and a
+  constant with `is not a named event`, and Verilator 5.054 reads them,
+  warns `REALCVT` on a real and refuses a parameter; elaboration follows
+  the standard and Icarus Verilog 13.0. The event is made in the
+  nonblocking assign region of the time
   step, and the process goes on without waiting for the processes waiting
   on the event; whether the kernel resumes them so, and reads the control
   as the standard does, is for the kernel to decide as the design runs,
