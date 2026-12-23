@@ -1001,7 +1001,12 @@ endmodule";
     let Item::Task(task) = &items[21] else {
         panic!("a task")
     };
-    assert_eq!(task.ports().count(), 2);
+    // The body declares `y` beside the list of the header, which is an item
+    // of the body and no port of the task.
+    let ports: Vec<_> = task.ports().collect();
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0].name(), Some("x"));
+    assert_eq!(task.items().count(), 1);
     let Item::Specify(specify) = &items[22] else {
         panic!("a specify block")
     };
@@ -5167,6 +5172,35 @@ fn a_pathpulse_specparam_takes_a_reject_limit_and_an_error_limit() {
         "module m; specify specparam pathpulse$ = (1, 2); endspecify endmodule",
     ] {
         assert!(!iapyx_syntax::parse(source).is_ok(), "{source}");
+    }
+}
+
+/// The ports of a task or a function are those its header lists in
+/// parentheses, and those its body declares when the header has no list
+/// (IEEE 1800-2017 A.2.6, A.2.7). The body keeps a port declared beside a
+/// list as an item.
+#[test]
+fn the_ports_of_a_subroutine_are_those_of_its_header_or_of_its_body() {
+    for (header, ports) in [
+        ("(input a, input b)", &["a", "b"][..]),
+        ("()", &[]),
+        ("", &["c", "d"]),
+    ] {
+        let parsed = ok(&format!(
+            "module m;\n  function f{header}; input c; input d; f = 1; endfunction\n  \
+             task t{header}; input c; input d; ; endtask\nendmodule\n"
+        ));
+        let function =
+            ast::FunctionDecl::cast(parsed.syntax().descendant(FUNCTION_DECL).unwrap()).unwrap();
+        let task = ast::TaskDecl::cast(parsed.syntax().descendant(TASK_DECL).unwrap()).unwrap();
+        let of_function: Vec<_> = function.ports().collect();
+        let of_task: Vec<_> = task.ports().collect();
+        for found in [of_function, of_task] {
+            let names: Vec<_> = found.iter().filter_map(ast::TfPort::name).collect();
+            assert_eq!(names, ports, "{header}");
+        }
+        assert_eq!(function.items().count(), 2, "{header}");
+        assert_eq!(task.items().count(), 2, "{header}");
     }
 }
 
