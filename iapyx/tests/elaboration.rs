@@ -480,7 +480,7 @@ fn every_statement_of_verilog_2005_lowers_to_a_tree() {
         "force r = 0;",
         "release r;",
         "$display(\"v=%0d\", r);",
-        "$finish();",
+        "$finish;",
         "mem[i] = r[i +: 2];",
         "r[2] = mem[3];",
         ";",
@@ -10873,7 +10873,7 @@ fn a_condition_of_a_timing_check_has_a_value() {
     assert_eq!(
         held,
         [
-            "$setup(d &&& $time(), posedge clk &&& $test$plusargs(\"t\"), 1)",
+            "$setup(d &&& $time, posedge clk &&& $test$plusargs(\"t\"), 1)",
             "$setup(d &&& $mine(e), posedge clk, 1)",
             "$setup(d &&& $sync$custom(d), posedge clk &&& $async$custom(d), 1)",
             "$setup(d &&& $sync$nor$plane$mine(d), posedge clk &&& $sync$nor(d), 1)",
@@ -11241,6 +11241,48 @@ fn module_path_delay_operands_round_trip() {
         panic!("expected multiplication at the root of the printed delay");
     };
     assert!(matches!(expr(&reparsed, lhs).kind, MinTypMax { .. }));
+}
+
+/// A system function called without arguments is written by its name alone.
+/// IEEE 1364-2005 A.8.2 gives the parentheses of a `system_function_call` at
+/// least one expression, and IEEE 1800 lets them be left out, so `$time` is
+/// the form both languages read. A call with arguments keeps its list, and a
+/// call of a task or a function of the design keeps its parentheses: the name
+/// of a function alone, inside its own body, is the variable it returns.
+#[test]
+fn a_system_call_without_arguments_is_written_without_parentheses() {
+    const CHECK: &str = "$setup(d &&& $time, posedge clk &&& $test$plusargs(\"t\"), 1)";
+    const PATH: &str = "if ($time) (a => y) = (1)";
+    const BODY: &str = "begin t = $time; t = -$time + $time * 2; r = {$random, 1'd1}; \
+                        if ($test$plusargs(\"t\")) r = 2; $display(\"%0t\", $time); $finish; end";
+    let program = |check: &str, path: &str, body: &str| {
+        format!(
+            "module top(input clk, d, a, output y);\n  time t; reg [1:0] r;\n\
+             \x20 specify\n    {check};\n    {path};\n  endspecify\n\
+             \x20 initial {body}\nendmodule\n"
+        )
+    };
+    // What the design writes takes the place of what it was read from.
+    let found = plain(&program(CHECK, PATH, BODY));
+    assert!(!found.has_errors(), "{}", found.render());
+    assert_eq!(timing_checks(&found, "top"), [CHECK]);
+    assert_eq!(paths(&found, "top"), [PATH]);
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(found.design.stmt_text(body), BODY);
+
+    let found = systemverilog(
+        "module top;\n  int i;\n\
+         \x20 function automatic int again(); if (i > 0) return again(); return $urandom(); \
+         endfunction\n\
+         \x20 task clear; i = 0; endtask\n\
+         \x20 initial begin clear; i = again() + $urandom(); end\nendmodule\n",
+    );
+    assert!(!found.has_errors(), "{}", found.render());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        found.design.stmt_text(body),
+        "begin clear(); i = again() + $urandom; end"
+    );
 }
 
 /// `ifnone` stands before a simple path, and a module path that has one
@@ -29187,7 +29229,10 @@ fn a_break_and_a_continue_read_as_verilog_2005_are_calls_of_a_task() {
 /// `wait` in a function, and a loop variable of a `foreach` named twice or
 /// with the name of its array. The statements the references read are
 /// accepted for either caller. What the references make of the first and
-/// the sixth form is in the differential test.
+/// the sixth form is in the differential test. A `fork ... join` or a
+/// `fork ... join_any` block of a function is an error at the block for a
+/// process caller, and a constant caller has the one error any fork-join
+/// block of a constant function is given.
 #[test]
 fn a_function_body_refuses_the_same_statements_for_a_constant_caller_and_a_process_caller() {
     fn source(statement: &str, declarations: &str, caller: &str) -> String {
@@ -29332,9 +29377,9 @@ fn a_function_body_refuses_the_same_statements_for_a_constant_caller_and_a_proce
         }
     }
     // What a `fork ... join_none` block of a function holds may wait, as in a
-    // task (IEEE 1800 §13.4.4), a `fork ... join` inside it too. A constant
-    // function may hold no fork-join block, so the constant-function reader
-    // refuses the block and not the control.
+    // task (IEEE 1800 §13.4.4), a `fork ... join` or a `fork ... join_any`
+    // block inside it too. A constant function may hold no fork-join block,
+    // so the constant-function reader refuses the block and not the control.
     let shared = "logic clk; int q;";
     for statement in [
         "fork forever @(clk) begin if (q == 0) q = 1; end join_none",
@@ -29342,6 +29387,7 @@ fn a_function_body_refuses_the_same_statements_for_a_constant_caller_and_a_proce
         "fork wait (clk) q = 1; join_none",
         "fork begin #1 q = 1; @(clk) q = 2; end join_none",
         "fork fork #1 q = 1; join join_none",
+        "fork begin fork q = 1; join fork q = 2; join_any end join_none",
         "if (n == 1) fork begin #1 q = 1; wait fork; end join_none",
     ] {
         let found = systemverilog(&source(statement, shared, PROCESS));
@@ -29362,23 +29408,125 @@ fn a_function_body_refuses_the_same_statements_for_a_constant_caller_and_a_proce
             found.render()
         );
     }
-    // The other two joins suspend the caller, and what follows a `join_none`
-    // block is a statement of the function again.
-    for (statement, column) in [
-        ("fork #1 q = 1; join", 10),
-        ("fork #1 q = 1; join_any", 10),
-        ("fork #1 q = 1; join_none #2 s = 1;", 30),
+    // The other two joins suspend the caller (IEEE 1800 §13.4): the block is
+    // an error at the `fork`, with the code `timing`, beside the error of a
+    // control in it, and each of two nested blocks is an error. What follows
+    // a `join_none` block is a statement of the function again. A constant
+    // function may hold no fork-join block, so the constant-function reader
+    // refuses each block alone, at the `fork`.
+    const JOINED: &str =
+        "a function shall not contain a `fork ... join` or a `fork ... join_any` block (IEEE 1800 \
+         §13.4)";
+    let block = |column: usize| format!("top.sv:5:{column}: {JOINED}");
+    let delay = |column: usize| {
+        format!("top.sv:5:{column}: a function shall not contain a delay control {TIMING}")
+    };
+    for (statement, column, lowered) in [
+        ("fork q = 1; join", 5, vec![block(5)]),
+        ("fork q = 1; join_any", 5, vec![block(5)]),
+        ("fork join", 5, vec![block(5)]),
+        ("if (n == 1) fork q = 1; join", 17, vec![block(17)]),
+        ("b : fork q = 1; join : b", 9, vec![block(9)]),
+        ("fork fork #1 q = 1; join_none join", 5, vec![block(5)]),
+        (
+            "fork fork q = 1; join q = 2; join",
+            5,
+            vec![block(5), block(10)],
+        ),
+        ("fork #1 q = 1; join", 5, vec![block(5), delay(10)]),
+        ("fork #1 q = 1; join_any", 5, vec![block(5), delay(10)]),
+        ("fork #1 q = 1; join_none #2 s = 1;", 5, vec![delay(30)]),
     ] {
         let found = systemverilog(&source(statement, shared, PROCESS));
         assert_eq!(
             problems(&found, Severity::Error),
-            [format!(
-                "top.sv:5:{column}: a function shall not contain a delay control {TIMING}"
-            )],
+            lowered,
             "{statement}: {}",
             found.render()
         );
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                .all(|diagnostic| diagnostic.code == Code::Timing),
+            "{statement}: {}",
+            found.render()
+        );
+        let found = systemverilog(&source(statement, shared, CONSTANT));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:5:{column}: a parallel block in a constant function"
+            )],
+            "{statement}, called by a constant expression: {}",
+            found.render()
+        );
     }
+    // A function declared `void` is refused the same way, and so is one a
+    // continuous assignment calls. A task, a process and what a `fork ...
+    // join_none` block holds are not.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int q;\n",
+        "  function automatic void f(input int n);\n",
+        "    fork q = 1; join\n",
+        "  endfunction\n",
+        "  initial f(1);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.sv:4:5: {JOINED}")]
+    );
+    let found = systemverilog(&source(
+        "fork q = 1; join",
+        shared,
+        "int r; assign r = f(1);",
+    ));
+    assert_eq!(problems(&found, Severity::Error), [block(5)]);
+    // A function both kinds of caller reach is refused by each reader.
+    let both = systemverilog(&source(
+        "fork q = 1; join",
+        shared,
+        "int r; localparam int P = f(1); initial r = f(1);",
+    ));
+    let mut found = problems(&both, Severity::Error);
+    found.sort();
+    let mut wanted = [
+        block(5),
+        "top.sv:5:5: a parallel block in a constant function".to_owned(),
+    ];
+    wanted.sort();
+    assert_eq!(found, wanted, "{}", both.render());
+    for text in [
+        "module top; int q; task automatic t(); fork q = 1; join endtask initial t(); endmodule",
+        "module top; int q; initial fork q = 1; join endmodule",
+        "module top; int q; initial fork q = 1; join_any endmodule",
+        "module top; int q; initial fork begin fork q = 1; join_any end join_none endmodule",
+    ] {
+        let found = systemverilog(text);
+        assert!(found.diagnostics.is_empty(), "{text}: {}", found.render());
+        assert!(found.design.is_complete(), "{text}");
+    }
+    // Read as Verilog-2005, the rule was not checked: the block is read as
+    // it was, as Icarus Verilog 13.0 reads it.
+    let found = plain(concat!(
+        "module top;\n",
+        "  integer q;\n",
+        "  integer r;\n",
+        "  function f;\n",
+        "    input n;\n",
+        "    begin\n",
+        "      fork q = 1; join\n",
+        "      f = n;\n",
+        "    end\n",
+        "  endfunction\n",
+        "  initial r = f(1);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
     // A control written inside an assignment is a form the references part
     // on: Icarus Verilog 13.0 reads it and Verilator 5.054 refuses it.
     // Elaboration lowers it, and the constant-function reader refuses it as
