@@ -166,11 +166,14 @@ enum Target {
     Node(Node),
 }
 
+/// What a scope holds under one name: the elements of an array share the
+/// name and differ by their index.
+type Elements = Vec<(Option<i128>, Node)>;
+
 /// The scopes of a design by the name a path gives each inside the scope
 /// around it.
 struct Tree {
-    /// The elements of an array share a name and differ by their index.
-    children: HashMap<(ScopeId, String), Vec<(Option<i128>, Node)>>,
+    children: HashMap<(ScopeId, String), Elements>,
     roots: HashMap<String, InstanceId>,
     /// The subroutine whose arguments and variables a scope declares.
     subroutines: HashMap<ScopeId, SubroutineId>,
