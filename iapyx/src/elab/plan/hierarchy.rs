@@ -17,8 +17,8 @@ use super::param::{self, Declared, Expressions, ParamType, Read, ResolvedType};
 use super::value::Value;
 use super::{
     loc, render_path, scope_path, ArrayElement, Code, DefinitionKind, Diagnostic,
-    GenerateConstruct, Loc, Origin, Parameter, Scope, ScopeId, ScopeKind, ScopeSegment, Section,
-    Specparam, ValueSource,
+    GenerateConstruct, Loc, Origin, Parameter, Plan, Scope, ScopeId, ScopeKind, ScopeSegment,
+    Section, Specparam, ValueSource,
 };
 use crate::typing::data_type::DataType;
 use crate::typing::{CaseComparison, DontCares, SELF};
@@ -416,6 +416,36 @@ fn instantiation_target(inst: &ast::Instantiation) -> Option<String> {
         return None;
     }
     names[0].first_token_text().map(super::simple_name)
+}
+
+impl Plan {
+    /// The `(` of each port list in file `file` that the parser counted as
+    /// the terminals of a primitive instance, under a drive strength, though
+    /// the name instantiated is a module, an interface or a program of the
+    /// design. One connection is legal there, so the count does not apply,
+    /// and `refuse_primitive_parts` reports the strength.
+    pub(in crate::elab) fn module_port_lists_under_a_strength(
+        &self,
+        file: usize,
+    ) -> Vec<TextRange> {
+        self.files[file]
+            .parse
+            .syntax()
+            .descendants()
+            .filter_map(ast::Instantiation::cast)
+            .filter(|inst| inst.drive_strength().is_some() && !inst.is_gate())
+            .filter(|inst| {
+                instantiation_target(inst)
+                    .and_then(|target| self.definition(&target))
+                    .is_some_and(|found| self.definitions[found].kind != DefinitionKind::Primitive)
+            })
+            .flat_map(|inst| inst.instances())
+            .filter_map(|instance| {
+                let list = instance.syntax().child_node(PORT_CONNECTIONS)?;
+                Some(list.first_token()?.text_range())
+            })
+            .collect()
+    }
 }
 
 /// The simple name of an lvalue that is one identifier, by the key an

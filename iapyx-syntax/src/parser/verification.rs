@@ -2117,7 +2117,7 @@ impl<'s> Parser<'s> {
     fn checker_instantiation(&mut self) {
         let mark = self.start(INSTANTIATION);
         self.instantiated_name();
-        self.instance(Self::property_actual_arg);
+        self.instance(Self::property_actual_arg, false);
         self.expect(SEMI);
         self.complete(mark);
     }
