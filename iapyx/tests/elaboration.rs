@@ -39159,6 +39159,249 @@ fn subroutine_body_ports_report_conflicts_and_invalid_parameters_once() {
     }
 }
 
+/// A program without its markers, and where each stood in it as
+/// `line:column`: `@` before the name the function declares twice, `#`
+/// before its first declaration.
+fn unmarked(text: &str, file: &str) -> (String, String, String) {
+    let mut program = String::with_capacity(text.len());
+    let mut places = [0; 2];
+    for c in text.chars() {
+        match c {
+            '@' => places[0] = program.len(),
+            '#' => places[1] = program.len(),
+            _ => program.push(c),
+        }
+    }
+    let place = |at: usize| {
+        let line = program[..at].matches('\n').count() + 1;
+        let column = at - program[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        format!("{file}:{line}:{column}")
+    };
+    let (twice, first) = (place(places[0]), place(places[1]));
+    (program, twice, first)
+}
+
+/// A name a function declares twice is reported once, at the later
+/// declaration, with a note at the first, whether only a constant
+/// expression calls the function, only a process does or both do,
+/// whichever caller is written first, and with no call at all: the lowering
+/// declares the ports, the parameters and the variables of the function
+/// itself, so its report stands there and the constant reader's is not
+/// added, as a second variable declaration did not wait for a call. The
+/// statements of the body are lowered only for a call that runs: a name
+/// two of them declare twice is the constant reader's report alone, where
+/// only a constant expression calls the function. In both languages, read
+/// as IEEE 1800 for `int` and `foreach` (§12.7.3).
+#[test]
+fn a_name_a_function_declares_twice_is_reported_once_however_it_is_called() {
+    // Each function; the arguments of its calls; and whether its
+    // statements declare the name twice.
+    let functions = [
+        (
+            "function [15:0] f(input [3:0] #a);\n  parameter @a = 4;\n  f = a;\nendfunction",
+            "21",
+            false,
+        ),
+        (
+            "function [15:0] f(input [3:0] #a);\n  localparam @a = 4;\n  f = a;\nendfunction",
+            "21",
+            false,
+        ),
+        (
+            "function [15:0] f;\n  input [3:0] #a;\n  parameter @a = 4;\n  f = a;\nendfunction",
+            "21",
+            false,
+        ),
+        (
+            "function [15:0] f;\n  parameter #a = 4;\n  input [3:0] @a;\n  f = a;\nendfunction",
+            "21",
+            false,
+        ),
+        (
+            "function [15:0] f(input [3:0] x);\n  reg [3:0] #a;\n  parameter @a = 4;\n  f = \
+             a;\nendfunction",
+            "21",
+            false,
+        ),
+        (
+            "function [15:0] f(input [3:0] x);\n  parameter #a = 4;\n  parameter @a = 5;\n  \
+             f = a;\nendfunction",
+            "21",
+            false,
+        ),
+        (
+            "function [15:0] f(input [3:0] x);\n  reg [3:0] #a;\n  reg [3:0] @a;\n  f = \
+             a;\nendfunction",
+            "21",
+            false,
+        ),
+        (
+            "function [15:0] f(input [3:0] #a);\n  reg [3:0] @a;\n  f = a;\nendfunction",
+            "21",
+            false,
+        ),
+        (
+            "function [15:0] f;\n  input #a;\n  reg a;\n  reg @a;\n  f = a;\nendfunction",
+            "21",
+            false,
+        ),
+        (
+            "function [15:0] f(input [3:0] x);\n  begin : b\n    reg [3:0] #a;\n    reg \
+             [3:0] @a;\n  end\n  f = x;\nendfunction",
+            "21",
+            true,
+        ),
+        (
+            "function [15:0] f;\n  input [3:0] #a;\n  input [3:0] @a;\n  f = a;\nendfunction",
+            "21, 21",
+            false,
+        ),
+        (
+            "function [15:0] f(input [3:0] x);\n  reg [3:0] #b;\n  begin : @b\n    f = \
+             x;\n  end\nendfunction",
+            "21",
+            true,
+        ),
+        (
+            "function [15:0] f(input int x);\n  int m [2][2];\n  foreach (m[#i, @i])\n    f \
+             = x;\nendfunction",
+            "21",
+            true,
+        ),
+    ];
+    // Read as Verilog-2005, the last function is not read: `int` and
+    // `foreach` are of IEEE 1800 (§6.11, §12.7.3).
+    let readers: [(Reader, &str, usize); 2] = [
+        (plain, "top.v", functions.len() - 1),
+        (systemverilog, "top.sv", functions.len()),
+    ];
+    for (read, file, rows) in readers {
+        for (row, (function, actuals, in_statements)) in functions.iter().enumerate() {
+            if row >= rows {
+                continue;
+            }
+            let at = function.find('@').unwrap();
+            let name: String = function[at + 1..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            // The callers inside the module, then whether a call runs and
+            // whether a constant expression calls the function.
+            for (callers, runs, reads) in [
+                ("", false, false),
+                ("wire [f({a})-1:0] w;", false, true),
+                ("localparam P = f({a});", false, true),
+                ("initial $display(f({a}));", true, false),
+                (
+                    "wire [f({a})-1:0] w;\ninitial $display(f({a}));",
+                    true,
+                    true,
+                ),
+                (
+                    "initial $display(f({a}));\nwire [f({a})-1:0] w;",
+                    true,
+                    true,
+                ),
+            ] {
+                let callers = callers.replace("{a}", actuals);
+                let (program, twice, first) = unmarked(
+                    &format!("module top;\n  {function}\n  {callers}\nendmodule\n"),
+                    file,
+                );
+                let found = read(&program);
+                let lowered = !in_statements || runs;
+                let mut expected = Vec::new();
+                if lowered {
+                    expected.push(format!(
+                        "{twice}: error: `{name}` is declared twice in one scope"
+                    ));
+                    expected.push(format!("{first}: note: it was declared here"));
+                } else if reads {
+                    // The constant reader's own word, without a note.
+                    let scope = if function.contains("foreach") {
+                        "the header of this `foreach`"
+                    } else {
+                        "this scope"
+                    };
+                    expected.push(format!(
+                        "{twice}: error: `{name}` is declared twice in {scope}"
+                    ));
+                }
+                if *actuals == "21, 21" && runs {
+                    // The first of the two ports is the argument, so a call
+                    // that gives both is refused.
+                    let call =
+                        program.find("initial $display(f(").unwrap() + "initial $display(".len();
+                    let line = program[..call].matches('\n').count() + 1;
+                    let column = call - program[..call].rfind('\n').map_or(0, |n| n + 1) + 1;
+                    expected.push(format!(
+                        "{file}:{line}:{column}: error: the function `f` takes 1 argument, \
+                         and the call gives 2"
+                    ));
+                }
+                assert_eq!(lines(&found), expected, "{program}");
+            }
+        }
+    }
+}
+
+/// A variable declaration above its port direction is read ahead of the
+/// body when the type of an argument needs it. It declares the argument as
+/// it does where the body reads it below the port (IEEE 1800-2017 §13.3,
+/// §13.4): the port gives the object its direction, and nothing is declared
+/// twice, whether a constant expression calls the function or a process
+/// does. A range the two declarations write differently is refused where a
+/// call runs, as it is below the port.
+#[test]
+fn a_port_completes_the_variable_declaration_above_it_that_was_read_ahead() {
+    let readers: [(Reader, &str); 2] = [(plain, "top.v"), (systemverilog, "top.sv")];
+    for (read, file) in readers {
+        for (port, refused) in [
+            ("input c;", false),
+            ("input [3:0] c;", false),
+            ("input [7:0] c;", true),
+        ] {
+            for callers in ["initial $display(f(1, 1, 1));", "wire [f(1, 1, 1):1] w;"] {
+                let found = read(&format!(
+                    "module top; function integer f;\n  reg [3:0] c; input a; input \
+                     [$bits(a)-1:0] b;\n  {port}\n  localparam J = $bits(c); reg [J-1:0] a;\n  \
+                     f = $bits(c) + a; endfunction\n  {callers}\nendmodule\n"
+                ));
+                let (routine, _) = subroutine(&found, "f");
+                assert_eq!(routine.arguments.len(), 3, "{port}: {}", found.render());
+                let c = found.design.lookup(routine.own, "c").unwrap();
+                assert_eq!(
+                    found.design.object(c).port,
+                    Some(Direction::Input),
+                    "{port}: {}",
+                    found.render()
+                );
+                if !refused {
+                    assert!(found.diagnostics.is_empty(), "{port}: {}", found.render());
+                }
+            }
+            let found = read(&format!(
+                "module top; function integer f;\n  reg [3:0] c; input a; input \
+                 [$bits(a)-1:0] b;\n  {port}\n  localparam J = $bits(c); reg [J-1:0] a;\n  \
+                 f = $bits(c) + a; endfunction\n  initial $display(f(1, 1, 1));\nendmodule\n"
+            ));
+            let declared = problems(&found, Severity::Error)
+                .into_iter()
+                .filter(|error| error.contains("declared as"))
+                .collect::<Vec<_>>();
+            let expected = if refused {
+                vec![format!(
+                    "{file}:2:13: the argument `c` is declared as `logic [7:0]` and as \
+                     `logic [3:0]`"
+                )]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(declared, expected, "{port}: {}", found.render());
+        }
+    }
+}
+
 // ---- a long expression ------------------------------------------------------
 
 fn with_long_binary_chain(stack_mib: usize, check: impl FnOnce(&str) + Send + 'static) {
