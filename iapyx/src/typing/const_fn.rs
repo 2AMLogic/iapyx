@@ -421,6 +421,10 @@ impl<'a> Evaluator<'a> {
             if typed.ty == DataType::Error {
                 break Self::poison();
             }
+            // A void call cannot supply a port default, regardless of its body.
+            if target.is_some() && typed.ty == DataType::Void {
+                break typed;
+            }
             match self.check_skipped_reads(node, &reads, active_defaults) {
                 Ok(true) => {
                     if !reads.borrow_mut().fold_deferred_dimensions() {
@@ -515,6 +519,7 @@ impl<'a> Evaluator<'a> {
         let mut inner = self.in_scope(scope);
         inner.lowered_formals = lowered_formals;
         inner.diags = &mut diagnostics;
+        inner.spendings = inner.spendings.for_default_check();
         inner.skipped_reads = None;
         let ports: Vec<_> = function.ports().collect();
         active.push(function.clone());
@@ -1116,15 +1121,14 @@ impl<'a> Evaluator<'a> {
                 bound: &variables,
                 constant_call: want,
             };
-            let read_default = |evaluator: &mut Self, default: &SyntaxNode| {
-                let probing_constant = evaluator.probing_constant;
-                let mut default_in = evaluator.in_scope(&default_scope);
-                default_in.probing_constant = probing_constant;
-                default_in.port_default(default, &port_type, want)
-            };
+            let probing_constant = self.probing_constant;
             let evaluated = match supplied {
                 Some(argument) => self.argument_typed(argument, &port_type, want),
-                None => read_default(self, &port.default_value()?),
+                None => {
+                    let mut inner = self.in_scope(&default_scope);
+                    inner.probing_constant = probing_constant;
+                    inner.port_default(&port.default_value()?, &port_type, want)
+                }
             };
             if evaluated.ty == DataType::Error {
                 return None;
@@ -1147,10 +1151,14 @@ impl<'a> Evaluator<'a> {
                 return None;
             }
             // A default the call does not use is a default of the constant
-            // function still (§13.4.3).
-            if want && supplied.is_some() {
+            // function still (§13.4.3). The skipped-expression walk checks
+            // those defaults itself. Its private predicate folds only need
+            // the supplied value, including in a default that calls itself.
+            if want && supplied.is_some() && !self.folding_value {
                 if let Some(default) = port.default_value() {
-                    self.check_unused_default(name, port_name, default, read_default)?;
+                    let mut inner = self.in_scope(&default_scope);
+                    inner.probing_constant = probing_constant;
+                    inner.check_unused_default(name, port_name, default, &port_type)?;
                 }
             }
             let value = if !want && self.folding_skipped_predicates() {
@@ -1183,26 +1191,26 @@ impl<'a> Evaluator<'a> {
     /// well: a constant function may have default argument values, but any
     /// of them shall be one (IEEE 1800-2017 §13.4.3), and the argument the
     /// call supplies decides the value passed and nothing more. The default
-    /// is read for a value where the function was declared, among the
-    /// arguments as variables. A successful check is independent of the
-    /// supplied values, so subsequent calls can reuse it.
+    /// is checked as a skipped expression in the declaration scope. The
+    /// caller needs its constant reads checked, but never needs its value.
     fn check_unused_default(
         &mut self,
         name: &str,
         port_name: &str,
         default: SyntaxNode,
-        read_default: impl FnOnce(&mut Self, &SyntaxNode) -> Evaluated,
+        port_type: &DataType,
     ) -> Option<()> {
         let key = (default, self.probing_constant);
         if self.checked_unused_defaults.borrow().contains(&key) {
             return Some(());
         }
         let errors = self.diags.error_count();
-        let evaluated = read_default(self, &key.0);
+        self.spendings = self.spendings.for_default_check();
+        let evaluated = self.skipped_expression(&key.0, Some(port_type), &mut Vec::new());
         if evaluated.ty == DataType::Error {
             return None;
         }
-        if evaluated.value.is_none() {
+        if evaluated.ty == DataType::Void {
             self.nonconstant_default(key.0.text_range(), name, port_name);
             return None;
         }

@@ -15881,6 +15881,49 @@ fn a_call_in_a_local_initializer_counts_toward_the_call_depth() {
 }
 
 #[test]
+fn unused_defaults_preserve_the_callers_evaluation_budget() {
+    let scope = scope_of_sv(
+        "function automatic int count(input int n);
+             int k = 0; repeat (n) k++; return k;
+         endfunction
+         function automatic int g(input int n);
+             if (n == 0) return 0; return 1 + g(n-1);
+         endfunction
+         function automatic int f(input int x=count(200), input int y={count(20){1'b0}}, input int z=g(10));
+             return x;
+         endfunction",
+    );
+    // count(200) exceeds the budget. count(20) fits once, and typing the
+    // replication also needs its count. The last default calls a helper
+    // whose value would exceed the recursion limit.
+    let options = Options {
+        max_steps: 70,
+        max_call_depth: 4,
+        ..Options::default()
+    };
+    for (call, expected) in [("f(count(20), 8, 9)", 20), ("0 && f(1, 8, 9)", 0)] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::with_options(&scope, &mut diagnostics, options)
+            .evaluate(&expr_sv(call), None);
+        assert!(diagnostics.is_empty(), "{call}: {:?}", diagnostics.all());
+        assert_eq!(value.and_then(|v| v.to_i128()), Some(expected), "{call}");
+    }
+    for (call, limit) in [
+        ("f(, 8, 9)", "did not finish within 70 statements"),
+        ("f(1, 8)", "deeper than 4 levels"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::with_options(&scope, &mut diagnostics, options)
+            .evaluate(&expr_sv(call), None);
+        assert!(value.is_none(), "{call}");
+        assert!(
+            diagnostics.messages().iter().any(|m| m.contains(limit)),
+            "{call}: {:?}",
+            diagnostics.all()
+        );
+    }
+}
+#[test]
 fn constant_function_blocks_and_for_loops_restore_shadowed_locals() {
     let scope = scope_of_sv(
         "function automatic int shadow(input int x); int sum; sum = 0; \

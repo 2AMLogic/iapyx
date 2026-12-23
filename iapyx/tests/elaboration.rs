@@ -31466,17 +31466,23 @@ fn short_circuit_calls_check_the_same_defaults_as_direct_calls() {
                 Some(int_const(skipped_value.unwrap_or(direct_value)))
             );
         }
-        if let Some(value) = skipped_value {
-            // Checking the default's reads does not run a recursive helper.
-            let recursive = "function automatic int g(); return g(); endfunction\n\
-                             function automatic int f(input int b=g()); return b; endfunction";
-            let found = read(recursive, prefix, "f(9)");
+        // Checking an unused default never needs the result of an endless
+        // recursion. A call in a predicate can also supply its own input.
+        for declarations in [
+            "function automatic int g(); return g(); endfunction
+             function automatic int f(input int b=g()); return b; endfunction",
+            "int v; function automatic int f(input int b=f(1) ? 2 : v); return b; endfunction",
+        ] {
+            let found = read(declarations, prefix, "f(9)");
             assert!(
                 found.diagnostics.is_empty(),
                 "{prefix}f(9): {}",
                 found.render()
             );
-            assert_eq!(top_parameter(&found, "Q"), Some(int_const(value)));
+            assert_eq!(
+                top_parameter(&found, "Q"),
+                Some(int_const(skipped_value.unwrap_or(9)))
+            );
         }
     }
 }

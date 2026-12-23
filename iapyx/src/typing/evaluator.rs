@@ -90,6 +90,24 @@ pub(crate) struct Spendings {
     pub(crate) steps: Cell<u64>,
     pub(super) declaration_steps: Cell<u64>,
     pub(crate) calls: Cell<u32>,
+    checking_default: bool,
+}
+
+impl Spendings {
+    /// Typing an unused default can need values, e.g. a replication count.
+    /// Give this check its own statement allowance, shared by its nested
+    /// checks, while retaining the actual expression and call stack depth.
+    pub(super) fn for_default_check(self: &Rc<Self>) -> Rc<Self> {
+        if self.checking_default {
+            return Rc::clone(self);
+        }
+        Rc::new(Self {
+            depth: self.depth.clone(),
+            calls: self.calls.clone(),
+            checking_default: true,
+            ..Self::default()
+        })
+    }
 }
 
 /// The width and the signedness an expression takes from its context.

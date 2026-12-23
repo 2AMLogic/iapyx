@@ -13790,6 +13790,10 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
                   function automatic int f(input int x); return g(x, 9); endfunction";
     let constant = "function automatic int f(input int a, input int b = K + 1); return b; \
                     endfunction";
+    let deep = "function automatic int g(input int n);
+                    if (n == 0) return 0; return 1 + g(n - 1);
+                endfunction
+                function automatic int f(input int a, input int b = g(100)); return a; endfunction";
     let with_g = |body: &str| {
         format!(
             "int v; function automatic int g(input int x = v); return x; endfunction\n  \
@@ -13832,6 +13836,8 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
     // What each of Icarus Verilog and Verilator prints, `None` where it
     // refuses the program. Elaboration refuses where Icarus Verilog does.
     let programs = [
+        (deep, "f(4, 9)", Some("q=4"), Some("q=4")),
+        (deep, "0 && f(4, 9)", Some("q=0"), Some("q=0")),
         (module_variable, "f(4, 9)", None, None),
         (module_variable, "f(.a(4), .b(9))", None, None),
         (argument, "f(4, 9)", None, Some("q=9")),
