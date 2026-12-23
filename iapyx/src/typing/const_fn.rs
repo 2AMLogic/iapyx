@@ -3541,19 +3541,13 @@ impl Frame<'_> {
         let comparison = match CaseComparison::of(&types) {
             Ok(comparison) => comparison,
             Err(index) => {
-                let rule = match (index, types.contains(&DataType::String)) {
-                    (0, true) => "the selector of a `case` shall be integral or a string where an arm is a string",
-                    (0, false) => "the selector of a `case` shall be integral, a real or a string",
-                    (_, true) => "an arm of a `case` beside a string shall be a string or an integral value",
-                    (_, false) => "an arm of a `case` shall be integral, a real or a string",
-                };
                 let at = index
                     .checked_sub(1)
                     .map_or(&selector, |item| &items[item].0);
                 return fail(
                     evaluator,
                     at.text_range(),
-                    format!("{rule}, and this is a {}", types[index]),
+                    CaseComparison::refused(&types, index),
                 );
             }
         };

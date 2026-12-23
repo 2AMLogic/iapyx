@@ -5801,3 +5801,253 @@ fn a_delay_that_is_an_expression_requires_parentheses() {
         assert!(ends_with_tail(&parsed), "{item}");
     }
 }
+
+/// An instance of a user-defined primitive takes an optional drive strength
+/// and an optional `delay2` before its instances (Annex A
+/// `udp_instantiation`; A.2.2.3 `delay2`): a `delay_value` without
+/// parentheses, or one or two expressions in parentheses, each possibly a
+/// `min:typ:max`. The parser does not know that the name is a primitive's,
+/// so a `#( ... )` that is also the text of a module's ordered parameter
+/// values is read as those. Only a drive strength before it, which a module
+/// instance cannot have, or a `min:typ:max` inside it makes it a delay. The
+/// second is ambiguous with an IEEE 1800 ordered parameter value, which may
+/// be a `min:typ:max`; the parser resolves it to a delay, and elaboration
+/// reports it on an instance of a module. `Instantiation::drive_strength`,
+/// `::delay` and `::params` give each.
+#[test]
+fn a_primitive_instance_reads_its_drive_strength_and_its_delay() {
+    // The instantiation, and what it reads as: its drive strength, its
+    // delay, its parameter values and its instances.
+    for (source, strength, delay, params, instances) in [
+        (
+            "ud #1 u1 (o, x, y);",
+            None,
+            Some("#1"),
+            None,
+            &["u1 (o, x, y)"][..],
+        ),
+        (
+            "ud #1.5 u1 (o, x, y);",
+            None,
+            Some("#1.5"),
+            None,
+            &["u1 (o, x, y)"][..],
+        ),
+        (
+            "ud #d u1 (o, x, y);",
+            None,
+            Some("#d"),
+            None,
+            &["u1 (o, x, y)"][..],
+        ),
+        (
+            "ud #1 u1 (o, x, y), u2 (o2, x, y);",
+            None,
+            Some("#1"),
+            None,
+            &["u1 (o, x, y)", "u2 (o2, x, y)"][..],
+        ),
+        (
+            "ud #1 (o, x, y);",
+            None,
+            Some("#1"),
+            None,
+            &["(o, x, y)"][..],
+        ),
+        (
+            "ud #(1:2:3) u1 (o, x, y);",
+            None,
+            Some("#(1:2:3)"),
+            None,
+            &["u1 (o, x, y)"][..],
+        ),
+        (
+            "ud #(1:2:3, 4:5:6) u1 (o, x, y);",
+            None,
+            Some("#(1:2:3, 4:5:6)"),
+            None,
+            &["u1 (o, x, y)"][..],
+        ),
+        // The text of a module's ordered parameter values, which stays
+        // theirs: the parser does not know what the name is.
+        (
+            "ud #(1) u1 (o, x, y);",
+            None,
+            None,
+            Some("#(1)"),
+            &["u1 (o, x, y)"][..],
+        ),
+        (
+            "ud #(1, 2) u1 (o, x, y);",
+            None,
+            None,
+            Some("#(1, 2)"),
+            &["u1 (o, x, y)"][..],
+        ),
+        (
+            "ud #(1, 2, 3) u1 (o, x, y);",
+            None,
+            None,
+            Some("#(1, 2, 3)"),
+            &["u1 (o, x, y)"][..],
+        ),
+        (
+            "ud #(c ? 1 : 2) u1 (o, x, y);",
+            None,
+            None,
+            Some("#(c ? 1 : 2)"),
+            &["u1 (o, x, y)"][..],
+        ),
+        (
+            "ud #(c ? a[3:0] : b, d) u1 (o, x, y);",
+            None,
+            None,
+            Some("#(c ? a[3:0] : b, d)"),
+            &["u1 (o, x, y)"][..],
+        ),
+        (
+            "ud #(.p(1)) u1 (o, x, y);",
+            None,
+            None,
+            Some("#(.p(1))"),
+            &["u1 (o, x, y)"][..],
+        ),
+        // A drive strength names a primitive, so its `#( ... )` is a delay.
+        (
+            "ud (strong0, strong1) u1 (o, x, y);",
+            Some("(strong0, strong1)"),
+            None,
+            None,
+            &["u1 (o, x, y)"][..],
+        ),
+        (
+            "ud (strong0, strong1) #1 u1 (o, x, y);",
+            Some("(strong0, strong1)"),
+            Some("#1"),
+            None,
+            &["u1 (o, x, y)"][..],
+        ),
+        (
+            "ud (pull0, highz1) #(1) u1 (o, x, y);",
+            Some("(pull0, highz1)"),
+            Some("#(1)"),
+            None,
+            &["u1 (o, x, y)"][..],
+        ),
+        (
+            "ud (supply0, weak1) #(1, 2) u1 (o, x, y), u2 (o2, x, y);",
+            Some("(supply0, weak1)"),
+            Some("#(1, 2)"),
+            None,
+            &["u1 (o, x, y)", "u2 (o2, x, y)"][..],
+        ),
+        (
+            "ud (highz0, supply1) #(1:2:3, 4:5:6) u1 (o, x, y);",
+            Some("(highz0, supply1)"),
+            Some("#(1:2:3, 4:5:6)"),
+            None,
+            &["u1 (o, x, y)"][..],
+        ),
+    ] {
+        let parsed = ok(&format!("module m; {source} endmodule"));
+        let root = parsed.syntax();
+        let instantiation =
+            ast::Instantiation::cast(root.descendant(INSTANTIATION).unwrap()).unwrap();
+        assert!(!instantiation.is_gate(), "{source}");
+        assert_eq!(instantiation.target(), Some("ud"), "{source}");
+        let read = (
+            instantiation
+                .drive_strength()
+                .map(|node| node.text().to_string()),
+            instantiation
+                .delay()
+                .map(|delay| delay.syntax().text().to_string()),
+            instantiation.params().map(|node| node.text().to_string()),
+            instantiation
+                .instances()
+                .map(|instance| instance.syntax().text().to_string())
+                .collect::<Vec<_>>(),
+        );
+        let expected = (
+            strength.map(str::to_string),
+            delay.map(str::to_string),
+            params.map(str::to_string),
+            instances
+                .iter()
+                .map(|instance| instance.to_string())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(read, expected, "{source}");
+    }
+
+    // A bare delay holds one `EXPR`, the name, and a parenthesised delay
+    // holds its values, each possibly a `min:typ:max`.
+    let parsed = ok("module m; ud #d u1 (o, x, y); endmodule");
+    let delay = parsed.syntax().descendant(DELAY).unwrap();
+    let values: Vec<_> = delay.children().collect();
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].kind(), EXPR);
+    let held: Vec<_> = values[0].children().map(|child| child.kind()).collect();
+    assert_eq!(held, [PATH_EXPR]);
+    let parsed = ok("module m; ud #(1:2:3, 4) u1 (o, x, y); endmodule");
+    let delay = parsed.syntax().descendant(DELAY).unwrap();
+    assert_eq!(delay.descendant(MIN_TYP_MAX).unwrap().text(), "1:2:3");
+    let values: Vec<_> = ast::Delay::cast(delay.clone())
+        .unwrap()
+        .values()
+        .map(|value| value.text().to_string())
+        .collect();
+    assert_eq!(values, ["1:2:3", "4"]);
+}
+
+/// The delay of a primitive instance without parentheses is a `delay_value`
+/// (A.2.2.3), as it is for a net, an assignment, a gate and a statement.
+/// Any other expression is reported once, at the first token the delay
+/// cannot hold, and the item after the instance is still read.
+#[test]
+fn a_bare_delay_of_a_primitive_instance_that_is_an_expression_requires_parentheses() {
+    let message = "a delay that is an expression requires parentheses";
+    // The delay, and where in it the diagnostic stands.
+    for (delay, token) in [
+        ("#d + 1", "+"),
+        ("#1 + 1", "+"),
+        ("#-1", "-"),
+        ("#!d", "!"),
+        ("#8'd5", "'d"),
+        ("#a[0]", "["),
+        ("#1:2:3", ":"),
+        ("#top.t", "."),
+        ("#$time", "$time"),
+        ("#{o, x}", "{"),
+    ] {
+        for strength in ["", " (strong0, strong1)"] {
+            let item = format!("ud{strength} {delay} u1 (o, x, y);");
+            let source = format!("module m;\n  {item}\n  wire tail;\nendmodule\n");
+            let parsed = parse(&source);
+            let (line, column) = position(&source, delay);
+            let column = column + 1 + delay[1..].find(token).unwrap() as u32;
+            assert_eq!(
+                parsed.render("m.v"),
+                format!("m.v:{line}:{column}: error: {message}\n"),
+                "{item}"
+            );
+            assert_eq!(parsed.syntax().text(), source);
+            assert!(ends_with_tail(&parsed), "{item}");
+        }
+    }
+
+    // No delay at all before the `;`.
+    let item = "ud (strong0, strong1) #;";
+    let source = format!("module m;\n  {item}\n  wire tail;\nendmodule\n");
+    let parsed = parse(&source);
+    let (line, column) = position(&source, "#;");
+    assert_eq!(
+        parsed.render("m.v"),
+        format!(
+            "m.v:{line}:{}: error: expected a delay, found `;`\n",
+            column + 1
+        )
+    );
+    assert_eq!(parsed.syntax().text(), source);
+    assert!(ends_with_tail(&parsed));
+}
