@@ -238,6 +238,10 @@
 //! holds each reference to its own verdict. A static method has no object
 //! (§8.10), and a call after the name of the class or outside a class
 //! names none: both references refuse those and the resolver reports them.
+//! `builtin_methods_in_the_body_of_a_class_match_the_references` does the
+//! same for the other places in a class, an initializer, a constraint, a
+//! covergroup and a dimension (§8.7, §8.11, §18.5.12), and for the calls
+//! without parentheses (§13.5.5).
 //!
 //! The programs with a base class a typedef names (IEEE 1800 §6.18, §8.26)
 //! are among `ACCEPTED` and `REJECTED`: a typedef of a class type is
@@ -4367,6 +4371,313 @@ fn a_method_named_through_its_package_follows_the_standard() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A constraint declared outside its class, `constraint D::k { ... }`
+/// (IEEE 1800 §18.5.1), with what Verilator 5.054 and the resolver report,
+/// each by a fragment, and nothing for a program accepted. Icarus Verilog
+/// 13.0 refuses the prototype of a constraint at syntax, so Verilator is the
+/// one reference. Each program ends with a module `top` that constructs a
+/// `D`, unless it declares `top` itself.
+struct OutsideConstraint<'a> {
+    name: &'a str,
+    program: &'a str,
+    verilator: &'a [&'a str],
+    ours: &'a [&'a str],
+}
+
+/// Holds Verilator and the resolver each to its own verdict on each program.
+fn check_outside_constraints(scratch: &str, programs: &[OutsideConstraint<'_>]) {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let work = Scratch::new("iapyx-names", scratch);
+    let mut failures = Vec::new();
+    for (index, probe) in programs.iter().enumerate() {
+        let name = probe.name;
+        let mut program = probe.program.to_owned();
+        if !program.contains("module top;") {
+            program.push_str("module top; D q = new; endmodule\n");
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        let ours = ours(&program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        if !ours_as_expected(&ours, probe.ours) {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let verdict = verilator(&source);
+        if !verdict_as_expected(&verdict, probe.verilator) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Verilator 5.054 and the resolver agree on a constraint whose block is
+/// written outside its class, in the scope of the class and after it (IEEE
+/// 1800 §18.5.1). Each reads the names of the block in the class, whatever
+/// the enclosing scope declares, and the block declares no name in that
+/// scope. Each refuses a name nothing declares, a block for no prototype, a
+/// second block and one before the class. Where they differ is
+/// `external_constraint_disagreements_with_verilator_follow_the_standard`.
+#[test]
+fn external_constraints_agree_with_verilator() {
+    macro_rules! class {
+        () => {
+            "class D; rand int d; extern constraint k; endclass\n"
+        };
+    }
+    macro_rules! block {
+        () => {
+            "constraint D::k { d > 3; }\n"
+        };
+    }
+    const NO_PROTOTYPE: &str = "extern not found that declares 'k'";
+    const SECOND: &str = "Duplicate declaration of constraint: 'k'";
+    const NO_CLASS: &str = "Package/class for 'External definition :: reference' not found: 'D'";
+    let accepted = |name, program| OutsideConstraint {
+        name,
+        program,
+        verilator: &[],
+        ours: &[],
+    };
+    check_outside_constraints(
+        "external-constraints",
+        &[
+            accepted("a property of the class", concat!(class!(), block!())),
+            accepted(
+                "a property a variable of the unit has the name of",
+                concat!("int d;\n", class!(), block!()),
+            ),
+            accepted(
+                "an inherited property",
+                concat!(
+                    "class B; rand int e; endclass\n",
+                    "class D extends B; rand int d; extern constraint k; endclass\n",
+                    "constraint D::k { d > e; }\n",
+                ),
+            ),
+            accepted(
+                "a local property",
+                concat!(
+                    "class D; local rand int d; extern constraint k; endclass\n",
+                    block!(),
+                ),
+            ),
+            accepted(
+                "an enum literal of the class",
+                concat!(
+                    "class D; typedef enum {A, B} e_t; rand e_t d; extern constraint k; endclass\n",
+                    "constraint D::k { d == A; }\n",
+                ),
+            ),
+            accepted(
+                "a method of the class",
+                concat!(
+                    "class D; rand int d; function int f(); return 3; endfunction\n",
+                    "  extern constraint k; endclass\n",
+                    "constraint D::k { d > f(); }\n",
+                ),
+            ),
+            accepted(
+                "a property through a handle",
+                concat!(
+                    "class H; rand int e; endclass\n",
+                    "class D; rand int d; rand H h; extern constraint k; endclass\n",
+                    "constraint D::k { d > h.e; }\n",
+                ),
+            ),
+            accepted(
+                "this and super",
+                concat!(
+                    "class B; rand int b; endclass\n",
+                    "class D extends B; rand int d; extern constraint k; endclass\n",
+                    "constraint D::k { this.d > super.b; }\n",
+                ),
+            ),
+            accepted(
+                "the implicit prototype",
+                concat!("class D; rand int d; constraint k; endclass\n", block!()),
+            ),
+            accepted(
+                "each form of a constraint",
+                concat!(
+                    "class D; rand int d, e; rand bit b; extern constraint k; endclass\n",
+                    "constraint D::k { solve b before d; b -> d > 3; if (b) e > 1; else e < 1;\n",
+                    "  d inside {1, [4:e]}; soft d > 2; }\n",
+                ),
+            ),
+            accepted(
+                "a parameterized class",
+                concat!(
+                    "class D #(int N = 4); rand int d; extern constraint k; endclass\n",
+                    "constraint D::k { d > N; }\n",
+                ),
+            ),
+            accepted(
+                "a parameter between the class and the block",
+                concat!(
+                    class!(),
+                    "parameter P = 3;\n",
+                    "constraint D::k { d > P; }\n",
+                ),
+            ),
+            accepted(
+                "a class and its block in a package",
+                concat!(
+                    "package pk;\n",
+                    class!(),
+                    block!(),
+                    "endpackage\n",
+                    "module top; pk::D q = new; endmodule\n",
+                ),
+            ),
+            accepted(
+                "a class and its block in a module",
+                concat!(
+                    "module top;\n",
+                    class!(),
+                    block!(),
+                    "D q = new; endmodule\n"
+                ),
+            ),
+            accepted(
+                "two classes with a constraint of one name",
+                concat!(
+                    class!(),
+                    block!(),
+                    "class E; rand int e; extern constraint k; endclass\n",
+                    "constraint E::k { e > 3; }\n",
+                ),
+            ),
+            accepted(
+                "a variable of the scope with the name of the constraint",
+                concat!(class!(), "int k;\n", block!()),
+            ),
+            accepted(
+                "constraint_mode of the constraint",
+                concat!(
+                    class!(),
+                    block!(),
+                    "module top; D q = new; initial q.k.constraint_mode(0); endmodule\n",
+                ),
+            ),
+            OutsideConstraint {
+                name: "a name nothing declares",
+                program: concat!(class!(), "constraint D::k { d > nosuch; }\n"),
+                verilator: &["Can't find definition of variable: 'nosuch'"],
+                ours: &["`nosuch` is not declared"],
+            },
+            OutsideConstraint {
+                name: "a class with no prototype",
+                program: concat!("class D; rand int d; endclass\n", block!()),
+                verilator: &[NO_PROTOTYPE],
+                ours: &["`D` declares no constraint `k`"],
+            },
+            OutsideConstraint {
+                name: "a name that is no class",
+                program: concat!("int D;\n", block!(), "module top; endmodule\n"),
+                verilator: &[NO_CLASS],
+                ours: &["`D::k` names `D`, which the scope does not declare as a class"],
+            },
+            OutsideConstraint {
+                name: "a second block",
+                program: concat!(class!(), block!(), block!()),
+                verilator: &[SECOND],
+                ours: &["`D::k` is declared outside the class again"],
+            },
+            OutsideConstraint {
+                name: "a constraint with its block in the class",
+                program: concat!(
+                    "class D; rand int d; constraint k { d > 1; } endclass\n",
+                    block!(),
+                ),
+                verilator: &[SECOND],
+                ours: &["the constraint `k` of `D` has its block in the class"],
+            },
+            OutsideConstraint {
+                name: "a pure constraint",
+                program: concat!(
+                    "virtual class D; rand int d; pure constraint k; endclass\n",
+                    block!(),
+                    "class E extends D; constraint k { d > 3; } endclass\n",
+                    "module top; E q = new; endmodule\n",
+                ),
+                verilator: &[SECOND],
+                ours: &["the constraint `k` of `D` is pure"],
+            },
+            OutsideConstraint {
+                name: "a block before the class",
+                program: concat!(block!(), class!()),
+                verilator: &[NO_CLASS],
+                ours: &["`D::k` is declared before the class `D`"],
+            },
+        ],
+    );
+}
+
+/// Where Verilator 5.054 differs from IEEE 1800-2017 on a constraint
+/// declared outside its class, the resolver follows the standard. §18.5.1:
+/// the block is in the scope of the class, so one in a module for a class
+/// of the compilation unit is outside it; Verilator reads it. A nested
+/// class is declared in the scope of its outer class (§8.23), where its
+/// constraint is completed, and a class is named through its package
+/// (§26.2) and through `$unit` (§3.12.1) there as anywhere, as in
+/// `function int pk::D::m()`; Verilator refuses the first at syntax and the
+/// others as unsupported.
+#[test]
+fn external_constraint_disagreements_with_verilator_follow_the_standard() {
+    const UNSUPPORTED: &str = "Unsupported: extern constraint definition with class-in-class";
+    check_outside_constraints(
+        "external-constraints-differ",
+        &[
+            OutsideConstraint {
+                name: "a block in another scope than the class",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass\n",
+                    "module top; constraint D::k { d > 3; }\n",
+                    "D q = new; endmodule\n",
+                ),
+                verilator: &[],
+                ours: &["`D::k` is declared in another scope than the class `D`"],
+            },
+            OutsideConstraint {
+                name: "a nested class, in the class that declares it",
+                program: concat!(
+                    "class C; class D; rand int d; extern constraint k; endclass\n",
+                    "constraint D::k { d > 3; } endclass\n",
+                    "module top; C::D q = new; endmodule\n",
+                ),
+                verilator: &["syntax error, unexpected IDENTIFIER-::"],
+                ours: &[],
+            },
+            OutsideConstraint {
+                name: "a class named through its package",
+                program: concat!(
+                    "package pk; class D; rand int d; extern constraint k; endclass\n",
+                    "constraint pk::D::k { d > 3; } endpackage\n",
+                    "module top; pk::D q = new; endmodule\n",
+                ),
+                verilator: &[UNSUPPORTED],
+                ours: &[],
+            },
+            OutsideConstraint {
+                name: "a class named through the unit",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass\n",
+                    "constraint $unit::D::k { d > 3; }\n",
+                ),
+                verilator: &[UNSUPPORTED],
+                ours: &[],
+            },
+        ],
+    );
 }
 
 /// Icarus Verilog 13.0 reads no class, so Verilator 5.054 is the one
@@ -9666,7 +9977,9 @@ fn builtin_methods_a_class_calls_on_its_own_object_match_the_references() {
                 ),
                 verilator: "Cannot call non-static member function 'randomize' without object",
                 iverilog: "Enable of unknown task ``randomize''",
-                ours: &["`randomize` is not declared"],
+                ours: &[
+                    "`randomize` is a method of an object of the class `C`, so the static method `f` does not call it without an object (randomize)",
+                ],
             },
             Typed {
                 name: "after this in a static method",
@@ -9705,6 +10018,271 @@ fn builtin_methods_a_class_calls_on_its_own_object_match_the_references() {
             },
         ],
     );
+}
+
+/// Where else in a class the methods built into every object are read, and
+/// how they are read without parentheses (IEEE 1800 §8.7, §8.11, §13.5.5,
+/// §18.5.12), each program with the verdict of each reference. Icarus
+/// Verilog 13.0 has none of the methods and reads neither a constraint nor
+/// a covergroup, so it refuses every program. Verilator 5.054 agrees with
+/// the resolver on the initializer of a property, a constraint and a
+/// covergroup, except that it reads `get_randstate()` in the initializer
+/// of a static property, which has no object (§8.9). After it reports a
+/// mode method in a constraint it stops on an internal fault. It reads a
+/// method without parentheses as a statement only, and `randomize` on a
+/// handle too, where §13.5.5 makes them optional in any call.
+#[test]
+fn builtin_methods_in_the_body_of_a_class_match_the_references() {
+    struct Row {
+        name: String,
+        item: String,
+        verilator: &'static str,
+        iverilog: &'static str,
+        ours: Option<String>,
+    }
+    let mut rows = Vec::new();
+    let mut row = |name: &str, item: String, verilator, iverilog, ours: Option<String>| {
+        rows.push(Row {
+            name: name.to_owned(),
+            item,
+            verilator,
+            iverilog,
+            ours,
+        });
+    };
+    let method = |statement: String| format!("function void f(); {statement}; endfunction");
+    let no_object = |method: &str, owner: &str, place: &str, written: &str| {
+        Some(format!(
+            "`{method}` is a method of an object of the class `{owner}`, so {place} does not call it without an object ({written})"
+        ))
+    };
+    let without_object = "Cannot call non-static member function 'randomize' without object";
+    let no_constraint = "sorry: Constraint declarations not supported";
+    let property = "the initializer of the static property `y`";
+    for (prefix, owner) in [("this.", "C"), ("", "C"), ("super.", "B")] {
+        let written = format!("{prefix}randomize");
+        row(
+            "the initializer of a property",
+            format!("int y = {prefix}randomize();"),
+            "",
+            match prefix {
+                "this." => "randomize is not a method of class C",
+                "super." => "randomize is not a method of class B",
+                _ => "No function named `randomize'",
+            },
+            None,
+        );
+        row(
+            "the initializer of a static property",
+            format!("static int y = {prefix}randomize();"),
+            without_object,
+            "No function named",
+            no_object("randomize", owner, property, &written),
+        );
+        row(
+            "a dimension",
+            format!("int a[{prefix}randomize()];"),
+            without_object,
+            "No function named",
+            no_object("randomize", owner, "a constant expression", &written),
+        );
+        row(
+            "a constraint",
+            format!("constraint k {{ x > {prefix}randomize(); }}"),
+            "",
+            no_constraint,
+            None,
+        );
+        for (mode, refused) in [
+            (
+                "rand_mode",
+                "'rand_mode()' with arguments cannot be called as a function",
+            ),
+            (
+                "constraint_mode",
+                "'constraint_mode()' with arguments cannot be called as a function",
+            ),
+        ] {
+            row(
+                "a mode method in a constraint",
+                format!("constraint k {{ {prefix}{mode}(0) > 0; }}"),
+                refused,
+                no_constraint,
+                Some(format!(
+                    "`{mode}` changes how an object is randomized, so a constraint does not call it ({prefix}{mode})"
+                )),
+            );
+        }
+        row(
+            "a mode method in an inline constraint",
+            method(format!(
+                "void'(randomize() with {{ x > {prefix}rand_mode(0); }})"
+            )),
+            "'rand_mode()' with arguments cannot be called as a function",
+            "syntax error",
+            Some(format!(
+                "`rand_mode` changes how an object is randomized, so a constraint does not call it ({prefix}rand_mode)"
+            )),
+        );
+        row(
+            "a covergroup",
+            format!(
+                "covergroup g; coverpoint {prefix}randomize(); endgroup function new(); g = new; endfunction"
+            ),
+            if prefix == "super." {
+                "'super' used on non-extended class"
+            } else {
+                ""
+            },
+            "syntax error",
+            None,
+        );
+        for statement in [
+            format!("{prefix}randomize"),
+            format!("void'({prefix}randomize)"),
+        ] {
+            row(
+                "a statement without parentheses",
+                method(statement),
+                "",
+                "Enable of unknown task",
+                None,
+            );
+        }
+        for (value, verilator) in [
+            (
+                format!("s = {prefix}get_randstate"),
+                "Can't find definition of variable",
+            ),
+            (
+                format!("x = {prefix}randomize"),
+                "Can't find definition of variable",
+            ),
+            (
+                format!("if (!{prefix}randomize) x = 1"),
+                "Can't find definition of variable",
+            ),
+            (
+                format!("x = {prefix}get_randstate.len()"),
+                "Can't find definition of scope/variable",
+            ),
+        ] {
+            row(
+                "a value without parentheses",
+                method(value),
+                verilator,
+                "Unable to elaborate",
+                None,
+            );
+        }
+        row(
+            "a method that needs an argument, without parentheses",
+            method(format!("x = {prefix}srandom")),
+            "Can't find definition of variable",
+            "Unable to elaborate",
+            Some("`srandom` is not declared".to_owned()),
+        );
+    }
+    for (value, verilator) in [
+        ("x = h.randomize", ""),
+        (
+            "s = h.get_randstate",
+            "Member 'get_randstate' not found in class 'C'",
+        ),
+        (
+            "x = h.get_randstate.len()",
+            "Member 'get_randstate' not found in class 'C'",
+        ),
+    ] {
+        row(
+            "a value without parentheses on a handle",
+            format!("C h; {}", method(value.to_owned())),
+            verilator,
+            "Unable to elaborate",
+            None,
+        );
+    }
+    row(
+        "get_randstate() in the initializer of a static property",
+        "static string y = this.get_randstate();".to_owned(),
+        "",
+        "No function named",
+        no_object("get_randstate", "C", property, "this.get_randstate"),
+    );
+    row(
+        "a value without parentheses in a static method",
+        "static string t; static function void f(); t = get_randstate; endfunction".to_owned(),
+        "Can't find definition of variable",
+        "Unable to elaborate",
+        no_object(
+            "get_randstate",
+            "C",
+            "the static method `f`",
+            "get_randstate",
+        ),
+    );
+    row(
+        "a static property of a nested class",
+        "class Inner; static int y = this.randomize(); endclass".to_owned(),
+        without_object,
+        "syntax error",
+        no_object("randomize", "Inner", property, "this.randomize"),
+    );
+    row(
+        "a declaration of the name",
+        "string get_randstate; function void f(); s = get_randstate; x = get_randstate.len(); endfunction"
+            .to_owned(),
+        "",
+        "sorry: Method name nesting is not supported yet",
+        None,
+    );
+    let programs: Vec<(String, String)> = rows
+        .iter()
+        .map(|row| {
+            (
+                format!("{}: {}", row.name, row.item),
+                format!(
+                    "class B; endclass\nclass C extends B;\n  rand int x;\n  string s;\n  {}\nendclass\nmodule top; C c = new; endmodule\n",
+                    row.item
+                ),
+            )
+        })
+        .collect();
+    let ours: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|row| row.ours.as_deref().into_iter().collect())
+        .collect();
+    let mut typed: Vec<Typed<'_>> = rows
+        .iter()
+        .zip(&programs)
+        .zip(&ours)
+        .map(|((row, (name, program)), ours)| Typed {
+            name,
+            program,
+            verilator: row.verilator,
+            iverilog: row.iverilog,
+            ours,
+        })
+        .collect();
+    typed.push(Typed {
+        name: "a value without parentheses outside a class",
+        program: "module top; string s; initial s = get_randstate; endmodule\n",
+        verilator: "Can't find definition of variable",
+        iverilog: "Unable to bind wire/reg/memory `get_randstate' in `top'",
+        ours: &["`get_randstate` is not declared"],
+    });
+    typed.push(Typed {
+        name: "the arguments the header gives the base class",
+        program: concat!(
+            "class B; function new(int a); endfunction endclass\n",
+            "class C extends B(randomize()); endclass\n",
+            "module top; C c = new; endmodule\n",
+        ),
+        verilator: "",
+        iverilog: "No function named `randomize'",
+        ours: &[],
+    });
+    check_typed("builtin-methods-in-the-body-of-a-class", &typed);
 }
 
 /// Icarus Verilog 13.0 refuses a member after the argument list of a call

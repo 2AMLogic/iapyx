@@ -646,8 +646,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   read, and so are they in the step of a `for` header, alone or in a list,
   in SystemVerilog (IEEE 1800 §12.7.1 and A.6.8), which Verilator 5.054
   runs and Icarus Verilog 13.0 refuses with a syntax error. A function
-  calls no task (§13.4), so in the body of a function a task of the design
-  in that step is an error at the call, but for a step in a
+  calls no task (§13.4), so in the body of a function a task of the design,
+  called as a statement or in that step, is one error at the call, in
+  Verilog-2005 and in SystemVerilog, but for a call in a
   `fork ... join_none` block (§13.4.4); Verilator 5.054 refuses the one and
   reads the other. A system function in an expression is read; a system
   name the standard does not have may be a function of the user's and is
@@ -659,9 +660,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   for the index of a select or as what an output cannot write. The
   regressions are
   `tests/elaboration.rs::a_system_task_called_in_an_expression_is_reported_at_the_call`,
-  `tests/elaboration.rs::a_call_of_a_system_task_is_one_error_whoever_reads_it`
+  `tests/elaboration.rs::a_call_of_a_system_task_is_one_error_whoever_reads_it`,
+  `tests/elaboration.rs::a_task_in_the_step_of_a_for_header_is_refused_in_a_function`
   and
-  `tests/elaboration.rs::a_task_in_the_step_of_a_for_header_is_refused_in_a_function`.
+  `tests/elaboration.rs::a_task_called_as_a_statement_is_refused_in_a_function`.
   Icarus Verilog 13.0 refuses the call in a continuous assignment and
   reads it in a procedural statement without a diagnostic, and Verilator
   5.054 refuses it with a syntax error, as
