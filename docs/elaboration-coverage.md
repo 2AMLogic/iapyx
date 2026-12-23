@@ -604,6 +604,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::a_generate_construct_directly_in_a_body_of_verilog_2005_elaborates_as_the_references_do`
 - `tests/elaboration.rs::nested_loop_generate_constructs_over_one_genvar_are_refused`
 - `tests/elaboration_differential.rs::a_nested_loop_over_one_genvar_in_a_loop_of_no_iteration_is_refused_as_verilator_refuses_it`
+- `tests/elaboration.rs::an_escaped_and_a_plain_spelling_of_one_genvar_are_one_name_in_a_loop_generate_construct`
+- `tests/elaboration_differential.rs::the_references_and_iapyx_reject_the_same_bad_elaboration`
 - `tests/elaboration.rs::a_nested_generate_region_is_reported_and_its_items_are_declared`
 - `tests/elaboration.rs::a_nested_generate_region_reads_as_its_items_written_without_it`
 - `tests/elaboration_differential.rs::a_nested_generate_region_is_a_syntax_error_where_the_grammar_has_none`
