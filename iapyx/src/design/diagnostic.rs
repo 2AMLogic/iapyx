@@ -59,8 +59,8 @@ pub enum Code {
     Timing,
     /// A call that does not match the task or the function it names: a
     /// wrong number of arguments, an argument it does not have, an actual
-    /// of an argument that shall be an lvalue or a variable, or a task or
-    /// a `void` function called in an expression.
+    /// of an argument that shall be an lvalue or a variable, or a task, a
+    /// system task or a `void` function called in an expression.
     Call,
     /// A module missing, defined twice, or no top-level module.
     Definition,

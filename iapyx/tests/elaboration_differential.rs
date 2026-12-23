@@ -255,10 +255,28 @@
 //! program, ignoring the block with `SPECIFYIGN`. Where Icarus Verilog
 //! reads what clause 30 forbids, or refuses what Annex A.7.4 derives,
 //! elaboration follows the standard, and each such reading is pinned.
+//! Another pins a system task called where an expression is read (IEEE
+//! 1364-2005 clause 17; IEEE 1800 clauses 20 and 21): Verilator 5.054
+//! refuses each call with a syntax error, read as 1364-2005 and as 1800-2017,
+//! but ignores the specify block one stands in, warning `SPECIFYIGN`; Icarus
+//! Verilog 13.0 refuses the call in a continuous assignment, where it looks
+//! the name up as a system function, and in the condition of a module path
+//! under `-gspecify`, where it then stops on an assertion of its own, and
+//! reads the call in a procedural statement without a diagnostic. Both read
+//! a system task called as a statement and a system function in an
+//! expression, and elaboration reports each call in an expression once, at
+//! the call.
 //! Another gives Icarus Verilog 13.0 what the design writes for a system
 //! function without arguments: read as 1364-2005 it takes `$time` in a
 //! timing check, a module path and a statement and refuses `$time()` in
 //! each, which Verilator 5.054 reads.
+//! Another holds a generate `if`, `case` and `for` directly in the body
+//! of a module read as Verilog-2005 (IEEE 1364-2005 §12.4): both references
+//! print the same scopes for them, and elaboration names the same with a
+//! generate region around them and without one. Another pins an attribute
+//! instance before each of them, which Icarus Verilog 13.0 refuses with a
+//! syntax error and Verilator 5.054 reads, in a region and directly in a
+//! body: elaboration reads it, as the standard does.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -2896,6 +2914,124 @@ fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_i
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A system task is a statement and returns no value (IEEE 1364-2005
+/// clause 17; IEEE 1800 clauses 20 and 21), as a task of the design does:
+/// its call stands where A.6.9 puts a subroutine call statement, and an
+/// expression has nothing to take from it. The references disagree on
+/// where that leaves a call written in an expression, as
+/// `elaboration-coverage.md` records. Verilator 5.054 refuses each with a
+/// syntax error at the call, read as 1364-2005 and as 1800-2017, and
+/// ignores the specify block one stands in, warning `SPECIFYIGN`. Icarus
+/// Verilog 13.0 refuses the call in a continuous assignment, where it looks
+/// the name up as a system function, and in the condition of a module path
+/// under `-gspecify`, where it then stops on an assertion of its own; it
+/// reads the call in a procedural statement without a diagnostic. A system
+/// task called as a statement and a system function in an expression are
+/// read by both. Elaboration reports each call in an expression once, at
+/// the call, in both languages.
+#[test]
+fn a_system_task_called_in_an_expression_is_reported_once_as_the_references_are_pinned() {
+    const TASK: &str = "is a system task and cannot be called in an expression";
+    /// Whether a reference reads the program, and what it prints.
+    type Reading = (bool, &'static str);
+    const READ: Reading = (true, "");
+    const UNDEFINED: Reading = (false, "not defined in system table or SFT file(s).");
+    const IGNORED: Reading = (true, "SPECIFYIGN");
+    let at = |line: usize, column: usize, name: &str| {
+        format!("top.sv:{line}:{column}: error: `{name}` {TASK}")
+    };
+    // The program, what elaboration reports, Icarus Verilog 13.0 and
+    // Verilator 5.054; the third reads its specify block in Icarus Verilog
+    // under `-gspecify` alone.
+    let cases: [(&str, String, Reading, Reading); 5] = [
+        (
+            "module top(input d, output q);\n  assign q = $display(d);\nendmodule\n",
+            at(2, 14, "$display"),
+            UNDEFINED,
+            (false, "syntax error, unexpected $display"),
+        ),
+        (
+            "module top(input d);\n  initial if ($display(d)) ;\nendmodule\n",
+            at(2, 15, "$display"),
+            READ,
+            (false, "syntax error, unexpected $display"),
+        ),
+        (
+            concat!(
+                "module top(input d, clk, output q);\n  specify\n",
+                "    if ($display(d)) (d => q) = 1;\n  endspecify\nendmodule\n",
+            ),
+            at(3, 9, "$display"),
+            (false, "failed assertion"),
+            IGNORED,
+        ),
+        (
+            "module top(output q);\n  assign q = $finish;\nendmodule\n",
+            at(2, 14, "$finish"),
+            UNDEFINED,
+            (false, "syntax error, unexpected $finish"),
+        ),
+        (
+            concat!(
+                "module top(input d, output [63:0] q);\n  initial $display(d);\n",
+                "  assign q = $time;\nendmodule\n",
+            ),
+            String::new(),
+            READ,
+            READ,
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "system-task-call");
+    let mut failures = Vec::new();
+    for (index, (program, error, icarus, verilator)) in cases.iter().enumerate() {
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            match (error.is_empty(), ours(program, language)) {
+                (true, Ok(_)) => {}
+                (true, Err(reported)) => failures.push(format!(
+                    "case {index} read as {language:?}: iapyx reports: {reported}"
+                )),
+                (false, Err(reported))
+                    if reported.matches(": error: ").count() == 1 && reported.contains(error) => {}
+                (false, Err(reported)) => failures.push(format!(
+                    "case {index} read as {language:?}: iapyx reports {reported:?}, wanted \
+                     `{error}` alone"
+                )),
+                (false, Ok(lines)) => failures.push(format!(
+                    "case {index} read as {language:?}: iapyx accepted the program: {lines:?}"
+                )),
+            }
+        }
+        let source = work.path().join(format!("case{index}.v"));
+        fs::write(&source, program).expect("the source");
+        let model = work.path().join(format!("case{index}.vvp"));
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            for (simulator, _path, version) in &references {
+                let mut flags = reference_flags(simulator, language);
+                if *simulator == "iverilog" && icarus.1 == "failed assertion" {
+                    flags.push("-gspecify");
+                }
+                let (reads, prints) = if *simulator == "iverilog" {
+                    *icarus
+                } else {
+                    *verilator
+                };
+                let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+                if accepted != reads || !printed.contains(prints) {
+                    failures.push(format!(
+                        "case {index} read as {language:?}: {simulator} {version} reads the \
+                         program otherwise than docs/elaboration-coverage.md records, which \
+                         expects it to {} and to print `{prints}`; make the record again: \
+                         {printed}",
+                        if reads { "read it" } else { "refuse it" },
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A signing cast keeps the state its operand contributes to an enclosing
 /// operator (IEEE 1800-2017 §6.24.1, §11.3.4). iapyx retains its computed
 /// state rule for known literals inside operators, matching Verilator 5.054
@@ -4936,25 +5072,25 @@ fn timing_checks_are_read_as_clause_31_gives_them_beside_the_references() {
         // ---- a condition without a value ----
         (
             "$setuphold(posedge clk, d, 1, 1, , @$display(d))",
-            Refuses("the timestamp condition of `$setuphold` tests a value"),
+            Refuses("`$display` is a system task and cannot be called in an expression"),
             UNSUPPORTED,
             SYNTAX,
         ),
         (
             "$recrem(posedge clk, d, 1, 1, , , @$display(d))",
-            Refuses("the timecheck condition of `$recrem` tests a value"),
+            Refuses("`$display` is a system task and cannot be called in an expression"),
             UNSUPPORTED,
             IGNORED,
         ),
         (
             "$setup(d &&& @$display(d), posedge clk, 1)",
-            Refuses("the condition of the data event of `$setup` tests a value"),
+            Refuses("`$display` is a system task and cannot be called in an expression"),
             UNSUPPORTED,
             IGNORED,
         ),
         (
             "$setup(d &&& @$sync$or$plane(v, v, n), posedge clk, 1)",
-            Refuses("the condition of the data event of `$setup` tests a value"),
+            Refuses("`$sync$or$plane` is a system task and cannot be called in an expression"),
             UNSUPPORTED,
             IGNORED,
         ),
@@ -7773,9 +7909,18 @@ fn a_for_initialization_with_an_operator_assignment_is_a_syntax_error_as_the_ref
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The step of a `for` header takes a subroutine call (IEEE 1800-2017
+/// §12.7.1 and A.6.8), alone or in any position of the list: a system
+/// function, and a task of the design, a `void` function and a system task,
+/// which return no value. Each is lowered as the statement it is. Verilator
+/// 5.054 runs the loops as written; Icarus Verilog 13.0 refuses each header
+/// with a syntax error.
 #[test]
 fn subroutine_calls_in_for_steps_keep_their_position() {
-    let source = r#"module top;
+    /// A program, its statements as lowered, the lines Icarus Verilog
+    /// refuses and what Verilator prints, sorted.
+    type Case<'a> = (&'a str, &'a [&'a str], &'a [usize], &'a [&'a str]);
+    let functions = r#"module top;
         integer i;
         initial begin
             for (int k = 0; k < 1; $sscanf("3", "%d", i)) k++;
@@ -7783,34 +7928,129 @@ fn subroutine_calls_in_for_steps_keep_their_position() {
             $display("final %0d", i);
         end
     endmodule"#;
-    let steps = [
-        "for (k = 0; k < 1; $sscanf(\"3\", \"%d\", i)) k = k + 1;",
-        "for (j = 0; j < 3; begin j = j + 1; $sscanf(\"7\", \"%d\", i); i = i + j; end) $display(\"seen %0d %0d\", j, i);",
-        "$display(\"final %0d\", i);",
+    let tasks = r#"module top;
+        integer i;
+        task automatic t(input int x); i = x + 1; endtask
+        function automatic void v(input int x); i = x + 1; endfunction
+        initial begin
+            for (i = 0; i < 2; t(i)) $display("task %0d", i);
+            for (i = 0; i < 2; v(i)) $display("void %0d", i);
+            for (i = 0; i < 1; $display("step %0d", i)) i = i + 1;
+            for (int j = 0; j < 2; j++, t(j)) $display("list %0d %0d", j, i);
+            $display("final %0d", i);
+        end
+    endmodule"#;
+    let cases: [Case; 2] = [
+        (
+            functions,
+            &[
+                "for (k = 0; k < 1; $sscanf(\"3\", \"%d\", i)) k = k + 1;",
+                "for (j = 0; j < 3; begin j = j + 1; $sscanf(\"7\", \"%d\", i); i = i + j; end) $display(\"seen %0d %0d\", j, i);",
+                "$display(\"final %0d\", i);",
+            ],
+            &[4, 5],
+            &["final 10", "seen 0 3", "seen 1 8", "seen 2 9"],
+        ),
+        (
+            tasks,
+            &[
+                "for (i = 0; i < 2; t(i)) $display(\"task %0d\", i);",
+                "for (i = 0; i < 2; v(i)) $display(\"void %0d\", i);",
+                "for (i = 0; i < 1; $display(\"step %0d\", i)) i = i + 1;",
+                "for (j = 0; j < 2; begin j = j + 1; t(j); end) $display(\"list %0d %0d\", j, i);",
+                "$display(\"final %0d\", i);",
+            ],
+            &[6, 7, 8, 9],
+            &[
+                "final 3", "list 0 1", "list 1 2", "step 1", "task 0", "task 1", "void 0",
+                "void 1",
+            ],
+        ),
     ];
-    assert_eq!(
-        lowered_statements(source),
-        [format!("begin {} end", steps.join(" "))]
-    );
 
+    let references = references();
     let work = Scratch::new("iapyx-elab", "for-step-calls");
     let path = work.path().join("top.sv");
-    fs::write(&path, source).unwrap();
-    for (simulator, _, version) in references() {
-        if simulator == "iverilog" {
-            let error = run_iverilog(&path, work.path(), 0).unwrap_err();
+    for (index, (source, steps, refused, printed)) in cases.into_iter().enumerate() {
+        assert_eq!(
+            lowered_statements(source),
+            [format!("begin {} end", steps.join(" "))]
+        );
+        fs::write(&path, source).unwrap();
+        for (simulator, _, version) in &references {
+            if *simulator == "iverilog" {
+                let error = run_iverilog(&path, work.path(), index).unwrap_err();
+                assert!(
+                    error.starts_with("iverilog rejected the program")
+                        && refused
+                            .iter()
+                            .all(|line| error.contains(&format!("top.sv:{line}: syntax error"))),
+                    "{version}: {error}"
+                );
+            } else {
+                let output = run_verilator(&path, work.path(), index).unwrap();
+                assert_eq!(lines(&output), printed, "{version}");
+            }
+        }
+    }
+}
+
+/// A function calls no task (IEEE 1800-2017 §13.4), in the step of a `for`
+/// header as anywhere in its body, whether or not the task waits; a
+/// `fork ... join_none` block of the function may hold the loop (§13.4.4).
+/// Elaboration reports the first at the call and reads the second, as
+/// Verilator 5.054 does; Icarus Verilog 13.0 refuses any call in the step
+/// with a syntax error.
+#[test]
+fn a_task_in_the_for_step_of_a_function_is_refused_as_the_references_are_pinned() {
+    let program = |wait: &str, open: &str, close: &str| {
+        format!(
+            "module top;\n  integer q;\n  \
+             task automatic t(input int x); {wait} q = x; endtask\n  \
+             function automatic int f(input int x);\n    {open}\n      \
+             for (int i = 0; i < 2; t(i)) i++;\n    {close}\n    return x;\n  \
+             endfunction\n  initial $display(\"%0d\", f(1));\nendmodule\n"
+        )
+    };
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "for-step-function");
+    let source = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    for (wait, open, close, read) in [
+        ("", "", "", false),
+        ("#1", "", "", false),
+        ("", "fork", "join_none", true),
+        ("#1", "fork", "join_none", true),
+    ] {
+        let program = program(wait, open, close);
+        let error = "top.sv:6:30: error: `t` is a task and cannot be called in the step of a \
+                     `for` header in a function (IEEE 1800 §13.4)";
+        match ours(&program, Language::SystemVerilog) {
+            Ok(_) => assert!(read, "iapyx accepts {program}"),
+            Err(reported) => assert!(
+                !read && reported.matches(": error: ").count() == 1 && reported.contains(error),
+                "{program}: {reported}"
+            ),
+        }
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (reads, prints) = if *simulator == "iverilog" {
+                (false, "top.sv:6: syntax error")
+            } else {
+                (
+                    read,
+                    if read {
+                        ""
+                    } else {
+                        "top.sv:6:30: Functions cannot invoke tasks"
+                    },
+                )
+            };
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             assert!(
-                error.starts_with("iverilog rejected the program")
-                    && error.contains("top.sv:4: syntax error")
-                    && error.contains("top.sv:5: syntax error"),
-                "{version}: {error}"
-            );
-        } else {
-            let output = run_verilator(&path, work.path(), 0).unwrap();
-            assert_eq!(
-                lines(&output),
-                ["final 10", "seen 0 3", "seen 1 8", "seen 2 9"],
-                "{version}"
+                accepted == reads && printed.contains(prints),
+                "{simulator} {version} reads {program}: {printed}"
             );
         }
     }
@@ -8038,12 +8278,12 @@ fn a_second_assignment_in_a_loop_generate_header_is_a_syntax_error_as_the_refere
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A case generate construct takes `case` alone (IEEE 1364-2005 §12.4.3
+/// A case generate construct takes `case` alone (IEEE 1364-2005 §12.4.2
 /// and Annex A.4.2; IEEE 1800 §27.5 and Annex A.4.2); `casez` and `casex`
 /// belong to the `case` statement. Icarus Verilog 13.0 and Verilator 5.054
-/// each refuse them in a generate construct with a syntax error, in IEEE
-/// 1800 and in a Verilog-2005 generate region, and the parser refuses them
-/// at the keyword.
+/// each refuse them in a generate construct with a syntax error, in the
+/// body of a module read as either language and in a Verilog-2005 generate
+/// region, and the parser refuses them at the keyword.
 #[test]
 fn a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it() {
     let references = references();
@@ -8084,6 +8324,26 @@ fn a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it() {
             ),
             Language::Verilog2005,
             "casez",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  @casez (1) 1: wire w; endcase\n",
+                "  wire x;\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            "casez",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  @casex (1) 1: wire w; endcase\n",
+                "  wire x;\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            "casex",
         ),
     ];
     for (index, (marked, language, keyword)) in programs.into_iter().enumerate() {
@@ -8129,6 +8389,149 @@ fn a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it() {
                      otherwise than docs/elaboration-coverage.md records, which expects \
                      `{expected}`; make the record again: {printed}"
                 ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A generate `if`, `case` and `for` directly in the body of a module read
+/// as Verilog-2005: `module_or_generate_item` derives them (IEEE 1364-2005
+/// A.1.4), and a generate region around them is optional and changes
+/// nothing (§12.4). Both references print the same scopes for the direct
+/// form, and elaboration gives them with a region around the constructs
+/// and without one. An unnamed block takes its number from the place of
+/// its construct in the module, in a region or not (§12.4.3).
+#[test]
+fn a_generate_construct_directly_in_a_body_of_verilog_2005_elaborates_as_the_references_do() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "generate-without-region");
+    // Each program with its constructs between `[[` and `]]`, which are
+    // dropped or become the keywords of a region, and what it prints.
+    let programs: [(&str, &str, &[&str]); 2] = [
+        (
+            "the three constructs",
+            concat!(
+                "module top;\n",
+                "  parameter P = 1;\n",
+                "  genvar i, j;\n",
+                "  [[\n",
+                "  if (P) begin : named initial $display(\"%m\"); end\n",
+                "  if (P == 2) initial $display(\"%m\");\n",
+                "  else if (P) begin initial $display(\"%m\"); end\n",
+                "  else begin : never initial $display(\"%m\"); end\n",
+                "  case (P)\n",
+                "    0: begin : zero initial $display(\"%m\"); end\n",
+                "    1, 2: begin : one initial $display(\"%m\"); end\n",
+                "    default: begin : other initial $display(\"%m\"); end\n",
+                "  endcase\n",
+                "  case (P) 3: initial $display(\"%m\"); default: initial $display(\"%m\"); endcase\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : outer\n",
+                "    initial $display(\"%m\");\n",
+                "    for (j = 0; j < 2; j = j + 1) begin : inner\n",
+                "      if (i == j) begin : same initial $display(\"%m\"); end\n",
+                "    end\n",
+                "  end\n",
+                "  for (i = 0; i < 1; i = i + 1) initial $display(\"%m\");\n",
+                "  ]]\n",
+                "endmodule\n",
+            ),
+            &[
+                "top.genblk2",
+                "top.genblk4",
+                "top.genblk6[0]",
+                "top.named",
+                "top.one",
+                "top.outer[0]",
+                "top.outer[0].inner[0].same",
+                "top.outer[1]",
+                "top.outer[1].inner[1].same",
+            ],
+        ),
+        (
+            "unnamed blocks in a region and beside it",
+            concat!(
+                "module top;\n",
+                "  [[ if (1) begin initial $display(\"%m first\"); end ]]\n",
+                "  generate if (1) begin initial $display(\"%m second\"); end endgenerate\n",
+                "  [[ if (1) begin initial $display(\"%m third\"); end ]]\n",
+                "endmodule\n",
+            ),
+            &[
+                "top.genblk1 first",
+                "top.genblk2 second",
+                "top.genblk3 third",
+            ],
+        ),
+    ];
+    for (index, (name, program, expected)) in programs.into_iter().enumerate() {
+        let form = |open: &str, close: &str| program.replace("[[", open).replace("]]", close);
+        let direct = form("", "");
+        for source in [&direct, &form("generate", "endgenerate")] {
+            let found = ours(source, Language::Verilog2005)
+                .unwrap_or_else(|error| panic!("{name}: iapyx: {error}\n{source}"));
+            assert_eq!(found, expected, "{name}: iapyx\n{source}");
+        }
+        let source = work.path().join(format!("case{index}.v"));
+        fs::write(&source, &direct).expect("the source");
+        for (simulator, _path, version) in &references {
+            let printed = if *simulator == "iverilog" {
+                run_iverilog_as("-g2005", &source, work.path(), index)
+            } else {
+                run_verilator_as(Some("1364-2005"), &source, work.path(), index)
+            }
+            .unwrap_or_else(|error| panic!("{name}: {simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), expected, "{name}: {simulator} {version}");
+        }
+    }
+}
+
+/// An attribute instance before a generate construct (IEEE 1364-2005 A.1.4
+/// and IEEE 1800-2017 A.1.4: each item `module_or_generate_item` derives
+/// takes one): Icarus Verilog 13.0 reports a syntax error for each
+/// construct, and Verilator 5.054 reads it, in either language, in a
+/// region and directly in a body. The standard is with Verilator, so
+/// elaboration reads each, without a diagnostic.
+#[test]
+fn an_attribute_instance_before_a_generate_construct_is_read_as_verilator_reads_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "generate-attributes");
+    let mut failures = Vec::new();
+    let constructs = [
+        ("if", "if (1) begin : g wire w; end"),
+        ("case", "case (1) 1: begin : g wire w; end endcase"),
+        ("for", "for (i = 0; i < 2; i = i + 1) begin : g wire w; end"),
+    ];
+    for (name, construct) in constructs {
+        for (place, open, close) in [("body", "", ""), ("region", "generate", "endgenerate")] {
+            let program = format!(
+                "module top;\n  genvar i;\n  {open}\n  (* keep *) {construct}\n  {close}\nendmodule\n"
+            );
+            for language in [Language::Verilog2005, Language::SystemVerilog] {
+                let case = format!("`{name}` in a {place}, {language:?}");
+                let parsed = language.parse(&program);
+                let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+                if !found.diagnostics.is_empty() {
+                    failures.push(format!("{case}: iapyx reports: {}", found.render()));
+                }
+                let source = work.path().join(format!("{name}-{place}-{language:?}.v"));
+                fs::write(&source, &program).expect("the source");
+                let model = source.with_extension("vvp");
+                for (simulator, _path, version) in &references {
+                    let flags = reference_flags(simulator, language);
+                    let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+                    let as_recorded = if *simulator == "iverilog" {
+                        !accepted && printed.contains("syntax error")
+                    } else {
+                        accepted
+                    };
+                    if !as_recorded {
+                        failures.push(format!(
+                            "{case}: {simulator} {version} reads the program otherwise than \
+                             docs/elaboration-coverage.md records; make the record again: {printed}"
+                        ));
+                    }
+                }
             }
         }
     }
