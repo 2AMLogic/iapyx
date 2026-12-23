@@ -1482,10 +1482,10 @@ impl<'s> Parser<'s> {
     }
 
     /// A hierarchical event name whose components may be selected, as in
-    /// `$root.top.u[0].ready` (§A.9.3).
+    /// `$root.top.u[0].ready` (§A.9.3). `$root` is read in IEEE 1800 alone.
     pub(super) fn event_path(&mut self) {
         let mark = self.start(PATH_EXPR);
-        if self.at(SYSTEM_IDENT) && self.text() == "$root" {
+        if self.at_root_path() {
             let root = self.start(PATH_NAME);
             self.bump();
             self.complete(root);
