@@ -163,6 +163,12 @@
 //! gives it. Both references read each delay of a statement and of an
 //! assignment as printed and refuse it without the parentheses; the delay
 //! of a `->>` prints the same way, which Verilator 5.054 alone reads.
+//! Another pins the text an infinite real and an infinite time literal
+//! print as: `1e999` for a real, and `10^309` and its unit for a time
+//! literal, since both references refuse an exponent before a unit. Both
+//! read each as printed, in the initializer of a declaration, as an
+//! operand, under a unary minus and as a delay, and refuse the `inf` and
+//! the `infs` the tree printed before.
 //! Another pins the `edge [ descriptor {, descriptor} ]` list before
 //! the event of a timing check argument (IEEE 1364-2005 A.7.5.3; IEEE 1800
 //! A.7.5.3): both references read the list alike, read as IEEE 1800 and as
@@ -288,8 +294,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use iapyx::design::{
-    Code, Design, Dim, Direction, Element, Found, InstanceId, ObjKind, ProcessKind, Severity,
-    StmtKind,
+    Code, Construct, Design, Dim, Direction, Element, Found, InstanceId, ObjKind, ProcessKind,
+    Severity, StmtKind,
 };
 use iapyx::elab::{elaborate, probe, Elaborated, SourceFile};
 use iapyx_syntax::Language;
@@ -12576,6 +12582,156 @@ fn a_delay_that_is_an_expression_is_printed_in_parentheses_as_the_references_rea
                 !accepted && output.contains("syntax error"),
                 "`{statement}`: {simulator} {version} reads a delay of an expression without \
                  its parentheses, where both refuse it: {output}"
+            );
+        }
+    }
+}
+
+/// A real literal that overflows reads as an infinity in both references,
+/// and the tree printed it `inf`, a name neither reference binds: no
+/// literal spells an infinity (IEEE 1364-2005 A.8.7). An infinite real
+/// prints as `1e999`, and an infinite time literal in its digits, `10^309`
+/// and its unit, since an exponent before a unit is a syntax error in both
+/// references. Each prints as it is written here, and both references read
+/// it: in the initializer of a declaration, as an operand, under a unary
+/// minus, and as the delay of a statement and inside an assignment. The
+/// text printed before, `inf` and `infs`, is refused by both.
+#[test]
+fn an_infinite_real_or_time_literal_is_printed_as_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "infinite-text");
+    let digits = format!("1{}", "0".repeat(309));
+    // A module of the initializers of its declarations `v0`, `v1`, ... and
+    // the statements of its `initial` block.
+    let module = |initializers: &[String], statements: &[String]| {
+        let mut text = String::from("module top;\n  real r;\n");
+        for (index, initializer) in initializers.iter().enumerate() {
+            text.push_str(&format!("  real v{index} = {initializer};\n"));
+        }
+        text.push_str("  initial begin\n");
+        for statement in statements {
+            text.push_str(&format!("    {statement}\n"));
+        }
+        text.push_str("  end\nendmodule\n");
+        text
+    };
+    // What elaboration prints for `source`: the initializer of each of its
+    // declarations and each statement of its block.
+    let printed = |language: Language, source: &str| {
+        let parsed = language.parse(source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let top = found.design.roots()[0];
+        let mut initializers = Vec::new();
+        let mut statements = Vec::new();
+        for process in found.design.processes_of(top) {
+            match &found.design.process(process).kind {
+                ProcessKind::Procedural {
+                    construct: Construct::VariableInit,
+                    body,
+                } => {
+                    let StmtKind::Assign { rhs, .. } = &found.design.stmt(*body).kind else {
+                        panic!("a variable initializer is an assignment");
+                    };
+                    initializers.push(found.design.expr_text(*rhs));
+                }
+                ProcessKind::Procedural { body, .. } => {
+                    let StmtKind::Block { stmts, .. } = &found.design.stmt(*body).kind else {
+                        panic!("the body of an `initial` is a block");
+                    };
+                    statements.extend(stmts.iter().map(|stmt| found.design.stmt_text(*stmt)));
+                }
+                _ => {}
+            }
+        }
+        (initializers, statements)
+    };
+    // Where a reference reads `source` as `language`, and whether it does.
+    let read = |name: &str, language: Language, source: &str| {
+        let path = work.path().join(format!(
+            "{name}.{}",
+            if language.is_systemverilog() {
+                "sv"
+            } else {
+                "v"
+            }
+        ));
+        fs::write(&path, source).expect("the source");
+        references
+            .iter()
+            .map(|(simulator, _path, version)| {
+                let model = work.path().join(format!("{name}.vvp"));
+                let flags = reference_flags(simulator, language);
+                let (accepted, output) = reference_stderr(simulator, &flags, &path, &model);
+                (*simulator, version, accepted, output)
+            })
+            .collect::<Vec<_>>()
+    };
+    let reals: Vec<String> = ["1e999", "-1e999"].map(String::from).into();
+    let times: Vec<String> = [format!("{digits}s"), format!("-{digits}ns")].into();
+    let real_statements: Vec<String> = [
+        "r = 1e999;",
+        "r = -1e999;",
+        "r = v0 + 1e999;",
+        "#1e999;",
+        "#(-1e999) r = 1;",
+        "r = #1e999 1;",
+    ]
+    .map(String::from)
+    .into();
+    let time_statements: Vec<String> = [
+        format!("r = {digits}us;"),
+        format!("r = -{digits}ps;"),
+        format!("#{digits}ms;"),
+        format!("#{digits}fs r = 1;"),
+    ]
+    .into();
+    for (name, language, initializers, statements) in [
+        (
+            "verilog",
+            Language::Verilog2005,
+            reals.clone(),
+            real_statements.clone(),
+        ),
+        (
+            "systemverilog",
+            Language::SystemVerilog,
+            [reals.clone(), times].concat(),
+            [real_statements.clone(), time_statements].concat(),
+        ),
+    ] {
+        let source = module(&initializers, &statements);
+        assert_eq!(
+            printed(language, &source),
+            (initializers.clone(), statements.clone()),
+            "elaboration prints an infinite literal otherwise than as pinned, read as {language:?}"
+        );
+        for (simulator, version, accepted, output) in read(name, language, &source) {
+            assert!(
+                accepted,
+                "{simulator} {version} refuses an infinite literal as printed:\n{source}{output}"
+            );
+        }
+    }
+
+    // As the tree printed each before: a name neither reference binds.
+    for (index, (language, initializer, statement)) in [
+        (Language::Verilog2005, "inf", "r = inf;"),
+        (Language::SystemVerilog, "infs", "#infns r = 1;"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = module(&[initializer.to_owned()], &[statement.to_owned()]);
+        for (simulator, version, accepted, output) in
+            read(&format!("name{index}"), language, &source)
+        {
+            assert!(
+                !accepted,
+                "`{statement}`: {simulator} {version} reads a name `inf`, which both refuse: \
+                 {output}"
             );
         }
     }
