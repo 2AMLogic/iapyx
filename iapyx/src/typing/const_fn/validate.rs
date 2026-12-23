@@ -809,7 +809,7 @@ pub(super) fn declared_twice(name: &str, at: TextRange) -> BodyError {
 
 /// What a rule the statements of a constant function refuse says, where it
 /// stands. The rules are those of any function and of any loop (IEEE 1800
-/// §12.8, §12.7.3, §13.4.1, §13.4.4), which both references refuse alike.
+/// §12.8, §12.7.3, §13.4, §13.4.1), which both references refuse alike.
 fn refused(refusal: &Refusal, node: &SyntaxNode) -> BodyError {
     let name = || node.text_at(refusal.at);
     let message = match refusal.rule {

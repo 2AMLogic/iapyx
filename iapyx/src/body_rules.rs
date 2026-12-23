@@ -1,7 +1,7 @@
 //! The rules of the statements of the body of a task or a function that
 //! need neither a type nor a scope, decided once for elaboration and for
-//! the constant-function reader (IEEE 1800 §12.8, §12.7.3, §13.4.1,
-//! §13.4.4). Each reads the body its own way, and each held a copy of these
+//! the constant-function reader (IEEE 1800 §12.8, §12.7.3, §13.4,
+//! §13.4.1). Each reads the body its own way, and each held a copy of these
 //! rules; the copies drifted, and the design refused in one reader what it
 //! accepted in the other. The function below walks the statements and
 //! returns what they refuse, as data: where a reader reports a refusal, and
@@ -28,7 +28,7 @@ pub(crate) enum Body {
     /// The statement of a process, where a `return` ends no subroutine.
     Process,
     Task,
-    /// A function, `void` when it is declared `void` (IEEE 1800 §13.5.1).
+    /// A function, `void` when it is declared `void` (IEEE 1800 §13.4.1).
     Function {
         void: bool,
     },
@@ -58,21 +58,23 @@ pub(crate) enum Rule {
     /// would control outside the block (IEEE 1800 §12.8).
     JumpAcrossFork { keyword: &'static str },
     /// `return` outside the body of a task or a function (IEEE 1800
-    /// §13.4.1, §13.5.1).
+    /// §12.8).
     ReturnOutsideBody,
-    /// `return` inside a fork-join block of the body (IEEE 1800 §9.2.3).
+    /// `return` inside a fork-join block of the body (IEEE 1800 §9.3.2).
     ReturnInFork,
     /// `return expression;` in a task or in a function declared `void`
-    /// (IEEE 1800 §13.4.1, §13.5.1).
+    /// (IEEE 1800 §12.8, §13.4.1).
     ReturnsWithValue,
     /// `return;` in a function that returns a value (IEEE 1800 §13.4.1).
     ReturnsWithoutValue,
     /// A delay, an event control, a cycle delay, a `wait` or a
     /// `wait_order` that is a statement of a function (IEEE 1364-2005
-    /// §10.3.1; IEEE 1800 §13.4.4).
+    /// §10.3.1; IEEE 1800 §13.4), outside a `fork ... join_none` block,
+    /// which may hold any statement a task may (IEEE 1800 §13.4.4).
     Timing(Timing),
     /// A delay, an event control or a cycle delay written inside an
-    /// assignment or an event trigger of a function (IEEE 1800 §13.4.4).
+    /// assignment or an event trigger of a function (IEEE 1800 §13.4),
+    /// outside a `fork ... join_none` block (IEEE 1800 §13.4.4).
     TimingWithinStatement(Timing),
     /// A loop variable of a `foreach` with the name of its array (IEEE
     /// 1800 §12.7.3).
@@ -161,6 +163,10 @@ struct Site {
     in_any_loop: bool,
     /// A fork-join block encloses it.
     in_fork: bool,
+    /// A `fork ... join_none` block encloses it, at any depth: what the
+    /// block holds runs in a process of its own, and the subroutine
+    /// returns without waiting for it (IEEE 1800 §13.4.4).
+    in_background: bool,
 }
 
 impl Site {
@@ -168,6 +174,7 @@ impl Site {
         in_loop: false,
         in_any_loop: false,
         in_fork: false,
+        in_background: false,
     };
 
     /// The site of the statement of a loop.
@@ -179,11 +186,12 @@ impl Site {
         }
     }
 
-    /// The site of a branch of a fork-join block.
-    fn within_fork(self) -> Self {
+    /// The site of a branch of the fork-join block `block`.
+    fn within_fork(self, block: &ast::ParBlock) -> Self {
         Self {
             in_loop: false,
             in_fork: true,
+            in_background: self.in_background || block.join_kind() == Some("join_none"),
             ..self
         }
     }
@@ -200,15 +208,19 @@ impl Reader<'_> {
         self.found.push(Refusal { at, rule });
     }
 
-    /// A control or a `wait` that waits, in the body of a function alone.
-    fn timing(&mut self, at: TextRange, timing: Timing, rule: fn(Timing) -> Rule) {
-        if matches!(self.body, Body::Function { .. }) {
+    /// A control or a `wait` that waits, in the body of a function alone. A
+    /// function returns without suspending the process that calls it (IEEE
+    /// 1800 §13.4), and what a `fork ... join_none` block of it holds
+    /// suspends the process of the block instead, so it may wait there
+    /// (§13.4.4).
+    fn timing(&mut self, at: TextRange, timing: Timing, rule: fn(Timing) -> Rule, site: Site) {
+        if matches!(self.body, Body::Function { .. }) && !site.in_background {
             self.refuse(at, rule(timing));
         }
     }
 
     /// A control written inside an assignment or an event trigger.
-    fn control_within(&mut self, statement: &SyntaxNode) {
+    fn control_within(&mut self, statement: &SyntaxNode, site: Site) {
         let control = statement
             .children()
             .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL | CYCLE_DELAY));
@@ -220,7 +232,12 @@ impl Reader<'_> {
             EVENT_CONTROL => Timing::Event,
             _ => Timing::Cycle,
         };
-        self.timing(control.text_range(), timing, Rule::TimingWithinStatement);
+        self.timing(
+            control.text_range(),
+            timing,
+            Rule::TimingWithinStatement,
+            site,
+        );
     }
 
     fn optional(&mut self, statement: Option<&ast::Stmt>, site: Site) {
@@ -272,19 +289,39 @@ impl Reader<'_> {
                 }
             }
             StmtKind::Delay(control, inner) => {
-                self.timing(control.syntax().text_range(), Timing::Delay, Rule::Timing);
+                self.timing(
+                    control.syntax().text_range(),
+                    Timing::Delay,
+                    Rule::Timing,
+                    site,
+                );
                 self.optional(inner.as_deref(), site);
             }
             StmtKind::Event(control, inner) => {
-                self.timing(control.syntax().text_range(), Timing::Event, Rule::Timing);
+                self.timing(
+                    control.syntax().text_range(),
+                    Timing::Event,
+                    Rule::Timing,
+                    site,
+                );
                 self.optional(inner.as_deref(), site);
             }
             StmtKind::Cycle(control, inner) => {
-                self.timing(control.syntax().text_range(), Timing::Cycle, Rule::Timing);
+                self.timing(
+                    control.syntax().text_range(),
+                    Timing::Cycle,
+                    Rule::Timing,
+                    site,
+                );
                 self.optional(inner.as_deref(), site);
             }
             StmtKind::Wait(written) => {
-                self.timing(written.syntax().text_range(), Timing::Wait, Rule::Timing);
+                self.timing(
+                    written.syntax().text_range(),
+                    Timing::Wait,
+                    Rule::Timing,
+                    site,
+                );
                 self.optional(written.body().as_ref(), site);
             }
             StmtKind::WaitOrder(written) => {
@@ -292,13 +329,14 @@ impl Reader<'_> {
                     written.syntax().text_range(),
                     Timing::WaitOrder,
                     Rule::Timing,
+                    site,
                 );
                 self.optional(written.action().as_ref(), site);
                 self.optional(written.else_action().as_ref(), site);
             }
-            StmtKind::Blocking(written) => self.control_within(written.syntax()),
-            StmtKind::Nonblocking(written) => self.control_within(written.syntax()),
-            StmtKind::Trigger(written) => self.control_within(written.syntax()),
+            StmtKind::Blocking(written) => self.control_within(written.syntax(), site),
+            StmtKind::Nonblocking(written) => self.control_within(written.syntax(), site),
+            StmtKind::Trigger(written) => self.control_within(written.syntax(), site),
             StmtKind::Foreach(written) => {
                 for (variable, rule) in
                     loop_variables(written.array().as_ref(), &written.loop_variable_slots())
@@ -313,7 +351,7 @@ impl Reader<'_> {
                 }
             }
             StmtKind::Par(block) => {
-                let fork = site.within_fork();
+                let fork = site.within_fork(block);
                 for statement in block.statements() {
                     self.statement(&statement, fork);
                 }
@@ -560,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn a_function_holds_no_timing_control_and_a_task_holds_any() {
+    fn a_function_holds_no_timing_control_outside_join_none_and_a_task_holds_any() {
         use Rule::{Timing as Waits, TimingWithinStatement};
         use Timing::{Delay, Event, Wait, WaitOrder};
         for (kind, statements, expected) in [
@@ -597,6 +635,38 @@ mod tests {
             ),
             (FUNCTION, "n = 1;", vec![]),
             (VOID, "#1 n = 1;", vec![("#1".into(), Waits(Delay))]),
+            // What a `fork ... join_none` block of a function holds may wait
+            // (IEEE 1800 §13.4.4), a `fork ... join` inside it too; the other
+            // two joins, and what follows the block, may not.
+            (FUNCTION, "fork forever @(clk) n = 1; join_none", vec![]),
+            (
+                FUNCTION,
+                "fork begin #1 n = 1; wait (clk); end join_none",
+                vec![],
+            ),
+            (FUNCTION, "fork n = #1 1; join_none", vec![]),
+            (FUNCTION, "fork fork #1 n = 1; join join_none", vec![]),
+            (VOID, "fork wait_order (clk, n) n = 1; join_none", vec![]),
+            (
+                FUNCTION,
+                "fork #1 n = 1; join",
+                vec![("#1".into(), Waits(Delay))],
+            ),
+            (
+                FUNCTION,
+                "fork #1 n = 1; join_any",
+                vec![("#1".into(), Waits(Delay))],
+            ),
+            (
+                FUNCTION,
+                "fork begin fork #1 n = 1; join_none @(clk) n = 2; end join",
+                vec![("@(clk)".into(), Waits(Event))],
+            ),
+            (
+                FUNCTION,
+                "fork #1 n = 1; join_none #2 n = 2;",
+                vec![("#2".into(), Waits(Delay))],
+            ),
             (TASK, "#1 n = 1;", vec![]),
             (TASK, "wait (clk) n = 1;", vec![]),
         ] {

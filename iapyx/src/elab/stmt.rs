@@ -357,11 +357,13 @@ impl Elaborator<'_> {
 
     /// A delay, an event control, a cycle delay, a `wait` or a
     /// `wait_order` that is a statement of the body of a function (IEEE
-    /// 1364-2005 §10.3.1; IEEE 1800 §13.4.4): both references refuse each,
+    /// 1364-2005 §10.3.1; IEEE 1800 §13.4): both references refuse each,
     /// and it is an error at the control where it stands. A task and a
-    /// process may wait, and a control written inside an assignment is read
-    /// as it was, where Icarus Verilog 13.0 reads it and Verilator 5.054
-    /// refuses it.
+    /// process may wait, and so may what a `fork ... join_none` block of a
+    /// function holds (IEEE 1800 §13.4.4), where Icarus Verilog 13.0 refuses
+    /// it and Verilator 5.054 reads it. A control written inside an
+    /// assignment is read as it was, where Icarus Verilog 13.0 reads it and
+    /// Verilator 5.054 refuses it.
     fn refuse_timing(&mut self, control: &SyntaxNode) {
         let Some(Rule::Timing(timing)) = self
             .refused(self.loc(control))
@@ -383,7 +385,7 @@ impl Elaborator<'_> {
             self.loc(control),
             format!(
                 "a function shall not contain {what} (IEEE 1364-2005 §10.3.1; IEEE 1800 \
-                 §13.4.4)"
+                 §13.4)"
             ),
         );
     }
