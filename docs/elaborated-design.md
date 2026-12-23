@@ -635,14 +635,17 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   or a `ref` argument of a function and Verilator 5.054 reads it. A task
   and a function declared `void` cannot be called in an expression, and
   neither can a system task (IEEE 1364-2005 clause 17; IEEE 1800 clauses
-  20 and 21) nor a system timing check outside a specify block: each is
-  reported once at the call, wherever an expression is read, in
-  Verilog-2005 and in SystemVerilog. Called as a statement, with or
-  without its parentheses, or as the step of a `for` header, a system
-  task is read, and so is a system function in an expression; a system
-  name the standard does not have may be a function of the user's and is
-  held. Where a constant expression reads the call, the constant
-  evaluator reports it. The regression is
+  20 and 21) nor a system timing check (clause 31): each is reported once
+  at the call, wherever an expression is read, in Verilog-2005 and in
+  SystemVerilog. Called as a statement, with or without its parentheses, a
+  task of the design, a function declared `void` and a system task are
+  read, and so are they in the step of a `for` header, alone or in a list,
+  in SystemVerilog (IEEE 1800 §12.7.1 and A.6.8), which Verilator 5.054
+  runs and Icarus Verilog 13.0 refuses with a syntax error. A system
+  function in an expression is read; a system name the standard does not
+  have may be a function of the user's and is held. Where a constant
+  expression reads the call, the constant evaluator reports it. The
+  regression is
   `tests/elaboration.rs::a_system_task_called_in_an_expression_is_reported_at_the_call`.
   Icarus Verilog 13.0 refuses the call in a continuous assignment and
   reads it in a procedural statement without a diagnostic, and Verilator
@@ -650,11 +653,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records. A `return` is held in the body it stands in, a function
   returning the value written and a task and a `void` function none;
-  outside a body, in
-  a fork-join block of one, or with a value the subroutine does not
-  return, it is an error at the keyword. Read as Verilog-2005, a function
-  cannot be called as a statement (A.6.3), as Icarus Verilog refuses it
-  where Verilator reads it, and `return` names a task nothing declares.
+  outside a body, in a fork-join block of one, or with a value the
+  subroutine does not return, it is an error at the keyword. Read as
+  Verilog-2005, a function cannot be called as a statement (A.6.3), as
+  Icarus Verilog refuses it where Verilator reads it, and `return` names a
+  task nothing declares.
   Whether a call copies its actuals back and what a `static` subroutine
   keeps between calls is the kernel's. The regressions are
   `tests/elaboration.rs::a_task_and_a_function_are_held_in_the_design_and_their_calls_name_them`

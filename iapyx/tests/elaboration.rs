@@ -10860,7 +10860,8 @@ fn a_condition_of_a_timing_check_has_a_value() {
             format!("9:35: {}", task("$finish")),
             format!("10:14: {}", task("$display")),
             format!("11:35: {}", task("$display")),
-            format!("12:37: {}", task("$setup")),
+            "12:37: `$setup` is a system timing check and cannot be called in an expression"
+                .to_owned(),
             format!("13:14: {}", task("$async$and$array")),
             format!(
                 "14:15: {}, and `e` is a named event, which has none",
@@ -30375,23 +30376,19 @@ fn a_system_task_called_in_an_expression_is_reported_at_the_call() {
         assert!(paths(&found, "top").is_empty());
     }
     // A name written without its parentheses, and a system timing check.
-    for (program, name) in [
+    for (program, error) in [
         (
             "module top(output q);\n  assign q = $finish;\nendmodule\n",
-            "$finish",
+            format!("2:14: `$finish` {TASK}"),
         ),
         (
             "module top(input d, clk, output q);\n  assign q = $setup(d, clk, 1);\nendmodule\n",
-            "$setup",
+            "2:14: `$setup` is a system timing check and cannot be called in an expression"
+                .to_owned(),
         ),
     ] {
         for found in both(program) {
-            assert_eq!(
-                errors(&found),
-                [format!("2:14: `{name}` {TASK}")],
-                "{}",
-                found.render()
-            );
+            assert_eq!(errors(&found), [error.as_str()], "{}", found.render());
         }
     }
     // Read as before: a system task called as a statement, with or without
@@ -30413,7 +30410,7 @@ fn a_system_task_called_in_an_expression_is_reported_at_the_call() {
         assert!(found.design.is_complete());
     }
     // The step of a `for` header is a statement (IEEE 1800 A.6.8), for a
-    // task of the design as for a system task.
+    // task and a `void` function of the design as for a system task.
     let found = systemverilog(concat!(
         "module top;\n",
         "  integer i;\n",
@@ -30421,10 +30418,12 @@ fn a_system_task_called_in_an_expression_is_reported_at_the_call() {
         "  initial for (i = 0; i < 2; $display(i)) ;\n",
         "  initial for (i = 0; i < 2; $finish) ;\n",
         "  initial for (i = 0; i < 2; t(i)) ;\n",
+        "  function automatic void v(input int x); i = x; endfunction\n",
+        "  initial for (i = 0; i < 2; v(i)) ;\n",
         "endmodule\n",
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
-    for index in 0..3 {
+    for index in 0..4 {
         let StmtKind::For {
             step: Some(step), ..
         } = stmt(&found, procedural(&found, "top", index).1).kind

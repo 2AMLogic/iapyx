@@ -7494,9 +7494,15 @@ fn a_for_initialization_with_an_operator_assignment_is_a_syntax_error_as_the_ref
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The step of a `for` header takes a subroutine call (IEEE 1800-2017
+/// §12.7.1 and A.6.8), alone or in any position of the list: a system
+/// function, and a task of the design, a `void` function and a system task,
+/// which return no value. Each is lowered as the statement it is. Verilator
+/// 5.054 runs the loops as written; Icarus Verilog 13.0 refuses each header
+/// with a syntax error.
 #[test]
 fn subroutine_calls_in_for_steps_keep_their_position() {
-    let source = r#"module top;
+    let functions = r#"module top;
         integer i;
         initial begin
             for (int k = 0; k < 1; $sscanf("3", "%d", i)) k++;
@@ -7504,35 +7510,71 @@ fn subroutine_calls_in_for_steps_keep_their_position() {
             $display("final %0d", i);
         end
     endmodule"#;
-    let steps = [
-        "for (k = 0; k < 1; $sscanf(\"3\", \"%d\", i)) k = k + 1;",
-        "for (j = 0; j < 3; begin j = j + 1; $sscanf(\"7\", \"%d\", i); i = i + j; end) $display(\"seen %0d %0d\", j, i);",
-        "$display(\"final %0d\", i);",
+    let tasks = r#"module top;
+        integer i;
+        task automatic t(input int x); i = x + 1; endtask
+        function automatic void v(input int x); i = x + 1; endfunction
+        initial begin
+            for (i = 0; i < 2; t(i)) $display("task %0d", i);
+            for (i = 0; i < 2; v(i)) $display("void %0d", i);
+            for (i = 0; i < 1; $display("step %0d", i)) i = i + 1;
+            for (int j = 0; j < 2; j++, t(j)) $display("list %0d %0d", j, i);
+            $display("final %0d", i);
+        end
+    endmodule"#;
+    // The program, its statements as lowered, the lines Icarus Verilog
+    // refuses and what Verilator prints, sorted.
+    let cases: [(&str, &[&str], &[usize], &[&str]); 2] = [
+        (
+            functions,
+            &[
+                "for (k = 0; k < 1; $sscanf(\"3\", \"%d\", i)) k = k + 1;",
+                "for (j = 0; j < 3; begin j = j + 1; $sscanf(\"7\", \"%d\", i); i = i + j; end) $display(\"seen %0d %0d\", j, i);",
+                "$display(\"final %0d\", i);",
+            ],
+            &[4, 5],
+            &["final 10", "seen 0 3", "seen 1 8", "seen 2 9"],
+        ),
+        (
+            tasks,
+            &[
+                "for (i = 0; i < 2; t(i)) $display(\"task %0d\", i);",
+                "for (i = 0; i < 2; v(i)) $display(\"void %0d\", i);",
+                "for (i = 0; i < 1; $display(\"step %0d\", i)) i = i + 1;",
+                "for (j = 0; j < 2; begin j = j + 1; t(j); end) $display(\"list %0d %0d\", j, i);",
+                "$display(\"final %0d\", i);",
+            ],
+            &[6, 7, 8, 9],
+            &[
+                "final 3", "list 0 1", "list 1 2", "step 1", "task 0", "task 1", "void 0",
+                "void 1",
+            ],
+        ),
     ];
-    assert_eq!(
-        lowered_statements(source),
-        [format!("begin {} end", steps.join(" "))]
-    );
 
+    let references = references();
     let work = Scratch::new("iapyx-elab", "for-step-calls");
     let path = work.path().join("top.sv");
-    fs::write(&path, source).unwrap();
-    for (simulator, _, version) in references() {
-        if simulator == "iverilog" {
-            let error = run_iverilog(&path, work.path(), 0).unwrap_err();
-            assert!(
-                error.starts_with("iverilog rejected the program")
-                    && error.contains("top.sv:4: syntax error")
-                    && error.contains("top.sv:5: syntax error"),
-                "{version}: {error}"
-            );
-        } else {
-            let output = run_verilator(&path, work.path(), 0).unwrap();
-            assert_eq!(
-                lines(&output),
-                ["final 10", "seen 0 3", "seen 1 8", "seen 2 9"],
-                "{version}"
-            );
+    for (index, (source, steps, refused, printed)) in cases.into_iter().enumerate() {
+        assert_eq!(
+            lowered_statements(source),
+            [format!("begin {} end", steps.join(" "))]
+        );
+        fs::write(&path, source).unwrap();
+        for (simulator, _, version) in &references {
+            if *simulator == "iverilog" {
+                let error = run_iverilog(&path, work.path(), index).unwrap_err();
+                assert!(
+                    error.starts_with("iverilog rejected the program")
+                        && refused
+                            .iter()
+                            .all(|line| error.contains(&format!("top.sv:{line}: syntax error"))),
+                    "{version}: {error}"
+                );
+            } else {
+                let output = run_verilator(&path, work.path(), index).unwrap();
+                assert_eq!(lines(&output), printed, "{version}");
+            }
         }
     }
 }

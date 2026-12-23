@@ -514,15 +514,20 @@ impl Elaborator<'_> {
         self.builder.add_expr(Expr { kind, loc })
     }
 
-    /// A call of a system task read where an expression is: one error at
-    /// the call, with the code a task of the design called in an
-    /// expression has, which `user_call` reports there.
+    /// A call of a system task, or of a system timing check, read where an
+    /// expression is: one error at the call, with the code a task of the
+    /// design called in an expression has, which `user_call` reports there.
     fn system_task_in_an_expression(&mut self, name: &str, loc: Loc) {
         if returns_no_value(name) {
+            let what = if is_system_task(name) {
+                "system task"
+            } else {
+                "system timing check"
+            };
             self.error(
                 Code::Call,
                 loc,
-                format!("`${name}` is a system task and cannot be called in an expression"),
+                format!("`${name}` is a {what} and cannot be called in an expression"),
             );
         }
     }
