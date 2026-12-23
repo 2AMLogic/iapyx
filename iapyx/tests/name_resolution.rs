@@ -1553,6 +1553,242 @@ fn an_upward_search_before_the_instance_tree_is_built_starts_from_root() {
     );
 }
 
+// ---- the upward search goes on past a scope that lacks the rest of the path (§23.8)
+
+/// The `x` of the module `leaf`, as a path that reads it resolves to.
+fn x_of_leaf(design: &Design) -> Option<Target> {
+    Some(Target::Symbol(
+        *design.symbols_of(body(design, "leaf")).get("x").unwrap(),
+    ))
+}
+
+#[test]
+fn the_upward_search_goes_on_past_a_scope_that_lacks_the_rest_of_the_path() {
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+        "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+        "module mid; none s(); user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "s.x");
+    assert_eq!(
+        (found.target, found.instance),
+        (x_of_leaf(&design), Some(instance_at(&design, "top.s")))
+    );
+    assert_eq!(
+        found.sites,
+        [Site {
+            instance: instance_at(&design, "top.m.u"),
+            target: x_of_leaf(&design),
+            descended: Some(instance_at(&design, "top.s")),
+        }]
+    );
+    // The nearest scope that reads the whole path decides it.
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule\n",
+        "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+        "module mid; leaf s(); user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        reference(&design, "s.x").instance,
+        Some(instance_at(&design, "top.m.s"))
+    );
+}
+
+#[test]
+fn the_upward_search_goes_on_past_an_instance_array_index_out_of_range() {
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule\n",
+        "module user; wire [3:0] y; assign y = s[3].x; endmodule\n",
+        "module mid; leaf s [0:1] (); user u(); endmodule\n",
+        "module top; mid m(); leaf s [0:3] (); endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "s[3].x");
+    assert_eq!(
+        (found.target, found.instance),
+        (x_of_leaf(&design), Some(instance_at(&design, "top.s")))
+    );
+    // No enclosing scope completes the path: the nearest array reports the index.
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule\n",
+        "module user; wire [3:0] y; assign y = s[3].x; endmodule\n",
+        "module mid; leaf s [0:1] (); user u(); endmodule module top; mid m(); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["index 3 of instance array `s` is out of range: its elements are indexed from 0 to 1 (s[3].x)"],
+    );
+}
+
+#[test]
+fn an_upward_task_call_goes_on_to_the_task_of_an_enclosing_instance() {
+    let design = resolve(concat!(
+        "module leaf; task t; $display(\"t\"); endtask endmodule module none; endmodule\n",
+        "module user; initial s.t; endmodule\n",
+        "module mid; none s(); user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "s.t");
+    assert!(matches!(found.target, Some(Target::Symbol(id)) if design.symbol(id).name == "t"));
+    assert_eq!(found.instance, Some(instance_at(&design, "top.s")));
+    assert_eq!(
+        found.sites[0].descended,
+        Some(instance_at(&design, "top.s"))
+    );
+}
+
+#[test]
+fn an_upward_name_goes_on_past_the_module_it_is_written_in_to_an_instance_of_its_name() {
+    // `u` is an instance of `m`, whose element has the first name, and `m`
+    // has no `x`; the instance `m` of `top` has it.
+    let design = resolve(concat!(
+        "module m; wire [3:0] y; assign y = m.x; endmodule module leaf; reg [3:0] x; endmodule\n",
+        "module top; m u(); leaf m(); endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "m.x");
+    assert_eq!(
+        (found.target, found.instance),
+        (
+            Some(Target::Symbol(
+                *design.symbols_of(body(&design, "leaf")).get("x").unwrap()
+            )),
+            Some(instance_at(&design, "top.m"))
+        )
+    );
+}
+
+#[test]
+fn a_net_of_the_first_name_that_does_not_complete_the_path_does_not_end_the_upward_search() {
+    // `mid` comes before `user`, so its `s` is declared before the use and
+    // is the nearest scope the first name is found in.
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule\n",
+        "module mid; wire s; user u(); endmodule\n",
+        "module user; wire [3:0] y; assign y = s.x; endmodule module top; mid m(); leaf s(); endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "s.x");
+    assert_eq!(
+        (found.target, found.instance),
+        (x_of_leaf(&design), Some(instance_at(&design, "top.s")))
+    );
+}
+
+#[test]
+fn a_path_that_reaches_a_structure_after_its_first_name_goes_no_further_up() {
+    let program = concat!(
+        "module leafb; typedef struct packed {int a; int b;} q_t; q_t q; endmodule\n",
+        "module leafa; typedef struct packed {int a;} q_t; q_t q; endmodule\n",
+        "module user; wire [31:0] y; assign y = s.q.b; endmodule\n",
+        "module mid; leafa s(); user u(); endmodule module top; mid m(); leafb s(); endmodule\n",
+    );
+    one_error_at(
+        program,
+        3,
+        "b",
+        &["`q` is a variable and has no member `b` (s.q.b)".to_owned()],
+    );
+}
+
+#[test]
+fn a_path_no_enclosing_scope_completes_is_reported_where_the_nearest_scope_fails() {
+    let design = resolve(concat!(
+        "module leaf; reg w; endmodule module none; endmodule\n",
+        "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+        "module mid; none s(); user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+    ));
+    one_error(&design, &["`x` is not declared in `s` (s.x)"]);
+    // The nearest `s` has `t`, which has no `x`: the path is reported at `x`.
+    let program = concat!(
+        "module witht; task t; int v; endtask endmodule module plain; reg w; endmodule\n",
+        "module user; wire [3:0] y; assign y = s.t.x; endmodule\n",
+        "module mid; witht s(); user u(); endmodule module top; mid m(); plain s(); endmodule\n",
+    );
+    one_error_at(
+        program,
+        2,
+        "x",
+        &["`x` is not declared in `t` (s.t.x)".to_owned()],
+    );
+}
+
+#[test]
+fn a_first_name_of_the_module_itself_decides_the_path() {
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+        "module user; none s(); wire [3:0] y; assign y = s.x; endmodule\n",
+        "module mid; user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+    ));
+    one_error(&design, &["`x` is not declared in `s` (s.x)"]);
+}
+
+#[test]
+fn each_instance_goes_on_through_its_own_enclosing_instances() {
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+        "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+        "module p1; leaf s(); user u(); endmodule module p2; none s(); user u(); endmodule\n",
+        "module top; p1 a(); p2 b(); leaf s(); endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "s.x");
+    let read: Vec<(usize, Option<usize>)> = found
+        .sites
+        .iter()
+        .map(|site| (site.instance, site.descended))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (
+                instance_at(&design, "top.a.u"),
+                Some(instance_at(&design, "top.a.s"))
+            ),
+            (
+                instance_at(&design, "top.b.u"),
+                Some(instance_at(&design, "top.s"))
+            )
+        ]
+    );
+    assert!(found
+        .sites
+        .iter()
+        .all(|site| site.target == x_of_leaf(&design)));
+}
+
+#[test]
+fn the_upward_search_goes_on_from_a_generate_block_and_to_a_top_level_instance() {
+    // A generate block that has the first name, then the module around it.
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+        "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+        "module mid; leaf s(); if (1) begin : g none s(); user u(); end endmodule\n",
+        "module top; mid m(); endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "s.x");
+    assert_eq!(
+        (found.target, found.instance),
+        (x_of_leaf(&design), Some(instance_at(&design, "top.m.s")))
+    );
+    // No enclosing instance has the first name: a top-level instance does.
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+        "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+        "module mid; none s(); user u(); endmodule module top; mid m(); endmodule\n",
+        "module s; reg [3:0] x; endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "s.x");
+    assert!(
+        matches!(found.target, Some(Target::Symbol(id)) if design.symbol(id).scope == body(&design, "s"))
+    );
+    assert_eq!(found.instance, Some(instance_at(&design, "s")));
+}
+
 #[test]
 fn a_downward_name_is_searched_in_the_scope_it_reaches_only() {
     let design = resolve(
@@ -3933,6 +4169,18 @@ fn builtin_object_methods_are_called_by_name_without_parentheses() {
         );
         assert_eq!(target(&design, "get_randstate.len"), Target::Builtin);
     }
+    // So is a top-level instance of the name (§23.8): one that lacks the
+    // rest of the path does not leave the name to the built-in.
+    let top_level = |member: &str, path: &str| {
+        resolve(&format!(
+            "module get_randstate; {member} endmodule\nmodule top; class C; int x;\n  function void f(); x = {path}; endfunction endclass C c = new; endmodule\n"
+        ))
+    };
+    clean(&top_level("int y;", "get_randstate.y"));
+    one_error(
+        &top_level("", "get_randstate.len()"),
+        &["`len` is not declared in `get_randstate` (get_randstate.len)"],
+    );
 }
 
 /// The methods built into every object are members of an object only: after
