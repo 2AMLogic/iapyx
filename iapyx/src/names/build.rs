@@ -383,7 +383,7 @@ pub(super) fn completes_constraint(declaration: &SyntaxNode) -> bool {
 }
 
 /// Where a declaration names what it declares, or where it starts.
-fn named_range(declaration: &SyntaxNode) -> TextRange {
+pub(super) fn named_range(declaration: &SyntaxNode) -> TextRange {
     declaration
         .child_node(NAME)
         .map_or_else(|| declaration.text_range(), |name| name.text_range())
@@ -569,6 +569,10 @@ pub(crate) struct Builder {
     /// file. A constraint has no scope of its own: the block is read in the
     /// scope of the class.
     pub(super) out_of_block_constraints: BTreeMap<SymbolId, (SyntaxNode, FileId)>,
+    /// The class and the member each refused declaration outside a class
+    /// names, as it writes them: the prototype it names is not reported a
+    /// second time, for the body it is then without.
+    pub(super) refused_outside: BTreeSet<(String, String)>,
     /// The prototypes a class declares with `extern`, whose body a
     /// declaration outside the class gives (IEEE 1800 §8.24).
     pub(super) extern_methods: BTreeSet<SymbolId>,
@@ -595,6 +599,9 @@ pub(crate) struct Builder {
     pub(super) item_in: Option<TextRange>,
     /// Lexically nested iterator names of array method predicates (§7.12).
     pub(super) array_iterators: Vec<resolve::ArrayIterator>,
+    /// The inline constraints whose constraint blocks are being read, the
+    /// innermost last (§18.7).
+    pub(super) inline_constraints: Vec<resolve::InlineConstraint>,
     /// The range of the expression of a `with` filter of a cross's bin,
     /// and the cross: the coverpoints it lists stand for the crossed values
     /// in it (IEEE 1800 §19.6.1.2).
@@ -713,6 +720,7 @@ impl Builder {
             out_of_block: BTreeMap::new(),
             out_of_block_bodies: BTreeMap::new(),
             out_of_block_constraints: BTreeMap::new(),
+            refused_outside: BTreeSet::new(),
             extern_methods: BTreeSet::new(),
             binds: Vec::new(),
             bound: BTreeMap::new(),
@@ -722,6 +730,7 @@ impl Builder {
             checker_scope: None,
             item_in: None,
             array_iterators: Vec::new(),
+            inline_constraints: Vec::new(),
             crossed_in: None,
             in_bins: None,
             coverage_options: BTreeSet::new(),
@@ -2924,12 +2933,11 @@ impl Builder {
                     if let Some((node, text)) =
                         genvar.and_then(|node| path::identifier(&node).map(|text| (node, text)))
                     {
-                        if spec
-                            .descendant_tokens()
-                            .any(|token| token.kind() == KW_genvar)
-                        {
-                            self.declare(inner, &text, SymbolKind::Genvar, node, file);
-                        }
+                        // Each block of the loop declares an implicit
+                        // localparam of the genvar's name (§27.4), for a
+                        // genvar declared in the loop header as for one
+                        // declared before the loop.
+                        self.declare(inner, &text, SymbolKind::Genvar, node, file);
                         self.loop_indices.insert(inner, text);
                     }
                 }

@@ -216,7 +216,14 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "names",
-            UNREAD("module top; wire y; sub u1 (); assign y = u1.x; endmodule\nmodule sub; wire x; endmodule\n"),
+            // The names of objects are read; a scope as the argument of a
+            // system task is not.
+            UNREAD(concat!(
+                "module top; wire y, z; sub u1 (); assign y = u1.x, z = top.y;\n",
+                "  initial $dumpvars(0, u1);\n",
+                "endmodule\n",
+                "module sub; wire x; endmodule\n",
+            )),
         ),
         (
             "continuous_assign",

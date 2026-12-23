@@ -9,6 +9,12 @@
 //! a declaration of the enclosing module. A declaration that follows the
 //! use is not visible to it (§6.5, §3.12.1): the search passes over it, and
 //! a miss names it when nothing else is found.
+//!
+//! The names of an inline constraint of `randomize()`,
+//! `obj.randomize() with { ... }`, are searched in the class of the object
+//! being randomized before the scope of the call (§18.7): the constraint
+//! is read with the object on a stack, as the predicate of an array method
+//! is with its array (§7.12).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -491,6 +497,9 @@ struct ResultStep {
     written: String,
     arguments: Option<SyntaxNode>,
     filter: Option<(SyntaxNode, String)>,
+    /// The `with` clause that is an inline constraint of a call of
+    /// `randomize()` (§18.7), read once the receiver of the call is known.
+    constraint: Option<SyntaxNode>,
 }
 
 /// A locator iterator denotes an element of the array supplying the method.
@@ -531,6 +540,27 @@ impl ArrayIterator {
             )
         }
     }
+}
+
+/// The object an inline constraint belongs to (IEEE 1800 §18.7): while the
+/// constraint block of `randomize() with` is read, a name is searched in
+/// the class of the object being randomized before the scope of the call,
+/// `this` and `super` name that object and its base class, and `local::`
+/// skips the class and searches the scope of the call.
+#[derive(Clone)]
+pub(super) struct InlineConstraint {
+    file: FileId,
+    /// The constraint block, in which the names are read this way.
+    range: TextRange,
+    /// Where the call is written.
+    scope: ScopeId,
+    /// The object being randomized, one per instance or specialization.
+    receivers: Vec<ResultReceiver>,
+    /// The selects written on the object before the call, `arr[0].randomize()`.
+    selects: ReceiverSelects,
+    /// The names of the identifier list, which alone are searched in the
+    /// class (§18.7.1); `None` when none is written, when every name is.
+    listed: Option<Vec<String>>,
 }
 
 /// The type on which a member lookup operates. An iterator index has a type
@@ -1927,6 +1957,32 @@ fn array_method_predicate(call: &SyntaxNode) -> Option<(SyntaxNode, SyntaxNode, 
     Some((receiver, filter, iterator))
 }
 
+/// The constraint block of a `with` clause: the clause is then an inline
+/// constraint of a call of `randomize()` (§18.7), not the `with` of an
+/// array method (§7.12.2), whose clause holds an expression.
+fn constraint_block(filter: &SyntaxNode) -> Option<SyntaxNode> {
+    filter.child_node(CONSTRAINT_BLOCK)
+}
+
+/// The identifier list of an inline constraint, `with (a, b) { ... }`
+/// (§18.7.1): each name and where it is written. `None` when the clause
+/// writes no list, and empty for an empty one.
+fn constraint_list(filter: &SyntaxNode) -> Option<Vec<(SyntaxNode, String)>> {
+    filter
+        .children_with_tokens()
+        .any(|element| element.kind() == LPAREN)
+        .then(|| {
+            filter
+                .child_nodes(NAME)
+                .filter_map(|name| {
+                    let token = name.first_token()?;
+                    matches!(token.kind(), IDENT | ESCAPED_IDENT)
+                        .then(|| (name, path::identifier_text(token.text()).to_owned()))
+                })
+                .collect()
+        })
+}
+
 /// A call written `name with (...)`: the selection of a bin that is the
 /// name of the item the bin belongs to, with its filter (IEEE 1800
 /// §19.5.1.1, §19.6.1.2). Returns where the name is written, the name, and
@@ -2254,6 +2310,7 @@ impl Builder {
             self.resolve_imports(scope);
         }
         self.resolve_bases_and_wildcards(&mut other, Vec::new(), &mut bases);
+        self.check_extern_prototypes();
         self.check_base_cycles(&bases);
         for &scope in &other {
             self.resolve_types(scope);
@@ -2729,7 +2786,8 @@ impl Builder {
     /// it its block. The declaration names the class
     /// (`class_named_outside`) and shall be the only one for the prototype.
     /// A constraint that has its block in the class and a pure one (§18.5.2)
-    /// take none. Returns the scope of the class, in which the names of the
+    /// take none, and `static` is written on both declarations or on neither
+    /// (§18.5.11). Returns the scope of the class, in which the names of the
     /// block are read. Each rule the declaration breaks is reported once, at
     /// its name, and its block is then not read.
     fn resolve_external_constraint(
@@ -2788,6 +2846,29 @@ impl Builder {
             self.outside_again(file, at, written, first);
             return None;
         }
+        let is_static = ast::ConstraintDecl::cast(node.clone())
+            .is_some_and(|constraint| constraint.is_static());
+        if is_static != prototype.is_static() {
+            let (with, without) = if is_static {
+                (
+                    format!("`{written}`"),
+                    format!("its prototype in `{class}`"),
+                )
+            } else {
+                (
+                    format!("the prototype of `{constraint}` in `{class}`"),
+                    format!("`{written}`"),
+                )
+            };
+            self.error(
+                file,
+                at,
+                format!(
+                    "{with} is `static` and {without} is not; both declarations of a constraint shall be `static`, or neither ({written})"
+                ),
+            );
+            return None;
+        }
         self.out_of_block_constraints
             .insert(symbol, (node.clone(), file));
         self.references.push(Reference {
@@ -2799,6 +2880,72 @@ impl Builder {
             sites: Vec::new(),
         });
         Some(class_scope)
+    }
+
+    /// Keeps the class and the member that a refused declaration outside a
+    /// class names, whether or not they are found, so that
+    /// `check_extern_prototypes` reports no prototype it stands for.
+    fn refuse_outside(&mut self, node: &SyntaxNode) {
+        let Some(path) = outside_class_name(node) else {
+            return;
+        };
+        if let [.., class, member] = path::parse(&path).segments.as_slice() {
+            self.refused_outside
+                .insert((class.text.clone(), member.text.clone()));
+        }
+    }
+
+    /// Reports each prototype a class declares with `extern` that no
+    /// declaration outside the class completes, at its name: `extern
+    /// function int m();` promises a body (IEEE 1800 §8.24), and `extern
+    /// constraint k;` a block, without which it is an error; the implicit
+    /// form, `constraint k;`, is then an empty constraint (§18.5.1). A
+    /// declaration that names the prototype and is refused has its own
+    /// report, which stands for both, and an interface class takes no
+    /// `extern` item at all (`check_interface_class_item`).
+    fn check_extern_prototypes(&mut self) {
+        let mut missing = Vec::new();
+        for (id, symbol) in self.symbols.iter().enumerate() {
+            let lacks = match symbol.kind {
+                SymbolKind::Function | SymbolKind::Task => {
+                    let completed = symbol
+                        .members
+                        .is_some_and(|inner| self.out_of_block_bodies.contains_key(&inner));
+                    (self.extern_methods.contains(&id) && !completed).then_some(("method", "body"))
+                }
+                SymbolKind::Constraint => {
+                    let prototype = ast::ConstraintDecl::cast(symbol.node.clone())
+                        .is_some_and(|declared| declared.is_extern() && declared.block().is_none());
+                    (prototype && !self.out_of_block_constraints.contains_key(&id))
+                        .then_some(("constraint", "block"))
+                }
+                _ => None,
+            };
+            let Some((noun, part)) = lacks else {
+                continue;
+            };
+            let Some(class) = self.scopes[symbol.scope]
+                .element
+                .map(|element| &self.elements[element])
+            else {
+                continue;
+            };
+            let named = (class.name.clone(), symbol.name.clone());
+            if class.interface_class || self.refused_outside.contains(&named) {
+                continue;
+            }
+            let (class, name) = named;
+            missing.push((
+                symbol.file,
+                build::named_range(&symbol.node),
+                format!(
+                    "the {noun} `{name}` of `{class}` is declared `extern`, and no declaration outside the class gives it a {part} ({name})"
+                ),
+            ));
+        }
+        for (file, at, message) in missing {
+            self.error(file, at, message);
+        }
     }
 
     /// Reads the names of the block of a constraint in the scope of its
@@ -2988,6 +3135,7 @@ impl Builder {
                     } => {
                         let Some(class) = self.resolve_external_constraint(scope, file, &node)
                         else {
+                            self.refuse_outside(&node);
                             continue;
                         };
                         self.wildcard_uses = Some(Vec::new());
@@ -3006,6 +3154,7 @@ impl Builder {
                         let Some((inner, existing_types)) =
                             self.resolve_out_of_block(scope, file, node.clone(), kind)
                         else {
+                            self.refuse_outside(&node);
                             continue;
                         };
                         self.resolve_imports(inner);
@@ -7655,10 +7804,66 @@ impl Builder {
             );
             return Vec::new();
         }
+        // The `with` clause of a call of `randomize()` that is an inline
+        // constraint (§18.7). Its names are read in the class of the
+        // object the call randomizes, which is the receiver of the call
+        // before the method: the callee is read as the callee of an array
+        // method is, which keeps that receiver.
+        let constraint = call
+            .child_node(WITH_CLAUSE)
+            .filter(|filter| constraint_block(filter).is_some())
+            .filter(|_| {
+                call.child_node(PATH_EXPR)
+                    .and_then(|path| path.child_nodes(PATH_NAME).last())
+                    .is_some_and(|name| path::identifier_text(name.text()) == "randomize")
+            });
+        let parsed_callee = call.child_node(PATH_EXPR).map(|path| path::parse(&path));
+        let mut object = Vec::new();
         let mut receivers = Vec::new();
         for inner in call.children() {
             if inner.kind() == PATH_EXPR {
-                receivers = self.reference(scope, file, inner, PathUse::Call, None);
+                let usage = if constraint.is_some() {
+                    PathUse::ArrayMethod
+                } else {
+                    PathUse::Call
+                };
+                let found = self.reference(scope, file, inner, usage, None);
+                if constraint.is_some() {
+                    // What the callee gives is the object the call
+                    // randomizes, the receiver before the method.
+                    object = self.constraint_object(scope, found, parsed_callee.as_ref());
+                    receivers = Vec::new();
+                } else {
+                    receivers = found;
+                }
+            } else if Some(&inner) == constraint.as_ref() {
+                // A callee held for the specializations of a generic class
+                // reads its constraint in each of them, after the member.
+                let held = parsed_callee
+                    .as_ref()
+                    .and_then(|parsed| parsed.segments.last())
+                    .map(|last| Use::at(file, &last.node))
+                    .and_then(|at| self.dependent_members.get_mut(&at))
+                    .and_then(|member| member.tail.as_mut())
+                    .and_then(|tail| tail.steps.last_mut());
+                match held {
+                    Some(step) => step.constraint = Some(inner),
+                    None => {
+                        let selects = parsed_callee
+                            .as_ref()
+                            .and_then(|parsed| parsed.segments.iter().rev().nth(1))
+                            .map_or_else(ReceiverSelects::default, |previous| {
+                                ReceiverSelects::after(&previous.text, &previous.selects)
+                            });
+                        self.walk_inline_constraint(
+                            scope,
+                            file,
+                            inner,
+                            std::mem::take(&mut object),
+                            selects,
+                        );
+                    }
+                }
             } else {
                 if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
                     let callee = call.child_node(PATH_EXPR);
@@ -7807,6 +8012,16 @@ impl Builder {
             let arguments = rest.iter().find(|part| part.kind() == ARG_LIST);
             let filter = rest.iter().find(|part| part.kind() == WITH_CLAUSE);
             let iterator = filter.and_then(|filter| array_iterator(filter, arguments));
+            // A `with` clause that is an inline constraint of a call of
+            // `randomize()` is read once the receiver of the call is known.
+            let constraint = rest
+                .iter()
+                .find(|part| part.kind() == PATH_NAME)
+                .filter(|name| path::identifier_text(name.text()) == "randomize")
+                .and(filter)
+                .filter(|_| iterator.is_none())
+                .filter(|filter| constraint_block(filter).is_some())
+                .cloned();
             if let Some(name) = rest.iter().find(|part| part.kind() == PATH_NAME) {
                 // The member read, with what is written after it, is the
                 // receiver of the member that follows it.
@@ -7830,6 +8045,7 @@ impl Builder {
                         .cloned()
                         .filter(|_| iterator.is_none() && index_dimension.is_none()),
                     filter: filter.cloned().zip(iterator.clone()),
+                    constraint: constraint.clone(),
                 });
                 selects = ReceiverSelects::named(&receiver);
                 selects.index_dimension = index_dimension;
@@ -7838,8 +8054,14 @@ impl Builder {
             // even when the callee or one of its members has several targets.
             for part in rest {
                 // The iterator argument declares a name, and its predicate
-                // is walked once the receiver of the array method is known.
-                if iterator.is_none() || !matches!(part.kind(), ARG_LIST | WITH_CLAUSE) {
+                // is walked once the receiver of the array method is known;
+                // so is an inline constraint of `randomize()`.
+                let later = match part.kind() {
+                    ARG_LIST => iterator.is_some(),
+                    WITH_CLAUSE => iterator.is_some() || constraint.is_some(),
+                    _ => false,
+                };
+                if !later {
                     self.walk(scope, file, &part);
                 }
             }
@@ -8240,6 +8462,137 @@ impl Builder {
         self.array_iterators.pop();
     }
 
+    /// Read the `with` clause `filter` of a call of `randomize()` that is
+    /// an inline constraint (IEEE 1800 §18.7). Its names are read in the
+    /// class of the object the call randomizes, `receivers` with the selects
+    /// `selects` written on it, then where the call is written. The names
+    /// of the identifier list are members of that class.
+    fn walk_inline_constraint(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        filter: SyntaxNode,
+        receivers: Vec<ResultReceiver>,
+        selects: ReceiverSelects,
+    ) {
+        let Some(block) = constraint_block(&filter) else {
+            return self.walk(scope, file, &filter);
+        };
+        let listed = constraint_list(&filter);
+        if self.wildcard_uses.is_none() {
+            self.check_constraint_list(file, listed.as_deref(), &receivers);
+        }
+        let range = block.text_range();
+        self.inline_constraints.push(InlineConstraint {
+            file,
+            range,
+            scope,
+            receivers,
+            selects,
+            listed: listed.map(|listed| listed.into_iter().map(|(_, name)| name).collect()),
+        });
+        self.walk(scope, file, &block);
+        self.inline_constraints.pop();
+    }
+
+    /// The object an inline constraint belongs to, when the callee of the
+    /// call gives none: `randomize()` by name in a method of a class that is
+    /// not static, and `super.randomize()` in one, randomize the object of
+    /// the class (§8.10, §18.7). A receiver declared in a module reads its
+    /// type parameters in each instance of the module (§6.20.3).
+    fn constraint_object(
+        &mut self,
+        scope: ScopeId,
+        receivers: Vec<ResultReceiver>,
+        callee: Option<&Path>,
+    ) -> Vec<ResultReceiver> {
+        let receivers = if receivers.is_empty() {
+            let by_name = callee
+                .as_ref()
+                .is_some_and(|parsed| matches!(parsed.segments.as_slice(), [segment] if segment.text == "randomize"));
+            by_name
+                .then(|| self.own_object(scope))
+                .flatten()
+                .map(|value| {
+                    vec![ResultReceiver {
+                        value: Some(value),
+                        qualifier: self.in_generic_class(scope).then(HandlePath::default),
+                        ..ResultReceiver::default()
+                    }]
+                })
+                .unwrap_or_default()
+        } else {
+            match callee
+                .and_then(Self::own_super)
+                .and_then(|_| self.own_object(scope))
+            {
+                // `super` randomizes the object of the class, not of its base.
+                Some(value) => receivers
+                    .into_iter()
+                    .map(|receiver| ResultReceiver {
+                        value: Some(value.clone()),
+                        ..receiver
+                    })
+                    .collect(),
+                None => receivers,
+            }
+        };
+        self.module_result_receivers(receivers, scope)
+    }
+
+    /// The object of the class whose method `scope` is in, which a method
+    /// that is not static reads as `this` (IEEE 1800 §8.10, §8.11).
+    fn own_object(&self, scope: ScopeId) -> Option<Cursor> {
+        let method = self.method_of_class(scope)?;
+        (!self.is_static_member(method)).then(|| Cursor::Scope(self.symbols[method].scope, None))
+    }
+
+    /// Whether the callee of a call is `super` and the method alone.
+    fn own_super(callee: &Path) -> Option<()> {
+        matches!(callee.segments.as_slice(), [base, _] if base.keyword == Some("super"))
+            .then_some(())
+            .filter(|_| callee.links.first() == Some(&Link::Member))
+    }
+
+    /// Each name of the identifier list of an inline constraint is a member
+    /// of the class of the object randomized (IEEE 1800 §18.7.1): one no
+    /// class of the object declares is reported in the list.
+    fn check_constraint_list(
+        &mut self,
+        file: FileId,
+        listed: Option<&[(SyntaxNode, String)]>,
+        receivers: &[ResultReceiver],
+    ) {
+        let Some(listed) = listed else {
+            return;
+        };
+        let classes: Vec<ElementId> = receivers
+            .iter()
+            .filter_map(|receiver| self.object_class(receiver).map(|(class, _)| class))
+            .collect();
+        let [class, ..] = classes.as_slice() else {
+            return;
+        };
+        let class = self.elements[*class].name.clone();
+        let written: Vec<&str> = listed.iter().map(|(_, name)| name.as_str()).collect();
+        let text = format!("with ({})", written.join(", "));
+        for (node, name) in listed {
+            if classes
+                .iter()
+                .any(|&element| self.tables().class_member(element, name).is_some())
+            {
+                continue;
+            }
+            self.error(
+                file,
+                node.text_range(),
+                format!(
+                    "`{name}` is not declared in class `{class}`: the identifier list of an inline constraint names the members of the class of the object that are searched in it ({text}, §18.7.1)"
+                ),
+            );
+        }
+    }
+
     /// Advance every instance or specialization through the same source
     /// selections. Record one reference per name, preserving its site order.
     fn read_result_steps(
@@ -8272,6 +8625,17 @@ impl Builder {
                     iterator.clone(),
                     receivers.clone(),
                     step.selects.indices,
+                );
+            }
+            // The names of an inline constraint are read in the object the
+            // call randomizes, which is the receiver of this step.
+            if let Some(filter) = &step.constraint {
+                self.walk_inline_constraint(
+                    scope,
+                    file,
+                    filter.clone(),
+                    receivers.clone(),
+                    step.selects.clone(),
                 );
             }
             // The wildcard pass needs only lexical uses in the receiver,
@@ -8605,6 +8969,7 @@ impl Builder {
                 tail: None,
                 text: text.to_owned(),
                 parameters,
+                constraint: None,
             },
         );
         true
@@ -11198,6 +11563,7 @@ impl Builder {
                         } else {
                             None
                         },
+                        constraint: None,
                     });
                 }
                 let tail = ResultTail {
@@ -11519,8 +11885,379 @@ impl Builder {
 
     /// What a name resolves to. A path of one name is an ordinary
     /// reference; a path of two names or more is hierarchical
-    /// ([`Self::resolve_hierarchical`]).
+    /// ([`Self::resolve_hierarchical`]). A name written in the constraint
+    /// block of an inline constraint is read in the class of the object
+    /// being randomized first ([`Self::resolve_in_constraint`]).
     fn resolve_path(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        parsed: &Path,
+        usage: PathUse,
+        site: Option<InstanceId>,
+    ) -> Resolved {
+        let contexts: Vec<InlineConstraint> =
+            self.inline_constraints_at(file, node).cloned().collect();
+        if !contexts.is_empty() {
+            return self.resolve_in_constraint(scope, file, node, parsed, usage, site, &contexts);
+        }
+        self.resolve_parsed(scope, file, node, parsed, usage, site)
+    }
+
+    /// The inline constraints whose constraint blocks the name `node` is
+    /// written in, the innermost first.
+    fn inline_constraints_at<'a>(
+        &'a self,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> impl Iterator<Item = &'a InlineConstraint> {
+        let at = node.text_range().start;
+        self.inline_constraints
+            .iter()
+            .rev()
+            .filter(move |constraint| constraint.file == file && constraint.range.contains(at))
+    }
+
+    /// A name written in the constraint block of a call of `randomize()`
+    /// (IEEE 1800 §18.7): `contexts` holds that constraint first and, after
+    /// it, each one the call is written in. A name without a qualifier is
+    /// read as a member of the object first, and where the call is written
+    /// when the object has no member of the name; with an identifier list,
+    /// only a name of the list is read in the object (§18.7.1). `this` and
+    /// `super` name the object and its base class alone. `local::` skips
+    /// the object and searches where the call is written, `local::this`
+    /// being the object of that scope. A name that is no member of the
+    /// object, `this` or `super` included, is reported as `x` or as
+    /// `this.x` names it.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_in_constraint(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        parsed: &Path,
+        usage: PathUse,
+        site: Option<InstanceId>,
+        contexts: &[InlineConstraint],
+    ) -> Resolved {
+        let constraint = &contexts[0];
+        let first = &parsed.segments[0];
+        let text = parsed.text();
+        let link = parsed.links.first();
+        let keyword = first.keyword.filter(|_| !first.system);
+        let outside = |this: &mut Self, parsed: &Path| {
+            this.resolve_outside_constraint(scope, file, node, parsed, usage, site, contexts)
+        };
+        match keyword {
+            Some("local") if link == Some(&Link::Scope) => {
+                let local = Path {
+                    segments: parsed.segments[1..].to_vec(),
+                    links: parsed.links[1..].to_vec(),
+                };
+                return outside(self, &local);
+            }
+            Some("this") | Some("super") if link == Some(&Link::Member) => {
+                if !constraint.receivers.is_empty() {
+                    let base = keyword == Some("super");
+                    let receivers = if base {
+                        self.base_receivers(&constraint.receivers, file, first, &text)
+                    } else {
+                        constraint.receivers.clone()
+                    };
+                    let before = self.diagnostics.len();
+                    let read = self.references.len();
+                    let resolved = self.read_in_object(
+                        scope,
+                        file,
+                        node,
+                        parsed,
+                        usage,
+                        1,
+                        &receivers,
+                        &ReceiverSelects::default(),
+                    );
+                    let deferred = parsed.segments.iter().any(|segment| {
+                        self.dependent_members
+                            .contains_key(&Use::at(file, &segment.node))
+                    });
+                    if resolved.target.is_some() || deferred {
+                        return resolved;
+                    }
+                    self.references.truncate(read);
+                    // The object has no member of the name, or the class of
+                    // the object is not known. The read of a member that is
+                    // not there says which value lacks it; the name is
+                    // reported as one the class does not declare.
+                    let member = &parsed.segments[1];
+                    let reported = self.diagnostics.split_off(before);
+                    let missing = format!("has no member `{}`", member.text);
+                    let class = receivers
+                        .iter()
+                        .filter_map(|receiver| self.object_class(receiver))
+                        .next()
+                        .filter(|_| {
+                            reported.iter().all(|diagnostic| {
+                                diagnostic.range == member.node.text_range()
+                                    && diagnostic.message.contains(&missing)
+                            })
+                        });
+                    match class {
+                        Some((class, _)) => {
+                            let class = &self.elements[class].name;
+                            self.error(
+                                file,
+                                member.node.text_range(),
+                                format!(
+                                    "`{}` is not declared in class `{class}` ({text})",
+                                    member.text
+                                ),
+                            );
+                        }
+                        // The class of the object is not known, and no value
+                        // says it lacks the member.
+                        None if reported.is_empty() => self.error(
+                            file,
+                            member.node.text_range(),
+                            format!(
+                                "`{}` is not declared in the class of the object being randomized ({text})",
+                                member.text
+                            ),
+                        ),
+                        None => self.diagnostics.extend(reported),
+                    }
+                    return resolved;
+                }
+            }
+            None if !first.system && link != Some(&Link::Scope) => {
+                let listed = constraint
+                    .listed
+                    .as_ref()
+                    .is_none_or(|names| names.contains(&first.text));
+                if listed && !constraint.receivers.is_empty() {
+                    let before = self.diagnostics.len();
+                    let read = self.references.len();
+                    let resolved = self.read_in_object(
+                        scope,
+                        file,
+                        node,
+                        parsed,
+                        usage,
+                        0,
+                        &constraint.receivers,
+                        &constraint.selects,
+                    );
+                    let held = parsed
+                        .segments
+                        .iter()
+                        .map(|segment| Use::at(file, &segment.node))
+                        .find(|at| self.dependent_members.contains_key(at));
+                    if let Some(at) = held {
+                        // The class of the object is known in each
+                        // specialization only (§8.25): the name is read
+                        // there, or where the call is written where that
+                        // class has no member of it.
+                        if let Some(member) = self.dependent_members.get_mut(&at) {
+                            member.constraint = Some((node.clone(), usage));
+                        }
+                        return resolved;
+                    }
+                    if resolved.target.is_some() {
+                        return resolved;
+                    }
+                    // The object has no member of the name: the diagnostics
+                    // of that read are dropped, and the name is read where
+                    // the call is written.
+                    self.diagnostics.truncate(before);
+                    self.references.truncate(read);
+                }
+            }
+            _ => {}
+        }
+        outside(self, parsed)
+    }
+
+    /// A name read where the call of the first of `contexts` is written: in
+    /// the constraint block of the next one, whose object is searched first
+    /// in turn, or in the scope of the call when the call is in none.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_outside_constraint(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        parsed: &Path,
+        usage: PathUse,
+        site: Option<InstanceId>,
+        contexts: &[InlineConstraint],
+    ) -> Resolved {
+        let Some((innermost, outer)) = contexts.split_first() else {
+            return self.resolve_parsed(scope, file, node, parsed, usage, site);
+        };
+        if outer.is_empty() {
+            self.resolve_parsed(innermost.scope, file, node, parsed, usage, site)
+        } else {
+            self.resolve_in_constraint(scope, file, node, parsed, usage, site, outer)
+        }
+    }
+
+    /// The object of `super` in an inline constraint: the base class of the
+    /// class of the object randomized (IEEE 1800 §8.15, §18.7), with the
+    /// arguments the derived class gives it (§8.25.1).
+    fn base_receivers(
+        &mut self,
+        receivers: &[ResultReceiver],
+        file: FileId,
+        first: &Segment,
+        text: &str,
+    ) -> Vec<ResultReceiver> {
+        let mut bases = Vec::new();
+        for receiver in receivers {
+            let Some((class, bindings)) = self.object_class(receiver) else {
+                continue;
+            };
+            match self.elements[class].base {
+                Some(base) => bases.push(ResultReceiver {
+                    value: Some(Cursor::Scope(self.elements[base].scope, None)),
+                    bindings,
+                    ..ResultReceiver::default()
+                }),
+                None => {
+                    let name = &self.elements[class].name;
+                    self.error(
+                        file,
+                        first.node.text_range(),
+                        format!(
+                            "`super` is used in class `{name}`, which has no base class ({text})"
+                        ),
+                    );
+                }
+            }
+        }
+        bases
+    }
+
+    /// The class whose object a receiver of an inline constraint is, and
+    /// what its type parameters denote there (§8.25); `None` for a value of
+    /// any other type, or of a type not known here.
+    fn object_class(&self, receiver: &ResultReceiver) -> Option<(ElementId, ClassBindings)> {
+        match receiver.value.as_ref()? {
+            Cursor::Scope(scope, _) if self.scopes[*scope].kind == ScopeKind::Class => {
+                Some((self.scopes[*scope].element?, Vec::new()))
+            }
+            Cursor::Symbol(symbol) | Cursor::Member(symbol) => {
+                let members = self.value_members(*symbol, &receiver.bindings, None);
+                let element = self.scopes[members.scope?].element?;
+                (self.scopes[self.elements[element].scope].kind == ScopeKind::Class)
+                    .then_some((element, members.bindings))
+            }
+            _ => None,
+        }
+    }
+
+    /// The names of `parsed` from `first` on, read as members of the object
+    /// an inline constraint belongs to, as the members after a call are
+    /// read (IEEE 1800 §18.7): `selects` are those written on the object.
+    /// The path is one reference, recorded by the caller.
+    #[allow(clippy::too_many_arguments)]
+    fn read_in_object(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        parsed: &Path,
+        usage: PathUse,
+        first: usize,
+        receivers: &[ResultReceiver],
+        selects: &ReceiverSelects,
+    ) -> Resolved {
+        let call = matches!(usage, PathUse::Call | PathUse::ArrayMethod);
+        let steps = parsed
+            .segments
+            .iter()
+            .enumerate()
+            .skip(first)
+            .map(|(index, segment)| ResultStep {
+                segment: segment.clone(),
+                parenthesized: None,
+                selects: if index == first {
+                    selects.clone()
+                } else {
+                    ReceiverSelects::after(
+                        &parsed.segments[index - 1].text,
+                        &parsed.segments[index - 1].selects,
+                    )
+                },
+                call: call && index + 1 == parsed.segments.len(),
+                written: String::new(),
+                arguments: None,
+                filter: None,
+                constraint: None,
+            })
+            .collect();
+        let tail = ResultTail {
+            text: parsed.text(),
+            steps,
+            path_node: Some(node.clone()),
+            // The path is one reference, the one the caller records: the
+            // names add none, here or after a held one (§8.25).
+            dotted: parsed.segments.len() - first,
+        };
+        let read = self.references.len();
+        let (target, calls, stepped) = if usage == PathUse::ArrayMethod && tail.steps.len() > 1 {
+            // The predicate of an array method reads the receiver of the
+            // method (§7.12), as the callee of an array method gives it.
+            let (prefix, last) = tail.steps.split_at(tail.steps.len() - 1);
+            let prefix = ResultTail {
+                steps: prefix.to_vec(),
+                ..tail.clone()
+            };
+            let (_, receivers) = self.read_result_steps(scope, file, receivers.to_vec(), prefix);
+            let last = ResultTail {
+                steps: last.to_vec(),
+                ..tail
+            };
+            // The receiver is known in each specialization only (§8.25): the
+            // method follows the member held there in each, with its
+            // predicate, as the names after a held member of a path do.
+            let held = parsed.segments[..parsed.segments.len() - 1]
+                .iter()
+                .map(|segment| Use::at(file, &segment.node))
+                .find(|at| self.dependent_members.contains_key(at));
+            match held.and_then(|at| self.dependent_members.get_mut(&at)) {
+                Some(member) => {
+                    let mut after = member.tail.take().unwrap_or_else(|| ResultTail {
+                        steps: Vec::new(),
+                        ..last.clone()
+                    });
+                    after.steps.extend(last.steps);
+                    member.tail = Some(after);
+                    (None, Vec::new(), Vec::new())
+                }
+                None => {
+                    let (target, stepped) =
+                        self.read_result_steps(scope, file, receivers.clone(), last);
+                    (target, receivers, stepped)
+                }
+            }
+        } else {
+            let (target, stepped) = self.read_result_steps(scope, file, receivers.to_vec(), tail);
+            let calls = stepped.clone();
+            (target, calls, stepped)
+        };
+        let mut resolved = Resolved::single(None, None);
+        resolved.sites = stepped
+            .iter()
+            .filter_map(|receiver| receiver.site)
+            .collect();
+        resolved.instance = resolved.sites.first().and_then(|first| first.descended);
+        self.references.truncate(read);
+        resolved.target = target;
+        resolved.calls = calls;
+        resolved
+    }
+
+    fn resolve_parsed(
         &mut self,
         scope: ScopeId,
         file: FileId,
@@ -11677,8 +12414,17 @@ impl Builder {
             iterations: &[],
         };
         let mut head = match first.keyword {
+            // `local::` is allowed in an inline constraint only, where the
+            // name is read before this (IEEE 1800 Annex A, footnote 43).
             Some("local") if parsed.links.first() == Some(&Link::Scope) => {
-                self.downward(scope, site, |site| Some(Cursor::Scope(scope, site)))
+                self.error(
+                    file,
+                    first.node.text_range(),
+                    format!(
+                        "`local::` is used outside an inline constraint of `randomize()` ({text})"
+                    ),
+                );
+                return Resolved::single(None, None);
             }
             Some("this") if parsed.links.first() == Some(&Link::Member) => {
                 Head::Lexical(self.class_context(scope, file, first, &text, false))
@@ -12484,6 +13230,7 @@ impl Builder {
             written: String::new(),
             arguments: None,
             filter: None,
+            constraint: None,
         };
         self.defer_result_member(symbol, &receiver, &step, scope, file, text)
     }
@@ -12517,6 +13264,7 @@ impl Builder {
                     written: String::new(),
                     arguments: None,
                     filter: None,
+                    constraint: None,
                 }
             })
             .collect();
@@ -16763,6 +17511,7 @@ impl Builder {
                         tail: None,
                         text: text.to_owned(),
                         parameters,
+                        constraint: None,
                     },
                 );
             }
@@ -16777,6 +17526,30 @@ impl Builder {
             return None;
         }
         let members = match self.value_member(&ty, &segment.text, is_call, selects.indices) {
+            // A function in a constraint does not change the constraints,
+            // an inline one included, so a mode method is not called on the
+            // object it randomizes either (§18.5.12), as it is not after
+            // `this` in a method of a class.
+            Ok(Cursor::Builtin)
+                if is_call
+                    && matches!(segment.text.as_str(), "rand_mode" | "constraint_mode")
+                    && self
+                        .inline_constraints_at(file, &segment.node)
+                        .next()
+                        .is_some() =>
+            {
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!(
+                        "`{}` changes how an object is randomized, so a constraint does not call it ({text})",
+                        segment.text
+                    ),
+                );
+                // The name is the built-in it names, reported; the scope of
+                // the call is not searched for it.
+                return Some(Cursor::Builtin);
+            }
             Ok(cursor) => return Some(cursor),
             Err(_) if held => return None,
             Err(members) => members,

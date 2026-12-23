@@ -10,6 +10,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
 use iapyx_value::Vec4;
 
 use super::expr::binary_op;
+use super::hierarchical::HierarchicalNames;
 use super::plan;
 use super::{Ctx, Elaborator};
 use crate::body_rules::{Rule, Timing};
@@ -171,7 +172,11 @@ impl Elaborator<'_> {
             return StmtKind::Unsupported;
         };
         let array_loc = self.loc(path.syntax());
-        let array = self.lower_expr(ctx, path.syntax());
+        let array_ctx = ctx.with_names(HierarchicalNames::Unread(
+            Section::SvStatements,
+            "a `foreach` over an array named through a hierarchy",
+        ));
+        let array = self.lower_expr(array_ctx, path.syntax());
         // The dimensions of the array, when elaboration reads its type: an
         // array that was not read was reported where it stands. The
         // characters of a string are no dimension of a declaration: they
@@ -470,7 +475,9 @@ impl Elaborator<'_> {
     /// the declarations at its start declare in that scope, and a name of
     /// the block is not a name after it (IEEE 1364-2005 §9.8.1, §9.8.2).
     /// A block without a name that declares is of IEEE 1800; read as
-    /// Verilog-2005 it is an error, as Icarus Verilog reports it.
+    /// Verilog-2005 it is an error reported where the block is written, as
+    /// Icarus Verilog reports it, and lowering only opens the scope
+    /// ([`Self::refuse_verilog_2005_unnamed_block_declarations`]).
     fn block(
         &mut self,
         ctx: Ctx,
@@ -515,14 +522,7 @@ impl Elaborator<'_> {
             }
             self.open_block_scope(&mut ctx, name.to_owned(), node, loc);
             self.blocks.push((name_loc, id));
-        } else if let Some(first) = items.first() {
-            if !node.language().is_systemverilog() {
-                self.error(
-                    Code::Syntax,
-                    self.loc(first),
-                    "a declaration in a block without a name requires SystemVerilog".to_owned(),
-                );
-            }
+        } else if !items.is_empty() {
             self.open_block_scope(&mut ctx, String::new(), node, loc);
         }
         for item in &items {
@@ -1308,7 +1308,7 @@ impl Elaborator<'_> {
                 };
                 let expr = self.lower_expr(ctx, &item.expr);
                 if let Some(edge) = edge {
-                    self.check_edge_operand(ctx, edge, &item.expr);
+                    self.check_edge_operand(ctx, edge, &item.expr, expr);
                 }
                 let cond = item.cond.map(|cond| self.lower_expr(ctx, &cond));
                 items.push(Sensitivity { edge, expr, cond });
@@ -1323,7 +1323,11 @@ impl Elaborator<'_> {
 
     /// An edge detects a transition on the low bit of the expression's
     /// result (IEEE 1800 §6.12.1, §9.4.2).
-    fn check_edge_operand(&mut self, ctx: Ctx, edge: Edge, operand: &SyntaxNode) {
+    fn check_edge_operand(&mut self, ctx: Ctx, edge: Edge, operand: &SyntaxNode, expr: ExprId) {
+        if self.awaits_type(expr) {
+            self.check_edge_later(ctx, edge, expr, operand);
+            return;
+        }
         let loc = self.loc(operand);
         let site = plan::Site {
             reference: Some(loc),
@@ -1331,14 +1335,7 @@ impl Elaborator<'_> {
             declaration: &|name| self.procedural_declaration(ctx, name, loc),
         };
         match plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, operand, site) {
-            Ok(ty) if ty != DataType::Error && !ty.is_integral() => self.error(
-                Code::EventControl,
-                loc,
-                format!(
-                    "`{}` requires an integral expression, found `{ty}`",
-                    edge.keyword()
-                ),
-            ),
+            Ok(ty) => self.check_edge_type(edge, loc, &ty),
             Err(problems) => {
                 // Lowering already reports unresolved names and unsupported syntax.
                 if self.diagnostics.iter().any(|d| {
@@ -1347,13 +1344,28 @@ impl Elaborator<'_> {
                     return;
                 }
                 for mut problem in problems {
+                    if self.reads_reference_at(problem.loc) {
+                        continue;
+                    }
                     if problem.code == Code::Parameter {
                         problem.code = Code::EventControl;
                     }
                     self.hierarchy_diagnostic(&problem);
                 }
             }
-            Ok(_) => {}
+        }
+    }
+
+    pub(super) fn check_edge_type(&mut self, edge: Edge, loc: Loc, ty: &DataType) {
+        if *ty != DataType::Error && !ty.is_integral() {
+            self.error(
+                Code::EventControl,
+                loc,
+                format!(
+                    "`{}` requires an integral expression, found `{ty}`",
+                    edge.keyword()
+                ),
+            );
         }
     }
 

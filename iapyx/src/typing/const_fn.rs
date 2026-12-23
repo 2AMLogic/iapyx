@@ -3408,7 +3408,8 @@ impl Frame<'_> {
     /// §12.5): the first item that matches the selector as [`CaseComparison`]
     /// compares them runs, else the `default`, else the statement after the
     /// `case`. Every item is typed before the selector is read, and those
-    /// after the one that runs are not read.
+    /// after the one that runs are not read. Over type references the first
+    /// item whose type matches runs ([`Evaluator::case_of_types`]).
     fn case(
         &mut self,
         evaluator: &mut Evaluator<'_>,
@@ -3429,6 +3430,28 @@ impl Frame<'_> {
         let Some(selector) = statement.selector() else {
             return fail(evaluator, range, "the `case` has no selector");
         };
+        let mut default = None;
+        let mut items = Vec::new();
+        for arm in statement.arms() {
+            if arm.kind() == SyntaxKind::CASE_DEFAULT {
+                default = ast::CaseDefault::cast(arm).and_then(|default| default.statement());
+            } else if let Some(item) = ast::CaseItem::cast(arm) {
+                items.extend(item.patterns().map(|pattern| (pattern, item.clone())));
+            }
+        }
+        if !statement.is_inside() {
+            let expressions: Vec<_> = std::iter::once(&selector)
+                .chain(items.iter().map(|(pattern, _)| pattern))
+                .collect();
+            let of_types = self.read(evaluator, |inner| inner.case_of_types(&expressions, true));
+            if let Some(selected) = of_types {
+                return match (selected?, default) {
+                    (Some(index), _) => self.body(evaluator, items[index].1.statement()),
+                    (None, Some(statement)) => self.execute(evaluator, &statement),
+                    (None, None) => Ok(Flow::Next),
+                };
+            }
+        }
         let selector_type = self.read(evaluator, |inner| {
             inner.value_of_node(&selector, SELF, false).ty
         });
@@ -3439,23 +3462,14 @@ impl Frame<'_> {
             return self.case_inside(evaluator, statement, &selector, &selector_type, range);
         }
         let mut types = vec![selector_type];
-        let mut default = None;
-        let mut items = Vec::new();
-        for arm in statement.arms() {
-            if arm.kind() == SyntaxKind::CASE_DEFAULT {
-                default = Some(arm);
-            } else if let Some(item) = ast::CaseItem::cast(arm) {
-                for pattern in item.patterns() {
-                    let ty = self.read(evaluator, |inner| {
-                        inner.value_of_node(&pattern, SELF, false).ty
-                    });
-                    if ty == DataType::Error {
-                        return Err(());
-                    }
-                    types.push(ty);
-                    items.push((pattern, item.clone()));
-                }
+        for (pattern, _) in &items {
+            let ty = self.read(evaluator, |inner| {
+                inner.value_of_node(pattern, SELF, false).ty
+            });
+            if ty == DataType::Error {
+                return Err(());
             }
+            types.push(ty);
         }
         let comparison = match CaseComparison::of(&types) {
             Ok(comparison) => comparison,
@@ -3499,10 +3513,7 @@ impl Frame<'_> {
                 return self.body(evaluator, item.statement());
             }
         }
-        match default
-            .and_then(ast::CaseDefault::cast)
-            .and_then(|default| default.statement())
-        {
+        match default {
             Some(statement) => self.execute(evaluator, &statement),
             None => Ok(Flow::Next),
         }

@@ -478,7 +478,7 @@ impl Elaborator<'_> {
         argument: Argument,
         value: &SyntaxNode,
     ) -> Option<ExprId> {
-        let lowered = self.lower_expr(ctx, value);
+        let lowered = self.lower_expr(ctx.in_specify_block(), value);
         if !self.is_read(lowered) {
             return None;
         }
