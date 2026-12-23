@@ -1144,6 +1144,27 @@ pub fn opened_scope(node: &SyntaxNode) -> Option<(SyntaxNode, Option<SyntaxNode>
     }
 }
 
+/// The blocks the scope of `container` declares by their names, in source
+/// order, each with the name of its block: the node of each one is the node
+/// its names are held in ([`opened_scope`]). A statement that opens no
+/// scope, a control statement or a block without a name that declares
+/// nothing, passes the blocks written inside it to the scope around it, and
+/// an expression declares none. A name is declared for the whole of the
+/// scope it stands in (IEEE 1800-2017 §3.13 f), §23.9).
+pub fn block_names(container: &SyntaxNode) -> Vec<(SyntaxNode, SyntaxNode)> {
+    let mut names = Vec::new();
+    let mut pending: Vec<_> = container.children().collect();
+    while let Some(node) = pending.pop() {
+        if let Some((block, label)) = opened_scope(&node) {
+            names.extend(label.map(|label| (block, label)));
+        } else if !matches!(node.kind(), EXPR | LVALUE | ATTRIBUTE) {
+            pending.extend(node.children());
+        }
+    }
+    names.reverse();
+    names
+}
+
 /// A generate construct: a conditional, a case, a loop or a block.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum GenerateKind {
@@ -1904,6 +1925,32 @@ impl TfPort {
     /// port of a list has none before it to take a type from.
     pub fn inherits_type(&self) -> bool {
         matches!(first_written(&self.0), Some(DECL_ITEM | NAME))
+    }
+
+    /// Whether the port is declared `untyped` (IEEE 1800 §11.12, §16.8.1).
+    pub fn is_untyped(&self) -> bool {
+        has_direct_token(&self.0, KW_untyped)
+    }
+
+    /// Whether the port writes a type of its own before its name: a data
+    /// type, an implicit one such as `[7:0]` or `unsigned`, `event`,
+    /// `sequence` or `property`. A direction, `local`, `const` and `var`
+    /// write none, so a port that writes one and no type is untyped (IEEE
+    /// 1800 §11.12, §16.8, §17.2).
+    pub fn writes_type(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .take_while(|element| !matches!(element.kind(), DECL_ITEM | NAME))
+            .any(|element| match element {
+                SyntaxElement::Node(node) => matches!(node.kind(), DATA_TYPE | DIMENSION),
+                SyntaxElement::Token(token) => {
+                    token.kind().is_data_type_keyword()
+                        || matches!(
+                            token.kind(),
+                            KW_event | KW_sequence | KW_property | KW_signed | KW_unsigned
+                        )
+                }
+            })
     }
 
     /// Whether an assertion port is declared `local` (IEEE 1800 §16.7, §16.15).

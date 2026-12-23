@@ -2067,6 +2067,89 @@ fn a_path_that_reaches_a_structure_after_its_first_name_goes_no_further_up() {
     );
 }
 
+/// "Once a component of the item name matches the name of a structure,
+/// union, class or covergroup object, no further upwards steps shall occur,
+/// even if the item name does not find a match" (§23.8 b)). The rule holds
+/// wherever the path fails after the object, not only in the object itself.
+/// `user` reads `s.h.a.<member>.P`. In the nearest `s`, an instance of
+/// `near`, `h` is a class handle and `a` its virtual interface, whose
+/// modport, function and generate block have no `P`; in the `s` of `top`, an
+/// instance of `far`, `h`, `a` and the member are instances that reach the
+/// `P` of `leaf`. The path is reported at `P` from the nearest `s`, and
+/// reads the `P` of the `s` of `top` only when `mid` has no `s`.
+#[test]
+fn a_path_that_reached_a_class_object_goes_no_further_up_whatever_scope_it_fails_in() {
+    let program = |interface: &str, inner: &str, member: &str, near: &str| {
+        format!(
+            "interface bus; int n; modport mp(input n); {interface} endinterface\n\
+             class Box; virtual bus a; endclass\n\
+             module near; Box h = new; endmodule module leaf; int P = 3; endmodule\n\
+             module inner; leaf mp(); {inner} endmodule\n\
+             module outer; inner a(); endmodule module far; outer h(); endmodule\n\
+             module user; initial #1 $display(\"%0d\", s.h.a.{member}.P); endmodule\n\
+             module mid; {near} user u(); endmodule module top; mid m(); far s(); endmodule\n"
+        )
+    };
+    let cases = [
+        (
+            "a modport",
+            "",
+            "",
+            "mp",
+            "`mp` is a modport and has no member `P`",
+        ),
+        (
+            "a function",
+            "function void fn(); endfunction ",
+            "leaf fn(); ",
+            "fn",
+            "`P` is not declared in `fn`",
+        ),
+        (
+            "a generate block",
+            "if (1) begin : gb int q; end ",
+            "leaf gb(); ",
+            "gb",
+            "`P` is not declared in generate block `gb`",
+        ),
+    ];
+    for (what, interface, inner, member, reported) in cases {
+        let path = format!("s.h.a.{member}.P");
+        one_error_at(
+            &program(interface, inner, member, "near s();"),
+            6,
+            "P)",
+            &[format!("{reported} ({path})")],
+        );
+        // Without the instance that holds the class object, the nearest `s`
+        // is the one of `top`, which reads the whole path down to the `P`
+        // of the instance the member denotes there.
+        let design = resolve(&program(interface, inner, member, ""));
+        clean(&design);
+        let found = reference(&design, &path);
+        let read_in = instance_at(&design, &format!("top.s.h.a.{member}"));
+        assert_eq!(
+            (found.target, found.instance),
+            (
+                Some(Target::Symbol(
+                    *design.symbols_of(body(&design, "leaf")).get("P").unwrap()
+                )),
+                Some(read_in)
+            ),
+            "{what}: {path}"
+        );
+        assert_eq!(
+            found.sites,
+            [Site {
+                instance: instance_at(&design, "top.m.u"),
+                target: Some(target(&design, &path)),
+                descended: Some(read_in),
+            }],
+            "{what}: {path}"
+        );
+    }
+}
+
 #[test]
 fn a_path_no_enclosing_scope_completes_is_reported_where_the_nearest_scope_fails() {
     let design = resolve(concat!(
@@ -2184,6 +2267,246 @@ fn an_instance_array_is_indexed_and_a_scalar_instance_is_not() {
     one_error(
         &design,
         &["`u` is not an array and cannot be indexed (u[1].z)"],
+    );
+}
+
+// ---- a downward name written in a class body (§23.8 step a, §23.6)
+//
+// A name found in an enclosing scope is a downward reference from the scope
+// it is found in. A class has no instance of its own, so the instance, the
+// generate block or the interface port declared beside it is read in each
+// instance of the module or generate block that declares the class.
+
+/// The `y` of `leaf`.
+fn y_of_leaf(design: &Design) -> Target {
+    Target::Symbol(*design.symbols_of(body(design, "leaf")).get("y").unwrap())
+}
+
+#[test]
+fn an_instance_beside_a_class_is_read_by_its_name_from_the_class_body() {
+    let leaf = "module leaf; int y = 5; endmodule\n";
+    let class = "class C; function int f(); return foo.y; endfunction endclass";
+    // As a block of the element reads it, and in each instance of the element.
+    for (reader, instances) in [
+        (class, "mid a(); mid b();"),
+        ("initial begin int w = foo.y; end", "mid a(); mid b();"),
+    ] {
+        let design = resolve(&format!(
+            "{leaf}module mid; leaf foo(); {reader} endmodule module top; {instances} endmodule"
+        ));
+        clean(&design);
+        assert_eq!(target(&design, "foo.y"), y_of_leaf(&design), "{reader}");
+        assert_eq!(
+            reference(&design, "foo.y").instance,
+            Some(instance_at(&design, "top.a.foo")),
+            "{reader}"
+        );
+    }
+    // The program of the issue, with one instance of the element.
+    let design = resolve(concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module top; leaf foo(); class C; function int f(); return foo.y; endfunction endclass endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "foo.y"), y_of_leaf(&design));
+    assert_eq!(
+        reference(&design, "foo.y").instance,
+        Some(instance_at(&design, "top.foo"))
+    );
+}
+
+#[test]
+fn a_downward_name_from_a_class_declared_in_a_generate_block_reaches_the_block() {
+    // The class and `foo` in the block `g` of `top`.
+    for name in ["foo.y", "g.foo.y"] {
+        let design = resolve(&format!(
+            "{}module top; if (1) begin : g leaf foo(); class C; function int f(); return {name}; endfunction endclass end endmodule",
+            "module leaf; int y = 5; endmodule\n",
+        ));
+        clean(&design);
+        assert_eq!(target(&design, name), y_of_leaf(&design), "{name}");
+        // A generate block is a scope, not an instance: `foo` is under `top`.
+        assert_eq!(
+            reference(&design, name).instance,
+            Some(instance_at(&design, "top.foo")),
+            "{name}"
+        );
+    }
+    // A class of `top` reads `g` of `top`, by name and by index.
+    let design = resolve(concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module top; if (1) begin : g leaf foo(); end\n",
+        "  class C; function int f(); return g.foo.y; endfunction endclass endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "g.foo.y"), y_of_leaf(&design));
+    assert_eq!(
+        reference(&design, "g.foo.y").instance,
+        Some(instance_at(&design, "top.foo"))
+    );
+    let design = resolve(concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module top; for (genvar i = 0; i < 2; i++) begin : g leaf foo(); end\n",
+        "  class C; function int f(); return g[1].foo.y; endfunction endclass endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "g[1].foo.y"), y_of_leaf(&design));
+    assert!(reference(&design, "g[1].foo.y").instance.is_some());
+}
+
+#[test]
+fn a_downward_name_through_an_instance_beside_a_class_follows_the_port_of_each_instance() {
+    let design = resolve(concat!(
+        "module pl(interface p); int k = p.x; endmodule\n",
+        "interface ia; int x = 1; endinterface\n",
+        "interface ib; int x = 2; endinterface\n",
+        "module mid(interface ip); pl foo(ip); class C; function int f(); return foo.p.x; endfunction endclass endmodule\n",
+        "module top; ia a(); ib b(); mid ma(a); mid mb(b); endmodule\n",
+    ));
+    clean(&design);
+    // Each instance of `mid` connects another interface to `foo`, so `p.x`
+    // is another declaration in each: the target tells the instances apart.
+    let x_of = |interface: &str| {
+        Some(Target::Symbol(
+            *design
+                .symbols_of(body(&design, interface))
+                .get("x")
+                .unwrap(),
+        ))
+    };
+    let sites = &reference(&design, "foo.p.x").sites;
+    assert_eq!(sites.len(), 2);
+    for (reader, x) in [("top.ma", x_of("ia")), ("top.mb", x_of("ib"))] {
+        assert!(
+            sites
+                .iter()
+                .any(|site| site.instance == instance_at(&design, reader) && site.target == x),
+            "{reader}: {sites:?}"
+        );
+    }
+}
+
+#[test]
+fn an_index_written_in_a_class_body_is_read_in_the_instance_that_reads_the_name() {
+    let source = concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module mid #(int N = 1, int S = 2); leaf foo[S](); ",
+        "class C; function int f(); return foo[N].y; endfunction endclass endmodule\n",
+    );
+    // The index and the array are read in the same instance.
+    let design = resolve(&format!(
+        "{source}module top; mid #(1, 2) a(); mid #(4, 5) b(); endmodule"
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "foo[N].y"), y_of_leaf(&design));
+    // Out of range in one instance alone, which is named alone.
+    let design = resolve(&format!(
+        "{source}module top; mid #(1, 2) a(); mid #(4, 3) b(); endmodule"
+    ));
+    one_error(
+        &design,
+        &[
+            "index 4 of instance array `foo` is out of range",
+            "(foo[N].y in the instance `top.b`)",
+        ],
+    );
+}
+
+#[test]
+fn an_upward_index_written_in_a_class_body_is_read_in_the_instance_that_reads_the_name() {
+    // `foo` is declared in neither `mid` nor its class: each instance of `mid`
+    // finds the array of its parent (§23.8). `N` is 4 in `top.b.m` alone,
+    // where `foo` has five elements; in `top.a.m` it has two.
+    let design = resolve(concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module mid #(int N = 1); class C; function int f(); return foo[N].y; endfunction endclass endmodule\n",
+        "module p1; leaf foo[2](); mid #(1) m(); endmodule\n",
+        "module p2; leaf foo[5](); mid #(4) m(); endmodule\n",
+        "module top; p1 a(); p2 b(); endmodule\n",
+    ));
+    clean(&design);
+    let sites = &reference(&design, "foo[N].y").sites;
+    assert_eq!(sites.len(), 2, "{sites:?}");
+    for reader in ["top.a.m", "top.b.m"] {
+        assert!(
+            sites
+                .iter()
+                .any(|site| site.instance == instance_at(&design, reader)
+                    && site.target == Some(y_of_leaf(&design))),
+            "{reader}: {sites:?}"
+        );
+    }
+}
+
+#[test]
+fn a_loop_generate_block_indexed_in_a_class_body_is_read_in_the_instance_that_reads_the_name() {
+    let design = resolve(concat!(
+        "module mid #(int N = 1, int S = 2); genvar i;\n",
+        "  for (i = 0; i < S; i++) begin : g int v = i; end\n",
+        "  class C; function int f(); return g[N].v; endfunction endclass endmodule\n",
+        "module top; mid #(1, 2) a(); mid #(4, 5) b(); endmodule\n",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "g[N].v"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_member_an_instance_beside_a_class_does_not_declare_is_reported_at_the_member() {
+    one_error_at(
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); class C; function int f(); return foo.nosuch; endfunction endclass endmodule\n",
+        ),
+        2,
+        "nosuch",
+        &["`nosuch` is not declared in `foo` (foo.nosuch)".to_owned()],
+    );
+}
+
+#[test]
+fn a_downward_name_is_read_from_each_scope_of_a_class_body() {
+    let leaf = "module leaf; int y = 5; endmodule\n";
+    for reader in [
+        // A nested class.
+        "class C; class D; function int f(); return foo.y; endfunction endclass endclass",
+        // A method declared outside its class.
+        "class C; extern function int f(); endclass; function int C::f(); return foo.y; endfunction",
+        // A parameterized class.
+        "class C#(int W = 1); function int f(); return foo.y; endfunction endclass",
+        // A constraint.
+        "class C; constraint c { foo.y == 5; } endclass",
+        // A property initializer.
+        "class C; int q = foo.y; endclass",
+    ] {
+        let design = resolve(&format!(
+            "{leaf}module top; leaf foo(); {reader} endmodule"
+        ));
+        clean(&design);
+        assert_eq!(target(&design, "foo.y"), y_of_leaf(&design), "{reader}");
+    }
+    // A task of the instance, called.
+    let design = resolve(concat!(
+        "module leaf; int y = 5; task t(); endtask endmodule\n",
+        "module top; leaf foo(); class C; task run(); foo.t(); endtask endclass endmodule\n",
+    ));
+    clean(&design);
+    let Target::Symbol(task) = target(&design, "foo.t") else {
+        panic!("`foo.t` does not name the task");
+    };
+    assert_eq!(design.symbol(task).scope, body(&design, "leaf"));
+    // Through an interface port of the element, to an instance in it.
+    let design = resolve(concat!(
+        "module leaf; int z = 3; endmodule\n",
+        "interface ia; leaf s(); endinterface\n",
+        "module mid(ia ib); class C; function int f(); return ib.s.z; endfunction endclass endmodule\n",
+        "module top; ia a(); mid m(a); endmodule\n",
+    ));
+    clean(&design);
+    let z = Target::Symbol(*design.symbols_of(body(&design, "leaf")).get("z").unwrap());
+    assert_eq!(target(&design, "ib.s.z"), z);
+    assert_eq!(
+        reference(&design, "ib.s.z").instance,
+        Some(instance_at(&design, "top.a.s"))
     );
 }
 
@@ -3578,6 +3901,181 @@ fn a_block_declaring_its_loop_index_by_name_is_reported_in_both_forms_of_the_loo
                 format!("the first declaration is at {first}"),
             ],
         );
+    }
+}
+
+/// "Within the generate block of a loop generate construct, the loop index
+/// variable is effectively a localparam", so "it is not possible to have
+/// two nested loop generate constructs that use the same genvar" (IEEE
+/// 1800-2017 §27.4). A loop nested in the block of another over the same
+/// genvar is reported at its index, for a genvar declared before the loop
+/// around it and for one the header of that loop declares, and the generate
+/// blocks and the conditionals between the two loops do not end the
+/// nesting. A loop whose header declares a genvar of its own declares
+/// another one, and two loops side by side over one genvar and two nested
+/// ones over two genvars are legal. The rule is read from the source: a
+/// loop of no iteration is reported as any other.
+#[test]
+fn nested_loop_generate_constructs_over_one_genvar_are_reported() {
+    const SAME: &str = "`i` is the index of an enclosing loop generate construct: two nested \
+                        loop generate constructs cannot use the same genvar";
+    // Elaboration refuses the loop around the nested one, so name resolution
+    // also says that its active scopes cannot be determined.
+    const OPEN: &str = ": error: cannot determine the active generate scopes for name lookup";
+    for (program, open, at) in [
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "t.sv:2:8",
+            "t.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 0; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "t.sv:2:8",
+            "t.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    if (1) begin : c\n",
+                "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "    end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "t.sv:2:8",
+            "t.sv:4:12",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1)\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "endmodule\n",
+            ),
+            "t.sv:2:8",
+            "t.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "t.sv:2:8",
+            "t.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  generate\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "    end\n",
+                "  endgenerate\n",
+                "endmodule\n",
+            ),
+            "t.sv:3:10",
+            "t.sv:4:12",
+        ),
+    ] {
+        reports(
+            &resolve(program),
+            &[&format!("{open}{OPEN}"), &format!("{at}: error: {SAME}")],
+        );
+    }
+    // Each loop nested in the block is reported, and so is one in a branch
+    // no condition selects, which elaboration does not read.
+    reports(
+        &resolve(concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "    for (i = 0; i < 2; i = i + 1) begin : k reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        )),
+        &[
+            &format!("t.sv:2:8{OPEN}"),
+            &format!("t.sv:3:10: error: {SAME}"),
+            &format!("t.sv:4:10: error: {SAME}"),
+        ],
+    );
+    one_error_at(
+        concat!(
+            "module top; genvar i;\n",
+            "  if (0) begin : dead\n",
+            "    for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "    end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        4,
+        "i = 0; i < 2; i = i + 1) begin : h",
+        &[SAME.to_owned()],
+    );
+    for program in [
+        // The header of the nested loop declares a genvar of its own.
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        // Two loops side by side over one genvar are not nested.
+        concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+            "  for (i = 2; i < 4; i = i + 1) begin : h reg q; end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "endmodule\n",
+        ),
+        // Nested loops over two genvars.
+        concat!(
+            "module top; genvar i, j;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (j = 0; j < 2; j = j + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar j = 0; j < 2; j = j + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    ] {
+        let design = resolve(program);
+        clean(&design);
     }
 }
 
@@ -12604,6 +13102,168 @@ fn a_sequence_a_property_and_a_let_are_scopes_their_bodies_are_read_in() {
         .map(|reference| reference.scope)
         .collect();
     assert_eq!(reads, vec![scope_of("s"); 2]);
+}
+
+/// A formal argument of a `let`, a property or a sequence that writes no
+/// type, and one declared `untyped`, has the type of the actual at each
+/// use (IEEE 1800 §11.12, §16.8, §16.12): a member of it, a call included,
+/// is read there and not in the declaration, so nothing is reported. Before,
+/// each read was reported as one no variable has.
+#[test]
+fn a_member_of_an_untyped_formal_of_a_let_a_property_or_a_sequence_is_not_reported() {
+    let t = "typedef struct packed { logic [7:0] x; } T;\n";
+    for program in [
+        "module top; let f(a) = a.x; initial $display(f(1)); endmodule\n",
+        "module top; let f(a) = a.x[3:0] + a.x.y + a.m(); endmodule\n",
+        "module top; let f(untyped a) = a.x; endmodule\n",
+        "module top; let f(untyped a, b) = a.x + b.x; endmodule\n",
+        "module top; let f(a, untyped b) = a.x + b.x; endmodule\n",
+        "module top; T u; let f(a, T c, untyped d) = a.x + c.x + d.x; initial $display(f(u, u, u)); endmodule\n",
+        "module top; let f(a) = a.x; task t; let g(b) = b.x; endtask endmodule\n",
+        "module top; logic clk; property p(b); @(posedge clk) b.x |-> b.x; endproperty endmodule\n",
+        "module top; logic clk; property p(b, T a); @(posedge clk) b.x |-> a.x; endproperty endmodule\n",
+        "module top; logic clk; property p(T a, untyped b); @(posedge clk) a.x |-> b.x; endproperty endmodule\n",
+        "module top; logic clk; sequence s(b); b.x ##1 b.x; endsequence endmodule\n",
+        "module top; logic clk; sequence s(b, T a); b.x ##1 a.x; endsequence endmodule\n",
+        "module top; logic clk; sequence s(T a, untyped b); a.x ##1 b.x; endsequence endmodule\n",
+    ] {
+        let design = resolve(&format!("{t}{program}"));
+        clean(&design);
+    }
+}
+
+/// A formal of a checker that writes no type is untyped (IEEE 1800 §17.2,
+/// §16.8): the direction alone writes none, as do `untyped`, a first bare
+/// formal and a formal after an untyped one. It has the type of the actual
+/// at each instance, so a member of it is not read in the checker.
+#[test]
+fn a_member_of_an_untyped_formal_of_a_checker_is_not_reported() {
+    let t = "typedef struct packed { logic [7:0] x; } T;\n";
+    for (formals, read, actuals) in [
+        ("a", "a.x |-> a.x", "clk"),
+        ("untyped a", "a.x |-> a.x", "clk"),
+        ("input a", "a.x |-> a.x", "clk"),
+        ("(* keep *) a", "a.x |-> a.x", "clk"),
+        ("untyped a, b", "b.x |-> b.x", "clk, clk"),
+        ("a, b", "b.x |-> b.x", "clk, clk"),
+        ("T a, untyped b", "b.x |-> b.x", "clk, clk"),
+    ] {
+        let program = format!(
+            "{t}module top; logic clk; checker c({formals}); \
+             assert property (@(posedge clk) {read}); endchecker c ck({actuals}); endmodule\n"
+        );
+        clean(&resolve(&program));
+    }
+}
+
+/// A type written in the port list of a property, a sequence or a checker
+/// applies to each formal after it up to the next type, an attributed one
+/// included (IEEE 1800 §16.8): `property p(T a, b)` gives `b` the type `T`,
+/// so a member of `b` is read and one `T` lacks is reported. After a
+/// built-in type, `T a, bit c, b`, the formal is of that type and a member
+/// is reported.
+#[test]
+fn a_bare_formal_after_a_typed_one_in_a_property_a_sequence_or_a_checker_takes_its_type() {
+    let t = "typedef struct packed { logic [7:0] x; } T;\n";
+    let assertion =
+        |declaration: &str| format!("{t}module top; logic clk; {declaration}endmodule\n");
+    for declaration in [
+        "property p(T a, b); @(posedge clk) a.x |-> b.x; endproperty\n",
+        "property p(T a, (* keep *) b); @(posedge clk) a.x |-> b.x; endproperty\n",
+        "sequence s(T a, b); a.x ##1 b.x; endsequence\n",
+        "sequence s(T a, (* keep *) b); a.x ##1 b.x; endsequence\n",
+    ] {
+        let design = resolve(&assertion(declaration));
+        clean(&design);
+        assert!(
+            matches!(target(&design, "b.x"), Target::Member(_)),
+            "{declaration}"
+        );
+    }
+    let checker = |formals: &str, read: &str, actuals: &str| {
+        format!(
+            "{t}module top; logic clk; checker c({formals}); \
+             assert property (@(posedge clk) {read}); endchecker c ck({actuals}); endmodule\n"
+        )
+    };
+    for program in [
+        checker("T a, b", "b.x |-> b.x", "clk, clk"),
+        checker("T a, (* keep *) b", "b.x |-> b.x", "clk, clk"),
+    ] {
+        let design = resolve(&program);
+        clean(&design);
+        assert!(
+            matches!(target(&design, "b.x"), Target::Member(_)),
+            "{program}"
+        );
+    }
+    for (program, said) in [
+        (
+            assertion("property p(T a, b); @(posedge clk) b.nope; endproperty\n"),
+            "`b` is a variable and has no member `nope` (b.nope)",
+        ),
+        (
+            assertion("sequence s(T a, b); b.nope; endsequence\n"),
+            "`b` is a variable and has no member `nope` (b.nope)",
+        ),
+        (
+            checker("T a, b", "b.nope |-> clk", "clk, clk"),
+            "`b` is an input port and has no member `nope` (b.nope)",
+        ),
+        (
+            assertion("property p(T a, bit c, b); @(posedge clk) b.x; endproperty\n"),
+            "`b` is a variable and has no member `x` (b.x)",
+        ),
+        (
+            assertion("sequence s(T a, bit c, b); b.x; endsequence\n"),
+            "`b` is a variable and has no member `x` (b.x)",
+        ),
+        (
+            checker("T a, bit c, b", "b.x |-> clk", "clk, clk, clk"),
+            "`b` is an input port and has no member `x` (b.x)",
+        ),
+    ] {
+        one_error(&resolve(&program), &[said]);
+    }
+}
+
+/// A formal argument of a task or a function that writes no type is `logic`
+/// (IEEE 1800 §13.3), and a formal of a `let`, a property, a sequence or a
+/// checker that writes a type has it: a member no such type has is reported.
+#[test]
+fn a_member_of_a_formal_that_has_a_type_is_still_reported() {
+    let t = "typedef struct packed { logic [7:0] x; } T;\n";
+    for (program, said) in [
+        (
+            "module top; function f(a, b); return b.x; endfunction endmodule\n".to_owned(),
+            "`b` is a variable and has no member `x` (b.x)",
+        ),
+        (
+            "module top; task t; input a; $display(a.x); endtask endmodule\n".to_owned(),
+            "`a` is a variable and has no member `x` (a.x)",
+        ),
+        (
+            "module top; let f(bit a) = a.x; endmodule\n".to_owned(),
+            "`a` is a variable and has no member `x` (a.x)",
+        ),
+        (
+            format!("{t}module top; let f(T a) = a.nope; endmodule\n"),
+            "`a` is a variable and has no member `nope` (a.nope)",
+        ),
+        (
+            "module top; logic clk; property p(sequence s); s.x; endproperty endmodule\n"
+                .to_owned(),
+            "`s` is a variable and has no member `x` (s.x)",
+        ),
+        (
+            "module top; logic clk; checker c(event e); \
+             assert property (@(posedge clk) e.x |-> clk); endchecker c ck(clk); endmodule\n"
+                .to_owned(),
+            "`e` is an input port and has no member `x` (e.x)",
+        ),
+    ] {
+        one_error(&resolve(&program), &[said]);
+    }
 }
 
 // ---- the other language

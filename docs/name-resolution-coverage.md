@@ -63,6 +63,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §23.11 | partial |
 | §33.2, §33.2.1, §33.3.1, §33.4.1, §33.4.2, §33.4.3 | partial |
 | §19.3–§19.10 | partial |
+| §11.12, §16.8, §16.12 | partial |
 | IEEE 1364-2005 | partial |
 
 ### §23.8
@@ -360,7 +361,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - Upward name referencing: the first name of a hierarchical name is searched where it is written, in the scopes that enclose the instance's declaration, then in each enclosing instance.
 - The search goes on through the enclosing scopes until every name of the path is matched: a scope that has the first name and not the rest of the path does not end it, nor does a net or a variable of the name, nor an index of an instance array that selects no element of the nearest one;
-- a path that reaches a structure, a union, a class or a covergroup after its first name takes no further upward step, and a path that no enclosing scope completes is reported where the nearest scope fails;
+- a path that reaches a structure, a union, a class or a covergroup after its first name takes no further upward step, wherever the path fails after it, in the object or in a scope the object leads to, and a path that no enclosing scope completes is reported where the nearest scope fails;
 - a first name found in the scopes of the module itself decides the path.
 - A name written in a class body, or in a method of one, is searched the same way: a class is a scope (§23.9) and not a design element (§3.2), so step a) of §23.8 leaves the classes that enclose the name at the design element that declares the outermost one, and the search goes on from each instance of that element.
 - A class of a package or of the compilation unit, which no instance encloses, starts from `$root`.
@@ -391,6 +392,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_upward_name_goes_on_past_the_module_it_is_written_in_to_an_instance_of_its_name`
 - `tests/name_resolution.rs::a_net_of_the_first_name_that_does_not_complete_the_path_does_not_end_the_upward_search`
 - `tests/name_resolution.rs::a_path_that_reaches_a_structure_after_its_first_name_goes_no_further_up`
+- `tests/name_resolution.rs::a_path_that_reached_a_class_object_goes_no_further_up_whatever_scope_it_fails_in`
 - `tests/name_resolution.rs::a_path_no_enclosing_scope_completes_is_reported_where_the_nearest_scope_fails`
 - `tests/name_resolution.rs::a_first_name_of_the_module_itself_decides_the_path`
 - `tests/name_resolution.rs::a_hierarchical_name_in_a_class_body_is_searched_from_the_instances_of_the_element_that_declares_the_class`
@@ -486,12 +488,16 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - the index shall select one of the elements (the §23.6, §27.4 row).
 - A member of a gate instance or an instance with an unknown module type reports an error at the member.
 - `defparam` follows the same hierarchy.
+- A name found in an enclosing scope is read downward from the scope it is found in (§23.8 step a);
+- an instance, a generate block or an interface port declared beside a class is read in each instance of the module or generate block that declares the class;
+- an index of the name is read in the instance that reads it.
 
 **Read by**
 
 - `step_member`
 - `step_scope`
 - `indexed`
+- `downward`
 
 **Tests**
 
@@ -504,6 +510,14 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_member_of_a_gate_instance_is_diagnosed_at_the_reference`
 - `tests/name_resolution.rs::a_member_of_an_instance_with_an_unknown_type_is_diagnosed`
 - `tests/name_resolution.rs::hierarchical_descent_requires_one_single_index_per_dimension`
+- `tests/name_resolution.rs::an_instance_beside_a_class_is_read_by_its_name_from_the_class_body`
+- `tests/name_resolution.rs::a_downward_name_from_a_class_declared_in_a_generate_block_reaches_the_block`
+- `tests/name_resolution.rs::a_downward_name_through_an_instance_beside_a_class_follows_the_port_of_each_instance`
+- `tests/name_resolution.rs::an_index_written_in_a_class_body_is_read_in_the_instance_that_reads_the_name`
+- `tests/name_resolution.rs::an_upward_index_written_in_a_class_body_is_read_in_the_instance_that_reads_the_name`
+- `tests/name_resolution.rs::a_loop_generate_block_indexed_in_a_class_body_is_read_in_the_instance_that_reads_the_name`
+- `tests/name_resolution.rs::a_member_an_instance_beside_a_class_does_not_declare_is_reported_at_the_member`
+- `tests/name_resolution.rs::a_downward_name_is_read_from_each_scope_of_a_class_body`
 
 ### §27.4, §27.5
 
@@ -512,6 +526,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A loop generate label requires an index on descent.
 - The genvar in the loop header is visible in the header and body, including single-item bodies.
 - Each block of a loop generate construct declares an implicit localparam of the name of its loop index, which a hierarchical name reads, `g[1].i`, for a genvar declared in the loop header and for one declared before the loop: from the module, from a block of a nested loop, upward from a child instance and in two loops over one genvar (§27.4).
+- A loop generate construct nested in the block of another over the same genvar is reported at its index, as "it is not possible to have two nested loop generate constructs that use the same genvar" (§27.4): the generate blocks and the conditionals between the two loops do not end the nesting, a loop whose header declares a genvar of its own is another genvar, and the rule is read from the source, a loop of no iteration and a branch no condition selects included; elaboration refusing the loop around makes the resolver say as well that its active scopes cannot be determined.
 - The references disagree there, and the resolver follows the standard: Icarus Verilog 13.0 accepts each of those programs and Verilator 5.054 refuses the name. See the loop index probes below.
 - A block that declares its loop index by name declares it twice, and the declaration of the block is reported in both forms of the loop. Icarus Verilog 13.0 accepts both programs and Verilator 5.054 refuses each for a reason of its own.
 - Conditional alternatives may share a label, including directly nested conditional branches.
@@ -533,6 +548,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `declare_generate`
 - `declare_generate_item`
 - `loop_scope`
+- `enclosing_loop`
 
 **Tests**
 
@@ -545,6 +561,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::nested_loops_over_genvars_declared_before_them_read_each_index_in_its_block`
 - `tests/name_resolution.rs::a_child_reads_the_loop_index_of_its_block_upward`
 - `tests/name_resolution.rs::two_loops_over_one_genvar_declare_their_own_index`
+- `tests/name_resolution.rs::nested_loop_generate_constructs_over_one_genvar_are_reported`
 - `tests/name_resolution.rs::a_loop_block_over_a_genvar_declared_before_it_refuses_what_it_does_not_declare`
 - `tests/name_resolution.rs::a_block_declaring_its_loop_index_by_name_is_reported_in_both_forms_of_the_loop`
 - `tests/name_resolution.rs::conditional_alternatives_can_share_a_label`
@@ -1697,6 +1714,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A checker is a scope: its formal arguments and what its body declares are its names, and a name used in it is resolved in the checker, then in the scope the checker is declared in, a module, an interface, a program, a checker, a package, a generate block or `$unit` included.
 - Under §17.2 an omitted direction inherits from the preceding formal and defaults to `input` for the first formal.
 - If both direction and type are omitted, the first formal is `input untyped` and later formals inherit the preceding type (§16.8, §16.12).
+- A formal that writes no type, the direction alone included, is untyped, and a formal after a typed one has its type (§16.8): a member of an untyped formal is not read in the checker, since it has the type of the actual at each instance, and a member of a typed one is read in the type or reported.
 - The default of a formal is read in the checker.
 - A sequence, a property, a `let` or a function declared in a checker is a scope its body is read in.
 - A checker instantiation names a checker where the instance is written, simply or through a package, and connects its formals as a module's ports are connected (§23.3.2): by position, by name, by an implicit `.name` and by `.*`;
@@ -1710,6 +1728,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A checker instantiated in procedural code (§17.3) is not parsed as an instantiation.
 - The order of a checker's declaration and its instantiation in one scope is not checked.
 - A checker instance is not in the static instance tree, so a generate construct of a checker has no instance to search a hierarchical name from.
+- A member of an untyped formal is not read against the actual of its instance (§11.12, §16.8).
 - Type checking still needs to enforce the type requirement for an explicitly directed formal, the legal types of formals, and the restriction on modifying an input formal.
 
 **Read by**
@@ -1719,6 +1738,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `check_connections`
 - `resolve_targets`
 - `step_member`
+- `untyped_formal`
 
 **Tests**
 
@@ -1727,6 +1747,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_name_no_scope_declares_is_reported_where_it_is_used_in_a_checker`
 - `tests/name_resolution.rs::a_checker_formal_takes_the_direction_written_or_that_of_the_formal_before_it`
 - `tests/name_resolution.rs::a_checker_formal_with_no_type_of_its_own_has_the_type_of_the_formal_before_it`
+- `tests/name_resolution.rs::a_member_of_an_untyped_formal_of_a_checker_is_not_reported`
+- `tests/name_resolution.rs::a_bare_formal_after_a_typed_one_in_a_property_a_sequence_or_a_checker_takes_its_type`
 - `tests/name_resolution.rs::the_default_of_a_checker_formal_is_read_in_the_checker`
 - `tests/name_resolution.rs::what_a_checker_declares_in_its_items_is_resolved`
 - `tests/name_resolution.rs::a_checker_instance_connects_its_formals_as_a_module_instance_does`
@@ -1998,6 +2020,33 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::the_covergroup_of_the_standard_crosses_coverpoints_and_selects_bins`
 - `tests/name_resolution.rs::the_covergroup_of_the_standard_with_arguments_and_implicit_coverpoints`
 
+### §11.12, §16.8, §16.12
+
+**Rules**
+
+- The formal arguments of a `let`, a property and a sequence are the names of a scope its body is read in.
+- A type written in the port list of a property or a sequence applies to each formal after it up to the next type, an attributed one included: `property p(T a, b)` gives `b` the type `T`, so a member of `b` is read in the type and one `T` lacks is reported; after a built-in type, `T a, bit c, b`, the formal is of that type and a member is reported (§16.8).
+- A formal that writes no type before its name, with none written before it in the list, is untyped; so is one declared `untyped`, which is what the keyword is for after a typed formal (§16.8, §16.8.1). It has the type of the actual at each use, so a member of it, a call included, is not read in the declaration and nothing is reported (§11.12, §16.8). A formal that writes a type keeps its members.
+- The port list of a `let` is read by its own rule (§A.2.11): a formal writes a data type or `untyped`, and no direction, which is reported once.
+- The references: Verilator 5.054 accepts `let f(a)` and `let f(untyped a)` reading a member of the formal, answers `Unsupported: let typed ports` to a typed formal, and reads the member of an untyped formal against the actual of each use. Icarus Verilog 13.0 reads no `let`: `sorry: let declarations (f) are not currently supported.` A property, a sequence and a checker with formals it refuses at syntax. Verilator 5.054 answers `Untyped property port following a typed port` to `property p(T a, b)`, and reads every formal of a sequence and of a checker that writes no type as `logic`, refusing a member of it; so the assertion forms have no reference to compare with, and the standard decides.
+
+**What is not resolved**
+
+- A member of an untyped formal is not read against the actual of each use: `let f(a) = a.nope;` with a struct actual, which Verilator 5.054 refuses with `Member 'nope' not found in structure`, resolves with no diagnostic.
+
+**Read by**
+
+- `declare_subprogram`
+- `member_of_value`
+- `untyped_formal`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_sequence_a_property_and_a_let_are_scopes_their_bodies_are_read_in`
+- `tests/name_resolution.rs::a_member_of_an_untyped_formal_of_a_let_a_property_or_a_sequence_is_not_reported`
+- `tests/name_resolution.rs::a_bare_formal_after_a_typed_one_in_a_property_a_sequence_or_a_checker_takes_its_type`
+- `tests/name_resolution.rs::a_member_of_a_formal_that_has_a_type_is_still_reported`
+
 ### IEEE 1364-2005
 
 **Rules**
@@ -2024,7 +2073,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-31 rows: 16 done, 14 partial, 1 not started.
+32 rows: 16 done, 15 partial, 1 not started.
 
 ## Package probes against the pinned simulators
 
@@ -2350,6 +2399,23 @@ A path that no enclosing scope completes is reported where the nearest
 scope fails, as before: `s.x` past an instance without `x` and a `top`
 without `s` reports `x` in `s`.
 
+A path that reaches a class object after its first name takes no further
+upward step wherever the path fails after it (§23.8 b)). In each probe
+below `mid` instantiates `near s()`, whose `h` is a class handle whose
+virtual interface `a` has a `member` without `P`; `top` instantiates `far
+s()`, whose `h`, `a` and `member` are instances that reach the `P` of
+`leaf`; and `user` reads `s.h.a.<member>.P`. Icarus Verilog 13.0 reads no
+virtual interface property of a class, so each program is a syntax error to
+it and it gives no verdict. Verilator 5.054 ran as above, and
+`iapyx/tests/name_resolution_differential.rs` runs the programs.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `member` is the modport `mp` of the interface | Reject. The path reached a class object after its first name: no further upwards step is taken, though the path fails in the modport and not in the object. | No verdict, syntax error | Reject, member `P` not found in interface `bus` |
+| `member` is the function `fn` of the interface | Reject, by the same rule. | No verdict, syntax error | Refused for another reason, a member of the result of a call; no verdict on the rule |
+| `member` is the generate block `gb` of the interface | Reject, by the same rule. | No verdict, syntax error | Internal error; no verdict |
+| `mid` has no `s` | Accept. The nearest `s` is the one of `top`, which reads the whole path. | No verdict, syntax error | Accept |
+
 A reference written `$root.top.l.q` (§23.6) is a syntax error to Icarus
 Verilog 13.0 and is accepted by Verilator 5.054. Icarus Verilog does not read
 the `$root` prefix in that position, so this is not a disagreement about the
@@ -2464,8 +2530,11 @@ top`). The first five probes are the ones the references disagree on, and
 the resolver follows the standard. `iapyx/tests/name_resolution_differential.rs`
 runs every program: the first five in
 `a_loop_index_read_through_a_hierarchical_name_matches_icarus_and_the_standard`,
-the next three among the programs both references refuse, and the last two
-in `a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_disagree`.
+the next three and the three nested loops both references refuse among the
+programs both references refuse, the loops of no iteration in
+`a_nested_loop_over_one_genvar_in_a_loop_of_no_iteration_is_refused_as_verilator_refuses_it`,
+the accepted loops among the programs both references accept, and the last
+two in `a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_disagree`.
 
 | Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
 |---|---|---|---|
@@ -2477,6 +2546,10 @@ in `a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_di
 | The nested loops above, then `g[1].h[0].i` | Reject. The inner block declares `j` alone. | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'i' in dotted variable/method` |
 | The first loop, then `g[1].nope` | Reject. The block declares nothing of that name. | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'nope' in dotted variable/method` |
 | The first loop, then `g[5].i` | Reject. The index selects no block (§23.6, §27.4). | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'i' in dotted variable/method` |
+| The first loop around a second one over the same `genvar i`, `for (i = 0; i < 2; i = i + 1) begin : h reg q; end` | Reject at the index of the nested loop. "It is not possible to have two nested loop generate constructs that use the same genvar": the index is an implicit localparam inside the block of the loop around (§27.4). | Reject at the nested loop, ``generate "loop" variable 'i' is not a genvar in this scope.``, once per iteration of the loop around | Reject at the loop around, `Unsupported: Can't unroll generate for; genvar assigned *inside* loop`, then `For loop doesn't have genvar index, or is malformed` |
+| The same, with `if (1) begin : c` between the two loops, and the same without the block `g` around the nested loop | Reject. A conditional between the two loops and a single item of the loop around do not end the nesting (§27.4). | Reject, the same message | Reject, the same two messages |
+| The first loop running no iteration, `i < 0`, and the loop around declaring its genvar, `for (genvar i = 0; i < 0; i = i + 1) begin : g` | Reject. The nesting is a property of the source (§27.4). | Accept: the loop around runs no iteration | Reject, the same two messages |
+| The nested loop declaring a genvar of its own, `for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end`, in a loop over `genvar i` and in `for (genvar i = 0; ...) begin : g`; two loops side by side over `genvar i`; two nested loops over `genvar i, j` | Accept. A loop whose header declares a genvar of its own uses another one, and two loops that are not nested do not share one (§27.4). | Accept | Accept |
 | The first loop, its block declaring `reg i;` | Reject. The block declares `i` twice: its implicit localparam and the `reg`. | Accept | Reject, `Non-genvar used in generate for: 'i'`, then `Unrolling generate loop took too long` |
 | The second loop, its block declaring `reg i;` | Reject, the same. | Accept | Reject, `Duplicate declaration of signal: 'i'`, then `Verilator internal fault` |
 
@@ -2485,6 +2558,11 @@ being the standard's. In the last it reports the duplicate and then ends in
 an internal fault, with exit status 139 on Linux x86-64. In the one before
 it reads the `i` of the loop header as the `reg` of the block. Icarus
 Verilog 13.0 accepts both.
+
+Of the nested loops over one genvar, the resolver reports each at its index
+and, as elaboration refuses the loop around, that the active generate scopes
+of that loop cannot be determined. Measured on 2026-12-23 with the pinned
+releases.
 
 The resolver judges no target of an assignment, so it accepts a loop index
 written as one, `initial g[1].i = 0;`, in either form of the loop, as it

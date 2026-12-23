@@ -170,6 +170,8 @@ enum PathStart {
     Name,
     /// A `$unit::` statement target or task name takes ordinary call arguments.
     UnitScope,
+    /// A `$root.` statement target or task name takes ordinary call arguments.
+    RootPath,
     /// An expression starting with a system identifier uses system call arguments.
     SystemExpr,
 }
@@ -182,8 +184,8 @@ enum DelayBefore {
     /// The value of a procedural assignment.
     Value,
     /// A statement, the target of a `->>`, the names of a net declaration,
-    /// a continuous assignment, the instances of a gate or the signals of a
-    /// clocking item.
+    /// a continuous assignment, the instances of a gate or of a user-defined
+    /// primitive, or the signals of a clocking item.
     Other,
 }
 
@@ -1858,7 +1860,8 @@ impl<'s> Parser<'s> {
     }
 
     /// `#5`, `#name`, `#(1)`, `#(1,2)`, `#(1,2,3)`, `#(1:2:3)`: the delay of
-    /// a net, a continuous assignment or a gate (A.2.2.3 `delay3`): a
+    /// a net, a continuous assignment, a gate or an instance of a
+    /// user-defined primitive (A.2.2.3 `delay3`, `delay2`): a
     /// `delay_value`, or one to three `min:typ:max` values in parentheses.
     fn delay(&mut self) {
         let mark = self.start(DELAY);
@@ -1970,11 +1973,17 @@ impl<'s> Parser<'s> {
     }
 
     /// A left-hand side: a hierarchical identifier with selects, or a
-    /// concatenation (§A.4.2... §5.1).
+    /// concatenation (§A.4.2... §5.1). In IEEE 1800 the identifier may
+    /// start at `$root.` (§A.9.3).
     fn lvalue(&mut self) {
         let target = self.range();
         let mark = self.start(LVALUE);
-        self.lvalue_expr(PathStart::Name);
+        let start = if self.at_root_path() {
+            PathStart::RootPath
+        } else {
+            PathStart::Name
+        };
+        self.lvalue_expr(start);
         self.check_write_target(mark + 1, target);
         self.complete(mark);
     }
@@ -2181,23 +2190,88 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `name [#(params)] instance {, instance} ;` (§A.4.1.1... §12.1.2).
+    /// `name [drive_strength] [delay2 | #(params)] instance {, instance} ;`
+    /// (§A.4.1.1... §12.1.2): a module instance, or an instance of a
+    /// user-defined primitive (Annex A `udp_instantiation`), which takes a
+    /// drive strength and a `delay2` where a module takes its parameter
+    /// values. The parser does not know which the name is, so
+    /// `at_instance_delay` decides by what follows.
     fn instantiation(&mut self) {
         let mark = self.start(INSTANTIATION);
+        self.instantiated_name();
+        // A `(` after the name is nothing a module instance holds, and a
+        // strength pair is one a primitive's instance may.
+        let strength = self.at(LPAREN) && self.at_strength_keyword(self.nth(1));
+        if strength {
+            self.drive_strength();
+        }
+        if self.at(HASH) && self.at_instance_delay(strength) {
+            self.delay();
+        }
         self.instantiation_body();
         self.expect(SEMI);
         self.complete(mark);
     }
 
-    /// The `name [#(params)] instance {, instance }` of an instantiation,
-    /// without its `;`: as a module item writes it, or as the
-    /// `bind_instantiation` of a `bind` directive does (§23.11).
+    /// The `[#(params)] instance {, instance }` of an instantiation,
+    /// without its `;`: what follows the name of a module instance, or of
+    /// the `bind_instantiation` of a `bind` directive (§23.11).
     fn instantiation_body(&mut self) {
-        self.instantiated_name();
         if self.at(HASH) {
             self.param_value_assignment();
         }
         self.instances();
+    }
+
+    /// Whether the `#` ahead opens the `delay2` of a primitive instance
+    /// rather than the parameter values of a module one: a drive strength
+    /// was read, so the name is a primitive's; the `#` is not followed by
+    /// `(` and so is a `delay_value`, which no list of parameter values
+    /// is; or the `#( ... )` holds a `min:typ:max`.
+    ///
+    /// The last is a choice for IEEE 1800, not a rule of the grammar: its
+    /// ordered parameter value is a `param_expression`, which may be a
+    /// `mintypmax_expression` (A.4.1.1, A.10), so `#(1:2:3)` is also the
+    /// text of a module's override. It is read as a delay, and elaboration
+    /// reports it when the name is not a primitive's. IEEE 1364-2005 gives
+    /// an ordered parameter value an `expression`, which holds none.
+    fn at_instance_delay(&self, strength: bool) -> bool {
+        strength || self.nth(1) != LPAREN || self.parentheses_hold_a_mintypmax()
+    }
+
+    /// Whether the `#( ... )` ahead holds a `min:typ:max` (A.2.2.3
+    /// `delay2`): a `:` at the depth of its list that no `?` before it
+    /// opened, so the `:` of a conditional is none. A `:` inside
+    /// parentheses, brackets or braces is none either.
+    fn parentheses_hold_a_mintypmax(&self) -> bool {
+        let mut depth = 0usize;
+        let mut conditionals = 0usize;
+        let mut ahead = self.tokens[self.raw()..]
+            .iter()
+            .map(|token| token.kind)
+            .filter(|kind| !kind.is_trivia())
+            .skip_while(|&kind| kind != LPAREN);
+        for kind in ahead.by_ref() {
+            match kind {
+                LPAREN | LBRACKET | LBRACE => depth += 1,
+                RPAREN | RBRACKET | RBRACE => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                EOF => break,
+                QUESTION if depth == 1 => conditionals += 1,
+                COLON if depth == 1 => {
+                    if conditionals == 0 {
+                        return true;
+                    }
+                    conditionals -= 1;
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// The type name of an instance, with any scope qualifiers.
@@ -3619,7 +3693,7 @@ impl<'s> Parser<'s> {
                 if self.is_sv() && self.eat(GT) {
                     self.delay_or_event_control(DelayBefore::Other);
                 }
-                self.hier_name();
+                self.event_path();
                 self.expect(SEMI);
                 self.complete(mark);
             }
@@ -3640,6 +3714,7 @@ impl<'s> Parser<'s> {
                 self.complete(mark);
             }
             SYSTEM_IDENT if self.at_unit_scope() => self.assignment_or_enable(PathStart::UnitScope),
+            SYSTEM_IDENT if self.at_root_path() => self.assignment_or_enable(PathStart::RootPath),
             SYSTEM_IDENT => self.system_task_enable(),
             MACRO_CALL => self.macro_stmt(),
             IDENT | ESCAPED_IDENT | LBRACE | KW_this | KW_super => {
@@ -4060,9 +4135,16 @@ impl<'s> Parser<'s> {
         self.expect(RPAREN)
     }
 
-    /// A hierarchical identifier without selects: `top.u1.block`.
+    /// A hierarchical identifier without selects: `top.u1.block`, in
+    /// IEEE 1800 one that starts at `$root` (§A.9.3).
     fn hier_name(&mut self) {
         let mark = self.start(PATH_EXPR);
+        if self.at_root_path() {
+            let root = self.start(PATH_NAME);
+            self.bump();
+            self.complete(root);
+            self.expect(DOT);
+        }
         self.hier_name_segments();
         self.complete(mark);
     }

@@ -443,7 +443,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - an index outside the declared range, or one with an `x` or a `z`, gives no element a value;
 - the rules of the body that need neither a type nor a scope, decided once for this reader and for elaboration: a `break` and a `continue` outside a loop and a `return` without a value are errors where they stand, in a statement that does not run and in a call that is not made;
 - a label before a statement names a block around it, and a `disable` of the name ends the statement, whatever its kind (IEEE 1800-2017 §9.3.5, §9.6.2);
-- the name of a block is declared in the scope the block stands in: a `begin ... end` without a name opens one only where it declares something (§9.3.4), and a `for` only where its header declares its variable, as elaboration reads them
+- the name of a block is declared in the scope the block stands in, for the whole of that scope, before the block as after it (IEEE 1800-2017 §3.13 f), §23.9): a read of the name as a value is an error at the read wherever the statement stands, and so is a call through it; a `begin ... end` without a name opens one only where it declares something (§9.3.4), and a `for` only where its header declares its variable, as elaboration reads them; the names come from the one collection elaboration declares them from, a name the scope declares beside a block is reported once at the label of the block, the name of a type in a data declaration is still the type where a block of the scope is named the same, and a `disable` of a block that does not enclose the statement is refused
 
 **Implemented by**
 
@@ -468,6 +468,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_constant_function_reports_a_name_declared_twice_in_one_scope`
 - `tests/typing_sv.rs::a_disable_in_a_constant_function_ends_the_statement_its_label_names`
 - `tests/typing_sv.rs::a_label_in_a_constant_function_declares_its_name_in_the_scope_it_stands_in`
+- `tests/typing_sv.rs::a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function`
+- `tests/typing.rs::a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function`
 - `tests/typing_differential.rs::a_disable_of_a_labelled_statement_matches_verilator_at_runtime`
 
 ### 1364-2005 §17.11, §4.8.2
@@ -4650,6 +4652,44 @@ reads such a call as a constant. A statement of a constant function that is
 a cast to `void` of anything but a call, `void'(x);`, which the grammar of
 A.6.10 does not admit, and a system function called as a statement,
 `void'($clog2(3));`, are still reported as unsupported at the statement.
+
+### The name of a block in a constant function
+
+The name of a block is declared in the scope the block stands in, for the
+whole of that scope, before the block as after it (IEEE 1800-2017 §3.13 f),
+§23.9): a name the scope declares is the one used, wherever the statement
+stands. In a constant function a read of the name as a value is an error at
+the read, in the body of the function before the block as after it, in an
+arm that is not taken, in the index of a select and in the body of a loop
+that opens a scope. `walk` in `iapyx/src/typing/const_fn/validate.rs`
+declares the names when a function or a scope opens, from `block_names` in
+`iapyx-syntax/src/ast.rs`, the one collection elaboration declares the same
+names from. Before, a read before the block gave the value of the name the
+scope around the function declares, with no diagnostic.
+
+| Construct, in a function `f` that a constant expression calls, with `localparam int W = 9;` in the module | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `r = W; begin : W r = r + 1; end`, and the same read in a `begin ... end` without a name, in a named block the name reaches through, in an arm that is not taken, in the index of a select, in the body of a `for` that declares its variable and of a `foreach`, as the value of an initializer, of a range and of a local parameter | refuses: ``Unable to bind wire/reg/memory `W'``, or ``Unable to bind parameter `W' `` in a range and in a local parameter | refuses: `Found definition of 'W' as a BEGIN but expected a variable` | refuses at the read: `` `W` names a block, not a value `` |
+| `r = W; W: r = 1;`, a label before a statement | a syntax error | refuses as above | refuses at the read, as above |
+| `r = $bits(W); begin : W r = r + 1; end` | accepts | refuses as above | refuses at the read, as above |
+| `r = G(4); begin : G r = r + 1; end`, a function of the module | refuses: ``No function named `G' found in this context (top.f).`` | refuses: `Found definition of 'G' as a BEGIN but expected a task/function` | refuses at the call: `` `G` names a declaration that is not a function `` |
+| `begin T z; r = $bits(z); begin : T r = r + 1; end end` for `typedef logic [3:0] T;` in the module | a syntax error | reads it: `R` is `5` | reads it: `R` is `5` |
+| `r = $bits(T); begin : T r = r + 1; end` and `r = T'(n); begin : T r = r + 1; end` | a syntax error | refuses: `Found definition of 'T' as a BEGIN but expected a variable` | refuses at the name: `` `T` names a block, not a value `` |
+
+The argument of `$bits` is an expression or a data type (§20.6.2), and the
+name of a block is neither, so this crate refuses `$bits(W)` with Verilator
+5.054; [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+records that Icarus Verilog 13.0 reads it. A declaration names its type
+among the types, so a block of the scope named the same keeps the type, as
+Verilator 5.054 reads `T z;` and refuses the type query and the cast.
+Icarus Verilog 13.0 reports a syntax error for each block named as a type.
+
+`tests/typing_sv.rs::a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function`
+and `tests/typing.rs::a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function`
+hold the readings, and
+`tests/elaboration_differential.rs::a_block_name_of_a_function_is_declared_in_one_scope_whichever_the_caller`
+compares the read before the block and `$bits(W)` with both references, for
+a constant call and for a call a process makes. Measured on 2026-12-23.
 
 ## How the table is kept true
 

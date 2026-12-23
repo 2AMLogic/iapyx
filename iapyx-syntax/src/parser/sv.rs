@@ -120,6 +120,14 @@ impl<'s> Parser<'s> {
         self.is_sv() && self.at(SYSTEM_IDENT) && self.text() == "$unit" && self.nth(1) == COLON2
     }
 
+    /// Whether `$root .` stands here: the root of the instance tree, with
+    /// which a `hierarchical_identifier` starts (§A.9.3, §23.3.1). `$root`
+    /// is lexed as a system identifier, and alone it is the name of a
+    /// system task.
+    pub(super) fn at_root_path(&self) -> bool {
+        self.is_sv() && self.at(SYSTEM_IDENT) && self.text() == "$root" && self.nth(1) == DOT
+    }
+
     /// The number of tokens of the `$unit ::` that opens a scoped name
     /// here: `2`, or `0` when none does.
     fn unit_scope_prefix(&self) -> usize {
@@ -839,12 +847,59 @@ impl<'s> Parser<'s> {
         self.bump();
         self.name();
         if self.at_paren_expr() {
-            self.tf_header_ports();
+            self.let_ports();
         }
         self.expect(EQ);
         self.expr();
         self.expect(SEMI);
         self.complete(mark);
+    }
+
+    /// The port list of a `let` (§A.2.11 `let_port_item`): `[ data_type |
+    /// untyped ] name { unpacked_dimension } [= expression]`. A formal has
+    /// no direction and no `var`, and one that writes no type is untyped
+    /// (§11.12).
+    fn let_ports(&mut self) {
+        let list = self.start(ARG_LIST);
+        self.expect(LPAREN);
+        while !self.at_any(&[RPAREN, EOF]) {
+            let before = self.raw();
+            self.reset_suppress();
+            let port = self.start(TF_PORT);
+            self.attributes();
+            // What `sv_tf_port` reads before a type, `const ref` and `var`
+            // included, is refused here at its first word.
+            if self.kind().is_port_direction() || self.at(KW_const) && self.nth(1) == KW_ref {
+                self.error("a formal argument of a `let` has no direction");
+                if self.at(KW_const) {
+                    self.bump();
+                }
+                self.bump();
+                // `ref var` is one mistake: the `var` goes unreported.
+                self.eat(KW_var);
+            } else if self.at(KW_var) {
+                self.error("a formal argument of a `let` is not declared with `var`");
+                self.bump();
+            }
+            if self.at(KW_untyped) {
+                self.bump();
+            } else {
+                self.sv_data_type_or_implicit();
+            }
+            let item = self.start(DECL_ITEM);
+            self.name();
+            self.unpacked_dimensions();
+            if self.eat(EQ) {
+                self.expr();
+            }
+            self.complete(item);
+            self.complete(port);
+            if !self.eat(COMMA) || self.raw() == before {
+                break;
+            }
+        }
+        self.expect(RPAREN);
+        self.complete(list);
     }
 
     /// `bind bind_target_scope [ : bind_target_instance_list ]
@@ -868,6 +923,7 @@ impl<'s> Parser<'s> {
             }
         }
         let instantiation = self.start(INSTANTIATION);
+        self.instantiated_name();
         self.instantiation_body();
         self.complete(instantiation);
         self.expect(SEMI);
@@ -1473,10 +1529,10 @@ impl<'s> Parser<'s> {
     }
 
     /// A hierarchical event name whose components may be selected, as in
-    /// `$root.top.u[0].ready` (§A.9.3).
-    fn event_path(&mut self) {
+    /// `$root.top.u[0].ready` (§A.9.3). `$root` is read in IEEE 1800 alone.
+    pub(super) fn event_path(&mut self) {
         let mark = self.start(PATH_EXPR);
-        if self.at(SYSTEM_IDENT) && self.text() == "$root" {
+        if self.at_root_path() {
             let root = self.start(PATH_NAME);
             self.bump();
             self.complete(root);

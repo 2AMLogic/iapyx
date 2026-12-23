@@ -19411,6 +19411,152 @@ fn a_label_in_a_constant_function_declares_its_name_in_the_scope_it_stands_in() 
     assert_eq!(eval_sv(&scope, "R").to_i128(), Some(10));
 }
 
+/// The name of a block is declared for the whole of the scope the block
+/// stands in, before the block as after it (IEEE 1800-2017 §3.13 f), §23.9):
+/// a name the scope declares is the one used, wherever the statement stands.
+/// In a constant function a read of the name as a value is an error at the
+/// read: in the body of the function before the block, in an arm that is not
+/// taken, in the body of a loop that opens a scope, in a block the name
+/// reaches through, as the index of a select, as the value of an
+/// initializer, of a range and of a local parameter, and as the argument of a
+/// type query; a function of the module whose name a block of the body takes
+/// is not called through it either. Both references refuse each read, and
+/// Icarus Verilog 13.0 alone reads `$bits(W)`. A name the scope declares
+/// beside a block of that name is still reported once, at the label of the
+/// block. The parameter of the module is read before a block of an inner
+/// scope and after one of the scope itself, a type is still declared with
+/// the name of a block of its scope, as Verilator 5.054 reads it where
+/// Icarus Verilog 13.0 reports a syntax error, and a `disable` of a block
+/// that does not enclose the statement is refused, where it ended the block
+/// around it.
+#[test]
+fn a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function() {
+    const BLOCK: &str = "`W` names a block, not a value";
+    for (body, site) in [
+        ("r = W; begin : W r = r + 1; end", "W; begin"),
+        ("r = W; W: r = 1;", "W; W:"),
+        (
+            "begin : a r = W; end begin : W r = r + 1; end",
+            "W; end begin",
+        ),
+        ("if (n == 0) r = W; begin : W r = r + 1; end", "W; begin"),
+        (
+            "for (int i = 0; i < 1; i++) begin r = W; begin : W r = r + 1; end end",
+            "W; begin",
+        ),
+        (
+            "int a[2]; foreach (a[i]) begin r = W; begin : W r = r + 1; end end",
+            "W; begin",
+        ),
+        ("r = n[W]; begin : W r = 1; end", "W]; begin"),
+        (
+            "begin int z = W; r = z; begin : W r = r + 1; end end",
+            "W; r = z",
+        ),
+        (
+            "begin logic [W-1:0] z; r = $bits(z); begin : W r = r + 1; end end",
+            "W-1:0",
+        ),
+        (
+            "begin localparam int M = W; r = M; begin : W r = r + 1; end end",
+            "W; r = M",
+        ),
+        ("r = $bits(W); begin : W r = r + 1; end", "W); begin"),
+    ] {
+        let (_, diagnostics, source) = scope_reporting(&format!(
+            "localparam int W = 9; function automatic int f(input int n); int r; \
+             {body} return r; endfunction localparam int R = f(3);"
+        ));
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.messages());
+        };
+        assert_eq!(error.message, BLOCK, "{source}");
+        let at = source.find(site).expect("the site");
+        assert_eq!(error.range.as_usize(), (at, at + 1), "{source}");
+    }
+    // A function of the module that a block of the body is named after.
+    let (_, diagnostics, source) = scope_reporting(
+        "function automatic int G(input int k); return k; endfunction \
+         function automatic int f(); int r; r = G(4); begin : G r = r + 1; end return r; \
+         endfunction localparam int R = f();",
+    );
+    let [error] = diagnostics.errors() else {
+        panic!("{source}: {:?}", diagnostics.messages());
+    };
+    assert_eq!(
+        error.message,
+        "`G` names a declaration that is not a function"
+    );
+    let at = source.find("G(4)").expect("the call");
+    assert_eq!(error.range.as_usize(), (at, at + 1));
+    // A type query and a cast of a type a block of the scope is named after.
+    for (body, site) in [
+        ("r = $bits(T); begin : T r = r + 1; end", "T); begin"),
+        ("r = T'(n); begin : T r = r + 1; end", "T'(n)"),
+    ] {
+        let (_, diagnostics, source) = scope_reporting(&format!(
+            "typedef logic [3:0] T; function automatic int f(input int n); int r; \
+             {body} return r; endfunction localparam int R = f(3);"
+        ));
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.messages());
+        };
+        assert_eq!(error.message, "`T` names a block, not a value", "{source}");
+        let at = source.find(site).expect("the site");
+        assert_eq!(error.range.as_usize(), (at, at + 1), "{source}");
+    }
+    // A local and a block of one name in the scope of the function, and two
+    // blocks, are declared twice at the label of the block.
+    for (body, site) in [
+        ("int x; begin begin : x end end", "x end end"),
+        ("int x; x: x = 1;", "x: x = 1"),
+        ("x: x = 1; x: x = 2;", "x: x = 2"),
+    ] {
+        let (_, diagnostics, source) = scope_reporting(&format!(
+            "function automatic int f(); int r; {body} return r; endfunction \
+             localparam int R = f();"
+        ));
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.messages());
+        };
+        assert_eq!(
+            error.message, "`x` is declared twice in this scope",
+            "{source}"
+        );
+        let at = source.find(site).expect("the site");
+        assert_eq!(error.range.as_usize(), (at, at + 1), "{source}");
+    }
+    for (body, value) in [
+        ("r = W; begin : a begin : W r = r + 1; end end", 10),
+        ("begin : a begin : W r = 1; end end r = r + W;", 10),
+        ("r = W; begin : a int W; W = 2; r = r + W; end", 11),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "localparam int W = 9; function automatic int f(); int r; {body} return r; \
+             endfunction localparam int R = f();"
+        ));
+        assert_eq!(eval_sv(&scope, "R").to_i128(), Some(value), "{body}");
+    }
+    // A declaration of a type a block of the scope is named after.
+    let scope = scope_of_sv(
+        "typedef logic [3:0] T; function automatic int f(); int r; \
+         begin T z; r = $bits(z); begin : T r = r + 1; end end return r; endfunction \
+         localparam int R = f();",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(5));
+    // `W` names the block inside the one the `disable` stands in, which is
+    // not running there.
+    let (_, diagnostics, _) = scope_reporting(
+        "function automatic int f(input int n); int r; \
+         begin : W r = 1; if (n == 3) disable W; begin : W r = 2; end r = r + 5; end \
+         return r; endfunction localparam int R = f(3);",
+    );
+    assert_eq!(
+        diagnostics.messages(),
+        ["`disable` in a constant function must target an enclosing named block"]
+    );
+}
+
 /// A port the body of a function declares when the header lists its ports in
 /// parentheses is no argument of the function, and an empty list is a list
 /// (IEEE 1800-2017 A.2.6). A constant call that fits the header's list has

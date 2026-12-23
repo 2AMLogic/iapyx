@@ -38,7 +38,12 @@ enum Local {
     /// defines rather than declares twice.
     ForwardType,
     FunctionResult,
-    Block(TextRange),
+    /// A block, with the range of the block and that of its name: a name
+    /// the scope declares beside it is reported at the name of the block.
+    Block {
+        block: TextRange,
+        label: TextRange,
+    },
     /// A formal, with the range of its name: it is entered before the body
     /// whatever its place in it. Signature typing checks whether a body
     /// variable can complete it.
@@ -574,6 +579,8 @@ fn function_body(
     if let Some(name) = function.name() {
         locals.push((name.to_owned(), Local::FunctionResult));
     }
+    // The blocks of the body name their scope before it declares anything.
+    declare_block_names(&mut locals, 0, function.syntax())?;
     // Walk in declaration order, including both arms of a branch. Keep the
     // traversal off the call stack for long expressions.
     let mut pending: Vec<_> = function
@@ -674,21 +681,15 @@ fn walk(
         if let Some(message) = message {
             return Err(BodyError::Invalid(node.text_range(), message.into()));
         }
-        if let Some((block, label)) = ast::opened_scope(&node) {
-            // The label belongs to the parent. Only what the block or the
-            // loop declares is discarded on exit.
-            if let Some(label) = label {
-                let parent = blocks.last().copied().unwrap_or(0)..locals.len();
-                declare_local(
-                    &mut locals,
-                    parent,
-                    label.text().to_owned(),
-                    Local::Block(block.text_range()),
-                    label.text_range(),
-                )?;
-            }
+        if let Some((block, _)) = ast::opened_scope(&node) {
+            // The name of the block was declared in the scope around it.
+            // The blocks that stand in this one name it before it declares
+            // anything; only what the block or the loop declares is
+            // discarded on exit.
             pending.push(Visit::LeaveScope(locals.len()));
             blocks.push(locals.len());
+            let from = locals.len();
+            declare_block_names(&mut locals, from, &block)?;
         }
         match node.kind() {
             // After evaluating a constant expression, the conditional's
@@ -830,6 +831,21 @@ fn walk(
                         .map(|node| Visit::Node(node, access)),
                 );
             }
+            DATA_TYPE => {
+                // The name of a type is read as a type: a block of the scope
+                // named the same keeps it a type, as Verilator 5.054 reads
+                // a declaration before the block. The rest of the type, its
+                // ranges, is read as the statement reads.
+                for child in node.children() {
+                    if child.kind() == PATH_EXPR {
+                        if !site.names_checked() {
+                            check_type_name(&child, access, &locals, scope, at_site)?;
+                        }
+                    } else {
+                        pending.push(Visit::Node(child, access));
+                    }
+                }
+            }
             VAR_DECL | PARAM_DECL => {
                 let kind = match ast::VarDecl::cast(node.clone()) {
                     Some(decl) if decl.is_const() => Local::ConstVariable,
@@ -901,6 +917,31 @@ fn walk(
     Ok(disable_targets)
 }
 
+/// Declares the names of the blocks that stand in the scope of `container`,
+/// in source order, before the scope declares anything of its own. A name is
+/// declared for the whole of the scope it stands in, before the block as
+/// after it (IEEE 1800-2017 §3.13 f), §23.9), and the collection is the one
+/// elaboration declares the same names from.
+fn declare_block_names(
+    locals: &mut Vec<(String, Local)>,
+    from: usize,
+    container: &SyntaxNode,
+) -> Result<(), BodyError> {
+    for (block, label) in ast::block_names(container) {
+        declare_local(
+            locals,
+            from..locals.len(),
+            label.text().to_owned(),
+            Local::Block {
+                block: block.text_range(),
+                label: label.text_range(),
+            },
+            label.text_range(),
+        )?;
+    }
+    Ok(())
+}
+
 /// Resolve the first name lexically. Any remaining names must descend
 /// through named blocks enclosing this statement in the same function.
 fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<TextRange> {
@@ -909,7 +950,10 @@ fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<Te
     let index = locals
         .iter()
         .rposition(|(name, _)| identifier_key(name) == identifier_key(&first))?;
-    let Local::Block(mut target) = locals[index].1 else {
+    let Local::Block {
+        block: mut target, ..
+    } = locals[index].1
+    else {
         return None;
     };
     let site = path.syntax().text_range().start;
@@ -919,7 +963,7 @@ fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<Te
     let mut nested = locals[index + 1..]
         .iter()
         .filter_map(|(name, local)| match local {
-            Local::Block(range) if range.contains(site) => Some((name, *range)),
+            Local::Block { block, .. } if block.contains(site) => Some((name, *block)),
             _ => None,
         });
     for segment in segments {
@@ -1033,9 +1077,16 @@ fn declare_local(
         if !completes_port && !forward_typedef {
             // An argument is entered before the body whatever its place in
             // it, so of the two declarations the later in the text is the
-            // error's, as it is for two of the body.
-            let later = port.filter(|range| range.start > at.start).unwrap_or(at);
-            return Err(declared_twice(&name, later));
+            // error's, as it is for two of the body. The name of a block is
+            // declared for its whole scope, so a name the scope declares
+            // beside a block is reported where the block is named; of two
+            // blocks, at the second.
+            let reported = match previous {
+                Local::Port(range) if range.start > at.start => *range,
+                Local::Block { label, .. } if !matches!(kind, Local::Block { .. }) => *label,
+                _ => at,
+            };
+            return Err(declared_twice(&name, reported));
         }
     }
     locals.push((name, kind));
@@ -1264,7 +1315,39 @@ fn check_path(
     let Some(name) = node.child_text(PATH_NAME) else {
         return Ok(());
     };
-    let local = local(locals, name);
+    check_name(node, name, local(locals, name), access, scope, at_site)
+}
+
+/// [`check_path`] for the name of a data type: it names a type, so a block
+/// of the scope named the same is no declaration it reads, and the name is
+/// the type the scope around declares, as Verilator 5.054 reads it. A type
+/// query or a cast of the same name reads the block, as it reads the name
+/// of a block as a value.
+fn check_type_name(
+    node: &SyntaxNode,
+    access: Access,
+    locals: &[(String, Local)],
+    scope: &dyn Resolver,
+    at_site: bool,
+) -> Result<(), BodyError> {
+    let Some(name) = node.child_text(PATH_NAME) else {
+        return Ok(());
+    };
+    let bound = match local(locals, name) {
+        Some(Local::Block { .. }) => None,
+        other => other,
+    };
+    check_name(node, name, bound, access, scope, at_site)
+}
+
+fn check_name(
+    node: &SyntaxNode,
+    name: &str,
+    local: Option<Local>,
+    access: Access,
+    scope: &dyn Resolver,
+    at_site: bool,
+) -> Result<(), BodyError> {
     if matches!(
         local,
         Some(Local::Variable | Local::Port(_) | Local::ConstVariable | Local::FunctionResult)
@@ -1292,7 +1375,7 @@ fn check_path(
         } else {
             return Ok(());
         }
-    } else if matches!(local, Some(Local::Block(_))) {
+    } else if matches!(local, Some(Local::Block { .. })) {
         format!("`{name}` names a block, not a value")
     } else if local.is_some() {
         return Ok(());
