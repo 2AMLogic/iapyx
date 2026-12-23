@@ -505,6 +505,13 @@ impl Elaborator<'_> {
             objects: Vec::new(),
             loc,
         });
+        // The names of the blocks the body declares are names of the scope
+        // of the subroutine for the whole of the scope (IEEE 1800-2017
+        // §3.13 f), §23.9)), so the header reads them as the body does. One
+        // the body declares twice is reported with the body.
+        let held = self.held_diagnostics();
+        self.declare_block_names(own, node);
+        drop(self.take_diagnostics_from(held));
         let inner = Ctx {
             scope: own,
             in_process: true,
@@ -1882,10 +1889,11 @@ impl Elaborator<'_> {
     /// outside a loop, a `return` the subroutine does not return and a
     /// timing control in a function, each reported where it stands as
     /// lowering meets it. The block labels of the body are names of its
-    /// scope, so a `disable` in the body finds them. What the declaration
-    /// did not read is reported with the body. Static initializer
-    /// diagnostics are reported when those initializers are lowered.
-    /// Returns how many bodies were lowered.
+    /// scope, declared with the subroutine for its header to read, so a
+    /// `disable` in the body finds them; one the body declares twice is
+    /// reported here. What the declaration did not read is reported with
+    /// the body. Static initializer diagnostics are reported when those
+    /// initializers are lowered. Returns how many bodies were lowered.
     pub(crate) fn lower_subroutine_bodies(&mut self, ctx: Ctx, declared: Vec<Declared>) -> usize {
         let mut pending = declared;
         let mut lowered = Vec::new();
@@ -1935,6 +1943,8 @@ impl Elaborator<'_> {
             .refusals
             .replace(body_rules::refusals(body_kind, statements.iter().cloned()));
         self.bodies.push(id);
+        // Declared with the subroutine, for its header; a name the body
+        // declares twice is reported here, with the body.
         self.declare_block_names(own, &node);
         let loc = self.loc(&node);
         let body = match statements.as_slice() {

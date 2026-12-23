@@ -581,6 +581,8 @@ fn function_body(
     }
     // The blocks of the body name their scope before it declares anything.
     declare_block_names(&mut locals, 0, function.syntax())?;
+    // The header reads the names of the scope as the body does.
+    check_header(function.syntax(), &locals)?;
     // Walk in declaration order, including both arms of a branch. Keep the
     // traversal off the call stack for long expressions.
     let mut pending: Vec<_> = function
@@ -942,6 +944,89 @@ fn declare_block_names(
     Ok(())
 }
 
+/// The header of the function `node` reads no name of a block of its body
+/// as a value: a range of the type it returns, of an argument the header
+/// writes or of a port the body declares, and the default of an argument. A
+/// name is declared for the whole of the scope the block stands in, before
+/// the block as after it (IEEE 1800-2017 §3.13 f), §23.9)), and the header
+/// reads the names of the scope as a statement of the body does; a type is
+/// still named by a block of the scope, and a function the block is named
+/// after is not called through the name. The ranges and the defaults are
+/// evaluated where a call binds them, so this reads the names alone, and
+/// the errors are those of the body.
+fn check_header(node: &SyntaxNode, locals: &[(String, Local)]) -> Result<(), BodyError> {
+    let mut pending: Vec<SyntaxNode> = node
+        .children()
+        .take_while(|node| node.kind() != NAME)
+        .chain(node.child_node(ARG_LIST))
+        .chain(
+            node.child_nodes(BLOCK_ITEM)
+                .filter_map(|item| item.child_node(TF_PORT)),
+        )
+        .collect();
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            PATH_EXPR => {
+                if let Some(name) = node.child_text(PATH_NAME) {
+                    if matches!(local(locals, name), Some(Local::Block { .. })) {
+                        return Err(BodyError::Invalid(node.text_range(), block_read(name)));
+                    }
+                }
+                // The selects of the path read names of their own.
+                pending.extend(node.children());
+            }
+            ATTRIBUTE => {}
+            // A bare key may name a struct member, as in the body.
+            PATTERN_ITEM => {
+                let item = ast::PatternItem::from_syntax(node);
+                let member = item
+                    .key()
+                    .filter(|key| crate::typing::constructs::member_key(key).is_some());
+                pending.extend(
+                    item.syntax()
+                        .children()
+                        .filter(|child| Some(child) != member.as_ref()),
+                );
+            }
+            // A function the block is named after is not called through the
+            // name, as in the body.
+            CALL => {
+                if let Some(callee) = ast::Call::from_syntax(node.clone()).callee() {
+                    if is_block(&callee, locals) {
+                        let name = callee.name().unwrap_or_default();
+                        return Err(BodyError::Invalid(
+                            callee.syntax().text_range(),
+                            not_a_function(name),
+                        ));
+                    }
+                }
+                pending.extend(node.children());
+            }
+            DATA_TYPE => pending.extend(node.children().filter(|child| child.kind() != PATH_EXPR)),
+            _ => pending.extend(node.children()),
+        }
+    }
+    Ok(())
+}
+
+/// Whether `callee`, a function called by one name, names a block.
+fn is_block(callee: &ast::PathExpr, locals: &[(String, Local)]) -> bool {
+    callee.segments().nth(1).is_none()
+        && callee
+            .name()
+            .is_some_and(|name| matches!(local(locals, name), Some(Local::Block { .. })))
+}
+
+/// The error of a read of the name of a block as a value.
+fn block_read(name: &str) -> String {
+    format!("`{name}` names a block, not a value")
+}
+
+/// The error of a call of a name that declares no function.
+fn not_a_function(name: &str) -> String {
+    format!("`{name}` names a declaration that is not a function")
+}
+
 /// Resolve the first name lexically. Any remaining names must descend
 /// through named blocks enclosing this statement in the same function. A
 /// select, `disable work[0];`, names no block: the parser reports the one
@@ -1171,7 +1256,7 @@ fn call_children(
         }
         .ok_or_else(|| {
             let message = if binding.is_some() || scope.constant_name(name) != ConstantName::Other {
-                format!("`{name}` names a declaration that is not a function")
+                not_a_function(name)
             } else {
                 format!("`{name}` is not a function this scope knows")
             };
@@ -1381,7 +1466,7 @@ fn check_name(
             return Ok(());
         }
     } else if matches!(local, Some(Local::Block { .. })) {
-        format!("`{name}` names a block, not a value")
+        block_read(name)
     } else if local.is_some() {
         return Ok(());
     } else if let Some(message) = scope.reference_error(name, node.text_range()) {

@@ -443,7 +443,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - an index outside the declared range, or one with an `x` or a `z`, gives no element a value;
 - the rules of the body that need neither a type nor a scope, decided once for this reader and for elaboration: a `break` and a `continue` outside a loop and a `return` without a value are errors where they stand, in a statement that does not run and in a call that is not made;
 - a label before a statement names a block around it, and a `disable` of the name ends the statement, whatever its kind (IEEE 1800-2017 §9.3.5, §9.6.2);
-- the name of a block is declared in the scope the block stands in, for the whole of that scope, before the block as after it (IEEE 1800-2017 §3.13 f), §23.9): a read of the name as a value is an error at the read wherever the statement stands, and so is a call through it; a `begin ... end` without a name opens one only where it declares something (§9.3.4), and a `for` only where its header declares its variable, as elaboration reads them; the names come from the one collection elaboration declares them from, a name the scope declares beside a block is reported once at the label of the block, the name of a type in a data declaration is still the type where a block of the scope is named the same, and a `disable` of a block that does not enclose the statement is refused
+- the name of a block is declared in the scope the block stands in, for the whole of that scope, before the block as after it (IEEE 1800-2017 §3.13 f), §23.9): a read of the name as a value is an error at the read wherever the statement stands, and so is a call through it; a `begin ... end` without a name opens one only where it declares something (§9.3.4), and a `for` only where its header declares its variable, as elaboration reads them; the names come from the one collection elaboration declares them from, a name the scope declares beside a block is reported once at the label of the block, the name of a type in a data declaration is still the type where a block of the scope is named the same, a `disable` of a block that does not enclose the statement is refused, and the header of the function reads the names as the body does: the default of an argument, the range of an argument the header writes or the body declares and the range of the type the function returns are errors at the name of a block of the body, and still name a type
 
 **Implemented by**
 
@@ -470,6 +470,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_label_in_a_constant_function_declares_its_name_in_the_scope_it_stands_in`
 - `tests/typing_sv.rs::a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function`
 - `tests/typing.rs::a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function`
+- `tests/typing_sv.rs::a_header_of_a_constant_function_reads_the_name_of_a_block_of_its_body_as_the_body_does`
 - `tests/typing_differential.rs::a_disable_of_a_labelled_statement_matches_verilator_at_runtime`
 
 ### 1364-2005 §17.11, §4.8.2
@@ -4684,6 +4685,40 @@ among the types, so a block of the scope named the same keeps the type, as
 Verilator 5.054 reads `T z;` and refuses the type query and the cast.
 Icarus Verilog 13.0 reports a syntax error for each block named as a type.
 
+The header of the function reads the names of the scope as a statement of the
+body does. `check_header` in the same file reads the names of the range of
+the type the function returns, of each port of the header and of each port the
+body declares, and of each default, against the names the blocks of the body
+declare, the index of a select included, after `declare_block_names` has
+declared them; the ranges and the
+defaults are evaluated where a call binds them, so the check reads the names
+alone. Before, a header read of the name gave the value the scope around the
+function declares, with no diagnostic. A type is still read as a type where a
+block of the body has the name, and a function of the module that a block of
+the body is named after is not called through the name, as in the body.
+
+| Construct, in a function `f` that a constant expression calls, with `localparam int W = 9;` and a block `W` in the body | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `function automatic int f(input int k = W);`, called as `f()` and as `f(3)` | refuses: ``Unable to bind parameter `W' in `top.f'`` | refuses: `Found definition of 'W' as a BEGIN but expected a variable` | refuses at the name: `` `W` names a block, not a value `` |
+| `function automatic int f(input logic [W-1:0] n);`, and `function automatic int f; input logic [W-1:0] n;` | refuses: ``Unable to bind parameter `W' in `top.f'`` | refuses as above | refuses at the name, as above |
+| `function automatic logic [W-1:0] f(input int n);` | reads it | refuses as above | refuses at the name, as above |
+| The same header range, the block `W` in a `begin ... end` without a name | refuses | refuses as above | refuses at the name, as above |
+| The name in the index of a select, `V[W]` for `localparam logic [15:0] V`, in a default, in a range of an argument of the header and in a range of a port the body declares | refuses: ``Unable to bind parameter `W' in `top.f'`` | refuses as above | refuses at the name, as above |
+| `V[W]` in the range of the return type | reads it | refuses as above | refuses at the name, as above |
+| `function automatic int f(input int k = G(4));`, for `function automatic int G(input int k); return k; endfunction` in the module | refuses: ``No function named `G' found in this context (top.f).`` | refuses: `Found definition of 'G' as a BEGIN but expected a task/function` | refuses at the name: `` `G` names a declaration that is not a function `` |
+| `function automatic int f(input logic [W-1:0] n, input int k = W);` with `begin : a begin : W r = 1; end end` in the body, called as `f(0)` | reads it: `$bits(n) + k` is `18` | reads it | reads it: `18` |
+| `function automatic T f(input T n);` with `begin : T r = 1; end` in the body for `typedef logic [3:0] T;` in the module | a syntax error | reads it: `f(4'h9)` is `9` | reads it: `9` |
+
+[elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+records that Icarus Verilog 13.0 reads the range of the return type, which
+Verilator 5.054 refuses; the standard decides, and the name of the block is
+declared for the whole of the scope the block stands in (§3.13 f), §23.9).
+
+`tests/typing_sv.rs::a_header_of_a_constant_function_reads_the_name_of_a_block_of_its_body_as_the_body_does`
+holds the readings,
+`tests/elaboration_differential/a_header_read_of_a_block_name.rs::a_header_read_of_the_name_of_a_block_of_the_body_names_the_block_whichever_the_caller`
+compares each with both references, for a constant call and for a call a process
+makes, and
 `tests/typing_sv.rs::a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function`
 and `tests/typing.rs::a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function`
 hold the readings, and
