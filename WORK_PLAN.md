@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T22:50:19Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T02:50:53Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -32,7 +32,7 @@ _None._
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#798**: names: a base that is a header type parameter given a typedef of an array of a class is not reported (`class D #(type T = Via) extends T;`)
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -53,25 +53,25 @@ Issues currently being built (`loom:building`).
 - **#678**: Read a parameter's assignment pattern through the typing Evaluator and retire the elaborator's own pattern reader
 - **#687**: preproc: `include "/dev/null"` is refused as not found, where both references read an empty file
 - **#791**: A default argument that names an earlier argument reads a module name of the same spelling instead
-- **#804**: Changelog: write each unreleased entry as its own file, so pull requests stop conflicting at the top of `### Added` and `### Fixed`
-- **#809**: names: a member declared twice in an inline type argument is not reported when a class extends the typedef of the specialization
-- **#817**: A constant call evaluates a default that names an earlier argument, where both references refuse it
-- **#818**: An instantiation that writes `.*` twice is accepted, where Verilator refuses it
 - **#826**: A constant call accepts a default argument value it does not use, where the default is no constant expression
-- **#833**: A `.*` connection is refused when a defaulted input has no object of its name, where IEEE 1800 uses the default
-- **#841**: The differential test's module comment numbers two cases twice
-- **#843**: Run the run-time twin of a typing differential module through one helper: twenty tests patch the generated text and repeat the comparison tail
+- **#847**: A port type that reads an earlier argument is refused, where both references read it
+- **#852**: Check the statement rules of a function body with one function shared by elaboration and the constant-function reader
+- **#861**: Use the trailing comma token directly when elaborating task and function calls
+- **#862**: A constant call refuses an argument whose body declaration reads a localparam of the function
+- **#863**: Let the typing layer's wrapper scopes inherit name-independent Resolver answers: 21 hand-written forwards, and an enum initializer that loses the delay corner
+- **#864**: syntax: a class, package, interface or program item that lacks its closer runs to the end of the file
+- **#866**: Let one function own the reference flags in elaboration_differential.rs, where 45 Verilator flag lists are written out and 29 are the same
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#806**: chore: write each unreleased change as its own changelog.d file
-- **#816**: fix: report a member declared twice through a base typedef
 - **#819**: fix(typing): read an earlier argument in a default before a name of the declaring scope
-- **#823**: feat(elab): read module path declarations into the design
-- **#825**: fix: refuse a constant call whose default reads an earlier argument
-- **#834**: fix: refuse a repeated .* in the port connections of an instance
+- **#842**: fix: check a default a constant call does not use
+- **#855**: fix: read the type of an earlier argument in the type of a port
+- **#865**: refactor(elab): take the omitted argument's comma from the AST
+- **#867**: fix(typing): read an enum initializer at the corner of the path delay
+- **#870**: fix(syntax): end an unclosed item body at the next description
 
 ## Approved (Awaiting Merge)
 
@@ -89,13 +89,10 @@ Issues carrying `loom:curated`.
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
 - **#791**: A default argument that names an earlier argument reads a module name of the same spelling instead *(curated)*
-- **#798**: names: a base that is a header type parameter given a typedef of an array of a class is not reported (`class D #(type T = Via) extends T;`) *(curated)*
-- **#809**: names: a member declared twice in an inline type argument is not reported when a class extends the typedef of the specialization *(curated)*
-- **#817**: A constant call evaluates a default that names an earlier argument, where both references refuse it *(curated)*
-- **#818**: An instantiation that writes `.*` twice is accepted, where Verilator refuses it *(curated)*
 - **#826**: A constant call accepts a default argument value it does not use, where the default is no constant expression *(curated)*
-- **#833**: A `.*` connection is refused when a defaulted input has no object of its name, where IEEE 1800 uses the default *(curated)*
-- **#841**: The differential test's module comment numbers two cases twice *(curated)*
+- **#847**: A port type that reads an earlier argument is refused, where both references read it *(curated)*
+- **#862**: A constant call refuses an argument whose body declaration reads a localparam of the function *(curated)*
+- **#864**: syntax: a class, package, interface or program item that lacks its closer runs to the end of the file *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -103,6 +100,7 @@ Issues carrying `loom:curated`.
 - **#753**: Keep one time-scale model in the iapyx crate: one timeunit declaration reader, and no parallel TimeUnit, Measure and TimeScale in typing *(hermit)* *(held)*
 - **#760**: Compare identifiers by one key in the iapyx crate: retire name resolution's own escaped-identifier rule in favour of identifier_key *(hermit)* *(held)*
 - **#805**: Read a parameter's declared type through the typing layer's type reader and retire the elaborator's own in elab/plan/param.rs *(hermit)* *(held)*
+- **#868**: Read a macro name after `elsif` and remove the preprocessor's expression evaluator, which silently drops legal code on the directive's line *(hermit)* *(held)*
 
 ## Epics
 
@@ -119,12 +117,12 @@ Issues carrying `loom:curated`.
 | Operator merge-risk holds | 1 |
 | Very important | 0 |
 | Important | 3 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 17 |
-| Held, no other bucket | 5 |
+| Held, no other bucket | 4 |
 | PRs awaiting review | 6 |
 | Approved PRs awaiting merge | 3 |
-| Curated | 11 |
-| Architect / Hermit proposals | 4 |
+| Curated | 8 |
+| Architect / Hermit proposals | 5 |
 | Active epics | 5 |
 <!-- guide:plan-body:end -->
