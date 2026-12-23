@@ -911,6 +911,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_call_that_does_not_fit_its_subroutine_is_an_error_at_the_call`
 - `tests/elaboration.rs::a_function_body_refuses_the_same_statements_for_a_constant_caller_and_a_process_caller`
 - `tests/elaboration_differential.rs::a_function_body_refuses_the_same_statements_whichever_the_caller`
+- `tests/elaboration_differential.rs::a_block_name_of_a_function_is_declared_in_one_scope_whichever_the_caller`
 - `tests/elaboration_differential.rs::a_join_none_block_of_a_function_may_wait_as_verilator_reads_it`
 - `tests/elaboration_differential.rs::a_fork_join_block_of_a_function_is_refused_as_verilator_reads_it`
 - `tests/elaboration.rs::a_task_called_as_a_statement_is_refused_in_a_function`

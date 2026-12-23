@@ -1105,14 +1105,35 @@ impl Stmt {
         Some((block, prefix.or_else(|| block.child_node(NAME))))
     }
 
-    /// The name of the block opened by this statement, when it has one.
-    pub fn block_label(&self) -> Option<SyntaxNode> {
-        self.block_scope()?.1
-    }
-
     /// What the statement does.
     pub fn kind(&self) -> &StmtKind {
         &self.kind
+    }
+}
+
+/// The scope `node` opens, when it is a statement or a loop that opens one,
+/// as the node whose names the scope holds and the name of its block.
+///
+/// A block with a name opens a scope, and one without a name opens one only
+/// where it declares something (IEEE 1800 §9.3.4). A label before any other
+/// statement names a block around it (§9.3.5), whose node is the statement
+/// itself. A `for` whose header declares its variable and a `foreach` open a
+/// scope without a name, the latter also where it names no loop variable
+/// (§12.7.1, §12.7.3).
+pub fn opened_scope(node: &SyntaxNode) -> Option<(SyntaxNode, Option<SyntaxNode>)> {
+    match node.kind() {
+        STMT => {
+            let statement = Stmt::from_syntax(node.clone());
+            let (block, label) = statement.block_scope()?;
+            (label.is_some() || block.child_node(BLOCK_ITEM).is_some())
+                .then(|| (block.clone(), label))
+        }
+        FOR_STMT => {
+            node.child_node(FOR_SPEC)?.child_node(VAR_DECL)?;
+            Some((node.clone(), None))
+        }
+        FOREACH_STMT => Some((node.clone(), None)),
+        _ => None,
     }
 }
 
