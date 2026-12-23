@@ -962,7 +962,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **What is not resolved**
 
 - Expression-derived types other than the type a function's header declares for the result of a call, the type of a name and the type a cast names are not computed: a member of a parenthesized operator expression, `(v + w).a`, of a modport alias expression, of the result of a call that names no function of the design, and of a result of an interface type.
-- Whether a known built-in applies to a receiver whose members are not all known needs type analysis. Such a receiver is a value of a built-in type, where `s.first()` and `s.srandom(1)` on a string and `x.len()` on an `int` resolve; a value whose type a type parameter is given and that is not read as members; the result of a call that names no function of the design; and an object of a class whose base is a type parameter, which lookup does not follow (§8.25), where `d.len()` on `class D #(type T = A) extends T` resolves though `A` declares no `len`. On each of these a string method, an enum method that is called, an array method and a called `srandom` are read by name.
+- For a receiver with no known member scope, type analysis must decide which built-ins apply. This includes values of built-in types, values whose type comes from a type parameter and has no known members, and results of calls that name no function of the design. For example, `s.first()` and `s.srandom(1)` on a string and `x.len()` on an `int` resolve by name.
+- Lookup does not follow a class base that is a type parameter (§8.25). On `class D #(type T = A) extends T`, the resolver accepts calls such as `d.len()` even when `A` lacks the method. The call fallback also preserves `d.strlen()` and `d.puts("x")`, which can name user-defined methods of the base. Bare reads such as `d.len` and `d.size` still require a declared member.
 - Enum literal ranges report that expansion requires constant evaluation.
 
 **Read by**

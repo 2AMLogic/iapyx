@@ -3502,6 +3502,30 @@ fn builtin_methods_a_receiver_does_have_still_resolve() {
 }
 
 #[test]
+fn unread_base_keeps_inherited_strlen_and_puts_calls() {
+    let design = resolve(concat!(
+        "class A;\n",
+        "  function int strlen(); return 1; endfunction\n",
+        "  function void puts(string s); endfunction\n",
+        "endclass\n",
+        "class D #(type T = A) extends T; endclass\n",
+        "module top; D d = new; initial begin $display(d.strlen()); d.puts(\"x\"); end endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn unread_base_reports_bare_method_names() {
+    for name in ["len", "size", "sum"] {
+        let program = format!(
+            "class A; int x; endclass\nclass D #(type T = A) extends T; endclass\n\
+             module top; D d = new; initial $display(d.{name}); endmodule\n"
+        );
+        one_error_at(&program, 3, name, &[format!("has no member `{name}`")]);
+    }
+}
+
+#[test]
 fn array_methods_without_parentheses_resolve_on_variables_of_aggregate_arrays() {
     // An array variable whose element type has members reads a parameterless
     // array method with or without parentheses (A.8.2) on each kind of

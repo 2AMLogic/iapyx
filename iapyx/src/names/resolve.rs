@@ -16429,21 +16429,22 @@ impl Builder {
         {
             return Ok(Cursor::Builtin);
         }
-        // When no declared member matches, a known built-in is recognized
-        // by its name alone only where the members of the receiver are not
-        // all known: which methods a value of such a type has is checked by
-        // type analysis. A method that takes an argument is read as one only
-        // when it is called; the others need no argument list.
-        let unread = members.is_none_or(|scope| self.unread_base(scope));
-        let parameterless =
-            matches!(method, Some(method @ Method::String(_)) if !method.takes_arguments());
-        let recognized = array_method
-            || array_call
-            || parameterless
-            || (call && (method.is_some() || name == "srandom"));
-        (unread && recognized)
-            .then_some(Cursor::Builtin)
-            .ok_or(members)
+        let builtin_call = array_call || (call && (method.is_some() || name == "srandom"));
+        let recognized = match members {
+            None => {
+                let bare_string_method =
+                    matches!(method, Some(method @ Method::String(_)) if !method.takes_arguments());
+                builtin_call || array_method || bare_string_method
+            }
+            // Lookup cannot follow a type-parameter base (§8.25). Keep the
+            // existing call fallback, including the user method names
+            // `strlen` and `puts`. Bare names still require a declared member.
+            Some(scope) => {
+                (builtin_call || (call && matches!(name, "strlen" | "puts")))
+                    && self.unread_base(scope)
+            }
+        };
+        recognized.then_some(Cursor::Builtin).ok_or(members)
     }
 
     /// Whether the class whose members the scope `scope` holds has a base
