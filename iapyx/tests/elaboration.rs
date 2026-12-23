@@ -32571,8 +32571,11 @@ fn a_call_of_a_system_task_is_one_error_whoever_reads_it() {
 /// task does, and is a path to an object (IEEE 1800 §23.6), not a call.
 /// Neither it nor a path to an object named as a system task is reported as
 /// a call wherever an expression is read, and in a connection it declares
-/// no implicit net. A system task called beside one, on one or as the value
-/// one takes is still one error at the call.
+/// no implicit net. A delay without parentheses reads no expression: it is
+/// a `delay_value` (A.2.2.3), whose name is one identifier, so a path there
+/// is one error where it stops being one, and no call either. A system task
+/// called beside a path, on one or as the value one takes is still one
+/// error at the call.
 #[test]
 fn a_hierarchical_name_is_no_call_of_a_system_task() {
     let design = |items: &str| {
@@ -32585,19 +32588,20 @@ fn a_hierarchical_name_is_no_call_of_a_system_task() {
         )
     };
     // Where `a_system_task_called_in_an_expression_is_reported_at_the_call`
-    // reads a call of one.
-    for name in [
-        "$root.top.u.x",
-        "$root.top.d",
-        "$root.top.u.display",
-        "u.finish",
+    // reads a call of one. Each name stands with the column at which it is
+    // no `delay_value` as `initial #name r = d;` writes it: at `$root`, which
+    // is no identifier, and at the `.` after one.
+    for (name, bare_delay) in [
+        ("$root.top.u.x", 10),
+        ("$root.top.d", 10),
+        ("$root.top.u.display", 10),
+        ("u.finish", 11),
     ] {
         for item in [
             "assign q = d & ~@;",
             "wire w2 = @;",
             "initial r = f(@);",
             "initial #(@) r = d;",
-            "initial #@ r = d;",
             "initial @(@) r = d;",
             "initial @(posedge @) r = d;",
             "initial r = {@, d};",
@@ -32635,6 +32639,17 @@ fn a_hierarchical_name_is_no_call_of_a_system_task() {
                 "{item}"
             );
         }
+        // Without parentheses: the one error of the delay, and nothing of a
+        // call or of a name that is not found.
+        let found = systemverilog(&design(&format!("initial #{name} r = d;")));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:7:{bare_delay}: a delay that is an expression requires parentheses"
+            )],
+            "{name}"
+        );
+        assert_eq!(found.diagnostics.len(), 1, "{name}: {}", found.render());
     }
     // A call is one error at the call, whatever a name beside it stands for.
     for item in [
@@ -37560,10 +37575,11 @@ fn a_hierarchical_name_stands_where_a_name_does() {
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert!(found.design.is_complete());
     let (_, body) = procedural(&found, "top", 1);
-    // The text of a delay of one value has no parentheses.
+    // A hierarchical name is no `delay_value` (A.2.2.3), so the text of a
+    // delay that is one keeps its parentheses and is read back as written.
     assert_eq!(
         found.design.stmt_text(body),
-        format!("begin {} end", statements.join(" ")).replace("#(u.n)", "#u.n")
+        format!("begin {} end", statements.join(" "))
     );
     assert_eq!(
         connections(&found, "top.u"),

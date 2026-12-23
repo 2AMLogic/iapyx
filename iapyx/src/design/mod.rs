@@ -1946,10 +1946,12 @@ impl Design {
     /// no parentheses around it: `delay_value` is a name, a number or a
     /// `min:typ:max`, which takes its own from `expr_text` (IEEE 1364-2005
     /// A.2.2.3; IEEE 1800 A.2.2.3 adds the time literal). Any other
-    /// expression delays only in parentheses.
+    /// expression delays only in parentheses, and so does a hierarchical
+    /// name: the name of a `delay_value` is one identifier, not a path.
     fn is_delay_value(&self, id: ExprId) -> bool {
         match &self.expr(id).kind {
-            ExprKind::Ref(_) | ExprKind::MinTypMax { .. } => true,
+            ExprKind::Ref(_) => !self.reference_names.contains_key(&id),
+            ExprKind::MinTypMax { .. } => true,
             ExprKind::Const(constant) => match constant {
                 Const::Int { value, signed } => Self::is_plain_decimal(value, *signed),
                 Const::Real(number) | Const::Time { value: number, .. } => {
