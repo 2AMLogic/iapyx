@@ -360,7 +360,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - Upward name referencing: the first name of a hierarchical name is searched where it is written, in the scopes that enclose the instance's declaration, then in each enclosing instance.
 - The search goes on through the enclosing scopes until every name of the path is matched: a scope that has the first name and not the rest of the path does not end it, nor does a net or a variable of the name, nor an index of an instance array that selects no element of the nearest one;
-- a path that reaches a structure, a union, a class or a covergroup after its first name takes no further upward step, and a path that no enclosing scope completes is reported where the nearest scope fails;
+- a path that reaches a structure, a union, a class or a covergroup after its first name takes no further upward step, wherever the path fails after it, in the object or in a scope the object leads to, and a path that no enclosing scope completes is reported where the nearest scope fails;
 - a first name found in the scopes of the module itself decides the path.
 - A name written in a class body, or in a method of one, is searched the same way: a class is a scope (§23.9) and not a design element (§3.2), so step a) of §23.8 leaves the classes that enclose the name at the design element that declares the outermost one, and the search goes on from each instance of that element.
 - A class of a package or of the compilation unit, which no instance encloses, starts from `$root`.
@@ -391,6 +391,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_upward_name_goes_on_past_the_module_it_is_written_in_to_an_instance_of_its_name`
 - `tests/name_resolution.rs::a_net_of_the_first_name_that_does_not_complete_the_path_does_not_end_the_upward_search`
 - `tests/name_resolution.rs::a_path_that_reaches_a_structure_after_its_first_name_goes_no_further_up`
+- `tests/name_resolution.rs::a_path_that_reached_a_class_object_goes_no_further_up_whatever_scope_it_fails_in`
 - `tests/name_resolution.rs::a_path_no_enclosing_scope_completes_is_reported_where_the_nearest_scope_fails`
 - `tests/name_resolution.rs::a_first_name_of_the_module_itself_decides_the_path`
 - `tests/name_resolution.rs::a_hierarchical_name_in_a_class_body_is_searched_from_the_instances_of_the_element_that_declares_the_class`
@@ -2349,6 +2350,23 @@ has the name. Icarus Verilog 13.0 and Verilator 5.054 ran as above, and
 A path that no enclosing scope completes is reported where the nearest
 scope fails, as before: `s.x` past an instance without `x` and a `top`
 without `s` reports `x` in `s`.
+
+A path that reaches a class object after its first name takes no further
+upward step wherever the path fails after it (§23.8 b)). In each probe
+below `mid` instantiates `near s()`, whose `h` is a class handle whose
+virtual interface `a` has a `member` without `P`; `top` instantiates `far
+s()`, whose `h`, `a` and `member` are instances that reach the `P` of
+`leaf`; and `user` reads `s.h.a.<member>.P`. Icarus Verilog 13.0 reads no
+virtual interface property of a class, so each program is a syntax error to
+it and it gives no verdict. Verilator 5.054 ran as above, and
+`iapyx/tests/name_resolution_differential.rs` runs the programs.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `member` is the modport `mp` of the interface | Reject. The path reached a class object after its first name: no further upwards step is taken, though the path fails in the modport and not in the object. | No verdict, syntax error | Reject, member `P` not found in interface `bus` |
+| `member` is the function `fn` of the interface | Reject, by the same rule. | No verdict, syntax error | Refused for another reason, a member of the result of a call; no verdict on the rule |
+| `member` is the generate block `gb` of the interface | Reject, by the same rule. | No verdict, syntax error | Internal error; no verdict |
+| `mid` has no `s` | Accept. The nearest `s` is the one of `top`, which reads the whole path. | No verdict, syntax error | Accept |
 
 A reference written `$root.top.l.q` (§23.6) is a syntax error to Icarus
 Verilog 13.0 and is accepted by Verilator 5.054. Icarus Verilog does not read
