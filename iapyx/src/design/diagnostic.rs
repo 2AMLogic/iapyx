@@ -53,6 +53,9 @@ pub enum Code {
     /// A `foreach` header that names more loop variables than its array
     /// has dimensions, or a loop variable with the name of its array.
     Loop,
+    /// A delay control, an event control, a cycle delay, a `wait` or a
+    /// `wait_order` that is a statement of the body of a function.
+    Timing,
     /// A call that does not match the task or the function it names: a
     /// wrong number of arguments, an argument it does not have, an actual
     /// of an argument that shall be an lvalue or a variable, or a task or
@@ -92,6 +95,7 @@ impl Code {
             Code::EventControl => "event_control",
             Code::Jump => "jump",
             Code::Loop => "loop",
+            Code::Timing => "timing",
             Code::Call => "call",
             Code::Definition => "definition",
             Code::Recursion => "recursion",
