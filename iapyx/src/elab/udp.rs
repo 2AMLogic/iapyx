@@ -62,7 +62,7 @@ fn written(token: &SyntaxToken) -> Option<Written> {
     })
 }
 
-/// The level symbols a token inside an edge indicator writes: a digit of
+/// The level symbols a run of them written as one token gives: a digit of
 /// a number is a level, `0` or `1`, and a character of an identifier is
 /// one, `x`, `X`, `b` or `B`, so `(01)`, `(x1)` and `(B1)` give two.
 fn levels(token: &SyntaxToken) -> Option<Vec<UdpLevel>> {
@@ -238,7 +238,23 @@ impl Elaborator<'_> {
             }
             ports
         };
-        let first = ports.first()?;
+        // The parser reads `()`, a list the grammar does not give.
+        let Some(first) = ports.first() else {
+            let loc = self.loc(node);
+            self.udp_error(
+                loc,
+                format!(
+                    "the primitive `{name}` declares no port, and its first port is its output"
+                ),
+            );
+            return None;
+        };
+        if ports.len() == 1 {
+            self.udp_error(
+                first.loc,
+                format!("the primitive `{name}` declares no input port"),
+            );
+        }
         let mut reg = match first.declared {
             Declared::Output { reg } => reg,
             Declared::Input | Declared::Reg => {
@@ -473,6 +489,14 @@ impl Elaborator<'_> {
         while let Some(token) = tokens.get(index) {
             index += 1;
             let loc = self.token_loc(token);
+            // A row written `01` is one number to the lexer and two level
+            // symbols to the table.
+            if token.kind() == INT_NUMBER {
+                if let Some(run) = levels(token) {
+                    symbols.extend(run.into_iter().map(UdpSymbol::Level));
+                    continue;
+                }
+            }
             let symbol = if token.kind() == LPAREN {
                 self.primitive_indicator(&tokens, &mut index, loc)?
             } else {

@@ -103,6 +103,28 @@ fn user_defined_primitives_are_read_as_both_references_read_them() {
             None,
         ),
         (
+            "rows written as runs of digits",
+            program(
+                "primitive p (output o, input a, input b); table 00 : 0 ; 01 : 1 ; 10 : 1 ; 11 : 0 ; endtable endprimitive\n",
+                "p u1 (o, a, b);\n",
+            ),
+            Language::Verilog2005,
+            Verdict::Read,
+            Verdict::Read,
+            None,
+        ),
+        (
+            "sequential rows written as runs of digits",
+            program(
+                "primitive p (output reg q, input c, input d); table (01) 0 : ? : 0 ; 00 : ? : - ; 11 : 0 : 1 ; endtable endprimitive\n",
+                "p u1 (q, c, d);\n",
+            ),
+            Language::Verilog2005,
+            Verdict::Read,
+            Verdict::Read,
+            None,
+        ),
+        (
             "named connections",
             program(
                 "primitive p (output o, input a); table 0 : 1 ; 1 : 0 ; endtable endprimitive\n",
@@ -123,6 +145,39 @@ fn user_defined_primitives_are_read_as_both_references_read_them() {
             Verdict::Refuses("syntax error"),
             Verdict::Refuses("First UDP port must be the output port"),
             Some("the first port of a primitive is its output"),
+        ),
+        (
+            "no port",
+            program(
+                "primitive p (); table 0 : 1 ; endtable endprimitive\n",
+                "",
+            ),
+            Language::Verilog2005,
+            Verdict::Refuses("syntax error"),
+            Verdict::Read,
+            Some("declares no port"),
+        ),
+        (
+            "no input port",
+            program(
+                "primitive p (output o); table : 1 ; endtable endprimitive\n",
+                "p u1 (o);\n",
+            ),
+            Language::Verilog2005,
+            Verdict::Refuses("syntax error"),
+            Verdict::Refuses("syntax error"),
+            Some("declares no input port"),
+        ),
+        (
+            "a run of levels that starts with a letter",
+            program(
+                "primitive p (output o, input a, input b); table x0 : 1 ; endtable endprimitive\n",
+                "p u1 (o, a, b);\n",
+            ),
+            Language::Verilog2005,
+            Verdict::Refuses("syntax error"),
+            Verdict::Read,
+            Some("`x0` is no symbol of the table of a primitive"),
         ),
         (
             "a second output",

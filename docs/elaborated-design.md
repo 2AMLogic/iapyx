@@ -1572,8 +1572,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   1800 clause 29) is held as `Udp`, one per definition the design
   instantiates, which an instance connects by position or by port name:
   `Design::udps` lists them, `Design::udp` gives the one a definition
-  declares and `Design::udp_text` writes it back. The output is the first
-  port and the only one; each port of a list of names is declared once, as
+  declares and `Design::udp_text` writes it back. A primitive has an output
+  and at least one input. The output is the first port and the only one; each port of a list of names is declared once, as
   `output` or as `input`; an output declared `reg` makes a sequential
   primitive, whose rows give the inputs, the current state and the next
   state, where a combinational primitive's give the inputs and the output

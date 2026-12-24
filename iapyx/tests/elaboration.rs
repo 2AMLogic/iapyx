@@ -3029,6 +3029,43 @@ fn at(text: &str, marker: &str) -> String {
     format!("{line}:{column}")
 }
 
+#[test]
+fn a_run_of_digits_in_a_row_of_a_primitive_is_a_level_for_each_input() {
+    let found = plain(concat!(
+        "module top; endmodule\n",
+        "primitive p (y, a, b); output y; input a, b;\n",
+        "  table 00 : 0 ; 0 1 : 1 ; 10 : 1 ; 11 : 0 ; endtable\n",
+        "endprimitive\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let entries = &found.design.udps()[0].entries;
+    assert_eq!(entries.len(), 4);
+    assert!(entries.iter().all(|entry| entry.inputs.len() == 2));
+}
+
+#[test]
+fn a_primitive_without_an_output_and_an_input_is_reported() {
+    for (source, message) in [
+        (
+            "primitive p (); table 0 : 1 ; endtable endprimitive\n",
+            "declares no port",
+        ),
+        (
+            "primitive p (output o); table : 1 ; endtable endprimitive\n",
+            "declares no input port",
+        ),
+    ] {
+        let found = plain(source);
+        assert!(
+            found.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == Code::Udp && diagnostic.message.contains(message)
+            }),
+            "{}",
+            found.render()
+        );
+    }
+}
+
 /// A user-defined primitive is held in the design with its ports, the
 /// first value of its output and the rows of its table (IEEE 1364-2005
 /// clause 8; IEEE 1800 clause 29), where its body was reported as not
