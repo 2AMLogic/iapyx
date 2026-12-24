@@ -1,9 +1,11 @@
 //! A call through a hierarchy names the task or the function of the
 //! instance its path leads to, and a `disable` through a hierarchy ends the
 //! named block or the task of it (IEEE 1364-2005 §10.2.2, §12.5; IEEE
-//! 1800-2017 §9.6.2, §13.5, §23.6; A.6.5, A.9.3). The tests pin what the
-//! pinned references run and refuse beside what elaboration holds, and the
-//! disagreements they record are rows of
+//! 1800-2017 §9.6.2, §13.5, §23.6; A.6.5, A.9.3). A `disable` by the name
+//! of a task or of a named block that does not enclose the statement is
+//! bound the same way (IEEE 1800-2017 §9.6, §9.6.2, §23.7.1). The tests pin
+//! what the pinned references run and refuse beside what elaboration holds,
+//! and the disagreements they record are rows of
 //! `docs/elaboration-coverage/disagreements/178-*.md`.
 
 use super::*;
@@ -889,6 +891,519 @@ fn a_disable_of_a_task_in_a_function_is_read_by_icarus_and_refused_by_verilator(
                              otherwise than recorded: {printed}"
                         ));
                     }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Whether a statement is among the statements a root holds, itself
+/// included.
+fn within(
+    design: &iapyx::design::Design,
+    root: iapyx::design::StmtId,
+    wanted: iapyx::design::StmtId,
+) -> bool {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if id == wanted {
+            return true;
+        }
+        stack.extend(design.stmt(id).children());
+    }
+    false
+}
+
+/// Each `disable` the design holds with its name and, where it has a
+/// target, the block it ends: the scope of the process that holds the block
+/// and the block as the design writes it, or the path of the task whose
+/// body holds it. Sorted, since the order of lowering is no part of what a
+/// test records.
+fn blocks_disabled(found: &Elaborated) -> Vec<(String, Option<String>)> {
+    let design = &found.design;
+    let mut held: Vec<(String, Option<String>)> = (0..design.stmts().len() as u32)
+        .map(iapyx::design::StmtId::from)
+        .filter_map(|id| match &design.stmt(id).kind {
+            StmtKind::Disable { name, target } => Some((name.clone(), *target)),
+            _ => None,
+        })
+        .map(|(name, target)| {
+            let target = target.map(|target| {
+                let body = design.subroutines().iter().find(|subroutine| {
+                    subroutine
+                        .body
+                        .is_some_and(|body| within(design, body, target))
+                });
+                let holder = match body {
+                    Some(task) => design.scope_path(task.own),
+                    None => (0..design.processes().len() as u32)
+                        .map(iapyx::design::ProcessId::from)
+                        .find(|process| match design.process(*process).kind {
+                            ProcessKind::Procedural { body, .. } => within(design, body, target),
+                            _ => false,
+                        })
+                        .map(|process| design.scope_path(design.process(process).scope))
+                        .unwrap_or_else(|| {
+                            panic!("`disable {name};` names a statement in no process")
+                        }),
+                };
+                format!("{holder} {}", design.stmt_text(target))
+            });
+            (name, target)
+        })
+        .collect();
+    held.sort();
+    held
+}
+
+/// A named block disabled by its name where the block does not enclose the
+/// statement (IEEE 1800-2017 §9.6, §9.6.2): `monostable` is ended by its
+/// name from another process of the module, as in example 7 of §9.6.2, and
+/// from an instance around, which the name finds upward (§23.7.1);
+/// `event_expr` is a sibling branch of a `fork` block, as in example 6;
+/// `later` follows the statement in the block around both, and the
+/// statement ends nothing; the `pulse` of each iteration of a loop generate
+/// construct is ended by the statement the same iteration holds; and the
+/// `pulse` of the body of the task `run` is ended by a sibling branch of
+/// its `fork` block. The `control` branch is not disabled.
+const BLOCKS_BY_NAME: &str = concat!(
+    "module leaf;\n",
+    "  integer n = 0;\n",
+    "  initial begin : trigger\n",
+    "    #1 disable monostable;\n",
+    "    #5 n = 2;\n",
+    "  end\n",
+    "endmodule\n",
+    "module top;\n",
+    "  integer q = 0, r = 0, s = 0, t = 0, c = 0, m = 0, n = 0;\n",
+    "  genvar i;\n",
+    "  leaf u();\n",
+    "  always begin : monostable\n",
+    "    #250 q = 0;\n",
+    "  end\n",
+    "  initial begin\n",
+    "    #2 disable monostable;\n",
+    "    #3 q = 3;\n",
+    "  end\n",
+    "  initial fork\n",
+    "    begin : event_expr\n",
+    "      #10 r = 1;\n",
+    "    end\n",
+    "    begin : control\n",
+    "      #10 t = 1;\n",
+    "    end\n",
+    "    #5 disable event_expr;\n",
+    "  join\n",
+    "  initial begin : outer\n",
+    "    begin\n",
+    "      disable later;\n",
+    "      s = 1;\n",
+    "    end\n",
+    "    begin : later\n",
+    "      #1 s = 2;\n",
+    "    end\n",
+    "  end\n",
+    "  task run;\n",
+    "    begin : body\n",
+    "      fork\n",
+    "        begin : waiter\n",
+    "          #5 disable pulse;\n",
+    "          n = 1;\n",
+    "        end\n",
+    "        begin : pulse\n",
+    "          forever #2 c = c + 1;\n",
+    "        end\n",
+    "      join\n",
+    "      $display(\"task end c=%0d n=%0d\", c, n);\n",
+    "    end\n",
+    "  endtask\n",
+    "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+    "    initial begin : trigger\n",
+    "      #1 disable pulse;\n",
+    "    end\n",
+    "    initial begin : pulse\n",
+    "      forever #3 m = m + 1;\n",
+    "    end\n",
+    "  end\n",
+    "  initial begin\n",
+    "    run;\n",
+    "    #20 $display(\"q=%0d r=%0d s=%0d t=%0d m=%0d u.n=%0d\", q, r, s, t, m, u.n);\n",
+    "    $finish(0);\n",
+    "  end\n",
+    "endmodule\n",
+);
+
+/// A `disable` by the name of a named block that does not enclose the
+/// statement ends that block, wherever the design declares it (IEEE
+/// 1364-2005 clause 11; IEEE 1800-2017 §9.6, §9.6.2, §23.6, §23.7.1):
+/// Icarus Verilog 13.0 and Verilator 5.054 run the program alike in
+/// Verilog-2005 and in SystemVerilog, each block the statements name
+/// stopping where it is disabled and the branch none names running on, and
+/// elaboration holds each `disable` with its block, in the instance that
+/// holds it, as its target.
+#[test]
+fn disables_of_a_block_by_name_run_as_the_references_run_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "disable-of-a-block-by-name");
+    let source = work.path().join("top.v");
+    fs::write(&source, BLOCKS_BY_NAME).expect("the source");
+    let monostable = "top begin : monostable #250 q = 0; end".to_owned();
+    let pulse =
+        |iteration: usize| format!("top.g[{iteration}] begin : pulse forever #3 m = m + 1; end");
+    let mut expected = vec![
+        ("monostable".to_owned(), Some(monostable.clone())),
+        ("monostable".to_owned(), Some(monostable)),
+        (
+            "event_expr".to_owned(),
+            Some("top begin : event_expr #10 r = 1; end".to_owned()),
+        ),
+        (
+            "later".to_owned(),
+            Some("top begin : later #1 s = 2; end".to_owned()),
+        ),
+        ("pulse".to_owned(), Some(pulse(0))),
+        ("pulse".to_owned(), Some(pulse(1))),
+        (
+            "pulse".to_owned(),
+            Some("top.run begin : pulse forever #2 c = c + 1; end".to_owned()),
+        ),
+    ];
+    expected.sort();
+    for (index, language) in [Language::Verilog2005, Language::SystemVerilog]
+        .into_iter()
+        .enumerate()
+    {
+        let parsed = language.parse(BLOCKS_BY_NAME);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+        let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language:?}: {}",
+            found.render()
+        );
+        assert!(
+            found.design.is_complete(),
+            "{language:?}: {}",
+            found.render()
+        );
+        assert_eq!(blocks_disabled(&found), expected, "{language:?}");
+        for (simulator, _, version) in &references {
+            let (icarus, verilator) = match language {
+                Language::Verilog2005 => ("-g2005", "1364-2005"),
+                Language::SystemVerilog => ("-g2012", "1800-2017"),
+            };
+            let ran = if *simulator == "iverilog" {
+                run_iverilog_as(icarus, &source, work.path(), index)
+            } else {
+                run_verilator_as(Some(verilator), &source, work.path(), index)
+            };
+            let ran = ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(
+                lines(&ran),
+                ["q=3 r=0 s=2 t=1 m=0 u.n=2", "task end c=2 n=1"],
+                "{simulator} {version}"
+            );
+        }
+    }
+}
+
+/// A `disable` by the name of what is no block or task is refused, as both
+/// references refuse it (IEEE 1800-2017 §9.6.2, A.6.5): a name nothing
+/// declares is an error at the name, a variable and a genvar at the
+/// statement, and each statement is held without a target.
+#[test]
+fn a_disable_by_name_of_what_is_no_block_or_task_is_refused_as_the_references_refuse_it() {
+    const HEAD: &str = concat!(
+        "module leaf; endmodule\n",
+        "module top; integer x; genvar i;\n",
+        "  leaf u();\n",
+        "  if (1) begin : g integer y; end\n",
+        "  initial begin : a\n",
+        "    ",
+    );
+    let rows: [(&str, &str, &str, &str); 3] = [
+        (
+            "disable nope;",
+            "nothing declares `nope`",
+            "Cannot find scope nope in top.a",
+            "Can't find definition of block/task: 'nope'",
+        ),
+        (
+            "disable x;",
+            "`x` does not name a block or a task for `disable`",
+            "Cannot find scope x in top.a",
+            "Found definition of 'x' as a VAR but expected a block/task",
+        ),
+        (
+            "disable i;",
+            "`i` names a genvar and cannot be disabled",
+            "Cannot find scope i in top.a",
+            "Found definition of 'i' as a VAR but expected a block/task",
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "disable-by-name-refused");
+    let mut failures = Vec::new();
+    for (index, language) in [Language::Verilog2005, Language::SystemVerilog]
+        .into_iter()
+        .enumerate()
+    {
+        for (item, report, icarus, verilator) in rows {
+            let program = format!("{HEAD}{item}\n  end\nendmodule\n");
+            let parsed = language.parse(&program);
+            assert!(parsed.is_ok(), "{item}: {}", parsed.render("top.v"));
+            let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+            let rendered = found.render();
+            if !rendered.contains(report) || found.unsupported().next().is_some() {
+                failures.push(format!(
+                    "iapyx, read as {language:?}, reads `{item}`: {rendered}"
+                ));
+            }
+            let held = blocks_disabled(&found);
+            let name = item
+                .trim_start_matches("disable ")
+                .trim_end_matches(';')
+                .to_owned();
+            if held != [(name, None)] {
+                failures.push(format!(
+                    "iapyx, read as {language:?}, holds `{item}` as {held:?}"
+                ));
+            }
+            let path = work.path().join(format!("case{index}.v"));
+            fs::write(&path, &program).expect("the source");
+            for (simulator, _, version) in &references {
+                let wanted = if *simulator == "iverilog" {
+                    icarus
+                } else {
+                    verilator
+                };
+                let flags = reference_flags(simulator, language);
+                let (accepted, printed) = reference_stderr(
+                    simulator,
+                    &flags,
+                    &path,
+                    &work.path().join(format!("case{index}.vvp")),
+                );
+                if accepted || !printed.contains(wanted) {
+                    failures.push(format!(
+                        "{simulator} {version}, read as {language:?}, reads `{item}` otherwise \
+                         than recorded: {printed}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A `disable` by the name of an instance, of the module around the
+/// statement and of a generate block: each is refused, as IEEE 1800-2017
+/// §9.6.2 gives a task or a named block as what a `disable` ends and
+/// `disable top.u;` is refused already. Icarus Verilog 13.0 refuses the
+/// instance and the module, `Cannot disable modules.`, and reads the
+/// generate block, in either generation; Verilator 5.054 reads the instance
+/// and the module, which end nothing, and refuses the generate block. The
+/// disagreement is a row of
+/// `docs/elaboration-coverage/disagreements/178-disable-by-name-of-an-instance-or-a-generate-block.md`.
+#[test]
+fn a_disable_by_name_of_an_instance_or_a_generate_block_is_read_apart_by_the_references() {
+    const HEAD: &str = concat!(
+        "module leaf; endmodule\n",
+        "module top; integer x; genvar i;\n",
+        "  leaf u();\n",
+        "  if (1) begin : g integer y; end\n",
+        "  initial begin : a\n",
+        "    ",
+    );
+    /// What a reference makes of a statement: whether it reads it, and
+    /// the text of its refusal where it does not.
+    type Read = (bool, Option<&'static str>);
+    let rows: [(&str, &str, Read, Read); 3] = [
+        (
+            "disable u;",
+            "`u` names an instance and cannot be disabled",
+            (false, Some("Cannot disable modules.")),
+            (true, None),
+        ),
+        (
+            "disable top;",
+            "`top` names an instance and cannot be disabled",
+            (false, Some("Cannot disable modules.")),
+            (true, None),
+        ),
+        (
+            "disable g;",
+            "`g` names a generate block and cannot be disabled",
+            (true, None),
+            (false, Some("Generate block referenced by disable")),
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "disable-by-name-apart");
+    let mut failures = Vec::new();
+    for (index, language) in [Language::Verilog2005, Language::SystemVerilog]
+        .into_iter()
+        .enumerate()
+    {
+        let (icarus, verilator) = match language {
+            Language::Verilog2005 => ("-g2005", "1364-2005"),
+            Language::SystemVerilog => ("-g2012", "1800-2017"),
+        };
+        for (item, report, icarus_read, verilator_read) in rows {
+            let (icarus_reads, icarus_text) = icarus_read;
+            let (verilator_reads, verilator_text) = verilator_read;
+            let program = format!("{HEAD}{item}\n    $display(\"after\");\n  end\nendmodule\n");
+            let parsed = language.parse(&program);
+            assert!(parsed.is_ok(), "{item}: {}", parsed.render("top.v"));
+            let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+            let rendered = found.render();
+            if !rendered.contains(report) || found.unsupported().next().is_some() {
+                failures.push(format!(
+                    "iapyx, read as {language:?}, reads `{item}`: {rendered}"
+                ));
+            }
+            let path = work.path().join(format!("case{index}.v"));
+            fs::write(&path, &program).expect("the source");
+            for (simulator, _, version) in &references {
+                let reads = if *simulator == "iverilog" {
+                    icarus_reads
+                } else {
+                    verilator_reads
+                };
+                let text = if *simulator == "iverilog" {
+                    icarus_text
+                } else {
+                    verilator_text
+                };
+                if reads {
+                    let ran = if *simulator == "iverilog" {
+                        run_iverilog_as(icarus, &path, work.path(), index)
+                    } else {
+                        run_verilator_as(Some(verilator), &path, work.path(), index)
+                    };
+                    match ran {
+                        Ok(ran) if lines(&ran) == ["after"] => {}
+                        Ok(ran) => failures.push(format!(
+                            "{simulator} {version}, read as {language:?}, runs `{item}` \
+                             otherwise than recorded: {ran}"
+                        )),
+                        Err(error) => failures.push(format!(
+                            "{simulator} {version}, read as {language:?}, refuses `{item}`: \
+                             {error}"
+                        )),
+                    }
+                } else {
+                    let flags = reference_flags(simulator, language);
+                    let (accepted, printed) = reference_stderr(
+                        simulator,
+                        &flags,
+                        &path,
+                        &work.path().join(format!("case{index}.vvp")),
+                    );
+                    if accepted || !printed.contains(text.expect("a refusal has its text")) {
+                        failures.push(format!(
+                            "{simulator} {version}, read as {language:?}, reads `{item}` \
+                             otherwise than recorded: {printed}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A `disable` of a named block in the body of a function, by its name:
+/// IEEE 1800-2017 §9.6.2 lets a `disable` in a function disable named
+/// blocks and forbid it only for functions and, as undefined, for the block
+/// or the task that called the function. Elaboration reads it and holds
+/// the block as the target, as Icarus Verilog 13.0 reads and runs it in
+/// either generation, ending the block and returning 0 from the function
+/// where its body assigns 2; Verilator 5.054 refuses it, `Functions cannot
+/// invoke tasks (IEEE 1800-2023 13.4)`. The disagreement is a row of
+/// `docs/elaboration-coverage/disagreements/178-disable-of-a-block-in-a-function.md`.
+#[test]
+fn a_disable_of_a_block_in_a_function_is_read_by_icarus_and_refused_by_verilator() {
+    const IN_A_FUNCTION: &str = concat!(
+        "module top;\n",
+        "  integer c = 0;\n",
+        "  initial begin : b\n",
+        "    forever begin #3; c = c + 1; end\n",
+        "  end\n",
+        "  function f;\n",
+        "    input a;\n",
+        "    begin\n",
+        "      disable b;\n",
+        "      f = a + 1;\n",
+        "    end\n",
+        "  endfunction\n",
+        "  initial begin\n",
+        "    #11 c = c + f(1);\n",
+        "    #10 $display(\"c=%0d\", c);\n",
+        "    $finish(0);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "disable-of-a-block-in-a-function");
+    let mut failures = Vec::new();
+    for (index, language) in [Language::Verilog2005, Language::SystemVerilog]
+        .into_iter()
+        .enumerate()
+    {
+        let (icarus, _) = match language {
+            Language::Verilog2005 => ("-g2005", "1364-2005"),
+            Language::SystemVerilog => ("-g2012", "1800-2017"),
+        };
+        let parsed = language.parse(IN_A_FUNCTION);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+        let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+        let rendered = found.render();
+        if !rendered.is_empty() {
+            failures.push(format!(
+                "iapyx, read as {language:?}, reports the statement: {rendered}"
+            ));
+        }
+        let held = blocks_disabled(&found);
+        if held
+            != [(
+                "b".to_owned(),
+                Some("top begin : b forever begin #3; c = c + 1; end end".to_owned()),
+            )]
+        {
+            failures.push(format!(
+                "iapyx, read as {language:?}, holds the statement as {held:?}"
+            ));
+        }
+        let path = work.path().join(format!("form{index}.v"));
+        fs::write(&path, IN_A_FUNCTION).expect("the source");
+        for (simulator, _, version) in &references {
+            if *simulator == "iverilog" {
+                let ran =
+                    run_iverilog_as(icarus, &path, work.path(), index).unwrap_or_else(|error| {
+                        failures.push(format!("{simulator} {version}: {error}"));
+                        String::new()
+                    });
+                if lines(&ran) != ["c=3"] {
+                    failures.push(format!(
+                        "{simulator} {version}, read as {language:?}, runs the program \
+                         otherwise than recorded: {ran}"
+                    ));
+                }
+            } else {
+                let flags = reference_flags(simulator, language);
+                let (accepted, printed) = reference_stderr(
+                    simulator,
+                    &flags,
+                    &path,
+                    &work.path().join(format!("form{index}.vvp")),
+                );
+                if accepted || !printed.contains("Functions cannot invoke tasks") {
+                    failures.push(format!(
+                        "{simulator} {version}, read as {language:?}, reads the program \
+                         otherwise than recorded: {printed}"
+                    ));
                 }
             }
         }

@@ -40488,6 +40488,241 @@ fn a_disable_of_a_task_by_name_takes_its_body_as_its_target() {
     }
 }
 
+/// Each `disable` the design holds, in the order it was lowered, with its
+/// name and, where it has a target, the block it ends: the scope of the
+/// process that holds the block and the block as the design writes it, or
+/// the path of the task or the function whose body holds it.
+fn disables_of_blocks(found: &Elaborated) -> Vec<(String, Option<String>)> {
+    let design = &found.design;
+    disable_ids(found)
+        .into_iter()
+        .map(|id| match &stmt(found, id).kind {
+            StmtKind::Disable { name, target } => (name.clone(), *target),
+            _ => unreachable!("a `disable`"),
+        })
+        .map(|(name, target)| {
+            let target = target.map(|target| {
+                let body = design
+                    .subroutines()
+                    .iter()
+                    .find(|subroutine| holds_in_body(found, subroutine, target));
+                let holder = match body {
+                    Some(subroutine) => design.scope_path(subroutine.own),
+                    None => (0..design.processes().len() as u32)
+                        .map(iapyx::design::ProcessId::from)
+                        .find(|process| holds(found, *process, target))
+                        .map(|process| design.scope_path(design.process(process).scope))
+                        .unwrap_or_else(|| {
+                            panic!("`disable {name};` names a statement in no process")
+                        }),
+                };
+                format!("{holder} {}", design.stmt_text(target))
+            });
+            (name, target)
+        })
+        .collect()
+}
+
+/// A `disable` by the name of a named block that does not enclose the
+/// statement ends that block (IEEE 1800-2017 §9.6, §9.6.2): the `disable`
+/// stops a named block with no regard to parent-child relationship, and
+/// its examples disable a sibling branch of a `fork` block and a block of
+/// another process of the module; A.9.3 gives a simple name as a
+/// `hierarchical_identifier`, so the search of §23.6 finds the block
+/// wherever the design declares it. The statement waits for the resolution
+/// after every body is lowered, as a `disable` of a task by its name does,
+/// and takes that block as its target, where each was reported as not
+/// elaborated yet. A name nothing declares is an error at the name, as
+/// both references refuse it, and what else a name leads to, an instance,
+/// a generate block, a genvar and a variable, cannot be disabled.
+#[test]
+fn a_disable_by_name_ends_a_named_block_that_does_not_enclose_it() {
+    const MONOSTABLE: &str = "top begin : monostable #250 q = 0; end";
+    /// A program, what it shows, and the blocks its `disable` statements
+    /// end, each by name and as the design writes it.
+    type Row<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+    let rows: [Row<'_>; 5] = [
+        (
+            "a block of another process of the module, written after the statement",
+            concat!(
+                "module top; integer q = 0;\n",
+                "  initial begin : trigger disable monostable; q = 1; end\n",
+                "  initial begin : monostable #250 q = 0; end\n",
+                "endmodule\n",
+            ),
+            &[("monostable", MONOSTABLE)],
+        ),
+        (
+            "a sibling branch of a `fork` block",
+            concat!(
+                "module top; integer q = 0;\n",
+                "  initial fork\n",
+                "    begin : event_expr #5 q = 1; end\n",
+                "    #3 disable event_expr;\n",
+                "  join\n",
+                "endmodule\n",
+            ),
+            &[("event_expr", "top begin : event_expr #5 q = 1; end")],
+        ),
+        (
+            "a block that follows the statement in the block around both, which it does not keep from running",
+            concat!(
+                "module top; integer q = 0;\n",
+                "  initial begin : outer\n",
+                "    begin disable later; q = 1; end\n",
+                "    begin : later q = 2; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            &[("later", "top begin : later q = 2; end")],
+        ),
+        (
+            "a block the generate block the statement is in declares, in each iteration",
+            concat!(
+                "module top; integer q = 0; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    initial begin : trigger disable pulse; end\n",
+                "    initial begin : pulse #5 q = 1; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            &[
+                ("pulse", "top.g[0] begin : pulse #5 q = 1; end"),
+                ("pulse", "top.g[1] begin : pulse #5 q = 1; end"),
+            ],
+        ),
+        (
+            "a sibling branch of a `fork` block in the body of a task",
+            concat!(
+                "module top; integer q = 0, n = 0;\n",
+                "  task run;\n",
+                "    begin : body\n",
+                "      fork\n",
+                "        begin : waiter #5 disable pulse; n = 1; end\n",
+                "        begin : pulse forever #2 q = q + 1; end\n",
+                "      join\n",
+                "    end\n",
+                "  endtask\n",
+                "  initial run;\n",
+                "endmodule\n",
+            ),
+            &[("pulse", "top.run begin : pulse forever #2 q = q + 1; end")],
+        ),
+    ];
+    for (what, source, expected) in rows {
+        let expected: Vec<(String, Option<String>)> = expected
+            .iter()
+            .map(|(name, target)| ((*name).to_owned(), Some((*target).to_owned())))
+            .collect();
+        for found in [plain(source), systemverilog(source)] {
+            assert!(found.diagnostics.is_empty(), "{what}: {}", found.render());
+            assert!(found.design.is_complete(), "{what}: {}", found.render());
+            assert_eq!(
+                disables_of_blocks(&found),
+                expected,
+                "{what}: {}",
+                found.render()
+            );
+            for id in disable_ids(&found) {
+                let StmtKind::Disable { name, .. } = &stmt(&found, id).kind else {
+                    unreachable!("a `disable`")
+                };
+                assert_eq!(
+                    found.design.stmt_text(id),
+                    format!("disable {name};"),
+                    "{what}"
+                );
+            }
+        }
+    }
+    // A block of an instance around the statement, which the name finds
+    // upward (IEEE 1800 §23.7.1).
+    let source = concat!(
+        "module leaf; integer n = 0;\n",
+        "  initial begin : trigger #1 disable monostable; n = 1; end\n",
+        "endmodule\n",
+        "module top; integer q = 0;\n",
+        "  leaf u();\n",
+        "  initial begin : monostable #250 q = 0; end\n",
+        "endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        assert_eq!(
+            disables_of_blocks(&found),
+            [("monostable".to_owned(), Some(MONOSTABLE.to_owned()))],
+            "{}",
+            found.render()
+        );
+    }
+    // What else a name leads to cannot be disabled, and a name nothing
+    // declares is an error at the name; each statement is held without a
+    // target.
+    const HEAD: &str = concat!(
+        "module leaf; endmodule\n",
+        "module top; integer x; genvar i;\n",
+        "  leaf u();\n",
+        "  if (1) begin : g integer y; end\n",
+        "  initial begin : a\n",
+        "    ",
+    );
+    for (statement, message, named) in [
+        ("disable nope;", "nothing declares `nope`", Some("nope")),
+        (
+            "disable u;",
+            "`u` names an instance and cannot be disabled",
+            None,
+        ),
+        (
+            "disable g;",
+            "`g` names a generate block and cannot be disabled",
+            None,
+        ),
+        (
+            "disable i;",
+            "`i` names a genvar and cannot be disabled",
+            None,
+        ),
+        (
+            "disable x;",
+            "`x` does not name a block or a task for `disable`",
+            None,
+        ),
+    ] {
+        let source = format!("{HEAD}{statement}\n  end\nendmodule\n");
+        for found in [plain(&source), systemverilog(&source)] {
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(errors.len(), 1, "{statement}: {errors:?}");
+            assert!(errors[0].ends_with(message), "{statement}: {errors:?}");
+            assert!(
+                found.design.is_complete(),
+                "{statement}: {}",
+                found.render()
+            );
+            let name = statement
+                .trim_start_matches("disable ")
+                .trim_end_matches(';');
+            assert_eq!(
+                disables_of_blocks(&found),
+                [(name.to_owned(), None)],
+                "{statement}: {}",
+                found.render()
+            );
+            if let Some(named) = named {
+                assert_eq!(
+                    found
+                        .design
+                        .sources()
+                        .text(found.diagnostics[0].loc.expect("a location")),
+                    Some(named),
+                    "{statement}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_return_under_a_loop_inside_a_fork_join_block_is_an_error() {
     let found = systemverilog(concat!(

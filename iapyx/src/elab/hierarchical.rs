@@ -140,6 +140,11 @@ struct Reference {
     /// Whether the diagnostics of the declaration the name stands in are
     /// held back until a call reaches the subroutine.
     held: bool,
+    /// The error for the first name of a `disable` that is the whole name
+    /// of the statement and that nothing declares: a simple name is
+    /// declared or it is not, as any name of a statement is, and the
+    /// search of a path (IEEE 1800 §23.8) is not what misses it.
+    undeclared: Option<String>,
     kind: Referred,
 }
 
@@ -461,10 +466,12 @@ impl Elaborator<'_> {
     }
 
     /// A `disable` whose target is a name of several parts, `disable u.b;`,
-    /// or the name of a task or a function, `disable tk;` (IEEE 1364-2005
-    /// clause 11, §12.5; IEEE 1800-2017 §9.6.2): the path is held for the
-    /// resolution, and names the block or the task the statement `stmt`
-    /// disables. The statement is held as unread until then.
+    /// or the name of a task or a function, `disable tk;`, or of a named
+    /// block that does not enclose the statement, `disable b;` (IEEE
+    /// 1364-2005 clause 11, §12.5; IEEE 1800-2017 §9.6, §9.6.2, §23.6,
+    /// §23.7.1): the path is held for the resolution, and names the block
+    /// or the task the statement `stmt` disables. The statement is held
+    /// with no target until then.
     pub(super) fn disable_through_hierarchy(
         &mut self,
         ctx: Ctx,
@@ -531,6 +538,12 @@ impl Elaborator<'_> {
                 _ => {}
             }
         }
+        let undeclared = match (&stands, parts.as_slice(), root) {
+            (StandsFor::Disable(_), [(name, _, _)], false) => {
+                Some(format!("nothing declares `{name}`"))
+            }
+            _ => None,
+        };
         if let ([(first, _, _), (member, at, _), ..], false) = (parts.as_slice(), root) {
             if let (Some(LexicalDeclaration::Object(object)), _) =
                 self.visible_declaration(ctx, first, loc)
@@ -648,6 +661,7 @@ impl Elaborator<'_> {
             argument: false,
             index,
             held,
+            undeclared,
             kind,
         });
         if named {
@@ -950,14 +964,17 @@ impl Elaborator<'_> {
         self.bind_held_call(id, &name, held, expr);
     }
 
-    /// A `disable` through a hierarchy or of a task by its name, once every
-    /// body is lowered: its path names the block or the task the statement
-    /// ends (IEEE 1364-2005 clause 11, §12.5; IEEE 1800-2017 §9.6.2,
-    /// §23.6), and the statement takes that block, or the body of that
-    /// task, as its target: every activation of it, in the instance the
-    /// path leads to, and none elsewhere. A function cannot be disabled. A
-    /// task no call reaches has no body in the design and no activation to
-    /// end: the statement is held with its name and ends nothing, as both
+    /// A `disable` through a hierarchy, of a task by its name, or of a
+    /// named block that does not enclose the statement, once every body is
+    /// lowered: its path names the block or the task the statement ends
+    /// (IEEE 1364-2005 clause 11, §12.5; IEEE 1800-2017 §9.6, §9.6.2, §23.6,
+    /// §23.7.1), by the search a hierarchical name goes through, and the
+    /// statement takes that block, or the body of that task, as its target:
+    /// every activation of it, in the instance the path leads to, and none
+    /// elsewhere. A name of one part nothing declares is reported as any
+    /// name of a statement is. A function cannot be disabled. A task no
+    /// call reaches has no body in the design and no activation to end:
+    /// the statement is held with its name and ends nothing, as both
     /// references read it.
     fn resolve_disable(&mut self, tree: &Tree, reference: &Reference, stmt: StmtId) {
         let loc = self.design().stmt(stmt).loc;
@@ -1239,6 +1256,8 @@ impl Elaborator<'_> {
             format!("the design has no top-level module `{name}`")
         } else if self.is_open(reference.scope, first) {
             return Err(Miss::Unread);
+        } else if let Some(undeclared) = &reference.undeclared {
+            undeclared.clone()
         } else {
             format!("no scope `{name}` is found from here (IEEE 1800 §23.6, §23.8)")
         };
