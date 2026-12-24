@@ -243,11 +243,15 @@
 //! a loop over a scalar, a `real` or an event that names no loop variable,
 //! an error here at the name. Both read a loop
 //! variable that is written and one with the name of the array, where each
-//! is an error here, as the standard gives. A select of an array and an
-//! array through a hierarchy as the array, which Verilator reads and
-//! Icarus Verilog refuses, and a loop over the characters of a string are
-//! reported here as not elaborated yet. Read as 1364-2005, Icarus Verilog
-//! refuses the statement and Verilator reads it.
+//! is an error here, as the standard gives. A select of an array as the
+//! array, which Verilator reads and Icarus Verilog refuses, is reported
+//! here as not elaborated yet; a loop over an array named through a
+//! hierarchy and one over the characters of a string are held. Read as
+//! 1364-2005, Icarus Verilog refuses the statement and Verilator reads it.
+//! Another holds the array named through a hierarchy: Verilator 5.054 runs
+//! the loop with the dimensions of the instance the path leads to, Icarus
+//! Verilog 13.0 refuses it, and the rules of its header are checked as for
+//! an array declared around the loop.
 //! Another holds the assignment compatibility of a statement and of
 //! a variable initializer (IEEE 1800 §6.22, §7.6): both references refuse
 //! a select of a `real`, a slice of two elements into an array of three, a
@@ -355,7 +359,7 @@ use std::process::Command;
 
 use iapyx::design::{
     Callee, Code, Const, Construct, Design, Dim, Direction, Element, ExprKind, Found, InstanceId,
-    ObjKind, ObjectId, ProcessKind, Section, Severity, StmtKind,
+    LoopDimension, ObjKind, ObjectId, ProcessKind, Section, Severity, StmtKind,
 };
 use iapyx::elab::{elaborate, probe, Elaborated, SourceFile};
 use iapyx_syntax::Language;
@@ -16506,7 +16510,7 @@ const FOREACH_LINES: &[&str] = &[
 fn foreach_loops(
     found: &iapyx::elab::Elaborated,
     instance: InstanceId,
-) -> Vec<(String, Vec<Option<Dim>>)> {
+) -> Vec<(String, Vec<Option<LoopDimension>>)> {
     let design = &found.design;
     let mut loops = Vec::new();
     for process in design.processes_of(instance) {
@@ -16536,8 +16540,17 @@ fn foreach_loops(
 /// statement runs: each dimension from its left bound to its right bound,
 /// the first loop variable the outermost loop, an empty slot left out
 /// (IEEE 1800 §12.7.3). A header that names no loop variable gives none.
-fn foreach_indices(slots: &[Option<Dim>]) -> Vec<Vec<i64>> {
-    let dims: Vec<Dim> = slots.iter().flatten().copied().collect();
+fn foreach_indices(slots: &[Option<LoopDimension>]) -> Vec<Vec<i64>> {
+    // How many characters a string holds is known as the design runs, and
+    // none of these loops iterates them.
+    let dims: Vec<Dim> = slots
+        .iter()
+        .flatten()
+        .filter_map(|slot| match slot {
+            LoopDimension::Bounds(dim) => Some(*dim),
+            LoopDimension::Characters => None,
+        })
+        .collect();
     if dims.is_empty() {
         return Vec::new();
     }
@@ -16861,13 +16874,13 @@ type ForeachHeader<'a> = (
 /// its loop variable, by an assignment or as the actual of an output
 /// argument, and a loop variable with the name of the array, where
 /// the standard makes a loop variable read-only and the last an error,
-/// and each is an error here. A select of an array and an array through a
-/// hierarchy as the array are read by Verilator and refused by Icarus
-/// Verilog with a syntax error, and both read a loop over a string, whose
-/// characters Verilator iterates where Icarus Verilog runs the statement
-/// once; elaboration reports the three as not elaborated yet. Read as
-/// 1364-2005, `foreach` is an identifier: Icarus
-/// Verilog refuses the statement under `-g2005`, and Verilator reads it.
+/// and each is an error here. A select of an array as the array is read by
+/// Verilator and refused by Icarus Verilog with a syntax error, and
+/// elaboration reports it as not elaborated yet. An array through a
+/// hierarchy and a loop over the characters of a string are held here, and
+/// `a_foreach_through_a_hierarchy.rs` compares the first with Verilator.
+/// Read as 1364-2005, `foreach` is an identifier: Icarus Verilog refuses
+/// the statement under `-g2005`, and Verilator reads it.
 #[test]
 fn a_foreach_header_is_checked_as_the_standard_gives_it() {
     let references = references();
@@ -16891,7 +16904,6 @@ fn a_foreach_header_is_checked_as_the_standard_gives_it() {
         "top.sv:4:26: `j` is the loop variable of dimension 2 and `str` has 1 dimension: {rule}"
     );
     let select = format!("top.sv:4:20: a `foreach` over a select of an array {statements}");
-    let string = format!("top.sv:4:24: a `foreach` over the characters of a string {statements}");
     let headers: [ForeachHeader<'_>; 16] = [
         (
             "a loop variable past the dimensions of an array",
@@ -16996,14 +17008,14 @@ fn a_foreach_header_is_checked_as_the_standard_gives_it() {
         (
             "an array through a hierarchy",
             "module child; int a [3]; endmodule\nmodule top;\n  child u ();\n  int n;\n  initial foreach (u.a[j]) n = n + j;\nendmodule\n",
-            &["top.sv:5:20: a `foreach` over an array named through a hierarchy (IEEE 1800 §9.4.2, clause 12, clause 14, clause 15, clause 16, clause 18) is not elaborated yet"],
+            &[],
             Err("syntax error"),
             Ok(()),
         ),
         (
             "the characters of a string",
             "module top;\n  string str = \"abc\";\n  int n;\n  initial foreach (str[i]) n = n + i;\nendmodule\n",
-            &[string.as_str()],
+            &[],
             Ok(()),
             Ok(()),
         ),

@@ -8,10 +8,10 @@ use std::sync::Arc;
 
 use iapyx::design::{
     BinaryOp, Callee, CaseKind, ClockingDirection, Code, Const, Construct, DefKind, Dim, Direction,
-    Edge, Element, ExprId, ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, PathCondition,
-    PathConnection, Polarity, ProcessKind, PulseStyle, Qualifier, Section, Select, Severity,
-    SkewDelay, SourceUnit, StmtId, StmtKind, Strength, SubroutineKind, TimeUnit, TimingCheckEdge,
-    TimingCheckKind, UnaryOp, VectorKind,
+    Edge, Element, ExprId, ExprKind, ExprKind::*, Found, GateKind, LoopDimension, NetType, ObjKind,
+    PathCondition, PathConnection, Polarity, ProcessKind, PulseStyle, Qualifier, Section, Select,
+    Severity, SkewDelay, SourceUnit, StmtId, StmtKind, Strength, SubroutineKind, TimeUnit,
+    TimingCheckEdge, TimingCheckKind, UnaryOp, VectorKind,
 };
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
@@ -33569,7 +33569,7 @@ fn a_foreach_holds_its_array_its_loop_variables_and_their_dimensions() {
     let declared = found.design.object(first.var);
     assert_eq!(declared.kind, ObjKind::Var);
     assert_eq!(found.design.r#type(declared.ty).name(), "int");
-    assert_eq!(first.dim, Dim::new(0, 1));
+    assert_eq!(first.dim, LoopDimension::Bounds(Dim::new(0, 1)));
     assert_eq!(
         found
             .design
@@ -33785,32 +33785,23 @@ fn a_foreach_header_error_is_reported_where_it_stands() {
 /// The forms of a `foreach` elaboration does not read are reported where
 /// they stand, and the design is not complete: a select of an array as the
 /// array, which Verilator 5.054 reads and Icarus Verilog 13.0 refuses with
-/// a syntax error, an array through a hierarchy, and a loop variable over
-/// the characters of a string. A `foreach` over an array whose declaration
-/// was reported, a queue, a dynamic or an associative array, is left unread
+/// a syntax error. A `foreach` over an array whose declaration was
+/// reported, a queue, a dynamic or an associative array, is left unread
 /// with it, and an array nothing declares is an error at its name.
 #[test]
 fn a_foreach_elaboration_does_not_read_is_reported_where_it_stands() {
     let found = systemverilog(concat!(
-        "module child; int a [3]; endmodule\n",
         "module top;\n",
-        "  child u ();\n",
         "  int m [2][3];\n",
         "  int q [$];\n",
         "  int d [];\n",
         "  int aa [string];\n",
-        "  string str;\n",
-        "  string names [2];\n",
         "  int n;\n",
         "  initial begin\n",
         "    foreach (m[1][j]) n = n + j;\n",
-        "    foreach (u.a[j]) n = n + j;\n",
         "    foreach (q[j]) n = n + j;\n",
         "    foreach (d[j]) n = n + j;\n",
         "    foreach (aa[j]) n = n + 1;\n",
-        "    foreach (str[j]) n = n + j;\n",
-        "    foreach (names[x, y]) n = n + x;\n",
-        "    foreach (names[x]) n = n + x;\n",
         "    foreach (nothing[j]) n = n + j;\n",
         "  end\n",
         "endmodule\n",
@@ -33820,16 +33811,11 @@ fn a_foreach_elaboration_does_not_read_is_reported_where_it_stands() {
     assert_eq!(
         problems(&found, Severity::Error),
         [
-            "top.sv:5:9: a queue (IEEE 1800 §6.7) is not elaborated yet".to_owned(),
-            "top.sv:6:9: a dynamic array (IEEE 1800 §6.7) is not elaborated yet".to_owned(),
-            "top.sv:7:10: an associative array (IEEE 1800 §6.7) is not elaborated yet".to_owned(),
-            format!("top.sv:12:14: a `foreach` over a select of an array {statements}"),
-            format!(
-                "top.sv:13:14: a `foreach` over an array named through a hierarchy {statements}"
-            ),
-            format!("top.sv:17:18: a `foreach` over the characters of a string {statements}"),
-            format!("top.sv:18:23: a `foreach` over the characters of a string {statements}"),
-            "top.sv:20:14: nothing declares `nothing`".to_owned(),
+            "top.sv:3:9: a queue (IEEE 1800 §6.7) is not elaborated yet".to_owned(),
+            "top.sv:4:9: a dynamic array (IEEE 1800 §6.7) is not elaborated yet".to_owned(),
+            "top.sv:5:10: an associative array (IEEE 1800 §6.7) is not elaborated yet".to_owned(),
+            format!("top.sv:8:14: a `foreach` over a select of an array {statements}"),
+            "top.sv:12:14: nothing declares `nothing`".to_owned(),
         ],
         "{}",
         found.render()
@@ -33838,21 +33824,19 @@ fn a_foreach_elaboration_does_not_read_is_reported_where_it_stands() {
     let (_, body) = procedural(&found, "top", 0);
     assert_eq!(
         found.design.stmt_text(body),
-        concat!(
-            "begin <unsupported>; <unsupported>; <unsupported>; <unsupported>; <unsupported>; ",
-            "<unsupported>; <unsupported>; foreach (names[x]) n = n + x; <unsupported>; end"
-        )
+        "begin <unsupported>; <unsupported>; <unsupported>; <unsupported>; <unsupported>; end"
     );
 }
 
 /// The characters of a string are one dimension of it, after the
 /// dimensions its declaration gives (IEEE 1800 §20.7), and are counted
-/// once. A loop variable at that dimension asks for a loop over the
-/// characters, which is not elaborated yet, and is reported there. One past
-/// it is past the dimensions of the array: an error with the code `loop`
-/// (§12.7.3), whose count has the characters in it, also where an empty
-/// slot skips the characters. A header that names no loop variable at the
-/// characters is held, with its errors.
+/// once. A loop variable at that dimension iterates the characters, which
+/// no declaration bounds: the design holds the dimension as the characters
+/// of the string, and how many a string holds is known as the design runs.
+/// A loop variable past it is past the dimensions of the array: an error
+/// with the code `loop` (§12.7.3), whose count has the characters in it,
+/// also where an empty slot skips the characters. A header that names no
+/// loop variable at the characters is held, with its errors.
 #[test]
 fn a_foreach_counts_the_characters_of_a_string_as_one_dimension() {
     let found = systemverilog(concat!(
@@ -33873,16 +33857,11 @@ fn a_foreach_counts_the_characters_of_a_string_as_one_dimension() {
     ));
     let rule = "a `foreach` names no more loop variables than its array has dimensions \
                 (IEEE 1800 §12.7.3)";
-    let characters = "a `foreach` over the characters of a string (IEEE 1800 §9.4.2, clause 12, \
-                      clause 14, clause 15, clause 16, clause 18) is not elaborated yet";
     assert_eq!(
         problems(&found, Severity::Error),
         [
             format!("top.sv:6:20: `j` is the loop variable of dimension 2 and `str` has 1 dimension: {rule}"),
             format!("top.sv:7:25: `k` is the loop variable of dimension 3 and `names` has 2 dimensions: {rule}"),
-            format!("top.sv:8:18: {characters}"),
-            format!("top.sv:9:23: {characters}"),
-            format!("top.sv:10:18: {characters}"),
             format!("top.sv:10:21: `j` is the loop variable of dimension 2 and `str` has 1 dimension: {rule}"),
         ],
         "{}",
@@ -33894,31 +33873,249 @@ fn a_foreach_counts_the_characters_of_a_string_as_one_dimension() {
         .filter(|diagnostic| diagnostic.severity == Severity::Error)
         .map(|diagnostic| diagnostic.code)
         .collect();
-    assert_eq!(
-        codes,
-        [
-            Code::Loop,
-            Code::Loop,
-            Code::Unsupported,
-            Code::Unsupported,
-            Code::Unsupported,
-            Code::Loop,
-        ]
-    );
-    // The three loops over the characters are left unread, and the design
-    // is not complete. The others are held: the slot of a loop variable
-    // that is an error is held empty, as the slot that skips the
-    // characters is, and a comma after the last loop variable opens no
-    // slot.
-    assert!(!found.design.is_complete());
+    assert_eq!(codes, [Code::Loop, Code::Loop, Code::Loop]);
+    // Every loop is held. The slot of a loop variable that is an error is
+    // held empty, as the slot that skips the characters is, and a comma
+    // after the last loop variable opens no slot.
     let (_, body) = procedural(&found, "top", 0);
     assert_eq!(
         found.design.stmt_text(body),
         concat!(
             "begin foreach (str[, ]) n = n + 1; foreach (names[i, , ]) n = n + i; ",
-            "<unsupported>; <unsupported>; <unsupported>; ",
+            "foreach (str[i]) n = n + i; foreach (names[i, j]) n = n + j; ",
+            "foreach (str[i, ]) n = n + j; ",
             "foreach (str[]) n = n + 2; foreach (names[i]) n = n + i; end"
         )
+    );
+    let [_, _, characters, array, past, _, _] = stmt(&found, body).children()[..] else {
+        panic!("{}", found.design.stmt_text(body));
+    };
+    assert_eq!(
+        loop_variables(&found, characters),
+        ["top.unnamedblk3.i [characters]"],
+        "{}",
+        found.design.stmt_text(characters)
+    );
+    // The characters come after the dimensions of the declaration.
+    assert_eq!(
+        loop_variables(&found, array),
+        ["top.unnamedblk4.i [0:1]", "top.unnamedblk4.j [characters]"],
+        "{}",
+        found.design.stmt_text(array)
+    );
+    // A loop variable past the characters declares nothing for its slot.
+    assert_eq!(
+        loop_variables(&found, past),
+        ["top.unnamedblk5.i [characters]", "-"],
+        "{}",
+        found.design.stmt_text(past)
+    );
+    // What the loop variable is at run time is for the kernel to read; a
+    // string of three characters gives it the indices 0, 1 and 2.
+    let variable = match &stmt(&found, characters).kind {
+        StmtKind::Foreach { vars, .. } => vars[0].expect("the loop variable").var,
+        _ => unreachable!(),
+    };
+    assert_eq!(found.design.object(variable).name, "i");
+    assert_eq!(
+        found.design.r#type(found.design.object(variable).ty).name(),
+        "int"
+    );
+    assert!(found.design.is_complete());
+}
+
+/// An array named through a hierarchy as the array of a `foreach`,
+/// `foreach (u.a[j])` (IEEE 1800 §12.7.3; A.6.8), is held with the loop:
+/// the array is the object of the instance its path leads to, and each
+/// loop variable takes the dimensions of the array as that instance
+/// declares it, so a parameter of the instance gives them. The path is read
+/// as any hierarchical name is: from the top, through an element of an
+/// instance array, and to a string, whose characters are one dimension. The
+/// loop variables are `int` variables of the scope the loop opens in the
+/// instance the loop stands in, as for an array declared around it.
+#[test]
+fn a_foreach_over_an_array_named_through_a_hierarchy_takes_the_dimensions_of_that_instance() {
+    let found = systemverilog(concat!(
+        "module child #(parameter N = 3, parameter M = 2) ();\n",
+        "  logic a [N];\n",
+        "  logic m [N][M];\n",
+        "  string str = \"abcd\";\n",
+        "endmodule\n",
+        "module top;\n",
+        "  child u ();\n",
+        "  child #(.N(4)) w ();\n",
+        "  child v [2] ();\n",
+        "  int n;\n",
+        "  initial begin : run\n",
+        "    foreach (u.a[j]) n = n + j;\n",
+        "    foreach (w.a[j]) n = n + j;\n",
+        "    foreach (u.m[j, k]) n = n + k;\n",
+        "    foreach (u.m[, k]) n = n + k;\n",
+        "    foreach (top.u.a[j]) n = n + j;\n",
+        "    foreach (v[1].a[j]) n = n + j;\n",
+        "    foreach (u.str[i]) n = n + i;\n",
+        "    foreach (u.a[j]) begin : b n = n + u.a[j]; end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let (_, body) = procedural(&found, "top", 0);
+    let loops = stmt(&found, body).children();
+    assert_eq!(loops.len(), 8, "{}", found.design.stmt_text(body));
+    for (id, expected) in [
+        &loops[0], &loops[1], &loops[2], &loops[3], &loops[4], &loops[5], &loops[6], &loops[7],
+    ]
+    .into_iter()
+    .zip(
+        [
+            vec!["top.run.unnamedblk1.j [0:2]"],
+            vec!["top.run.unnamedblk2.j [0:3]"],
+            vec!["top.run.unnamedblk3.j [0:2]", "top.run.unnamedblk3.k [0:1]"],
+            vec!["-", "top.run.unnamedblk4.k [0:1]"],
+            vec!["top.run.unnamedblk5.j [0:2]"],
+            vec!["top.run.unnamedblk6.j [0:2]"],
+            vec!["top.run.unnamedblk7.i [characters]"],
+            vec!["top.run.unnamedblk8.j [0:2]"],
+        ]
+        .map(|vars| vars.iter().map(|var| var.to_string()).collect::<Vec<_>>()),
+    ) {
+        assert_eq!(
+            loop_variables(&found, *id),
+            expected,
+            "{}",
+            found.design.stmt_text(*id)
+        );
+    }
+    // The array of each loop is the object of the instance its path leads
+    // to, the same object a read of the name in the statement names.
+    let arrays = |id: StmtId| match &stmt(&found, id).kind {
+        StmtKind::Foreach { array, .. } => {
+            found.design.object_path(match &expr(&found, *array).kind {
+                Ref(object) => *object,
+                kind => panic!("`{kind:?}` names no object"),
+            })
+        }
+        kind => panic!("`{kind:?}` is no `foreach`"),
+    };
+    assert_eq!(
+        [
+            arrays(loops[0]),
+            arrays(loops[1]),
+            arrays(loops[2]),
+            arrays(loops[4]),
+            arrays(loops[5]),
+            arrays(loops[6]),
+        ],
+        [
+            "top.u.a",
+            "top.w.a",
+            "top.u.m",
+            "top.u.a",
+            "top.v[1].a",
+            "top.u.str",
+        ]
+    );
+    // The statement reads the array and its loop variable in the scopes
+    // they are declared in.
+    let StmtKind::Foreach { body: read, .. } = &stmt(&found, loops[7]).kind else {
+        unreachable!();
+    };
+    let read = stmt(&found, *read).children()[0];
+    assert_eq!(
+        found.design.stmt_text(read),
+        "n = n + u.a[j];",
+        "{}",
+        found.design.stmt_text(loops[7])
+    );
+    assert_eq!(
+        found.design.stmt_text(loops[3]),
+        "foreach (u.m[, k]) n = n + k;"
+    );
+}
+
+/// The header of a `foreach` over an array named through a hierarchy
+/// follows the rules of any `foreach` (IEEE 1800 §12.7.3), read where the
+/// loop is lowered with the object its path names: an array with no
+/// dimension is an error at its name, a loop variable past the dimensions
+/// of the array and one with the name of the array are errors at the loop
+/// variable, each with the code `loop`, and a loop variable is read-only.
+/// The path is read as any hierarchical name is: a name the instance
+/// does not declare, an instance, an array of instances without an index
+/// and an index past the elements of one are errors at the name.
+#[test]
+fn a_foreach_over_an_array_named_through_a_hierarchy_follows_the_rules_of_the_header() {
+    let found = systemverilog(concat!(
+        "module child; logic a [3]; real r; endmodule\n",
+        "module top;\n",
+        "  child u ();\n",
+        "  child v [2] ();\n",
+        "  int n;\n",
+        "  initial begin : run\n",
+        "    foreach (u.r[j]) n = n + j;\n",
+        "    foreach (u.a[j, k]) n = n + k;\n",
+        "    foreach (u.a[a]) n = n + a;\n",
+        "    foreach (u.nope[j]) n = n + j;\n",
+        "    foreach (u[j]) n = n + j;\n",
+        "    foreach (v.a[j]) n = n + j;\n",
+        "    foreach (v[3].a[j]) n = n + j;\n",
+        "    foreach (u.a[j]) begin n = n + j; j = j; end\n",
+        "    foreach (u.a[j, j]) n = n + j;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let rule = "a `foreach` names no more loop variables than its array has dimensions \
+                (IEEE 1800 §12.7.3)";
+    // The rules of the path are read where the loop is lowered, its object
+    // when every scope is declared and the dimensions of the array after
+    // that, so the errors are compared by where they stand.
+    let mut reported = problems(&found, Severity::Error);
+    reported.sort();
+    let mut expected = [
+        "top.sv:7:14: `u.r` has no dimension: the array of a `foreach` is an identifier that designates an array (IEEE 1800 §12.7.3)".to_owned(),
+        format!("top.sv:8:21: `k` is the loop variable of dimension 2 and `u.a` has 1 dimension: {rule}"),
+        "top.sv:9:18: `a` is a loop variable with the name of the array of its `foreach` (IEEE 1800 §12.7.3)".to_owned(),
+        "top.sv:9:30: nothing declares `a`".to_owned(),
+        "top.sv:10:16: the module `child` declares no `nope`".to_owned(),
+        "top.sv:11:14: `u` names an instance and cannot be used as a value".to_owned(),
+        "top.sv:12:14: `v` is an array: a hierarchical name selects one element of it with an index (IEEE 1800 §23.6)".to_owned(),
+        "top.sv:13:14: `v` has no element 3".to_owned(),
+        "top.sv:14:39: `j` is a loop variable of a `foreach` and cannot be written".to_owned(),
+        "top.sv:15:21: `j` is declared twice in one scope".to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(reported, expected, "{}", found.render());
+    // Each loop whose path leads to an object is held, and the slots of the
+    // errors are held empty, as they are for an array declared around the
+    // loop. A path that leads to an instance holds no array.
+    let (_, body) = procedural(&found, "top", 0);
+    let loops = stmt(&found, body).children();
+    assert_eq!(
+        found.design.stmt_text(body),
+        concat!(
+            "begin : run foreach (u.r[]) n = n + j; foreach (u.a[j, ]) n = n + k; ",
+            "foreach (u.a[]) n = n + <unsupported>; foreach (u.nope[]) n = n + j; <unsupported>; ",
+            "foreach (v.a[]) n = n + j; foreach (v[3].a[]) n = n + j; ",
+            "foreach (u.a[j]) begin n = n + j; j = j; end foreach (u.a[j, ]) n = n + j; end"
+        )
+    );
+    assert_eq!(
+        [
+            loop_variables(&found, loops[0]),
+            loop_variables(&found, loops[1]),
+            loop_variables(&found, loops[2]),
+            loop_variables(&found, loops[3]),
+            loop_variables(&found, loops[7]),
+            loop_variables(&found, loops[8]),
+        ],
+        [
+            vec!["-"],
+            vec!["top.run.unnamedblk2.j [0:2]", "-"],
+            vec!["-"],
+            vec!["-"],
+            vec!["top.run.unnamedblk8.j [0:2]"],
+            vec!["top.run.unnamedblk9.j [0:2]", "-"],
+        ]
     );
 }
 
@@ -42559,11 +42756,6 @@ fn a_hierarchical_name_through_what_is_not_elaborated_is_reported_as_unread() {
             "module leaf(ref logic a); logic x; endmodule\nmodule top; logic q; leaf u(q); leaf v(u.x); endmodule\n",
             "u.x",
             Some(Section::Ports),
-        ),
-        (
-            "module leaf; int a [3]; endmodule\nmodule top; int n; leaf u(); initial foreach (u.a[i]) n = i; endmodule\n",
-            "u.a",
-            Some(Section::SvStatements),
         ),
         (
             "module leaf; logic x; endmodule\nmodule top(input a, output b); leaf u(); specify if (u.x) (a => b) = 1; endspecify endmodule\n",

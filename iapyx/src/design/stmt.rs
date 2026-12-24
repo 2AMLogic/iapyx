@@ -167,13 +167,36 @@ pub struct RandCaseArm {
     pub body: Option<StmtId>,
 }
 
+/// The dimension a loop variable of a `foreach` iterates (IEEE 1800
+/// §12.7.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopDimension {
+    /// A dimension of the declaration: the variable takes its indices from
+    /// the left bound to the right bound.
+    Bounds(Dim),
+    /// The characters of a string, the one dimension the string data type
+    /// has (§20.7), which no declaration bounds: the variable takes the
+    /// index of each character the string holds, from 0, as the design
+    /// runs.
+    Characters,
+}
+
+impl std::fmt::Display for LoopDimension {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoopDimension::Bounds(dim) => write!(f, "{dim}"),
+            LoopDimension::Characters => write!(f, "[characters]"),
+        }
+    }
+}
+
 /// One loop variable of a `foreach` (IEEE 1800 §12.7.3): the variable, an
 /// `int` of the scope the loop opens, and the dimension of the array it
-/// iterates, from the left bound of the dimension to its right bound.
+/// iterates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoopVariable {
     pub var: ObjectId,
-    pub dim: Dim,
+    pub dim: LoopDimension,
 }
 
 /// Which procedural continuous assignment a statement is (IEEE 1364-2005
