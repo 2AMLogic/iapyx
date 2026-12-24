@@ -1350,11 +1350,6 @@ impl Elaborator<'_> {
             }
         };
         let lhs = self.lvalue_of(ctx, node);
-        // A clockvar is written by a nonblocking assignment alone (IEEE
-        // 1800 §14.16).
-        if !blocking {
-            self.drive_reference(lhs);
-        }
         let rhs = match (stands_for, value) {
             (Some(op), value) => return self.stands_for(ctx, node, lhs, &operator, op, value),
             (None, Some(value)) => {
@@ -1368,6 +1363,15 @@ impl Elaborator<'_> {
             }
         };
         let control = self.timing_control(ctx, node);
+        // A clockvar is written by a nonblocking assignment alone (IEEE
+        // 1800 §14.16).
+        if !blocking {
+            let written = node
+                .children()
+                .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL))
+                .map(|child| self.loc(&child));
+            self.drive_reference(lhs, written);
+        }
         let kind = StmtKind::Assign {
             blocking,
             lhs,

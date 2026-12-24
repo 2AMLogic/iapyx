@@ -1102,7 +1102,8 @@ impl Design {
         &self.clocking_blocks[id.index()]
     }
 
-    /// The signal of a clocking block a clockvar names.
+    /// The signal of a clocking block a clockvar names. Panics on a
+    /// clockvar that is not of this design.
     pub fn clocking_signal(&self, var: ClockingVar) -> &ClockingSignal {
         &self.clocking_block(var.block).signals[var.signal as usize]
     }

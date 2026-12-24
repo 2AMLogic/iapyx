@@ -137,6 +137,12 @@ struct Reference {
     /// the one way a signal of a clocking block is written (IEEE 1800
     /// §14.16).
     drive: bool,
+    /// The delay or the event control written inside that nonblocking
+    /// assignment, `u.q <= #5 1;`, which a clocking drive does not take.
+    drive_control: Option<Loc>,
+    /// Whether the name is the actual of a `ref` argument that is not
+    /// `const`, which lets the subroutine write it by any assignment.
+    by_ref: bool,
     /// The item of an event control the name stands in, `@(cb)`: where the
     /// path leads to a clocking block, the item waits for the clocking
     /// event of the block.
@@ -373,21 +379,36 @@ impl Elaborator<'_> {
     /// Notes that a nonblocking assignment writes the object of a
     /// reference, `u.q <= 1;`, or of a reference among the parts of the
     /// concatenation it writes: a clockvar is written so alone (IEEE 1800
-    /// §14.16).
-    pub(super) fn drive_reference(&mut self, expr: ExprId) {
+    /// §14.16). `control` is where the delay or the event control of the
+    /// assignment stands.
+    pub(super) fn drive_reference(&mut self, expr: ExprId, control: Option<Loc>) {
         match &self.design().expr(expr).kind {
-            ExprKind::Select { base, .. } => self.drive_reference(*base),
+            ExprKind::Select { base, .. } => self.drive_reference(*base, control),
             ExprKind::Concat(parts) => {
                 let parts = parts.to_vec();
                 for part in parts {
-                    self.drive_reference(part);
+                    self.drive_reference(part, control);
                 }
             }
             _ => {
                 if let Some(&index) = self.references.by_expr.get(&expr) {
-                    self.references.met[index].drive = true;
+                    let reference = &mut self.references.met[index];
+                    reference.drive = true;
+                    reference.drive_control = control;
                 }
             }
+        }
+    }
+
+    /// Notes that a reference, or a select of one, is the actual of a `ref`
+    /// argument that is not `const` (IEEE 1800 §13.5.2). Only the rules of a
+    /// clockvar read this: it is no write of any other object.
+    pub(super) fn pass_by_ref(&mut self, mut expr: ExprId) {
+        while let ExprKind::Select { base, .. } = self.design().expr(expr).kind {
+            expr = base;
+        }
+        if let Some(&index) = self.references.by_expr.get(&expr) {
+            self.references.met[index].by_ref = true;
         }
     }
 
@@ -732,6 +753,8 @@ impl Elaborator<'_> {
             selects: selects.iter().map(|select| self.loc(select)).collect(),
             written: false,
             drive: false,
+            drive_control: None,
+            by_ref: false,
             event: None,
             argument: false,
             index,
@@ -1299,7 +1322,17 @@ impl Elaborator<'_> {
         let direction = self.design().clocking_signal(var).direction;
         let name = reference_text(reference.root, &reference.segments);
         let loc = self.design().expr(reference.expr).loc;
-        if reference.written && !reference.drive {
+        if let Some(control) = reference.drive_control {
+            self.error(
+                Code::Clocking,
+                control,
+                format!(
+                    "`{name}` is a clockvar, and its drive takes a cycle delay alone, no other \
+                     delay and no event control (IEEE 1800 §14.16)"
+                ),
+            );
+        }
+        if (reference.written || reference.by_ref) && !reference.drive {
             self.error(
                 Code::Clocking,
                 loc,

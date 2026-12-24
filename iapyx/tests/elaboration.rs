@@ -45230,6 +45230,17 @@ fn the_rules_of_a_clocking_drive_and_a_read_are_errors_with_the_code_clocking() 
         "    t(cb.q);\n",
         "  end\n",
         "  assign cb.q = 1;\n",
+        "  task r(ref logic [7:0] v, w);\n",
+        "  endtask\n",
+        "  initial begin\n",
+        "    cb.q++;\n",
+        "    cb.q <= #5 1;\n",
+        "    cb.q <= @(posedge clk) 1;\n",
+        "    cb.q <= repeat (2) @(posedge clk) 1;\n",
+        "    r(cb.a, cb.a);\n",
+        "    a <= #5 1;\n",
+        "    r(a, a);\n",
+        "  end\n",
         "endmodule\n",
     ));
     let mut held: Vec<String> = problems(&found, Severity::Error);
@@ -45246,6 +45257,13 @@ fn the_rules_of_a_clocking_drive_and_a_read_are_errors_with_the_code_clocking() 
             "top.sv:18:8: the clocking block `cb` declares no `nope`",
             "top.sv:19:7: `cb.q` is a signal of a clocking block, which a nonblocking assignment alone writes, `cb.q <= 1;` (IEEE 1800 §14.16)",
             "top.sv:21:10: `cb.q` is a signal of a clocking block, which a nonblocking assignment alone writes, `cb.q <= 1;` (IEEE 1800 §14.16)",
+            "top.sv:25:5: `cb.q` is a signal of a clocking block, which a nonblocking assignment alone writes, `cb.q <= 1;` (IEEE 1800 §14.16)",
+            "top.sv:25:5: `cb.q` is an output clockvar and cannot be read (IEEE 1800 §14.3)",
+            "top.sv:26:13: `cb.q` is a clockvar, and its drive takes a cycle delay alone, no other delay and no event control (IEEE 1800 §14.16)",
+            "top.sv:27:13: `cb.q` is a clockvar, and its drive takes a cycle delay alone, no other delay and no event control (IEEE 1800 §14.16)",
+            "top.sv:28:13: `cb.q` is a clockvar, and its drive takes a cycle delay alone, no other delay and no event control (IEEE 1800 §14.16)",
+            "top.sv:29:13: `cb.a` is a signal of a clocking block, which a nonblocking assignment alone writes, `cb.q <= 1;` (IEEE 1800 §14.16)",
+            "top.sv:29:7: `cb.a` is a signal of a clocking block, which a nonblocking assignment alone writes, `cb.q <= 1;` (IEEE 1800 §14.16)",
         ],
         "{}",
         found.render()
@@ -45255,6 +45273,30 @@ fn the_rules_of_a_clocking_drive_and_a_read_are_errors_with_the_code_clocking() 
         .iter()
         .all(|diagnostic| matches!(diagnostic.code, Code::Clocking | Code::Undeclared)));
     assert!(found.unsupported().next().is_none(), "{}", found.render());
+}
+
+/// A `const ref` argument reads its actual, so an input clockvar passed to
+/// one is no write: the declaration, not elaborated yet, is all there is.
+#[test]
+fn an_input_clockvar_passed_to_a_const_ref_argument_is_not_written() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  logic clk = 0;\n",
+        "  logic [7:0] a = 0;\n",
+        "  clocking cb @(posedge clk);\n",
+        "    input a;\n",
+        "  endclocking\n",
+        "  task k(const ref logic [7:0] v, w);\n",
+        "  endtask\n",
+        "  initial k(cb.a, cb.a);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:7:10: a const variable (IEEE 1800 clause 6) is not elaborated yet"],
+        "{}",
+        found.render()
+    );
 }
 
 /// A clocking block is reached through the hierarchy as any name is:
