@@ -80,8 +80,8 @@ pub(crate) enum Rule {
     /// of a function (IEEE 1800 §13.4), outside a `fork ... join_none`
     /// block, which may hold any statement a task may (§13.4.4).
     JoinedFork,
-    /// A loop variable of a `foreach` with the name of its array (IEEE
-    /// 1800 §12.7.3).
+    /// A loop variable of a `foreach` with the name of its array, or with
+    /// a name of the path that leads to it (IEEE 1800 §12.7.3).
     LoopVariableOfArray,
     /// A loop variable of a `foreach` whose name an earlier one of the
     /// header has; `first` is where that one stands (IEEE 1800 §12.7.3).
@@ -139,19 +139,22 @@ pub(crate) fn refusals(body: Body, statements: impl Iterator<Item = ast::Stmt>) 
 /// by `identifier_key`, so an escaped identifier is the simple identifier
 /// it spells (IEEE 1364-2005 §2.7.1). An array named through a hierarchy,
 /// `u.a[i]`, has the identifier of its last name, `a` (IEEE 1800 §12.7.3,
-/// A.6.8).
+/// A.6.8). A loop variable may not have a name before it either, `u`: it
+/// would hide what the path starts at or goes through, and Verilator 5.054
+/// refuses it.
 pub(crate) fn loop_variables(
     array: Option<&ast::PathExpr>,
     slots: &[Option<SyntaxNode>],
 ) -> Vec<(SyntaxNode, Rule)> {
-    let array = array
-        .and_then(|path| path.segments().last())
-        .map(|last| identifier_key(&last).to_owned());
+    let path: Vec<String> = array
+        .into_iter()
+        .flat_map(ast::PathExpr::segments)
+        .collect();
     let mut seen: Vec<(TextRange, String)> = Vec::new();
     let mut refused = Vec::new();
     for variable in slots.iter().flatten() {
         let key = identifier_key(variable.text());
-        if array.as_deref() == Some(key) {
+        if path.iter().any(|segment| identifier_key(segment) == key) {
             refused.push((variable.clone(), Rule::LoopVariableOfArray));
         }
         if let Some((first, _)) = seen.iter().rev().find(|(_, name)| name == key) {
@@ -813,6 +816,9 @@ mod tests {
             ("a[, j]", vec![]),
             ("a[\\i ]", vec![]),
             ("a[a]", vec![("a".into(), LoopVariableOfArray)]),
+            ("u.a[a]", vec![("a".into(), LoopVariableOfArray)]),
+            ("u.a[j, u]", vec![("u".into(), LoopVariableOfArray)]),
+            ("t.u.a[u]", vec![("u".into(), LoopVariableOfArray)]),
             ("a[i, a]", vec![("a".into(), LoopVariableOfArray)]),
             (
                 "a[i, i]",

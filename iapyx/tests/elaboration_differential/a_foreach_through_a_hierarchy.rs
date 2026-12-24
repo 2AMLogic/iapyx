@@ -141,7 +141,8 @@ fn a_foreach_through_a_hierarchy_is_run_by_verilator_and_refused_by_icarus() {
 /// an array that has no dimension one at its name, and Verilator 5.054
 /// refuses each too. A loop variable with the name of the array, the
 /// identifier of its last name, is an error here at the loop variable,
-/// with the same code, where Verilator reads it. A name the instance does
+/// with the same code, where Verilator reads it; one with a name before it
+/// in the path, `u`, is the same error, and Verilator refuses it. A name the instance does
 /// not declare, an array of instances without an index and an index past
 /// the elements of one are errors here at the name, as Verilator refuses
 /// each. Icarus Verilog 13.0 refuses every program with a syntax error.
@@ -155,6 +156,8 @@ fn the_header_of_a_foreach_through_a_hierarchy_is_checked_as_the_standard_gives_
                  (IEEE 1800 §12.7.3)";
     let named = "top.sv:7:18: `a` is a loop variable with the name of the array of its \
                  `foreach` (IEEE 1800 §12.7.3)";
+    let prefix = "top.sv:7:18: `u` is a loop variable with the name of the array of its \
+                  `foreach` (IEEE 1800 §12.7.3)";
     let past = format!(
         "top.sv:7:21: `k` is the loop variable of dimension 2 and `u.a` has 1 dimension: {rule}"
     );
@@ -175,13 +178,20 @@ fn the_header_of_a_foreach_through_a_hierarchy_is_checked_as_the_standard_gives_
             )
         };
     }
-    let headers: [ForeachHeader<'_>; 6] = [
+    let headers: [ForeachHeader<'_>; 7] = [
         (
             "a loop variable with the name of the array",
             program!("    foreach (u.a[a]) n = n + 1;\n"),
             &[named],
             Err("syntax error"),
             Ok(()),
+        ),
+        (
+            "a loop variable with a name of the path before the array",
+            program!("    foreach (u.a[u]) n = n + 1;\n"),
+            &[prefix],
+            Err("syntax error"),
+            Err("Illegal 'foreach' loop on VOIDDTYPE data type"),
         ),
         (
             "a loop variable past the dimensions of the array",

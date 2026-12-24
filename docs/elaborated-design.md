@@ -1260,7 +1260,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   variables take the dimensions of the array as that instance declares
   them; the rules of the header are read with it, a loop variable with
   the name of the array being compared with the identifier of the last
-  name of the path, and a path that leads nowhere being an error at the
+  name of the path, one with a name before it in the path being the same
+  error, and a path that leads nowhere being an error at the
   name as any hierarchical name is. One form is not read, and it is
   reported as not elaborated yet where it stands: a select of an array as
   the array, `foreach (m[1][j])`. A loop over a dynamic array, a queue or an associative array is
