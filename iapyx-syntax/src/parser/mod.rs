@@ -4858,6 +4858,12 @@ impl<'s> Parser<'s> {
     }
 
     /// The segments and selects of a path, up to its optional call arguments.
+    /// In IEEE 1800 a select before a `.` is read as the slice a method is
+    /// called on: a `method_call` takes a `primary` as its root (A.8.2) and
+    /// the `select` of a `primary` ends in a part-select range (A.8.4). In
+    /// Verilog-2005 a `.` continues a hierarchy alone, whose names but the
+    /// last take one index (IEEE 1364-2005 A.9.3): a part-select is
+    /// reported at its `[` and kept in the tree.
     fn path_segments(&mut self, system: bool) {
         let mut special = system
             || self.at_any(&[KW_this, KW_super])
@@ -4865,8 +4871,14 @@ impl<'s> Parser<'s> {
         loop {
             let segment = self.kind();
             self.path_name(special);
+            let mut part_select = None;
             while self.at_select() {
+                let bracket = (!self.is_sv()).then(|| self.range());
+                let start = self.events.len();
                 self.select();
+                if part_select.is_none() && bracket.is_some_and(|_| self.is_part_select(start)) {
+                    part_select = bracket;
+                }
             }
             if self.is_sv()
                 && self.at(HASH)
@@ -4880,6 +4892,13 @@ impl<'s> Parser<'s> {
             let dot = self.eat(DOT);
             if !dot && !(self.is_sv() && self.eat(COLON2)) {
                 break;
+            }
+            if let Some(bracket) = part_select {
+                self.error_at(
+                    bracket,
+                    "read as Verilog-2005, a select before a `.` in a name takes one index, not a \
+                     part-select",
+                );
             }
             // A built-in array method follows a dot (§7.12). The
             // constructor also has a keyword name in super.new and C::new.
