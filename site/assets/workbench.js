@@ -200,19 +200,20 @@ async function fetchPresetSources(preset) {
   return sources;
 }
 
-async function loadPreset(presetId) {
-  const preset = PRESETS[presetId] || PRESETS.gen_datapath;
+function loadPreset(presetId) {
   const loadId = ++presetLoadSeq;
-  let sources;
-  try {
-    sources = await fetchPresetSources(preset);
-  } catch (err) {
+  applyPreset(presetId, loadId).catch((err) => {
     if (loadId !== presetLoadSeq) return;
     dom.errorBanner.textContent = err && err.message ? err.message : "Failed to load preset";
     dom.errorBanner.hidden = false;
-    return;
-  }
+  });
+}
+
+async function applyPreset(presetId, loadId) {
+  const preset = PRESETS[presetId] || PRESETS.gen_datapath;
+  const sources = await fetchPresetSources(preset);
   if (loadId !== presetLoadSeq) return;
+  dom.errorBanner.hidden = true;
 
   state.presetId = preset.id;
   state.language = preset.language;
