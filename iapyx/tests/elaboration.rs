@@ -9149,7 +9149,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "    x = int'(y); x = x inside {1}; if (x matches 1) ; x = {>>{y}}; x = new [4];\n",
         "    case (x) inside 1: ; endcase\n",
         "    while (x) begin break; continue; end do x++; while (x); foreach (r[i]) ; return;\n",
-        "    wait_order(x, y);\n",
+        "    cb; ##2 ;\n",
         "    x = u1.x; fnc(x); tsk(x);\n",
         "    begin : blk localparam lp = 1; end\n",
         "  end\n",
@@ -43995,4 +43995,490 @@ fn a_randcase_requires_systemverilog() {
         "endmodule\n",
     ));
     assert!(!parsed.is_ok(), "{}", parsed.render("top.v"));
+}
+
+/// Every `wait_order` the design holds, as text, sorted.
+fn wait_orders(found: &Elaborated) -> Vec<String> {
+    let mut held: Vec<String> = (0..found.design.stmts().len())
+        .filter_map(|at| {
+            let id = StmtId::from(at as u32);
+            matches!(stmt(found, id).kind, StmtKind::WaitOrder { .. })
+                .then(|| found.design.stmt_text(id))
+        })
+        .collect();
+    held.sort();
+    held
+}
+
+/// Every cycle delay the design holds, as text, sorted.
+fn cycle_delays(found: &Elaborated) -> Vec<String> {
+    let mut held: Vec<String> = (0..found.design.stmts().len())
+        .filter_map(|at| {
+            let id = StmtId::from(at as u32);
+            matches!(stmt(found, id).kind, StmtKind::CycleDelay { .. })
+                .then(|| found.design.stmt_text(id))
+        })
+        .collect();
+    held.sort();
+    held
+}
+
+/// A `wait_order` (IEEE 1800 §15.5) is held on the statement as it is
+/// written, where it was reported as not elaborated yet: the named events
+/// it waits for, in their order, and the statements of its action block,
+/// lowered in the scope the statement stands in: in a process, in a loop,
+/// in a named block an action opens and in a task a call reaches. An event
+/// names the objects of the scope and, through a hierarchy, an event of an
+/// instance; an action written `;` holds no statement. The text of the
+/// statement prints it as written.
+#[test]
+fn a_wait_order_is_held_with_its_events_and_its_action_block() {
+    let found = systemverilog(concat!(
+        "module leaf; event e; endmodule\n",
+        "module top;\n",
+        "  int x = 0, y = 0;\n",
+        "  event a, b;\n",
+        "  leaf u();\n",
+        "  task automatic t;
+",
+        "    int r = 0;\n",
+        "    wait_order(a, u.e) r = 1;\n",
+        "    else r = 2;\n",
+        "    wait_order(u.e, a) ;\n",
+        "  endtask\n",
+        "  initial begin : run\n",
+        "    wait_order(a, b) x = 1; else x = 2;\n",
+        "    for (int i = 0; i < 2; i++) begin\n",
+        "      wait_order(a, b) begin : go int k = i; y = k; end\n",
+        "    end\n",
+        "    t();\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let mut expected = [
+        "wait_order (a, b) x = 1; else x = 2;",
+        "wait_order (a, b) begin : go y = k; end",
+        "wait_order (a, u.e) r = 1; else r = 2;",
+        "wait_order (u.e, a);",
+    ]
+    .map(str::to_owned);
+    expected.sort();
+    assert_eq!(wait_orders(&found), expected, "{}", found.render());
+
+    let body = initial_body(&found, "top");
+    let run = block_statements(&found, body);
+    assert_eq!(
+        run,
+        [
+            "wait_order (a, b) x = 1; else x = 2;",
+            "for (i = 0; i < 2; i = i + 1) begin wait_order (a, b) begin : go y = k; end end",
+            "t();",
+        ],
+        "{}",
+        found.render()
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("the process is a block");
+    };
+    let StmtKind::WaitOrder { events, pass, fail } = &stmt(&found, stmts[0]).kind else {
+        panic!("the process opens with a `wait_order`");
+    };
+    // Each event names the object it writes, in its order.
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| refers(&found, *event))
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert!(matches!(
+        expr(&found, events[0]).kind,
+        Ref(named) if named == object(&found, "top.a")
+    ));
+    assert!(matches!(
+        expr(&found, events[1]).kind,
+        Ref(named) if named == object(&found, "top.b")
+    ));
+    // The statement before `else` and the one after it.
+    assert_eq!(
+        found.design.stmt_text(pass.expect("the pass statement")),
+        "x = 1;"
+    );
+    assert_eq!(
+        found.design.stmt_text(fail.expect("the fail statement")),
+        "x = 2;"
+    );
+    // A block an action opens declares in its own scope, `k`, and the
+    // loop's index is a name in it.
+    assert!(
+        matches!(found.design.find("top.run.go"), Some(Found::Scope(_))),
+        "`top.run.go` is a scope: {:?}",
+        found.design.find("top.run.go")
+    );
+    assert!(matches!(
+        found.design.find("top.run.go.k"),
+        Some(Found::Object(_))
+    ));
+    // The body of a task a call reaches holds its statements too, and an
+    // event through a hierarchy names the event of the instance.
+    let tasks: Vec<_> = found
+        .design
+        .subroutines()
+        .iter()
+        .filter(|subroutine| subroutine.name == "t")
+        .collect();
+    assert_eq!(tasks.len(), 1);
+    let task = tasks[0];
+    let task_body = task.body.expect("a call reaches `t`");
+    let StmtKind::Block { stmts, .. } = &stmt(&found, task_body).kind else {
+        panic!(
+            "the body of `t` is a block: {}",
+            found.design.stmt_text(task_body)
+        );
+    };
+    let StmtKind::WaitOrder { events, fail, .. } = &stmt(&found, stmts[0]).kind else {
+        panic!(
+            "the body of `t` holds the `wait_order`: {}",
+            found.design.stmt_text(stmts[0])
+        );
+    };
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| found.design.expr_text(*event))
+            .collect::<Vec<_>>(),
+        ["a", "u.e"]
+    );
+    assert!(matches!(
+        found.design.find("top.u.e"),
+        Some(Found::Object(_))
+    ));
+    assert_eq!(
+        found
+            .design
+            .stmt_text(fail.expect("the statement after `else`")),
+        "r = 2;"
+    );
+    // A statement written `;` holds no statement.
+    let StmtKind::WaitOrder { events, pass, fail } = &stmt(&found, stmts[1]).kind else {
+        panic!(
+            "the body of `t` ends with a `wait_order`: {}",
+            found.design.stmt_text(stmts[1])
+        );
+    };
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| found.design.expr_text(*event))
+            .collect::<Vec<_>>(),
+        ["u.e", "a"]
+    );
+    assert!(pass.is_none() && fail.is_none());
+    // Where the statement stands.
+    assert_eq!(
+        found
+            .design
+            .position(stmt(&found, stmts[0]).loc)
+            .expect("a position")
+            .to_string(),
+        "top.sv:8:5"
+    );
+}
+
+/// Each event of a `wait_order` is a named event (IEEE 1800 §15.5), as the
+/// event of a trigger is: a net, a variable and a constant are errors at
+/// the event, in the scope of the statement and through a hierarchy, where
+/// the name is resolved after the whole design is lowered, and an array of
+/// events is not one event. An operand elaboration cannot read keeps its
+/// diagnostic alone.
+#[test]
+fn a_wait_order_requires_a_named_event_at_each_event() {
+    for (declaration, name, found_type) in [
+        ("reg [3:0] x;", "x", "found `logic [3:0]`"),
+        ("wire w;", "w", "found `logic`"),
+        ("integer n;", "n", "found `integer`"),
+        ("time t;", "t", "found `time`"),
+        ("real r;", "r", "found `real`"),
+        ("string s;", "s", "found `string`"),
+        ("parameter P = 1;", "P", "found `logic signed [31:0]`"),
+        ("localparam [3:0] L = 4'd3;", "L", "found `logic [3:0]`"),
+        (
+            "event e [2];",
+            "e",
+            "and `event $ [0:1]` is an array of them",
+        ),
+    ] {
+        let source = format!(
+            "module leaf;\n  event ok;\n  {declaration}\nendmodule\n\
+             module top;\n  event ok;\n  {declaration}\n  leaf u();\n  initial begin\n\
+             \x20   wait_order({name}, ok) ;\n    wait_order(ok, u.{name}) ;\n  end\nendmodule\n"
+        );
+        let found = systemverilog(&source);
+        let message = format!("`wait_order` requires a named event, {found_type}");
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                format!("top.sv:10:16: {message}"),
+                format!("top.sv:11:20: {message}"),
+            ],
+            "{declaration}: {}",
+            found.render()
+        );
+        let operands = [name.to_owned(), format!("u.{name}")];
+        for (diagnostic, operand) in found.diagnostics.iter().zip(&operands) {
+            assert_eq!(diagnostic.code, Code::EventControl);
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some(operand.as_str())
+            );
+        }
+    }
+
+    // Only the event that is none is reported, and each once.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  event a, b;\n",
+        "  int n;\n",
+        "  initial wait_order(n, a, n, b) ;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:4:22: `wait_order` requires a named event, found `int`",
+            "top.sv:4:28: `wait_order` requires a named event, found `int`",
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// The statements of the action block of a `wait_order` follow the rules
+/// of the statements around them: an `else` after the action belongs to
+/// the `wait_order` and not to an `if` it stands in; a `break` and a
+/// `continue` in the action control the loop the statement stands in, and
+/// are errors outside one; a timing control in the action is an error in
+/// the body of a function; and a `wait_order` itself is one there too.
+#[test]
+fn the_statements_of_a_wait_order_follow_the_rules_of_the_statements_around() {
+    // An `else` after the action of a `wait_order` is its own.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  event a, b;\n",
+        "  int c = 1, x = 0;\n",
+        "  initial begin\n",
+        "    if (c) wait_order(a, b) x = 1; else x = 2;\n",
+        "    wait_order(a, b) x = 3;\n",
+        "    else x = 4;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let body = initial_body(&found, "top");
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("the process is a block");
+    };
+    let StmtKind::If {
+        then, otherwise, ..
+    } = &stmt(&found, stmts[0]).kind
+    else {
+        panic!("the process opens with an `if`");
+    };
+    assert!(otherwise.is_none(), "the `if` has no `else`");
+    let StmtKind::WaitOrder { fail, .. } = &stmt(&found, *then).kind else {
+        panic!(
+            "the branch of the `if` is the `wait_order`: {}",
+            found.design.stmt_text(*then)
+        );
+    };
+    assert_eq!(
+        found
+            .design
+            .stmt_text(fail.expect("the statement after `else`")),
+        "x = 2;"
+    );
+
+    // A `break` and a `continue` in an action control the loop around
+    // the statement, and are errors outside a loop.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  event a, b;\n",
+        "  initial begin\n",
+        "    while (1) wait_order(a, b) break; else continue;\n",
+        "    wait_order(a, b) break;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:5:22: `break` can only be used in a loop (IEEE 1800 §12.8)"],
+        "{}",
+        found.render()
+    );
+
+    // In the body of a function a process calls, the statement and a
+    // timing control in its action are errors where they stand.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  event a, b;\n",
+        "  logic clk = 0;\n",
+        "  default clocking cb @(posedge clk); endclocking\n",
+        "  function int f();\n",
+        "    ##2 f = 1;\n",
+        "  endfunction\n",
+        "  function int g();\n",
+        "    int r;\n",
+        "    wait_order(a, b) #1 r = 1;\n",
+        "    return r;\n",
+        "  endfunction\n",
+        "  initial begin\n",
+        "    $display(\"%0d %0d\", f(), g());\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert!(has(&errors, "a clocking declaration"), "{}", found.render());
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|error| !error.contains("a clocking declaration"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            "top.sv:6:5: a function shall not contain a cycle delay (IEEE 1364-2005 §10.3.1; IEEE 1800 §13.4)",
+            "top.sv:10:5: a function shall not contain a `wait_order` statement (IEEE 1364-2005 §10.3.1; IEEE 1800 §13.4)",
+            "top.sv:10:22: a function shall not contain a delay control (IEEE 1364-2005 §10.3.1; IEEE 1800 §13.4)",
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// A cycle delay (IEEE 1800 §14.13), `## count statement`, is held on the
+/// statement as it is written, where it was reported as not elaborated
+/// yet: its count, a number, a name or an expression in parentheses, and
+/// its statement, when it has one, lowered in the scope the statement
+/// stands in: in a process, in a loop and in a task. A name in the count
+/// names the objects and the parameters of the scope. The text of the
+/// statement prints it as written.
+#[test]
+fn a_cycle_delay_is_held_with_its_count_and_its_statement() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int x = 0, k = 1;\n",
+        "  localparam N = 3;\n",
+        "  task automatic t;\n",
+        "    ##N x = 2;\n",
+        "  endtask\n",
+        "  initial begin : run\n",
+        "    ##3 x = 1;\n",
+        "    ##(x + 1);\n",
+        "    ##N;\n",
+        "    for (int i = 0; i < 2; i++) ##i x = 3;\n",
+        "    t();\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let mut expected = [
+        "## 3 x = 1;",
+        "## (x + 1);",
+        "## N;",
+        "## i x = 3;",
+        "## N x = 2;",
+    ]
+    .map(str::to_owned);
+    expected.sort();
+    assert_eq!(cycle_delays(&found), expected, "{}", found.render());
+    let body = initial_body(&found, "top");
+    assert_eq!(
+        block_statements(&found, body),
+        [
+            "## 3 x = 1;",
+            "## (x + 1);",
+            "## N;",
+            "for (i = 0; i < 2; i = i + 1) ## i x = 3;",
+            "t();",
+        ],
+        "{}",
+        found.render()
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("the process is a block");
+    };
+    let StmtKind::CycleDelay {
+        count,
+        body: statement,
+    } = &stmt(&found, stmts[0]).kind
+    else {
+        panic!("the process opens with a cycle delay");
+    };
+    assert_eq!(found.design.expr_text(*count), "3");
+    assert_eq!(integer(&found, *count).0, 32);
+    assert_eq!(
+        found.design.stmt_text(statement.expect("the statement")),
+        "x = 1;"
+    );
+    let StmtKind::CycleDelay {
+        count,
+        body: statement,
+    } = &stmt(&found, stmts[1]).kind
+    else {
+        panic!("a count in parentheses");
+    };
+    assert_eq!(found.design.expr_text(*count), "x + 1");
+    // A delay that holds no statement.
+    assert!(statement.is_none());
+    let StmtKind::CycleDelay {
+        count,
+        body: statement,
+    } = &stmt(&found, stmts[2]).kind
+    else {
+        panic!("a count that is a name");
+    };
+    assert!(matches!(
+        expr(&found, *count).kind,
+        Ref(named) if named == object(&found, "top.N")
+    ));
+    assert!(statement.is_none());
+    // The count of the loop names the index the loop declares.
+    let StmtKind::For {
+        body: loop_body, ..
+    } = &stmt(&found, stmts[3]).kind
+    else {
+        panic!("the loop");
+    };
+    let StmtKind::CycleDelay { count, .. } = &stmt(&found, *loop_body).kind else {
+        panic!(
+            "the loop holds a cycle delay: {}",
+            found.design.stmt_text(*loop_body)
+        );
+    };
+    assert_eq!(refers(&found, *count), "i");
+    // Where the statement stands.
+    assert_eq!(
+        found
+            .design
+            .position(stmt(&found, stmts[0]).loc)
+            .expect("a position")
+            .to_string(),
+        "top.sv:8:5"
+    );
+}
+
+/// A `wait_order` and a cycle delay are of IEEE 1800. Read as
+/// Verilog-2005, `wait_order` is an identifier and `##` no token the
+/// grammar has, and each statement is a syntax error of the parser, as
+/// both references refuse each read as 1364-2005.
+#[test]
+fn a_wait_order_and_a_cycle_delay_require_systemverilog() {
+    for statement in ["wait_order(r, r) n = 1;", "##3 n = 2;"] {
+        let parsed = Language::Verilog2005.parse(&format!(
+            "module top;\n  reg r; integer n;\n  initial begin\n    {statement}\n  end\nendmodule\n"
+        ));
+        assert!(!parsed.is_ok(), "{statement}: {}", parsed.render("top.v"));
+    }
 }

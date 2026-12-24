@@ -108,6 +108,11 @@ impl Elaborator<'_> {
                 return self.immediate_assertion(ctx, statement);
             }
             WrittenKind::Randcase(statement) => return self.randcase(ctx, statement),
+            WrittenKind::WaitOrder(statement) => return self.wait_order(ctx, statement),
+            WrittenKind::Cycle(control, body) => StmtKind::CycleDelay {
+                count: self.cycle_count(ctx, control.syntax()),
+                body: self.optional(ctx, body.as_deref()),
+            },
             WrittenKind::ProcdAssign(statement) => self.procedural_assign(ctx, statement.syntax()),
             WrittenKind::Blocking(statement) => {
                 return self.assignment(ctx, statement.syntax(), true);
@@ -1048,7 +1053,12 @@ impl Elaborator<'_> {
         let event = match statement.event() {
             Some(event) => {
                 let expr = self.lower_expr(ctx, event.syntax());
-                self.check_trigger_operand(ctx, nonblocking, event.syntax(), expr);
+                self.check_event_operand(
+                    ctx,
+                    EventOperand::Trigger { nonblocking },
+                    event.syntax(),
+                    expr,
+                );
                 expr
             }
             None => self.unread_expr(self.loc(node)),
@@ -1057,6 +1067,58 @@ impl Elaborator<'_> {
             event,
             nonblocking,
             control,
+        }
+    }
+
+    /// A `wait_order` (IEEE 1800 §15.5) is held on the statement as it is
+    /// written, where it was reported as not elaborated yet: the named
+    /// events it waits for, in the order they are written, and the
+    /// statements of its action block, lowered in the scope the statement
+    /// stands in, as the statements around them are. Each event is a named
+    /// event, as the event of a trigger is: a net, a variable and a
+    /// constant are errors at the event. The grammar gives one event or
+    /// more (A.6.5), and the parser reports a list that names none; an
+    /// event it could not read is held as an unread expression. Which
+    /// events trigger, and whether each triggers in its turn, is for the
+    /// kernel to decide as the design runs. A `wait_order` where an
+    /// expression is read, `if (wait_order(a, b))`, is a syntax error of
+    /// the parser.
+    fn wait_order(&mut self, ctx: Ctx, written: &ast::WaitOrderStmt) -> StmtId {
+        let node = written.syntax();
+        let loc = self.loc(node);
+        let mut events = Vec::new();
+        for event in written.events() {
+            let expr = self.lower_expr(ctx, event.syntax());
+            self.check_event_operand(ctx, EventOperand::WaitOrder, event.syntax(), expr);
+            events.push(expr);
+        }
+        let pass = written
+            .action()
+            .map(|statement| self.lower_stmt(ctx, statement.syntax()));
+        let fail = written
+            .else_action()
+            .map(|statement| self.lower_stmt(ctx, statement.syntax()));
+        self.builder.add_stmt(Stmt {
+            kind: StmtKind::WaitOrder {
+                events: events.into_boxed_slice(),
+                pass,
+                fail,
+            },
+            loc,
+        })
+    }
+
+    /// The count of a cycle delay (IEEE 1800 §14.13): a number, a name or
+    /// an expression in parentheses (A.6.2), lowered in the scope the
+    /// statement stands in.
+    fn cycle_count(&mut self, ctx: Ctx, control: &SyntaxNode) -> ExprId {
+        let count = match ast::CycleDelay::from_syntax(control.clone()).count() {
+            Some(ast::Expr::Node(count)) => Some(count.syntax().clone()),
+            _ => ast::exprs(control).next(),
+        };
+        match count {
+            Some(count) => self.lower_expr(ctx, &count),
+            None => self.unread_expr(self.loc(control)),
         }
     }
 
@@ -1690,28 +1752,29 @@ impl Elaborator<'_> {
     }
 
     /// An event trigger names a named event (IEEE 1364-2005 §9.7.2; IEEE
-    /// 1800 §15.5.1). The type of the operand decides, not the kind of its
+    /// 1800 §15.5.1), and so does each event of a `wait_order` (IEEE 1800
+    /// §15.5). The type of the operand decides, not the kind of its
     /// declaration: a formal argument of a task declared `event` is a
     /// variable. An operand elaboration could not read, or whose type it
     /// could not, keeps its diagnostic alone.
-    fn check_trigger_operand(
+    fn check_event_operand(
         &mut self,
         ctx: Ctx,
-        nonblocking: bool,
+        operand_of: EventOperand,
         operand: &SyntaxNode,
         expr: ExprId,
     ) {
         if self.awaits_type(expr) {
-            self.check_trigger_later(ctx, nonblocking, expr, operand);
+            self.check_event_later(ctx, operand_of, expr, operand);
             return;
         }
         if let Some(ty) = self.stored_type(expr) {
-            self.check_trigger_type(nonblocking, self.loc(operand), &ty);
+            self.check_event_type(operand_of, self.loc(operand), &ty);
         }
     }
 
-    pub(super) fn check_trigger_type(&mut self, nonblocking: bool, loc: Loc, ty: &DataType) {
-        let keyword = if nonblocking { "->>" } else { "->" };
+    pub(super) fn check_event_type(&mut self, operand_of: EventOperand, loc: Loc, ty: &DataType) {
+        let keyword = operand_of.keyword();
         let message = match ty {
             DataType::Event | DataType::Error => return,
             DataType::Array(array) if array.base_element() == &DataType::Event => {
@@ -1783,6 +1846,31 @@ fn is_fork_wait(node: &SyntaxNode) -> bool {
         .any(|element| element.kind() == KW_fork)
 }
 
+/// A statement whose operand names a named event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EventOperand {
+    /// An event trigger, `->` or `->>`.
+    Trigger { nonblocking: bool },
+    /// An event of a `wait_order`.
+    WaitOrder,
+}
+
+impl EventOperand {
+    /// The keyword the statement is written with.
+    pub(super) fn keyword(self) -> &'static str {
+        match self {
+            EventOperand::Trigger { nonblocking } => {
+                if nonblocking {
+                    "->>"
+                } else {
+                    "->"
+                }
+            }
+            EventOperand::WaitOrder => "wait_order",
+        }
+    }
+}
+
 /// The `unique`, `unique0` or `priority` written before an `if` or a
 /// `case` (IEEE 1800 §12.4.2, §12.5.3), as the design holds it.
 fn qualifier(written: Option<&str>) -> Option<Qualifier> {
@@ -1798,9 +1886,7 @@ fn qualifier(written: Option<&str>) -> Option<Qualifier> {
 fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
     match kind {
         WrittenKind::Unclassified => (Section::Statements, "a statement with unrecognized syntax"),
-        WrittenKind::WaitOrder(_) => (Section::SvStatements, "a `wait_order` statement"),
         WrittenKind::ClockingBlock(_) => (Section::SvStatements, "a clocking block statement"),
-        WrittenKind::Cycle(..) => (Section::SvStatements, "a cycle delay"),
         WrittenKind::Expr(_) => (Section::SvStatements, "an expression statement"),
         WrittenKind::Assertion(_) => (Section::Assertions, "a concurrent assertion"),
         WrittenKind::Randsequence(_) => (Section::SvStatements, "a `randsequence` statement"),

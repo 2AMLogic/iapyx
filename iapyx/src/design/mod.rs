@@ -2008,6 +2008,44 @@ impl Design {
                 }
                 out.push_str(" endcase");
             }
+            StmtKind::WaitOrder { events, pass, fail } => {
+                out.push_str("wait_order (");
+                for (index, event) in events.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&self.expr_text(*event));
+                }
+                out.push(')');
+                match (pass, fail) {
+                    (Some(pass), Some(fail)) => {
+                        out.push(' ');
+                        self.write_stmt(out, *pass);
+                        out.push_str(" else ");
+                        self.write_stmt(out, *fail);
+                    }
+                    (Some(pass), None) => self.write_body(out, Some(*pass)),
+                    (None, Some(fail)) => {
+                        out.push_str(" else ");
+                        self.write_stmt(out, *fail);
+                    }
+                    (None, None) => out.push(';'),
+                }
+            }
+            StmtKind::CycleDelay { count, body } => {
+                out.push_str("##");
+                // A number or a name stands alone after `##`; any other
+                // count is written in parentheses (IEEE 1800 A.6.2).
+                if self.is_delay_value(*count) {
+                    out.push(' ');
+                    out.push_str(&self.expr_text(*count));
+                } else {
+                    out.push_str(" (");
+                    out.push_str(&self.expr_text(*count));
+                    out.push(')');
+                }
+                self.write_body(out, *body);
+            }
         }
     }
 
