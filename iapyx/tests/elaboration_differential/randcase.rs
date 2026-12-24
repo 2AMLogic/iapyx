@@ -134,6 +134,7 @@ fn a_randcase_of_zero_weights_is_verilator_s_report_and_elaboration_s_statement(
             read.contains("All randcase items had 0 weights"),
             "Verilator: {read}"
         );
+        assert!(lines(&read).iter().any(|line| line == "x=0"), "Verilator: {read}");
     }
 }
 
@@ -266,6 +267,12 @@ fn a_weight_of_another_type_is_refused_where_verilator_reads_a_real() {
         let (accepted, stderr) = ran(&real);
         if *simulator == "verilator" {
             assert!(accepted, "Verilator reads a real weight: {stderr}");
+            let ran = run_verilator_as(Some("1800-2017"), &real, work.path(), index)
+                .unwrap_or_else(|error| panic!("Verilator runs a real weight: {error}"));
+            assert!(
+                ran.contains("x=1") || ran.contains("x=2"),
+                "Verilator runs a real weight: {ran}"
+            );
         } else {
             assert!(
                 !accepted && stderr.contains("syntax error"),
@@ -274,8 +281,16 @@ fn a_weight_of_another_type_is_refused_where_verilator_reads_a_real() {
         }
         let (accepted, stderr) = ran(&string);
         assert!(!accepted, "{simulator} reads a weight of a string");
+        let reported: &[&str] = if *simulator == "verilator" {
+            &[
+                "Internal Error",
+                "Number operation called with non-logic (double or string) argument",
+            ]
+        } else {
+            &["syntax error"]
+        };
         assert!(
-            stderr.contains("syntax error") || stderr.contains("Internal Error"),
+            reported.iter().all(|text| stderr.contains(text)),
             "{simulator}: {stderr}"
         );
     }
