@@ -27,6 +27,7 @@ workspace member as `Cargo.toml` names it.
 | `iapyx-preproc` | preprocessing | built | Compiler directives resolved: macros, includes, conditionals and `line`, with a source map back to the original text ([README](../iapyx-preproc/README.md)). |
 | `iapyx-syntax` | parsing | built | A hand-written lexer and parser for IEEE 1364-2005 and for IEEE 1800, its synthesizable half and all of its verification half, producing a lossless syntax tree, a typed view over it, and one diagnostic per bad construct with its line and column. See [syntax.md](syntax.md) and [grammar-coverage.md](grammar-coverage.md). |
 | `iapyx-value` | kernel values | built | Four-state vectors as two bit-planes, the operators of the standard, and net strengths. |
+| `iapyx-wasm` | tool | built | Zero-dependency `wasm32-wasip1` JSON runner for the browser front-end workbench (`site/`): drives `iapyx-preproc`, `iapyx-syntax`, `iapyx-value`, `iapyx::names` and `iapyx::elab` in memory. It takes no part in a CLI run. |
 
 *Built* means the crate is a workspace member today. *Planned* means a
 roadmap issue names the crate and no code exists yet. A crate moves from

@@ -183,6 +183,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "iapyx-wasm"
+version = "0.0.0"
+dependencies = [
+ "iapyx",
+ "iapyx-preproc",
+ "iapyx-syntax",
+ "iapyx-value",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
