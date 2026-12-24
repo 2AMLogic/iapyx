@@ -354,6 +354,29 @@ pub enum StmtKind {
     RandCase {
         arms: Box<[RandCaseArm]>,
     },
+    /// `wait_order ( event, ... ) statement [else statement]` (IEEE 1800
+    /// §15.5): the process that runs it waits for the named events in
+    /// `events` to trigger in the order they are written. `pass` is the
+    /// statement that runs when each does; `fail` is the statement after
+    /// `else`, which runs when an event triggers before its turn. Each
+    /// event and each statement is lowered in the scope the statement
+    /// stands in, as the statements around them are. Whether the order
+    /// holds is for the kernel to decide as the design runs.
+    WaitOrder {
+        events: Box<[ExprId]>,
+        pass: Option<StmtId>,
+        fail: Option<StmtId>,
+    },
+    /// `## count statement` (IEEE 1800 §14.13): the process that runs it
+    /// waits for `count` occurrences of the clocking event of the default
+    /// clocking block in scope, and runs `body`, when it has one. The
+    /// count and the statement are lowered in the scope the statement
+    /// stands in. What the count's value is as the design runs, and which
+    /// clocking event is waited for, are the kernel's.
+    CycleDelay {
+        count: ExprId,
+        body: Option<StmtId>,
+    },
     /// A statement elaboration could not read. It is reported where it
     /// stands, and a design that holds one is not run.
     Unsupported,
@@ -417,6 +440,8 @@ impl Stmt {
                 pass.iter().chain(fail).copied().collect()
             }
             StmtKind::RandCase { arms } => arms.iter().filter_map(|arm| arm.body).collect(),
+            StmtKind::WaitOrder { pass, fail, .. } => pass.iter().chain(fail).copied().collect(),
+            StmtKind::CycleDelay { body, .. } => body.iter().copied().collect(),
         }
     }
 
@@ -484,6 +509,8 @@ impl Stmt {
             StmtKind::Return(value) => value.iter().copied().collect(),
             StmtKind::ImmediateAssertion { cond, .. } => vec![*cond],
             StmtKind::RandCase { arms } => arms.iter().map(|arm| arm.weight).collect(),
+            StmtKind::WaitOrder { events, .. } => events.to_vec(),
+            StmtKind::CycleDelay { count, .. } => vec![*count],
         }
     }
 }

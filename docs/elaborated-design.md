@@ -76,7 +76,10 @@ value a function returns or none; an immediate assertion of IEEE 1800
 the expression it tests, how it is deferred, by `#0` or by `final`, and the
 statements of its action block; the `randcase` of IEEE 1800 (§18.16),
 `StmtKind::RandCase`, with each item as its weight and the statement taken
-with it; or an unread statement.
+with it; the `wait_order` of IEEE 1800 (§15.5), `StmtKind::WaitOrder`,
+with the named events it waits for and the statements of its action block;
+a cycle delay of IEEE 1800 (§14.13), `StmtKind::CycleDelay`, with its
+count and its statement; or an unread statement.
 
 A continuous assignment is one process per statement, holding each of its
 `lvalue = expression` pairs with the drive strength and the delay; a
@@ -1435,6 +1438,57 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records the two disagreements. The text of IEEE 1800-2017 §18.16 and
   A.6.7 was read on 2026-12-24.
+- **`wait_order`.** `wait_order ( event, ... ) statement [else statement]`
+  is held on the statement as it is written (IEEE 1800 §15.5),
+  `StmtKind::WaitOrder`, where it was reported as not elaborated yet: the
+  named events it waits for, in the order they are written, and the
+  statements of its action block, the one that runs when each event
+  triggers in its turn and the one after `else`, an action written `;`
+  holding none. The events and the statements are lowered in the scope the
+  statement stands in, as the statements around them are: in a process, in
+  a loop, in a named block an action opens and in a task a call reaches; a
+  `break` and a `continue` in an action control the loop the `wait_order`
+  stands in, and the statement and a timing control in an action are errors
+  in the body of a function. Each event is a named event, as the event of
+  a trigger is: a net, a variable and a constant are errors at the event
+  with the code `event_control`, in the scope of the statement and through
+  a hierarchy, and an array of events is not one event. An `else` after the
+  action is the `wait_order`'s and not the `else` of an `if` it stands in.
+  Whether the events trigger in their order, and which statement runs, is
+  for the kernel to decide as the design runs. In the body of a constant
+  function a `wait_order` is reported by the typing layer as a wait. The
+  statement is of IEEE 1800: read as Verilog-2005, `wait_order` is an
+  identifier and the statement is a syntax error of the parser. Neither
+  reference reads it: Icarus Verilog 13.0 refuses every `wait_order` with a
+  syntax error and Verilator 5.054 with `Unsupported: wait_order`.
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records it. The text of IEEE 1800 was not opened for this increment: the
+  clauses follow the syntax crate's citations.
+- **A cycle delay.** `## count statement` is held on the statement as it
+  is written (IEEE 1800 §14.13), `StmtKind::CycleDelay`, where it was
+  reported as not elaborated yet: its count, a number, a name or an
+  expression in parentheses (A.6.2), and its statement, when it has one.
+  The count and the statement are lowered in the scope the statement stands
+  in: in a process, in a loop and in a task a call reaches; in the body of
+  a function the statement is an error at the control. A cycle delay waits
+  for the event of the default clocking block in scope (§14.11): clocking
+  blocks are not read, so elaboration reads a cycle delay without one and
+  reports nothing, where Verilator 5.054 refuses it, and which event is
+  waited for is the kernel's once clocking blocks are read. Elaboration
+  reads the type of the count nowhere, as the clause that gives it was not
+  found: a real and a string are held as written, where Verilator 5.054
+  reads a real and stops with an internal error on a string. A cycle delay
+  written inside an assignment, `x <= ##3 y;`, is still reported as not
+  elaborated yet. In the body of a constant function the statement is
+  reported by the typing layer as a timing control. The statement is of
+  IEEE 1800: read as Verilog-2005, `##` is no token the grammar has and
+  the statement is a syntax error of the parser. With the pinned
+  references, Verilator 5.054 runs a cycle delay as the standard says, in
+  a process and in a task, and Icarus Verilog 13.0 refuses every one with a
+  syntax error.
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records the two disagreements. The text of IEEE 1800 was not opened for
+  this increment: the clauses follow the syntax crate's citations.
 
 ## What is reported
 

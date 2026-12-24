@@ -888,7 +888,23 @@ table, under a heading that names the row: `What is not elaborated` and
 - The statement is of IEEE 1800: read as Verilog-2005, `randcase` is an identifier and the statement is a syntax error of the parser, as both references refuse it read as 1364-2005.
 - In the body of a constant function a `randcase` is reported by the typing layer as a verification statement.
 - With the pinned references, Verilator 5.054 runs a `randcase` and Icarus Verilog 13.0 refuses every one with a syntax error, under `-g2012`; Verilator 5.054 reads a weight that is a real where elaboration refuses it, and stops with an internal error on a string; two files under `docs/elaboration-coverage/disagreements/` record it.
-- Every other statement of IEEE 1800: `wait_order`, a cycle delay, `randsequence` and clocking block statements.
+- A `wait_order` (IEEE 1800 §15.5) is held on the statement as it is written, where it was reported as not elaborated yet: `StmtKind::WaitOrder` holds the named events it waits for, in the order they are written, and the statements of its action block, the one that runs when each event triggers in its turn and the one after `else`, lowered in the scope the statement stands in, as the statements around them are: in a process, in a loop, in a named block an action opens and in a task a call reaches; an action written `;` holds no statement.
+- Each event is a named event, as the event of a trigger is: a net, a variable and a constant are errors at the event with the code `event_control`, in the scope of the statement and through a hierarchy, and an array of events is not one event.
+- An `else` after the action of a `wait_order` is its own and not the `else` of an `if` the statement stands in; a `break` and a `continue` in an action control the loop the statement stands in, and a timing control in an action is an error in the body of a function, where the statement itself is one too.
+- The parser gives the list one event or more: `wait_order()` and `wait_order(a,)` are syntax errors, an event the parser could not read is held as an unread expression, and a `wait_order` where an expression is read, `if (wait_order(a, b))`, is a syntax error too, as Verilator 5.054 refuses it.
+- Whether the events trigger in their order, and which statement runs, is for the kernel to check as the design runs, which it does not yet.
+- The statement is of IEEE 1800: read as Verilog-2005, `wait_order` is an identifier and the statement is a syntax error of the parser, as both references refuse it read as 1364-2005.
+- In the body of a constant function a `wait_order` is reported by the typing layer as a wait.
+- Neither reference reads it: Icarus Verilog 13.0 refuses every `wait_order` with a syntax error, under `-g2012`, and Verilator 5.054 with `Unsupported: wait_order`; a file under `docs/elaboration-coverage/disagreements/` records it.
+- A cycle delay (IEEE 1800 §14.13), `## count statement`, is held on the statement as it is written, where it was reported as not elaborated yet: `StmtKind::CycleDelay` holds its count, a number, a name or an expression in parentheses (A.6.2), and its statement, when it has one, lowered in the scope the statement stands in: in a process, in a loop and in a task a call reaches.
+- In the body of a function the statement is an error at the control, and in the body of a constant function the typing layer reports it as a timing control.
+- A cycle delay waits for the event of the default clocking block in scope (§14.11), and clocking blocks are not read (the row of the clocking blocks): a cycle delay without one is read and reports nothing, where Verilator 5.054 refuses it, `Usage of cycle delays requires default clocking`; which event is waited for is the kernel's once clocking blocks are read.
+- Elaboration reads the type of the count nowhere: a real and a string are held as written, where Verilator 5.054 reads a real and stops with an internal error on a string.
+- The clause of the standard that gives the type of the count was not found in the text, which was not opened for this increment: the clauses follow the syntax crate's citations.
+- A cycle delay written inside an assignment, `x <= ##3 y;`, is still reported as not elaborated yet.
+- The statement is of IEEE 1800: read as Verilog-2005, `##` is no token the grammar has and the statement is a syntax error of the parser, as both references refuse it read as 1364-2005.
+- Verilator 5.054 runs a cycle delay as the standard says, in a process and in a task, with a count that is a number, a name and an expression in parentheses, and `##0` waits for none, where Icarus Verilog 13.0 refuses every one with a syntax error; two files under `docs/elaboration-coverage/disagreements/` record it.
+- Every other statement of IEEE 1800: `randsequence` and clocking block statements.
 
 **Tests**
 
@@ -945,6 +961,16 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential/randcase.rs::a_randcase_with_no_item_or_a_default_item_is_refused_as_the_references_refuse_it`
 - `tests/elaboration_differential/randcase.rs::a_weight_of_another_type_is_refused_where_verilator_reads_a_real`
 - `tests/elaboration_differential/randcase.rs::a_randcase_requires_systemverilog_as_the_references_do`
+- `tests/elaboration.rs::a_wait_order_is_held_with_its_events_and_its_action_block`
+- `tests/elaboration.rs::a_wait_order_requires_a_named_event_at_each_event`
+- `tests/elaboration.rs::the_statements_of_a_wait_order_follow_the_rules_of_the_statements_around`
+- `tests/elaboration.rs::a_cycle_delay_is_held_with_its_count_and_its_statement`
+- `tests/elaboration.rs::a_wait_order_and_a_cycle_delay_require_systemverilog`
+- `tests/elaboration_differential/wait_order_and_cycle_delay.rs::a_wait_order_is_refused_by_both_references_and_held_as_written`
+- `tests/elaboration_differential/wait_order_and_cycle_delay.rs::a_cycle_delay_is_run_by_verilator_and_refused_by_icarus`
+- `tests/elaboration_differential/wait_order_and_cycle_delay.rs::a_cycle_delay_without_a_default_clocking_is_refused_by_verilator`
+- `tests/elaboration_differential/wait_order_and_cycle_delay.rs::a_count_of_a_cycle_delay_is_held_as_written_where_verilator_reads_it`
+- `tests/elaboration_differential/wait_order_and_cycle_delay.rs::a_wait_order_and_a_cycle_delay_require_systemverilog_as_the_references_do`
 
 ### Tasks and functions
 

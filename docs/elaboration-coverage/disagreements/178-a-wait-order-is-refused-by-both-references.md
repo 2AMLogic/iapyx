@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A `wait_order`, `wait_order(a, b) n = n + 1; else n = n - 1;` for `event a, b`, in the branch of a `fork` block | refuses the statement with `syntax error`, under `-g2012` | `Unsupported: wait_order` | holds the events and the statements of its action block and reports nothing | IEEE 1800-2017 §15.5 gives the statement; neither reference reads it. Elaboration follows the standard, and whether the events trigger in their order is the kernel's. The regression is `tests/elaboration_differential/wait_order_and_cycle_delay.rs::a_wait_order_is_refused_by_both_references_and_held_as_written`. Measured on 2026-12-24 with Icarus Verilog 13.0 and Verilator 5.054, the pinned references |

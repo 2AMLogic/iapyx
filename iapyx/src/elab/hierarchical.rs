@@ -15,6 +15,7 @@ use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
 use super::decl::ConstantSite;
+use super::stmt::EventOperand;
 use super::subroutine::HeldCall;
 use super::{plan, Ctx, Elaborator, LexicalDeclaration, NonValueName};
 use crate::design::{
@@ -186,9 +187,9 @@ enum Check {
     Edge { edge: Edge, expr: ExprId, loc: Loc },
     /// A weight of a `randcase` is an integral expression.
     Weight { expr: ExprId, loc: Loc },
-    /// An event trigger names a named event.
-    Trigger {
-        nonblocking: bool,
+    /// An event trigger, or an event of a `wait_order`, names a named event.
+    Event {
+        operand_of: EventOperand,
         expr: ExprId,
         loc: Loc,
     },
@@ -392,18 +393,18 @@ impl Elaborator<'_> {
         self.check_later(ctx, Check::Weight { expr, loc });
     }
 
-    pub(super) fn check_trigger_later(
+    pub(super) fn check_event_later(
         &mut self,
         ctx: Ctx,
-        nonblocking: bool,
+        operand_of: EventOperand,
         expr: ExprId,
         operand: &SyntaxNode,
     ) {
         let loc = self.loc(operand);
         self.check_later(
             ctx,
-            Check::Trigger {
-                nonblocking,
+            Check::Event {
+                operand_of,
                 expr,
                 loc,
             },
@@ -1548,13 +1549,13 @@ impl Elaborator<'_> {
                     self.check_weight_type(loc, &ty);
                 }
             }
-            Check::Trigger {
-                nonblocking,
+            Check::Event {
+                operand_of,
                 expr,
                 loc,
             } => {
                 if let Some(ty) = self.stored_type(expr) {
-                    self.check_trigger_type(nonblocking, loc, &ty);
+                    self.check_event_type(operand_of, loc, &ty);
                 }
             }
             Check::BitQuery { name, operand } => self.check_string_operand(&name, operand),
