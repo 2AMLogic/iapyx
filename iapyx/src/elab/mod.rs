@@ -244,9 +244,6 @@ pub(crate) struct Elaborator<'a> {
     loop_variables: std::collections::HashSet<ObjectId>,
     /// Block labels and hierarchy declarations indexed in their declaring scope.
     non_value_names: HashMap<ScopeId, HashMap<String, NonValueName>>,
-    /// The scopes a block or a `for` header opens: what a declaration range
-    /// reads before it reads the scopes of the plan.
-    block_scopes: std::collections::HashSet<ScopeId>,
     procedural_blocks: ProceduralBlocks,
     /// The diagnostics already reported, by severity, code, position and
     /// message.
@@ -352,7 +349,6 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         refusals: None,
         loop_variables: std::collections::HashSet::new(),
         non_value_names: HashMap::new(),
-        block_scopes: std::collections::HashSet::new(),
         procedural_blocks: HashMap::new(),
         reported: std::collections::HashSet::new(),
         errors_at: std::collections::HashSet::new(),

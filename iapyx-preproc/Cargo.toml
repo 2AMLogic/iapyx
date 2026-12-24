@@ -17,7 +17,5 @@ path = "src/bin/iapyx-preproc.rs"
 [dependencies]
 iapyx-syntax.workspace = true
 
-[dev-dependencies]
-
-[target.'cfg(unix)'.dev-dependencies]
+[target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }

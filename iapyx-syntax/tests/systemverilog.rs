@@ -2634,6 +2634,119 @@ fn a_disable_names_an_element_of_an_array_of_instances_through_its_select() {
     assert_eq!(parsed.render("test.sv"), reported(&source));
 }
 
+/// The select a name but the last of the `hierarchical_identifier` a
+/// `disable` names takes is a `constant_bit_select` (IEEE 1800-2017 A.9.3;
+/// IEEE 1364-2005 A.9.3): one index, `a[1]`, which names one element of an
+/// array of instances. A part-select before a `.`, `disable a[1:0].b;`,
+/// names no element and is a syntax error at its `[`, read as IEEE 1800 as
+/// Verilog-2005, in any name of the path but the last and from `$root`.
+/// Icarus Verilog 13.0 and Verilator 5.054 refuse each form. The select
+/// stays in the tree and the statement is read on. A `:` inside the index
+/// of a bit-select, `a[q ? 1 : 0].b`, is part of the index, not of the
+/// select: Icarus Verilog 13.0 reads those.
+#[test]
+fn a_part_select_before_a_dot_in_the_target_of_a_disable_is_a_syntax_error() {
+    let source = |statement: &str| {
+        format!(
+            concat!(
+                "module leaf; integer c; endmodule\n",
+                "module top; leaf a[0:1](); localparam integer q = 1;\n",
+                "  initial begin\n",
+                "    {statement}\n",
+                "    c = 1;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            statement = statement
+        )
+    };
+    let message =
+        "a select before a `.` in the target of a `disable` takes one index, not a part-select";
+    // Each statement, the target it names and the part-select reported,
+    // which the source holds in the statement alone.
+    let refused = [
+        ("disable a[1:0].b;", "a[1:0].b", "[1:0]"),
+        ("disable a[0+:2].b;", "a[0+:2].b", "[0+:2]"),
+        ("disable a[1-:2].b;", "a[1-:2].b", "[1-:2]"),
+        ("disable $root.a[1:0].b;", "$root.a[1:0].b", "[1:0]"),
+        ("disable a[1].a[1:0].b;", "a[1].a[1:0].b", "[1:0]"),
+        ("disable a[1:0].b.c;", "a[1:0].b.c", "[1:0]"),
+        ("disable a[1][1:0].b;", "a[1][1:0].b", "[1:0]"),
+        ("disable a [ 1 : 0 ] . b;", "a [ 1 : 0 ] . b", "[ 1 : 0 ]"),
+    ];
+    let reported = |source: &str, part_select: &str| {
+        let (line, column) = position(source, part_select);
+        format!("test.sv:{line}:{column}: error: {message}\n")
+    };
+    for (statement, target, part_select) in refused {
+        let source = source(statement);
+        let parsed = round_trip(&source);
+        assert_eq!(
+            parsed.render("test.sv"),
+            reported(&source, part_select),
+            "{statement}"
+        );
+        let statements = initial_statements(&parsed);
+        assert_eq!(
+            statements
+                .iter()
+                .map(|stmt| stmt.kind().name())
+                .collect::<Vec<_>>(),
+            ["disable", "blocking"],
+            "{statement}"
+        );
+        let [disable, ..] = &statements[..] else {
+            panic!("{statement}: a statement")
+        };
+        assert!(disable.syntax().child_node(ERROR).is_none(), "{statement}");
+        let StmtKind::Disable(path) = disable.kind() else {
+            panic!("{statement}: the statement is a `disable`")
+        };
+        assert_eq!(
+            path.target()
+                .expect("the `disable` names a target")
+                .syntax()
+                .text(),
+            target,
+            "{statement}"
+        );
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!("{statement}: one diagnostic\n{}", parsed.render("test.sv"))
+        };
+        assert_eq!(
+            parsed.syntax().text_at(diagnostic.range),
+            "[",
+            "{statement}"
+        );
+    }
+
+    // Read as Verilog-2005, the same; `$root` is of IEEE 1800 alone.
+    for (statement, _, part_select) in refused
+        .into_iter()
+        .filter(|(statement, _, _)| !statement.contains("$root"))
+    {
+        let source = source(statement);
+        let parsed = Language::Verilog2005.parse(&source);
+        assert_eq!(
+            parsed.render("test.sv"),
+            reported(&source, part_select),
+            "{statement}"
+        );
+    }
+
+    // A `:` inside the index is the index's own: a conditional operator, a
+    // select of a name that stands in the index, and a part-select of one.
+    for statement in [
+        "disable a[q ? 1 : 0].b;",
+        "disable a[q[1:0]].b;",
+        "disable a[q[0]].b;",
+        "disable a[1 + 1].b;",
+        "disable a[1].b;",
+    ] {
+        ok(&source(statement));
+    }
+}
+
 #[test]
 fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
     // A.8.5 gives no left-hand side in parentheses, and no member of one:

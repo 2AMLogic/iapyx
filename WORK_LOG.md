@@ -12,6 +12,15 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #1060**: fix(syntax): refuse a part-select before a dot in a disable target
+- **PR #689**: fix(preproc): let an include find a path that is not a regular file
+- **PR #1048**: fix: refuse a header read of the name of a block of a function body
+- **Issue #1056** (closed): syntax: a part-select in the instance part of a disable target is accepted, disable a[1:0].b;
+- **Issue #687** (closed): preproc: `include "/dev/null"` is refused as not found, where both references read an empty file
+- **Issue #1038** (closed): A function header read of a name that a block of the body declares is taken from the enclosing scope, with no diagnostic
+- **PR #1055**: fix(syntax): read the instance select in the target of a disable
+- **Issue #1053** (closed): syntax: the target of a disable reads no instance select, disable a[1].b;
+- **Issue #1052** (closed): elab: a module instance with a drive strength reports a second error of a user-defined primitive
 - **PR #1050**: test(elab): give new differential tests and rows files of their own
 - **PR #1045**: fix(syntax): read `$unit::` names as targets and trigger events
 - **Issue #1046** (closed): The tail of the disagreement table and of elaboration_differential.rs conflicts between every pair of concurrent elaboration PRs

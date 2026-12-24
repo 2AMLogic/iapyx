@@ -27397,6 +27397,208 @@ fn block_labels_share_the_module_and_generate_declaration_namespace() {
     assert!(found.design.find("top.genblk01.x").is_some());
 }
 
+/// The label of a named block is a name of the scope the block is declared
+/// in (IEEE 1800-2017 §3.13 f), §23.9)). For a block of the body of a task
+/// or a function that is the scope of the subroutine, which the scope of the
+/// module or of the generate block around it encloses: a typedef, a genvar,
+/// an instance, a generate block or a function of the enclosing scope whose
+/// name the label spells is hidden there and is not declared twice, and the
+/// block is a scope of the subroutine under its label; a typedef is still a
+/// construct not elaborated yet. A label that spells a name of the scope the
+/// block itself is declared in is declared twice, at the label with a note
+/// at the first declaration: a genvar beside a process of the module or of
+/// a generate block, the genvar of a generate loop, a formal argument or a
+/// variable of the function, and the label of a sibling block. What the
+/// references make of each program is recorded in
+/// `tests/elaboration_differential/a_block_label_of_a_subroutine_body.rs`.
+#[test]
+fn a_block_label_of_a_subroutine_body_hides_a_name_of_the_scope_around_it() {
+    const SUB: &str = "module sub; endmodule\n";
+    const BOTH: &[Language] = &[Language::Verilog2005, Language::SystemVerilog];
+    const SV: &[Language] = &[Language::SystemVerilog];
+    let readers: [(Reader, &str, Language); 2] = [
+        (plain, "top.v", Language::Verilog2005),
+        (systemverilog, "top.sv", Language::SystemVerilog),
+    ];
+    // The subroutine whose body declares the block `T`, what calls it, and
+    // the name of the subroutine in the path of the block.
+    const SUBROUTINES: [(&str, &str, &str); 2] = [
+        (
+            "function automatic integer f;\n    input integer k;\n    \
+             begin : T integer r; r = k; f = r; end\n  endfunction\n",
+            "integer p;\n  initial p = f(1);\n",
+            "f",
+        ),
+        (
+            "task automatic t;\n    input integer k;\n    \
+             begin : T integer r; r = k; end\n  endtask\n",
+            "initial t(1);\n",
+            "t",
+        ),
+    ];
+    // What the scope around the subroutine declares as `T`, how it is
+    // written inside a generate block where that is otherwise, and the
+    // languages it is written in. `#` marks a typedef, the one of them
+    // elaboration does not read.
+    const DECLARED: [(&str, &str, Option<&str>, &[Language]); 5] = [
+        ("a genvar", "genvar T;\n  ", None, BOTH),
+        ("an instance", "sub T();\n  ", None, BOTH),
+        (
+            "a generate block",
+            "generate if (1) begin : T end endgenerate\n  ",
+            // A generate region does not nest: inside a generate block the
+            // block is written without the keyword.
+            Some("if (1) begin : T end\n  "),
+            BOTH,
+        ),
+        (
+            "a function",
+            "function integer T;\n    input integer a;\n    T = a;\n  endfunction\n  ",
+            None,
+            BOTH,
+        ),
+        ("a typedef", "#typedef logic [3:0] T;\n  ", None, SV),
+    ];
+    for (within, prefix, open, close, generate, places) in [
+        (
+            "the module",
+            "top",
+            "module top;\n  ",
+            "endmodule\n",
+            false,
+            BOTH,
+        ),
+        (
+            "a generate block",
+            "top.b",
+            "module top;\n  if (1) begin : b\n    ",
+            "  end\nendmodule\n",
+            true,
+            SV,
+        ),
+    ] {
+        for (subroutine, call, name) in SUBROUTINES {
+            for (what, declaration, nested, written) in DECLARED {
+                let declaration = nested.filter(|_| generate).unwrap_or(declaration);
+                let unread = what == "a typedef";
+                for (read, file, language) in readers {
+                    if !places.contains(&language) || !written.contains(&language) {
+                        continue;
+                    }
+                    let text = format!("{SUB}{open}{declaration}{subroutine}{call}{close}");
+                    let (program, _, typedef) = unmarked(&text, file);
+                    let found = read(&program);
+                    let at = format!("{what} of {within}, block of {name}, read as {language:?}");
+                    let expected: Vec<String> = unread
+                        .then(|| {
+                            format!(
+                                "{typedef}: a typedef (IEEE 1800 clause 6) is not elaborated yet"
+                            )
+                        })
+                        .into_iter()
+                        .collect();
+                    assert_eq!(errors_of(&found), expected, "{at}:\n{program}");
+                    // The label names the block, a scope of the subroutine.
+                    let block = format!("{prefix}.{name}.T");
+                    assert!(
+                        matches!(found.design.find(&block), Some(Found::Scope(_))),
+                        "{at}: `{block}` is not a scope:\n{program}"
+                    );
+                    if !unread {
+                        assert!(found.design.is_complete(), "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    // A label that spells a name of the scope the block itself is declared
+    // in is declared twice: `@` marks the label and `#` the first declaration.
+    const TWICE: [(&str, &str, &str, &[Language]); 7] = [
+        (
+            "g",
+            "a genvar of the module, beside a process",
+            "module top;\n  genvar #g;\n  initial begin : @g ; end\nendmodule\n",
+            BOTH,
+        ),
+        (
+            "g",
+            "a genvar of a generate block, beside a process of it",
+            concat!(
+                "module top;\n  generate if (1) begin : b\n    genvar #g;\n",
+                "    initial begin : @g ; end\n  end endgenerate\nendmodule\n",
+            ),
+            BOTH,
+        ),
+        (
+            "i",
+            "the genvar of a generate loop, beside a process of its block",
+            concat!(
+                "module top;\n  genvar i;\n",
+                "  #for (i = 0; i < 1; i = i + 1) begin : b\n",
+                "    initial begin : @i ; end\n  end\nendmodule\n",
+            ),
+            BOTH,
+        ),
+        (
+            "i",
+            "the genvar a generate loop declares, beside a process of its block",
+            concat!(
+                "module top;\n  #for (genvar i = 0; i < 1; i++) begin : b\n",
+                "    initial begin : @i ; end\n  end\nendmodule\n",
+            ),
+            SV,
+        ),
+        (
+            "a",
+            "a formal argument of the function",
+            concat!(
+                "module top;\n  function automatic integer f;\n    input integer #a;\n",
+                "    begin : @a ; f = 0; end\n  endfunction\n",
+                "  integer p;\n  initial p = f(1);\nendmodule\n",
+            ),
+            BOTH,
+        ),
+        (
+            "v",
+            "a variable of the function",
+            concat!(
+                "module top;\n  function automatic integer f;\n    input integer k;\n",
+                "    integer #v;\n    begin : @v ; f = 0; end\n  endfunction\n",
+                "  integer p;\n  initial p = f(1);\nendmodule\n",
+            ),
+            BOTH,
+        ),
+        (
+            "b",
+            "the label of a sibling block",
+            concat!(
+                "module top;\n  function automatic integer f;\n    input integer k;\n",
+                "    begin : #b ; f = 0; end\n    begin : @b ; end\n  endfunction\n",
+                "  integer p;\n  initial p = f(1);\nendmodule\n",
+            ),
+            BOTH,
+        ),
+    ];
+    for (name, what, text, languages) in TWICE {
+        for (read, file, language) in readers {
+            if !languages.contains(&language) {
+                continue;
+            }
+            let (program, twice, first) = unmarked(text, file);
+            let found = read(&program);
+            assert_eq!(
+                lines(&found),
+                [
+                    format!("{twice}: error: `{name}` is declared twice in one scope"),
+                    format!("{first}: note: it was declared here"),
+                ],
+                "{what}, read as {language:?}:\n{program}"
+            );
+        }
+    }
+}
+
 #[test]
 fn disable_binds_to_the_nearest_canonical_block_label() {
     for (outer, inner, target) in [("work", r"\work", "work"), (r"\work", "work", r"\work")] {
