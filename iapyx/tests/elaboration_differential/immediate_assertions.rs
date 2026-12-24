@@ -45,6 +45,14 @@ fn assertions_held(design: &Design) -> Vec<Shown> {
         .collect()
 }
 
+/// Whether the reference `name` is among `references`; `references()` has
+/// reported a missing one as skipped.
+fn has(references: &[(&str, PathBuf, String)], name: &str) -> bool {
+    references
+        .iter()
+        .any(|(simulator, _, _)| *simulator == name)
+}
+
 /// `$display("text");`.
 fn display(text: &str) -> Option<String> {
     Some(format!("$display(\"{text}\");"))
@@ -280,7 +288,6 @@ fn immediate_assertions_run_as_the_references_run_them() {
     // The loop runs once in each instance.
     expected.extend(["loop i=0", "loop i=1", "loop i=0", "loop i=1"].map(str::to_owned));
     expected.sort();
-    assert_eq!(printed.len(), 2, "both references are on `PATH`");
     for (simulator, printed) in printed {
         assert_eq!(printed, expected, "{simulator}");
     }
@@ -349,23 +356,28 @@ fn deferred_immediate_assertions_are_read_by_verilator_and_refused_by_icarus() {
     expected.sort();
     assert_eq!(design_held, expected, "{}", found.render());
 
+    let references = references();
     let work = Scratch::new("iapyx-elab", "deferred-immediate-assertions");
     let source = work.path().join("top.sv");
     fs::write(&source, PROGRAM).expect("the source");
-    let icarus = run_iverilog_as("-g2012", &source, work.path(), 0);
-    let Err(refused) = icarus else {
-        panic!("Icarus Verilog refuses a deferred immediate assertion");
-    };
-    assert!(
-        refused.contains("Deferred assertions are not supported"),
-        "{refused}"
-    );
-    let read = run_verilator_as(Some("1800-2017"), &source, work.path(), 1)
-        .expect("Verilator reads a deferred immediate assertion");
-    assert!(
-        lines(&read).contains(&"top end".to_owned()),
-        "Verilator runs the program to its end: {read}"
-    );
+    if has(&references, "iverilog") {
+        let icarus = run_iverilog_as("-g2012", &source, work.path(), 0);
+        let Err(refused) = icarus else {
+            panic!("Icarus Verilog refuses a deferred immediate assertion");
+        };
+        assert!(
+            refused.contains("Deferred assertions are not supported"),
+            "{refused}"
+        );
+    }
+    if has(&references, "verilator") {
+        let read = run_verilator_as(Some("1800-2017"), &source, work.path(), 1)
+            .expect("Verilator reads a deferred immediate assertion");
+        assert!(
+            lines(&read).contains(&"top end".to_owned()),
+            "Verilator runs the program to its end: {read}"
+        );
+    }
 }
 
 /// An immediate assertion is of IEEE 1800. Read as Verilog-2005, `assert`,
@@ -496,35 +508,32 @@ fn a_failed_assertion_without_an_action_stops_verilator_and_icarus_goes_on() {
     let work = Scratch::new("iapyx-elab", "failed-immediate-assertion");
     let source = work.path().join("top.sv");
     fs::write(&source, PROGRAM).expect("the source");
-    let icarus = run_iverilog_as("-g2012", &source, work.path(), 0);
-    let icarus = icarus.unwrap_or_else(|error| panic!("Icarus Verilog reads it: {error}"));
-    assert!(
-        lines(&icarus).contains(&"after".to_owned()),
-        "Icarus Verilog goes on: {icarus}"
-    );
-    assert!(
-        icarus.contains("ERROR: ") && icarus.contains("top.sv:4:"),
-        "Icarus Verilog reports the failure where it stands: {icarus}"
-    );
-    if references
-        .iter()
-        .all(|(simulator, _, _)| *simulator != "verilator")
-    {
-        // The test skips a reference that is not on `PATH`.
-        return;
+    if has(&references, "iverilog") {
+        let icarus = run_iverilog_as("-g2012", &source, work.path(), 0);
+        let icarus = icarus.unwrap_or_else(|error| panic!("Icarus Verilog reads it: {error}"));
+        assert!(
+            lines(&icarus).contains(&"after".to_owned()),
+            "Icarus Verilog goes on: {icarus}"
+        );
+        assert!(
+            icarus.contains("ERROR: ") && icarus.contains("top.sv:4:"),
+            "Icarus Verilog reports the failure where it stands: {icarus}"
+        );
     }
-    // The model Verilator builds stops on the failed assertion, and prints
-    // its report on its output: the test runs it to read that.
-    let model = build_verilator_as(Some("1800-2017"), &source, work.path(), 1)
-        .expect("Verilator builds the program");
-    let run = Command::new(&model).output().expect("run the model");
-    let out = String::from_utf8_lossy(&run.stdout).into_owned();
-    assert!(
-        !run.status.success(),
-        "the model stops on the failed assertion: {out}"
-    );
-    assert!(out.contains("Assertion failed"), "{out}");
-    assert!(!out.contains("after"), "{out}");
+    if has(&references, "verilator") {
+        // The model Verilator builds stops on the failed assertion, and
+        // prints its report on its output: the test runs it to read that.
+        let model = build_verilator_as(Some("1800-2017"), &source, work.path(), 1)
+            .expect("Verilator builds the program");
+        let run = Command::new(&model).output().expect("run the model");
+        let out = String::from_utf8_lossy(&run.stdout).into_owned();
+        assert!(
+            !run.status.success(),
+            "the model stops on the failed assertion: {out}"
+        );
+        assert!(out.contains("Assertion failed"), "{out}");
+        assert!(!out.contains("after"), "{out}");
+    }
 }
 
 /// An immediate assertion written as a branch of a `fork` block, directly
@@ -569,21 +578,26 @@ fn an_immediate_assertion_as_a_branch_of_a_fork_is_read_by_icarus_and_faults_ver
         "{}",
         found.render()
     );
+    let references = references();
     let work = Scratch::new("iapyx-elab", "assertion-in-a-fork-branch");
     let source = work.path().join("top.sv");
     fs::write(&source, PROGRAM).expect("the source");
-    let icarus = run_iverilog_as("-g2012", &source, work.path(), 0);
-    let icarus = icarus.unwrap_or_else(|error| panic!("Icarus Verilog reads it: {error}"));
-    let mut expected = [
-        "top.run done",
-        "top.run.branch assertion",
-        "top.run.branch other",
-    ];
-    expected.sort();
-    assert_eq!(lines(&icarus), expected, "{icarus}");
-    let verilator = run_verilator_as(Some("1800-2017"), &source, work.path(), 1);
-    let Err(faulted) = verilator else {
-        panic!("Verilator stops on an assertion in a branch of a `fork` block");
-    };
-    assert!(faulted.contains("internal fault"), "{faulted}");
+    if has(&references, "iverilog") {
+        let icarus = run_iverilog_as("-g2012", &source, work.path(), 0);
+        let icarus = icarus.unwrap_or_else(|error| panic!("Icarus Verilog reads it: {error}"));
+        let mut expected = [
+            "top.run done",
+            "top.run.branch assertion",
+            "top.run.branch other",
+        ];
+        expected.sort();
+        assert_eq!(lines(&icarus), expected, "{icarus}");
+    }
+    if has(&references, "verilator") {
+        let verilator = run_verilator_as(Some("1800-2017"), &source, work.path(), 1);
+        let Err(faulted) = verilator else {
+            panic!("Verilator stops on an assertion in a branch of a `fork` block");
+        };
+        assert!(faulted.contains("internal fault"), "{faulted}");
+    }
 }

@@ -1083,7 +1083,11 @@ impl Elaborator<'_> {
         let kind = match written.kind() {
             ast::AssertionKind::Assume => AssertionKind::Assume,
             ast::AssertionKind::Cover => AssertionKind::Cover,
-            _ => AssertionKind::Assert,
+            ast::AssertionKind::Assert => AssertionKind::Assert,
+            ast::AssertionKind::Restrict => {
+                self.unsupported(Section::Assertions, loc, "a `restrict` statement");
+                return self.unread_stmt(loc);
+            }
         };
         let deferred = if written.is_final() {
             Some(Deferred::Final)
@@ -1684,7 +1688,6 @@ fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
         WrittenKind::Cycle(..) => (Section::SvStatements, "a cycle delay"),
         WrittenKind::Expr(_) => (Section::SvStatements, "an expression statement"),
         WrittenKind::Assertion(_) => (Section::Assertions, "a concurrent assertion"),
-        WrittenKind::Immediate(_) => (Section::Assertions, "an `expect` statement"),
         WrittenKind::Randcase(_) => (Section::SvStatements, "a `randcase` statement"),
         WrittenKind::Randsequence(_) => (Section::SvStatements, "a `randsequence` statement"),
         _ => (Section::SvStatements, "a statement of IEEE 1800"),
