@@ -83,6 +83,8 @@ struct Formal {
     /// The default value the header writes for an input (IEEE 1800
     /// §13.5.4), read as IEEE 1800.
     default: Option<SyntaxNode>,
+    /// Whether the argument is `const ref` (IEEE 1800 §13.5.2).
+    constant: bool,
 }
 
 /// The arguments of a subroutine declared so far, in order.
@@ -1010,6 +1012,7 @@ impl Elaborator<'_> {
             view,
             can_complete,
             default,
+            constant,
         } = formal;
         let loc = view.loc;
         let key = identifier_key(&name);
@@ -1055,6 +1058,9 @@ impl Elaborator<'_> {
         if let Some(default) = default {
             formals.defaults.push((formals.arguments.len(), default));
         }
+        if constant {
+            self.const_ref_formals.insert(object);
+        }
         formals.arguments.push(Argument {
             name,
             direction,
@@ -1074,6 +1080,7 @@ impl Elaborator<'_> {
     /// Verilog-2005, a default is refused with the declaration.
     fn header_arguments(&mut self, ctx: Ctx, list: &ast::ArgList, formals: &mut Formals) {
         let mut previous: Option<(Direction, View)> = None;
+        let mut constant = false;
         for port in list.ports() {
             let node = port.syntax();
             // Read as Verilog-2005, a port of the header is a name alone.
@@ -1097,6 +1104,10 @@ impl Elaborator<'_> {
                 .and_then(direction_of)
                 .or(previous.as_ref().map(|(direction, _)| *direction))
                 .unwrap_or(Direction::Input);
+            // A name without a direction inherits `const` with it.
+            if port.direction().is_some() {
+                constant = port.is_const();
+            }
             if let Some(written) = &default {
                 if direction != Direction::Input {
                     self.unsupported(
@@ -1123,6 +1134,7 @@ impl Elaborator<'_> {
                 view: View { loc, ..view },
                 can_complete: false,
                 default,
+                constant,
             };
             self.declare_formal(ctx, formal, formals);
         }
@@ -1224,6 +1236,7 @@ impl Elaborator<'_> {
                 view: View { loc, ..view },
                 can_complete,
                 default: None,
+                constant: port.is_const(),
             };
             self.declare_formal(ctx, formal, formals);
         }
@@ -2426,15 +2439,24 @@ impl Elaborator<'_> {
                 ),
             );
         }
-        let formals: Vec<(String, Direction, Option<ExprId>)> = self
+        let formals: Vec<(String, Direction, ObjectId, Option<ExprId>)> = self
             .design()
             .subroutine(id)
             .arguments
             .iter()
-            .map(|formal| (formal.name.clone(), formal.direction, formal.default))
+            .map(|formal| {
+                let Argument {
+                    name,
+                    direction,
+                    object,
+                    default,
+                    ..
+                } = formal;
+                (name.clone(), *direction, *object, *default)
+            })
             .collect();
         let mut ordered = Vec::with_capacity(count);
-        for ((formal, direction, default), actual) in formals.into_iter().zip(bound) {
+        for ((formal, direction, object, default), actual) in formals.into_iter().zip(bound) {
             // An argument the call leaves out takes the default of its
             // declaration (IEEE 1800 §13.5.4), and is missing without one.
             let supplied = actual.and_then(|actual| actual.expr);
@@ -2486,6 +2508,9 @@ impl Elaborator<'_> {
                                  variable (IEEE 1800 §13.5.2)"
                             ),
                         );
+                    }
+                    Direction::Ref if !self.const_ref_formals.contains(&object) => {
+                        self.pass_by_ref(expr);
                     }
                     _ => {}
                 }

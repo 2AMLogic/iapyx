@@ -247,6 +247,8 @@ pub(crate) struct Elaborator<'a> {
     /// The loop variables of the `foreach` loops: each is read-only in the
     /// statement of its loop (IEEE 1800 §12.7.3).
     loop_variables: std::collections::HashSet<ObjectId>,
+    /// The formal arguments of subroutines declared `const ref`.
+    const_ref_formals: std::collections::HashSet<ObjectId>,
     /// The statements of the branches of the `if` statements being lowered
     /// that a constant condition of the instance leaves, innermost last:
     /// what the last of them holds cannot run, and a part select there is
@@ -371,6 +373,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         blocks: Vec::new(),
         refusals: None,
         loop_variables: std::collections::HashSet::new(),
+        const_ref_formals: std::collections::HashSet::new(),
         untaken: Vec::new(),
         non_value_names: HashMap::new(),
         procedural_blocks: HashMap::new(),

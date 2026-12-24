@@ -55,18 +55,16 @@ const RUN: &str = concat!(
 /// Icarus Verilog 13.0 refuses every clocking block with a syntax error,
 /// under `-g2012`, so Verilator is the reference. Elaboration holds the
 /// block with its event, its default skews and its signals, and the cycle
-/// delays with it as the default clocking block of the instance; what
-/// Verilator prints is pinned here, and the drive and the read through the
-/// block, `cb.q <= 3` and `cb.a`, are left to the hierarchical names.
+/// delays with it as the default clocking block of the instance, and the
+/// drive and the read through the block, `cb.q <= 3` and `cb.a`, as a
+/// clockvar of it; what Verilator prints is pinned here.
 #[test]
 fn clocking_blocks_are_run_by_verilator_and_refused_by_icarus() {
     let parsed = Language::SystemVerilog.parse(RUN);
     assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
     let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
-    let mut unread: Vec<&str> = found.unsupported().map(Section::id).collect();
-    unread.sort();
-    unread.dedup();
-    assert_eq!(unread, ["names"], "{}", found.render());
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
     let top = found.design.roots()[0];
     let blocks: Vec<_> = found.design.clocking_blocks_of(top).collect();
     let [block] = blocks[..] else {
@@ -86,6 +84,30 @@ fn clocking_blocks_are_run_by_verilator_and_refused_by_icarus() {
     let mut expected = ["## 2;", "## 1;", "## 1;"].map(str::to_owned);
     expected.sort();
     assert_eq!(cycle_delays(&found.design), expected, "{}", found.render());
+    // The drive and the read name the signals of the block.
+    let mut clockvars: Vec<String> = Vec::new();
+    for statement in found.design.stmts() {
+        let mut pending = statement.exprs();
+        while let Some(expr) = pending.pop() {
+            pending.extend(found.design.expr(expr).operands());
+            let ExprKind::Clockvar(var) = found.design.expr(expr).kind else {
+                continue;
+            };
+            let direction = found.design.clocking_signal(var).direction;
+            clockvars.push(if var.block == block {
+                format!("the block {direction:?}")
+            } else {
+                "another block".to_owned()
+            });
+        }
+    }
+    clockvars.sort();
+    assert_eq!(
+        clockvars,
+        ["the block Input", "the block Output"],
+        "{}",
+        found.render()
+    );
 
     let references = references();
     let work = Scratch::new("iapyx-elab", "clocking-block");

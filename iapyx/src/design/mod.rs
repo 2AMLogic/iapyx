@@ -41,7 +41,9 @@ use std::fmt;
 use crate::typing::scope::identifier_key;
 use iapyx_value::Vec4;
 
-pub use clocking::{ClockingBlock, ClockingDirection, ClockingSignal, ClockingSkew, SkewDelay};
+pub use clocking::{
+    ClockingBlock, ClockingDirection, ClockingSignal, ClockingSkew, ClockingVar, SkewDelay,
+};
 pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
 pub use expr::{BinaryOp, Callee, Const, Expr, ExprKind, Select, UnaryOp};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
@@ -716,6 +718,17 @@ impl Builder {
         self.design.exprs[id.index()].kind = ExprKind::Scope(found);
     }
 
+    /// Gives a name that leads to a signal of a clocking block the clockvar
+    /// it names, which is known when the whole hierarchy is lowered.
+    pub fn set_clocking_var(&mut self, id: ExprId, var: ClockingVar) {
+        self.design.exprs[id.index()].kind = ExprKind::Clockvar(var);
+    }
+
+    /// Gives a name that leads to a clocking block the block it names.
+    pub fn set_clocking_event(&mut self, id: ExprId, block: ClockingId) {
+        self.design.exprs[id.index()].kind = ExprKind::ClockingEvent(block);
+    }
+
     /// Gives an expression held for the path of a call through a hierarchy
     /// the call it stands for, which is known when every scope is lowered.
     pub fn set_expr(&mut self, id: ExprId, kind: ExprKind) {
@@ -1087,6 +1100,12 @@ impl Design {
 
     pub fn clocking_block(&self, id: ClockingId) -> &ClockingBlock {
         &self.clocking_blocks[id.index()]
+    }
+
+    /// The signal of a clocking block a clockvar names. Panics on a
+    /// clockvar that is not of this design.
+    pub fn clocking_signal(&self, var: ClockingVar) -> &ClockingSignal {
+        &self.clocking_block(var.block).signals[var.signal as usize]
     }
 
     /// The clocking blocks an instance declares, in the order they are
@@ -1635,6 +1654,8 @@ impl Design {
             | ExprKind::Concat(_)
             | ExprKind::Replicate { .. }
             | ExprKind::Select { .. }
+            | ExprKind::Clockvar(_)
+            | ExprKind::ClockingEvent(_)
             | ExprKind::Call { .. }
             | ExprKind::Unsupported => 14,
         }
@@ -1648,7 +1669,13 @@ impl Design {
         let expr = self.expr(id);
         let named = self.reference_names.contains_key(&id);
         match &expr.kind {
-            ExprKind::Ref(_) | ExprKind::Scope(_) | ExprKind::Unsupported if named => {
+            ExprKind::Ref(_)
+            | ExprKind::Scope(_)
+            | ExprKind::Clockvar(_)
+            | ExprKind::ClockingEvent(_)
+            | ExprKind::Unsupported
+                if named =>
+            {
                 out.push_str(&self.reference_names[&id]);
             }
             // A call through a hierarchy writes the path it was written
@@ -1661,6 +1688,8 @@ impl Design {
             }
             ExprKind::Unsupported => out.push_str("<unsupported>"),
             ExprKind::Scope(_) => out.push_str("<scope>"),
+            ExprKind::Clockvar(_) => out.push_str("<clockvar>"),
+            ExprKind::ClockingEvent(_) => out.push_str("<clocking block>"),
             ExprKind::Const(value) => self.write_const(out, value),
             ExprKind::Ref(object) => Self::write_identifier(out, &self.object(*object).name),
             ExprKind::Unary { op, operand } => {
@@ -2239,6 +2268,8 @@ impl Design {
             | ExprKind::Replicate { .. }
             | ExprKind::Select { .. }
             | ExprKind::Call { .. }
+            | ExprKind::Clockvar(_)
+            | ExprKind::ClockingEvent(_)
             | ExprKind::Unsupported => false,
         }
     }

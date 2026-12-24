@@ -19,9 +19,9 @@ use super::stmt::EventOperand;
 use super::subroutine::HeldCall;
 use super::{plan, Ctx, Elaborator, LexicalDeclaration, NonValueName};
 use crate::design::{
-    path_segments, Code, DefKind, Design, Diagnostic, Edge, Element, ExprId, ExprKind, Found,
-    InstanceId, Loc, ObjKind, ObjectId, ScopeId, Section, StmtId, StmtKind, SubroutineId,
-    SubroutineKind,
+    path_segments, ClockingDirection, ClockingId, ClockingVar, Code, DefKind, Design, Diagnostic,
+    Edge, Element, ExprId, ExprKind, Found, InstanceId, Loc, ObjKind, ObjectId, ScopeId, Section,
+    StmtId, StmtKind, SubroutineId, SubroutineKind,
 };
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{hierarchical_name_error, identifier_key};
@@ -133,6 +133,20 @@ struct Reference {
     selects: Vec<Loc>,
     /// Whether an assignment or a driver writes the object.
     written: bool,
+    /// Whether a nonblocking assignment writes it, `u.q <= 1;`, which is
+    /// the one way a signal of a clocking block is written (IEEE 1800
+    /// §14.16).
+    drive: bool,
+    /// The delay or the event control written inside that nonblocking
+    /// assignment, `u.q <= #5 1;`, which a clocking drive does not take.
+    drive_control: Option<Loc>,
+    /// Whether the name is the actual of a `ref` argument that is not
+    /// `const`, which lets the subroutine write it by any assignment.
+    by_ref: bool,
+    /// The item of an event control the name stands in, `@(cb)`: where the
+    /// path leads to a clocking block, the item waits for the clocking
+    /// event of the block.
+    event: Option<EventUse>,
     /// Whether the name is a whole argument of a system task or function,
     /// which can take a scope, `$dumpvars(0, top.u)`.
     argument: bool,
@@ -161,6 +175,14 @@ struct IndexSelect {
     value: Option<i64>,
     /// What reading the index reported, for a name that leads to a scope.
     diagnostics: Vec<Diagnostic>,
+}
+
+/// How the item of an event control a name stands in is written (IEEE 1800
+/// §9.4.2): the edge before the name, when there is one. A clocking block
+/// is the event of an item without an edge alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct EventUse {
+    pub edge: Option<Edge>,
 }
 
 /// A type an assignment compares: one that was known where the assignment
@@ -214,6 +236,8 @@ enum Node {
     Instance(InstanceId),
     /// A generate block, a named block, a task or a function.
     Scope(ScopeId),
+    /// A clocking block of an instance, or of a generate block of one.
+    Clocking(ClockingId),
 }
 
 /// Why a path leads nowhere.
@@ -229,6 +253,9 @@ enum Miss {
 enum Target {
     Object(ObjectId),
     Node(Node),
+    /// A signal of a clocking block the last name of the path names,
+    /// `cb.q`.
+    Clockvar(ClockingVar),
 }
 
 /// What a scope holds under one name: the elements of an array share the
@@ -278,6 +305,16 @@ impl Tree {
                 if let Some(named) = design.named_parent(Some(parent)) {
                     tree.add(named, &scope.name, Node::Scope(id));
                 }
+            }
+        }
+        for (index, block) in design.clocking_blocks().iter().enumerate() {
+            // A block without a name is no segment of a path.
+            if let Some(name) = &block.name {
+                tree.add(
+                    block.scope,
+                    name,
+                    Node::Clocking(ClockingId::from(index as u32)),
+                );
             }
         }
         for &root in design.roots() {
@@ -336,6 +373,55 @@ impl Elaborator<'_> {
     pub(super) fn write_reference(&mut self, expr: ExprId) {
         if let Some(&index) = self.references.by_expr.get(&expr) {
             self.references.met[index].written = true;
+        }
+    }
+
+    /// Notes that a nonblocking assignment writes the object of a
+    /// reference, `u.q <= 1;`, or of a reference among the parts of the
+    /// concatenation it writes: a clockvar is written so alone (IEEE 1800
+    /// §14.16). `control` is where the delay or the event control of the
+    /// assignment stands.
+    pub(super) fn drive_reference(&mut self, expr: ExprId, control: Option<Loc>) {
+        match &self.design().expr(expr).kind {
+            ExprKind::Select { base, .. } => self.drive_reference(*base, control),
+            ExprKind::Concat(parts) => {
+                let parts = parts.to_vec();
+                for part in parts {
+                    self.drive_reference(part, control);
+                }
+            }
+            _ => {
+                if let Some(&index) = self.references.by_expr.get(&expr) {
+                    let reference = &mut self.references.met[index];
+                    reference.drive = true;
+                    reference.drive_control = control;
+                }
+            }
+        }
+    }
+
+    /// Notes that a reference, or a select of one, is the actual of a `ref`
+    /// argument that is not `const` (IEEE 1800 §13.5.2). Only the rules of a
+    /// clockvar read this: it is no write of any other object.
+    pub(super) fn pass_by_ref(&mut self, mut expr: ExprId) {
+        while let ExprKind::Select { base, .. } = self.design().expr(expr).kind {
+            expr = base;
+        }
+        if let Some(&index) = self.references.by_expr.get(&expr) {
+            self.references.met[index].by_ref = true;
+        }
+    }
+
+    /// Notes that a name stands as an item of an event control, `@(cb)` and
+    /// `@(u.cb)`: where its path leads to a clocking block, the item waits
+    /// for the clocking event of the block and reads no value.
+    pub(super) fn event_item(&mut self, expr: ExprId, edge: Option<Edge>) {
+        let mut base = expr;
+        while let ExprKind::Select { base: inner, .. } = self.design().expr(base).kind {
+            base = inner;
+        }
+        if let Some(&index) = self.references.by_expr.get(&base) {
+            self.references.met[index].event = Some(EventUse { edge });
         }
     }
 
@@ -666,6 +752,10 @@ impl Elaborator<'_> {
             segments,
             selects: selects.iter().map(|select| self.loc(select)).collect(),
             written: false,
+            drive: false,
+            drive_control: None,
+            by_ref: false,
+            event: None,
             argument: false,
             index,
             held,
@@ -872,6 +962,14 @@ impl Elaborator<'_> {
         let reference = &indexed;
         let object = match self.find(tree, reference) {
             Ok(Target::Object(object)) => object,
+            Ok(Target::Node(Node::Clocking(block))) => {
+                self.clocking_block_named(tree, reference, block);
+                return;
+            }
+            Ok(Target::Clockvar(var)) => {
+                self.clocking_var_named(reference, var);
+                return;
+            }
             Ok(Target::Node(node)) => {
                 self.scope_as_value(tree, reference, node, loc);
                 return;
@@ -948,6 +1046,15 @@ impl Elaborator<'_> {
                     Code::Undeclared,
                     loc,
                     format!("`{name}` names an instance and cannot be called"),
+                );
+                return;
+            }
+            Ok(target @ (Target::Node(Node::Clocking(_)) | Target::Clockvar(_))) => {
+                let what = self.called_target(tree, &target);
+                self.error(
+                    Code::Undeclared,
+                    loc,
+                    format!("`{name}` names {what} and cannot be called"),
                 );
                 return;
             }
@@ -1037,6 +1144,15 @@ impl Elaborator<'_> {
                 );
                 return;
             }
+            Ok(target @ (Target::Node(Node::Clocking(_)) | Target::Clockvar(_))) => {
+                let what = self.called_target(tree, &target);
+                self.error(
+                    Code::Undeclared,
+                    loc,
+                    format!("`{name}` names {what} and cannot be disabled"),
+                );
+                return;
+            }
             Ok(Target::Object(object)) => {
                 let declared = self.design().object(object).loc;
                 self.report(
@@ -1117,6 +1233,7 @@ impl Elaborator<'_> {
                 let the = match node {
                     Node::Instance(_) => "an instance".to_owned(),
                     Node::Scope(_) => format!("a {}", self.called_node(tree, node).0),
+                    Node::Clocking(_) => "a clocking block".to_owned(),
                 };
                 self.error(
                     Code::Undeclared,
@@ -1128,6 +1245,9 @@ impl Elaborator<'_> {
             let found = match node {
                 Node::Instance(instance) => Found::Instance(instance),
                 Node::Scope(scope) => Found::Scope(scope),
+                Node::Clocking(_) => {
+                    unreachable!("a clocking block is read by `clocking_block_named`")
+                }
             };
             let expr = reference
                 .index
@@ -1143,12 +1263,98 @@ impl Elaborator<'_> {
         let the = match node {
             Node::Instance(_) => "an instance".to_owned(),
             Node::Scope(_) => format!("a {}", self.called_node(tree, node).0),
+            Node::Clocking(_) => "a clocking block".to_owned(),
         };
         self.error(
             Code::Undeclared,
             loc,
             format!("`{name}` names {the} and cannot be used as a value"),
         );
+    }
+
+    /// A path that ends at a clocking block: the event an item of an event
+    /// control waits for, `@(cb)`, `@(u.cb)` and `@(cb or negedge clk)`
+    /// (IEEE 1800 clause 14), and a value nowhere. An edge before the name
+    /// is refused, as Verilator 5.054 refuses it: the event of a block is
+    /// the one it is clocked on.
+    fn clocking_block_named(&mut self, tree: &Tree, reference: &Reference, block: ClockingId) {
+        let loc = self.design().expr(reference.expr).loc;
+        let name = reference_text(reference.root, &reference.segments);
+        let Some(event) = reference.event else {
+            let what = self.called_node(tree, Node::Clocking(block)).0;
+            self.error(
+                Code::Undeclared,
+                loc,
+                format!("`{name}` names {what} and cannot be used as a value"),
+            );
+            return;
+        };
+        if let Some(&select) = reference.selects.first() {
+            self.error(
+                Code::Undeclared,
+                select,
+                format!("`{name}` names a clocking block, and a select of it names no variable"),
+            );
+            return;
+        }
+        if let Some(edge) = event.edge {
+            self.error(
+                Code::EventControl,
+                loc,
+                format!(
+                    "`{}` requires an integral expression, and `{name}` names a clocking block \
+                     (IEEE 1800 §9.4.2)",
+                    edge.keyword()
+                ),
+            );
+            return;
+        }
+        self.builder.set_clocking_event(reference.expr, block);
+    }
+
+    /// A path that ends at a signal of a clocking block, `cb.q`, `u.cb.q`
+    /// and `g.cb.q`: the clockvar, read where the expression stands or
+    /// driven where a nonblocking assignment writes it (IEEE 1800 §14.3,
+    /// §14.16). An `input` signal is sampled and not driven, an `output`
+    /// signal driven and not read, and an `inout` signal both; a clockvar is
+    /// written by a nonblocking assignment alone.
+    fn clocking_var_named(&mut self, reference: &Reference, var: ClockingVar) {
+        let direction = self.design().clocking_signal(var).direction;
+        let name = reference_text(reference.root, &reference.segments);
+        let loc = self.design().expr(reference.expr).loc;
+        if let Some(control) = reference.drive_control {
+            self.error(
+                Code::Clocking,
+                control,
+                format!(
+                    "`{name}` is a clockvar, and its drive takes a cycle delay alone, no other \
+                     delay and no event control (IEEE 1800 §14.16)"
+                ),
+            );
+        }
+        if (reference.written || reference.by_ref) && !reference.drive {
+            self.error(
+                Code::Clocking,
+                loc,
+                format!(
+                    "`{name}` is a signal of a clocking block, which a nonblocking assignment \
+                     alone writes, `cb.q <= 1;` (IEEE 1800 §14.16)"
+                ),
+            );
+        } else if reference.drive && direction == ClockingDirection::Input {
+            self.error(
+                Code::Clocking,
+                loc,
+                format!("`{name}` is an input clockvar and cannot be driven (IEEE 1800 §14.3)"),
+            );
+        } else if !reference.written && direction == ClockingDirection::Output {
+            self.error(
+                Code::Clocking,
+                loc,
+                format!("`{name}` is an output clockvar and cannot be read (IEEE 1800 §14.3)"),
+            );
+        }
+        self.builder.set_clocking_var(reference.expr, var);
     }
 
     /// An object of an automatic task or function has no hierarchical name,
@@ -1338,9 +1544,15 @@ impl Elaborator<'_> {
     fn descend(&self, tree: &Tree, mut node: Node, rest: &[Segment]) -> Result<Target, Miss> {
         for (position, segment) in rest.iter().enumerate() {
             let last = position + 1 == rest.len();
+            // A clocking block declares its signals alone, `cb.q`.
+            if let Node::Clocking(block) = node {
+                let after = rest.get(position + 1);
+                return Self::clockvar_of(self.design(), block, segment, after);
+            }
             let scope = match node {
                 Node::Instance(instance) => self.design().instance(instance).scope,
                 Node::Scope(scope) => Some(scope),
+                Node::Clocking(_) => None,
             };
             let object = scope.and_then(|scope| self.design().lookup(scope, &segment.name));
             match (object, last) {
@@ -1382,6 +1594,48 @@ impl Elaborator<'_> {
         Ok(Target::Node(node))
     }
 
+    /// The name after a clocking block in a path: the signal of the block
+    /// it names, `cb.q`, where it is the last name (IEEE 1800 §14.2.2).
+    fn clockvar_of(
+        design: &Design,
+        block: ClockingId,
+        segment: &Segment,
+        after: Option<&Segment>,
+    ) -> Result<Target, Miss> {
+        let held = design.clocking_block(block);
+        let name = held.name.clone().unwrap_or_default();
+        let signal = held
+            .signals
+            .iter()
+            .position(|signal| identifier_key(&signal.name) == identifier_key(&segment.name));
+        let fault = |message: String| {
+            Miss::Fault(Diagnostic::error(Code::Undeclared, segment.loc, message))
+        };
+        match (signal, after) {
+            (Some(signal), None) => Ok(Target::Clockvar(ClockingVar {
+                block,
+                signal: signal as u32,
+            })),
+            (Some(_), Some(after)) => Err(fault(format!(
+                "`{name}.{}` names a signal of a clocking block, which has no member `{}`",
+                segment.name, after.name
+            ))),
+            (None, _) => Err(fault(format!(
+                "the clocking block `{name}` declares no `{}`",
+                segment.name
+            ))),
+        }
+    }
+
+    /// What a diagnostic calls what a path leads to besides an object.
+    fn called_target(&self, tree: &Tree, target: &Target) -> &'static str {
+        match target {
+            Target::Node(node) => self.called_node(tree, *node).0,
+            Target::Clockvar(_) => "a signal of a clocking block",
+            Target::Object(_) => "an object",
+        }
+    }
+
     /// What a diagnostic calls a node: a module by its definition's name, so
     /// each instance of it reports the same, and a block by its own.
     fn called_node(&self, tree: &Tree, node: Node) -> (&'static str, String) {
@@ -1412,6 +1666,14 @@ impl Elaborator<'_> {
                 };
                 (what, name)
             }
+            Node::Clocking(block) => (
+                "a clocking block",
+                design
+                    .clocking_block(block)
+                    .name
+                    .clone()
+                    .unwrap_or_default(),
+            ),
         }
     }
 
@@ -1419,8 +1681,8 @@ impl Elaborator<'_> {
 
     /// Whether a scope declares `name` in something elaboration did not
     /// read, so that a path through it is a gap and no error: an instance
-    /// that was reported, a port of an interface, a clocking block, a block
-    /// of a statement that was not read or of a subroutine no call reaches.
+    /// that was reported, a port of an interface, a block of a statement
+    /// that was not read or of a subroutine no call reaches.
     fn declares_unread(&self, tree: &Tree, scope: ScopeId, name: &str) -> bool {
         let key = identifier_key(name);
         if matches!(
@@ -1587,6 +1849,7 @@ fn is_unread_item(item: &Item) -> bool {
             | Item::Timeunit(_)
             | Item::ExternHeader(_)
             | Item::Error(_)
+            | Item::Clocking(_)
     )
 }
 

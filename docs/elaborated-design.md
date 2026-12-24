@@ -1519,20 +1519,37 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   names no block and a skew written `#2step` are errors with the code
   `clocking`, each where it stands, as Verilator 5.054 refuses each; a
   block whose name another declaration has is a name declared twice, and a
-  signal that names nothing an undeclared name. A clocking block statement
-  and a clocking block as the event of an event control, `@(cb)`, are
-  reported where they stand; a drive and a read through a block,
-  `cb.q <= 3;` and `cb.a`, are hierarchical names not elaborated yet. A
+  signal that names nothing an undeclared name. A drive and a read through
+  a block, `cb.q <= 3;` and `cb.a` (§14.3, §14.16), are the clockvar they
+  name, `ExprKind::Clockvar`: the signal of the block by its position among
+  its signals, which `Design::clocking_signal` gives, with the skews it
+  takes there. A drive is the nonblocking assignment it is written as, with
+  the clockvar on its left; a read is the clockvar in its expression, of the
+  type of its signal; a select of a clockvar is a select of it. An `input`
+  signal is not driven and an `output` signal not read, and a clockvar is
+  written by a nonblocking assignment alone: each break is an error at the
+  clockvar with the code `clocking`. A clocking block named in an event
+  control, `@(cb)`, `@cb` and `@(u.cb)`, is `ExprKind::ClockingEvent`, the
+  expression of the item that waits for the clocking event of the block; an
+  edge before it is an error with the code `event_control`. The block is
+  reached as any name is, through an instance, an element of an instance
+  array and a generate block; a block is no value, and a `disable` of one is
+  refused as of an instance. A clocking block statement,
+  `clocking cb; ... endclocking`, is reported where it stands. A
   concurrent assertion, a `property`, a `sequence` or a `let` written among
   the items of a block is reported where it stands, under its own section.
   With the pinned references, Verilator 5.054 reads a clocking block and
   Icarus Verilog 13.0 refuses every one with a syntax error, under
   `-g2012`; Verilator 5.054 refuses a default clocking block declared
   after the cycle delay that waits for it, which elaboration reads, and an
-  edge written in a skew, which elaboration holds.
+  edge written in a skew, which elaboration holds. Verilator 5.054 runs
+  the drives and the events of a block, reads `disable cb;`, which
+  elaboration refuses, and gives a read of an input clockvar a sampled
+  value of its own, which is the kernel's to read by the standard.
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
-  records it. The text of IEEE 1800 was not opened for this increment: the
-  clauses follow the syntax crate's citations.
+  records it. The text of IEEE 1800 was not opened for the increments of the
+  clocking blocks: the clauses follow the syntax crate's citations and the
+  clauses Verilator 5.054 cites.
 
 ## What is reported
 

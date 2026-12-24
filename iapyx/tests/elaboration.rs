@@ -45005,3 +45005,382 @@ fn a_clocking_block_requires_systemverilog() {
         .parse("module top; logic x; clocking cb @(posedge x); endclocking endmodule\n");
     assert!(!parsed.is_ok(), "{}", parsed.render("top.v"));
 }
+
+/// The clockvars and the clocking events the statements of a design hold:
+/// each with its block and, for a clockvar, the name of its signal.
+fn clocking_uses(found: &Elaborated) -> Vec<String> {
+    let mut uses = Vec::new();
+    for (at, statement) in found.design.stmts().iter().enumerate() {
+        let mut pending = statement.exprs();
+        while let Some(id) = pending.pop() {
+            pending.extend(expr(found, id).operands());
+            match &expr(found, id).kind {
+                ClockingEvent(block) => uses.push(format!(
+                    "{}: the event of `{}`",
+                    found.design.stmt_text(StmtId::from(at as u32)),
+                    found
+                        .design
+                        .clocking_block(*block)
+                        .name
+                        .as_deref()
+                        .unwrap_or("")
+                )),
+                Clockvar(var) => uses.push(format!(
+                    "{}: the {} signal `{}`",
+                    found.design.stmt_text(StmtId::from(at as u32)),
+                    match found.design.clocking_signal(*var).direction {
+                        ClockingDirection::Input => "input",
+                        ClockingDirection::Output => "output",
+                        ClockingDirection::Inout => "inout",
+                    },
+                    found.design.clocking_signal(*var).name
+                )),
+                _ => {}
+            }
+        }
+    }
+    uses.sort();
+    uses
+}
+
+/// A drive through a clocking block, `cb.q <= 3;`, is held as the
+/// nonblocking assignment it is written as, with the clockvar it drives on
+/// its left (IEEE 1800 §14.16): `ExprKind::Clockvar` names the signal of
+/// the block by its position, and the signal says which net or variable it
+/// drives and with which skew. A read through the block, `cb.a`, is the
+/// clockvar in the expression it stands in. A clocking block named in an
+/// event control, `@(cb)`, is held as the item's expression,
+/// `ExprKind::ClockingEvent`: the control waits for the clocking event of
+/// the block, with its `iff` condition. The block is reached as any name
+/// is: through an instance, `u.cb.dout`, and through a generate block,
+/// `g.cb.q`; and a drive stands in a task a call reaches as in a process.
+#[test]
+fn a_drive_and_a_read_through_a_clocking_block_name_its_signal() {
+    let found = systemverilog(concat!(
+        "module leaf;\n",
+        "  logic clk = 0;\n",
+        "  int dout;\n",
+        "  default clocking cb @(posedge clk);\n",
+        "    output #2 dout;\n",
+        "  endclocking\n",
+        "endmodule\n",
+        "module top;\n",
+        "  logic clk = 0;\n",
+        "  logic [7:0] a = 0;\n",
+        "  int q;\n",
+        "  default clocking cb @(posedge clk);\n",
+        "    default input #1step output #1;\n",
+        "    input a;\n",
+        "    output q;\n",
+        "  endclocking\n",
+        "  leaf u();\n",
+        "  if (1) begin : g\n",
+        "    clocking cb @(posedge clk);\n",
+        "      output q;\n",
+        "    endclocking\n",
+        "  end\n",
+        "  task automatic drive(input int v);\n",
+        "    cb.q <= v;\n",
+        "  endtask\n",
+        "  initial begin\n",
+        "    @(cb);\n",
+        "    cb.q <= 3;\n",
+        "    q = $countones(cb.a) + (cb.a[3:0] == 4'hf);\n",
+        "    u.cb.dout <= 7;\n",
+        "    g.cb.q <= 1;\n",
+        "    drive(4);\n",
+        "    @(u.cb or negedge clk);\n",
+        "    @cb;\n",
+        "    @(cb iff q);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let body = initial_body(&found, "top");
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("an initial block")
+    };
+    let written: Vec<String> = stmts.iter().map(|id| found.design.stmt_text(*id)).collect();
+    assert_eq!(
+        written,
+        [
+            "@(cb);",
+            "cb.q <= 3;",
+            "q = $countones(cb.a) + (cb.a[3:0] == 4'd15);",
+            "u.cb.dout <= 7;",
+            "g.cb.q <= 1;",
+            "drive(4);",
+            "@(u.cb or negedge clk);",
+            "@(cb);",
+            "@(cb iff q);",
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        clocking_uses(&found),
+        [
+            "@(cb iff q);: the event of `cb`",
+            "@(cb);: the event of `cb`",
+            "@(cb);: the event of `cb`",
+            "@(u.cb or negedge clk);: the event of `cb`",
+            "cb.q <= 3;: the output signal `q`",
+            "cb.q <= v;: the output signal `q`",
+            "g.cb.q <= 1;: the output signal `q`",
+            "q = $countones(cb.a) + (cb.a[3:0] == 4'd15);: the input signal `a`",
+            "q = $countones(cb.a) + (cb.a[3:0] == 4'd15);: the input signal `a`",
+            "u.cb.dout <= 7;: the output signal `dout`",
+        ],
+        "{}",
+        found.render()
+    );
+    // The drive names the block's own signal, and that the net or variable.
+    let StmtKind::Assign {
+        blocking,
+        lhs,
+        rhs,
+        control,
+    } = &stmt(&found, stmts[1]).kind
+    else {
+        panic!("an assignment")
+    };
+    assert!(!blocking && control.is_none());
+    let Clockvar(var) = &expr(&found, *lhs).kind else {
+        panic!("a clockvar")
+    };
+    let top = instance(&found, "top");
+    let block = found.design.default_clocking_of(top).expect("a default");
+    assert_eq!(var.block, block);
+    assert_eq!(var.signal, 1);
+    let signal = found.design.clocking_signal(*var);
+    assert_eq!(signal.name, "q");
+    assert_eq!(signal.direction, ClockingDirection::Output);
+    assert!(matches!(expr(&found, *rhs).kind, Const(_)));
+    // The one the read names is the block's input.
+    let [drive] = found
+        .design
+        .subroutines()
+        .iter()
+        .filter(|subroutine| subroutine.name == "drive")
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("the task `drive`")
+    };
+    assert_eq!(
+        statements_of(&found, drive.body.expect("a body")),
+        ["cb.q <= v;"],
+        "{}",
+        found.render()
+    );
+    // A clocking event is the item of the control, with no edge, and its
+    // condition is the expression after `iff`.
+    let StmtKind::Event { control, body } = &stmt(&found, stmts[8]).kind else {
+        panic!("an event control")
+    };
+    assert!(body.is_none());
+    let [item] = &control.items[..] else {
+        panic!("one item")
+    };
+    assert!(item.edge.is_none());
+    assert!(matches!(expr(&found, item.expr).kind, ClockingEvent(_)));
+    assert_eq!(refers(&found, item.cond.expect("`iff q`")), "q");
+    let StmtKind::Event { control, .. } = &stmt(&found, stmts[6]).kind else {
+        panic!("an event control")
+    };
+    let [first, second] = &control.items[..] else {
+        panic!("two items")
+    };
+    let leaf = found
+        .design
+        .clocking_blocks_of(instance(&found, "top.u"))
+        .next();
+    assert_eq!(expr(&found, first.expr).kind, ClockingEvent(leaf.unwrap()));
+    assert_eq!(second.edge, Some(Edge::Negedge));
+}
+
+/// The rules of a clocking drive and of a read through a block (IEEE 1800
+/// §14.3, §14.16): an `input` signal is not driven, an `output` signal is
+/// not read, and a clockvar is written by a nonblocking assignment alone.
+/// A blocking assignment, an operator assignment, an increment, `force`,
+/// a continuous assignment and an output argument of a task are each an
+/// error at the clockvar, with the code `clocking`; a name that is no
+/// signal of the block is an undeclared name.
+#[test]
+fn the_rules_of_a_clocking_drive_and_a_read_are_errors_with_the_code_clocking() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  logic clk = 0;\n",
+        "  logic [7:0] a = 0;\n",
+        "  int q;\n",
+        "  default clocking cb @(posedge clk);\n",
+        "    default input #1step output #0;\n",
+        "    input a;\n",
+        "    output q;\n",
+        "  endclocking\n",
+        "  task t(output int v);\n",
+        "  endtask\n",
+        "  initial begin\n",
+        "    cb.a <= 1;\n",
+        "    cb.q = 1;\n",
+        "    cb.q += 1;\n",
+        "    q = cb.q;\n",
+        "    force cb.q = 1;\n",
+        "    cb.nope <= 1;\n",
+        "    t(cb.q);\n",
+        "  end\n",
+        "  assign cb.q = 1;\n",
+        "  task r(ref logic [7:0] v, w);\n",
+        "  endtask\n",
+        "  initial begin\n",
+        "    cb.q++;\n",
+        "    cb.q <= #5 1;\n",
+        "    cb.q <= @(posedge clk) 1;\n",
+        "    cb.q <= repeat (2) @(posedge clk) 1;\n",
+        "    r(cb.a, cb.a);\n",
+        "    a <= #5 1;\n",
+        "    r(a, a);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let mut held: Vec<String> = problems(&found, Severity::Error);
+    held.sort();
+    assert_eq!(
+        held,
+        [
+            "top.sv:13:5: `cb.a` is an input clockvar and cannot be driven (IEEE 1800 §14.3)",
+            "top.sv:14:5: `cb.q` is a signal of a clocking block, which a nonblocking assignment alone writes, `cb.q <= 1;` (IEEE 1800 §14.16)",
+            "top.sv:15:5: `cb.q` is a signal of a clocking block, which a nonblocking assignment alone writes, `cb.q <= 1;` (IEEE 1800 §14.16)",
+            "top.sv:15:5: `cb.q` is an output clockvar and cannot be read (IEEE 1800 §14.3)",
+            "top.sv:16:9: `cb.q` is an output clockvar and cannot be read (IEEE 1800 §14.3)",
+            "top.sv:17:11: `cb.q` is a signal of a clocking block, which a nonblocking assignment alone writes, `cb.q <= 1;` (IEEE 1800 §14.16)",
+            "top.sv:18:8: the clocking block `cb` declares no `nope`",
+            "top.sv:19:7: `cb.q` is a signal of a clocking block, which a nonblocking assignment alone writes, `cb.q <= 1;` (IEEE 1800 §14.16)",
+            "top.sv:21:10: `cb.q` is a signal of a clocking block, which a nonblocking assignment alone writes, `cb.q <= 1;` (IEEE 1800 §14.16)",
+            "top.sv:25:5: `cb.q` is a signal of a clocking block, which a nonblocking assignment alone writes, `cb.q <= 1;` (IEEE 1800 §14.16)",
+            "top.sv:25:5: `cb.q` is an output clockvar and cannot be read (IEEE 1800 §14.3)",
+            "top.sv:26:13: `cb.q` is a clockvar, and its drive takes a cycle delay alone, no other delay and no event control (IEEE 1800 §14.16)",
+            "top.sv:27:13: `cb.q` is a clockvar, and its drive takes a cycle delay alone, no other delay and no event control (IEEE 1800 §14.16)",
+            "top.sv:28:13: `cb.q` is a clockvar, and its drive takes a cycle delay alone, no other delay and no event control (IEEE 1800 §14.16)",
+            "top.sv:29:13: `cb.a` is a signal of a clocking block, which a nonblocking assignment alone writes, `cb.q <= 1;` (IEEE 1800 §14.16)",
+            "top.sv:29:7: `cb.a` is a signal of a clocking block, which a nonblocking assignment alone writes, `cb.q <= 1;` (IEEE 1800 §14.16)",
+        ],
+        "{}",
+        found.render()
+    );
+    assert!(found
+        .diagnostics
+        .iter()
+        .all(|diagnostic| matches!(diagnostic.code, Code::Clocking | Code::Undeclared)));
+    assert!(found.unsupported().next().is_none(), "{}", found.render());
+}
+
+/// A `const ref` argument reads its actual, so an input clockvar passed to
+/// one is no write: the declaration, not elaborated yet, is all there is.
+#[test]
+fn an_input_clockvar_passed_to_a_const_ref_argument_is_not_written() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  logic clk = 0;\n",
+        "  logic [7:0] a = 0;\n",
+        "  clocking cb @(posedge clk);\n",
+        "    input a;\n",
+        "  endclocking\n",
+        "  task k(const ref logic [7:0] v, w);\n",
+        "  endtask\n",
+        "  initial k(cb.a, cb.a);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:7:10: a const variable (IEEE 1800 clause 6) is not elaborated yet"],
+        "{}",
+        found.render()
+    );
+}
+
+/// A clocking block is reached through the hierarchy as any name is:
+/// `u[0].cb.q <= 7;` drives the signal of the block of that element of the
+/// instance array, and `@(top.u[0].cb)` waits for its clocking event. A
+/// clocking block is no value, takes no select and cannot be disabled or
+/// given an edge; each is an error at the name, as `disable` of an
+/// instance, of the module around the statement and of a generate block is.
+#[test]
+fn a_clocking_block_is_reached_through_the_hierarchy_and_is_no_value() {
+    let found = systemverilog(concat!(
+        "module leaf;\n",
+        "  logic clk = 0;\n",
+        "  int q;\n",
+        "  clocking cb @(posedge clk);\n",
+        "    output q;\n",
+        "  endclocking\n",
+        "endmodule\n",
+        "module top;\n",
+        "  logic clk = 0;\n",
+        "  clocking cb @(posedge clk);\n",
+        "  endclocking\n",
+        "  leaf u[1:0]();\n",
+        "  initial begin\n",
+        "    @(u[0].cb);\n",
+        "    u[0].cb.q <= 7;\n",
+        "    @(top.u[0].cb);\n",
+        "    disable cb;\n",
+        "    disable u[0].cb;\n",
+        "    u.cb.q <= 1;\n",
+        "    u[0].cb <= 1;\n",
+        "    @(u[0].cb[0]);\n",
+        "    @(posedge u[0].cb);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let mut errors: Vec<String> = problems(&found, Severity::Error);
+    errors.sort();
+    assert_eq!(
+        errors,
+        [
+            "top.sv:17:5: `cb` names a clocking block and cannot be disabled",
+            "top.sv:18:5: `u[0].cb` names a clocking block and cannot be disabled",
+            "top.sv:19:5: `u` is an array: a hierarchical name selects one element of it with an index (IEEE 1800 §23.6)",
+            "top.sv:20:5: `u[0].cb` names a clocking block and cannot be used as a value",
+            "top.sv:21:14: `u[0].cb` names a clocking block, and a select of it names no variable",
+            "top.sv:22:15: `posedge` requires an integral expression, and `u[0].cb` names a clocking block (IEEE 1800 §9.4.2)",
+        ],
+        "{}",
+        found.render()
+    );
+    let body = initial_body(&found, "top");
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("an initial block")
+    };
+    assert_eq!(
+        stmts[..3]
+            .iter()
+            .map(|id| found.design.stmt_text(*id))
+            .collect::<Vec<_>>(),
+        ["@(u[0].cb);", "u[0].cb.q <= 7;", "@(top.u[0].cb);"],
+        "{}",
+        found.render()
+    );
+    let StmtKind::Assign { lhs, .. } = &stmt(&found, stmts[1]).kind else {
+        panic!("an assignment")
+    };
+    let Clockvar(var) = &expr(&found, *lhs).kind else {
+        panic!("a clockvar")
+    };
+    assert_eq!(found.design.clocking_signal(*var).name, "q");
+    let [element] = found
+        .design
+        .instances()
+        .iter()
+        .enumerate()
+        .filter(|(_, instance)| instance.name == "u[0]")
+        .map(|(at, _)| iapyx::design::InstanceId::from(at as u32))
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("the element `u[0]` is named as the array writes it")
+    };
+    assert_eq!(
+        found.design.clocking_blocks_of(element).collect::<Vec<_>>(),
+        [var.block]
+    );
+}

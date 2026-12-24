@@ -1363,6 +1363,15 @@ impl Elaborator<'_> {
             }
         };
         let control = self.timing_control(ctx, node);
+        // A clockvar is written by a nonblocking assignment alone (IEEE
+        // 1800 §14.16).
+        if !blocking {
+            let written = node
+                .children()
+                .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL))
+                .map(|child| self.loc(&child));
+            self.drive_reference(lhs, written);
+        }
         let kind = StmtKind::Assign {
             blocking,
             lhs,
@@ -1685,19 +1694,20 @@ impl Elaborator<'_> {
                 let name = operand.as_ref().and_then(super::expr::simple_name);
                 let expr = match (edge, name) {
                     // `@(cb)` waits for the clocking event of the block
-                    // (IEEE 1800 §14.2): not read yet.
-                    (None, Some(name))
-                        if item.cond.is_none() && self.names_a_clocking_block(ctx, name, loc) =>
-                    {
-                        self.unsupported(
-                            Section::Clocking,
-                            loc,
-                            "a clocking block as the event of an event control",
-                        );
-                        self.unread_expr(loc)
+                    // (IEEE 1800 clause 14): the name is held for the
+                    // resolution, as a name through a hierarchy is.
+                    (None, Some(name)) if self.names_a_clocking_block(ctx, name, loc) => {
+                        match item.expr.descendant(PATH_EXPR) {
+                            Some(path) => self.dotted_name(ctx, &path, loc),
+                            None => self.lower_expr(ctx, &item.expr),
+                        }
                     }
                     _ => self.lower_expr(ctx, &item.expr),
                 };
+                // A name that leads to a clocking block, `@(u.cb)` too, is
+                // the clocking event of the block once every scope is
+                // lowered.
+                self.event_item(expr, edge);
                 if let Some(edge) = edge {
                     self.check_edge_operand(ctx, edge, &item.expr, expr);
                 }
