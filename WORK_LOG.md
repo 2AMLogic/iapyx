@@ -12,6 +12,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #1087**: feat(elab): hold a randcase in the design
+- **PR #1085**: feat(elab): hold immediate assertions in the design
+- **PR #1084**: test(elab): hold the position and error helpers in the test root
+- **Issue #1079** (closed): Hold the position and error-collecting helpers of the elaboration differential modules once, in the root: four of eight modules copy them
 - **PR #1083**: fix(elab): refuse a reversed part select wherever lowering reads it
 - **PR #1082**: chore(loom): resync installed Loom to v0.20.176
 - **Issue #1077** (closed): A reversed part select in a continuous assignment or an assignment target elaborates with no diagnostic
