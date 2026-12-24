@@ -1523,6 +1523,7 @@ impl Elaborator<'_> {
         } else {
             self.builder.sort_scope(ctx.scope);
         }
+        self.generate_labels_of_objects(ctx, scope);
         // The tasks and functions are declared before the processes, which
         // call them wherever they stand; the bodies the calls reach are
         // lowered after.
@@ -1577,6 +1578,43 @@ impl Elaborator<'_> {
                 if let Some(scope) = block.scope {
                     self.builder.set_block_segment(scope, n);
                 }
+            }
+        }
+    }
+
+    /// The label of a generate block is a name of the scope its construct
+    /// stands in (IEEE 1800-2017 §27.5, §23.9), the name space of the objects
+    /// and of the genvars of that scope (§3.13). A label that spells a net,
+    /// a variable, an event, a parameter, a port or a genvar of the scope is
+    /// declared twice, at the later of the two with a note at the earlier,
+    /// whether or not the block is selected. Each block of a loop declares
+    /// the loop index as an implicit localparam (§27.4), so a label in the
+    /// loop's block that spells the index is declared twice as well. A label
+    /// that spells another generate block, an instance or a specparam the
+    /// plan reports, and a block of a process or a subroutine reports the
+    /// shared name where it is declared.
+    fn generate_labels_of_objects(&mut self, ctx: Ctx, scope: &plan::Scope) {
+        let labels = scope.generate_labels();
+        if labels.is_empty() {
+            return;
+        }
+        let genvars: HashMap<String, SyntaxNode> = scope.genvar_declarations().collect();
+        for (name, label) in labels {
+            let label = self.loc(&label);
+            let object = self
+                .design()
+                .lookup(ctx.scope, &name)
+                .map(|id| self.design().object(id))
+                .filter(|object| !matches!(object.kind, ObjKind::Specparam { .. }))
+                .map(|object| object.loc);
+            let genvar = genvars.get(&name).map(|node| self.loc(node));
+            if let Some(first) = object.or(genvar) {
+                let (later, first) = if first.start < label.start {
+                    (label, first)
+                } else {
+                    (first, label)
+                };
+                self.duplicate_object(&name, later, first);
             }
         }
     }

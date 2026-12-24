@@ -615,6 +615,11 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_nested_generate_region_is_reported_and_its_items_are_declared`
 - `tests/elaboration.rs::a_nested_generate_region_reads_as_its_items_written_without_it`
 - `tests/elaboration_differential.rs::a_nested_generate_region_is_a_syntax_error_where_the_grammar_has_none`
+- `tests/elaboration.rs::a_generate_block_label_shares_the_declaration_namespace_of_its_scope`
+- `tests/elaboration_differential/a_loop_genvar_as_a_generate_block_label.rs::a_loop_genvar_as_a_generate_block_label_is_refused_as_verilator_refuses_it_where_icarus_reads_it`
+- `tests/elaboration_differential/a_loop_genvar_as_a_generate_block_label.rs::a_generate_block_label_that_spells_a_declaration_of_its_scope_is_refused_as_the_references_refuse_it`
+- `tests/elaboration_differential/a_loop_genvar_as_a_generate_block_label.rs::a_generate_block_label_that_spells_no_name_of_its_scope_is_read_as_the_references_read_it`
+- `tests/elaboration_differential/a_loop_genvar_as_a_generate_block_label.rs::a_loop_genvar_as_a_generate_block_label_in_a_loop_of_no_iteration_is_read_as_icarus_reads_it`
 
 ### Hierarchical names and references
 

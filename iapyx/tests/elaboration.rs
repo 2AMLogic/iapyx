@@ -27397,6 +27397,123 @@ fn block_labels_share_the_module_and_generate_declaration_namespace() {
     assert!(found.design.find("top.genblk01.x").is_some());
 }
 
+/// The label of a generate block is a name of the scope its construct
+/// stands in (IEEE 1800-2017 §27.5, §23.9), the name space of the nets, the
+/// variables, the events, the parameters, the ports and the genvars of that
+/// scope (§3.13). A label that spells one of them is declared twice, at the
+/// later of the two with a note at the earlier: with the declaration before
+/// the construct or after it, with the block selected or not, in a module
+/// and in a generate block, and an escaped and a plain spelling being one
+/// name. Each block of a loop generate construct declares the loop index as
+/// an implicit localparam (§27.4), so a label in the loop's block that
+/// spells the index is declared twice as well, at the label with a note at
+/// the loop, and once however many iterations the loop runs. A label that
+/// spells a name of an enclosing scope alone, one name shared by the
+/// alternatives of one conditional, and a block named as the block it
+/// stands in declare nothing twice. What the references make of these
+/// programs is recorded in
+/// `tests/elaboration_differential/a_loop_genvar_as_a_generate_block_label.rs`.
+#[test]
+fn a_generate_block_label_shares_the_declaration_namespace_of_its_scope() {
+    for declaration in [
+        "int x;",
+        "wire x;",
+        "event x;",
+        "parameter x = 1;",
+        "localparam x = 1;",
+        "genvar x;",
+        r"int \x ;",
+    ] {
+        for construct in ["if (1) begin : x end", "if (0) begin : x end"] {
+            for (first, second) in [(declaration, construct), (construct, declaration)] {
+                for (open, close) in [("", ""), ("if (1) begin : g", "end")] {
+                    let source =
+                        format!("module top; {open}\n  {first}\n  {second}\n{close} endmodule");
+                    let found = systemverilog(&source);
+                    let [duplicate] = found.diagnostics.as_slice() else {
+                        panic!("{source}\n{}", found.render())
+                    };
+                    assert_eq!(duplicate.code, Code::Duplicate, "{source}");
+                    assert_eq!(duplicate.message, "`x` is declared twice in one scope");
+                    assert_eq!(
+                        found.design.position(duplicate.loc.unwrap()).unwrap().line,
+                        3,
+                        "{source}"
+                    );
+                    let [note] = duplicate.notes.as_slice() else {
+                        panic!("{source}\n{}", found.render())
+                    };
+                    assert_eq!(note.message, "it was declared here", "{source}");
+                    assert_eq!(found.design.position(note.loc).unwrap().line, 2, "{source}");
+                    assert!(found.has_errors());
+                }
+            }
+        }
+    }
+    for source in [
+        "module top(x); input x; if (1) begin : x end endmodule",
+        "module top(input wire x); if (1) begin : x end endmodule",
+    ] {
+        let found = systemverilog(source);
+        let [duplicate] = found.diagnostics.as_slice() else {
+            panic!("{source}\n{}", found.render())
+        };
+        assert_eq!(duplicate.code, Code::Duplicate, "{source}");
+        assert!(duplicate.notes[0].loc.start < duplicate.loc.unwrap().start);
+    }
+    // The loop index, declared as an implicit localparam in each block of
+    // the loop.
+    for body in [
+        "if (1) begin : x end",
+        "if (0) begin : x end",
+        "case (1) 1: begin : x end endcase",
+    ] {
+        for count in [1, 2] {
+            let source = format!(
+                "module top; genvar x;\n  for (x = 0; x < {count}; x = x + 1) begin : b\n    \
+                 {body}\n  end\nendmodule"
+            );
+            let found = systemverilog(&source);
+            let [duplicate] = found.diagnostics.as_slice() else {
+                panic!("{source}\n{}", found.render())
+            };
+            assert_eq!(duplicate.code, Code::Duplicate, "{source}");
+            let label =
+                source.find(body).unwrap() + body.find("begin : ").unwrap() + "begin : ".len();
+            assert_eq!(duplicate.loc.unwrap().start as usize, label, "{source}");
+            let [note] = duplicate.notes.as_slice() else {
+                panic!("{source}\n{}", found.render())
+            };
+            assert_eq!(
+                note.loc.start as usize,
+                source.find("for (").unwrap(),
+                "{source}"
+            );
+        }
+    }
+    let source =
+        "module top; for (genvar x = 0; x < 1; x++) begin : b if (1) begin : x end end endmodule";
+    let found = systemverilog(source);
+    let [duplicate] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render())
+    };
+    assert_eq!(duplicate.code, Code::Duplicate);
+    assert_eq!(
+        duplicate.loc.unwrap().start as usize,
+        source.find("begin : x end").unwrap() + "begin : ".len()
+    );
+    for source in [
+        "module top; int x; if (1) begin : g if (1) begin : x end end endmodule",
+        "module top; genvar x; if (1) begin : g if (1) begin : x end end endmodule",
+        "module top; localparam c = 1; if (c) begin : g end else begin : g end endmodule",
+        "module top; if (1) begin : g if (1) begin : g end end endmodule",
+        "module top; if (1) begin : g wire w; end if (1) begin : w end endmodule",
+    ] {
+        let found = systemverilog(source);
+        assert!(found.diagnostics.is_empty(), "{source}\n{}", found.render());
+    }
+}
+
 /// The label of a named block is a name of the scope the block is declared
 /// in (IEEE 1800-2017 §3.13 f), §23.9)). For a block of the body of a task
 /// or a function that is the scope of the subroutine, which the scope of the
