@@ -12,6 +12,7 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #1080**: feat(elab): bind a disable by name to a block that does not enclose it
 - **PR #1073**: feat(elab): bind a disable of a task by its name to its body
 - **PR #1075**: fix(elab): read a reversed part select in an untaken if branch
 - **Issue #1071** (closed): A reversed part select in a branch a constant condition never takes stops the corpus design axil-adapter
