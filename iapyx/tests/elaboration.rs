@@ -40403,7 +40403,6 @@ fn a_hierarchical_name_that_leads_nowhere_is_an_error_at_the_name() {
         ("assign w = z.x;", "8:12: `z` is an array: a hierarchical name selects one element of it with an index (IEEE 1800 §23.6)"),
         ("assign w = z[2].x;", "8:12: `z` has no element 2"),
         ("assign w = u[0].x;", "8:12: `u` is no array and takes no index"),
-        ("assign w = z[1:0].x;", "8:13: an index in a hierarchical name selects one instance, and this is a range (IEEE 1800 §23.6)"),
         ("assign w = z[i].x;", "8:14: `i` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"),
         ("assign w = v.x;", "8:14: `v` is a variable of type `logic [3:0]` and has no member `x` (IEEE 1800 §23.7)"),
         ("assign w = u.x.y;", "8:16: `x` is a variable of type `logic [3:0]` and has no member `y` (IEEE 1800 §23.7)"),
@@ -40422,6 +40421,38 @@ fn a_hierarchical_name_that_leads_nowhere_is_an_error_at_the_name() {
             assert_eq!(errors, [format!("{file}:{wanted}")], "{item}");
             assert!(found.design.is_complete(), "{item}");
         }
+    }
+
+    // A part-select in a hierarchical name is a range to the elaboration in
+    // either language. Read as Verilog-2005 it is a syntax error at its `[`
+    // before that (IEEE 1364-2005 A.9.3), and the select stays in the tree,
+    // so the elaboration reports the range as well.
+    let range =
+        "8:13: an index in a hierarchical name selects one instance, and this is a range (IEEE 1800 §23.6)";
+    let program = design("assign w = z[1:0].x;");
+    for (file, found, expected) in [
+        (
+            "top.v",
+            plain(&program),
+            vec![
+                "top.v:8:13: read as Verilog-2005, a select before a `.` in a name takes one \
+                 index, not a part-select"
+                    .to_owned(),
+                format!("top.v:{range}"),
+            ],
+        ),
+        (
+            "top.sv",
+            systemverilog(&program),
+            vec![format!("top.sv:{range}")],
+        ),
+    ] {
+        let errors: Vec<String> = problems(&found, Severity::Error)
+            .into_iter()
+            .filter(|line| !line.contains("`w`"))
+            .collect();
+        assert_eq!(errors, expected, "{file}");
+        assert!(found.design.is_complete(), "{file}");
     }
 
     // Inside a function its name is the variable it returns (§13.4.1), so a

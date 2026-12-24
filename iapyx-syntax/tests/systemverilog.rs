@@ -2747,6 +2747,189 @@ fn a_part_select_before_a_dot_in_the_target_of_a_disable_is_a_syntax_error() {
     }
 }
 
+/// A method is called on a `primary` (IEEE 1800-2017 A.8.2
+/// `method_call_root`), and the `select` of a `primary` ends in a
+/// part-select range (A.8.4): a slice of an unpacked array is an unpacked
+/// array (§7.4.6), which the array methods take (§7.12). So in an
+/// expression, an assignment target and any other name `path_segments`
+/// reads, `q[1:2].sum()` is read as IEEE 1800 and the parser reports
+/// nothing, whatever name resolution makes of the method. Icarus Verilog
+/// 13.0 reads the slice and refuses the method; Verilator 5.054 makes the
+/// slice a syntax error. IEEE 1364-2005 has no method call: read as
+/// Verilog-2005, a `.` after a select continues a hierarchy, whose names
+/// take one index (A.9.3), and a part-select before a `.`, with `:`,
+/// `+:` and `-:` alike, is a syntax error at its `[`. The select stays in
+/// the tree and the statement is read on. Icarus Verilog 13.0 `-g2005`
+/// reads the slice and refuses the method; Verilator 5.054
+/// `--language 1364-2005` gives its syntax error. One index before a `.`,
+/// a `:` inside an index and a part-select after the last name are read as
+/// before.
+#[test]
+fn a_part_select_before_a_dot_is_a_method_receiver_in_ieee_1800_and_an_error_as_verilog_2005() {
+    let message =
+        "read as Verilog-2005, a select before a `.` in a name takes one index, not a part-select";
+    let reported = |source: &str, part_select: &str| {
+        let (line, column) = position(source, part_select);
+        format!("test.v:{line}:{column}: error: {message}\n")
+    };
+    let verilog = |statement: &str| {
+        format!(
+            concat!(
+                "module leaf; reg [3:0] b; endmodule\n",
+                "module top; leaf a[0:1](); integer q[0:3]; integer s;\n",
+                "  initial begin\n",
+                "    {statement}\n",
+                "    s = 1;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            statement = statement
+        )
+    };
+
+    // Read as IEEE 1800, in each form of the range and of the call: the
+    // slice is a select of the path whose last segment names the method.
+    let source = |expression: &str| {
+        format!("module top;\n  int q[4];\n  int s;\n  initial s = {expression};\nendmodule\n")
+    };
+    for (expression, range, method, call, with) in [
+        ("q[1:2].sum()", "[1:2]", "sum", true, false),
+        ("q[1+:2].sum()", "[1+:2]", "sum", true, false),
+        ("q[1-:2].sum()", "[1-:2]", "sum", true, false),
+        ("q[1:2].size()", "[1:2]", "size", true, false),
+        ("q[1:2].sum", "[1:2]", "sum", false, false),
+        ("q[1:2].sum() with (item > 0)", "[1:2]", "sum", true, true),
+    ] {
+        let parsed = ok(&source(expression));
+        let path = ast::PathExpr::cast(
+            parsed
+                .syntax()
+                .descendants()
+                .find(|node| {
+                    node.kind() == PATH_EXPR && node.text() == format!("q{range}.{method}")
+                })
+                .unwrap_or_else(|| panic!("no path of the slice in {expression}")),
+        )
+        .unwrap();
+        assert_eq!(
+            path.segments().collect::<Vec<_>>(),
+            ["q", method],
+            "{expression}"
+        );
+        assert_eq!(
+            path.selects()
+                .map(|select| select.text().to_string())
+                .collect::<Vec<_>>(),
+            [range],
+            "{expression}"
+        );
+        assert_eq!(
+            parsed
+                .syntax()
+                .descendants()
+                .filter(|node| node.kind() == CALL)
+                .count(),
+            usize::from(call),
+            "{expression}"
+        );
+        assert_eq!(
+            parsed
+                .syntax()
+                .descendants()
+                .any(|node| node.kind() == WITH_CLAUSE),
+            with,
+            "{expression}"
+        );
+    }
+
+    // Each statement, the name it reads and the part-select reported,
+    // which the source holds in the statement alone.
+    let refused = [
+        ("s = q[1:2].r;", "q[1:2].r", "[1:2]"),
+        ("s = q[1+:2].r;", "q[1+:2].r", "[1+:2]"),
+        ("s = q[1-:2].r;", "q[1-:2].r", "[1-:2]"),
+        ("s = q[1:2].f();", "q[1:2].f", "[1:2]"),
+        ("q[1:2].r = 1;", "q[1:2].r", "[1:2]"),
+        ("s = a[1].a[1:0].b;", "a[1].a[1:0].b", "[1:0]"),
+        ("s = a[1:0].b.c;", "a[1:0].b.c", "[1:0]"),
+        ("s = a[1][1:0].b;", "a[1][1:0].b", "[1:0]"),
+        ("s = a [ 1 : 0 ] . b;", "a [ 1 : 0 ] . b", "[ 1 : 0 ]"),
+    ];
+    for (statement, name, part_select) in refused {
+        let source = verilog(statement);
+        let parsed = Language::Verilog2005.parse(&source);
+        assert_eq!(
+            parsed.render("test.v"),
+            reported(&source, part_select),
+            "{statement}"
+        );
+        assert_eq!(
+            parsed.syntax().text(),
+            source,
+            "{statement}: the tree does not round-trip"
+        );
+        let statements = initial_statements(&parsed);
+        assert_eq!(
+            statements
+                .iter()
+                .map(|stmt| stmt.kind().name())
+                .collect::<Vec<_>>(),
+            ["blocking", "blocking"],
+            "{statement}"
+        );
+        assert!(
+            statements[0]
+                .syntax()
+                .descendants()
+                .any(|node| node.kind() == PATH_EXPR && node.text() == name),
+            "{statement}: the name stays in the tree"
+        );
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!("{statement}: one diagnostic\n{}", parsed.render("test.v"))
+        };
+        assert_eq!(
+            parsed.syntax().text_at(diagnostic.range),
+            "[",
+            "{statement}"
+        );
+
+        // Read as IEEE 1800, the same text reports nothing.
+        ok(&source);
+    }
+
+    // A `defparam` names its parameter through the same reader.
+    let source = concat!(
+        "module leaf; parameter p = 1; endmodule\n",
+        "module top; leaf a[0:1](); defparam a[1:0].p = 1; endmodule\n",
+    );
+    let parsed = Language::Verilog2005.parse(source);
+    assert_eq!(parsed.render("test.v"), reported(source, "[1:0]"));
+    assert_eq!(parsed.syntax().text(), source);
+    ok(source);
+
+    // One index before a `.`, a `:` inside an index and a part-select
+    // after the last name are read as before.
+    for statement in [
+        "s = a[1].b;",
+        "s = a[q[1:0]].b;",
+        "s = a[q[0]].b;",
+        "s = a[q ? 1 : 0].b;",
+        "s = q[1:2];",
+        "s = q[1+:2];",
+        "s = a[1].b[3:0];",
+        "s = a[1].b[0+:2];",
+    ] {
+        let source = verilog(statement);
+        let parsed = Language::Verilog2005.parse(&source);
+        assert!(parsed.is_ok(), "{statement}\n{}", parsed.render("test.v"));
+        assert_eq!(
+            parsed.syntax().text(),
+            source,
+            "{statement}: the tree does not round-trip"
+        );
+    }
+}
+
 #[test]
 fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
     // A.8.5 gives no left-hand side in parentheses, and no member of one:
