@@ -3,37 +3,6 @@
 
 use super::*;
 
-/// `line:column` of the byte `at` of `source`.
-fn line_column(source: &str, at: usize) -> String {
-    let line = source[..at].matches('\n').count() + 1;
-    let column = at - source[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
-    format!("{line}:{column}")
-}
-
-/// The errors elaboration reports for `source` read as `language`, each as
-/// `line:column` and message.
-fn errors(source: &str, language: Language) -> Result<Vec<(String, String)>, String> {
-    let parsed = language.parse(source);
-    if !parsed.is_ok() {
-        return Err(format!("the parser reports: {}", parsed.render("top.sv")));
-    }
-    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
-    Ok(found
-        .diagnostics
-        .iter()
-        .filter(|diagnostic| diagnostic.severity == Severity::Error)
-        .map(|diagnostic| {
-            let position = diagnostic
-                .loc
-                .and_then(|loc| found.design.position(loc))
-                .expect("an error stands somewhere")
-                .to_string();
-            let place = position.strip_prefix("top.sv:").unwrap_or(&position);
-            (place.to_owned(), diagnostic.message.clone())
-        })
-        .collect())
-}
-
 /// Each generate block of a loop generate construct declares an implicit
 /// localparam with the name of the loop index (IEEE 1800-2017 §27.4), a
 /// parameter of the block name space of that block, which is a scope of its
@@ -94,7 +63,7 @@ fn a_loop_genvar_as_a_block_label_is_refused_as_verilator_refuses_it_where_icaru
                     })
                     .into_iter()
                     .collect();
-                match errors(&source, *language) {
+                match errors_without_notes(&source, *language) {
                     Ok(reported) if reported == expected => {}
                     other => failures.push(format!("{at}: wanted {expected:?}, iapyx: {other:?}")),
                 }

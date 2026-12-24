@@ -4,48 +4,6 @@
 
 use super::*;
 
-/// `line:column` of the byte `at` of `source`.
-fn line_column(source: &str, at: usize) -> String {
-    let line = source[..at].matches('\n').count() + 1;
-    let column = at - source[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
-    format!("{line}:{column}")
-}
-
-/// Where the first `needle` of `source` stands, as `line:column`.
-fn place(source: &str, needle: &str) -> String {
-    line_column(
-        source,
-        source
-            .find(needle)
-            .expect("`needle` is written in the source"),
-    )
-}
-
-/// The errors elaboration reports for `source` read as `language`, each as
-/// `line:column` and message, and what it elaborated.
-fn errors(source: &str, language: Language) -> Result<(Vec<(String, String)>, Elaborated), String> {
-    let parsed = language.parse(source);
-    if !parsed.is_ok() {
-        return Err(format!("the parser reports: {}", parsed.render("top.sv")));
-    }
-    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
-    let errors = found
-        .diagnostics
-        .iter()
-        .filter(|diagnostic| diagnostic.severity == Severity::Error)
-        .map(|diagnostic| {
-            let position = diagnostic
-                .loc
-                .and_then(|loc| found.design.position(loc))
-                .expect("an error stands somewhere")
-                .to_string();
-            let place = position.strip_prefix("top.sv:").unwrap_or(&position);
-            (place.to_owned(), diagnostic.message.clone())
-        })
-        .collect();
-    Ok((errors, found))
-}
-
 /// Every statement of the `design`, as Verilog writes it.
 fn statements(design: &Design) -> String {
     (0..design.stmts().len())
@@ -194,7 +152,7 @@ fn a_reversed_select_in_a_branch_a_constant_condition_leaves_is_read_as_icarus_r
                 .collect();
             let (found, elaborated) =
                 errors(&source, language).unwrap_or_else(|error| panic!("{at}: {error}"));
-            assert_eq!(found, expected, "{at}: iapyx");
+            assert_eq!(without_notes(found), expected, "{at}: iapyx");
             assert!(
                 elaborated.design.is_complete(),
                 "{at}: iapyx does not read the whole design"

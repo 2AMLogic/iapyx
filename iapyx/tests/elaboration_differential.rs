@@ -2157,6 +2157,80 @@ fn ours(source: &str, language: Language) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
+/// `line:column` of the byte `at` of `source`.
+fn line_column(source: &str, at: usize) -> String {
+    let line = source[..at].matches('\n').count() + 1;
+    let column = at - source[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+    format!("{line}:{column}")
+}
+
+/// Where the first `needle` of `source` stands, as `line:column`.
+fn place(source: &str, needle: &str) -> String {
+    line_column(
+        source,
+        source
+            .find(needle)
+            .expect("`needle` is written in the source"),
+    )
+}
+
+/// An error elaboration reports: its `line:column`, its message and the
+/// `line:column` of each of its notes.
+type Error = (String, String, Vec<String>);
+
+/// The errors elaboration reports for `source` read as `language`, and what
+/// it elaborated.
+fn errors(source: &str, language: Language) -> Result<(Vec<Error>, Elaborated), String> {
+    let parsed = language.parse(source);
+    if !parsed.is_ok() {
+        return Err(format!("the parser reports: {}", parsed.render("top.sv")));
+    }
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    let place = |loc: Option<iapyx::design::Loc>| {
+        loc.and_then(|loc| found.design.position(loc))
+            .map(|position| position.to_string())
+    };
+    let errors = found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .map(|diagnostic| {
+            let strip = |place: String| place.strip_prefix("top.sv:").unwrap_or(&place).to_owned();
+            (
+                strip(place(diagnostic.loc).expect("an error stands somewhere")),
+                diagnostic.message.clone(),
+                diagnostic
+                    .notes
+                    .iter()
+                    .filter_map(|note| place(Some(note.loc)))
+                    .map(strip)
+                    .collect(),
+            )
+        })
+        .collect();
+    Ok((errors, found))
+}
+
+/// The errors elaboration reports for `source` read as `language`.
+fn errors_without_design(source: &str, language: Language) -> Result<Vec<Error>, String> {
+    errors(source, language).map(|(errors, _)| errors)
+}
+
+/// The `errors`, each as `line:column` and message, apart from where its
+/// notes stand.
+fn without_notes(errors: Vec<Error>) -> Vec<(String, String)> {
+    errors
+        .into_iter()
+        .map(|(place, message, _)| (place, message))
+        .collect()
+}
+
+/// The errors elaboration reports for `source` read as `language`, each as
+/// `line:column` and message.
+fn errors_without_notes(source: &str, language: Language) -> Result<Vec<(String, String)>, String> {
+    errors_without_design(source, language).map(without_notes)
+}
+
 fn run_iverilog(source: &Path, work: &Path, index: usize) -> Result<String, String> {
     run_iverilog_as("-g2012", source, work, index)
 }
