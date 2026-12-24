@@ -4,23 +4,11 @@
 
 use super::*;
 
-/// `line:column` of the byte `at` of `source`.
-fn line_column(source: &str, at: usize) -> String {
-    let line = source[..at].matches('\n').count() + 1;
-    let column = at - source[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
-    format!("{line}:{column}")
-}
-
 /// The byte the first `needle` of `source` stands at.
 fn offset(source: &str, needle: &str) -> usize {
     source
         .find(needle)
         .expect("`needle` is written in the source")
-}
-
-/// Where the first `needle` of `source` stands, as `line:column`.
-fn place(source: &str, needle: &str) -> String {
-    line_column(source, offset(source, needle))
 }
 
 /// Where the label `name` of the first block written `begin : name` of
@@ -30,41 +18,6 @@ fn label(source: &str, name: &str) -> String {
         source,
         offset(source, &format!("begin : {name}")) + "begin : ".len(),
     )
-}
-
-/// An error elaboration reports: its `line:column`, its message and the
-/// `line:column` of each of its notes.
-type Error = (String, String, Vec<String>);
-
-/// The errors elaboration reports for `source` read as `language`.
-fn errors(source: &str, language: Language) -> Result<Vec<Error>, String> {
-    let parsed = language.parse(source);
-    if !parsed.is_ok() {
-        return Err(format!("the parser reports: {}", parsed.render("top.sv")));
-    }
-    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
-    let place = |loc: Option<iapyx::design::Loc>| {
-        loc.and_then(|loc| found.design.position(loc))
-            .map(|position| position.to_string())
-    };
-    Ok(found
-        .diagnostics
-        .iter()
-        .filter(|diagnostic| diagnostic.severity == Severity::Error)
-        .map(|diagnostic| {
-            let strip = |place: String| place.strip_prefix("top.sv:").unwrap_or(&place).to_owned();
-            (
-                strip(place(diagnostic.loc).expect("an error stands somewhere")),
-                diagnostic.message.clone(),
-                diagnostic
-                    .notes
-                    .iter()
-                    .filter_map(|note| place(Some(note.loc)))
-                    .map(strip)
-                    .collect(),
-            )
-        })
-        .collect())
 }
 
 /// Each generate block of a loop generate construct declares an implicit
@@ -159,7 +112,7 @@ fn a_loop_genvar_as_a_generate_block_label_is_refused_as_verilator_refuses_it_wh
                         })
                         .into_iter()
                         .collect();
-                    match errors(&source, *language) {
+                    match errors_without_design(&source, *language) {
                         Ok(reported) if reported == expected => {}
                         other => {
                             failures.push(format!("{at}: wanted {expected:?}, iapyx: {other:?}"))
@@ -215,7 +168,7 @@ fn a_loop_genvar_as_a_generate_block_label_in_a_loop_of_no_iteration_is_read_as_
     let path = work.path().join("none.sv");
     fs::write(&path, source).expect("the source");
     for language in BOTH {
-        match errors(source, *language) {
+        match errors_without_design(source, *language) {
             Ok(reported) if reported.is_empty() => {}
             other => failures.push(format!(
                 "read as {language:?}: wanted no error, iapyx: {other:?}"
@@ -304,7 +257,7 @@ fn a_generate_block_label_that_spells_a_declaration_of_its_scope_is_refused_as_t
                 TWICE.to_owned(),
                 vec![declared.clone()],
             )];
-            match errors(&source, *language) {
+            match errors_without_design(&source, *language) {
                 Ok(reported) if reported == expected => {}
                 other => failures.push(format!("{at}: wanted {expected:?}, iapyx: {other:?}")),
             }
@@ -400,7 +353,7 @@ fn a_generate_block_label_that_spells_no_name_of_its_scope_is_read_as_the_refere
     for (what, source, written) in PROGRAMS {
         for language in written {
             let at = format!("{what}, read as {language:?}");
-            match errors(source, *language) {
+            match errors_without_design(source, *language) {
                 Ok(reported) if reported.is_empty() => {}
                 other => {
                     failures.push(format!("{at}: wanted no error, iapyx: {other:?}\n{source}"))
