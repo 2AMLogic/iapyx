@@ -74,7 +74,9 @@ the `return` of IEEE 1800 (§13.4.1, §13.5.1), `StmtKind::Return`, with the
 value a function returns or none; an immediate assertion of IEEE 1800
 (§16.4), `StmtKind::ImmediateAssertion`, `assert`, `assume` or `cover` with
 the expression it tests, how it is deferred, by `#0` or by `final`, and the
-statements of its action block; or an unread statement.
+statements of its action block; the `randcase` of IEEE 1800 (§18.16),
+`StmtKind::RandCase`, with each item as its weight and the statement taken
+with it; or an unread statement.
 
 A continuous assignment is one process per statement, holding each of its
 `lvalue = expression` pairs with the drive strength and the delay; a
@@ -1402,6 +1404,37 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   records the three disagreements. The text of IEEE 1800 was not opened for
   this increment: the clauses follow the syntax crate's citations, and
   A.6.15 and A.1.4 were read as this change recalls them.
+- **`randcase`.** `randcase weight : statement ... endcase` is held on the
+  statement as it is written (IEEE 1800 §18.16), `StmtKind::RandCase`,
+  where it was reported as not elaborated yet: each item with its weight
+  and the statement taken with it, `RandCaseArm`, a null statement included
+  where an item holds one. The weights and the statements are lowered in
+  the scope the statement stands in, as the statements around them are: in
+  a process, in a loop, in a named block an item opens, in a task and in a
+  function a call reaches; a `break` and a `continue` in an item control the
+  loop the `randcase` stands in, and a timing control in an item is an
+  error in the body of a function. An item's weight is a non-negative
+  integral value, and one of another type, a real, a string or an unpacked
+  array, is an error at the weight with the code `randomize`; a weight that
+  is negative or unknown as the design runs is the kernel's. The grammar
+  gives one item or more and no `default` item (A.6.7): a `randcase` with
+  no item and one with a `default` item are errors at the keyword with the
+  same code, as both references refuse each with a syntax error; the parser
+  reads both, and an item written with `default` is held by no arm. Which
+  item is taken, each weight being read at most once in an unspecified
+  order, and what the statement does when every weight is zero, where the
+  standard takes no branch and lets a tool warn, are for the kernel to
+  decide as the design runs. In the body of a constant function a
+  `randcase` is reported by the typing layer as a verification statement.
+  The statement is of IEEE 1800: read as Verilog-2005, `randcase` is an
+  identifier and the statement is a syntax error of the parser. With the
+  pinned references, Verilator 5.054 runs a `randcase` as the standard says
+  and Icarus Verilog 13.0 refuses every one with a syntax error; Verilator
+  5.054 reads a weight that is a real where elaboration refuses it, and
+  stops with an internal error on a string.
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records the two disagreements. The text of IEEE 1800-2017 §18.16 and
+  A.6.7 was read on 2026-12-24.
 
 ## What is reported
 

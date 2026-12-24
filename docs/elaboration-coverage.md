@@ -879,7 +879,16 @@ table, under a heading that names the row: `What is not elaborated` and
 - three rows of the table of disagreements below record it.
 - A `return` is held with the tasks and functions it stands in (the row of the tasks and functions).
 - An immediate assertion, `assert (x) else ...`, is held on the statement with the assertions row (§16.4).
-- Every other statement of IEEE 1800.
+- A `randcase` (IEEE 1800 §18.16) is held on the statement, where it was reported as not elaborated yet: `StmtKind::RandCase` holds each item with its weight and its statement, `weight : statement`, lowered in the scope the statement stands in, as the statements around them are: in a process, in a loop, in a named block an item opens, in a task and in a function a call reaches, a null statement included.
+- A weight is a non-negative integral value, and one of another type, a real, a string or an unpacked array, is an error at the weight with the code `randomize`.
+- The grammar gives one item or more and no `default` item (A.6.7): a `randcase` with no item and one with a `default` item are errors at the keyword with the same code, as both references refuse each with a syntax error;
+- the parser reads both, and an item written with `default` is held by no arm.
+- A `break` and a `continue` in an item follow the rules of the statements around it, and a timing control in an item is an error in the body of a function.
+- Which item is taken, each weight being read at most once, and what a `randcase` does whose weights are all zero, are for the kernel to check as the design runs, which it does not yet.
+- The statement is of IEEE 1800: read as Verilog-2005, `randcase` is an identifier and the statement is a syntax error of the parser, as both references refuse it read as 1364-2005.
+- In the body of a constant function a `randcase` is reported by the typing layer as a verification statement.
+- With the pinned references, Verilator 5.054 runs a `randcase` and Icarus Verilog 13.0 refuses every one with a syntax error, under `-g2012`; Verilator 5.054 reads a weight that is a real where elaboration refuses it, and stops with an internal error on a string; two files under `docs/elaboration-coverage/disagreements/` record it.
+- Every other statement of IEEE 1800: `wait_order`, a cycle delay, `randsequence` and clocking block statements.
 
 **Tests**
 
@@ -925,6 +934,17 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::a_foreach_is_a_loop_whose_scope_the_references_name_apart`
 - `tests/elaboration_differential.rs::a_foreach_header_is_checked_as_the_standard_gives_it`
 - `tests/elaboration.rs::every_construct_elaboration_does_not_read_is_reported_under_its_section`
+- `tests/elaboration.rs::a_randcase_is_held_with_its_weights_and_its_statements`
+- `tests/elaboration.rs::a_randcase_with_no_item_or_a_default_item_is_refused`
+- `tests/elaboration.rs::a_weight_of_a_randcase_is_an_integral_value`
+- `tests/elaboration.rs::the_statements_of_a_randcase_follow_the_rules_of_the_statements_around`
+- `tests/elaboration.rs::a_constant_function_refuses_a_randcase`
+- `tests/elaboration.rs::a_randcase_requires_systemverilog`
+- `tests/elaboration_differential/randcase.rs::a_randcase_is_run_by_verilator_and_refused_by_icarus`
+- `tests/elaboration_differential/randcase.rs::a_randcase_of_zero_weights_is_verilator_s_report_and_elaboration_s_statement`
+- `tests/elaboration_differential/randcase.rs::a_randcase_with_no_item_or_a_default_item_is_refused_as_the_references_refuse_it`
+- `tests/elaboration_differential/randcase.rs::a_weight_of_another_type_is_refused_where_verilator_reads_a_real`
+- `tests/elaboration_differential/randcase.rs::a_randcase_requires_systemverilog_as_the_references_do`
 
 ### Tasks and functions
 
