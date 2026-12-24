@@ -27410,7 +27410,10 @@ fn block_labels_share_the_module_and_generate_declaration_namespace() {
 /// a generate block, the genvar of a generate loop, a formal argument or a
 /// variable of the function, and the label of a sibling block. What the
 /// references make of each program is recorded in
-/// `tests/elaboration_differential/a_block_label_of_a_subroutine_body.rs`.
+/// `tests/elaboration_differential/a_block_label_of_a_subroutine_body.rs`,
+/// and of the two whose label spells the genvar of a generate loop, which
+/// Icarus Verilog 13.0 alone reads, in
+/// `tests/elaboration_differential/a_loop_genvar_as_a_block_label.rs`.
 #[test]
 fn a_block_label_of_a_subroutine_body_hides_a_name_of_the_scope_around_it() {
     const SUB: &str = "module sub; endmodule\n";
