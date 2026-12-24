@@ -49,8 +49,8 @@ pub use specify::{
     TimingCheckEvent, TimingCheckKind,
 };
 pub use stmt::{
-    CaseArm, CaseKind, Delay, Edge, EventControl, Join, LoopVariable, ProcdAssignKind, Qualifier,
-    Sensitivity, Stmt, StmtKind, TimingControl,
+    AssertionKind, CaseArm, CaseKind, Deferred, Delay, Edge, EventControl, Join, LoopVariable,
+    ProcdAssignKind, Qualifier, Sensitivity, Stmt, StmtKind, TimingControl,
 };
 pub use types::{
     Charge, Dim, Direction, Drive, Element, NetType, Scale, Strength, TimeScale, TimeUnit, Type,
@@ -1964,6 +1964,36 @@ impl Design {
                     self.write_expr(out, *value, 1);
                 }
                 out.push(';');
+            }
+            StmtKind::ImmediateAssertion {
+                kind,
+                deferred,
+                cond,
+                pass,
+                fail,
+            } => {
+                out.push_str(kind.keyword());
+                if let Some(deferred) = deferred {
+                    out.push(' ');
+                    out.push_str(deferred.keyword());
+                }
+                out.push_str(" (");
+                out.push_str(&self.expr_text(*cond));
+                out.push(')');
+                match (pass, fail) {
+                    (Some(pass), Some(fail)) => {
+                        out.push(' ');
+                        self.write_stmt(out, *pass);
+                        out.push_str(" else ");
+                        self.write_stmt(out, *fail);
+                    }
+                    (Some(pass), None) => self.write_body(out, Some(*pass)),
+                    (None, Some(fail)) => {
+                        out.push_str(" else ");
+                        self.write_stmt(out, *fail);
+                    }
+                    (None, None) => out.push(';'),
+                }
             }
         }
     }

@@ -71,7 +71,10 @@ event control written before its event (§15.5.1); the `break` and
 `continue` of IEEE 1800 (§12.8), `StmtKind::Break` and
 `StmtKind::Continue`, statements of their own in the loop they control;
 the `return` of IEEE 1800 (§13.4.1, §13.5.1), `StmtKind::Return`, with the
-value a function returns or none; or an unread statement.
+value a function returns or none; an immediate assertion of IEEE 1800
+(§16.4), `StmtKind::ImmediateAssertion`, `assert`, `assume` or `cover` with
+the expression it tests, how it is deferred, by `#0` or by `final`, and the
+statements of its action block; or an unread statement.
 
 A continuous assignment is one process per statement, holding each of its
 `lvalue = expression` pairs with the drive strength and the delay; a
@@ -1355,6 +1358,50 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   name.
   [The reference results](elaboration-coverage.md#where-the-references-disagree)
   record what Verilator 5.054 and Icarus Verilog 13.0 do with each.
+- **Immediate assertions.** `assert`, `assume` and `cover` of an expression
+  are held on the statement as it is written (IEEE 1800 §16.4),
+  `StmtKind::ImmediateAssertion`, where each was reported as not elaborated
+  yet: the expression tested; how the assertion is deferred, by `#0` or by
+  `final` (§16.4.3), or not; and the statement before `else` and the
+  statement after it, either alone, a null statement included. A `cover`
+  holds its one statement as the statement before `else` and takes no
+  `else`. The expression and the statements are lowered as the statements
+  around them are, in the scope the assertion stands in: in a process, in a
+  task, in a function a call reaches, in a named block, in a branch of a
+  `fork` block, in a loop and in a block an action block declares, and a
+  label before the assertion names a block around it. An `else` after the
+  pass statement of an assertion is the `else` of its action block and not
+  of an `if` the assertion stands in, as both references read it. The `#0` of a
+  deferred assertion is no timing control, so a function holds a deferred
+  assertion as it holds a simple one. Which statement runs, and when in the
+  time step a deferred assertion reads its expression, is for the kernel to
+  decide as the design runs, which it does not yet. Two forms are errors
+  with the code `assertion`: a `cover` written with `#0` or `final`, which
+  A.6.15 gives to `assert` and `assume` alone, held as written beside its
+  error, and an immediate assertion written among the items of a module,
+  which is a statement alone (A.1.4, A.6.5) and which both references
+  refuse with a syntax error. The parser reads both. `expect` (§16.17) is
+  reported where it stands, and so is a concurrent assertion, `assert
+  property (...)`. In the body of a constant function an immediate
+  assertion is reported by the typing layer as a verification statement.
+  Read as Verilog-2005, `assert`, `assume` and `cover` are identifiers and
+  the statement is a syntax error of the parser, as both references refuse
+  it read as 1364-2005. With the pinned references, both run a simple
+  immediate assertion alike, the statement before `else` when the expression
+  is true and the one after it when the expression is false or holds an
+  unknown bit, and neither runs the statement of an immediate `cover`.
+  Verilator 5.054 reads a deferred assertion where Icarus Verilog 13.0
+  refuses every one with `Deferred assertions are not supported`. For an
+  assertion that fails and has no `else`, Icarus Verilog 13.0 reports the
+  failure and goes
+  on, and the model Verilator builds stops there; what the default action
+  does is for the kernel to decide. An assertion written as a branch of a
+  `fork` block is read by Icarus Verilog 13.0, and Verilator 5.054 stops on
+  it with an internal fault of the tool; elaboration holds it in the branch.
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records the three disagreements. The text of IEEE 1800 was not opened for
+  this increment: the clauses follow the syntax crate's citations, and
+  A.6.15 and A.1.4 were read as this change recalls them.
 
 ## What is reported
 
