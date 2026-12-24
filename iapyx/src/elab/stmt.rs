@@ -2,7 +2,8 @@
 //!
 //! A statement becomes a node over its expressions and the statements it
 //! holds. A named block opens a scope (IEEE 1364-2005 §9.8.1), so a
-//! `disable` finds it by name among the blocks that enclose it.
+//! `disable` finds it by name among the blocks that enclose it, and the
+//! block or the task any other name leads to once the design is whole.
 
 use iapyx_syntax::ast::{self, AstNode, Stmt as Written, StmtKind as WrittenKind};
 use iapyx_syntax::SyntaxKind::*;
@@ -926,12 +927,13 @@ impl Elaborator<'_> {
 
     /// A `disable` statement (IEEE 1364-2005 clause 11; IEEE 1800-2017
     /// §9.6.2): the named block it disables, when that block encloses the
-    /// statement; a task or a function by its name, `disable tk;`, and a
-    /// block or a task named through a hierarchy, `disable u.b;`, which
-    /// are held until every body is lowered and then take the task or the
-    /// block they name as their target; `disable fork` ends every
-    /// descendant process of the process that runs it (IEEE 1800 clause
-    /// 9).
+    /// statement; a task or a function by its name, `disable tk;`, a named
+    /// block that does not enclose the statement, `disable b;`, and a block
+    /// or a task named through a hierarchy, `disable u.b;`, which are held
+    /// until every body is lowered and then take the block or the task they
+    /// name as their target; `disable fork` ends every descendant process
+    /// of the process that runs it (IEEE 1800 clause 9). A name that stands
+    /// for a variable, or a genvar, is refused here.
     fn disable(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtId {
         let statement = ast::DisableStmt::from_syntax(node.clone());
         let loc = self.loc(node);
@@ -967,54 +969,63 @@ impl Elaborator<'_> {
             return stmt;
         }
         let name = segments[0].clone();
-        let (declaration, _) = self.visible_declaration(ctx, &name, loc);
-        if let Some(super::LexicalDeclaration::NonValue(super::NonValueName::Subroutine(_))) =
-            declaration
-        {
-            // The body of a task is lowered after every scope is, as the
-            // block a hierarchy leads to is, and a task no call reaches
-            // has none: the statement waits for the resolution.
-            let stmt = self.builder.add_stmt(Stmt {
-                kind: StmtKind::Disable { name, target: None },
-                loc,
-            });
-            self.disable_through_hierarchy(ctx, target.syntax(), loc, stmt);
-            return stmt;
-        }
-        let target = match declaration {
+        let (declaration, later) = self.visible_declaration(ctx, &name, loc);
+        // A block the name declares is the target at once when it encloses
+        // the statement.
+        let enclosing = match declaration {
             Some(super::LexicalDeclaration::NonValue(super::NonValueName::Block(declared))) => self
                 .blocks
                 .iter()
                 .rev()
                 .find(|(block, _)| *block == declared)
                 .map(|(_, id)| *id),
-            Some(super::LexicalDeclaration::Object(id)) => {
-                self.report(
-                    crate::design::Diagnostic::error(
-                        Code::Undeclared,
-                        loc,
-                        format!("`{name}` does not name a block or a task for `disable`"),
-                    )
-                    .with_note(self.design().object(id).loc, "declared here"),
-                );
-                return self.builder.add_stmt(Stmt {
-                    kind: StmtKind::Disable { name, target: None },
-                    loc,
-                });
-            }
-            Some(super::LexicalDeclaration::NonValue(_)) | None => None,
+            _ => None,
         };
-        if target.is_none() {
-            self.unsupported(
-                Section::Names,
-                loc,
-                "a disable of a block or a task that does not enclose it",
-            );
-        }
-        self.builder.add_stmt(Stmt {
-            kind: StmtKind::Disable { name, target },
+        let stmt = self.builder.add_stmt(Stmt {
+            kind: StmtKind::Disable {
+                name: name.clone(),
+                target: enclosing,
+            },
             loc,
-        })
+        });
+        // A variable the name stands for, one declared later in a scope
+        // around included, and a genvar are no block or task.
+        let variable = match declaration {
+            Some(super::LexicalDeclaration::Object(id)) => Some(self.design().object(id).loc),
+            None => later,
+            Some(super::LexicalDeclaration::NonValue(super::NonValueName::Genvar)) => {
+                self.error(
+                    Code::Undeclared,
+                    loc,
+                    format!("`{name}` names a genvar and cannot be disabled"),
+                );
+                return stmt;
+            }
+            Some(_) => None,
+        };
+        if let Some(declared) = variable {
+            self.report(
+                crate::design::Diagnostic::error(
+                    Code::Undeclared,
+                    loc,
+                    format!("`{name}` does not name a block or a task for `disable`"),
+                )
+                .with_note(declared, "declared here"),
+            );
+            return stmt;
+        }
+        if enclosing.is_some() {
+            return stmt;
+        }
+        // A task or a function by its name, a named block that does not
+        // enclose the statement and a name nothing declares wait for the
+        // resolution after every body is lowered, as a `disable` through a
+        // hierarchy does (IEEE 1800-2017 §9.6, §9.6.2, §23.6, §23.7.1): the
+        // body of a task is lowered after every scope is, and a block is
+        // found by the search a hierarchical name goes through, in a
+        // process lowered later or in an instance around.
+        self.disable_through_hierarchy(ctx, target.syntax(), loc, stmt);
+        stmt
     }
 
     /// An event trigger, `-> event` (IEEE 1364-2005 §9.7.2) or `->> event`
