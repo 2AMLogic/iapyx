@@ -222,7 +222,9 @@ pub enum StmtKind {
     /// or the body of the named task. A hierarchical name,
     /// `disable u.b;`, names the block or the task in the instance its path
     /// leads to (IEEE 1364-2005 §12.5; IEEE 1800 §9.6.2, §23.6), and the
-    /// target is that block or that body, in that instance alone.
+    /// target is that block or that body, in that instance alone. A task no
+    /// call reaches has no body in the design and no activation to end:
+    /// the target is `None`, and the statement ends nothing.
     Disable {
         name: String,
         target: Option<StmtId>,

@@ -460,10 +460,11 @@ impl Elaborator<'_> {
         )
     }
 
-    /// A `disable` whose target is a name of several parts, `disable u.b;`
-    /// (IEEE 1364-2005 §12.5; IEEE 1800-2017 §9.6.2): the path is held for
-    /// the resolution, and names the block or the task the statement
-    /// `stmt` disables. The statement is held as unread until then.
+    /// A `disable` whose target is a name of several parts, `disable u.b;`,
+    /// or the name of a task or a function, `disable tk;` (IEEE 1364-2005
+    /// clause 11, §12.5; IEEE 1800-2017 §9.6.2): the path is held for the
+    /// resolution, and names the block or the task the statement `stmt`
+    /// disables. The statement is held as unread until then.
     pub(super) fn disable_through_hierarchy(
         &mut self,
         ctx: Ctx,
@@ -949,15 +950,23 @@ impl Elaborator<'_> {
         self.bind_held_call(id, &name, held, expr);
     }
 
-    /// A `disable` through a hierarchy, once every body is lowered: its
-    /// path names the block or the task the statement ends (IEEE 1364-2005
-    /// §12.5; IEEE 1800-2017 §9.6.2, §23.6), and the statement takes that
-    /// block, or the body of that task, as its target: every activation of
-    /// it, in the instance the path leads to, and none elsewhere. A function
-    /// cannot be disabled; a task no call reaches has no body to disable.
+    /// A `disable` through a hierarchy or of a task by its name, once every
+    /// body is lowered: its path names the block or the task the statement
+    /// ends (IEEE 1364-2005 clause 11, §12.5; IEEE 1800-2017 §9.6.2,
+    /// §23.6), and the statement takes that block, or the body of that
+    /// task, as its target: every activation of it, in the instance the
+    /// path leads to, and none elsewhere. A function cannot be disabled. A
+    /// task no call reaches has no body in the design and no activation to
+    /// end: the statement is held with its name and ends nothing, as both
+    /// references read it.
     fn resolve_disable(&mut self, tree: &Tree, reference: &Reference, stmt: StmtId) {
         let loc = self.design().stmt(stmt).loc;
-        let name = reference_text(reference.root, &reference.segments);
+        // A path is written from its parts; a name of one part is held as
+        // it is written.
+        let name = match reference.segments.as_slice() {
+            [only] if !reference.root => only.name.clone(),
+            _ => reference_text(reference.root, &reference.segments),
+        };
         let mut statement = self.design().stmt(stmt).clone();
         let StmtKind::Disable { name: written, .. } = &mut statement.kind else {
             unreachable!("a hierarchical `disable` is held as a `disable` statement");
@@ -980,11 +989,6 @@ impl Elaborator<'_> {
                         return;
                     }
                     let Some(body) = subroutine.body else {
-                        self.unsupported(
-                            Section::Names,
-                            loc,
-                            "a disable of a task no call reaches through a hierarchy",
-                        );
                         return;
                     };
                     body
