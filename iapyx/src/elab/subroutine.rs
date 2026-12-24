@@ -26,12 +26,35 @@ use crate::typing::{ArrayDimension, DataType, Range};
 /// A task or a function whose declaration elaboration read. Its body is
 /// lowered once every subroutine of the scope is declared, so that a body
 /// can call one written after it.
+#[derive(Clone)]
 pub(crate) struct Declared {
     pub id: SubroutineId,
     /// The scope of its arguments and of the variables its body declares.
     pub own: ScopeId,
     /// Calls in automatic initializers become reachable with this subroutine.
     initializer_calls: HashSet<SubroutineId>,
+}
+
+/// A task or a function no call reached when its scope was lowered, kept
+/// with the place it is lowered in: a call through a hierarchy can reach
+/// it once every scope is lowered.
+#[derive(Clone)]
+pub(crate) struct Unreached {
+    pub ctx: super::Ctx,
+    pub declared: Declared,
+    /// What the declaration reported, which a call that reaches it publishes.
+    pub deferred: Vec<Diagnostic>,
+}
+
+/// A call through a hierarchy, held until its path names the task or the
+/// function it calls: the actuals as they are written, lowered in the scope
+/// of the call, and what the call has to satisfy there.
+#[derive(Clone, Debug)]
+pub(super) struct HeldCall {
+    actuals: Vec<Actual>,
+    statement: bool,
+    verilog_2005: bool,
+    in_function: bool,
 }
 
 /// A declared subroutine whose initializers are not lowered yet.
@@ -115,6 +138,7 @@ impl Formals {
 }
 
 /// One actual argument of a call.
+#[derive(Clone, Debug)]
 struct Actual {
     /// The name of a named argument, `.b(x)`.
     name: Option<String>,
@@ -1893,7 +1917,10 @@ impl Elaborator<'_> {
     /// `disable` in the body finds them; one the body declares twice is
     /// reported here. What the declaration did not read is reported with
     /// the body. Static initializer diagnostics are reported when those
-    /// initializers are lowered. Returns how many bodies were lowered.
+    /// initializers are lowered. Returns how many bodies were lowered. A
+    /// subroutine no call reaches keeps its body out of the design; it is
+    /// kept with the diagnostics of its declaration for
+    /// [`Self::lower_reached_later`].
     pub(crate) fn lower_subroutine_bodies(&mut self, ctx: Ctx, declared: Vec<Declared>) -> usize {
         let mut pending = declared;
         let mut lowered = Vec::new();
@@ -1910,10 +1937,75 @@ impl Elaborator<'_> {
                 self.report(diagnostic);
             }
         }
-        for declared in &pending {
-            self.deferred.remove(&declared.id);
+        for declared in pending {
+            let deferred = self.deferred.remove(&declared.id).unwrap_or_default();
+            self.unreached.insert(
+                declared.id,
+                Unreached {
+                    ctx,
+                    declared,
+                    deferred,
+                },
+            );
         }
         lowered.len()
+    }
+
+    /// Lowers the bodies of the subroutines a call through a hierarchy
+    /// reached since their scope was lowered, following the calls in their
+    /// automatic initializers and in their bodies, each in the scope it is
+    /// declared in. Says whether any was lowered: a body lowered here can
+    /// meet hierarchical names, which are resolved after.
+    pub(super) fn lower_reached_later(&mut self) -> bool {
+        let reached: Vec<SubroutineId> = self
+            .unreached
+            .keys()
+            .copied()
+            .filter(|id| self.called.contains(id))
+            .collect();
+        if reached.is_empty() {
+            return false;
+        }
+        let mut lowered = Vec::new();
+        for id in reached {
+            let Some(Unreached {
+                ctx,
+                declared,
+                deferred,
+            }) = self.unreached.remove(&id)
+            else {
+                continue;
+            };
+            self.unit = self.hierarchy.scopes[ctx.plan_scope].file as u32;
+            self.deferred.insert(id, deferred);
+            self.lower_subroutine_body(ctx, declared);
+            // The blocks of the body take their place among those of the
+            // scope, as the bodies lowered with the scope do.
+            let design = self.design();
+            let objects = design
+                .scope(ctx.scope)
+                .objects
+                .iter()
+                .map(|&id| design.object(id).name.as_str());
+            let segments = self.hierarchy.block_segments(ctx.plan_scope, objects);
+            for (range, n) in segments {
+                let block = self
+                    .procedural_blocks
+                    .entry((ctx.plan_scope, range))
+                    .or_default();
+                block.segment = Some(n);
+                if let Some(scope) = block.scope {
+                    self.builder.set_block_segment(scope, n);
+                }
+            }
+            lowered.push(id);
+        }
+        for id in lowered {
+            for diagnostic in std::mem::take(self.deferred.entry(id).or_default()) {
+                self.report(diagnostic);
+            }
+        }
+        true
     }
 
     /// The body of one subroutine, in its scope.
@@ -2005,19 +2097,7 @@ impl Elaborator<'_> {
                         )
                 });
                 if !returns {
-                    let object = self.design().object(object);
-                    let message = match &object.kind {
-                        ObjKind::Net(_) => format!("`{name}` names a net and cannot be called"),
-                        ObjKind::Var => format!("`{name}` names a variable and cannot be called"),
-                        ObjKind::Param { local, .. } => format!(
-                            "`{name}` names a {} and cannot be called",
-                            if *local { "localparam" } else { "parameter" }
-                        ),
-                        ObjKind::Specparam { .. } => {
-                            format!("`{name}` names a specparam and cannot be called")
-                        }
-                        ObjKind::Event => format!("`{name}` names an event and cannot be called"),
-                    };
+                    let message = self.object_not_callable(object, name);
                     self.error(Code::Undeclared, loc, message);
                     return None;
                 }
@@ -2050,6 +2130,24 @@ impl Elaborator<'_> {
         None
     }
 
+    /// Why a name that is an object cannot be called; `called` is how the
+    /// call writes it.
+    pub(super) fn object_not_callable(&self, object: ObjectId, called: &str) -> String {
+        let object = self.design().object(object);
+        match &object.kind {
+            ObjKind::Net(_) => format!("`{called}` names a net and cannot be called"),
+            ObjKind::Var => format!("`{called}` names a variable and cannot be called"),
+            ObjKind::Param { local, .. } => format!(
+                "`{called}` names a {} and cannot be called",
+                if *local { "localparam" } else { "parameter" }
+            ),
+            ObjKind::Specparam { .. } => {
+                format!("`{called}` names a specparam and cannot be called")
+            }
+            ObjKind::Event => format!("`{called}` names an event and cannot be called"),
+        }
+    }
+
     /// A call of the task or the function `name` (IEEE 1364-2005 §10.2.2,
     /// §10.3.3; IEEE 1800 §13.5.2): the call is held with its arguments
     /// in the order the subroutine declares them, a named argument bound
@@ -2075,58 +2173,140 @@ impl Elaborator<'_> {
             return self.unread_expr(loc);
         };
         self.called.insert(id);
+        let actuals = self.actuals(ctx, list);
+        let called = self.design().subroutine(id).name.clone();
+        let kind = self.checked_call(id, &called, actuals, loc, statement, verilog_2005);
+        self.builder.add_expr(Expr { kind, loc })
+    }
+
+    /// The actuals of a call as it writes them, lowered in the scope of the
+    /// call: each with its name when it has one, and `None` for the
+    /// expression of an argument the call leaves out.
+    fn actuals(&mut self, ctx: Ctx, list: Option<ast::ArgList>) -> Vec<Actual> {
+        let Some(list) = list else {
+            return Vec::new();
+        };
         let mut actuals = Vec::new();
-        if let Some(list) = &list {
-            for arg in list.args() {
-                let at = self.loc(arg.syntax());
-                let named = arg.name().map(str::to_owned);
-                // A named argument written `.b()` gives no expression: the
-                // call leaves the argument out, as `,` does.
-                let empty_named = named.is_some()
-                    && matches!(
-                        arg.expr(),
-                        Some(ast::Expr::Node(ast::ExprKind::Paren(ref paren)))
-                            if paren.inner().is_none()
-                    );
-                if arg.is_empty() || empty_named {
-                    actuals.push(Actual {
-                        name: named,
-                        expr: None,
-                        loc: at,
-                    });
-                    continue;
-                }
-                let expr = match arg.expr() {
-                    Some(written) => Some(self.written(ctx, &written)),
-                    None => {
-                        self.unsupported(Section::SvExpressions, at, "an argument");
-                        Some(self.unread_expr(at))
-                    }
-                };
+        for arg in list.args() {
+            let at = self.loc(arg.syntax());
+            let named = arg.name().map(str::to_owned);
+            // A named argument written `.b()` gives no expression: the
+            // call leaves the argument out, as `,` does.
+            let empty_named = named.is_some()
+                && matches!(
+                    arg.expr(),
+                    Some(ast::Expr::Node(ast::ExprKind::Paren(ref paren)))
+                        if paren.inner().is_none()
+                );
+            if arg.is_empty() || empty_named {
                 actuals.push(Actual {
                     name: named,
-                    expr,
+                    expr: None,
                     loc: at,
                 });
+                continue;
             }
-            // A comma that ends the list is an argument left out, as the
-            // optional item of the list of arguments makes it; both
-            // references read it so.
-            if let Some(comma) = list.trailing_comma() {
-                actuals.push(Actual {
-                    name: None,
-                    expr: None,
-                    loc: self.token_loc(&comma),
-                });
-            }
+            let expr = match arg.expr() {
+                Some(written) => Some(self.written(ctx, &written)),
+                None => {
+                    self.unsupported(Section::SvExpressions, at, "an argument");
+                    Some(self.unread_expr(at))
+                }
+            };
+            actuals.push(Actual {
+                name: named,
+                expr,
+                loc: at,
+            });
         }
+        // A comma that ends the list is an argument left out, as the
+        // optional item of the list of arguments makes it; both
+        // references read it so.
+        if let Some(comma) = list.trailing_comma() {
+            actuals.push(Actual {
+                name: None,
+                expr: None,
+                loc: self.token_loc(&comma),
+            });
+        }
+        actuals
+    }
+
+    /// A call through a hierarchy as it is written, `u.t(1, r)`, held until
+    /// its path names the task or the function it calls
+    /// ([`Self::bind_held_call`]): the actuals are lowered here, in the
+    /// scope of the call, as the actuals of any call are.
+    pub(super) fn held_call(
+        &mut self,
+        ctx: Ctx,
+        list: Option<ast::ArgList>,
+        statement: bool,
+        verilog_2005: bool,
+    ) -> HeldCall {
+        HeldCall {
+            actuals: self.actuals(ctx, list),
+            statement,
+            verilog_2005,
+            in_function: ctx.in_function,
+        }
+    }
+
+    /// Binds a call through a hierarchy to the task or the function `id`
+    /// its path leads to (IEEE 1800-2017 §13.5, §23.6), as [`Self::user_call`]
+    /// binds a call by name: `called` is the path the call writes, the
+    /// checks are the ones of a call by name, and the expression `expr`,
+    /// held for the path, becomes the call. The body of the callee is
+    /// lowered by [`Self::lower_reached_later`].
+    pub(super) fn bind_held_call(
+        &mut self,
+        id: SubroutineId,
+        called: &str,
+        held: HeldCall,
+        expr: ExprId,
+    ) {
+        let HeldCall {
+            actuals,
+            statement,
+            verilog_2005,
+            in_function,
+        } = held;
+        let loc = self.design().expr(expr).loc;
+        self.called.insert(id);
+        let kind = self.checked_call(id, called, actuals, loc, statement, verilog_2005);
+        self.builder.set_expr(expr, kind);
+        // A function calls no task (IEEE 1800 §13.4), as a statement.
+        let task = self.design().subroutine(id).kind == SubroutineKind::Task;
+        if in_function && task && statement {
+            self.refuse_call(
+                loc,
+                format!(
+                    "`{called}` is a task and cannot be called in a function (IEEE 1800 §13.4)"
+                ),
+            );
+        }
+    }
+
+    /// What a call of the task or the function `id` becomes once its actuals
+    /// are lowered: the checks of a call (IEEE 1364-2005 §10.2.2, §10.3.3;
+    /// IEEE 1800 §13.5.2), and the call with its arguments in the order the
+    /// subroutine declares them. A task or a function declared `void`
+    /// cannot be called in an expression. Read as Verilog-2005, a function
+    /// cannot be called as a statement.
+    fn checked_call(
+        &mut self,
+        id: SubroutineId,
+        called: &str,
+        actuals: Vec<Actual>,
+        loc: Loc,
+        statement: bool,
+        verilog_2005: bool,
+    ) -> ExprKind {
         let subroutine = self.design().subroutine(id);
         let (what, task, void) = match subroutine.kind {
             SubroutineKind::Task => ("task", true, false),
             SubroutineKind::Function { returns: None } => ("function declared `void`", false, true),
             SubroutineKind::Function { .. } => ("function", false, false),
         };
-        let called = subroutine.name.clone();
         let statement_function = statement && !task;
         if !statement && (task || void) {
             self.error(
@@ -2144,34 +2324,33 @@ impl Elaborator<'_> {
                     .to_owned(),
             );
         }
-        let args = self.bind_arguments(id, &actuals, loc).unwrap_or_else(|| {
-            actuals
-                .iter()
-                .filter_map(|actual| actual.expr)
-                .collect::<Vec<_>>()
-        });
-        self.builder.add_expr(Expr {
-            kind: ExprKind::Call {
-                callee: Callee::Function(id),
-                args: args.into_boxed_slice(),
-            },
-            loc,
-        })
+        let args = self
+            .bind_arguments(id, called, &actuals, loc)
+            .unwrap_or_else(|| {
+                actuals
+                    .iter()
+                    .filter_map(|actual| actual.expr)
+                    .collect::<Vec<_>>()
+            });
+        ExprKind::Call {
+            callee: Callee::Function(id),
+            args: args.into_boxed_slice(),
+        }
     }
 
     /// The actuals of a call in the order of the formal arguments, or
     /// `None` when the call does not fit the subroutine and was reported.
+    /// `called` is how the call writes the subroutine.
     fn bind_arguments(
         &mut self,
         id: SubroutineId,
+        called: &str,
         actuals: &[Actual],
         loc: Loc,
     ) -> Option<Vec<ExprId>> {
         let subroutine = self.design().subroutine(id);
-        let (name, task) = (
-            subroutine.name.clone(),
-            subroutine.kind == SubroutineKind::Task,
-        );
+        let task = subroutine.kind == SubroutineKind::Task;
+        let name = called;
         let the = if task { "task" } else { "function" };
         let count = subroutine.arguments.len();
         let mut bound: Vec<Option<&Actual>> = vec![None; count];

@@ -48,7 +48,10 @@ concatenation or a replication; a select of a name, of a concatenation or of
 a replication (a bit, a part, or the indexed `+:` and `-:` forms); a call,
 of a system task or function by the name after the `$`, or of a task or a
 function of the design by its index, with its actuals in the order the
-declaration lists its arguments; a `min:typ:max` triple; or
+declaration lists its arguments, the index being the subroutine of the
+instance a hierarchical name leads to where the call is written through a
+hierarchy, `u.f(1)`, which the call writes as it was written; a
+`min:typ:max` triple; or
 an unread expression, which elaboration reports where it stands. A
 statement is one of the statements of Verilog-2005 (IEEE 1364-2005
 clause 9): assignments with their intra-assignment timing control,
@@ -602,8 +605,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   names of that scope, so a `disable` in the body finds them. The lifetime
   written in the declaration is held, and the lifetime of an `automatic`
   module is inherited. The body is lowered once a call the design lowers reaches
-  the subroutine, from a process, a static initializer, or a reachable
-  subroutine's body or automatic initializer, as a process is
+  the subroutine, from a process, a static initializer, a reachable
+  subroutine's body or automatic initializer, or a call through a
+  hierarchy once every scope is lowered, as a process is
   lowered, in the scope of the subroutine: its statement, or a block
   without a name over its statements. A subroutine no call reaches keeps
   its body out of the design (`Subroutine::body` is `None`). Its static
@@ -810,6 +814,55 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `tests/elaboration_differential.rs::scopes_as_arguments_of_system_tasks_name_what_icarus_verilog_names`
   and
   `tests/elaboration_differential.rs::a_scope_is_read_where_a_system_task_takes_one_and_refused_where_one_reads_an_expression`.
+- **A call and a `disable` through a hierarchy.** A call whose callee is a
+  hierarchical name, `u.f(1)`, `a[1].t(2, r);`, `g.t;` or
+  `$root.top.u.t(3, r);`, names the task or the function of the instance,
+  the element of an instance array or the generate block its path leads
+  to (IEEE 1364-2005 §10.2.2, §12.5; IEEE 1800-2017 §13.5, §23.6; A.9.3
+  `hierarchical_tf_identifier`), by the search under **Hierarchical
+  names** below. Lowering holds the call with its actuals, which are read
+  where the call stands; when every scope is lowered the call is bound as a
+  call by name is, its checks made at the call, and the body of the callee
+  is lowered after, in the scope the callee is declared in, so it runs in
+  the instance the path leads to. A subroutine only a call through a
+  hierarchy reaches is in the design with its body; one in an instance no
+  call reaches keeps its body out of the design. An automatic task or
+  function is called so, though no hierarchical name reaches what it
+  declares (§13.3.1, §13.4.2). A task called as a statement without its
+  parentheses, `u.t;`, is the call of the task as `t;` is. What else a
+  path leads to cannot be called, an instance, a variable or a block,
+  which is an error at the path; a call through `$unit` or a `::` scope
+  and a method called on an object are not read; a call through a
+  hierarchy in a constant expression is an error at the name, as any
+  hierarchical name there is. `disable u.b;`, `disable u.tk;` and
+  `disable top.own;` end the named block or the task of the instance the
+  path leads to (IEEE 1800-2017 §9.6.2, §23.6; A.6.5
+  `hierarchical_block_identifier` and `hierarchical_task_identifier`): the
+  statement holds that block, or the body of that task, as its target,
+  in that instance alone, and every activation of it. The target is known
+  when every body is lowered, since a block of a task is lowered with the
+  body. A function cannot be disabled, and what else a path leads to
+  cannot; a task no call reaches has no body to disable, and the statement
+  is reported as not elaborated yet, as the same statement without a
+  hierarchy is, and a block of a task no call reaches is not in the
+  design. An index of an instance array in the path selects the element,
+  so `disable u[1].b;` ends the block of that element alone. With the pinned references, both
+  read the calls and the `disable` statements, run them alike in
+  Verilog-2005 and in SystemVerilog, and refuse a call of what is no task
+  or function and a `disable` of what is no block or task, as elaboration
+  does; Verilator 5.054 refuses a `disable` of a block inside a task and
+  of a block of an element of an instance array
+  ([where the references disagree](elaboration-coverage.md#where-the-references-disagree)).
+  The regressions are
+  `tests/elaboration.rs::a_call_through_a_hierarchy_names_the_task_or_the_function_its_path_leads_to`,
+  `tests/elaboration.rs::a_call_statement_through_a_hierarchy_names_its_task`,
+  `tests/elaboration.rs::a_call_through_a_hierarchy_is_checked_as_a_call_by_name_is`,
+  `tests/elaboration.rs::a_disable_through_a_hierarchy_ends_the_block_or_the_task_its_path_leads_to`,
+  `tests/elaboration.rs::a_disable_through_a_hierarchy_names_a_block_or_a_task`,
+  `tests/elaboration_differential/hierarchical_calls_and_disables.rs::calls_and_disables_through_a_hierarchy_run_as_the_references_run_them`,
+  `tests/elaboration_differential/hierarchical_calls_and_disables.rs::calls_and_disables_through_a_hierarchy_are_refused_as_the_references_refuse_them`
+  and
+  `tests/elaboration_differential/hierarchical_calls_and_disables.rs::disables_through_a_hierarchy_the_references_read_apart_are_recorded`.
 - **Specparams.** A module-body specparam is declared in each instance and
   evaluated in the instance's scope. It takes its declared range or the
   type of its initializer. A module-body specparam must precede every

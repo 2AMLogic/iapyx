@@ -15,10 +15,12 @@ use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
 use super::decl::ConstantSite;
+use super::subroutine::HeldCall;
 use super::{plan, Ctx, Elaborator, LexicalDeclaration, NonValueName};
 use crate::design::{
     path_segments, Code, DefKind, Design, Diagnostic, Edge, Element, ExprId, ExprKind, Found,
-    InstanceId, Loc, ObjKind, ObjectId, ScopeId, Section, SubroutineId, SubroutineKind,
+    InstanceId, Loc, ObjKind, ObjectId, ScopeId, Section, StmtId, StmtKind, SubroutineId,
+    SubroutineKind,
 };
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{hierarchical_name_error, identifier_key};
@@ -84,6 +86,38 @@ struct Segment {
     loc: Loc,
 }
 
+/// What a hierarchical name is lowered as.
+#[derive(Clone)]
+enum StandsFor {
+    /// A name of an expression; an argument of a system task can name a
+    /// scope besides an object.
+    Name { argument: bool },
+    /// A call of the task or the function its path leads to (IEEE 1800-2017
+    /// §13.5, §23.6; A.9.3), with the list of its arguments where it writes
+    /// one.
+    Call {
+        list: Option<ast::ArgList>,
+        statement: bool,
+        verilog_2005: bool,
+    },
+    /// A `disable` of the block or the task its path leads to (IEEE
+    /// 1800-2017 §9.6.2; A.6.5): the statement, which waits for its target.
+    Disable(StmtId),
+}
+
+/// What a hierarchical name stands for, and what waits for its path.
+#[derive(Clone, Debug)]
+enum Referred {
+    /// A name of an expression: the object, or the scope, its path leads to.
+    Name,
+    /// A call of the task or the function its path leads to, held with its
+    /// actuals until the path names it.
+    Call(HeldCall),
+    /// A `disable` of the block or the task its path leads to: the
+    /// statement, whose target is the block or the body of the task.
+    Disable(StmtId),
+}
+
 /// A hierarchical name lowering met, and what waits for its object.
 #[derive(Clone, Debug)]
 struct Reference {
@@ -106,6 +140,7 @@ struct Reference {
     /// Whether the diagnostics of the declaration the name stands in are
     /// held back until a call reaches the subroutine.
     held: bool,
+    kind: Referred,
 }
 
 /// The one select after the last name of an argument of a system task,
@@ -263,6 +298,15 @@ impl Elaborator<'_> {
         self.references.by_expr.contains_key(&expr)
     }
 
+    /// Whether an expression is a hierarchical name of an object or a
+    /// scope, and no call of one, whose object is not known yet.
+    pub(super) fn is_name_reference(&self, expr: ExprId) -> bool {
+        self.references
+            .by_expr
+            .get(&expr)
+            .is_some_and(|&index| matches!(self.references.met[index].kind, Referred::Name))
+    }
+
     /// Whether the type of an expression is that of a hierarchical name or
     /// of a select of one.
     pub(super) fn awaits_type(&self, mut expr: ExprId) -> bool {
@@ -378,7 +422,7 @@ impl Elaborator<'_> {
     /// index of each part is a constant expression, read in the instance
     /// the name is written in.
     pub(super) fn dotted_name(&mut self, ctx: Ctx, node: &SyntaxNode, loc: Loc) -> ExprId {
-        self.path_reference(ctx, node, loc, false)
+        self.path_reference(ctx, node, loc, StandsFor::Name { argument: false })
     }
 
     /// The name an argument of a system task is, where it can name a scope
@@ -387,10 +431,58 @@ impl Elaborator<'_> {
     /// hierarchical name is, and an error there when neither an object nor a
     /// scope answers to it.
     pub(super) fn scope_name(&mut self, ctx: Ctx, node: &SyntaxNode, loc: Loc) -> ExprId {
-        self.path_reference(ctx, node, loc, true)
+        self.path_reference(ctx, node, loc, StandsFor::Name { argument: true })
     }
 
-    fn path_reference(&mut self, ctx: Ctx, node: &SyntaxNode, loc: Loc, argument: bool) -> ExprId {
+    /// A call whose callee is a name of several parts, `u.t(1, r)`, or
+    /// starts at `$root` (IEEE 1364-2005 §10.2.2; IEEE 1800-2017 §13.5,
+    /// §23.6): the path is held for the resolution as a hierarchical name
+    /// is, and names the task or the function the call reaches. The
+    /// actuals are lowered here, in the scope of the call.
+    pub(super) fn call_through_hierarchy(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        list: Option<ast::ArgList>,
+        loc: Loc,
+        statement: bool,
+        verilog_2005: bool,
+    ) -> ExprId {
+        self.path_reference(
+            ctx,
+            node,
+            loc,
+            StandsFor::Call {
+                list,
+                statement,
+                verilog_2005,
+            },
+        )
+    }
+
+    /// A `disable` whose target is a name of several parts, `disable u.b;`
+    /// (IEEE 1364-2005 §12.5; IEEE 1800-2017 §9.6.2): the path is held for
+    /// the resolution, and names the block or the task the statement
+    /// `stmt` disables. The statement is held as unread until then.
+    pub(super) fn disable_through_hierarchy(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        loc: Loc,
+        stmt: StmtId,
+    ) {
+        self.path_reference(ctx, node, loc, StandsFor::Disable(stmt));
+    }
+
+    fn path_reference(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        loc: Loc,
+        stands: StandsFor,
+    ) -> ExprId {
+        let named = matches!(stands, StandsFor::Name { .. });
+        let argument = matches!(stands, StandsFor::Name { argument: true });
         let qualified = node
             .children_with_tokens()
             .any(|part| part.kind() == COLON2)
@@ -400,7 +492,21 @@ impl Elaborator<'_> {
         if qualified {
             // `pkg::a`, `C::a` and `this.a`: packages and classes are not
             // elaborated.
-            return self.unread_reference(loc);
+            match stands {
+                StandsFor::Name { .. } => return self.unread_reference(loc),
+                StandsFor::Call { .. } => {
+                    self.unsupported(
+                        Section::TasksFunctions,
+                        loc,
+                        "a call of a task or a function through a scope",
+                    );
+                    return self.unread_expr(loc);
+                }
+                StandsFor::Disable(_) => {
+                    self.unsupported(Section::Names, loc, "a disable through a scope");
+                    return self.unread_expr(loc);
+                }
+            }
         }
         let mut root = false;
         let mut parts: Vec<(String, Loc, Vec<SyntaxNode>)> = Vec::new();
@@ -428,7 +534,12 @@ impl Elaborator<'_> {
             if let (Some(LexicalDeclaration::Object(object)), _) =
                 self.visible_declaration(ctx, first, loc)
             {
-                self.member_select(object, member, *at, loc);
+                if let StandsFor::Call { .. } = stands {
+                    // A method called on a string, an array or an event.
+                    self.unsupported(Section::TasksFunctions, loc, "a method called on an object");
+                } else {
+                    self.member_select(object, member, *at, loc);
+                }
                 return self.unread_expr(loc);
             }
         }
@@ -445,11 +556,20 @@ impl Elaborator<'_> {
                 return self.unread_expr(loc);
             }
         }
-        // The selects after the last name are of the object it names.
+        // The selects after the last name are of the object it names; a
+        // call and a `disable` take none.
         let selects = parts
             .last_mut()
             .map(|(_, _, selects)| std::mem::take(selects))
             .unwrap_or_default();
+        if !named && !selects.is_empty() {
+            self.unsupported(
+                Section::Names,
+                loc,
+                "a select after the name of a call or of a `disable` through a hierarchy",
+            );
+            return self.unread_expr(loc);
+        }
         // An argument of a system task can name a scope instead, and its one
         // index then selects an element of an instance array, `top.u[1]`
         // (IEEE 1800 §23.6). The index is read here, where the scope of the
@@ -492,18 +612,32 @@ impl Elaborator<'_> {
             });
         }
         let base = self.unread_expr(loc);
+        self.builder
+            .set_reference_name(base, reference_text(root, &segments));
+        self.references.locs.insert(loc);
+        // A call is written from its name to its last actual; what the
+        // typing layer says of the name alone is of the hierarchical name.
+        self.references.locs.insert(self.loc(node));
+        let held = self.deferring.is_some();
+        let kind = match stands {
+            StandsFor::Name { .. } => Referred::Name,
+            StandsFor::Call {
+                list,
+                statement,
+                verilog_2005,
+            } => Referred::Call(self.held_call(ctx, list, statement, verilog_2005)),
+            StandsFor::Disable(stmt) => Referred::Disable(stmt),
+        };
         let index = read.map(|(value, diagnostics)| IndexSelect {
             whole: base,
             value,
             diagnostics,
         });
-        self.builder
-            .set_reference_name(base, reference_text(root, &segments));
+        // Its place is that after the references of the actuals of a call.
         self.references
             .by_expr
             .insert(base, self.references.met.len());
-        self.references.locs.insert(loc);
-        let reference = Reference {
+        self.references.met.push(Reference {
             expr: base,
             scope: ctx.scope,
             root,
@@ -512,10 +646,14 @@ impl Elaborator<'_> {
             written: false,
             argument: false,
             index,
-            held: self.deferring.is_some(),
-        };
-        self.references.met.push(reference);
-        self.selects(ctx, selects.into_iter(), base, loc)
+            held,
+            kind,
+        });
+        if named {
+            self.selects(ctx, selects.into_iter(), base, loc)
+        } else {
+            base
+        }
     }
 
     /// The index of an instance select, `u[2]` in `u[2].x`: one constant
@@ -577,15 +715,82 @@ impl Elaborator<'_> {
 
     // ---- resolution -----------------------------------------------------
 
-    /// Resolves every hierarchical name, then makes the checks that waited
-    /// for their objects.
+    /// Resolves the calls through a hierarchy first. Each names the task or
+    /// the function its path leads to, in the instance it leads to, and the
+    /// body of that subroutine is lowered after, in the scope it is
+    /// declared in: a body lowered here can meet hierarchical names and
+    /// calls of its own, which are held as any are, so this goes on until
+    /// no call reaches a body that is not lowered. The names of every body
+    /// are resolved after, by [`Self::resolve_references`].
+    pub(super) fn resolve_hierarchical_calls(&mut self) {
+        // The references stay where they are, since `by_expr` holds their
+        // places: the calls are copied out as they are met.
+        let mut looked = 0;
+        let mut calls = Vec::new();
+        let mut tree = None;
+        loop {
+            // What lowering met since the last round.
+            let found = &self.references.met[looked..];
+            looked = self.references.met.len();
+            let before = calls.len();
+            calls.extend(
+                found
+                    .iter()
+                    .filter(|reference| matches!(reference.kind, Referred::Call(_)))
+                    .cloned(),
+            );
+            // A call met in a body lowered last round is resolved in this one.
+            let mut progressed = calls.len() > before;
+            if calls.is_empty() {
+                // A body lowered last round can call by name a subroutine
+                // no call had reached, and meet nothing to resolve.
+                if self.lower_reached_later() {
+                    continue;
+                }
+                return;
+            }
+            let tree = tree.get_or_insert_with(|| Tree::of(self.design()));
+            let mut waiting = Vec::new();
+            for reference in calls {
+                // A call in the declaration of a subroutine is reached with
+                // it: its diagnostics were held back for the call.
+                let reached = !reference.held
+                    || self
+                        .subroutine_around(tree, reference.scope)
+                        .is_none_or(|id| self.called.contains(&id));
+                if reached {
+                    self.in_scope_of(tree, reference.scope, reference.held, |elaborator| {
+                        elaborator.resolve_reference(tree, &reference);
+                    });
+                    progressed = true;
+                } else {
+                    waiting.push(reference);
+                }
+            }
+            calls = waiting;
+            if self.lower_reached_later() {
+                progressed = true;
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    /// Resolves every other hierarchical name, then makes the checks that
+    /// waited for their objects. Each body a call through a hierarchy
+    /// reached is lowered by then.
     pub(super) fn resolve_references(&mut self) {
         let References { met, checks, .. } = std::mem::take(&mut self.references);
-        if met.is_empty() {
+        if met.is_empty() && checks.is_empty() {
             return;
         }
         let tree = Tree::of(self.design());
-        for reference in &met {
+        // The calls were resolved by [`Self::resolve_hierarchical_calls`].
+        for reference in met
+            .iter()
+            .filter(|reference| !matches!(reference.kind, Referred::Call(_)))
+        {
             self.in_scope_of(&tree, reference.scope, reference.held, |elaborator| {
                 elaborator.resolve_reference(&tree, reference);
             });
@@ -625,6 +830,11 @@ impl Elaborator<'_> {
     }
 
     fn resolve_reference(&mut self, tree: &Tree, reference: &Reference) {
+        match &reference.kind {
+            Referred::Name => {}
+            Referred::Call(held) => return self.resolve_call(tree, reference, held.clone()),
+            Referred::Disable(stmt) => return self.resolve_disable(tree, reference, *stmt),
+        }
         let loc = self.design().expr(reference.expr).loc;
         // Where the argument of a system task names a scope, the one select
         // after the name is the index of an element of an instance array.
@@ -652,15 +862,7 @@ impl Elaborator<'_> {
                 return;
             }
             Err(Miss::Fault(diagnostic)) => {
-                // Where the one index is no constant, that is the error
-                // where the path misses its element, and not the element.
-                let at_last = reference
-                    .segments
-                    .last()
-                    .is_some_and(|last| diagnostic.loc == Some(last.loc));
-                if !(at_last && self.report_index(reference)) {
-                    self.report(diagnostic);
-                }
+                self.report_fault(reference, diagnostic);
                 return;
             }
         };
@@ -678,6 +880,169 @@ impl Elaborator<'_> {
         if reference.written {
             self.check_writable_target(reference.expr);
         }
+    }
+
+    /// Reports why a path leads nowhere. Where the one index of an argument
+    /// of a system task is no constant, that is the error where the path
+    /// misses its element, and not the element.
+    fn report_fault(&mut self, reference: &Reference, diagnostic: Diagnostic) {
+        let at_last = reference
+            .segments
+            .last()
+            .is_some_and(|last| diagnostic.loc == Some(last.loc));
+        if !(at_last && self.report_index(reference)) {
+            self.report(diagnostic);
+        }
+    }
+
+    /// A call through a hierarchy, once every scope is lowered: its path
+    /// names the task or the function it calls, in the instance, the
+    /// generate block or the scope around it that it leads to (IEEE
+    /// 1364-2005 §10.2.2; IEEE 1800-2017 §13.3.1, §13.4.2, §23.6), and the
+    /// call is bound to it as a call by name is. An automatic task or
+    /// function can be called so, though no hierarchical name reaches what
+    /// it declares. What else the path leads to cannot be called, which is
+    /// an error at the path; a path through what is not elaborated is a gap.
+    fn resolve_call(&mut self, tree: &Tree, reference: &Reference, held: HeldCall) {
+        let expr = reference.expr;
+        let loc = self.design().expr(expr).loc;
+        let name = reference_text(reference.root, &reference.segments);
+        let id = match self.find(tree, reference) {
+            Ok(Target::Node(Node::Scope(scope))) => match tree.subroutines.get(&scope) {
+                Some(&id) => id,
+                None => {
+                    let (what, _) = self.called_node(tree, Node::Scope(scope));
+                    self.error(
+                        Code::Undeclared,
+                        loc,
+                        format!("`{name}` names a {what} and cannot be called"),
+                    );
+                    return;
+                }
+            },
+            Ok(Target::Node(Node::Instance(_))) => {
+                self.error(
+                    Code::Undeclared,
+                    loc,
+                    format!("`{name}` names an instance and cannot be called"),
+                );
+                return;
+            }
+            Ok(Target::Object(object)) => {
+                let message = self.object_not_callable(object, &name);
+                self.error(Code::Undeclared, loc, message);
+                return;
+            }
+            Err(Miss::Unread) => {
+                self.unsupported(Section::Names, loc, "a call through what is not elaborated");
+                return;
+            }
+            Err(Miss::Member { object, member }) => {
+                self.member_select(object, &member.name, member.loc, loc);
+                return;
+            }
+            Err(Miss::Fault(diagnostic)) => {
+                self.report_fault(reference, diagnostic);
+                return;
+            }
+        };
+        self.bind_held_call(id, &name, held, expr);
+    }
+
+    /// A `disable` through a hierarchy, once every body is lowered: its
+    /// path names the block or the task the statement ends (IEEE 1364-2005
+    /// §12.5; IEEE 1800-2017 §9.6.2, §23.6), and the statement takes that
+    /// block, or the body of that task, as its target: every activation of
+    /// it, in the instance the path leads to, and none elsewhere. A function
+    /// cannot be disabled; a task no call reaches has no body to disable.
+    fn resolve_disable(&mut self, tree: &Tree, reference: &Reference, stmt: StmtId) {
+        let loc = self.design().stmt(stmt).loc;
+        let name = reference_text(reference.root, &reference.segments);
+        let mut statement = self.design().stmt(stmt).clone();
+        let StmtKind::Disable { name: written, .. } = &mut statement.kind else {
+            unreachable!("a hierarchical `disable` is held as a `disable` statement");
+        };
+        *written = name.clone();
+        self.builder.set_stmt(stmt, statement);
+        let found = match self.find(tree, reference) {
+            Ok(Target::Node(Node::Scope(scope))) => {
+                if let Some(&id) = tree.subroutines.get(&scope) {
+                    let subroutine = self.design().subroutine(id);
+                    if subroutine.kind != SubroutineKind::Task {
+                        self.error(
+                            Code::Undeclared,
+                            loc,
+                            format!(
+                                "`{name}` names a function and cannot be disabled (IEEE 1800 \
+                                 §9.6.2)"
+                            ),
+                        );
+                        return;
+                    }
+                    let Some(body) = subroutine.body else {
+                        self.unsupported(
+                            Section::Names,
+                            loc,
+                            "a disable of a task no call reaches through a hierarchy",
+                        );
+                        return;
+                    };
+                    body
+                } else if let Some(&block) = self.block_statements.get(&scope) {
+                    block
+                } else {
+                    let (what, _) = self.called_node(tree, Node::Scope(scope));
+                    self.error(
+                        Code::Undeclared,
+                        loc,
+                        format!("`{name}` names a {what} and cannot be disabled"),
+                    );
+                    return;
+                }
+            }
+            Ok(Target::Node(Node::Instance(_))) => {
+                self.error(
+                    Code::Undeclared,
+                    loc,
+                    format!("`{name}` names an instance and cannot be disabled"),
+                );
+                return;
+            }
+            Ok(Target::Object(object)) => {
+                let declared = self.design().object(object).loc;
+                self.report(
+                    Diagnostic::error(
+                        Code::Undeclared,
+                        loc,
+                        format!("`{name}` does not name a block or a task for `disable`"),
+                    )
+                    .with_note(declared, "declared here"),
+                );
+                return;
+            }
+            Err(Miss::Unread) => {
+                self.unsupported(
+                    Section::Names,
+                    loc,
+                    "a disable through what is not elaborated",
+                );
+                return;
+            }
+            Err(Miss::Member { object, member }) => {
+                self.member_select(object, &member.name, member.loc, loc);
+                return;
+            }
+            Err(Miss::Fault(diagnostic)) => {
+                self.report_fault(reference, diagnostic);
+                return;
+            }
+        };
+        let mut statement = self.design().stmt(stmt).clone();
+        let StmtKind::Disable { target, .. } = &mut statement.kind else {
+            unreachable!("a hierarchical `disable` is held as a `disable` statement");
+        };
+        *target = Some(found);
+        self.builder.set_stmt(stmt, statement);
     }
 
     /// What reading the index of an element reported, for a name that leads
