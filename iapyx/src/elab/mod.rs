@@ -24,6 +24,7 @@ mod specify;
 pub mod stmt;
 pub(crate) mod subroutine;
 mod timing_check;
+mod udp;
 
 pub(crate) mod plan;
 
@@ -963,28 +964,6 @@ impl Elaborator<'_> {
             self.hierarchy.definitions[definition].kind,
             plan::DefinitionKind::Interface | plan::DefinitionKind::Program
         )
-    }
-
-    /// A user-defined primitive: a definition to instantiate, whose body
-    /// is reported (IEEE 1364-2005 clause 8).
-    fn add_primitive(&mut self, node: SyntaxNode) {
-        let loc = self.loc(&node);
-        let primitive = ast::UdpDecl::from_syntax(node.clone());
-        let name = primitive.name().unwrap_or_default();
-        let def = self.builder.add_def(Def {
-            name: name.to_owned(),
-            kind: DefKind::Udp,
-            loc: Some(loc),
-            ports: Vec::new(),
-            params: Vec::new(),
-        });
-        self.defs.insert(name.to_owned(), def);
-        self.modules.push(None);
-        self.unsupported(
-            Section::Udps,
-            loc,
-            &format!("the user-defined primitive `{name}`"),
-        );
     }
 
     /// The ports a module's header lists, in order, and, for each port a

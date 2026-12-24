@@ -61,7 +61,7 @@ table, under a heading that names the row: `What is not elaborated` and
 | `foreach`, `break`, `continue`, `return`, `wait_order`, cycle delays, immediate assertions, `randcase`, `randsequence`, clocking block statements | IEEE 1800 §9.4.2, clause 12, clause 14, clause 15, clause 16, clause 18 | partial |
 | Tasks and functions | IEEE 1364-2005 clause 10; IEEE 1800 clause 13 | partial |
 | Gate and switch instantiation | IEEE 1364-2005 clause 7; IEEE 1800 clause 28 | done |
-| User-defined primitives | IEEE 1364-2005 clause 8; IEEE 1800 clause 29 | not started |
+| User-defined primitives | IEEE 1364-2005 clause 8; IEEE 1800 clause 29 | partial |
 | Specify blocks, specparams, paths and timing checks | IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31 | partial |
 | `timescale`, `timeunit` and `timeprecision` | IEEE 1364-2005 clause 19; IEEE 1800 §3.14.2 | done |
 | Packages and imports | IEEE 1800 clause 26 | not started |
@@ -1158,11 +1158,30 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **What is not elaborated**
 
-- `primitive` with its table, and an instance of one.
+- A user-defined primitive (IEEE 1364-2005 clause 8; IEEE 1800 clause 29) is held by the design, `Udp`, where its body was reported as not elaborated yet: the name of its output, which is the first port, whether that output is declared `reg`, which makes a sequential primitive, the names of its inputs in order, the first value its `initial` statement gives the output, and the rows of its table, each with a symbol per input, the current state of a sequential row and what the row gives the output, a level or `-` for no change. `Design::udps` lists the primitives, `Design::udp` gives the one a definition declares and `Design::udp_text` writes it back. An instance of one connects its terminals by position as before, with its delay and its drive strength.
+- Both headers are read: `output [reg] name` and `input name` in the list of the header, and a list of port names followed by `output [reg] name ;`, `input name {, name} ;` and `reg name ;`.
+- The rules of the clause are errors with the code `udp`, where they stand, and a primitive a rule leaves without a known output or input is held by none; another is held with the rows that could be read. A rule is not a gap: the design stays complete and is not run for the errors.
+  - The output is the first port and the only one: a first port declared `input`, a second `output` and an `input reg`.
+  - A port a list of names does not declare, a declaration of a name the list does not list, a port declared twice, and a `reg` that names an input.
+  - A row of the other shape than the output's `reg` gives: three groups under an output that is not `reg`, two under one that is.
+  - A row with another number of symbols than the primitive has inputs, a current state that is not one level symbol, an output that is not `0`, `1` or `x`, and a next state that is not one of them or `-`.
+  - An edge in the row of a combinational primitive, two in one row, and an indicator in parentheses of another shape than two level symbols, `(01)`, `(x1)` or `(B1)`.
+  - A symbol a table does not have, `z` among them, and `-` in an input list.
+  - An `initial` in a primitive whose output is not `reg`, one that names another port than the output, and a first value that is not a bit of 0, 1 or x; a wider literal of 0 or 1 is read as that value, as both references read it.
+  - An empty table.
+  - An instance with another number of terminals than the primitive has ports.
+- With the pinned references: both read a primitive written with either header, in Verilog-2005 and in SystemVerilog, with every symbol a table has, the levels `0 1 x X ? b B`, the edges `r R f F p P n N *`, an indicator of two level symbols in parentheses and `-`, and refuse each of the rules above that they check. Where they disagree with each other or stop on an assertion of their own, eight files under `docs/elaboration-coverage/disagreements/` record it: the shape of a row against the `reg` of its output, which Icarus Verilog 13.0 does not check and stops on an assertion; an `initial` in a combinational primitive, which Icarus Verilog refuses and Verilator 5.054 reads; an `initial` of another port, two edges in one row, an edge in a combinational row, a port declared twice and a declaration of a name the header does not list, each of which Icarus Verilog reads and Verilator refuses; the terminals of an instance, which Icarus Verilog counts and Verilator does not; and the first value of the output as the design runs, which Icarus Verilog does not give. Elaboration follows the standard each time, and Icarus Verilog where the standard leaves room.
+- Still not elaborated: the terminals of an array of a primitive, reported at the array range under instance arrays; a named connection of an instance of a primitive, `.o(o)`, which both references read and bind by name where elaboration binds each terminal by its position; and running a table, which row matches a set of inputs, what the output is when none does and the first value the output takes, which is the kernel's.
+- Whether IEEE 1800 clause 29 gives a table the level symbol `z`, which neither reference reads in either language and which elaboration refuses, was not checked against the text of the standard; the text of clause 8 of IEEE 1364-2005 was not opened either, and the clauses follow the citations of the parser.
 
 **Tests**
 
 - `tests/elaboration_coverage.rs::udps`
+- `tests/elaboration.rs::a_user_defined_primitive_is_held_with_its_ports_its_initial_value_and_its_table`
+- `tests/elaboration.rs::the_rules_of_a_user_defined_primitive_are_errors_with_the_code_udp`
+- `tests/elaboration.rs::udp_array_terminals_are_reported_and_left_unbound`
+- `tests/elaboration_differential/user_defined_primitives.rs::user_defined_primitives_are_read_as_both_references_read_them`
+- `tests/elaboration_differential/user_defined_primitives.rs::user_defined_primitives_run_as_the_references_run_them`
 
 ### Specify blocks, specparams, paths and timing checks
 
@@ -1486,7 +1505,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ## Totals
 
-43 rows: 12 done, 18 partial, 13 not started.
+43 rows: 12 done, 19 partial, 12 not started.
 
 ## How the table is kept true
 

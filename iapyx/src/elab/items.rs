@@ -242,7 +242,22 @@ impl Elaborator<'_> {
                 );
                 Vec::new()
             } else {
-                self.terminals(ctx, &instance)
+                let terminals = self.terminals(ctx, &instance);
+                if let Some(udp) = self.design().udp(def) {
+                    let takes = udp.terminals();
+                    if terminals.len() != takes {
+                        let name = self.design().def(def).name.clone();
+                        self.error(
+                            Code::Udp,
+                            self.name_loc(node),
+                            format!(
+                                "the primitive `{name}` takes {takes} terminals, and has {}",
+                                terminals.len()
+                            ),
+                        );
+                    }
+                }
+                terminals
             }
         } else {
             self.connections(ctx.connection(array_actual), &instance, def)

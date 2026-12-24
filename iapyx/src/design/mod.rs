@@ -34,6 +34,7 @@ pub mod specify;
 pub mod stmt;
 pub mod subroutine;
 pub mod types;
+pub mod udp;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -62,6 +63,7 @@ pub use types::{
 };
 
 pub use subroutine::{Argument, Initializer, Subroutine, SubroutineKind};
+pub use udp::{Udp, UdpEdge, UdpEntry, UdpLevel, UdpNext, UdpSymbol};
 
 macro_rules! index_type {
     ($(#[$doc:meta])* $name:ident) => {
@@ -595,6 +597,7 @@ pub struct Design {
     pulse_styles: Vec<PulseStyleDeclaration>,
     timing_checks: Vec<TimingCheck>,
     clocking_blocks: Vec<ClockingBlock>,
+    udps: Vec<Udp>,
     roots: Vec<InstanceId>,
     /// Where the constructs elaboration could not read were, so a tool
     /// can tell a design nothing is missing from.
@@ -637,6 +640,7 @@ impl Builder {
                 pulse_styles: Vec::new(),
                 timing_checks: Vec::new(),
                 clocking_blocks: Vec::new(),
+                udps: Vec::new(),
                 roots: Vec::new(),
                 unread: Vec::new(),
                 names: HashMap::new(),
@@ -823,6 +827,11 @@ impl Builder {
     }
 
     /// Gives an instance a clocking block it declares.
+    /// Holds the declaration of a user-defined primitive.
+    pub fn add_udp(&mut self, udp: Udp) {
+        self.design.udps.push(udp);
+    }
+
     pub fn add_clocking_block(&mut self, block: ClockingBlock) -> ClockingId {
         let id = ClockingId::from(self.design.clocking_blocks.len() as u32);
         self.design.instances[block.instance.index()]
@@ -916,6 +925,18 @@ impl Builder {
 impl Design {
     pub fn sources(&self) -> &Sources {
         &self.sources
+    }
+
+    /// The user-defined primitives of the design, in the order they were
+    /// declared.
+    pub fn udps(&self) -> &[Udp] {
+        &self.udps
+    }
+
+    /// The user-defined primitive a definition declares (IEEE 1364-2005
+    /// clause 8; IEEE 1800 clause 29); `None` for any other definition.
+    pub fn udp(&self, def: DefId) -> Option<&Udp> {
+        self.udps.iter().find(|udp| udp.def == def)
     }
 
     pub fn defs(&self) -> &[Def] {
@@ -1510,6 +1531,62 @@ impl Design {
             self.write_expr(&mut out, condition, 1);
         }
         out
+    }
+
+    /// The user-defined primitive a definition declares, as Verilog writes
+    /// it with a list of port names and their declarations: the rows
+    /// elaboration could read alone.
+    pub fn udp_text(&self, def: DefId) -> Option<String> {
+        let udp = self.udp(def)?;
+        let mut out = String::from("primitive ");
+        Self::write_identifier(&mut out, &self.def(def).name);
+        out.push_str(" (");
+        Self::write_identifier(&mut out, &udp.output);
+        for input in udp.inputs.iter() {
+            out.push_str(", ");
+            Self::write_identifier(&mut out, input);
+        }
+        out.push_str(");\n  output ");
+        if udp.sequential {
+            out.push_str("reg ");
+        }
+        Self::write_identifier(&mut out, &udp.output);
+        out.push(';');
+        if !udp.inputs.is_empty() {
+            out.push_str("\n  input ");
+            for (index, input) in udp.inputs.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                Self::write_identifier(&mut out, input);
+            }
+            out.push(';');
+        }
+        if let Some(initial) = &udp.initial {
+            let bit = match initial.bits().map(|value| value.bit(0)) {
+                Some(iapyx_value::Bit::Zero) => "0",
+                Some(iapyx_value::Bit::One) => "1",
+                _ => "x",
+            };
+            out.push_str("\n  initial ");
+            Self::write_identifier(&mut out, &udp.output);
+            out.push_str(&format!(" = 1'b{bit};"));
+        }
+        out.push_str("\n  table");
+        for entry in udp.entries.iter() {
+            out.push_str("\n    ");
+            let inputs: Vec<String> = entry.inputs.iter().map(|symbol| symbol.text()).collect();
+            out.push_str(&inputs.join(" "));
+            if let Some(state) = entry.state {
+                out.push_str(" : ");
+                out.push_str(state.symbol());
+            }
+            out.push_str(" : ");
+            out.push_str(entry.output.text());
+            out.push_str(" ;");
+        }
+        out.push_str("\n  endtable\nendprimitive");
+        Some(out)
     }
 
     /// The clocking block as Verilog writes it, without the items
