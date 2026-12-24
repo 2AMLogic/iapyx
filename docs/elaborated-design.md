@@ -851,7 +851,17 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   §9.6.2): its target is the body of the task, from another process, from
   inside the task, where it returns from it, from another task and from a
   generate block that declares the task, and a function is an error at the
-  statement. An index of an instance array in the path selects the element,
+  statement. A `disable` by the name of a named block that does not
+  enclose the statement, `disable b;`, is held and bound the same way
+  (IEEE 1800-2017 §9.6, §9.6.2, §23.6, §23.7.1): a `disable` stops a
+  named block with no regard to parent-child relationship, and a simple
+  name is a `hierarchical_identifier` (A.9.3), so the search under
+  **Hierarchical names** below finds the block, in a process lowered
+  later, in the body of a task, in the iteration of a generate loop the
+  statement is in or in an instance around, and the statement holds it as
+  its target, in that instance alone. A name nothing declares is an error
+  at the name, and a name that leads to an instance, to a generate block
+  or to a genvar cannot be disabled. An index of an instance array in the path selects the element,
   so `disable u[1].b;` ends the block of that element alone. With the pinned references, both
   read the calls and the `disable` statements, run them alike in
   Verilog-2005 and in SystemVerilog, and refuse a call of what is no task
@@ -869,9 +879,14 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `tests/elaboration_differential/hierarchical_calls_and_disables.rs::calls_and_disables_through_a_hierarchy_run_as_the_references_run_them`,
   `tests/elaboration_differential/hierarchical_calls_and_disables.rs::calls_and_disables_through_a_hierarchy_are_refused_as_the_references_refuse_them`,
   `tests/elaboration_differential/hierarchical_calls_and_disables.rs::disables_through_a_hierarchy_the_references_read_apart_are_recorded`,
-  `tests/elaboration_differential/hierarchical_calls_and_disables.rs::disables_of_a_task_by_name_run_as_the_references_run_them`
+  `tests/elaboration_differential/hierarchical_calls_and_disables.rs::disables_of_a_task_by_name_run_as_the_references_run_them`,
+  `tests/elaboration_differential/hierarchical_calls_and_disables.rs::a_disable_of_a_task_in_a_function_is_read_by_icarus_and_refused_by_verilator`,
+  `tests/elaboration.rs::a_disable_by_name_ends_a_named_block_that_does_not_enclose_it`,
+  `tests/elaboration_differential/hierarchical_calls_and_disables.rs::disables_of_a_block_by_name_run_as_the_references_run_them`,
+  `tests/elaboration_differential/hierarchical_calls_and_disables.rs::a_disable_by_name_of_what_is_no_block_or_task_is_refused_as_the_references_refuse_it`,
+  `tests/elaboration_differential/hierarchical_calls_and_disables.rs::a_disable_by_name_of_an_instance_or_a_generate_block_is_read_apart_by_the_references`
   and
-  `tests/elaboration_differential/hierarchical_calls_and_disables.rs::a_disable_of_a_task_in_a_function_is_read_by_icarus_and_refused_by_verilator`.
+  `tests/elaboration_differential/hierarchical_calls_and_disables.rs::a_disable_of_a_block_in_a_function_is_read_by_icarus_and_refused_by_verilator`.
 - **Specparams.** A module-body specparam is declared in each instance and
   evaluated in the instance's scope. It takes its declared range or the
   type of its initializer. A module-body specparam must precede every
