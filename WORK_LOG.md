@@ -12,6 +12,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #1073**: feat(elab): bind a disable of a task by its name to its body
+- **PR #1075**: fix(elab): read a reversed part select in an untaken if branch
+- **Issue #1071** (closed): A reversed part select in a branch a constant condition never takes stops the corpus design axil-adapter
 - **PR #1074**: fix(elab): report a generate block label declared twice in its scope
 - **Issue #1070** (closed): elaboration: a nested generate block labelled with the enclosing loop's genvar is accepted, and the disagreement with Verilator is unrecorded
 - **PR #1054**: feat(elab): read a call and a disable through a hierarchy
