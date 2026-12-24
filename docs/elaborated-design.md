@@ -1503,7 +1503,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   the time check unit, and the default value written after the name. A
   signal names a net or a variable of the scope, held as a reference to
   it; `input #1 output #2 a` is a signal of both directions with a skew
-  for each, as an `inout` is with one skew for both. The design holds what
+  for each, as an `inout` is, which takes no skew. A skew is that of the
+  keyword it follows, so the one of `input output #2 a` is the output skew.
+  An item the grammar refuses, `default input output #3;`, `input #1;` or
+  `inout #1 a;`, is an error with the code `clocking`. The design holds what
   the block says and runs nothing: when a signal is sampled and driven as
   its skews say is the kernel's. The name of a block is declared in the
   first pass, so it is known to every expression of the scope and shares

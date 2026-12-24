@@ -229,13 +229,98 @@ const REFUSED: &[Refused] = &[
         code: Code::Clocking,
         message: "a cycle delay waits for the default clocking block of its module",
     },
+    Refused {
+        program: concat!(
+            "module top;\n",
+            "  logic clk = 0;\n",
+            "  int n;\n",
+            "  clocking cb @(posedge clk);\n",
+            "  input n;\n",
+            "  input \\n ;\n",
+            "  endclocking\n",
+            "endmodule\n",
+        ),
+        verilator: "Multiple clockvars with the same name not allowed",
+        code: Code::Clocking,
+        message: "is declared twice in one clocking block",
+    },
+    Refused {
+        program: concat!(
+            "module top;\n",
+            "  logic clk = 0;\n",
+            "  int n;\n",
+            "  clocking cb @(posedge clk);\n",
+            "  default input output #3;\n",
+            "  endclocking\n",
+            "endmodule\n",
+        ),
+        verilator: "syntax error, unexpected output",
+        code: Code::Clocking,
+        message: "a `default` clocking item gives `input`, `output` or both",
+    },
+    Refused {
+        program: concat!(
+            "module top;\n",
+            "  logic clk = 0;\n",
+            "  int n;\n",
+            "  clocking cb @(posedge clk);\n",
+            "  default input;\n",
+            "  endclocking\n",
+            "endmodule\n",
+        ),
+        verilator: "syntax error, unexpected ';'",
+        code: Code::Clocking,
+        message: "a `default` clocking item gives `input`, `output` or both",
+    },
+    Refused {
+        program: concat!(
+            "module top;\n",
+            "  logic clk = 0;\n",
+            "  int n;\n",
+            "  clocking cb @(posedge clk);\n",
+            "  default input #1 n;\n",
+            "  endclocking\n",
+            "endmodule\n",
+        ),
+        verilator: "syntax error, unexpected IDENTIFIER",
+        code: Code::Clocking,
+        message: "a `default` clocking item gives `input`, `output` or both",
+    },
+    Refused {
+        program: concat!(
+            "module top;\n",
+            "  logic clk = 0;\n",
+            "  int n;\n",
+            "  clocking cb @(posedge clk);\n",
+            "  input #1;\n",
+            "  endclocking\n",
+            "endmodule\n",
+        ),
+        verilator: "syntax error, unexpected ';'",
+        code: Code::Clocking,
+        message: "a clocking item without `default` names its signals",
+    },
+    Refused {
+        program: concat!(
+            "module top;\n",
+            "  logic clk = 0;\n",
+            "  int n;\n",
+            "  clocking cb @(posedge clk);\n",
+            "  inout #1 n;\n",
+            "  endclocking\n",
+            "endmodule\n",
+        ),
+        verilator: "syntax error, unexpected '#'",
+        code: Code::Clocking,
+        message: "an `inout` clocking signal takes no skew",
+    },
 ];
 
 /// The rules of a clocking block: a signal that names no signal of the
 /// scope, a signal declared twice in one block, a block whose name another
 /// declaration has, a second default clocking block, a `default clocking`
-/// that names no block, a skew written `#2step` and a cycle delay with no
-/// default clocking block to wait for. A block without its event is a
+/// that names no block, a skew written `#2step`, a cycle delay with no
+/// default clocking block to wait for and an item the grammar refuses. A block without its event is a
 /// syntax error of the parser, as Verilator 5.054 refuses it. Verilator
 /// 5.054 refuses each, and so does elaboration, with its own words; Icarus
 /// Verilog 13.0 refuses each program with a syntax error, the clocking
@@ -384,6 +469,74 @@ fn an_edge_skew_is_held_where_verilator_refuses_it() {
             "syntax error"
         };
         assert!(stderr.contains(expected), "{simulator} {version}: {stderr}");
+    }
+}
+
+/// A skew is that of the keyword it follows, however many the item writes:
+/// Verilator 5.054 reads each of these, and reads the block as elaboration
+/// writes it back, where it refuses a skew after `inout`.
+#[test]
+fn a_skew_belongs_to_the_keyword_it_follows_and_is_written_back() {
+    const PROGRAM: &str = concat!(
+        "module top;\n",
+        "  logic clk = 0;\n",
+        "  int a, b, c, d;\n",
+        "  clocking cb @(posedge clk);\n",
+        "    default output #3;\n",
+        "    input output #2 a;\n",
+        "    input #1 output b;\n",
+        "    input #2 output #2 c;\n",
+        "    input output d;\n",
+        "  endclocking\n",
+        "  default clocking \\cb ;\n",
+        "endmodule\n",
+    );
+    const WRITTEN: &str = concat!(
+        "clocking cb @(posedge clk);\n",
+        "  default output #3;\n",
+        "  input output #2 a;\n",
+        "  input #1 output b;\n",
+        "  input #2 output #2 c;\n",
+        "  inout d;\n",
+        "endclocking",
+    );
+    let parsed = Language::SystemVerilog.parse(PROGRAM);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let top = found.design.roots()[0];
+    assert_eq!(clocking_blocks(&found.design, top), [WRITTEN]);
+    assert!(found.design.default_clocking_of(top).is_some());
+    let block = found.design.default_clocking_of(top).expect("a default");
+    let held = found.design.clocking_block(block);
+    assert!(held.default_input.is_none() && held.default_output.is_some());
+    let skews: Vec<_> = held
+        .signals
+        .iter()
+        .map(|signal| (signal.input_skew.is_some(), signal.output_skew.is_some()))
+        .collect();
+    assert_eq!(
+        skews,
+        [(false, true), (true, false), (true, true), (false, false)]
+    );
+
+    let written_back =
+        format!("module top;\n  logic clk = 0;\n  int a, b, c, d;\n{WRITTEN}\nendmodule\n");
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "clocking-skews");
+    for (case, program) in [PROGRAM, &written_back].into_iter().enumerate() {
+        let source = work.path().join(format!("case{case}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in references.iter() {
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let model = work.path().join(format!("case{case}-{simulator}.vvp"));
+            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            assert_eq!(
+                accepted,
+                *simulator == "verilator",
+                "{simulator} {version}, case {case}: {stderr}"
+            );
+        }
     }
 }
 

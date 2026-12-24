@@ -44780,6 +44780,26 @@ fn the_rules_of_a_clocking_block_are_errors_with_the_code_clocking() {
             "5:3",
             "only one default clocking block may be declared in a module (IEEE 1800 §14.11)",
         ),
+        (
+            "  clocking cb @(posedge clk);\n    input n;\n    input \\n ;\n  endclocking\n",
+            "6:11",
+            "`\\n` is declared twice in one clocking block (IEEE 1800 clause 14)",
+        ),
+        (
+            "  clocking cb @(posedge clk);\n    default input output #3;\n  endclocking\n",
+            "5:5",
+            "a `default` clocking item gives `input`, `output` or both, each with its skew, and names no signal (IEEE 1800 clause 14)",
+        ),
+        (
+            "  clocking cb @(posedge clk);\n    input #1;\n  endclocking\n",
+            "5:5",
+            "a clocking item without `default` names its signals (IEEE 1800 clause 14)",
+        ),
+        (
+            "  clocking cb @(posedge clk);\n    inout #1 n;\n  endclocking\n",
+            "5:5",
+            "an `inout` clocking signal takes no skew (IEEE 1800 clause 14)",
+        ),
     ] {
         let found = systemverilog(&format!(
             "module top;\n  logic clk = 0;\n  int n;\n{text}endmodule\n"

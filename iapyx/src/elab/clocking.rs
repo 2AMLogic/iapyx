@@ -74,57 +74,45 @@ impl Elaborator<'_> {
         let mut signals = Vec::new();
         for item in decl.items() {
             let item_node = item.syntax();
-            let mut skews = item.skews();
-            let first = skews.next();
-            let second = skews.next();
-            if item.signals().next().is_none() {
-                if item.is_default() || item.direction().is_some() {
-                    // `default input #1step output #0 ;` sets the skews alone.
-                    let output_only = item.direction() == Some("output") && !item.is_input_output();
-                    let (input, output) = if output_only {
-                        (second, first)
-                    } else {
-                        (first, second)
-                    };
-                    default_input = input.and_then(|skew| self.clocking_skew(ctx, &skew));
-                    default_output = output.and_then(|skew| self.clocking_skew(ctx, &skew));
-                    continue;
-                }
-                self.clocking_item_unread(item_node);
-                continue;
-            }
             let direction = match (item.direction(), item.is_input_output()) {
                 (_, true) => ClockingDirection::Inout,
                 (Some("output"), _) => ClockingDirection::Output,
                 (Some("inout"), _) => ClockingDirection::Inout,
-                _ => ClockingDirection::Input,
+                (Some(_), _) => ClockingDirection::Input,
+                (None, _) => {
+                    self.clocking_item_unread(item_node);
+                    continue;
+                }
             };
-            // The skew of an `input` is its input skew and the one of an
-            // `output` its output skew; `inout` gives one skew to both, and
-            // `input #1 output #2` one to each.
-            let first_skew = first
-                .as_ref()
-                .and_then(|skew| self.clocking_skew(ctx, skew));
-            let second_skew = second
-                .as_ref()
-                .and_then(|skew| self.clocking_skew(ctx, skew));
-            let (input_skew, output_skew) = if item.is_input_output() {
-                (first_skew, second_skew)
-            } else if direction == ClockingDirection::Output {
-                (None, first_skew)
-            } else if direction == ClockingDirection::Inout {
-                (first_skew, first_skew)
-            } else {
-                (first_skew, None)
-            };
+            let written_input = item.input_skew();
+            let written_output = item.output_skew();
+            let has_signals = item.signals().next().is_some();
+            if let Some(broken) = Self::clocking_item_rule(&item, has_signals) {
+                let loc = self.word_loc(item_node);
+                self.error(
+                    Code::Clocking,
+                    loc,
+                    format!("{broken} (IEEE 1800 clause 14)"),
+                );
+                continue;
+            }
+            // Each skew is the one of the keyword it follows.
+            let input_skew = written_input.and_then(|skew| self.clocking_skew(ctx, &skew));
+            let output_skew = written_output.and_then(|skew| self.clocking_skew(ctx, &skew));
+            if item.is_default() {
+                // `default input #1step output #0 ;` sets the skews alone.
+                default_input = input_skew.or(default_input);
+                default_output = output_skew.or(default_output);
+                continue;
+            }
             for written in item.signals() {
                 let signal_node = written.syntax();
                 let name_loc = self.name_loc(signal_node);
                 let Some(name) = written.name() else { continue };
-                if signals
-                    .iter()
-                    .any(|signal: &ClockingSignal| signal.name == name)
-                {
+                // `\a ` is the identifier `a`.
+                if signals.iter().any(|signal: &ClockingSignal| {
+                    identifier_key(&signal.name) == identifier_key(name)
+                }) {
                     self.error(
                         Code::Clocking,
                         name_loc,
@@ -170,6 +158,28 @@ impl Elaborator<'_> {
                 DefaultClaim::Declared(id),
             ));
         }
+    }
+
+    /// The rule of the grammar (IEEE 1800 A.1.4) an item breaks that the
+    /// parser reads all the same, as Verilator 5.054 refuses it with a
+    /// syntax error.
+    fn clocking_item_rule(item: &ast::ClockingItem, has_signals: bool) -> Option<&'static str> {
+        let direction = item.direction();
+        if item.is_default() {
+            let input = direction == Some("input");
+            let output = direction == Some("output") || item.is_input_output();
+            let skewed = (!input || item.input_skew().is_some())
+                && (!output || item.output_skew().is_some());
+            return (has_signals || direction == Some("inout") || !skewed).then_some(
+                "a `default` clocking item gives `input`, `output` or both, each with its \
+                 skew, and names no signal",
+            );
+        }
+        if !has_signals {
+            return Some("a clocking item without `default` names its signals");
+        }
+        (direction == Some("inout") && item.input_skew().is_some())
+            .then_some("an `inout` clocking signal takes no skew")
     }
 
     /// The net or the variable a clockvar names, as a reference to it.
@@ -334,8 +344,10 @@ impl Elaborator<'_> {
             let id = match claim {
                 DefaultClaim::Declared(id) => Some(id),
                 DefaultClaim::Named(name) => {
+                    let key = identifier_key(&name);
                     let found = self.design().clocking_blocks_of(instance).find(|&id| {
-                        self.design().clocking_block(id).name.as_deref() == Some(name.as_str())
+                        let block = self.design().clocking_block(id);
+                        block.name.as_deref().map(identifier_key) == Some(key)
                     });
                     if found.is_none() {
                         self.error(

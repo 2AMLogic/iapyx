@@ -1530,38 +1530,32 @@ impl Design {
     }
 
     fn write_clocking_signal(&self, out: &mut String, signal: &ClockingSignal) {
-        // A signal of both directions is written `inout` when its two
-        // skews are one, and `input #1 output #2` when they are two.
-        let split = signal.direction == ClockingDirection::Inout
-            && signal.input_skew.is_some()
-            && signal.output_skew.is_some()
-            && signal.input_skew != signal.output_skew;
-        if !split {
-            out.push_str(signal.direction.keyword());
-        }
-        let (input, output) = match signal.direction {
-            ClockingDirection::Input => (signal.input_skew.as_ref(), None),
-            ClockingDirection::Output => (None, signal.output_skew.as_ref()),
-            ClockingDirection::Inout => (signal.input_skew.as_ref(), signal.output_skew.as_ref()),
-        };
-        match (input, output) {
-            (Some(skew), None) | (None, Some(skew)) => {
+        // `inout` takes no skew (IEEE 1800 A.1.4), so a signal of both
+        // directions that has one is written `input ... output ...`, each
+        // skew after its keyword.
+        let skewed = signal.input_skew.is_some() || signal.output_skew.is_some();
+        let keywords: &[(&str, Option<&ClockingSkew>)] =
+            if signal.direction == ClockingDirection::Inout && skewed {
+                &[
+                    ("input", signal.input_skew.as_ref()),
+                    ("output", signal.output_skew.as_ref()),
+                ]
+            } else {
+                // One of the two skews at most is written here.
+                &[(
+                    signal.direction.keyword(),
+                    signal.input_skew.as_ref().or(signal.output_skew.as_ref()),
+                )]
+            };
+        for (index, (keyword, skew)) in keywords.iter().enumerate() {
+            if index > 0 {
+                out.push(' ');
+            }
+            out.push_str(keyword);
+            if let Some(skew) = skew {
                 out.push(' ');
                 self.write_skew(out, skew);
             }
-            // An `inout` signal whose two skews are one skew is written
-            // with it alone; `input #1 output #2` writes the two.
-            (Some(skew), Some(other)) if skew == other => {
-                out.push(' ');
-                self.write_skew(out, skew);
-            }
-            (Some(skew), Some(other)) => {
-                out.push_str("input ");
-                self.write_skew(out, skew);
-                out.push_str(" output ");
-                self.write_skew(out, other);
-            }
-            (None, None) => {}
         }
         out.push(' ');
         Self::write_identifier(out, &signal.name);
