@@ -419,16 +419,16 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "clocking",
-            // The declarations are read; a clocking block as an event
-            // control is not, and a drive and a read through a block stay
-            // with the hierarchical names.
-            SV_UNREAD(concat!(
-                "module top; logic x; int n;\n",
-                "  default clocking cb @(posedge x); input n; endclocking\n",
+            // The declarations are read, and with them the event of a block
+            // in an event control and a drive and a read through a block; a
+            // clocking block statement is not.
+            SV(concat!(
+                "module top; logic x; int n, q;\n",
+                "  default clocking cb @(posedge x); input n; output q; endclocking\n",
                 "  initial begin\n",
                 "    @(cb) n = 1;\n",
-                "    ##1 cb.n <= 2;\n",
-                "    $display(\"%b\", cb.n);\n",
+                "    ##1 cb.q <= 2;\n",
+                "    n = cb.n;\n",
                 "  end\n",
                 "endmodule\n",
             )),

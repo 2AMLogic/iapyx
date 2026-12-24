@@ -2,7 +2,7 @@
 //! each block waits for and the signals it samples and drives, as written.
 
 use super::source::Loc;
-use super::{Edge, EventControl, ExprId, InstanceId, ScopeId};
+use super::{ClockingId, Edge, EventControl, ExprId, InstanceId, ScopeId};
 
 /// The direction of a clocking signal (IEEE 1800 §14.2.2, §14.3); a
 /// signal written `input #1 output #2` is an `Inout`, with a skew for each.
@@ -62,6 +62,15 @@ pub struct ClockingSignal {
     /// The default value written after the name, `input a = 0;`.
     pub default: Option<ExprId>,
     pub loc: Loc,
+}
+
+/// A clockvar named through its block, `cb.q` or `u.cb.q` (IEEE 1800
+/// §14.2.2, §14.16): the block and its signal by its position among the
+/// signals of the block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockingVar {
+    pub block: ClockingId,
+    pub signal: u32,
 }
 
 /// A clocking block of an instance (IEEE 1800 clause 14): the event it is

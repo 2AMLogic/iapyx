@@ -913,6 +913,13 @@ impl Elaborator<'_> {
     pub(crate) fn stored_type(&self, expr: ExprId) -> Option<DataType> {
         match &self.design().expr(expr).kind {
             ExprKind::Ref(id) => Some(self.object_type(*id)),
+            // A clockvar has the type of the signal its block samples or
+            // drives.
+            ExprKind::Clockvar(var) => self
+                .design()
+                .clocking_signal(*var)
+                .signal
+                .and_then(|signal| self.stored_type(signal)),
             ExprKind::Select { base, select } => {
                 let DataType::Array(mut array) = self.stored_type(*base)? else {
                     return None;

@@ -562,7 +562,11 @@ impl Elaborator<'_> {
         };
         let found = design.expr(expr);
         match &found.kind {
-            ExprKind::Const(_) | ExprKind::Scope(_) | ExprKind::Unsupported => {}
+            ExprKind::Const(_)
+            | ExprKind::Scope(_)
+            | ExprKind::Clockvar(_)
+            | ExprKind::ClockingEvent(_)
+            | ExprKind::Unsupported => {}
             ExprKind::Ref(object) => return Ok(of_type(design.object(*object).ty)),
             ExprKind::Unary { op, operand } => match op {
                 UnaryOp::LogicalNot => self.tested(*operand, systemverilog)?,
