@@ -41907,6 +41907,30 @@ fn a_call_through_a_hierarchy_in_a_body_such_a_call_reaches_is_bound() {
     }
 }
 
+/// A body only a call through a hierarchy reaches can call a subroutine
+/// beside it by name, and that one another: each body reached so is
+/// lowered, and what is wrong in it is reported (IEEE 1800-2017 §13.3,
+/// §23.6).
+#[test]
+fn a_call_by_name_in_a_body_a_call_through_a_hierarchy_reaches_is_followed() {
+    let source = concat!(
+        "module leaf; integer z = 0;\n",
+        "  task b3; begin : b3i z = missing; end endtask\n",
+        "  task b2; begin b3; end endtask\n",
+        "  task tk; begin b2; end endtask\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf u();\n",
+        "  initial u.tk;\n",
+        "endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{}", found.render());
+        assert!(errors[0].contains("missing"), "{}", found.render());
+    }
+}
+
 /// The diagnostics of the bodies calls through a hierarchy reach come in
 /// the same order on each run, that of the declarations.
 #[test]

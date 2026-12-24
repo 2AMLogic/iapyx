@@ -742,6 +742,11 @@ impl Elaborator<'_> {
             // A call met in a body lowered last round is resolved in this one.
             let mut progressed = calls.len() > before;
             if calls.is_empty() {
+                // A body lowered last round can call by name a subroutine
+                // no call had reached, and meet nothing to resolve.
+                if self.lower_reached_later() {
+                    continue;
+                }
                 return;
             }
             let tree = tree.get_or_insert_with(|| Tree::of(self.design()));

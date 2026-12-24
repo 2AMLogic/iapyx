@@ -568,7 +568,7 @@ fn disables_through_a_hierarchy_the_references_read_apart_are_recorded() {
 /// §12.5; IEEE 1800-2017 §23.6, §23.8).
 #[test]
 fn calls_through_a_hierarchy_nested_in_bodies_run_as_the_references_run_them() {
-    const PROGRAM: &str = concat!(
+    const NESTED: &str = concat!(
         "module deep; integer z = 0;\n",
         "  task dz; begin : dzi z = z + 7; end endtask\n",
         "endmodule\n",
@@ -583,20 +583,50 @@ fn calls_through_a_hierarchy_nested_in_bodies_run_as_the_references_run_them() {
         "  initial begin u.tk; #1 $display(\"z=%0d\", top.p.z); $finish(0); end\n",
         "endmodule\n",
     );
+    nested_calls_run_as_the_references_run_them(
+        "hierarchical-calls-nested",
+        NESTED,
+        &["top.u", "top.m", "top.p"],
+    );
+}
+
+/// A call by name in a body only a call through a hierarchy reaches, and
+/// one in the body that call reaches in turn: elaboration lowers each body,
+/// and the references run them, as IEEE 1800 and as Verilog-2005
+/// (IEEE 1364-2005 §10.2.2, §12.5; IEEE 1800-2017 §13.3, §23.6).
+#[test]
+fn calls_by_name_in_bodies_calls_through_a_hierarchy_reach_run_as_the_references_run_them() {
+    const BY_NAME: &str = concat!(
+        "module leaf; integer z = 0;\n",
+        "  task b3; begin : b3i z = z + 7; end endtask\n",
+        "  task b2; begin b3; end endtask\n",
+        "  task tk; begin b2; end endtask\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf u();\n",
+        "  initial begin u.tk; #1 $display(\"z=%0d\", top.u.z); $finish(0); end\n",
+        "endmodule\n",
+    );
+    nested_calls_run_as_the_references_run_them("hierarchical-calls-by-name", BY_NAME, &["top.u"]);
+}
+
+/// Elaborates `program` as both languages, holding every task body of
+/// `instances`, and runs it in the references, which print `z=7`.
+fn nested_calls_run_as_the_references_run_them(name: &str, program: &str, instances: &[&str]) {
     let references = references();
-    let work = Scratch::new("iapyx-elab", "hierarchical-calls-nested");
+    let work = Scratch::new("iapyx-elab", name);
     let source = work.path().join("nested.v");
-    fs::write(&source, PROGRAM).expect("the source");
+    fs::write(&source, program).expect("the source");
     for (index, language) in [Language::Verilog2005, Language::SystemVerilog]
         .into_iter()
         .enumerate()
     {
-        let parsed = language.parse(PROGRAM);
+        let parsed = language.parse(program);
         assert!(parsed.is_ok(), "{}", parsed.render("nested.v"));
         let found = elaborate(vec![SourceFile::new("nested.v", parsed)], None);
         assert!(found.diagnostics.is_empty(), "{}", found.render());
         assert!(found.design.is_complete(), "{}", found.render());
-        for path in ["top.u", "top.m", "top.p"] {
+        for &path in instances {
             assert!(
                 held_bodies(&found, path).iter().all(|(_, held)| *held),
                 "{language:?}: {path}"
