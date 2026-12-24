@@ -910,7 +910,6 @@ fn vec4_decimal_str(v: &Vec4, signed: bool) -> Option<String> {
 }
 
 struct FormattedConst {
-    kind: &'static str,
     width: Option<u32>,
     signed: Option<bool>,
     two_state: Option<bool>,
@@ -935,7 +934,6 @@ fn format_const_value(design: &Design, c: &Const) -> FormattedConst {
                 None => format!("{w}'{sign_tag}b{bits}"),
             };
             FormattedConst {
-                kind: "int",
                 width: Some(w),
                 signed: Some(*signed),
                 two_state: Some(two_state),
@@ -946,7 +944,6 @@ fn format_const_value(design: &Design, c: &Const) -> FormattedConst {
             }
         }
         Const::Fill(bit) => FormattedConst {
-            kind: "fill",
             width: Some(1),
             signed: Some(false),
             two_state: Some(matches!(bit, Bit::Zero | Bit::One)),
@@ -960,7 +957,6 @@ fn format_const_value(design: &Design, c: &Const) -> FormattedConst {
             display: format!("'{}", bit.as_char()),
         },
         Const::Real(val) => FormattedConst {
-            kind: "real",
             width: None,
             signed: Some(true),
             two_state: Some(true),
@@ -985,7 +981,6 @@ fn format_const_value(design: &Design, c: &Const) -> FormattedConst {
             }
             text.push('"');
             FormattedConst {
-                kind: "string",
                 width: Some((bytes.len() * 8) as u32),
                 signed: Some(false),
                 two_state: Some(true),
@@ -996,7 +991,6 @@ fn format_const_value(design: &Design, c: &Const) -> FormattedConst {
             }
         }
         Const::Time { value, unit } => FormattedConst {
-            kind: "time",
             width: None,
             signed: Some(false),
             two_state: Some(true),
@@ -1008,7 +1002,6 @@ fn format_const_value(design: &Design, c: &Const) -> FormattedConst {
         Const::Type(ty) => {
             let t = design.r#type(*ty);
             FormattedConst {
-                kind: "type",
                 width: t.width().and_then(|w| u32::try_from(w).ok()),
                 signed: Some(t.signed),
                 two_state: Some(!t.element.is_four_state()),
@@ -1027,7 +1020,6 @@ fn format_const_value(design: &Design, c: &Const) -> FormattedConst {
                 parts.push(format!("... (+{})", elements.len() - 16));
             }
             FormattedConst {
-                kind: "array",
                 width: None,
                 signed: None,
                 two_state: None,
@@ -1092,13 +1084,8 @@ struct CstSummary {
     lossless_roundtrip: bool,
     parsed_bytes: usize,
     total_nodes: usize,
-    total_tokens: usize,
     code_tokens: usize,
-    trivia_tokens: usize,
     max_depth: usize,
-    module_names: Vec<String>,
-    node_counts: Vec<(String, usize)>,
-    token_counts: Vec<(String, usize)>,
     outline: Vec<CstOutlineItem>,
 }
 
@@ -1114,12 +1101,8 @@ fn summarize_cst(parse: &Parse, unit: &SourceUnit) -> CstSummary {
     let parsed_bytes = parse.source().len();
 
     let mut total_nodes = 0usize;
-    let mut total_tokens = 0usize;
     let mut code_tokens = 0usize;
-    let mut trivia_tokens = 0usize;
     let mut max_depth = 0usize;
-    let mut node_hist: HashMap<SyntaxKind, usize> = HashMap::new();
-    let mut tok_hist: HashMap<SyntaxKind, usize> = HashMap::new();
 
     // Iterative traversal to avoid deep recursion on arbitrarily nested expressions.
     let mut stack: Vec<(SyntaxNode, usize)> = vec![(root.clone(), 1)];
@@ -1128,19 +1111,13 @@ fn summarize_cst(parse: &Parse, unit: &SourceUnit) -> CstSummary {
         if depth > max_depth {
             max_depth = depth;
         }
-        *node_hist.entry(node.kind()).or_insert(0) += 1;
-
         let mut child_nodes = Vec::new();
         for elem in node.children_with_tokens() {
             match elem {
                 SyntaxElement::Node(child) => child_nodes.push(child),
                 SyntaxElement::Token(tok) => {
-                    total_tokens += 1;
-                    if tok.is_trivia() {
-                        trivia_tokens += 1;
-                    } else {
+                    if !tok.is_trivia() {
                         code_tokens += 1;
-                        *tok_hist.entry(tok.kind()).or_insert(0) += 1;
                     }
                 }
             }
@@ -1150,62 +1127,29 @@ fn summarize_cst(parse: &Parse, unit: &SourceUnit) -> CstSummary {
         }
     }
 
-    let mut module_names = Vec::new();
-    let mut seen_modules = HashSet::new();
     let mut outline = Vec::new();
 
-    for top_child in root.children() {
-        let kind = top_child.kind();
-        let name = extract_decl_name(&top_child);
-        if kind == SyntaxKind::MODULE_DECL {
-            if let Some(ref mname) = name {
-                let clean = mname.trim().to_owned();
-                if seen_modules.insert(clean.clone()) {
-                    module_names.push(clean);
-                }
-            }
-        }
-        if outline.len() < 64 {
-            let (start, end) = top_child.text_range().as_usize();
-            let place = unit.place(start);
-            let child_count = top_child.children().count();
-            outline.push(CstOutlineItem {
-                kind: format!("{kind:?}"),
-                name,
-                file: place.as_ref().map(|p| p.position.file.clone()),
-                line: place.as_ref().map(|p| p.position.line),
-                column: place.as_ref().map(|p| p.position.column),
-                byte_len: end.saturating_sub(start),
-                child_nodes: child_count,
-            });
-        }
+    for top_child in root.children().take(64) {
+        let (start, end) = top_child.text_range().as_usize();
+        let place = unit.place(start);
+        let child_count = top_child.children().count();
+        outline.push(CstOutlineItem {
+            kind: format!("{:?}", top_child.kind()),
+            name: extract_decl_name(&top_child),
+            file: place.as_ref().map(|p| p.position.file.clone()),
+            line: place.as_ref().map(|p| p.position.line),
+            column: place.as_ref().map(|p| p.position.column),
+            byte_len: end.saturating_sub(start),
+            child_nodes: child_count,
+        });
     }
-
-    let mut node_counts: Vec<(String, usize)> = node_hist
-        .into_iter()
-        .map(|(k, c)| (format!("{k:?}"), c))
-        .collect();
-    node_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    node_counts.truncate(18);
-
-    let mut token_counts: Vec<(String, usize)> = tok_hist
-        .into_iter()
-        .map(|(k, c)| (format!("{k:?}"), c))
-        .collect();
-    token_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    token_counts.truncate(18);
 
     CstSummary {
         lossless_roundtrip,
         parsed_bytes,
         total_nodes,
-        total_tokens,
         code_tokens,
-        trivia_tokens,
         max_depth,
-        module_names,
-        node_counts,
-        token_counts,
         outline,
     }
 }
@@ -1517,13 +1461,6 @@ fn serialize_response(
     j.field_usize("warning_count", warning_count);
     j.field_usize("unsupported_count", unsupported_count);
 
-    j.key("module_candidates");
-    j.begin_arr();
-    for m in &cst.module_names {
-        j.val_str(m);
-    }
-    j.end_arr();
-
     // Preprocessor output & active macros
     j.key("preprocessor");
     j.begin_obj();
@@ -1545,30 +1482,8 @@ fn serialize_response(
     j.field_bool("lossless_roundtrip", cst.lossless_roundtrip);
     j.field_usize("parsed_bytes", cst.parsed_bytes);
     j.field_usize("total_nodes", cst.total_nodes);
-    j.field_usize("total_tokens", cst.total_tokens);
     j.field_usize("code_tokens", cst.code_tokens);
-    j.field_usize("trivia_tokens", cst.trivia_tokens);
     j.field_usize("max_depth", cst.max_depth);
-
-    j.key("top_node_kinds");
-    j.begin_arr();
-    for (kind, count) in &cst.node_counts {
-        j.begin_obj();
-        j.field_str("kind", kind);
-        j.field_usize("count", *count);
-        j.end_obj();
-    }
-    j.end_arr();
-
-    j.key("top_token_kinds");
-    j.begin_arr();
-    for (kind, count) in &cst.token_counts {
-        j.begin_obj();
-        j.field_str("kind", kind);
-        j.field_usize("count", *count);
-        j.end_obj();
-    }
-    j.end_arr();
 
     j.key("outline");
     j.begin_arr();
@@ -1752,33 +1667,12 @@ fn write_elaborated_design(j: &mut JsonWriter, design: &Design) {
     j.field_usize("signals", total_signals);
     j.field_usize("processes", design.processes().len());
     j.field_usize("subroutines", design.subroutines().len());
-    j.field_usize("exprs", design.exprs().len());
-    j.field_usize("stmts", design.stmts().len());
     j.end_obj();
 
     j.key("roots");
     j.begin_arr();
     for &root in design.roots() {
         j.val_usize(root.index());
-    }
-    j.end_arr();
-
-    j.key("definitions");
-    j.begin_arr();
-    for def in design.defs() {
-        if matches!(def.kind, DefKind::Gate(_)) {
-            continue;
-        }
-        let pos = def.loc.and_then(|l| design.position(l));
-        j.begin_obj();
-        j.field_str("name", &def.name);
-        j.field_str("kind", def_kind_name(def.kind));
-        j.field_usize("port_count", def.ports.len());
-        j.field_usize("param_count", def.params.len());
-        j.field_opt_str("file", pos.as_ref().map(|p| p.file.as_str()));
-        j.field_opt_u32("line", pos.as_ref().map(|p| p.line));
-        j.field_opt_u32("column", pos.as_ref().map(|p| p.column));
-        j.end_obj();
     }
     j.end_arr();
 
@@ -1809,7 +1703,6 @@ fn write_elaborated_design(j: &mut JsonWriter, design: &Design) {
         j.field_str("path", &inst_path);
         j.field_str("def_name", def_name);
         j.field_str("def_kind", def_kind_name(def.kind));
-        j.field_opt_usize("parent_id", inst.parent.map(InstanceId::index));
         j.field_opt_str("generate_scope", enclosing_scope_path.as_deref());
         let ts_text = inst.time_scale.map(|ts| ts.to_string());
         j.field_opt_str("time_scale", ts_text.as_deref());
@@ -1863,7 +1756,6 @@ fn write_elaborated_design(j: &mut JsonWriter, design: &Design) {
                 };
                 j.field_str("storage_kind", obj_kind);
                 j.field_str("data_type", &ty.name());
-                j.field_str("element", ty.element.name());
                 j.field_bool("signed", ty.signed);
                 j.field_bool("four_state", ty.element.is_four_state());
                 j.field_str("packed_dims", &format_dims(&ty.packed));
@@ -1953,9 +1845,7 @@ fn write_elaborated_design(j: &mut JsonWriter, design: &Design) {
                 j.field_str("scope_path", &scope_path);
                 j.field_str("kind", kind_str);
                 j.field_bool("implicit", obj.implicit);
-                j.field_opt_str("port_direction", obj.port.map(|d| d.name()));
                 j.field_str("data_type", &ty.name());
-                j.field_str("element", ty.element.name());
                 j.field_bool("signed", ty.signed);
                 j.field_bool("four_state", ty.element.is_four_state());
                 j.field_str("packed_dims", &format_dims(&ty.packed));
@@ -1985,7 +1875,6 @@ fn write_elaborated_design(j: &mut JsonWriter, design: &Design) {
             j.begin_obj();
             j.field_str("name", &sc.name);
             j.field_str("path", &design.scope_path(sid));
-            j.field_usize("object_count", sc.objects.len());
             j.field_opt_str("file", spos.as_ref().map(|p| p.file.as_str()));
             j.field_opt_u32("line", spos.as_ref().map(|p| p.line));
             j.field_opt_u32("column", spos.as_ref().map(|p| p.column));
@@ -2067,7 +1956,6 @@ fn write_elaborated_design(j: &mut JsonWriter, design: &Design) {
                 j.field_str("kind", skind);
                 j.field_bool("automatic", sub.automatic);
                 j.field_str("signature", &sig);
-                j.field_bool("body_lowered", sub.body.is_some());
                 j.field_opt_str("file", spos.as_ref().map(|p| p.file.as_str()));
                 j.field_opt_u32("line", spos.as_ref().map(|p| p.line));
                 j.field_opt_u32("column", spos.as_ref().map(|p| p.column));
@@ -2105,7 +1993,6 @@ fn write_param_entry(
     j.field_str("declared_type", &ty.name());
     if let Some(val) = value {
         let formatted = format_const_value(design, val);
-        j.field_str("value_kind", formatted.kind);
         j.field_opt_u32("width_bits", formatted.width);
         j.field_opt_bool("signed", formatted.signed);
         j.field_opt_bool("two_state", formatted.two_state);
@@ -2114,7 +2001,6 @@ fn write_param_entry(
         j.field_opt_str("decimal", formatted.decimal.as_deref());
         j.field_str("display", &formatted.display);
     } else {
-        j.field_str("value_kind", "unresolved");
         j.field_opt_u32("width_bits", ty.width().and_then(|w| u32::try_from(w).ok()));
         j.field_opt_bool("signed", Some(ty.signed));
         j.field_opt_bool("two_state", Some(!ty.element.is_four_state()));
@@ -2261,14 +2147,6 @@ impl JsonWriter {
         self.val_usize(v);
     }
 
-    fn field_opt_usize(&mut self, k: &str, v: Option<usize>) {
-        self.key(k);
-        match v {
-            Some(n) => self.val_usize(n),
-            None => self.val_null(),
-        }
-    }
-
     fn field_opt_u64(&mut self, k: &str, v: Option<u64>) {
         self.key(k);
         match v {
@@ -2305,7 +2183,6 @@ impl JsonWriter {
                 "<unbound>"
             },
         );
-        self.field_str("element", "logic");
         self.field_bool("signed", false);
         self.field_bool("four_state", true);
         self.field_str("packed_dims", "");
@@ -2371,6 +2248,23 @@ mod tests {
         j.end_arr();
         j.end_obj();
         j.finish()
+    }
+
+    fn all_keys(val: &JsonVal, keys: &mut HashSet<String>) {
+        match val {
+            JsonVal::Obj(entries) => {
+                for (key, value) in entries {
+                    keys.insert(key.clone());
+                    all_keys(value, keys);
+                }
+            }
+            JsonVal::Arr(items) => {
+                for item in items {
+                    all_keys(item, keys);
+                }
+            }
+            _ => {}
+        }
     }
 
     #[test]
@@ -2530,5 +2424,99 @@ mod tests {
         assert_eq!(parsed.get("exit_code"), Some(&JsonVal::Num(1.0)));
         assert!(out.contains("\"file\":\"diagnostic_showcase.sv\""), "{out}");
         assert!(out.contains("\"macro_name\":\"BIND_TAP\""), "{out}");
+    }
+
+    #[test]
+    fn preset_responses_have_no_removed_key_and_every_kept_key() {
+        let presets = [
+            make_request_json(
+                "systemverilog",
+                None,
+                "elaboration",
+                &["LANES=4", "PIPE_OUTPUT=1"],
+                &[
+                    (
+                        "datapath_macros.svh",
+                        include_str!("../../site/presets/gen_datapath/datapath_macros.svh"),
+                    ),
+                    (
+                        "datapath.sv",
+                        include_str!("../../site/presets/gen_datapath/datapath.sv"),
+                    ),
+                ],
+            ),
+            make_request_json(
+                "systemverilog",
+                None,
+                "elaboration",
+                &[],
+                &[
+                    (
+                        "pipe_pkg.sv",
+                        include_str!("../../site/presets/sv_pkg_pipeline/pipe_pkg.sv"),
+                    ),
+                    (
+                        "pipeline_top.sv",
+                        include_str!("../../site/presets/sv_pkg_pipeline/pipeline_top.sv"),
+                    ),
+                ],
+            ),
+            make_request_json(
+                "verilog2005",
+                None,
+                "elaboration",
+                &[],
+                &[(
+                    "legacy_filter.v",
+                    include_str!("../../site/presets/v2005_defparam/legacy_filter.v"),
+                )],
+            ),
+            make_request_json(
+                "systemverilog",
+                None,
+                "elaboration",
+                &[],
+                &[(
+                    "diagnostic_showcase.sv",
+                    include_str!("../../site/presets/diag_mismatch/diagnostic_showcase.sv"),
+                )],
+            ),
+        ];
+        let mut keys = HashSet::new();
+        for req in &presets {
+            let out = run_workbench_json(req).expect("preset runs");
+            let parsed = JsonParser::parse(&out).expect("valid RFC 8259 JSON");
+            all_keys(&parsed, &mut keys);
+        }
+        for gone in [
+            "module_candidates",
+            "total_tokens",
+            "trivia_tokens",
+            "top_node_kinds",
+            "top_token_kinds",
+            "exprs",
+            "stmts",
+            "definitions",
+            "parent_id",
+            "element",
+            "port_direction",
+            "value_kind",
+            "object_count",
+            "body_lowered",
+        ] {
+            assert!(
+                !keys.contains(gone),
+                "{gone} is still written, and no panel of the workbench reads it"
+            );
+        }
+        for kept in [
+            "requested_top",
+            "warning_count",
+            "section_citation",
+            "unresolved_count",
+            "time_scale",
+        ] {
+            assert!(keys.contains(kept), "{kept} is missing from the response");
+        }
     }
 }
