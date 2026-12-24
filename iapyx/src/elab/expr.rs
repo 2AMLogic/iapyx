@@ -723,7 +723,7 @@ impl Elaborator<'_> {
                     super::NonValueName::Subroutine(id) => {
                         self.design().subroutine(id).kind == SubroutineKind::Task
                     }
-                    super::NonValueName::Genvar => false,
+                    super::NonValueName::Genvar | super::NonValueName::Clocking(_) => false,
                 },
                 (None, None) => self.is_module_scope(ctx, name),
                 _ => false,

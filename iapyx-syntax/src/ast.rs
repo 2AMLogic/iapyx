@@ -5371,6 +5371,28 @@ impl ClockingItem {
             .map(ClockingSkew::from_syntax)
     }
 
+    /// The skew written after `input` or `inout`: in `input #1 output #2`
+    /// the one before `output`.
+    pub fn input_skew(&self) -> Option<ClockingSkew> {
+        self.skew_of(false)
+    }
+
+    /// The skew written after `output`.
+    pub fn output_skew(&self) -> Option<ClockingSkew> {
+        self.skew_of(true)
+    }
+
+    /// The first skew that stands after the `output` keyword, or the first
+    /// that does not. A skew belongs to the keyword it follows, so that the
+    /// one skew of `input output #2` is the output's.
+    fn skew_of(&self, after_output: bool) -> Option<ClockingSkew> {
+        let output = direct_tokens(&self.0)
+            .find(|token| token.kind() == KW_output)
+            .map(|token| token.text_range().start);
+        self.skews()
+            .find(|skew| output.is_some_and(|at| skew.0.text_range().start > at) == after_output)
+    }
+
     /// The signals of the item with their default values.
     pub fn signals(&self) -> impl Iterator<Item = DeclItem> + use<> {
         self.0.child_nodes(DECL_ITEM).map(DeclItem::from_syntax)

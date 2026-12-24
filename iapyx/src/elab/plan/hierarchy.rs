@@ -1456,12 +1456,6 @@ impl Builder {
                     Section::Bind,
                     "not supported yet: a bind directive",
                 ),
-                GenerateKind::Item(Item::Clocking(block)) => self.unsupported(
-                    block.syntax(),
-                    file,
-                    Section::Clocking,
-                    "not supported yet: a clocking block",
-                ),
                 GenerateKind::Item(_) => {}
                 nested => self.generate_kind(
                     design,

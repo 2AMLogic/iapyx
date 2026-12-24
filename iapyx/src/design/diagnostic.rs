@@ -100,6 +100,12 @@ pub enum Code {
     /// no item, an item written with `default` where the grammar gives
     /// `weight : statement` alone, or a weight that is no integral value.
     Randomize,
+    /// A clocking block that breaks a rule of the language: a signal
+    /// declared twice in one block, a second default clocking block, a
+    /// `default clocking` that names no block, a skew written with another
+    /// unit than `1step`, or a cycle delay in a module with no default
+    /// clocking block.
+    Clocking,
 }
 
 impl Code {
@@ -126,6 +132,7 @@ impl Code {
             Code::TimeScale => "time_scale",
             Code::Path => "path",
             Code::TimingCheck => "timing_check",
+            Code::Clocking => "clocking",
             Code::Assertion => "assertion",
             Code::Randomize => "randomize",
         }

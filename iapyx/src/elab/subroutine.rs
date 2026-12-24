@@ -260,7 +260,7 @@ fn variable(ctx: Ctx, name: &str, view: &View) -> Object {
 }
 
 /// The later of two positions, then the earlier.
-fn later_of(a: Loc, b: Loc) -> (Loc, Loc) {
+pub(super) fn later_of(a: Loc, b: Loc) -> (Loc, Loc) {
     if (b.unit, b.start) < (a.unit, a.start) {
         (a, b)
     } else {
@@ -2119,6 +2119,9 @@ impl Elaborator<'_> {
                     }
                     NonValueName::Genvar => {
                         format!("`{name}` names a genvar outside its generate loop and cannot be called")
+                    }
+                    NonValueName::Clocking(_) => {
+                        format!("`{name}` names a clocking block and cannot be called")
                     }
                     NonValueName::Subroutine(_) => unreachable!(),
                 };

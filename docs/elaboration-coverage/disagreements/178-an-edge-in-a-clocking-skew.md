@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| An edge written in a clocking skew, `input posedge #1 n;` and `output negedge q;` in `clocking cb @(posedge clk); ... endclocking` | refuses the block with `syntax error`, under `-g2012` | refuses the edge, `Unsupported: clocking event edge override` | holds each skew with its edge and its delay as written | IEEE 1800-2017 A.1.4 gives `clocking_skew ::= edge_identifier [ delay_control ] \| delay_control`; the text was not opened. The regression is `tests/elaboration_differential/clocking_blocks.rs::an_edge_skew_is_held_where_verilator_refuses_it`. Measured on 2026-12-24 with Icarus Verilog 13.0 and Verilator 5.054, the pinned references |

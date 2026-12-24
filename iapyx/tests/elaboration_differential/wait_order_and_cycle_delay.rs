@@ -86,10 +86,10 @@ fn a_wait_order_is_refused_by_both_references_and_held_as_written() {
 /// (IEEE 1800 §14.13), in a process and in a task, with a count that is a
 /// number, a name and an expression in parentheses, and `##0` waits for
 /// none. Icarus Verilog 13.0 refuses every cycle delay with a syntax
-/// error, under `-g2012`. Elaboration holds each statement with its count
-/// and its statement, in the scope it stands in; the clocking block the
-/// program declares is reported as not elaborated yet, so the event a
-/// cycle delay waits for is the kernel's once clocking blocks are read.
+/// error, under `-g2012`. Elaboration reads the clocking block the program
+/// declares, the default clocking block the delays wait for, and holds
+/// each statement with its count and its statement, in the scope it stands
+/// in; whether the process waits as the count says is the kernel's.
 #[test]
 fn a_cycle_delay_is_run_by_verilator_and_refused_by_icarus() {
     const PROGRAM: &str = concat!(
@@ -117,16 +117,8 @@ fn a_cycle_delay_is_run_by_verilator_and_refused_by_icarus() {
     let parsed = Language::SystemVerilog.parse(PROGRAM);
     assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
     let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
-    assert_eq!(
-        problems_at(&found),
-        [(
-            "5:3".to_owned(),
-            "a clocking declaration (IEEE 1800 clause 14) is not elaborated yet".to_owned()
-        )],
-        "{}",
-        found.render()
-    );
-    assert!(!found.design.is_complete(), "{}", found.render());
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
     let mut expected = [
         "## 3 x = 1;",
         "## (k + 1);",
@@ -168,8 +160,8 @@ fn a_cycle_delay_is_run_by_verilator_and_refused_by_icarus() {
 /// scope (IEEE 1800 §14.11): Verilator 5.054 refuses a cycle delay where
 /// the module declares none, `Usage of cycle delays requires default
 /// clocking`, and Icarus Verilog 13.0 refuses the statement. Elaboration
-/// reads the statement and reports nothing: clocking blocks are not read
-/// yet, and the check waits for them.
+/// refuses it at the `##` with the code `clocking`, and holds the
+/// statement.
 #[test]
 fn a_cycle_delay_without_a_default_clocking_is_refused_by_verilator() {
     const PROGRAM: &str = concat!(
@@ -187,8 +179,18 @@ fn a_cycle_delay_without_a_default_clocking_is_refused_by_verilator() {
     let parsed = Language::SystemVerilog.parse(PROGRAM);
     assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
     let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    assert!(found.design.is_complete(), "{}", found.render());
+    let refused = found
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == Code::Clocking)
+        .expect("the cycle delay is refused");
+    assert!(
+        refused
+            .message
+            .contains("a cycle delay waits for the default clocking block"),
+        "{}",
+        found.render()
+    );
     assert_eq!(
         cycle_delays(&found.design),
         ["## 2 x = 1;"],
@@ -273,15 +275,7 @@ fn a_count_of_a_cycle_delay_is_held_as_written_where_verilator_reads_it() {
         let parsed = Language::SystemVerilog.parse(program);
         assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
         let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
-        assert_eq!(
-            problems_at(&found),
-            [(
-                "6:3".to_owned(),
-                "a clocking declaration (IEEE 1800 clause 14) is not elaborated yet".to_owned()
-            )],
-            "{}",
-            found.render()
-        );
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
         let mut expected = held.into_iter().map(str::to_owned).collect::<Vec<_>>();
         expected.sort();
         assert_eq!(cycle_delays(&found.design), expected, "{}", found.render());
@@ -371,23 +365,4 @@ fn a_wait_order_and_a_cycle_delay_require_systemverilog_as_the_references_do() {
             "{simulator} {version}: {stderr}"
         );
     }
-}
-
-/// The errors elaboration reports, each as `line:column` and message.
-fn problems_at(found: &Elaborated) -> Vec<(String, String)> {
-    found
-        .diagnostics
-        .iter()
-        .filter(|diagnostic| diagnostic.severity == Severity::Error)
-        .map(|diagnostic| {
-            let position = diagnostic
-                .loc
-                .and_then(|loc| found.design.position(loc))
-                .expect("an error stands somewhere");
-            (
-                format!("{}:{}", position.line, position.column),
-                diagnostic.message.clone(),
-            )
-        })
-        .collect()
 }

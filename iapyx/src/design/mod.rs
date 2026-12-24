@@ -26,6 +26,7 @@
 //! assert_eq!(design.processes_of(top).count(), 1);
 //! ```
 
+pub mod clocking;
 pub mod diagnostic;
 pub mod expr;
 pub mod source;
@@ -40,6 +41,7 @@ use std::fmt;
 use crate::typing::scope::identifier_key;
 use iapyx_value::Vec4;
 
+pub use clocking::{ClockingBlock, ClockingDirection, ClockingSignal, ClockingSkew, SkewDelay};
 pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
 pub use expr::{BinaryOp, Callee, Const, Expr, ExprKind, Select, UnaryOp};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
@@ -127,6 +129,10 @@ index_type!(
 index_type!(
     /// A system timing check of a specify block.
     TimingCheckId
+);
+index_type!(
+    /// A clocking block of an instance.
+    ClockingId
 );
 
 /// What a definition is.
@@ -410,6 +416,12 @@ pub struct Instance {
     /// the order they are written (IEEE 1364-2005 clause 15; IEEE 1800
     /// clause 31).
     pub timing_checks: Vec<TimingCheckId>,
+    /// The clocking blocks the instance declares, in the order they are
+    /// written (IEEE 1800 clause 14).
+    pub clocking_blocks: Vec<ClockingId>,
+    /// The default clocking block of the instance (IEEE 1800 §14.11), when
+    /// it declares one.
+    pub default_clocking: Option<ClockingId>,
     pub connections: Vec<Connection>,
     pub params: Vec<Override>,
     pub time_scale: Option<TimeScale>,
@@ -579,6 +591,7 @@ pub struct Design {
     paths: Vec<ModulePath>,
     pulse_styles: Vec<PulseStyleDeclaration>,
     timing_checks: Vec<TimingCheck>,
+    clocking_blocks: Vec<ClockingBlock>,
     roots: Vec<InstanceId>,
     /// Where the constructs elaboration could not read were, so a tool
     /// can tell a design nothing is missing from.
@@ -620,6 +633,7 @@ impl Builder {
                 paths: Vec::new(),
                 pulse_styles: Vec::new(),
                 timing_checks: Vec::new(),
+                clocking_blocks: Vec::new(),
                 roots: Vec::new(),
                 unread: Vec::new(),
                 names: HashMap::new(),
@@ -792,6 +806,22 @@ impl Builder {
             .push(id);
         self.design.timing_checks.push(check);
         id
+    }
+
+    /// Gives an instance a clocking block it declares.
+    pub fn add_clocking_block(&mut self, block: ClockingBlock) -> ClockingId {
+        let id = ClockingId::from(self.design.clocking_blocks.len() as u32);
+        self.design.instances[block.instance.index()]
+            .clocking_blocks
+            .push(id);
+        self.design.clocking_blocks.push(block);
+        id
+    }
+
+    /// Makes a clocking block the default one of its instance (IEEE 1800
+    /// §14.11).
+    pub fn set_default_clocking(&mut self, instance: InstanceId, block: ClockingId) {
+        self.design.instances[instance.index()].default_clocking = Some(block);
     }
 
     pub fn add_instance(&mut self, instance: Instance) -> InstanceId {
@@ -1047,6 +1077,32 @@ impl Design {
         instance: InstanceId,
     ) -> impl Iterator<Item = TimingCheckId> + '_ {
         self.instance(instance).timing_checks.iter().copied()
+    }
+
+    /// The clocking blocks of the design, in the order they were declared,
+    /// an instance at a time.
+    pub fn clocking_blocks(&self) -> &[ClockingBlock] {
+        &self.clocking_blocks
+    }
+
+    pub fn clocking_block(&self, id: ClockingId) -> &ClockingBlock {
+        &self.clocking_blocks[id.index()]
+    }
+
+    /// The clocking blocks an instance declares, in the order they are
+    /// written.
+    pub fn clocking_blocks_of(
+        &self,
+        instance: InstanceId,
+    ) -> impl Iterator<Item = ClockingId> + '_ {
+        self.instance(instance).clocking_blocks.iter().copied()
+    }
+
+    /// The default clocking block of an instance (IEEE 1800 §14.11): the
+    /// one its `default clocking` names, which a cycle delay and a clocking
+    /// statement written without a name wait for.
+    pub fn default_clocking_of(&self, instance: InstanceId) -> Option<ClockingId> {
+        self.instance(instance).default_clocking
     }
 
     /// The top-level instances, in the order the design lists their
@@ -1434,6 +1490,106 @@ impl Design {
             self.write_expr(&mut out, condition, 1);
         }
         out
+    }
+
+    /// The clocking block as Verilog writes it, without the items
+    /// elaboration does not read: `clocking cb @(posedge clk); ...`
+    /// around its default skews and its signals, each on a line.
+    pub fn clocking_text(&self, id: ClockingId) -> String {
+        let block = self.clocking_block(id);
+        let mut out = String::new();
+        if block.global {
+            out.push_str("global ");
+        }
+        out.push_str("clocking ");
+        if let Some(name) = &block.name {
+            Self::write_identifier(&mut out, name);
+            out.push(' ');
+        }
+        self.write_event(&mut out, &block.event);
+        out.push(';');
+        if block.default_input.is_some() || block.default_output.is_some() {
+            out.push_str("\n  default");
+            if let Some(skew) = &block.default_input {
+                out.push_str(" input ");
+                self.write_skew(&mut out, skew);
+            }
+            if let Some(skew) = &block.default_output {
+                out.push_str(" output ");
+                self.write_skew(&mut out, skew);
+            }
+            out.push(';');
+        }
+        for signal in block.signals.iter() {
+            out.push_str("\n  ");
+            self.write_clocking_signal(&mut out, signal);
+            out.push(';');
+        }
+        out.push_str("\nendclocking");
+        out
+    }
+
+    fn write_clocking_signal(&self, out: &mut String, signal: &ClockingSignal) {
+        // `inout` takes no skew (IEEE 1800 A.1.4), so a signal of both
+        // directions that has one is written `input ... output ...`, each
+        // skew after its keyword.
+        let skewed = signal.input_skew.is_some() || signal.output_skew.is_some();
+        let keywords: &[(&str, Option<&ClockingSkew>)] =
+            if signal.direction == ClockingDirection::Inout && skewed {
+                &[
+                    ("input", signal.input_skew.as_ref()),
+                    ("output", signal.output_skew.as_ref()),
+                ]
+            } else {
+                // One of the two skews at most is written here.
+                &[(
+                    signal.direction.keyword(),
+                    signal.input_skew.as_ref().or(signal.output_skew.as_ref()),
+                )]
+            };
+        for (index, (keyword, skew)) in keywords.iter().enumerate() {
+            if index > 0 {
+                out.push(' ');
+            }
+            out.push_str(keyword);
+            if let Some(skew) = skew {
+                out.push(' ');
+                self.write_skew(out, skew);
+            }
+        }
+        out.push(' ');
+        Self::write_identifier(out, &signal.name);
+        if let Some(default) = signal.default {
+            out.push_str(" = ");
+            out.push_str(&self.expr_text(default));
+        }
+    }
+
+    fn write_skew(&self, out: &mut String, skew: &ClockingSkew) {
+        if let Some(edge) = skew.edge {
+            out.push_str(edge.keyword());
+            if skew.delay.is_some() {
+                out.push(' ');
+            }
+        }
+        match &skew.delay {
+            None => {}
+            Some(SkewDelay::Step) => out.push_str("#1step"),
+            // A number or a name stands alone after `#`; any other
+            // delay is written in parentheses (IEEE 1800 A.1.4, A.2.2.3).
+            Some(SkewDelay::Delay(value)) => {
+                out.push('#');
+                let text = self.expr_text(*value);
+                match self.is_delay_value(*value) {
+                    true => out.push_str(&text),
+                    false => {
+                        out.push('(');
+                        out.push_str(&text);
+                        out.push(')');
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn write_identifier(out: &mut String, name: &str) {
