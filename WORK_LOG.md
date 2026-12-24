@@ -12,6 +12,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #1095**: refactor(iapyx-wasm): drop the response fields the workbench never reads
+- **PR #1092**: feat(elab): hold a clocking block in the design
+- **Issue #1093** (closed): Remove the iapyx-wasm response fields that the workbench page never reads, and the code that computes them
 - **PR #1090**: feat(elab): hold a wait_order and a cycle delay in the design
 - **PR #1089**: refactor(site): keep one copy of the workbench presets
 - **Issue #1088** (closed): Keep one copy of the workbench presets: the iapyx-wasm tests check their own drifted versions, not the demos the site ships
