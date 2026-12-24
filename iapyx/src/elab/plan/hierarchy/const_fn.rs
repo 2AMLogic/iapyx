@@ -571,6 +571,7 @@ impl ScopeView<'_, '_> {
         let mut evaluator = Evaluator::new(self, diagnostics);
         evaluator.fixed_slices = self.evaluation.lowered.fixed_slices;
         evaluator.lowered_formals = self.evaluation.lowered.formals;
+        evaluator.untaken = self.evaluation.lowered.untaken;
         evaluator.on_undefined_escape = Some(&report);
         evaluator.lookup_site = Some(&self.evaluation.lookup_site);
         evaluate(&mut evaluator)
@@ -1532,15 +1533,17 @@ pub(in crate::elab) fn in_width_resolved(
     in_width(Scopes::resolved(plan, &site), scope, node, width)
 }
 
-/// The self-determined type of a process expression in the finished plan.
-/// Unlike a constant-expression read, its operands may be runtime variables.
+/// The self-determined type of a process expression in the finished plan,
+/// with what lowering holds of it. Unlike a constant-expression read, its
+/// operands may be runtime variables.
 pub(in crate::elab) fn expression_type_resolved(
     plan: &Plan,
     scope: ScopeId,
     node: &SyntaxNode,
     site: Site<'_>,
+    lowered: Lowered<'_>,
 ) -> Result<DataType, Vec<Diagnostic>> {
-    query_expression_resolved(plan, scope, site, Lowered::default(), |evaluator| {
+    query_expression_resolved(plan, scope, site, lowered, |evaluator| {
         evaluator.type_of(node)
     })
 }
@@ -1556,6 +1559,10 @@ pub(in crate::elab) struct Lowered<'a> {
     pub fixed_slices: &'a [(SyntaxNode, DataType)],
     /// The arguments of the functions the expression calls.
     pub formals: &'a [Formals],
+    /// The statement of the branch of an `if` that a constant condition of
+    /// the instance leaves, where the expression stands, which cannot run;
+    /// `None` where it can.
+    pub untaken: Option<TextRange>,
 }
 
 /// Run a procedural expression query with what lowering holds of it. The

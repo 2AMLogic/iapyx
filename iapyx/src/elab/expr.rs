@@ -935,7 +935,9 @@ impl Elaborator<'_> {
             in_specparam: true,
             declaration: &|name| self.procedural_declaration(ctx, name, loc),
         };
-        let queried = plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, value, site);
+        let lowered = self.lowered();
+        let queried =
+            plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, value, site, lowered);
         // Lowering reports a name that resolves to nothing and a construct
         // it does not read. A slice of an unpacked array is typed from what
         // is lowered, and what the evaluator says of its expression is not

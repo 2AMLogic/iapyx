@@ -792,6 +792,7 @@ impl Elaborator<'_> {
             plan::Lowered {
                 fixed_slices: &self.initializer_slices,
                 formals: &formals,
+                untaken: self.untaken_branch(),
             },
             read,
         )

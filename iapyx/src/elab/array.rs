@@ -124,7 +124,13 @@ impl Elaborator<'_> {
         for select in selects.iter().rev() {
             for operand in ast::exprs(select) {
                 let ty = self.with_array_operand_site(ctx, |site| {
-                    plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, &operand, site)
+                    plan::expression_type_resolved(
+                        self.hierarchy,
+                        ctx.plan_scope,
+                        &operand,
+                        site,
+                        plan::Lowered::default(),
+                    )
                 });
                 if !ty.is_ok_and(|ty| ty.is_integral()) {
                     self.error(

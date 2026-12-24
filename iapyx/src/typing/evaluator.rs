@@ -672,6 +672,12 @@ pub struct Evaluator<'a> {
     /// Inside the operand of a type reference (§6.23), hierarchical names
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,
+    /// The statement of the innermost branch of a procedural `if` that a
+    /// constant condition of the instance leaves, where the expression
+    /// being read stands; `None` where the statement can run. Elaboration
+    /// gives it: it lowers that branch knowing it cannot run, so what the
+    /// branch selects is never read.
+    pub(crate) untaken: Option<TextRange>,
     /// Functions called by a variable initializer or by one of its callees.
     pub(super) initializer_calls: Option<&'a RefCell<Vec<ast::FunctionDecl>>>,
     pub(crate) diags: &'a mut Diagnostics,
@@ -734,6 +740,7 @@ impl<'a> Evaluator<'a> {
             skipped_reads: None,
             skipped_call_probe: None,
             in_type_reference: false,
+            untaken: None,
             initializer_calls: None,
             diags,
             lookup_site: None,
@@ -921,6 +928,8 @@ impl<'a> Evaluator<'a> {
             skipped_reads: self.skipped_reads.clone(),
             skipped_call_probe: self.skipped_call_probe,
             in_type_reference: false,
+            // A body is read as it stands, wherever a call of it is written.
+            untaken: None,
             initializer_calls: self.initializer_calls,
             diags: self.diags,
             lookup_site: self.lookup_site,

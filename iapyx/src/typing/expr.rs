@@ -1498,6 +1498,15 @@ impl Evaluator<'_> {
         }
     }
 
+    /// Whether `node` stands in the branch of an `if` that a constant
+    /// condition of a process leaves, which cannot run.
+    fn in_untaken_branch(&self, node: &SyntaxNode) -> bool {
+        self.untaken.is_some_and(|branch| {
+            let within = node.text_range();
+            branch.start <= within.start && within.end <= branch.end
+        })
+    }
+
     /// What a select of a value of type `ty` takes. `Err` carries the error
     /// a select reports; a type that is none stands for a read that
     /// reported already.
@@ -1627,7 +1636,13 @@ impl Evaluator<'_> {
                     } else {
                         msb < lsb
                     };
-                    if wrong_way {
+                    // The standard gives no exception for a statement that
+                    // cannot run (IEEE 1800-2017 §11.5.1). Icarus Verilog 13.0
+                    // reads the select in the branch a constant condition of an
+                    // `if` leaves, and so does elaboration there, as
+                    // `docs/elaboration-coverage/disagreements/1071-reversed-select-untaken-branch.md`
+                    // records.
+                    if wrong_way && !self.in_untaken_branch(select) {
                         return Err(self.error(
                             select.text_range(),
                             "the left bound of a part-select is on the wrong side of its right bound for the declared direction",
