@@ -134,7 +134,10 @@ fn a_randcase_of_zero_weights_is_verilator_s_report_and_elaboration_s_statement(
             read.contains("All randcase items had 0 weights"),
             "Verilator: {read}"
         );
-        assert!(lines(&read).iter().any(|line| line == "x=0"), "Verilator: {read}");
+        assert!(
+            lines(&read).iter().any(|line| line == "x=0"),
+            "Verilator: {read}"
+        );
     }
 }
 
