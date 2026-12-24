@@ -6,8 +6,8 @@ use super::*;
 /// A.6.5, A.9.3): Icarus Verilog 13.0 reads it in either generation and
 /// ends the block `b` of `a[1]` alone, where Verilator 5.054 refuses it,
 /// `Node of type CELLREF referenced by disable`. The parser reads it in
-/// either language, and elaboration reports what it reports for any
-/// `disable` through a hierarchy. A select after the last name names no
+/// either language, and elaboration reads it as any `disable` through a
+/// hierarchy. A select after the last name names no
 /// block: both references refuse `disable b[0];`, and the parser reports
 /// it at the select.
 #[test]
@@ -29,30 +29,18 @@ fn a_disable_through_an_instance_select_is_read_by_icarus_and_refused_by_verilat
         "module top; integer c = 0;",
         " initial begin : b disable b[0]; c = 1; end endmodule\n",
     );
-    // What elaboration reports, read as IEEE 1800 and as Verilog-2005.
+    // What elaboration reads, as IEEE 1800 and as Verilog-2005.
     for language in [Language::SystemVerilog, Language::Verilog2005] {
         let parsed = language.parse(PROGRAM);
         assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
         let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
-        let reported: Vec<String> = found
-            .diagnostics
-            .iter()
-            .map(|diagnostic| {
-                let position = diagnostic
-                    .loc
-                    .and_then(|loc| found.design.position(loc))
-                    .expect("a position")
-                    .to_string();
-                let place = position.strip_prefix("top.sv:").unwrap_or(&position);
-                format!("{place}: {}", diagnostic.message)
-            })
-            .collect();
-        assert_eq!(
-            reported,
-            [format!(
-                "4:9: a hierarchical reference in a disable ({}) is not elaborated yet",
-                Section::Names.citation()
-            )],
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language:?}: {}",
+            found.render()
+        );
+        assert!(
+            found.design.is_complete(),
             "{language:?}: {}",
             found.render()
         );

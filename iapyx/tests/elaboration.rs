@@ -39205,38 +39205,640 @@ fn an_initialized_static_variable_of_an_automatic_function_is_reported_without_c
     );
 }
 
+/// The expressions a statement holds, its own first, in source order.
+fn exprs_within(found: &Elaborated, statement: StmtId) -> Vec<ExprId> {
+    let mut exprs = Vec::new();
+    for root in stmt(found, statement).exprs() {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            exprs.push(id);
+            // The operands of a call are its actuals, read with the call.
+            if !matches!(expr(found, id).kind, ExprKind::Call { .. }) {
+                stack.extend(expr(found, id).operands().into_iter().rev());
+            }
+        }
+    }
+    exprs
+}
+
+/// The calls of a task or a function in the first process of an instance,
+/// in source order: the call as the design writes it, the path of the
+/// subroutine it names, and the text of each actual.
+fn calls_through(found: &Elaborated, path: &str) -> Vec<(String, String, Vec<String>)> {
+    let design = &found.design;
+    let mut stack = vec![procedural(found, path, 0).1];
+    let mut calls = Vec::new();
+    while let Some(statement) = stack.pop() {
+        for id in exprs_within(found, statement) {
+            if let ExprKind::Call {
+                callee: Callee::Function(callee),
+                args,
+            } = &expr(found, id).kind
+            {
+                calls.push((
+                    design.expr_text(id),
+                    design.scope_path(design.subroutine(*callee).own),
+                    args.iter().map(|arg| design.expr_text(*arg)).collect(),
+                ));
+            }
+        }
+        let mut children = stmt(found, statement).children();
+        children.reverse();
+        stack.extend(children);
+    }
+    calls
+}
+
+/// The tasks and functions of an instance with their paths, and whether
+/// the design holds the body of each.
+fn bodies_of(found: &Elaborated, path: &str) -> Vec<(String, bool)> {
+    let design = &found.design;
+    design
+        .subroutines()
+        .iter()
+        .filter(|subroutine| subroutine.instance == instance(found, path))
+        .map(|subroutine| (design.scope_path(subroutine.own), subroutine.body.is_some()))
+        .collect()
+}
+
+/// A call through a hierarchy names the task or the function of the
+/// instance, the element of an instance array and the generate block its
+/// path leads to (IEEE 1364-2005 §10.2.2, §12.5; IEEE 1800-2017 §13.5,
+/// §23.6): the call is held with its actuals as a call by name is, written
+/// as it was, and the body of the callee is lowered in the scope it is
+/// declared in, once the path names it. A subroutine only a call through a
+/// hierarchy reaches is in the design with its body; one in an instance no
+/// call reaches keeps its body out of the design, as one nothing calls.
 #[test]
-fn a_call_statement_through_a_hierarchy_is_reported_as_not_elaborated() {
-    for (statement, path) in [
-        ("u.t;", "u.t"),
-        ("u.t();", "u.t"),
-        ("top.u.t;", "top.u.t"),
-        ("top.u.t();", "top.u.t"),
+fn a_call_through_a_hierarchy_names_the_task_or_the_function_its_path_leads_to() {
+    let source = concat!(
+        "module leaf;\n",
+        "  integer x = 0, k = 0;\n",
+        "  task t(input integer a, output integer y); y = a + 1; x = y; endtask\n",
+        "  function integer f(input integer a); f = a * 2; endfunction\n",
+        "  function void v(); k = k + 1; endfunction\n",
+        "endmodule\n",
+        "module side;\n",
+        "  task w(output integer y); y = 7; endtask\n",
+        "endmodule\n",
+        "module top;\n",
+        "  integer r, q;\n",
+        "  leaf u(), a[1:0]();\n",
+        "  side s();\n",
+        "  initial begin\n",
+        "    u.t(3, r);\n",
+        "    q = u.f(5) + a[1].f(1);\n",
+        "    a[0].t(.y(r), .a(2));\n",
+        "    u.v();\n",
+        "    top.u.f(u.f(2));\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(source);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(
+        calls_through(&found, "top"),
+        [
+            (
+                "u.t(3, r)".to_owned(),
+                "top.u.t".to_owned(),
+                vec!["3".to_owned(), "r".to_owned()]
+            ),
+            (
+                "u.f(5)".to_owned(),
+                "top.u.f".to_owned(),
+                vec!["5".to_owned()]
+            ),
+            (
+                "a[1].f(1)".to_owned(),
+                "top.a[1].f".to_owned(),
+                vec!["1".to_owned()]
+            ),
+            (
+                "a[0].t(2, r)".to_owned(),
+                "top.a[0].t".to_owned(),
+                vec!["2".to_owned(), "r".to_owned()]
+            ),
+            ("u.v()".to_owned(), "top.u.v".to_owned(), vec![]),
+            (
+                "top.u.f(u.f(2))".to_owned(),
+                "top.u.f".to_owned(),
+                vec!["u.f(2)".to_owned()]
+            ),
+        ],
+        "{}",
+        found.render()
+    );
+    // The body of each callee is lowered, and only those.
+    for (path, wanted) in [
+        (
+            "top.u",
+            vec![
+                ("top.u.t".to_owned(), true),
+                ("top.u.f".to_owned(), true),
+                ("top.u.v".to_owned(), true),
+            ],
+        ),
+        (
+            "top.a[0]",
+            vec![
+                ("top.a[0].t".to_owned(), true),
+                ("top.a[0].f".to_owned(), false),
+                ("top.a[0].v".to_owned(), false),
+            ],
+        ),
+        (
+            "top.a[1]",
+            vec![
+                ("top.a[1].t".to_owned(), false),
+                ("top.a[1].f".to_owned(), true),
+                ("top.a[1].v".to_owned(), false),
+            ],
+        ),
+    ] {
+        assert_eq!(bodies_of(&found, path), wanted, "{path}");
+    }
+    assert_eq!(bodies_of(&found, "top.s"), [("top.s.w".to_owned(), false)]);
+    for id in (0..found.design.exprs().len() as u32).map(ExprId::from) {
+        assert_ne!(expr(&found, id).kind, ExprKind::Unsupported);
+    }
+
+    // Read as Verilog-2005, which writes no named argument, no function as
+    // a statement and no index in a hierarchical name.
+    let source = concat!(
+        "module leaf;\n",
+        "  integer x = 0;\n",
+        "  task t; input a; output y; begin y = a + 1; x = y; end endtask\n",
+        "  function f; input a; begin f = a * 2; end endfunction\n",
+        "endmodule\n",
+        "module top;\n",
+        "  integer r, q;\n",
+        "  leaf u(), s();\n",
+        "  initial begin\n",
+        "    u.t(3, r);\n",
+        "    q = u.f(5) + s.f(1);\n",
+        "    q = top.u.f(u.f(2));\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let found = plain(source);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(
+        calls_through(&found, "top"),
+        [
+            (
+                "u.t(3, r)".to_owned(),
+                "top.u.t".to_owned(),
+                vec!["3".to_owned(), "r".to_owned()]
+            ),
+            (
+                "u.f(5)".to_owned(),
+                "top.u.f".to_owned(),
+                vec!["5".to_owned()]
+            ),
+            (
+                "s.f(1)".to_owned(),
+                "top.s.f".to_owned(),
+                vec!["1".to_owned()]
+            ),
+            (
+                "top.u.f(u.f(2))".to_owned(),
+                "top.u.f".to_owned(),
+                vec!["u.f(2)".to_owned()]
+            ),
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        bodies_of(&found, "top.u"),
+        [("top.u.t".to_owned(), true), ("top.u.f".to_owned(), true)]
+    );
+    assert_eq!(
+        bodies_of(&found, "top.s"),
+        [("top.s.t".to_owned(), false), ("top.s.f".to_owned(), true)]
+    );
+}
+
+/// A task called through a hierarchy as a statement without its
+/// parentheses, `u.t;`, `top.u.t;` and `$root.top.u.t;`, is the call of
+/// the task its path leads to, as a call by name without them is
+/// (IEEE 1364-2005 §10.2.2; IEEE 1800-2017 §13.5, Syntax 13-3).
+#[test]
+fn a_call_statement_through_a_hierarchy_names_its_task() {
+    let leaf = "module leaf;\n  task t; begin end endtask\nendmodule\n";
+    let sv = [
+        ("u.t;", "u.t()"),
+        ("u.t();", "u.t()"),
+        ("top.u.t;", "top.u.t()"),
+        ("top.u.t();", "top.u.t()"),
+        ("$root.top.u.t;", "$root.top.u.t()"),
+        ("$root.top.u.t();", "$root.top.u.t()"),
+    ];
+    for (statement, written) in sv {
+        let found = systemverilog(&format!(
+            "{leaf}module top;\n  leaf u();\n  initial begin\n    {statement}\n  end\nendmodule\n"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{statement}\n{}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "{statement}");
+        assert_eq!(
+            calls_through(&found, "top"),
+            [(written.to_owned(), "top.u.t".to_owned(), vec![])],
+            "{statement}"
+        );
+        assert_eq!(
+            bodies_of(&found, "top.u"),
+            [("top.u.t".to_owned(), true)],
+            "{statement}"
+        );
+    }
+    // The forms Verilog-2005 writes.
+    for (statement, written) in sv.into_iter().take(4) {
+        let found = plain(&format!(
+            "module leaf;\n  task t; begin end endtask\nendmodule\nmodule top;\n  leaf u();\n  initial begin\n    {statement}\n  end\nendmodule\n"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{statement}\n{}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "{statement}");
+        assert_eq!(
+            calls_through(&found, "top"),
+            [(written.to_owned(), "top.u.t".to_owned(), vec![])],
+            "{statement}"
+        );
+    }
+}
+
+/// A call through a hierarchy is checked as a call by name is, where the
+/// path names the subroutine: a task or a function declared `void` in an
+/// expression, a task in the body of a function, a function called as a
+/// statement read as Verilog-2005, and a call that does not fit the
+/// arguments of its callee. What else a path leads to cannot be called.
+#[test]
+fn a_call_through_a_hierarchy_is_checked_as_a_call_by_name_is() {
+    let leaf = concat!(
+        "module leaf;\n",
+        "  integer x = 0;\n",
+        "  task t(input integer a, output integer y); y = a; endtask\n",
+        "  function void v(); x = 1; endfunction\n",
+        "  initial begin : blk x = 2; end\n",
+        "endmodule\n",
+    );
+    for (items, message) in [
+        (
+            "  initial x = u.t(1, x);",
+            "`u.t` is a task and cannot be called in an expression",
+        ),
+        (
+            "  initial x = u.v() + 1;",
+            "`u.v` is a function declared `void` and cannot be called in an expression",
+        ),
+        (
+            "  function integer g; u.t(1, x); g = 1; endfunction\n  initial x = g();",
+            "`u.t` is a task and cannot be called in a function (IEEE 1800 §13.4)",
+        ),
+        (
+            "  initial u.t(1);",
+            "the argument `y` of the task `u.t` is not given by the call",
+        ),
+        (
+            "  initial u.t(1, 2);",
+            "the actual of an output argument `y` of the task `u.t` shall be an lvalue",
+        ),
+        (
+            "  initial u.t(.z(1), x);",
+            "the task `u.t` has no argument `z`",
+        ),
+        (
+            "  initial u.t(1, 2, 3);",
+            "the task `u.t` takes 2 arguments, and the call gives 3",
+        ),
+        (
+            "  initial u.x(1);",
+            "`u.x` names a variable and cannot be called",
+        ),
+        (
+            "  initial u.blk();",
+            "`u.blk` names a block and cannot be called",
+        ),
+        (
+            "  initial u.nope(1);",
+            "the module `leaf` declares no `nope`",
+        ),
+        (
+            "  initial nope.t(1, x);",
+            "no scope `nope` is found from here (IEEE 1800 §23.6, §23.8)",
+        ),
     ] {
         let found = systemverilog(&format!(
-            "module leaf;\n  task t; begin end endtask\nendmodule\n\
-             module top;\n  leaf u();\n  initial begin\n    {statement}\n  end\nendmodule\n"
+            "{leaf}module top; integer x; leaf u();\n{items}\nendmodule\n"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            errors.iter().any(|error| error.contains(message)),
+            "{items}: wanted `{message}`: {errors:?}"
+        );
+        assert!(errors[0].contains(message), "{items}: {errors:?}");
+        assert!(found.design.is_complete(), "{items}: {}", found.render());
+    }
+    // An element of an instance array is selected by an index.
+    let found = systemverilog(&format!(
+        "{leaf}module top; integer x; leaf a[1:0](); initial a.t(1, x); endmodule\n"
+    ));
+    let [error] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render())
+    };
+    assert!(
+        error
+            .message
+            .ends_with("`a` is an array: a hierarchical name selects one element of it with an index (IEEE 1800 §23.6)"),
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        found.design.sources().text(error.loc.expect("a location")),
+        Some("a")
+    );
+    // Read as Verilog-2005, a function cannot be called as a statement.
+    let found = plain(&format!(
+        "{leaf}module top; integer x; leaf u(); initial begin u.t(1, x); u.v(); end endmodule\n"
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].ends_with(
+            "a function called as a statement requires SystemVerilog (IEEE 1364-2005 A.6.3; IEEE 1800 A.6.9)"
+        ),
+        "{errors:?}"
+    );
+    assert_eq!(
+        found
+            .design
+            .sources()
+            .text(found.diagnostics[0].loc.expect("a location")),
+        Some("u.v()")
+    );
+    // A method called on an object is not read, as a call through a scope
+    // the design does not elaborate is not.
+    for (statement, section) in [
+        (
+            "  string s; initial $display(s.len());",
+            Section::TasksFunctions,
+        ),
+        ("  initial $display($unit.f(1));", Section::TasksFunctions),
+    ] {
+        let found = systemverilog(&format!(
+            "{leaf}module top; integer x; leaf u(); function integer f(input integer a); f = a; endfunction\n{statement}\nendmodule\n"
         ));
         assert_eq!(
-            problems(&found, Severity::Error).len(),
-            1,
-            "{statement}\n{}",
-            found.render()
-        );
-        assert_eq!(
             found.unsupported().collect::<Vec<_>>(),
-            [Section::TasksFunctions],
-            "{statement}\n{}",
-            found.render()
+            [section],
+            "{statement}"
         );
-        assert!(
-            found
-                .render()
-                .contains(&format!("through a scope or a hierarchy, `{path}`")),
-            "{statement}\n{}",
+        assert!(!found.design.is_complete(), "{statement}");
+    }
+}
+
+/// Whether a procedural process of the design holds `wanted` among its
+/// statements, itself included.
+fn holds(found: &Elaborated, process: iapyx::design::ProcessId, wanted: StmtId) -> bool {
+    let ProcessKind::Procedural { body, .. } = found.design.process(process).kind else {
+        return false;
+    };
+    let mut stack = vec![body];
+    while let Some(id) = stack.pop() {
+        if id == wanted {
+            return true;
+        }
+        stack.extend(found.design.stmt(id).children());
+    }
+    false
+}
+
+/// Whether a subroutine of the design holds `wanted` among the statements
+/// of its body.
+fn holds_in_body(
+    found: &Elaborated,
+    subroutine: &iapyx::design::Subroutine,
+    wanted: StmtId,
+) -> bool {
+    let mut stack = subroutine.body.into_iter().collect::<Vec<_>>();
+    while let Some(id) = stack.pop() {
+        if id == wanted {
+            return true;
+        }
+        stack.extend(found.design.stmt(id).children());
+    }
+    false
+}
+
+/// Where the target of each `disable` of the processes of an instance is:
+/// the path of the task or the function whose body holds it, or the
+/// instance of the process that holds the block and the block as the design
+/// writes it.
+fn disable_targets(found: &Elaborated, path: &str) -> Vec<(String, String)> {
+    let design = &found.design;
+    let mut stack: Vec<_> = design
+        .processes_of(instance(found, path))
+        .filter_map(|process| match &design.process(process).kind {
+            ProcessKind::Procedural { body, .. } => Some(*body),
+            _ => None,
+        })
+        .collect();
+    let mut disables = Vec::new();
+    while let Some(statement) = stack.pop() {
+        if let StmtKind::Disable { name, target } = &stmt(found, statement).kind {
+            disables.push((name.clone(), *target));
+        }
+        let mut children = stmt(found, statement).children();
+        children.reverse();
+        stack.extend(children);
+    }
+    disables
+        .into_iter()
+        .map(|(name, target)| {
+            let target = target.expect("a `disable` the design reads has its target");
+            let body_of = design
+                .subroutines()
+                .iter()
+                .find(|subroutine| holds_in_body(found, subroutine, target));
+            let where_ = match body_of {
+                // The task itself, or a block its body holds.
+                Some(subroutine) if subroutine.body == Some(target) => {
+                    design.scope_path(subroutine.own)
+                }
+                Some(subroutine) => format!(
+                    "{} {}",
+                    design.scope_path(subroutine.own),
+                    design.stmt_text(target)
+                ),
+                None => {
+                    let holder = (0..design.processes().len() as u32)
+                        .map(iapyx::design::ProcessId::from)
+                        .find(|process| holds(found, *process, target))
+                        .map(|process| design.instance_path(design.process(process).instance))
+                        .unwrap_or_else(|| {
+                            panic!("`disable {name};` names a statement in no process")
+                        });
+                    format!("{holder} {}", design.stmt_text(target))
+                }
+            };
+            (name, where_)
+        })
+        .collect()
+}
+
+/// A `disable` through a hierarchy ends the named block or the task of the
+/// instance, the element of an instance array and the generate block its
+/// path leads to (IEEE 1364-2005 §12.5; IEEE 1800-2017 §9.6.2, §23.6): the
+/// statement takes that block, or the body of that task, as its target, in
+/// that instance alone. A block inside a task is reached once a call
+/// reaches the task.
+#[test]
+fn a_disable_through_a_hierarchy_ends_the_block_or_the_task_its_path_leads_to() {
+    let source = concat!(
+        "module leaf;\n",
+        "  integer c = 0, k = 0;\n",
+        "  initial begin : b\n",
+        "    forever begin c = c + 1; #5; end\n",
+        "  end\n",
+        "  task tk;\n",
+        "    begin begin : inner forever begin k = k + 1; #3; end end k = 1; end\n",
+        "  endtask\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf u();\n",
+        "  initial begin : own u.tk; end\n",
+        "  initial begin\n",
+        "    disable u.b;\n",
+        "    disable u.tk;\n",
+        "    disable u.tk.inner;\n",
+        "    disable top.own;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        let loop_ = "forever begin c = c + 1; #5; end";
+        let inner = "begin : inner forever begin k = k + 1; #3; end end";
+        assert_eq!(
+            disable_targets(&found, "top"),
+            [
+                ("u.b".to_owned(), format!("top.u begin : b {loop_} end")),
+                ("u.tk".to_owned(), "top.u.tk".to_owned()),
+                ("u.tk.inner".to_owned(), format!("top.u.tk {inner}")),
+                (
+                    "top.own".to_owned(),
+                    "top begin : own u.tk(); end".to_owned()
+                ),
+            ],
+            "{}",
             found.render()
         );
     }
+    // From `$root`, which Verilog-2005 does not write.
+    let found = systemverilog(&source.replace(
+        "    disable top.own;\n",
+        "    disable top.own; disable $root.top.own;\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let targets = disable_targets(&found, "top");
+    assert_eq!(targets.len(), 5);
+    assert_eq!(
+        targets[4],
+        ("$root.top.own".to_owned(), targets[3].1.clone())
+    );
+    // A task only a hierarchical `disable` names is not reached by it.
+    let found = systemverilog(
+        &source.replace("initial begin : own u.tk; end", "initial begin : own ; end"),
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 2, "{}", found.render());
+    for error in &errors {
+        assert!(
+            error.contains("a disable of a task no call reaches through a hierarchy")
+                || error.contains("a disable through what is not elaborated"),
+            "{error}"
+        );
+    }
+}
+
+/// What a `disable` through a hierarchy names else than a block or a task
+/// is refused where the statement stands (IEEE 1800-2017 A.6.5): a
+/// function, a variable, a generate block and a name nothing declares. A
+/// block inside a task no call reaches is not in the design, as both
+/// references refuse it.
+#[test]
+fn a_disable_through_a_hierarchy_names_a_block_or_a_task() {
+    let leaf = concat!(
+        "module leaf;\n",
+        "  integer x = 0;\n",
+        "  function f; input a; f = a; endfunction\n",
+        "  task tk; begin : inner x = 1; end endtask\n",
+        "  if (1) begin : g integer y; end\n",
+        "endmodule\n",
+    );
+    for (statement, message) in [
+        (
+            "disable u.f;",
+            "`u.f` names a function and cannot be disabled (IEEE 1800 §9.6.2)",
+        ),
+        (
+            "disable u.x;",
+            "`u.x` does not name a block or a task for `disable`",
+        ),
+        (
+            "disable u.g;",
+            "`u.g` names a generate block and cannot be disabled",
+        ),
+        ("disable u.nope;", "the module `leaf` declares no `nope`"),
+        (
+            "disable nope.b;",
+            "no scope `nope` is found from here (IEEE 1800 §23.6, §23.8)",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "{leaf}module top; leaf u();\n  initial {statement}\nendmodule\n"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{statement}: {errors:?}");
+        assert!(errors[0].contains(message), "{statement}: {errors:?}");
+        assert!(
+            found.design.is_complete(),
+            "{statement}: {}",
+            found.render()
+        );
+        let (_, body) = procedural(&found, "top", 0);
+        assert_eq!(
+            stmt(&found, body).kind,
+            StmtKind::Disable {
+                name: statement
+                    .trim_start_matches("disable ")
+                    .trim_end_matches(';')
+                    .to_owned(),
+                target: None
+            },
+            "{statement}"
+        );
+    }
+    // A block of a task no call reaches, which both references refuse.
+    let found = systemverilog(&format!(
+        "{leaf}module top; leaf u();\n  initial disable u.tk.inner;\nendmodule\n"
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:8:11: a disable through what is not elaborated (IEEE 1364-2005 §12.5; IEEE 1800 clause 23) is not elaborated yet"]
+    );
 }
 
 #[test]
@@ -40522,8 +41124,7 @@ fn root_path_design(items: &str) -> String {
 /// (IEEE 1800-2017 A.9.3 `hierarchical_identifier`, in the `variable_lvalue`
 /// of A.8.5, the `event_trigger` of A.6.5 and the clauses of a `for` header
 /// of A.6.8): each refers to the object of the top-level instance its path
-/// leads to. A task called and a block disabled through it are not read, as
-/// through any hierarchy.
+/// leads to.
 #[test]
 fn a_root_path_is_the_target_of_an_assignment_and_refers_to_its_object() {
     let statements = [
@@ -40613,39 +41214,14 @@ fn a_root_path_is_the_target_of_an_assignment_and_refers_to_its_object() {
     for id in (0..found.design.exprs().len() as u32).map(ExprId::from) {
         assert_ne!(expr(&found, id).kind, ExprKind::Unsupported);
     }
-    // What a call through a hierarchy is, a call and a `disable` from
-    // `$root` are: not read, and reported as the same forms are without it.
-    for (statement, path) in [
-        ("$root.top.u.t(3);", "$root.top.u.t"),
-        ("$root.top.u.t;", "$root.top.u.t"),
-        ("disable $root.top.b;", ""),
-    ] {
-        let found = systemverilog(&root_path_design(&format!("  initial {statement}")));
-        assert!(!found.design.is_complete(), "{statement}");
-        let errors = problems(&found, Severity::Error);
-        assert_eq!(errors.len(), 1, "{statement}: {}", found.render());
-        assert!(
-            errors[0].contains("is not elaborated yet"),
-            "{statement}: {}",
-            errors[0]
-        );
-        if !path.is_empty() {
-            assert!(
-                errors[0].ends_with(&format!(
-                    "`{path}` ({}) is not elaborated yet",
-                    Section::TasksFunctions.citation()
-                )),
-                "{statement}: {}",
-                errors[0]
-            );
-        } else {
-            assert!(
-                errors[0].contains("a hierarchical reference in a disable"),
-                "{statement}: {}",
-                errors[0]
-            );
-        }
-    }
+    // A call from `$root` names the task of the instance its path leads
+    // to, as through any hierarchy, and a `disable` from it ends the task
+    // a call reaches.
+    let found = systemverilog(&root_path_design(
+        "  initial begin $root.top.u.t(3); disable $root.top.u.t; end",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
     // Read as Verilog-2005, which has no `$root`, each is a syntax error.
     for item in [
         "assign $root.top.u.w = 1;",
@@ -40667,55 +41243,47 @@ fn a_root_path_is_the_target_of_an_assignment_and_refers_to_its_object() {
 /// name names no block: it is a syntax error at the select, and the name
 /// before it never binds to the block of that name.
 #[test]
-fn a_disable_through_the_select_of_an_instance_array_is_reported_as_hierarchical() {
+fn a_disable_through_the_select_of_an_instance_array_ends_the_block_of_that_element() {
     let leaf =
         "module leaf; integer c = 0; initial begin : b forever begin c = c + 1; #5; end end \
                 endmodule\n";
-    let hierarchical = format!(
-        "a hierarchical reference in a disable ({}) is not elaborated yet",
-        Section::Names.citation()
-    );
     let verilog =
         format!("{leaf}module top; leaf a[1:0]();\n  initial #12 disable a[1].b;\nendmodule\n");
     let systemverilog_source = format!(
         "{leaf}module top; leaf a[1:0]();\n  initial #12 disable a[1].b;\n  initial #13 disable \
-         $root.a[1].b;\nendmodule\n"
+         $root.top.a[1].b;\nendmodule\n"
     );
-    let designs = [
-        (plain(&verilog), "top.v", vec!["3:15"]),
+    let block = "top.a[1] begin : b forever begin c = c + 1; #5; end end".to_owned();
+    for (found, names) in [
+        (plain(&verilog), vec!["a[1].b"]),
         (
             systemverilog(&systemverilog_source),
-            "top.sv",
-            vec!["3:15", "4:15"],
+            vec!["a[1].b", "$root.top.a[1].b"],
         ),
-    ];
-    for (found, file, at) in designs {
-        assert!(!found.design.is_complete(), "{}", found.render());
-        let expected: Vec<String> = at
+    ] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        let expected: Vec<(String, String)> = names
             .iter()
-            .map(|at| format!("{file}:{at}: {hierarchical}"))
+            .map(|name| ((*name).to_owned(), block.clone()))
             .collect();
-        assert_eq!(
-            problems(&found, Severity::Error),
-            expected,
-            "{}",
-            found.render()
-        );
+        let mut targets = disable_targets(&found, "top");
+        targets.sort();
+        let mut expected = expected;
+        expected.sort();
+        assert_eq!(targets, expected, "{}", found.render());
     }
-    let found = systemverilog(&systemverilog_source);
-    for index in 0..2 {
-        let (_, body) = procedural(&found, "top", index);
-        let StmtKind::Delay {
-            body: statement, ..
-        } = &stmt(&found, body).kind
-        else {
-            panic!("a delay control")
-        };
-        assert!(
-            matches!(statement, Some(id) if matches!(stmt(&found, *id).kind, StmtKind::Unsupported)),
-            "the `disable` is not elaborated"
-        );
-    }
+
+    // A select after the last name of a path is a syntax error alone.
+    let found = systemverilog(&format!(
+        "{leaf}module top; leaf u();\n  initial disable u.b[0];\nendmodule\n"
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:22: the name of a block or a task a `disable` names takes no select after it"],
+        "{}",
+        found.render()
+    );
 
     // A select after the last name is a syntax error, and the name before
     // it never names the block around the statement.
@@ -41548,5 +42116,108 @@ fn the_terminals_of_a_module_instance_are_not_counted_as_a_primitives() {
             "{declared}: {}",
             found.render()
         );
+    }
+}
+
+/// A body only a call through a hierarchy reaches can call through one in
+/// turn: each such call is bound, and the body it reaches is lowered
+/// (IEEE 1800-2017 §23.6, §23.8).
+#[test]
+fn a_call_through_a_hierarchy_in_a_body_such_a_call_reaches_is_bound() {
+    let source = concat!(
+        "module deep; integer z = 0;\n",
+        "  task dz; begin : dzi z = missing; end endtask\n",
+        "endmodule\n",
+        "module leaf;\n",
+        "  task tk; begin : inner top.p.dz; end endtask\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf u(); deep p();\n",
+        "  initial u.tk;\n",
+        "endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{}", found.render());
+        assert!(errors[0].contains("missing"), "{}", found.render());
+    }
+}
+
+/// A body only a call through a hierarchy reaches can call a subroutine
+/// beside it by name, and that one another: each body reached so is
+/// lowered, and what is wrong in it is reported (IEEE 1800-2017 §13.3,
+/// §23.6).
+#[test]
+fn a_call_by_name_in_a_body_a_call_through_a_hierarchy_reaches_is_followed() {
+    let source = concat!(
+        "module leaf; integer z = 0;\n",
+        "  task b3; begin : b3i z = missing; end endtask\n",
+        "  task b2; begin b3; end endtask\n",
+        "  task tk; begin b2; end endtask\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf u();\n",
+        "  initial u.tk;\n",
+        "endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{}", found.render());
+        assert!(errors[0].contains("missing"), "{}", found.render());
+    }
+}
+
+/// The diagnostics of the bodies calls through a hierarchy reach come in
+/// the same order on each run, that of the declarations.
+#[test]
+fn the_diagnostics_of_bodies_calls_through_a_hierarchy_reach_keep_their_order() {
+    let tasks: String = (0..8)
+        .map(|n| format!("  task t{n}; P = 1; endtask\n"))
+        .collect();
+    let calls: String = (0..8).rev().map(|n| format!("u.t{n}; ")).collect();
+    let found = systemverilog(&format!(
+        "module leaf; localparam P = 0;\n{tasks}endmodule\nmodule top; leaf u();\n  \
+         initial begin {calls}end\nendmodule\n"
+    ));
+    let lines: Vec<u32> = found
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let loc = diagnostic.loc.expect("a location");
+            found.design.position(loc).expect("a position").line
+        })
+        .collect();
+    assert_eq!(lines, (2..10).collect::<Vec<_>>(), "{}", found.render());
+}
+
+/// The actual of an `output` argument of a call through a hierarchy can be
+/// a hierarchical name, which is checked once its object is known, and not
+/// a call through one (IEEE 1800-2017 §13.5.2).
+#[test]
+fn the_output_actual_of_a_call_through_a_hierarchy_is_checked_as_any() {
+    let design = |items: &str| {
+        format!(
+            "module leaf; localparam P = 0; integer x;\n  task tk(output integer o); o = 1; \
+             endtask\n  function integer f(input integer i); f = i; endfunction\nendmodule\n\
+             module top; leaf u(), v();\n  initial begin {items} end\nendmodule\n"
+        )
+    };
+    let found = systemverilog(&design("u.tk(v.x); u.tk(v.x); u.tk(u.x);"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (items, message) in [
+        (
+            "u.tk(v.x); u.tk(v.P);",
+            "`P` is a localparam and cannot be written",
+        ),
+        (
+            "u.tk(u.f(1));",
+            "the actual of an output argument `o` of the task `u.tk` shall be an lvalue",
+        ),
+    ] {
+        let found = systemverilog(&design(items));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{items}: {}", found.render());
+        assert!(errors[0].contains(message), "{items}: {}", found.render());
     }
 }

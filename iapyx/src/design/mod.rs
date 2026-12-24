@@ -702,6 +702,12 @@ impl Builder {
         self.design.exprs[id.index()].kind = ExprKind::Scope(found);
     }
 
+    /// Gives an expression held for the path of a call through a hierarchy
+    /// the call it stands for, which is known when every scope is lowered.
+    pub fn set_expr(&mut self, id: ExprId, kind: ExprKind) {
+        self.design.exprs[id.index()].kind = kind;
+    }
+
     pub fn add_stmt(&mut self, stmt: Stmt) -> StmtId {
         let id = StmtId::from(self.design.stmts.len() as u32);
         self.design.stmts.push(stmt);
@@ -1488,6 +1494,14 @@ impl Design {
         match &expr.kind {
             ExprKind::Ref(_) | ExprKind::Scope(_) | ExprKind::Unsupported if named => {
                 out.push_str(&self.reference_names[&id]);
+            }
+            // A call through a hierarchy writes the path it was written
+            // with, not the name of the subroutine it leads to.
+            ExprKind::Call { args, .. } if named => {
+                out.push_str(&self.reference_names[&id]);
+                out.push('(');
+                self.write_list(out, args, 1);
+                out.push(')');
             }
             ExprKind::Unsupported => out.push_str("<unsupported>"),
             ExprKind::Scope(_) => out.push_str("<scope>"),

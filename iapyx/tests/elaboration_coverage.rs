@@ -225,13 +225,15 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "names",
-            // The names of objects are read, and a scope where a system task
-            // takes one; a `disable` through a hierarchy is not.
-            UNREAD(concat!(
-                "module top; wire y, z; sub u1 (); assign y = u1.x, z = top.y;\n",
-                "  initial begin $dumpvars(0, u1); disable u1.b; end\n",
+            // The names of objects are read, a scope where a system task
+            // takes one, and a call and a `disable` through a hierarchy; a
+            // member of an object is not.
+            SV_UNREAD(concat!(
+                "module top; wire y, z; sub u1 (); logic q; string s;\n",
+                "  assign y = u1.x, z = top.y, q = s.len;\n",
+                "  initial begin $dumpvars(0, u1); u1.t(1); disable u1.b; end\n",
                 "endmodule\n",
-                "module sub; wire x; task t; begin end endtask endmodule\n",
+                "module sub; wire x; task t; input a; begin end endtask initial begin : b end endmodule\n",
             )),
         ),
         (
@@ -330,13 +332,17 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "tasks_functions",
-            UNREAD(concat!(
+            // The tasks and functions of the design are held with their calls,
+            // a call through a hierarchy among them; a default value of an
+            // `output` argument is not read.
+            SV_UNREAD(concat!(
                 "module child; function f; input a; f = a; endfunction endmodule\n",
                 "module top; reg r;\n",
                 "  function f; input a; f = a; endfunction\n",
                 "  task t; input a; $display(a); endtask\n",
+                "  task d(output q = 1); begin end endtask\n",
                 "  child u();\n",
-                "  initial begin r = f(1); t(2); r = u.f(1); end\n",
+                "  initial begin r = f(1); t(2); r = u.f(1); d(r); end\n",
                 "endmodule\n",
             )),
         ),

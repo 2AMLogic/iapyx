@@ -97,10 +97,7 @@ impl Elaborator<'_> {
                 self.selects(ctx, node.child_nodes(SELECT), concat, loc)
             }
             REPLICATION => self.replication(ctx, node),
-            CALL => {
-                let kind = self.call(ctx, node, false);
-                self.builder.add_expr(Expr { kind, loc })
-            }
+            CALL => self.call(ctx, node, false),
             MIN_TYP_MAX => {
                 let operands = self.operands(ctx, node, 3);
                 let kind = ExprKind::MinTypMax {
@@ -476,14 +473,16 @@ impl Elaborator<'_> {
 
     /// A call: a system task or function by name, or a task or a function
     /// of the design by the name it is declared under. A call through a
-    /// hierarchy is not read. `statement` reads the call where nothing
-    /// takes its value, so a task may stand there.
-    fn call(&mut self, ctx: Ctx, node: &SyntaxNode, statement: bool) -> ExprKind {
+    /// hierarchy, `u.f(1)`, is held until its path names the task or the
+    /// function it calls, and is the expression that waits. `statement`
+    /// reads the call where nothing takes its value, so a task may stand
+    /// there.
+    fn call(&mut self, ctx: Ctx, node: &SyntaxNode, statement: bool) -> ExprId {
         let call = ast::Call::from_syntax(node.clone());
         let loc = self.loc(node);
         let Some(callee) = call.callee() else {
             self.unsupported(Section::Expressions, loc, "a call");
-            return ExprKind::Unsupported;
+            return self.unread_expr(loc);
         };
         let path: String = callee.segments().collect::<Vec<String>>().join(".");
         if callee.is_system() && !matches!(callee.name(), Some("$unit" | "$root")) {
@@ -516,33 +515,47 @@ impl Elaborator<'_> {
                     self.system_task_in_an_expression(name, loc);
                 }
             }
-            return ExprKind::Call {
-                callee,
-                args: args.into_boxed_slice(),
-            };
+            return self.builder.add_expr(Expr {
+                kind: ExprKind::Call {
+                    callee,
+                    args: args.into_boxed_slice(),
+                },
+                loc,
+            });
         }
-        // A name a scope qualifies, or a name through the hierarchy.
-        if path.starts_with("$unit") || path.starts_with("$root") || path.contains('.') {
+        // A name a scope qualifies: `$unit` or a `::` scope is not read. A
+        // name through the hierarchy names the task or the function it
+        // calls once every scope is lowered (IEEE 1364-2005 §10.2.2, §12.5;
+        // IEEE 1800-2017 §13.5, §23.6).
+        if path.starts_with("$unit") || path.contains("::") {
             self.unsupported(
                 Section::TasksFunctions,
                 loc,
-                &format!("a call of a function through a scope or a hierarchy, `{path}`"),
+                &format!("a call of a task or a function through a scope, `{path}`"),
             );
-            return ExprKind::Unsupported;
+            return self.unread_expr(loc);
+        }
+        if path.contains('.') || path.starts_with("$root") {
+            let verilog_2005 = !node.language().is_systemverilog();
+            let id = self.call_through_hierarchy(
+                ctx,
+                callee.syntax(),
+                call.args(),
+                loc,
+                statement,
+                verilog_2005,
+            );
+            return id;
         }
         let verilog_2005 = !node.language().is_systemverilog();
-        let list = call.args();
-        let id = self.user_call(ctx, &path, list, loc, statement, verilog_2005);
-        self.design().expr(id).kind.clone()
+        self.user_call(ctx, &path, call.args(), loc, statement, verilog_2005)
     }
 
     /// A call whose value nothing reads: a subroutine called as a statement
     /// (IEEE 1364-2005 §10.2.2; IEEE 1800 A.6.9) or the step of a `for`
     /// header (IEEE 1800 A.6.8), where a task stands.
     pub(super) fn call_statement(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
-        let loc = self.loc(node);
-        let kind = self.call(ctx, node, true);
-        self.builder.add_expr(Expr { kind, loc })
+        self.call(ctx, node, true)
     }
 
     /// A call of a system task, or of a system timing check, read where an

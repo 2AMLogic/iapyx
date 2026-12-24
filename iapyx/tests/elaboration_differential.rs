@@ -23367,11 +23367,8 @@ fn hierarchical_names_the_references_refuse_or_read_apart_are_recorded() {
         ),
         (
             "a task called and a block disabled from `$root`",
-            "module top; task b; endtask leaf u(); initial begin $root.top.b(); disable $root.top.b; end endmodule\n".to_owned(),
-            vec![
-                format!("2:53: a call of a function through a scope or a hierarchy, `$root.top.b` ({}) is not elaborated yet", Section::TasksFunctions.citation()),
-                format!("2:68: a hierarchical reference in a disable ({}) is not elaborated yet", Section::Names.citation()),
-            ],
+            "module top; task b; begin end endtask leaf u(); initial begin : c $root.top.b(); disable $root.top.c; end endmodule\n".to_owned(),
+            Vec::new(),
             Err("syntax error"),
             Ok(()),
         ),
