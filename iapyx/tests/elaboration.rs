@@ -11,7 +11,7 @@ use iapyx::design::{
     Edge, Element, ExprId, ExprKind, ExprKind::*, Found, GateKind, LoopDimension, NetType, ObjKind,
     PathCondition, PathConnection, Polarity, ProcessKind, PulseStyle, Qualifier, Section, Select,
     Severity, SkewDelay, SourceUnit, StmtId, StmtKind, Strength, SubroutineKind, TimeUnit,
-    TimingCheckEdge, TimingCheckKind, UnaryOp, VectorKind,
+    TimingCheckEdge, TimingCheckKind, UdpEdge, UdpLevel, UdpNext, UdpSymbol, UnaryOp, VectorKind,
 };
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
@@ -2971,6 +2971,715 @@ fn udp_array_terminals_are_reported_and_left_unbound() {
         assert!(connected(&found, path).is_empty(), "{path}");
     }
     assert_eq!(connected(&found, "top.scalar"), ["y[0]", "a[0]"]);
+}
+
+#[test]
+fn a_named_connection_of_a_primitive_binds_by_port_name() {
+    let primitive = concat!(
+        "primitive p (o, a, b); input b; reg o; output o; input a;\n",
+        "  table 0 0 : ? : 1 ; endtable\n",
+        "endprimitive\n",
+    );
+    let instance = |connections: &str| {
+        plain(&format!(
+            "{primitive}module top; wire o, a, b; p u1 ({connections}); endmodule\n"
+        ))
+    };
+    for connections in [".b(b), .o(o), .a(a)", ".b, .o(o), .a"] {
+        let found = instance(connections);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(
+            connected(&found, "top.u1"),
+            ["o", "a", "b"],
+            "{connections}"
+        );
+    }
+    for (connections, message) in [
+        (".o(o), .a(a), .z(b)", "the primitive `p` has no port `z`"),
+        (".o(o), .a(a), .a(b)", "the port `a` is connected twice"),
+        ("o, .a(a), .b(b)", "shall not be mixed"),
+        (
+            ".o(o), .a(a)",
+            "the primitive `p` takes 3 terminals, and has 2",
+        ),
+        (
+            ".*",
+            "`.*` does not connect the terminals of the primitive `p`",
+        ),
+    ] {
+        let found = instance(connections);
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains(message)),
+            "{connections}: {}",
+            found.render()
+        );
+    }
+}
+
+/// Where a marker of a text starts, as `line:column`.
+fn at(text: &str, marker: &str) -> String {
+    let start = text
+        .find(marker)
+        .unwrap_or_else(|| panic!("`{marker}` is not written in the text"));
+    let line = 1 + text[..start].matches('\n').count();
+    let column = 1 + start - text[..start].rfind('\n').map_or(0, |at| at + 1);
+    format!("{line}:{column}")
+}
+
+#[test]
+fn a_run_of_digits_in_a_row_of_a_primitive_is_a_level_for_each_input() {
+    let found = plain(concat!(
+        "module top; endmodule\n",
+        "primitive p (y, a, b); output y; input a, b;\n",
+        "  table 00 : 0 ; 0 1 : 1 ; 10 : 1 ; 11 : 0 ; endtable\n",
+        "endprimitive\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let entries = &found.design.udps()[0].entries;
+    assert_eq!(entries.len(), 4);
+    assert!(entries.iter().all(|entry| entry.inputs.len() == 2));
+}
+
+#[test]
+fn a_primitive_without_an_output_and_an_input_is_reported() {
+    for (source, message) in [
+        (
+            "primitive p (); table 0 : 1 ; endtable endprimitive\n",
+            "declares no port",
+        ),
+        (
+            "primitive p (output o); table : 1 ; endtable endprimitive\n",
+            "declares no input port",
+        ),
+    ] {
+        let found = plain(source);
+        assert!(
+            found.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == Code::Udp && diagnostic.message.contains(message)
+            }),
+            "{}",
+            found.render()
+        );
+    }
+}
+
+/// A user-defined primitive is held in the design with its ports, the
+/// first value of its output and the rows of its table (IEEE 1364-2005
+/// clause 8; IEEE 1800 clause 29), where its body was reported as not
+/// elaborated yet. The output is the first port; a `reg` output makes a
+/// sequential primitive, whose rows give the current state and the next
+/// state.
+#[test]
+fn a_user_defined_primitive_is_held_with_its_ports_its_initial_value_and_its_table() {
+    let found = plain(concat!(
+        "primitive nand2 (output y, input a, input b);\n",
+        "  table\n",
+        "    0 0 : 1 ;\n",
+        "    0 1 : 1 ;\n",
+        "    1 0 : 1 ;\n",
+        "    1 1 : 0 ;\n",
+        "    1 x : x ;\n",
+        "    X ? : x ;\n",
+        "    b B : 1 ;\n",
+        "  endtable\n",
+        "endprimitive\n",
+        "primitive dff (q, clk, d);\n",
+        "  output q; reg q;\n",
+        "  input clk, d;\n",
+        "  initial q = 1'B1;\n",
+        "  table\n",
+        "    (01) 0 : ? : 0 ;\n",
+        "    (0X) 1 : b : 1 ;\n",
+        "    (B1) ? : ? : - ;\n",
+        "    R    x : 1 : x ;\n",
+        "    f    0 : 0 : - ;\n",
+        "    P    ? : ? : 1 ;\n",
+        "    (10) ? : ? : 0 ;\n",
+        "    *    ? : ? : x ;\n",
+        "    n    1 : 1 : 0 ;\n",
+        "  endtable\n",
+        "endprimitive\n",
+        "module top; wire y, q, a, b, clk, d;\n",
+        "  nand2 g (y, a, b);\n",
+        "  dff u (q, clk, d);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    assert_eq!(found.design.udps().len(), 2);
+
+    let level = |level| UdpSymbol::Level(level);
+    let edge = |edge| UdpSymbol::Edge(edge);
+    let (nand, dff) = {
+        let [nand, dff] = found.design.udps() else {
+            panic!("two primitives")
+        };
+        (nand, dff)
+    };
+    assert_eq!(
+        (nand.output.as_str(), nand.sequential, nand.inputs.to_vec()),
+        ("y", false, vec!["a".to_owned(), "b".to_owned()])
+    );
+    assert_eq!(nand.initial, None);
+    assert_eq!(nand.terminals(), 3);
+    let rows: Vec<(Vec<UdpSymbol>, Option<UdpLevel>, UdpNext)> = nand
+        .entries
+        .iter()
+        .map(|entry| (entry.inputs.to_vec(), entry.state, entry.output))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                vec![level(UdpLevel::Zero), level(UdpLevel::Zero)],
+                None,
+                UdpNext::Level(UdpLevel::One)
+            ),
+            (
+                vec![level(UdpLevel::Zero), level(UdpLevel::One)],
+                None,
+                UdpNext::Level(UdpLevel::One)
+            ),
+            (
+                vec![level(UdpLevel::One), level(UdpLevel::Zero)],
+                None,
+                UdpNext::Level(UdpLevel::One)
+            ),
+            (
+                vec![level(UdpLevel::One), level(UdpLevel::One)],
+                None,
+                UdpNext::Level(UdpLevel::Zero)
+            ),
+            (
+                vec![level(UdpLevel::One), level(UdpLevel::Unknown)],
+                None,
+                UdpNext::Level(UdpLevel::Unknown)
+            ),
+            (
+                vec![level(UdpLevel::Unknown), level(UdpLevel::Any)],
+                None,
+                UdpNext::Level(UdpLevel::Unknown)
+            ),
+            (
+                vec![level(UdpLevel::Bit), level(UdpLevel::Bit)],
+                None,
+                UdpNext::Level(UdpLevel::One)
+            ),
+        ]
+    );
+    // Each row is where it was written.
+    let third = found.design.sources().text(nand.entries[2].loc);
+    assert_eq!(third, Some("1 0 : 1 ;"));
+
+    assert_eq!(
+        (dff.output.as_str(), dff.sequential, dff.inputs.to_vec()),
+        ("q", true, vec!["clk".to_owned(), "d".to_owned()])
+    );
+    assert_eq!(dff.initial, Some(Const::int(1, 1, false)));
+    let rows: Vec<(Vec<UdpSymbol>, Option<UdpLevel>, UdpNext)> = dff
+        .entries
+        .iter()
+        .map(|entry| (entry.inputs.to_vec(), entry.state, entry.output))
+        .collect();
+    let any = || Some(UdpLevel::Any);
+    assert_eq!(
+        rows,
+        [
+            (
+                vec![
+                    edge(UdpEdge::Transition(UdpLevel::Zero, UdpLevel::One)),
+                    level(UdpLevel::Zero)
+                ],
+                any(),
+                UdpNext::Level(UdpLevel::Zero)
+            ),
+            (
+                vec![
+                    edge(UdpEdge::Transition(UdpLevel::Zero, UdpLevel::Unknown)),
+                    level(UdpLevel::One)
+                ],
+                Some(UdpLevel::Bit),
+                UdpNext::Level(UdpLevel::One)
+            ),
+            (
+                vec![
+                    edge(UdpEdge::Transition(UdpLevel::Bit, UdpLevel::One)),
+                    level(UdpLevel::Any)
+                ],
+                any(),
+                UdpNext::Hold
+            ),
+            (
+                vec![edge(UdpEdge::Rising), level(UdpLevel::Unknown)],
+                Some(UdpLevel::One),
+                UdpNext::Level(UdpLevel::Unknown)
+            ),
+            (
+                vec![edge(UdpEdge::Falling), level(UdpLevel::Zero)],
+                Some(UdpLevel::Zero),
+                UdpNext::Hold
+            ),
+            (
+                vec![edge(UdpEdge::Positive), level(UdpLevel::Any)],
+                any(),
+                UdpNext::Level(UdpLevel::One)
+            ),
+            (
+                vec![
+                    edge(UdpEdge::Transition(UdpLevel::One, UdpLevel::Zero)),
+                    level(UdpLevel::Any)
+                ],
+                any(),
+                UdpNext::Level(UdpLevel::Zero)
+            ),
+            (
+                vec![edge(UdpEdge::Any), level(UdpLevel::Any)],
+                any(),
+                UdpNext::Level(UdpLevel::Unknown)
+            ),
+            (
+                vec![edge(UdpEdge::Negative), level(UdpLevel::One)],
+                Some(UdpLevel::One),
+                UdpNext::Level(UdpLevel::Zero)
+            ),
+        ]
+    );
+
+    // The instances connect their terminals by position, and the design
+    // finds the primitive of each.
+    for (path, primitive, text) in [
+        (
+            "top.g",
+            nand,
+            concat!(
+                "primitive nand2 (y, a, b);\n",
+                "  output y;\n",
+                "  input a, b;\n",
+                "  table\n",
+                "    0 0 : 1 ;\n",
+                "    0 1 : 1 ;\n",
+                "    1 0 : 1 ;\n",
+                "    1 1 : 0 ;\n",
+                "    1 x : x ;\n",
+                "    x ? : x ;\n",
+                "    b b : 1 ;\n",
+                "  endtable\n",
+                "endprimitive"
+            ),
+        ),
+        (
+            "top.u",
+            dff,
+            concat!(
+                "primitive dff (q, clk, d);\n",
+                "  output reg q;\n",
+                "  input clk, d;\n",
+                "  initial q = 1'b1;\n",
+                "  table\n",
+                "    (01) 0 : ? : 0 ;\n",
+                "    (0x) 1 : b : 1 ;\n",
+                "    (b1) ? : ? : - ;\n",
+                "    r x : 1 : x ;\n",
+                "    f 0 : 0 : - ;\n",
+                "    p ? : ? : 1 ;\n",
+                "    (10) ? : ? : 0 ;\n",
+                "    * ? : ? : x ;\n",
+                "    n 1 : 1 : 0 ;\n",
+                "  endtable\n",
+                "endprimitive"
+            ),
+        ),
+    ] {
+        let def = found.design.instance(instance(&found, path)).def;
+        assert_eq!(found.design.udp(def), Some(primitive), "{path}");
+        assert_eq!(found.design.udp_text(def).as_deref(), Some(text), "{path}");
+    }
+    assert_eq!(connected(&found, "top.g"), ["y", "a", "b"]);
+    assert_eq!(connected(&found, "top.u"), ["q", "clk", "d"]);
+    // A definition that is no primitive has none.
+    let top = found.design.instance(instance(&found, "top")).def;
+    assert_eq!(found.design.udp_text(top), None);
+}
+
+/// The rules of clause 8 a primitive breaks are errors with the code `udp`
+/// where they stand: the output is the first port and the only one, each
+/// port of a list of names is declared once, a row has a symbol per input
+/// and the shape its output's `reg` gives, one edge at most, and symbols a
+/// table has. A primitive whose output or an input a rule leaves unknown
+/// is held by none; another is held with the rows that could be read.
+#[test]
+fn the_rules_of_a_user_defined_primitive_are_errors_with_the_code_udp() {
+    let wrap = |primitive: &str, instances: &str| {
+        format!("module top; wire o, o2, q, a, b, c;\n{instances}endmodule\n{primitive}")
+    };
+    let cases: Vec<(String, &str, &str, bool)> = [
+        // The output is the first port, and the only one.
+        (
+            wrap(
+                "primitive p (input a, output o); table 0 : 0 ; endtable endprimitive\n",
+                "p u1 (o, a);\n",
+            ),
+            "a, output o",
+            "the first port of a primitive is its output, and `a` is declared `input`",
+            false,
+        ),
+        (
+            wrap(
+                "primitive p (output o, output o2, input a); table 0 : 1 ; endtable endprimitive\n",
+                "p u1 (o, o2, a);\n",
+            ),
+            "o2, input a",
+            "`o2` is a second output port",
+            true,
+        ),
+        // A port a list of names does not declare, and one it does not list.
+        (
+            wrap(
+                "primitive p (o, a, b); output o; input a; table 0 0 : 1 ; endtable endprimitive\n",
+                "p u1 (o, a, b);\n",
+            ),
+            "b); output o",
+            "the port `b` of the primitive `p` is declared neither `output` nor `input`",
+            false,
+        ),
+        (
+            wrap(
+                "primitive p (o, a); output o; input a, c; table 0 : 1 ; endtable endprimitive\n",
+                "p u1 (o, a);\n",
+            ),
+            "c; table",
+            "`c` is declared `input` and is no port of the primitive `p`",
+            true,
+        ),
+        (
+            wrap(
+                "primitive p (o, a); output o; input a; reg a; table 0 : 1 ; endtable endprimitive\n",
+                "p u1 (o, a);\n",
+            ),
+            "a; table",
+            "`a` is declared `reg` and is no output port",
+            true,
+        ),
+        // A port declared twice, and an input declared `reg`.
+        (
+            wrap(
+                "primitive p (output o, input a, input a); table 0 0 : 1 ; endtable endprimitive\n",
+                "p u1 (o, a, a);\n",
+            ),
+            "a); table",
+            "`a` is declared twice as a port",
+            true,
+        ),
+        (
+            wrap(
+                "primitive p (output o, input reg a); table 0 : 1 ; endtable endprimitive\n",
+                "p u1 (o, a);\n",
+            ),
+            "a); table",
+            "`a` is declared `input reg`: alone the output of a primitive is declared `reg`",
+            true,
+        ),
+        // The `initial` of a combinational primitive, and of another port.
+        (
+            wrap(
+                "primitive p (output o, input a); initial o = 1'b0; table 0 : 1 ; endtable endprimitive\n",
+                "p u1 (o, a);\n",
+            ),
+            "initial o",
+            "`initial` gives the output of a sequential primitive",
+            true,
+        ),
+        (
+            wrap(
+                "primitive p (q, a); output q; reg q; input a; initial a = 1'b0; table 0 : 0 : 1 ; endtable endprimitive\n",
+                "p u1 (q, a);\n",
+            ),
+            "a = 1'b0",
+            "`a` is not the output port",
+            true,
+        ),
+        // The first value is a bit that is 0, 1 or x.
+        (
+            wrap(
+                "primitive p (q, a); output q; reg q; input a; initial q = 1'bz; table 0 : 0 : 1 ; endtable endprimitive\n",
+                "p u1 (q, a);\n",
+            ),
+            "1'bz",
+            "the first value of the output of a primitive is",
+            true,
+        ),
+        (
+            wrap(
+                "primitive p (q, a); output q; reg q; input a; initial q = 2'b10; table 0 : 0 : 1 ; endtable endprimitive\n",
+                "p u1 (q, a);\n",
+            ),
+            "2'b10",
+            "the first value of the output of a primitive is",
+            true,
+        ),
+        // A wider literal of 0 or 1 is read, as both references read it.
+        (
+            wrap(
+                "primitive p (q, a); output q; reg q; input a; initial q = 1; table 0 : 0 : 1 ; endtable endprimitive\n",
+                "p u1 (q, a);\n",
+            ),
+            "initial q = 1;",
+            "nothing is reported",
+            true,
+        ),
+        // A row of the other shape than the output's `reg` gives.
+        (
+            wrap(
+                "primitive p (output o, input a); table 0 : 0 : 1 ; endtable endprimitive\n",
+                "p u1 (o, a);\n",
+            ),
+            "0 : 0 : 1",
+            "is not declared `reg`, so a row of its table gives the inputs and the output alone",
+            true,
+        ),
+        (
+            wrap(
+                "primitive p (output reg q, input a); table 0 : 1 ; endtable endprimitive\n",
+                "p u1 (q, a);\n",
+            ),
+            "0 : 1",
+            "is declared `reg`, so a row of its table gives the inputs, the current state and the next state",
+            true,
+        ),
+        // A row with a symbol per input, but one too few or too many.
+        (
+            wrap(
+                "primitive p (output o, input a, input b); table 0 : 1 ; 1 1 0 : 0 ; endtable endprimitive\n",
+                "p u1 (o, a, b);\n",
+            ),
+            "0 : 1 ;",
+            "the row gives 1 symbols for the 2 inputs",
+            true,
+        ),
+        (
+            wrap(
+                "primitive p (output o, input a, input b); table 0 : 1 ; 1 1 0 : 0 ; endtable endprimitive\n",
+                "p u1 (o, a, b);\n",
+            ),
+            "1 1 0 : 0",
+            "the row gives 3 symbols for the 2 inputs",
+            true,
+        ),
+        // The current state and the next state.
+        (
+            wrap(
+                "primitive p (q, a); output q; reg q; input a; table 0 0 : 1 ; 0 : (01) : 1 ; endtable endprimitive\n",
+                "p u1 (q, a);\n",
+            ),
+            "(01) :",
+            "the current state of a row is one level symbol",
+            true,
+        ),
+        (
+            wrap(
+                "primitive p (q, a); output q; reg q; input a; table 0 : 0 : ? ; endtable endprimitive\n",
+                "p u1 (q, a);\n",
+            ),
+            "? ;",
+            "the next state of a row is `0`, `1`, `x` or `-` for no change",
+            true,
+        ),
+        (
+            wrap(
+                "primitive p (output o, input a); table 0 : ? ; endtable endprimitive\n",
+                "p u1 (o, a);\n",
+            ),
+            "? ;",
+            "the output of a row of a combinational primitive is `0`, `1` or `x`",
+            true,
+        ),
+        (
+            wrap(
+                "primitive p (output o, input a); table 0 : - ; endtable endprimitive\n",
+                "p u1 (o, a);\n",
+            ),
+            "- ;",
+            "the output of a row of a combinational primitive is",
+            true,
+        ),
+        // An edge in a combinational row, two edges in a sequential one,
+        // and an indicator of another shape.
+        (
+            wrap(
+                "primitive p (output o, input a); table (01) : 1 ; endtable endprimitive\n",
+                "p u1 (o, a);\n",
+            ),
+            "(01) :",
+            "a row of a combinational primitive gives a level for each input",
+            true,
+        ),
+        (
+            wrap(
+                "primitive p (q, a, b); output q; reg q; input a, b; table (01) n 0 : 0 : 1 ; endtable endprimitive\n",
+                "p u1 (q, a, b);\n",
+            ),
+            "n 0 :",
+            "one input of a row of a primitive's table gives an edge",
+            true,
+        ),
+        (
+            wrap(
+                "primitive p (q, a); output q; reg q; input a; table (010) 0 : 0 : 1 ; endtable endprimitive\n",
+                "p u1 (q, a);\n",
+            ),
+            "(010)",
+            "an edge indicator in parentheses gives two level symbols",
+            true,
+        ),
+        (
+            wrap(
+                "primitive p (q, a); output q; reg q; input a; table (0r) 0 : 0 : 1 ; endtable endprimitive\n",
+                "p u1 (q, a);\n",
+            ),
+            "r)",
+            "an edge indicator in parentheses gives two level symbols",
+            true,
+        ),
+        // Symbols a table does not have.
+        (
+            wrap(
+                "primitive p (output o, input a); table z : 1 ; endtable endprimitive\n",
+                "p u1 (o, a);\n",
+            ),
+            "z :",
+            "`z` is no symbol of the table of a primitive",
+            true,
+        ),
+        (
+            wrap(
+                "primitive p (output o, input a); table foo : 1 ; endtable endprimitive\n",
+                "p u1 (o, a);\n",
+            ),
+            "foo :",
+            "`foo` is no symbol of the table of a primitive",
+            true,
+        ),
+        (
+            wrap(
+                "primitive p (q, a); output q; reg q; input a; table - 0 : 0 : 1 ; endtable endprimitive\n",
+                "p u1 (q, a);\n",
+            ),
+            "- 0 :",
+            "`-` gives the next state of a row of a sequential primitive alone",
+            true,
+        ),
+        // An empty table.
+        (
+            wrap(
+                "primitive p (output o, input a); table endtable endprimitive\n",
+                "p u1 (o, a);\n",
+            ),
+            "table endtable",
+            "the table of the primitive `p` is empty",
+            true,
+        ),
+        // An instance with another number of terminals than the primitive
+        // has ports.
+        (
+            wrap(
+                "primitive p (output o, input a, input b); table 0 0 : 1 ; endtable endprimitive\n",
+                "p u1 (o, a);\n",
+            ),
+            "u1",
+            "the primitive `p` takes 3 terminals, and has 2",
+            true,
+        ),
+        (
+            wrap(
+                "primitive p (output o, input a, input b); table 0 0 : 1 ; endtable endprimitive\n",
+                "p u2 (o, a, b, c);\n",
+            ),
+            "u2",
+            "the primitive `p` takes 3 terminals, and has 4",
+            true,
+        ),
+    ]
+    .to_vec();
+    let mut failures = Vec::new();
+    for (index, (text, marker, message, held)) in cases.iter().enumerate() {
+        let found = plain(text);
+        let errors = errors_of(&found);
+        let clean = *message == "nothing is reported";
+        let position = at(text, marker);
+        let expected = format!("top.v:{position}: {message}");
+        if !clean
+            && !errors.iter().any(|error| {
+                error.starts_with(&format!("top.v:{position}: ")) && error.contains(message)
+            })
+        {
+            failures.push(format!(
+                "case {index} (`{marker}`), {expected}: {errors:#?}\n{}",
+                found.render()
+            ));
+        }
+        if !found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.message.contains(message.trim()))
+            .all(|diagnostic| diagnostic.code == Code::Udp)
+        {
+            failures.push(format!(
+                "case {index} (`{marker}`): {:#?}",
+                found.diagnostics
+            ));
+        }
+        if clean && !errors.is_empty() {
+            failures.push(format!(
+                "case {index} (`{marker}`): {errors:#?}\n{}",
+                found.render()
+            ));
+        }
+        if (!clean && !found.has_errors()) || !found.design.is_complete() {
+            failures.push(format!(
+                "case {index} (`{marker}`): {:#?}",
+                found.diagnostics
+            ));
+        }
+        if found.design.udps().is_empty() == *held {
+            failures.push(format!(
+                "case {index} (`{marker}`): the design {} the primitive",
+                if *held { "does not hold" } else { "holds" }
+            ));
+        }
+        assert_eq!(
+            found.design.udps().len(),
+            usize::from(*held),
+            "case {index}"
+        );
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // A rule broken in one place is reported there alone.
+    let (text, marker, message, _) = &cases[9];
+    let found = plain(text);
+    let errors = errors_of(&found);
+    let [error] = &errors[..] else {
+        panic!("{errors:#?}")
+    };
+    assert!(error.starts_with(&format!("top.v:{}: ", at(text, marker))));
+    assert!(error.contains(message));
+
+    // A row that breaks a rule is held by no entry; the others are.
+    let found = plain(
+        "primitive p (output o, input a, input b); table 0 0 : 1 ; 0 1 : z ; 1 ? : 0 ; endtable endprimitive\n\
+         module top; wire o, a, b; p u1 (o, a, b); endmodule\n",
+    );
+    assert_eq!(
+        errors_of(&found),
+        ["top.v:1:65: the output of a row of a combinational primitive is `0`, `1` or `x`"]
+    );
+    let [udp] = found.design.udps() else {
+        panic!("one primitive")
+    };
+    assert_eq!(udp.entries.len(), 2);
 }
 
 #[test]
@@ -9196,7 +9905,6 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
             "sv_expressions",
             "sv_statements",
             "typing",
-            "udps",
         ]
     );
     assert!(!found.design.is_complete());
@@ -43171,8 +43879,8 @@ fn a_bare_number_after_the_name_of_an_interface_and_of_a_program_is_read() {
 
 /// The instance of a primitive keeps its delay, a `delay_value` without
 /// parentheses or a `min:typ:max` in them: neither is read as a parameter
-/// value, and the primitive alone is reported as not elaborated yet. A
-/// gate's bare delay stays its delay.
+/// value, and the primitive is read whole. A gate's bare delay stays its
+/// delay.
 #[test]
 fn a_delay_of_an_instance_of_a_primitive_is_no_parameter_value() {
     let found = plain(concat!(
@@ -43191,15 +43899,8 @@ fn a_delay_of_an_instance_of_a_primitive_is_no_parameter_value() {
         "  ud #(1:2:3) u3 (a, a, a);\n",
         "endmodule\n",
     ));
-    assert_eq!(
-        errors_of(&found),
-        [
-            "top.v:1:1: the user-defined primitive `ud` (IEEE 1364-2005 clause 8; IEEE 1800 \
-             clause 29) is not elaborated yet"
-        ],
-        "{}",
-        found.render()
-    );
+    assert!(errors_of(&found).is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
 
     let found = plain("module top; wire o, x, y; and #5 g1 (o, x, y); endmodule\n");
     assert!(found.diagnostics.is_empty(), "{}", found.render());

@@ -106,6 +106,15 @@ pub enum Code {
     /// unit than `1step`, or a cycle delay in a module with no default
     /// clocking block.
     Clocking,
+    /// A user-defined primitive that breaks a rule of the language: an
+    /// output that is not the first port or a second one, a port declared
+    /// twice or not at all, a row with another number of symbols than the
+    /// primitive has inputs or of the other kind than its output declares,
+    /// an edge in the row of a combinational primitive or two in one row,
+    /// a symbol a table does not have, an initial value that is not a bit,
+    /// or an instance with another number of terminals than the primitive
+    /// has ports.
+    Udp,
 }
 
 impl Code {
@@ -133,6 +142,7 @@ impl Code {
             Code::Path => "path",
             Code::TimingCheck => "timing_check",
             Code::Clocking => "clocking",
+            Code::Udp => "udp",
             Code::Assertion => "assertion",
             Code::Randomize => "randomize",
         }

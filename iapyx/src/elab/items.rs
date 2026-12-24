@@ -242,7 +242,7 @@ impl Elaborator<'_> {
                 );
                 Vec::new()
             } else {
-                self.terminals(ctx, &instance)
+                self.primitive_terminals(ctx, node, &instance, def)
             }
         } else {
             self.connections(ctx.connection(array_actual), &instance, def)
@@ -304,6 +304,67 @@ impl Elaborator<'_> {
             self.actual_error(expr, Code::Connection, message);
         }
         (!ctx.array_actual).then_some(expr)
+    }
+
+    /// The terminals of an instance of a user-defined primitive, one for
+    /// each it takes. A list of named connections, which the grammar of
+    /// `udp_instance` does not write and both pinned references read, binds
+    /// by the primitive's own port names. `.*`, which Icarus Verilog
+    /// refuses, is an error.
+    fn primitive_terminals(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        instance: &ast::Instance,
+        def: DefId,
+    ) -> Vec<Connection> {
+        let written: Vec<ast::PortConnection> = instance
+            .connections()
+            .map_or_else(Vec::new, |list| list.connections().collect());
+        let name = self.design().def(def).name.clone();
+        let ports = self.design().udp(def).map(|udp| {
+            std::iter::once((&udp.output, Direction::Output))
+                .chain(udp.inputs.iter().map(|input| (input, Direction::Input)))
+                .map(|(port, direction)| Port {
+                    name: port.clone(),
+                    object: Some(port.clone()),
+                    members: Vec::new(),
+                    direction: Some(direction),
+                    default: false,
+                    loc: udp.loc,
+                })
+                .collect::<Vec<Port>>()
+        });
+        if let Some(wildcard) = written.iter().find(|connection| connection.is_wildcard()) {
+            self.error(
+                Code::Udp,
+                self.loc(wildcard.syntax()),
+                format!("`.*` does not connect the terminals of the primitive `{name}`"),
+            );
+            return Vec::new();
+        }
+        if let Some(ports) = &ports {
+            if written.len() != ports.len() {
+                self.error(
+                    Code::Udp,
+                    self.name_loc(node),
+                    format!(
+                        "the primitive `{name}` takes {} terminals, and has {}",
+                        ports.len(),
+                        written.len()
+                    ),
+                );
+            }
+        }
+        if !written.iter().any(ast::PortConnection::is_named) {
+            return self.terminals(ctx, instance);
+        }
+        // A primitive whose ports are unknown is in error already, and a
+        // name has no terminal to reach.
+        match ports {
+            Some(ports) => self.named_connections(ctx, instance, def, &ports),
+            None => Vec::new(),
+        }
     }
 
     /// The terminals of an instance of a user-defined primitive, in
@@ -390,6 +451,17 @@ impl Elaborator<'_> {
     /// connection connects nothing.
     fn connections(&mut self, ctx: Ctx, instance: &ast::Instance, def: DefId) -> Vec<Connection> {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
+        self.named_connections(ctx, instance, def, &ports)
+    }
+
+    /// [`Self::connections`] over the ports of `ports`.
+    fn named_connections(
+        &mut self,
+        ctx: Ctx,
+        instance: &ast::Instance,
+        def: DefId,
+        ports: &[Port],
+    ) -> Vec<Connection> {
         let mut found: Vec<Option<ExprId>> = vec![None; ports.len()];
         let mut located: Vec<Option<Loc>> = vec![None; ports.len()];
         let Some(list) = instance.connections() else {
@@ -401,14 +473,14 @@ impl Elaborator<'_> {
             .collect();
         let matched = match_connections(&list, &names, identifier_key);
         if let Some(mixed) = matched.mixing() {
-            self.refused_connection(def, &ports, mixed);
+            self.refused_connection(def, ports, mixed);
         }
         for matched in &matched.connections {
             let node = matched.connection.syntax();
             let loc = self.loc(node);
             if let Some(refusal) = matched.refusal() {
                 if refusal != Refusal::Mixed {
-                    self.refused_connection(def, &ports, matched);
+                    self.refused_connection(def, ports, matched);
                 }
                 continue;
             }
@@ -483,17 +555,21 @@ impl Elaborator<'_> {
     /// reported at the connection.
     fn refused_connection(&mut self, def: DefId, ports: &[Port], matched: &Matched) {
         let module = self.design().def(def).name.clone();
+        let kind = match self.design().def(def).kind {
+            DefKind::Udp => "primitive",
+            _ => "module",
+        };
         let loc = self.loc(matched.connection.syntax());
         let message = match matched.refusal() {
             Some(Refusal::Mixed) => format!(
                 "positional and named port connections shall not be mixed in one instantiation of `{module}`"
             ),
             Some(Refusal::Unnamed) => format!(
-                "the module `{module}` has no port `{}`",
+                "the {kind} `{module}` has no port `{}`",
                 matched.connection.name().unwrap_or_default()
             ),
             Some(Refusal::PastLast) => format!(
-                "the instance has more connections than the module `{module}` has ports"
+                "the instance has more connections than the {kind} `{module}` has ports"
             ),
             Some(Refusal::Twice) => {
                 let port = match matched.target {
