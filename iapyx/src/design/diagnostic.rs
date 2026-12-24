@@ -95,6 +95,10 @@ pub enum Code {
     /// An immediate assertion that breaks a rule of the language: a
     /// `cover` deferred by `#0` or by `final`.
     Assertion,
+    /// A `randcase` that breaks a rule of the language: a statement with
+    /// no item, an item written with `default` where the grammar gives
+    /// `weight : statement` alone, or a weight that is no integral value.
+    Randomize,
 }
 
 impl Code {
@@ -122,6 +126,7 @@ impl Code {
             Code::Path => "path",
             Code::TimingCheck => "timing_check",
             Code::Assertion => "assertion",
+            Code::Randomize => "randomize",
         }
     }
 }

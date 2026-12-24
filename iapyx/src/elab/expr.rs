@@ -774,7 +774,7 @@ impl Elaborator<'_> {
     /// (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9.2). An escape the standard
     /// does not define is reported at its backslash and holds the character
     /// after it.
-    fn string_const(&mut self, token: &SyntaxToken) -> ExprId {
+    pub(super) fn string_const(&mut self, token: &SyntaxToken) -> ExprId {
         let loc = self.token_loc(token);
         let read = iapyx_syntax::string::unescape(token.text());
         for undefined in &read.undefined {

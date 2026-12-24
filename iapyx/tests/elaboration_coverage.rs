@@ -321,7 +321,7 @@ fn probes() -> BTreeMap<&'static str, Probe> {
                 "  initial begin\n",
                 "    do x++; while (x); foreach (a[i]) ;\n",
                 "    while (x) begin break; continue; end\n",
-                "    wait_order(x, y); randcase 1: ; endcase\n",
+                "    wait_order(x, y);\n",
                 "    randsequence(main) main : { x = 1; }; endsequence\n",
                 "    cb; ##2 ;\n",
                 "  end\n",

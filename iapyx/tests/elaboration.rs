@@ -9149,7 +9149,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "    x = int'(y); x = x inside {1}; if (x matches 1) ; x = {>>{y}}; x = new [4];\n",
         "    case (x) inside 1: ; endcase\n",
         "    while (x) begin break; continue; end do x++; while (x); foreach (r[i]) ; return;\n",
-        "    wait_order(x, y); randcase 1: ; endcase\n",
+        "    wait_order(x, y);\n",
         "    x = u1.x; fnc(x); tsk(x);\n",
         "    begin : blk localparam lp = 1; end\n",
         "  end\n",
@@ -26898,10 +26898,9 @@ fn bit_query_probe_reads_a_block_variables_width() {
     endmodule"#;
     assert_eq!(block_probe(source).unwrap(), ["top.b.inner_b 3"]);
     // A hierarchy probe also visits blocks inside statements that the full
-    // design does not lower. The bounds still belong to the declaring block.
-    let partial = source
-        .replace("initial begin", "initial randcase 1: begin")
-        .replace("    endmodule", "    endcase endmodule");
+    // design does not lower, `wait_order` among them. The bounds still
+    // belong to the declaring block.
+    let partial = source.replace("initial begin", "initial wait_order(v, v) begin");
     assert_eq!(block_probe(&partial).unwrap(), ["top.b.inner_b 3"]);
     // The scope a `foreach` opens for its loop variables has no name, so
     // the blocks of its statement keep their paths.
@@ -43621,6 +43620,377 @@ fn an_immediate_assertion_requires_systemverilog() {
         "  integer x;\n",
         "  initial begin\n",
         "    assert (x) $display(\"p\"); else $display(\"f\");\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(!parsed.is_ok(), "{}", parsed.render("top.v"));
+}
+
+/// Every `randcase` the design holds, as text: each arm as `weight: body`.
+fn randcases(found: &Elaborated) -> Vec<String> {
+    (0..found.design.stmts().len())
+        .filter_map(|at| match &stmt(found, StmtId::from(at as u32)).kind {
+            StmtKind::RandCase { .. } => Some(found.design.stmt_text(StmtId::from(at as u32))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The statements a block holds, as text.
+fn block_statements(found: &Elaborated, id: StmtId) -> Vec<String> {
+    match &stmt(found, id).kind {
+        StmtKind::Block { stmts, .. } => stmts
+            .iter()
+            .map(|statement| found.design.stmt_text(*statement))
+            .collect(),
+        kind => panic!("{kind:?} is no block: {}", found.design.stmt_text(id)),
+    }
+}
+
+/// A `randcase` (IEEE 1800 §18.16) is held on the statement as it is
+/// written, where it was reported as not elaborated yet: each item with its
+/// weight and its statement, in the order they are written, lowered in the
+/// scope the statement stands in: in a process, in a loop, in a named block
+/// of an item, in a task and in a function a call reaches. A weight names
+/// the objects and the parameters of the scope, and a null statement is
+/// held as the null statement it is. The text of the statement prints it as
+/// written.
+#[test]
+fn a_randcase_is_held_with_its_weights_and_its_statements() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int x = 0, y = 0;\n",
+        "  localparam W = 3;\n",
+        "  function automatic int f(int a);\n",
+        "    int r = 0;\n",
+        "    randcase\n",
+        "      W : r = 1;\n",
+        "      a + 1 : r = 2;\n",
+        "    endcase\n",
+        "    return r;\n",
+        "  endfunction\n",
+        "  task automatic t;\n",
+        "    randcase\n",
+        "      1 : ;\n",
+        "    endcase\n",
+        "  endtask\n",
+        "  initial begin : run\n",
+        "    randcase\n",
+        "      W : x = 1;\n",
+        "      1 : x = 2;\n",
+        "    endcase\n",
+        "    for (int i = 0; i < 2; i++) begin\n",
+        "      randcase\n",
+        "        1 : begin : pick int k = i; $display(\"%m i=%0d k=%0d\", i, k); end\n",
+        "        2 : continue;\n",
+        "      endcase\n",
+        "    end\n",
+        "    y = f(1);\n",
+        "    t();\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    // The order the bodies are lowered in: the process, the function and
+    // the task.
+    let mut held = randcases(&found);
+    held.sort();
+    let mut expected = [
+        "randcase W: x = 1; 1: x = 2; endcase",
+        "randcase 1: begin : pick $display(\"%m i=%0d k=%0d\", i, k); end 2: continue; endcase",
+        "randcase W: r = 1; a + 1: r = 2; endcase",
+        "randcase 1: ; endcase",
+    ]
+    .map(str::to_owned);
+    expected.sort();
+    assert_eq!(held, expected, "{}", found.render());
+    let body = initial_body(&found, "top");
+    let run = block_statements(&found, body);
+    assert_eq!(run.len(), 4, "{}", found.render());
+    assert_eq!(run[0], "randcase W: x = 1; 1: x = 2; endcase");
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("the process is a block");
+    };
+    match &stmt(&found, stmts[1]).kind {
+        StmtKind::For { body, .. } => {
+            let StmtKind::Block { stmts, .. } = &stmt(&found, *body).kind else {
+                panic!("the loop body is a block");
+            };
+            let StmtKind::RandCase { arms } = &stmt(&found, stmts[0]).kind else {
+                panic!(
+                    "the loop holds a `randcase`: {}",
+                    found.design.stmt_text(stmts[0])
+                );
+            };
+            assert_eq!(arms.len(), 2);
+            assert_eq!(found.design.expr_text(arms[0].weight), "1");
+            assert_eq!(found.design.expr_text(arms[1].weight), "2");
+            // The block an item opens declares in its own scope, `k`.
+            assert!(
+                matches!(found.design.find("top.run.pick"), Some(Found::Scope(_))),
+                "`top.run.pick` is a scope: {:?}",
+                found.design.find("top.run.pick")
+            );
+            assert!(matches!(
+                found.design.find("top.run.pick.k"),
+                Some(Found::Object(_))
+            ));
+        }
+        kind => panic!("{kind:?}"),
+    }
+    // The weights name the objects of the scope the statement stands in.
+    let StmtKind::RandCase { arms } = &stmt(&found, stmts[0]).kind else {
+        panic!("the process opens with a `randcase`");
+    };
+    assert!(matches!(
+        expr(&found, arms[0].weight).kind,
+        Ref(named) if named == object(&found, "top.W")
+    ));
+    let functions: Vec<_> = found
+        .design
+        .subroutines()
+        .iter()
+        .filter(|subroutine| subroutine.name == "f")
+        .collect();
+    assert_eq!(functions.len(), 1);
+    let function = functions[0];
+    assert!(function.body.is_some(), "a call reaches `f`");
+    let tasks: Vec<_> = found
+        .design
+        .subroutines()
+        .iter()
+        .filter(|subroutine| subroutine.name == "t")
+        .collect();
+    let task = tasks[0];
+    let task_body = task.body.expect("a call reaches `t`");
+    let StmtKind::RandCase { arms } = &stmt(&found, task_body).kind else {
+        panic!(
+            "the body of `t` is the `randcase`: {}",
+            found.design.stmt_text(task_body)
+        );
+    };
+    assert_eq!(arms.len(), 1);
+    assert!(matches!(
+        stmt(&found, arms[0].body.unwrap()).kind,
+        StmtKind::Null
+    ));
+    // Where the statement and its weights stand.
+    assert_eq!(
+        found
+            .design
+            .position(stmt(&found, stmts[0]).loc)
+            .expect("a position")
+            .to_string(),
+        "top.sv:18:5"
+    );
+    let mut weights = (0..found.design.exprs().len())
+        .filter_map(|at| {
+            let id = ExprId::from(at as u32);
+            let position = found.design.position(expr(&found, id).loc)?;
+            matches!(expr(&found, id).kind, Ref(named) if named == object(&found, "top.W"))
+                .then(|| position.to_string())
+        })
+        .collect::<Vec<_>>();
+    weights.sort();
+    assert_eq!(weights, ["top.sv:19:7", "top.sv:7:7"]);
+}
+
+/// The grammar gives `randcase` one item or more, each `weight : statement`
+/// (IEEE 1800 A.6.7): a statement with no item and an item written with
+/// `default` are errors at the keyword with the code `randomize`, as both
+/// references refuse each with a syntax error. The parser reads both, the
+/// other items are held, and an item written with `default` is held by no
+/// arm.
+#[test]
+fn a_randcase_with_no_item_or_a_default_item_is_refused() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int x = 0;\n",
+        "  initial begin\n",
+        "    randcase endcase\n",
+        "    randcase\n",
+        "      default : x = 3;\n",
+        "      1 : x = 1;\n",
+        "    endcase\n",
+        "    $display(\"%0d\", x);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:4:5: a `randcase` names one item or more, each `weight : statement` (IEEE 1800 \
+             A.6.7, §18.16)",
+            "top.sv:6:7: a `randcase` takes no `default` item: each item is `weight : statement` \
+             (IEEE 1800 A.6.7, §18.16)",
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .map(|diagnostic| diagnostic.code)
+            .collect::<Vec<_>>(),
+        [Code::Randomize, Code::Randomize]
+    );
+    let mut held = randcases(&found);
+    held.sort();
+    assert_eq!(held, ["randcase 1: x = 1; endcase", "randcase endcase"]);
+}
+
+/// A weight of a `randcase` is an integral value (IEEE 1800 §18.16): a
+/// real, a string, an unpacked array and a hierarchical name of a real are
+/// errors at the weight with the code `randomize`, and the statement is
+/// held. An integral name through a hierarchy is read.
+#[test]
+fn a_weight_of_a_randcase_is_an_integral_value() {
+    let found = systemverilog(concat!(
+        "module leaf;\n",
+        "  real r = 1.0;\n",
+        "  int n = 2;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  real r = 1.0;\n",
+        "  string s = \"a\";\n",
+        "  int a[2];\n",
+        "  leaf u();\n",
+        "  int x = 0;\n",
+        "  initial begin\n",
+        "    randcase\n",
+        "      r : x = 1;\n",
+        "      s : x = 2;\n",
+        "      \"b\" : x = 3;\n",
+        "      a : x = 4;\n",
+        "      u.r : x = 5;\n",
+        "      u.n : x = 6;\n",
+        "      1 + 2 : x = 7;\n",
+        "    endcase\n",
+        "    $display(\"%0d\", x);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:13:7: a weight of a `randcase` is an integral value, found `real`",
+            "top.sv:14:7: a weight of a `randcase` is an integral value, found `string`",
+            "top.sv:15:7: a weight of a `randcase` is an integral value, found `string`",
+            "top.sv:16:7: a weight of a `randcase` is an integral value, found `int $ [0:1]`",
+            "top.sv:17:7: a weight of a `randcase` is an integral value, found `real`",
+        ],
+        "{}",
+        found.render()
+    );
+    assert!(
+        problems(&found, Severity::Warning).is_empty(),
+        "{}",
+        found.render()
+    );
+    let held = randcases(&found);
+    assert_eq!(
+        held,
+        [
+            "randcase r: x = 1; s: x = 2; \"b\": x = 3; a: x = 4; u.r: x = 5; u.n: x = 6; 1 + 2: \
+          x = 7; endcase"
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// An item of a `randcase` holds a statement as the statement around it
+/// does (IEEE 1800 §12.8): a `break` and a `continue` in an item control the
+/// loop the `randcase` stands in, and each is an error where no loop
+/// encloses it or a fork-join block stands between them. A timing control
+/// in an item is an error in the body of a function, as anywhere in it.
+#[test]
+fn the_statements_of_a_randcase_follow_the_rules_of_the_statements_around() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int x = 0;\n",
+        "  function automatic int f(int a);\n",
+        "    randcase\n",
+        "      1 : #1 x = 1;\n",
+        "    endcase\n",
+        "    return a;\n",
+        "  endfunction\n",
+        "  initial begin\n",
+        "    randcase\n",
+        "      1 : break;\n",
+        "      2 : continue;\n",
+        "    endcase\n",
+        "    for (int i = 0; i < 2; i++) begin\n",
+        "      fork\n",
+        "        randcase\n",
+        "          1 : break;\n",
+        "        endcase\n",
+        "      join\n",
+        "      randcase\n",
+        "        1 : break;\n",
+        "      endcase\n",
+        "    end\n",
+        "    x = f(1);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:11:11: `break` can only be used in a loop (IEEE 1800 §12.8)",
+            "top.sv:12:11: `continue` can only be used in a loop (IEEE 1800 §12.8)",
+            "top.sv:17:15: `break` cannot be used inside a fork-join block to control a loop \
+             outside the block (IEEE 1800 §12.8)",
+            // The body of the function is lowered once a call reaches it.
+            "top.sv:5:11: a function shall not contain a delay control (IEEE 1364-2005 §10.3.1; \
+             IEEE 1800 §13.4)",
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// In the body of a constant function, a `randcase` is a verification
+/// statement the typing layer reports, as an immediate assertion is.
+#[test]
+fn a_constant_function_refuses_a_randcase() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam P = f(1);\n",
+        "  function automatic int f(int a);\n",
+        "    randcase\n",
+        "      1 : a = 2;\n",
+        "    endcase\n",
+        "    return a;\n",
+        "  endfunction\n",
+        "endmodule\n",
+    ));
+    assert!(found.has_errors(), "{}", found.render());
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("a verification statement in a constant function")),
+        "{}",
+        found.render()
+    );
+}
+
+/// A `randcase` is of IEEE 1800. Read as Verilog-2005, `randcase` is an
+/// identifier and the statement is a syntax error of the parser, as both
+/// references refuse it read as 1364-2005.
+#[test]
+fn a_randcase_requires_systemverilog() {
+    let parsed = Language::Verilog2005.parse(concat!(
+        "module top;\n",
+        "  integer x;\n",
+        "  initial begin\n",
+        "    randcase\n",
+        "      3 : x = 1;\n",
+        "    endcase\n",
         "  end\n",
         "endmodule\n",
     ));

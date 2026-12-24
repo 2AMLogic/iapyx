@@ -18,8 +18,8 @@ use crate::body_rules::{Rule, Timing};
 use crate::design::{
     AssertionKind, BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Deferred, Delay, Dim, Edge,
     Element, EventControl, Expr, ExprId, ExprKind, Join, Loc, LoopVariable, ObjKind, Object,
-    ProcdAssignKind, Qualifier, Scope, ScopeId, Section, Sensitivity, Severity, Stmt, StmtId,
-    StmtKind, SubroutineKind, TimingControl, Type,
+    ProcdAssignKind, Qualifier, RandCaseArm, Scope, ScopeId, Section, Sensitivity, Severity, Stmt,
+    StmtId, StmtKind, SubroutineKind, TimingControl, Type,
 };
 use crate::typing::data_type::DataType;
 
@@ -107,6 +107,7 @@ impl Elaborator<'_> {
             WrittenKind::Immediate(statement) => {
                 return self.immediate_assertion(ctx, statement);
             }
+            WrittenKind::Randcase(statement) => return self.randcase(ctx, statement),
             WrittenKind::ProcdAssign(statement) => self.procedural_assign(ctx, statement.syntax()),
             WrittenKind::Blocking(statement) => {
                 return self.assignment(ctx, statement.syntax(), true);
@@ -1131,6 +1132,108 @@ impl Elaborator<'_> {
         })
     }
 
+    /// A `randcase` (IEEE 1800 §18.16) is held on the statement as it is
+    /// written, where it was reported as not elaborated yet: each item with
+    /// its weight and its statement, lowered in the scope the statement
+    /// stands in, as the statements around them are, and a null statement
+    /// as the null statement it is. A weight is a non-negative integral
+    /// value, and one of another type is an error at the weight; a weight
+    /// that is negative or unknown as the design runs is the kernel's. The
+    /// grammar gives one item or more, each `weight : statement` (A.6.7):
+    /// a statement with no item and an item written with `default` are
+    /// errors at the keyword with the code `randomize`, as both references
+    /// refuse each with a syntax error. The parser reads both, and an item
+    /// written with `default` is held by no arm. Which item is taken, each
+    /// weight being read at most once, and what a `randcase` does whose
+    /// weights are all zero is for the kernel to decide as the design runs.
+    fn randcase(&mut self, ctx: Ctx, written: &ast::RandcaseStmt) -> StmtId {
+        let node = written.syntax();
+        let loc = self.loc(node);
+        let mut arms = Vec::new();
+        let mut items = 0;
+        for item in node
+            .children()
+            .filter(|child| matches!(child.kind(), CASE_ITEM | CASE_DEFAULT))
+        {
+            items += 1;
+            if item.kind() == CASE_DEFAULT {
+                self.error(
+                    Code::Randomize,
+                    self.loc(&item),
+                    "a `randcase` takes no `default` item: each item is `weight : statement` \
+                     (IEEE 1800 A.6.7, §18.16)"
+                        .to_owned(),
+                );
+                continue;
+            }
+            // A string literal is a lone token, and is read too: it is a
+            // weight of the wrong type, an error at it.
+            let weight = match ast::all_exprs(item.clone()).next() {
+                Some(ast::Expr::Node(weight)) => {
+                    let weight = weight.syntax().clone();
+                    let expr = self.lower_expr(ctx, &weight);
+                    self.check_weight_operand(ctx, expr, &weight);
+                    expr
+                }
+                Some(ast::Expr::Str(token)) => {
+                    let expr = self.string_const(&token);
+                    self.error(
+                        Code::Randomize,
+                        self.token_loc(&token),
+                        "a weight of a `randcase` is an integral value, found `string`".to_owned(),
+                    );
+                    expr
+                }
+                _ => self.unread_expr(self.loc(&item)),
+            };
+            let body = self
+                .branches(&item)
+                .first()
+                .map(|statement| self.lower_stmt(ctx, statement));
+            arms.push(RandCaseArm { weight, body });
+        }
+        if items == 0 {
+            self.error(
+                Code::Randomize,
+                loc,
+                "a `randcase` names one item or more, each `weight : statement` (IEEE 1800 \
+                 A.6.7, §18.16)"
+                    .to_owned(),
+            );
+        }
+        self.builder.add_stmt(Stmt {
+            kind: StmtKind::RandCase {
+                arms: arms.into_boxed_slice(),
+            },
+            loc,
+        })
+    }
+
+    /// A weight of a `randcase` is an integral value (IEEE 1800 §18.16).
+    /// A weight whose type is that of a hierarchical name is checked when
+    /// its object is known. An operand whose type elaboration could not
+    /// read keeps its diagnostic alone.
+    fn check_weight_operand(&mut self, ctx: Ctx, expr: ExprId, operand: &SyntaxNode) {
+        if self.awaits_type(expr) {
+            self.check_weight_later(ctx, expr, operand);
+            return;
+        }
+        let loc = self.loc(operand);
+        if let Some(ty) = self.operand_type(ctx, operand, Code::Randomize) {
+            self.check_weight_type(loc, &ty);
+        }
+    }
+
+    pub(super) fn check_weight_type(&mut self, loc: Loc, ty: &DataType) {
+        if *ty != DataType::Error && !ty.is_integral() {
+            self.error(
+                Code::Randomize,
+                loc,
+                format!("a weight of a `randcase` is an integral value, found `{ty}`"),
+            );
+        }
+    }
+
     /// `assign`, `deassign`, `force` or `release` in a process (IEEE
     /// 1364-2005 §6.3).
     fn procedural_assign(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
@@ -1532,6 +1635,18 @@ impl Elaborator<'_> {
             return;
         }
         let loc = self.loc(operand);
+        if let Some(ty) = self.operand_type(ctx, operand, Code::EventControl) {
+            self.check_edge_type(edge, loc, &ty);
+        }
+    }
+
+    /// The type of an expression a rule of the statements reads, from the
+    /// typing layer in the scope of the expression. `None` where the
+    /// reading reported what is wrong with the expression, a problem of a
+    /// constant expression under `code`; lowering already reports a name
+    /// nothing declares and a syntax the expression does not read.
+    fn operand_type(&mut self, ctx: Ctx, operand: &SyntaxNode, code: Code) -> Option<DataType> {
+        let loc = self.loc(operand);
         let site = plan::Site {
             reference: Some(loc),
             in_specparam: true,
@@ -1540,23 +1655,23 @@ impl Elaborator<'_> {
         let lowered = self.lowered();
         match plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, operand, site, lowered)
         {
-            Ok(ty) => self.check_edge_type(edge, loc, &ty),
+            Ok(ty) => Some(ty),
             Err(problems) => {
-                // Lowering already reports unresolved names and unsupported syntax.
                 if self.diagnostics.iter().any(|d| {
                     d.severity == Severity::Error && d.loc.is_some_and(|at| loc.contains(at))
                 }) {
-                    return;
+                    return None;
                 }
                 for mut problem in problems {
                     if self.reads_reference_at(problem.loc) {
                         continue;
                     }
                     if problem.code == Code::Parameter {
-                        problem.code = Code::EventControl;
+                        problem.code = code;
                     }
                     self.hierarchy_diagnostic(&problem);
                 }
+                None
             }
         }
     }
@@ -1688,7 +1803,6 @@ fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
         WrittenKind::Cycle(..) => (Section::SvStatements, "a cycle delay"),
         WrittenKind::Expr(_) => (Section::SvStatements, "an expression statement"),
         WrittenKind::Assertion(_) => (Section::Assertions, "a concurrent assertion"),
-        WrittenKind::Randcase(_) => (Section::SvStatements, "a `randcase` statement"),
         WrittenKind::Randsequence(_) => (Section::SvStatements, "a `randsequence` statement"),
         _ => (Section::SvStatements, "a statement of IEEE 1800"),
     }

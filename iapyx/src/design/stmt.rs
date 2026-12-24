@@ -158,6 +158,15 @@ pub struct CaseArm {
     pub body: Option<StmtId>,
 }
 
+/// One item of a `randcase` (IEEE 1800 §18.16): its weight, an integral
+/// value, and the statement taken with it, which the grammar may leave
+/// empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RandCaseArm {
+    pub weight: ExprId,
+    pub body: Option<StmtId>,
+}
+
 /// One loop variable of a `foreach` (IEEE 1800 §12.7.3): the variable, an
 /// `int` of the scope the loop opens, and the dimension of the array it
 /// iterates, from the left bound of the dimension to its right bound.
@@ -333,6 +342,18 @@ pub enum StmtKind {
         pass: Option<StmtId>,
         fail: Option<StmtId>,
     },
+    /// `randcase weight : statement ... endcase` (IEEE 1800 §18.16): one
+    /// of the items is taken, with the probability its weight gives it
+    /// among the sum of the weights. Each weight and each statement is
+    /// lowered in the scope the statement stands in, as the statements
+    /// around them are; `body` is `None` where an item holds no statement.
+    /// Which item is taken, each weight being read at most once, what a
+    /// weight that is zero, negative or unknown does, and what happens
+    /// when no item can be taken, is for the kernel to decide as the
+    /// design runs.
+    RandCase {
+        arms: Box<[RandCaseArm]>,
+    },
     /// A statement elaboration could not read. It is reported where it
     /// stands, and a design that holds one is not run.
     Unsupported,
@@ -395,6 +416,7 @@ impl Stmt {
             StmtKind::ImmediateAssertion { pass, fail, .. } => {
                 pass.iter().chain(fail).copied().collect()
             }
+            StmtKind::RandCase { arms } => arms.iter().filter_map(|arm| arm.body).collect(),
         }
     }
 
@@ -461,6 +483,7 @@ impl Stmt {
             StmtKind::Call { call } => vec![*call],
             StmtKind::Return(value) => value.iter().copied().collect(),
             StmtKind::ImmediateAssertion { cond, .. } => vec![*cond],
+            StmtKind::RandCase { arms } => arms.iter().map(|arm| arm.weight).collect(),
         }
     }
 }

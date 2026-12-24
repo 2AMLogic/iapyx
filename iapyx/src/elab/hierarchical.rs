@@ -184,6 +184,8 @@ enum Check {
     },
     /// An edge is detected on an integral expression.
     Edge { edge: Edge, expr: ExprId, loc: Loc },
+    /// A weight of a `randcase` is an integral expression.
+    Weight { expr: ExprId, loc: Loc },
     /// An event trigger names a named event.
     Trigger {
         nonblocking: bool,
@@ -383,6 +385,11 @@ impl Elaborator<'_> {
     ) {
         let loc = self.loc(operand);
         self.check_later(ctx, Check::Edge { edge, expr, loc });
+    }
+
+    pub(super) fn check_weight_later(&mut self, ctx: Ctx, expr: ExprId, operand: &SyntaxNode) {
+        let loc = self.loc(operand);
+        self.check_later(ctx, Check::Weight { expr, loc });
     }
 
     pub(super) fn check_trigger_later(
@@ -1534,6 +1541,11 @@ impl Elaborator<'_> {
             Check::Edge { edge, expr, loc } => {
                 if let Some(ty) = self.stored_type(expr) {
                     self.check_edge_type(edge, loc, &ty);
+                }
+            }
+            Check::Weight { expr, loc } => {
+                if let Some(ty) = self.stored_type(expr) {
+                    self.check_weight_type(loc, &ty);
                 }
             }
             Check::Trigger {

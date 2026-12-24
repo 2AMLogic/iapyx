@@ -50,7 +50,7 @@ pub use specify::{
 };
 pub use stmt::{
     AssertionKind, CaseArm, CaseKind, Deferred, Delay, Edge, EventControl, Join, LoopVariable,
-    ProcdAssignKind, Qualifier, Sensitivity, Stmt, StmtKind, TimingControl,
+    ProcdAssignKind, Qualifier, RandCaseArm, Sensitivity, Stmt, StmtKind, TimingControl,
 };
 pub use types::{
     Charge, Dim, Direction, Drive, Element, NetType, Scale, Strength, TimeScale, TimeUnit, Type,
@@ -1994,6 +1994,19 @@ impl Design {
                     }
                     (None, None) => out.push(';'),
                 }
+            }
+            StmtKind::RandCase { arms } => {
+                out.push_str("randcase");
+                for arm in arms.iter() {
+                    out.push(' ');
+                    out.push_str(&self.expr_text(arm.weight));
+                    out.push_str(": ");
+                    match arm.body {
+                        Some(body) => self.write_stmt(out, body),
+                        None => out.push(';'),
+                    }
+                }
+                out.push_str(" endcase");
             }
         }
     }
