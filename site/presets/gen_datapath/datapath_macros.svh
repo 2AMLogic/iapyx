@@ -1,4 +1,4 @@
-// datapath_macros.svh — included virtual header (-D overrides LANES / PIPE_OUTPUT)
+// datapath_macros.svh: included virtual header (-D overrides LANES / PIPE_OUTPUT)
 `ifndef DATAPATH_MACROS_SVH
 `define DATAPATH_MACROS_SVH
 

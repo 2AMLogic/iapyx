@@ -3,196 +3,138 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>iapyx: SystemVerilog Preprocessor, Syntax &amp; Hierarchy Elaborator Workbench | 2AM Logic</title>
-  <meta name="description" content="Interactive Rust to WebAssembly SystemVerilog and Verilog-2005 front-end workbench for iapyx: IEEE 1364/1800 preprocessing, lossless syntax trees, 4-state iapyx-value constant evaluation, and hierarchy/generate elaboration running in your browser." />
-  <meta property="og:title" content="iapyx: SystemVerilog Front-End &amp; Elaborator Workbench | 2AM Logic" />
-  <meta property="og:description" content="Run iapyx's IEEE 1364/1800 preprocessor, lossless CST parser, constant-function evaluator, and hierarchy/generate elaborator live in pure-std Rust WebAssembly." />
+  <title>iapyx · SystemVerilog Preprocessor &amp; Elaborator | 2AM Logic</title>
+  <meta name="description" content="Interactive Rust WebAssembly SystemVerilog and Verilog-2005 front-end bench for iapyx: IEEE 1364/1800 preprocessing, lossless syntax trees, 4-state constant evaluation, and hierarchy elaboration." />
+  <meta property="og:title" content="iapyx · SystemVerilog Elaborator | 2AM Logic" />
+  <meta property="og:description" content="Run iapyx IEEE 1364/1800 preprocessing, lossless CST parsing, constant-function evaluation, and hierarchy elaboration live in Rust WebAssembly." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://iapyx.2amlogic.com/" />
   <meta name="theme-color" content="#0b0e13" />
+  <link rel="icon" type="image/webp" href="./assets/brand/2am.webp" />
   <link rel="stylesheet" href="./assets/styles.css" />
 </head>
 <body>
   <div class="shell">
     <header class="topbar">
       <div class="brand-cluster">
-        <a class="brand-wordmark" href="https://2amlogic.com" rel="noopener">2AM LOGIC</a>
-        <span class="brand-sep">/</span>
-        <span class="artifact-title">iapyx</span>
-        <span class="tag-pill accent-orange">MIT</span>
-        <span class="tag-pill">zero external crates</span>
-        <span class="tag-pill">wasm32-wasip1</span>
-        <span class="tag-pill accent-orange" title="Front-end workbench: preprocessor, parser, typing, and elaborator run live; simulation kernel is in active development">front end live &middot; nothing simulates yet</span>
+        <a class="owl-sign" href="https://2amlogic.com" aria-label="2AM Logic">
+          <span class="owl-stack" aria-hidden="true">
+            <img src="./assets/brand/owl-hero.webp" alt="" class="owl-layer" />
+            <img src="./assets/brand/owl-hero-blink.webp" alt="" class="owl-layer owl-off" />
+          </span>
+        </a>
+        <a class="brand-wordmark" href="https://2amlogic.com">2AM LOGIC</a>
+        <span class="brand-sep">//</span>
+        <span class="instrument-id">iapyx</span>
+        <span class="instrument-tag">SV ELABORATOR</span>
       </div>
       <div class="topbar-right">
         <div id="engine-status" class="engine-status" data-state="loading" aria-live="polite">
           <span class="status-dot"></span>
-          <span id="status-text" class="status-text">LOADING WASM</span>
+          <span id="status-text" class="status-text">WASM · LOADING</span>
           <span id="status-meta" class="mono status-meta"></span>
         </div>
-        <a class="nav-link" href="https://github.com/2AMLogic/iapyx" rel="noopener">github.com/2AMLogic/iapyx</a>
+        <a class="gh-link" href="https://github.com/2AMLogic/iapyx" target="_blank" rel="noreferrer">GitHub &#8599;</a>
       </div>
     </header>
 
-    <section class="hero">
-      <h1 class="hero-headline">
-        From-scratch <span class="hl-mono">iapyx</span> SystemVerilog &amp; Verilog-2005 front end, running in-browser via pure-<span class="hl-mono">std</span> Rust WebAssembly.
-      </h1>
-      <p class="hero-copy">
-        <code class="mono">iapyx</code>&rsquo;s <strong>IEEE 1364 / IEEE 1800 preprocessor</strong> (<code class="mono">iapyx-preproc</code>), <strong>lossless syntax tree parser</strong> (<code class="mono">iapyx-syntax</code>), <strong>lexical &amp; package name resolver</strong> (<code class="mono">iapyx::names</code>), <strong>expression type checker &amp; constant-function evaluator</strong> (<code class="mono">iapyx::typing</code> + 4-state <code class="mono">iapyx-value</code> bit-planes), and <strong>hierarchy / <code class="mono">generate</code> / <code class="mono">defparam</code> elaborator</strong> (<code class="mono">iapyx::elab</code>) execute live below in WebAssembly. <strong>Scope notice:</strong> the compiled 4-state simulation kernel is in active development &mdash; <em>nothing simulates yet</em>; constructs not yet lowered into design tables report exit status <code class="mono">3 UNSUPPORTED</code> at their exact <code class="mono">file:line:col</code>.
-      </p>
-      <div class="capability-strip">
-        <span class="tag-pill accent-cyan">IEEE 1364-2005 &amp; IEEE 1800 Preprocessor</span>
-        <span class="tag-pill accent-cyan">Lossless Concrete Syntax Tree</span>
-        <span class="tag-pill accent-cyan">4-State iapyx-value Dual Bit-Planes</span>
-        <span class="tag-pill accent-cyan">Constant Functions &amp; Expression Typing</span>
-        <span class="tag-pill accent-cyan">Generate, Instance Arrays &amp; Defparam Elaboration</span>
+    <section class="toolbar" aria-label="Design presets and front-end options">
+      <div id="preset-grid" class="preset-pills" role="group" aria-label="Select SystemVerilog or Verilog-2005 preset">
+        <button type="button" class="preset-pill active" data-preset="gen_datapath" title="for/if generate + clog2 const fn + `include &amp; 4-state params">
+          01 Gen Datapath
+        </button>
+        <button type="button" class="preset-pill" data-preset="sv_pkg_pipeline" title="SV package, struct packed, enum &amp; 3-stage pipeline">
+          02 Pkg + Struct
+        </button>
+        <button type="button" class="preset-pill" data-preset="v2005_defparam" title="IEEE 1364 --verilog mode, defparam, hierarchical refs &amp; gate">
+          03 V2005 Defparam
+        </button>
+        <button type="button" class="preset-pill" data-preset="diag_mismatch" title="Pinpointed line:col width, port, type &amp; macro-expansion diagnostics">
+          04 Diagnostics
+        </button>
+      </div>
+
+      <div class="toolbar-controls">
+        <div id="lang-toggle" class="seg-group" role="group" aria-label="Language mode">
+          <button type="button" class="seg-btn active" data-lang="systemverilog" title="IEEE 1800 SystemVerilog">SV</button>
+          <button type="button" class="seg-btn" data-lang="verilog2005" title="IEEE 1364-2005 (--verilog)">V2005</button>
+        </div>
+
+        <div id="stage-toggle" class="seg-group" role="group" aria-label="Stop after stage">
+          <button type="button" class="seg-btn active" data-stage="elaboration" title="Run through hierarchy elaboration">Elab</button>
+          <button type="button" class="seg-btn" data-stage="parsing" title="Stop after lossless CST parsing">Parse</button>
+        </div>
+
+        <label class="inline-field" title="--top module name (blank = auto roots)">
+          <span class="field-tag mono">--top</span>
+          <input
+            id="top-input"
+            class="text-input input-top mono"
+            type="text"
+            placeholder="auto"
+            spellcheck="false"
+            autocomplete="off"
+          />
+        </label>
+
+        <label class="inline-field" title="Space-separated macro defines (NAME=VAL)">
+          <span class="field-tag mono">-D</span>
+          <input
+            id="defines-input"
+            class="text-input input-defines mono"
+            type="text"
+            value="LANES=4 PIPE_OUTPUT=1"
+            placeholder="LANES=8 PIPE_OUTPUT=0"
+            spellcheck="false"
+            autocomplete="off"
+          />
+        </label>
+
+        <button id="reset-preset-btn" type="button" class="btn" title="Restore active preset defaults">Reset</button>
+        <button id="elaborate-btn" type="button" class="btn btn-primary">Elaborate</button>
+        <button id="copy-json-btn" type="button" class="btn">Copy JSON</button>
       </div>
     </section>
 
-    <section class="control-deck" aria-label="Design presets and front-end options">
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-title">Front-End Showcase Presets</span>
-          <span id="active-preset-badge" class="mono panel-badge-orange">preset: gen_datapath</span>
-        </div>
-        <div class="panel-body">
-          <div id="preset-grid" class="preset-grid" role="group" aria-label="Select SystemVerilog or Verilog-2005 preset">
-            <button type="button" class="preset-btn active" data-preset="gen_datapath">
-              <div class="preset-top-row">
-                <span class="preset-name">1. generate datapath</span>
-                <span class="preset-exit exit-0">0 ACCEPTED</span>
-              </div>
-              <span class="preset-desc"><code class="mono">for</code>/<code class="mono">if</code> generate + <code class="mono">clog2</code> const fn + <code class="mono">`include</code> &amp; 4-state params</span>
-            </button>
-            <button type="button" class="preset-btn" data-preset="sv_pkg_pipeline">
-              <div class="preset-top-row">
-                <span class="preset-name">2. package + struct + enum</span>
-                <span class="preset-exit exit-3">3 UNSUPPORTED</span>
-              </div>
-              <span class="preset-desc">SV <code class="mono">package</code>, <code class="mono">struct packed</code>, <code class="mono">enum</code> &amp; 3-stage pipeline hierarchy</span>
-            </button>
-            <button type="button" class="preset-btn" data-preset="v2005_defparam">
-              <div class="preset-top-row">
-                <span class="preset-name">3. Verilog-2005 defparam</span>
-                <span class="preset-exit exit-0">0 ACCEPTED</span>
-              </div>
-              <span class="preset-desc">IEEE 1364 <code class="mono">--verilog</code> mode, <code class="mono">defparam</code>, hierarchical refs &amp; gate</span>
-            </button>
-            <button type="button" class="preset-btn" data-preset="diag_mismatch">
-              <div class="preset-top-row">
-                <span class="preset-name">4. diagnostic showcase</span>
-                <span class="preset-exit exit-1">1 REJECTED</span>
-              </div>
-              <span class="preset-desc">Pinpointed <code class="mono">line:col</code> width, port, type &amp; macro-expansion errors</span>
-            </button>
-          </div>
-        </div>
+    <div class="readout-strip mono" aria-label="Front-end elaboration telemetry">
+      <div class="readout-metrics">
+        <span id="kpi-exit-card" class="readout-item" data-alert="loading">
+          <span class="readout-key">EXIT STATUS</span>
+          <strong id="kpi-status" class="readout-val">--</strong>
+        </span>
+        <span class="readout-sep">&middot;</span>
+        <span class="readout-item">
+          <span class="readout-key">INSTANCES</span>
+          <strong id="kpi-instances" class="readout-val">--</strong>
+        </span>
+        <span class="readout-sep">&middot;</span>
+        <span class="readout-item">
+          <span class="readout-key">PARAMS</span>
+          <strong id="kpi-params" class="readout-val val-orange">--</strong>
+        </span>
+        <span class="readout-sep">&middot;</span>
+        <span class="readout-item">
+          <span class="readout-key">PORTS/NETS</span>
+          <strong id="kpi-ports-sigs" class="readout-val">--</strong>
+        </span>
+        <span class="readout-sep">&middot;</span>
+        <span class="readout-item">
+          <span class="readout-key">CST NODES</span>
+          <strong id="kpi-cst" class="readout-val">--</strong>
+        </span>
       </div>
-
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-title">Front-End CLI Options (<code class="mono">iapyx</code>)</span>
-          <span id="cli-equiv-readout" class="mono panel-badge-cyan">iapyx -DLANES=4 -DPIPE_OUTPUT=1 datapath.sv</span>
-        </div>
-        <div class="panel-body options-grid">
-          <div class="opt-row">
-            <div class="opt-group">
-              <span class="opt-label">Language Standard</span>
-              <div id="lang-toggle" class="seg-group" role="group" aria-label="Language mode">
-                <button type="button" class="seg-btn active" data-lang="systemverilog">IEEE 1800 SystemVerilog</button>
-                <button type="button" class="seg-btn" data-lang="verilog2005">Verilog-2005 (--verilog)</button>
-              </div>
-            </div>
-            <div class="opt-group">
-              <span class="opt-label">Stop After</span>
-              <div id="stage-toggle" class="seg-group" role="group" aria-label="Stop after stage">
-                <button type="button" class="seg-btn active" data-stage="elaboration">Elaboration</button>
-                <button type="button" class="seg-btn" data-stage="parsing">Parsing Only</button>
-              </div>
-            </div>
-          </div>
-
-          <div class="opt-row opt-inputs-row">
-            <label class="opt-group opt-grow">
-              <span class="opt-label"><code class="mono">--top</code> Module (blank = auto roots)</span>
-              <div class="top-input-cluster">
-                <input
-                  id="top-input"
-                  class="text-input mono"
-                  type="text"
-                  placeholder="(auto: uninstantiated top modules)"
-                  spellcheck="false"
-                  autocomplete="off"
-                />
-                <div id="top-candidates" class="top-candidates" aria-label="Discovered modules"></div>
-              </div>
-            </label>
-
-            <label class="opt-group opt-grow">
-              <span class="opt-label"><code class="mono">-D</code> Macro Defines (space-separated <code class="mono">NAME=VAL</code>)</span>
-              <div class="defines-row">
-                <input
-                  id="defines-input"
-                  class="text-input mono"
-                  type="text"
-                  value="LANES=4 PIPE_OUTPUT=1"
-                  placeholder="e.g. LANES=8 PIPE_OUTPUT=0"
-                  spellcheck="false"
-                  autocomplete="off"
-                />
-                <button id="reset-preset-btn" type="button" class="btn" title="Restore active preset defaults">Reset</button>
-                <button id="elaborate-btn" type="button" class="btn btn-primary">Elaborate</button>
-              </div>
-            </label>
-          </div>
-        </div>
-      </div>
-    </section>
+      <span id="cli-equiv-readout" class="readout-cli">iapyx -DLANES=4 -DPIPE_OUTPUT=1 datapath.sv</span>
+    </div>
 
     <div id="error-banner" class="error-banner" role="alert" hidden></div>
 
-    <section class="kpi-grid" aria-label="Front-end elaboration telemetry">
-      <div id="kpi-exit-card" class="kpi-card" data-alert="loading">
-        <span class="kpi-label">Exit Status</span>
-        <span id="kpi-status" class="kpi-value">--</span>
-        <span id="kpi-status-sub" class="kpi-sub">awaiting WASM</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Instance Hierarchy</span>
-        <span id="kpi-instances" class="kpi-value">--</span>
-        <span id="kpi-instances-sub" class="kpi-sub">-- roots / -- gen scopes</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Parameters (Vec4)</span>
-        <span id="kpi-params" class="kpi-value val-orange">--</span>
-        <span id="kpi-params-sub" class="kpi-sub">4-state &amp; const-fn values</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Lowered Ports &amp; Nets</span>
-        <span id="kpi-ports-sigs" class="kpi-value">--</span>
-        <span id="kpi-ports-sigs-sub" class="kpi-sub">-- ports / -- signals</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Processes &amp; Gates</span>
-        <span id="kpi-processes" class="kpi-value">--</span>
-        <span id="kpi-processes-sub" class="kpi-sub">always / assign / gates</span>
-      </div>
-      <div class="kpi-card">
-        <span class="kpi-label">Lossless CST &amp; Names</span>
-        <span id="kpi-cst" class="kpi-value">--</span>
-        <span id="kpi-cst-sub" class="kpi-sub">-- tokens / -- refs</span>
-      </div>
-    </section>
-
-    <section class="workbench-split" aria-label="Multi-file SystemVerilog editor and elaboration inspector">
-      <!-- Left Pane: Multi-File Editor with Line Gutter & Pinpointed Line Highlight -->
+    <main class="workbench-split" aria-label="Multi-file SystemVerilog editor and elaboration inspector">
       <div class="panel editor-pane">
         <div class="tab-bar">
           <div id="file-tabs" class="tabs-left" role="tablist" aria-label="Virtual compilation-unit source files"></div>
           <div class="editor-actions">
             <button id="show-add-file-btn" type="button" class="btn btn-sm" title="Add virtual source or include header file">+ File</button>
-            <button id="delete-file-btn" type="button" class="btn btn-sm" title="Remove active file" hidden>Remove File</button>
+            <button id="delete-file-btn" type="button" class="btn btn-sm" title="Remove active file" hidden>Remove</button>
           </div>
         </div>
 
@@ -211,7 +153,7 @@
 
         <div id="editor-jump-banner" class="editor-jump-banner" hidden>
           <span id="editor-jump-text" class="mono"></span>
-          <button id="clear-jump-btn" type="button" class="btn btn-sm">Clear Highlight</button>
+          <button id="clear-jump-btn" type="button" class="btn btn-sm">Clear</button>
         </div>
 
         <div class="editor-surface">
@@ -232,39 +174,34 @@
 
         <div class="editor-footer">
           <span id="editor-cursor-info" class="mono">Ln 1, Col 1</span>
-          <span id="editor-hint" class="mono">Cmd/Ctrl+Enter to re-elaborate in WASM</span>
+          <span id="editor-hint" class="mono">Cmd/Ctrl+Enter to re-elaborate</span>
         </div>
       </div>
 
-      <!-- Right Pane: Tabbed Output Views -->
       <div class="panel output-pane">
         <div class="tab-bar">
           <div id="output-tabs" class="tabs-left" role="tablist" aria-label="Elaborator output views">
             <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-view="hierarchy">
-              1. Hierarchy &amp; Design Tables
+              Hierarchy &amp; Symbols
             </button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-view="diagnostics">
-              2. Diagnostics <span id="diag-tab-count" class="tab-count">0</span>
+              Diagnostics <span id="diag-tab-count" class="tab-count">0</span>
             </button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-view="preproc">
-              3. Preprocessed &amp; CST
+              Preprocessed &amp; CST
             </button>
-          </div>
-          <div class="editor-actions">
-            <button id="copy-json-btn" type="button" class="btn btn-sm">Copy WASM JSON</button>
           </div>
         </div>
 
-        <!-- VIEW 1: Elaborated Instance Hierarchy & Design Tables -->
         <div id="view-hierarchy" class="output-view">
           <div class="subpanel-header">
             <div class="subpanel-title-cluster">
-              <span class="panel-title">Elaborated Instance Hierarchy Tree</span>
+              <span class="panel-title">Instance Hierarchy</span>
               <span id="tree-scope-summary" class="mono muted-note"></span>
             </div>
             <div class="tree-actions">
-              <button id="select-all-inst-btn" type="button" class="btn btn-sm active-filter">All Instances</button>
-              <button id="expand-all-btn" type="button" class="btn btn-sm">Expand All</button>
+              <button id="select-all-inst-btn" type="button" class="btn btn-sm active-filter">All</button>
+              <button id="expand-all-btn" type="button" class="btn btn-sm">Expand</button>
               <button id="collapse-all-btn" type="button" class="btn btn-sm">Collapse</button>
             </div>
           </div>
@@ -272,7 +209,7 @@
 
           <div class="design-subtabs" role="tablist" aria-label="Design table selector">
             <button type="button" class="subtab-btn active" data-subtable="params">
-              Parameters (<span id="count-params">0</span>)
+              Params (<span id="count-params">0</span>)
             </button>
             <button type="button" class="subtab-btn" data-subtable="ports">
               Ports (<span id="count-ports">0</span>)
@@ -289,22 +226,18 @@
           </div>
 
           <div class="filter-strip">
-            <span id="active-instance-filter" class="mono">Scope filter: <strong>Whole Design</strong></span>
-            <span id="subtable-caption" class="mono muted-note">4-state iapyx-value Vec4 bit/hex evaluation</span>
+            <span id="active-instance-filter" class="mono">Scope: <strong>Whole Design</strong></span>
+            <span id="subtable-caption" class="mono muted-note">4-state Vec4 constant evaluation</span>
           </div>
 
           <div id="subtable-params" class="table-scroll design-table-wrap">
             <table class="eda-table">
               <thead>
                 <tr>
-                  <th>Parameter Path</th>
-                  <th>Kind</th>
-                  <th>Origin</th>
-                  <th>Declared Type</th>
-                  <th class="num">Bits</th>
-                  <th class="num">Decimal</th>
-                  <th>4-State Hex</th>
-                  <th>4-State Vec4 Bits</th>
+                  <th>Name</th>
+                  <th>Kind / Origin</th>
+                  <th>Type / Width</th>
+                  <th>Value (Vec4)</th>
                   <th>Source</th>
                 </tr>
               </thead>
@@ -316,14 +249,10 @@
             <table class="eda-table">
               <thead>
                 <tr>
-                  <th>Instance</th>
-                  <th>Port</th>
+                  <th>Name</th>
                   <th>Dir</th>
-                  <th>Kind</th>
-                  <th>Sign</th>
-                  <th>Packed / Unpacked</th>
-                  <th class="num">Width</th>
-                  <th>Connected Actual</th>
+                  <th>Type / Width</th>
+                  <th>Actual</th>
                   <th>Source</th>
                 </tr>
               </thead>
@@ -335,14 +264,10 @@
             <table class="eda-table">
               <thead>
                 <tr>
-                  <th>Hierarchical Object Path</th>
+                  <th>Name</th>
                   <th>Kind</th>
-                  <th>Data Type</th>
-                  <th>State</th>
-                  <th>Sign</th>
-                  <th>Packed</th>
-                  <th>Unpacked</th>
-                  <th class="num">Width</th>
+                  <th>Type / Dims</th>
+                  <th>State / Width</th>
                   <th>Source</th>
                 </tr>
               </thead>
@@ -356,7 +281,7 @@
                 <tr>
                   <th>Construct</th>
                   <th>Scope</th>
-                  <th>Lowered Statement / Expression Tree</th>
+                  <th>Lowered Statement / Expression</th>
                   <th>Source</th>
                 </tr>
               </thead>
@@ -371,8 +296,8 @@
                 <tr>
                   <th>Symbol / Type</th>
                   <th>Kind</th>
-                  <th>Enclosing Scope</th>
-                  <th>Resolved Members / Enum Literals</th>
+                  <th>Scope</th>
+                  <th>Members / Literals</th>
                   <th>Source</th>
                 </tr>
               </thead>
@@ -381,92 +306,51 @@
           </div>
         </div>
 
-        <!-- VIEW 2: Diagnostics & Exit Status -->
         <div id="view-diagnostics" class="output-view" hidden>
           <div id="diag-exit-banner" class="diag-exit-banner"></div>
           <div id="diagnostics-list" class="diagnostics-list"></div>
         </div>
 
-        <!-- VIEW 3: Preprocessed Source & Lossless CST Summary -->
         <div id="view-preproc" class="output-view" hidden>
           <div class="subpanel-header">
             <div class="subpanel-title-cluster">
-              <span class="panel-title">Macro-Expanded Compilation Unit (<code class="mono">iapyx-preproc</code>)</span>
+              <span class="panel-title">Macro-Expanded Unit (<code class="mono">iapyx-preproc</code>)</span>
               <span id="preproc-stats" class="mono muted-note"></span>
             </div>
-            <button id="copy-preproc-btn" type="button" class="btn btn-sm">Copy Expanded Source</button>
+            <button id="copy-preproc-btn" type="button" class="btn btn-sm">Copy Expanded SV</button>
           </div>
           <div id="active-macros-bar" class="macros-bar mono"></div>
           <pre id="preproc-code" class="preproc-code mono"></pre>
 
           <div class="subpanel-header" style="border-top: 1px solid var(--night-700);">
             <div class="subpanel-title-cluster">
-              <span class="panel-title">Lossless Concrete Syntax Tree (<code class="mono">iapyx-syntax</code>)</span>
+              <span class="panel-title">Lossless CST Outline (<code class="mono">iapyx-syntax</code>)</span>
               <span id="cst-roundtrip-badge" class="tag-pill accent-cyan">LOSSLESS VERIFIED</span>
             </div>
             <span id="cst-stats" class="mono muted-note"></span>
           </div>
 
-          <div class="cst-grid">
-            <div class="cst-box">
-              <div class="cst-box-title mono">Compilation-Unit CST Outline</div>
-              <div class="table-scroll">
-                <table class="eda-table">
-                  <thead>
-                    <tr>
-                      <th>SyntaxKind</th>
-                      <th>Name</th>
-                      <th class="num">Children</th>
-                      <th class="num">Bytes</th>
-                      <th>Source</th>
-                    </tr>
-                  </thead>
-                  <tbody id="cst-outline-tbody"></tbody>
-                </table>
-              </div>
-            </div>
-
-            <div class="cst-box">
-              <div class="cst-box-title mono">Top CST Nonterminal Node &amp; Token Frequencies</div>
-              <div id="cst-histograms" class="cst-histograms"></div>
-            </div>
+          <div class="table-scroll cst-outline-wrap">
+            <table class="eda-table">
+              <thead>
+                <tr>
+                  <th>SyntaxKind</th>
+                  <th>Name</th>
+                  <th class="num">Children</th>
+                  <th class="num">Bytes</th>
+                  <th>Source</th>
+                </tr>
+              </thead>
+              <tbody id="cst-outline-tbody"></tbody>
+            </table>
           </div>
         </div>
       </div>
-    </section>
-
-    <section class="scope-grid" aria-label="Current iapyx front-end capabilities and planned simulation kernel">
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-title">Running Live in Browser WASM Today</span>
-        </div>
-        <div class="panel-body">
-          <ul class="scope-list">
-            <li><strong>iapyx-preproc</strong>: Multi-file compilation units, <code class="mono">`define</code> object and function-like text macros with token pasting (<code class="mono">``</code>) and stringification (<code class="mono">`"</code>), virtual <code class="mono">`include</code> headers, <code class="mono">-D</code> command-line defines, <code class="mono">`ifdef</code>/<code class="mono">`elsif</code>/<code class="mono">`ifndef</code> conditionals, and exact byte-level <code class="mono">SourceMap</code> expansion backtraces.</li>
-            <li><strong>iapyx-syntax</strong>: Hand-written lexer and recursive-descent parser for both <strong>IEEE 1364-2005 Verilog</strong> (<code class="mono">--verilog</code>) and <strong>IEEE 1800 SystemVerilog</strong>, retaining 100% of tokens and trivia in a lossless green/red tree with multi-error recovery.</li>
-            <li><strong>iapyx::names &amp; iapyx::typing</strong>: Lexical scopes, <code class="mono">$unit</code>, <code class="mono">package</code> wildcard/explicit imports, struct/enum member scopes, IEEE 1364/1800 context-determined expression typing, <code class="mono">$bits</code>/<code class="mono">$clog2</code>/array queries, and recursive constant-function execution backed by <code class="mono">iapyx-value::Vec4</code> dual bit-planes.</li>
-            <li><strong>iapyx::elab</strong>: Top-module discovery, parameter overrides, legacy <code class="mono">defparam</code> fixed-point hierarchy resolution, <code class="mono">for</code>/<code class="mono">if</code>/<code class="mono">case</code> <code class="mono">generate</code> blocks, instance arrays with port bit-slicing, hierarchical signal/task bindings, and lowering of ports, objects, specify paths/checks, gates, and procedural blocks into syntax-free <code class="mono">iapyx::design</code> tables.</li>
-          </ul>
-        </div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-header">
-          <span class="panel-title">Honest Boundaries &amp; Planned Kernel (<code class="mono">ROADMAP.md</code>)</span>
-        </div>
-        <div class="panel-body">
-          <ul class="scope-list limits">
-            <li><strong>Simulation kernel (&ldquo;nothing simulates yet&rdquo;)</strong>: The stratified IEEE 1800 event queue, compiled 4-state execution kernel, system task runtime, VCD/FST waveform writer, and batched multi-stimulus lane runner are in active design &mdash; <code class="mono">--stop-after simulation</code> returns exit <code class="mono">3 UNSUPPORTED</code>.</li>
-            <li><strong>Aggregate &amp; package lowering in <code class="mono">iapyx::elab</code></strong>: <code class="mono">package</code> declarations, <code class="mono">typedef struct packed</code>, <code class="mono">enum</code>, <code class="mono">class</code>, and SVA parse cleanly in <code class="mono">iapyx-syntax</code> and resolve in <code class="mono">iapyx::names</code>, while <code class="mono">iapyx::elab</code> reports <code class="mono">3 UNSUPPORTED</code> with their IEEE 1800 clause section tags (<code class="mono">[packages]</code>, <code class="mono">[aggregate_types]</code>) and elaborates surrounding modules around them.</li>
-            <li><strong>Oracle-verified conformance</strong>: Every front-end rule is differentially tested against pinned Icarus Verilog 13.0 and Verilator 5.054; where the two references disagree, the IEEE standard clause decides and the disagreement is recorded under <code class="mono">docs/</code>.</li>
-          </ul>
-        </div>
-      </div>
-    </section>
+    </main>
 
     <footer class="site-footer">
-      <span><a href="https://2amlogic.com" rel="noopener">Two AM Logic, Inc.</a> / <code class="mono">iapyx</code> MIT-licensed Rust Verilog &amp; SystemVerilog front end and planned simulator</span>
-      <span><code id="wasm-size-readout" class="mono">iapyx_wasm.wasm</code> &middot; <a href="https://github.com/2AMLogic/iapyx" rel="noopener">Source &amp; Coverage Tables on GitHub</a></span>
+      <span><span class="mono">iapyx</span> &middot; MIT &middot; 2AM Logic &middot; <span id="wasm-size-readout" class="mono">iapyx_wasm.wasm</span></span>
+      <span><a href="https://github.com/2AMLogic/iapyx" target="_blank" rel="noreferrer">GitHub</a> &middot; <a href="https://2amlogic.com">2amlogic.com</a></span>
     </footer>
   </div>
 

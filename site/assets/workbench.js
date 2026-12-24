@@ -62,9 +62,9 @@ const state = {
   activeFileIndex: 0,
   outputView: "hierarchy",
   subtable: "params",
-  selectedInstanceId: null, // null => All Instances
+  selectedInstanceId: null,
   collapsedInstances: new Set(),
-  highlightedLoc: null, // { file, line, column, message, severity }
+  highlightedLoc: null,
   lastResponse: null,
   lastWallMs: 0,
   wasmBytes: 0,
@@ -82,31 +82,23 @@ function cacheDom() {
   dom.statusText = document.getElementById("status-text");
   dom.statusMeta = document.getElementById("status-meta");
   dom.wasmSizeReadout = document.getElementById("wasm-size-readout");
-  dom.activePresetBadge = document.getElementById("active-preset-badge");
   dom.cliEquivReadout = document.getElementById("cli-equiv-readout");
   dom.presetGrid = document.getElementById("preset-grid");
   dom.langToggle = document.getElementById("lang-toggle");
   dom.stageToggle = document.getElementById("stage-toggle");
   dom.topInput = document.getElementById("top-input");
-  dom.topCandidates = document.getElementById("top-candidates");
   dom.definesInput = document.getElementById("defines-input");
   dom.resetPresetBtn = document.getElementById("reset-preset-btn");
   dom.elaborateBtn = document.getElementById("elaborate-btn");
+  dom.copyJsonBtn = document.getElementById("copy-json-btn");
   dom.errorBanner = document.getElementById("error-banner");
 
   dom.kpiExitCard = document.getElementById("kpi-exit-card");
   dom.kpiStatus = document.getElementById("kpi-status");
-  dom.kpiStatusSub = document.getElementById("kpi-status-sub");
   dom.kpiInstances = document.getElementById("kpi-instances");
-  dom.kpiInstancesSub = document.getElementById("kpi-instances-sub");
   dom.kpiParams = document.getElementById("kpi-params");
-  dom.kpiParamsSub = document.getElementById("kpi-params-sub");
   dom.kpiPortsSigs = document.getElementById("kpi-ports-sigs");
-  dom.kpiPortsSigsSub = document.getElementById("kpi-ports-sigs-sub");
-  dom.kpiProcesses = document.getElementById("kpi-processes");
-  dom.kpiProcessesSub = document.getElementById("kpi-processes-sub");
   dom.kpiCst = document.getElementById("kpi-cst");
-  dom.kpiCstSub = document.getElementById("kpi-cst-sub");
 
   dom.fileTabs = document.getElementById("file-tabs");
   dom.showAddFileBtn = document.getElementById("show-add-file-btn");
@@ -126,7 +118,6 @@ function cacheDom() {
 
   dom.outputTabs = document.getElementById("output-tabs");
   dom.diagTabCount = document.getElementById("diag-tab-count");
-  dom.copyJsonBtn = document.getElementById("copy-json-btn");
 
   dom.viewHierarchy = document.getElementById("view-hierarchy");
   dom.viewDiagnostics = document.getElementById("view-diagnostics");
@@ -169,7 +160,6 @@ function cacheDom() {
   dom.cstRoundtripBadge = document.getElementById("cst-roundtrip-badge");
   dom.cstStats = document.getElementById("cst-stats");
   dom.cstOutlineTbody = document.getElementById("cst-outline-tbody");
-  dom.cstHistograms = document.getElementById("cst-histograms");
 }
 
 function escapeHtml(str) {
@@ -227,7 +217,6 @@ async function applyPreset(presetId, loadId) {
   state.collapsedInstances.clear();
   state.highlightedLoc = null;
 
-  // Auto-switch to diagnostics view on the intentional error preset, otherwise hierarchy
   if (preset.id === "diag_mismatch") {
     setOutputView("diagnostics");
   } else {
@@ -241,8 +230,7 @@ async function applyPreset(presetId, loadId) {
 }
 
 function syncControlsFromState() {
-  dom.activePresetBadge.textContent = `preset: ${state.presetId}`;
-  for (const btn of dom.presetGrid.querySelectorAll(".preset-btn")) {
+  for (const btn of dom.presetGrid.querySelectorAll(".preset-pill")) {
     btn.classList.toggle("active", btn.dataset.preset === state.presetId);
   }
   for (const btn of dom.langToggle.querySelectorAll(".seg-btn")) {
@@ -407,7 +395,7 @@ function updateHighlightOverlay() {
 
   dom.editorJumpBanner.dataset.severity = loc.severity === "error" ? "error" : "info";
   const colSuffix = loc.column ? `:${loc.column}` : "";
-  dom.editorJumpText.textContent = `${loc.file}:${loc.line}${colSuffix}${loc.message ? " — " + loc.message : ""}`;
+  dom.editorJumpText.textContent = `${loc.file}:${loc.line}${colSuffix}${loc.message ? " · " + loc.message : ""}`;
   dom.editorJumpBanner.hidden = false;
 }
 
@@ -431,7 +419,6 @@ function jumpToLocation(fileName, line, column, message, severity) {
     severity: severity || "info"
   };
 
-  // Compute exact character offset in textarea for (ln, col)
   const lines = dom.sourceEditor.value.split("\n");
   let offset = 0;
   for (let i = 0; i < Math.min(ln - 1, lines.length); i++) {
@@ -494,11 +481,11 @@ function setSubtable(subName) {
   dom.subtableNames.hidden = subName !== "names";
 
   const captions = {
-    params: "4-state iapyx-value Vec4 bit/hex evaluation & parameter origins",
-    ports: "Lowered formal ports, signedness, dimensions & parent actuals",
-    signals: "Lowered nets, variables, implicit wires & unpacked arrays",
-    processes: "Scheduled procedural blocks, continuous assignments & gates",
-    names: "iapyx::names lexical packages, typedef structs, enums & symbol bindings"
+    params: "4-state Vec4 constant evaluation & parameter origins",
+    ports: "Lowered formal ports, dimensions & parent actuals",
+    signals: "Lowered nets, variables & unpacked arrays",
+    processes: "Procedural blocks, continuous assignments & gates",
+    names: "Lexical packages, typedef structs, enums & symbols"
   };
   dom.subtableCaption.textContent = captions[subName] || "";
 }
@@ -515,7 +502,7 @@ function initWorker() {
     if (msg.type === "ready") {
       state.wasmBytes = msg.wasmBytes || 0;
       dom.engineStatus.dataset.state = "ready";
-      dom.statusText.textContent = "WASM READY";
+      dom.statusText.textContent = "WASM · READY";
       dom.statusMeta.textContent = formatBytes(state.wasmBytes);
       dom.wasmSizeReadout.textContent = `iapyx_wasm.wasm (${formatBytes(state.wasmBytes)})`;
       return;
@@ -528,8 +515,8 @@ function initWorker() {
 
       dom.errorBanner.hidden = true;
       dom.engineStatus.dataset.state = "ready";
-      dom.statusText.textContent = "WASM READY";
-      dom.statusMeta.textContent = `${state.lastWallMs.toFixed(1)} ms · ${formatBytes(state.wasmBytes)}`;
+      dom.statusText.textContent = "WASM · READY";
+      dom.statusMeta.textContent = `${state.lastWallMs.toFixed(1)} ms`;
       dom.wasmSizeReadout.textContent = `iapyx_wasm.wasm (${formatBytes(state.wasmBytes)})`;
 
       renderResponse(msg.response);
@@ -538,7 +525,7 @@ function initWorker() {
     if (msg.type === "error") {
       if (msg.id && msg.id < state.latestReqId) return;
       dom.engineStatus.dataset.state = "error";
-      dom.statusText.textContent = "ENGINE ERROR";
+      dom.statusText.textContent = "WASM · ERROR";
       dom.errorBanner.textContent = msg.error || "Unknown WASM execution failure";
       dom.errorBanner.hidden = false;
     }
@@ -546,7 +533,7 @@ function initWorker() {
 
   worker.onerror = (err) => {
     dom.engineStatus.dataset.state = "error";
-    dom.statusText.textContent = "WORKER ERROR";
+    dom.statusText.textContent = "WORKER · ERROR";
     dom.errorBanner.textContent = err && err.message ? err.message : "Failed to start Web Worker";
     dom.errorBanner.hidden = false;
   };
@@ -555,7 +542,7 @@ function initWorker() {
 }
 
 function triggerAnalyze() {
-  if (!worker) return;
+  if (!worker || state.files.length === 0) return;
   saveEditorToActiveFile();
   updateCliReadout();
 
@@ -599,38 +586,11 @@ function formatVec4BitsHtml(bitsStr) {
   return out;
 }
 
-function renderTopCandidates(candidates) {
-  dom.topCandidates.innerHTML = "";
-  const autoBtn = document.createElement("button");
-  autoBtn.type = "button";
-  autoBtn.className = `top-chip${!state.top.trim() ? " active" : ""}`;
-  autoBtn.textContent = "auto";
-  autoBtn.addEventListener("click", () => {
-    state.top = "";
-    dom.topInput.value = "";
-    triggerAnalyze();
-  });
-  dom.topCandidates.appendChild(autoBtn);
-
-  for (const modName of candidates || []) {
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = `top-chip${state.top.trim() === modName ? " active" : ""}`;
-    chip.textContent = modName;
-    chip.addEventListener("click", () => {
-      state.top = modName;
-      dom.topInput.value = modName;
-      triggerAnalyze();
-    });
-    dom.topCandidates.appendChild(chip);
-  }
-}
-
 function renderKpis(resp) {
   const code = resp.exit_code;
   const status = resp.status;
   dom.kpiStatus.textContent = `${code} ${status}`;
-  dom.kpiStatus.className = "kpi-value";
+  dom.kpiStatus.className = "readout-val";
   if (status === "ACCEPTED") {
     dom.kpiExitCard.dataset.alert = "accepted";
     dom.kpiStatus.classList.add("val-cyan");
@@ -641,42 +601,27 @@ function renderKpis(resp) {
     dom.kpiExitCard.dataset.alert = "unsupported";
     dom.kpiStatus.classList.add("val-orange");
   }
-  const langLabel = resp.language === "verilog2005" ? "IEEE 1364-2005" : "IEEE 1800 SV";
-  dom.kpiStatusSub.textContent = `${langLabel} · ${resp.stage}`;
 
   const elab = resp.elaboration;
   if (elab && elab.counts) {
     const c = elab.counts;
-    dom.kpiInstances.textContent = `${c.instances} inst`;
-    dom.kpiInstancesSub.textContent = `${c.roots} root(s) · ${c.generate_scopes} gen scope(s)`;
+    dom.kpiInstances.textContent = `${c.instances} (${c.generate_scopes} gen)`;
     dom.kpiParams.textContent = `${c.parameters}`;
-    dom.kpiParamsSub.textContent = `${c.exprs} lowered exprs`;
     dom.kpiPortsSigs.textContent = `${c.ports} / ${c.signals}`;
-    dom.kpiPortsSigsSub.textContent = `${c.ports} ports · ${c.signals} nets & vars`;
-    dom.kpiProcesses.textContent = `${c.processes}`;
-    dom.kpiProcessesSub.textContent = `${c.gate_instances} gate(s) · ${c.subroutines} fn/task`;
   } else {
     dom.kpiInstances.textContent = "--";
-    dom.kpiInstancesSub.textContent = "stopped after parsing";
     dom.kpiParams.textContent = "--";
-    dom.kpiParamsSub.textContent = "elaboration skipped";
     dom.kpiPortsSigs.textContent = "--";
-    dom.kpiPortsSigsSub.textContent = "elaboration skipped";
-    dom.kpiProcesses.textContent = "--";
-    dom.kpiProcessesSub.textContent = "elaboration skipped";
   }
 
   const syn = resp.syntax || {};
-  const nm = resp.names || {};
-  dom.kpiCst.textContent = `${syn.total_nodes || 0} nodes`;
-  dom.kpiCstSub.textContent = `${syn.code_tokens || 0} tokens · ${nm.references_resolved || 0}/${nm.references_total || 0} refs`;
+  dom.kpiCst.textContent = `${syn.total_nodes || 0} (${syn.code_tokens || 0} tok)`;
 }
 
 function renderHierarchyAndTables(resp) {
   const elab = resp.elaboration;
   const nm = resp.names || { packages: [], items: [] };
 
-  // Validate selectedInstanceId still exists
   if (
     state.selectedInstanceId !== null &&
     (!elab || !elab.instances || !elab.instances[state.selectedInstanceId])
@@ -688,14 +633,14 @@ function renderHierarchyAndTables(resp) {
 
   if (!elab || !Array.isArray(elab.instances) || elab.instances.length === 0) {
     dom.treeScopeSummary.textContent =
-      resp.stage === "parsing" ? "(stopped after parsing)" : "(no elaborated instances)";
+      resp.stage === "parsing" ? "(parse-only)" : "(0 instances)";
     dom.hierarchyTree.innerHTML = `<div class="tree-empty">${
       resp.stage === "parsing"
-        ? "Run stopped after parsing (--stop-after parsing). Switch to Elaboration above to build the instance hierarchy and design tables."
+        ? "Stopped after parsing. Switch toggle to Elab to build instance hierarchy and design tables."
         : "No module instances elaborated."
     }</div>`;
   } else {
-    dom.treeScopeSummary.textContent = `${elab.counts.module_instances} module(s), ${elab.counts.gate_instances} gate(s), ${elab.counts.generate_scopes} generate scope(s)`;
+    dom.treeScopeSummary.textContent = `${elab.counts.module_instances} mod · ${elab.counts.gate_instances} gate · ${elab.counts.generate_scopes} gen`;
     const instById = new Map();
     for (const inst of elab.instances) {
       instById.set(inst.id, inst);
@@ -711,7 +656,7 @@ function renderHierarchyAndTables(resp) {
 
       const row = document.createElement("div");
       row.className = `tree-row${state.selectedInstanceId === inst.id ? " selected" : ""}`;
-      row.style.paddingLeft = `${6 + depth * 18}px`;
+      row.style.paddingLeft = `${6 + depth * 16}px`;
       row.setAttribute("role", "treeitem");
 
       const left = document.createElement("div");
@@ -749,13 +694,6 @@ function renderHierarchyAndTables(resp) {
         genBadge.className = "tree-gen-badge";
         genBadge.textContent = `gen: ${inst.generate_scope}`;
         left.appendChild(genBadge);
-      }
-
-      if (inst.time_scale) {
-        const tsBadge = document.createElement("span");
-        tsBadge.className = "tree-gen-badge";
-        tsBadge.textContent = inst.time_scale;
-        left.appendChild(tsBadge);
       }
 
       const right = document.createElement("div");
@@ -802,7 +740,6 @@ function renderHierarchyAndTables(resp) {
     dom.hierarchyTree.appendChild(frag);
   }
 
-  // Filter instances for design tables
   const selectedInstances = !elab
     ? []
     : state.selectedInstanceId !== null
@@ -810,14 +747,14 @@ function renderHierarchyAndTables(resp) {
     : elab.instances;
 
   if (state.selectedInstanceId !== null && selectedInstances[0]) {
-    dom.activeInstanceFilter.innerHTML = `Scope filter: <strong>${escapeHtml(
+    dom.activeInstanceFilter.innerHTML = `Scope: <strong>${escapeHtml(
       selectedInstances[0].path
     )}</strong> (${escapeHtml(selectedInstances[0].def_name)})`;
   } else {
-    dom.activeInstanceFilter.innerHTML = `Scope filter: <strong>Whole Design</strong>`;
+    dom.activeInstanceFilter.innerHTML = `Scope: <strong>Whole Design</strong>`;
   }
 
-  // 1. Parameters table
+  // 1. Parameters table (5 columns)
   const allParams = [];
   for (const inst of selectedInstances) {
     for (const p of inst.parameters || []) {
@@ -826,49 +763,50 @@ function renderHierarchyAndTables(resp) {
   }
   dom.countParams.textContent = String(allParams.length);
   if (allParams.length === 0) {
-    dom.paramsTbody.innerHTML = `<tr><td colspan="9" class="muted-note">No parameters or localparams in selected scope.</td></tr>`;
+    dom.paramsTbody.innerHTML = `<tr><td colspan="5" class="muted-note">No parameters or localparams in selected scope.</td></tr>`;
   } else {
     dom.paramsTbody.innerHTML = allParams
       .map(({ p }) => {
-        const originCls =
-          p.origin === "defparam"
-            ? "badge-sm badge-origin-defparam"
-            : p.origin !== "default"
-            ? "badge-sm badge-origin-override"
-            : "badge-sm";
-        let compactHex = p.hex;
-        if (compactHex && p.two_state && compactHex.length > 4) {
-          compactHex = compactHex.replace(/^0+(?=[0-9a-f])/i, "");
+        const originHtml =
+          p.origin && p.origin !== "default"
+            ? ` <span class="${
+                p.origin === "defparam"
+                  ? "badge-sm badge-origin-defparam"
+                  : "badge-sm badge-origin-override"
+              }">${escapeHtml(p.origin)}</span>`
+            : "";
+        const typeWidth = `${escapeHtml(p.declared_type)}${
+          p.width_bits != null ? ` <span class="muted-note">(${p.width_bits}b)</span>` : ""
+        }`;
+
+        let valHtml = "";
+        if (!p.two_state && p.bits) {
+          valHtml = `<span class="muted-note">${p.width_bits || ""}'b</span>${formatVec4BitsHtml(p.bits)}`;
+        } else if (p.decimal != null) {
+          let compactHex = p.hex || "";
+          if (compactHex.length > 4) {
+            compactHex = compactHex.replace(/^0+(?=[0-9a-f])/i, "");
+          }
+          const hexNote = compactHex ? ` <span class="muted-note">(0x${escapeHtml(compactHex)})</span>` : "";
+          valHtml = `<span class="val-orange">${escapeHtml(p.decimal)}</span>${hexNote}`;
+        } else if (p.hex) {
+          valHtml = `<span class="val-orange">0x${formatVec4BitsHtml(p.hex)}</span>`;
+        } else {
+          valHtml = escapeHtml(p.display || "--");
         }
-        const signPrefix = p.width_bits ? `${p.width_bits}'${p.signed ? "s" : ""}h` : "";
-        const hexHtml = compactHex
-          ? `<span class="muted-note">${signPrefix}</span>${formatVec4BitsHtml(compactHex)}`
-          : escapeHtml(p.display || "--");
-        let compactBits = p.bits;
-        if (compactBits && p.two_state && p.width_bits >= 32) {
-          // Collapse leading all-zero nibbles on 32-bit 2-state ints so 4-state Vec4 values stand out cleanly
-          const trimmed = compactBits.replace(/^(0000_)+/, "");
-          compactBits = trimmed !== compactBits ? `0.._${trimmed}` : compactBits;
-        }
-        const bitsHtml = compactBits
-          ? formatVec4BitsHtml(compactBits)
-          : `<span class="muted-note">${escapeHtml(p.value_kind)}</span>`;
+
         return `<tr>
           <td>${escapeHtml(p.path)}</td>
-          <td><span class="badge-sm">${escapeHtml(p.kind)}</span></td>
-          <td><span class="${originCls}">${escapeHtml(p.origin)}</span></td>
-          <td>${escapeHtml(p.declared_type)}</td>
-          <td class="num">${p.width_bits != null ? p.width_bits : "--"}</td>
-          <td class="num">${p.decimal != null ? escapeHtml(p.decimal) : "--"}</td>
-          <td class="val-orange">${hexHtml}</td>
-          <td>${bitsHtml}</td>
+          <td><span class="badge-sm">${escapeHtml(p.kind)}</span>${originHtml}</td>
+          <td>${typeWidth}</td>
+          <td>${valHtml}</td>
           <td>${makeLocButtonHtml(p.file, p.line, p.column, `${p.kind} ${p.path} = ${p.display}`, "info")}</td>
         </tr>`;
       })
       .join("");
   }
 
-  // 2. Ports table
+  // 2. Ports table (5 columns)
   const allPorts = [];
   for (const inst of selectedInstances) {
     for (const port of inst.ports || []) {
@@ -877,7 +815,7 @@ function renderHierarchyAndTables(resp) {
   }
   dom.countPorts.textContent = String(allPorts.length);
   if (allPorts.length === 0) {
-    dom.portsTbody.innerHTML = `<tr><td colspan="9" class="muted-note">No module ports in selected scope.</td></tr>`;
+    dom.portsTbody.innerHTML = `<tr><td colspan="5" class="muted-note">No module ports in selected scope.</td></tr>`;
   } else {
     dom.portsTbody.innerHTML = allPorts
       .map(({ inst, port }) => {
@@ -888,30 +826,32 @@ function renderHierarchyAndTables(resp) {
             : dir === "output"
             ? "badge-sm badge-dir-out"
             : "badge-sm";
-        const dims =
-          [port.packed_dims, port.unpacked_dims ? `unpacked ${port.unpacked_dims}` : ""]
-            .filter(Boolean)
-            .join(" ") || "scalar";
+        const dims = [port.packed_dims, port.unpacked_dims].filter(Boolean).join(" ");
+        const typeStr = [
+          port.storage_kind,
+          port.signed ? "signed" : "",
+          dims,
+          port.width_bits != null ? `(${port.width_bits}b)` : ""
+        ]
+          .filter(Boolean)
+          .join(" ");
+        const portLabel = port.name || port.binding || `#${port.index}`;
         return `<tr>
-          <td>${escapeHtml(inst.path)}</td>
-          <td><strong>${escapeHtml(port.name || port.binding || `#${port.index}`)}</strong></td>
+          <td><span class="muted-note">${escapeHtml(inst.path)}.</span><strong>${escapeHtml(portLabel)}</strong></td>
           <td><span class="${dirCls}">${escapeHtml(dir)}</span></td>
-          <td>${escapeHtml(port.storage_kind)}</td>
-          <td>${port.signed ? "signed" : "unsigned"}</td>
-          <td>${escapeHtml(dims)}</td>
-          <td class="num">${port.width_bits != null ? port.width_bits : "--"}</td>
+          <td>${escapeHtml(typeStr)}</td>
           <td class="wrap-cell">${
             port.connected_expr
               ? escapeHtml(port.connected_expr)
               : `<span class="muted-note">${port.has_default ? "(default)" : "(root / open)"}</span>`
           }</td>
-          <td>${makeLocButtonHtml(port.file, port.line, port.column, `port ${inst.path}.${port.name}`, "info")}</td>
+          <td>${makeLocButtonHtml(port.file, port.line, port.column, `port ${inst.path}.${portLabel}`, "info")}</td>
         </tr>`;
       })
       .join("");
   }
 
-  // 3. Signals (Nets & Variables)
+  // 3. Signals (5 columns)
   const allSignals = [];
   for (const inst of selectedInstances) {
     for (const sig of inst.signals || []) {
@@ -920,27 +860,34 @@ function renderHierarchyAndTables(resp) {
   }
   dom.countSignals.textContent = String(allSignals.length);
   if (allSignals.length === 0) {
-    dom.signalsTbody.innerHTML = `<tr><td colspan="9" class="muted-note">No nets or variables in selected scope.</td></tr>`;
+    dom.signalsTbody.innerHTML = `<tr><td colspan="5" class="muted-note">No nets or variables in selected scope.</td></tr>`;
   } else {
     dom.signalsTbody.innerHTML = allSignals
       .map(({ sig }) => {
-        const kindLabel = sig.implicit ? `${sig.kind} (implicit)` : sig.kind;
+        const kindLabel = sig.implicit ? `${sig.kind} (imp)` : sig.kind;
+        const typeDims = [
+          sig.data_type,
+          sig.signed ? "signed" : "",
+          sig.packed_dims || "",
+          sig.unpacked_dims || ""
+        ]
+          .filter(Boolean)
+          .join(" ");
+        const stateWidth = `${sig.four_state ? "4-state" : "2-state"}${
+          sig.width_bits != null ? ` · ${sig.width_bits}b` : ""
+        }`;
         return `<tr>
           <td>${escapeHtml(sig.path)}</td>
           <td><span class="badge-sm">${escapeHtml(kindLabel)}</span></td>
-          <td>${escapeHtml(sig.data_type)}</td>
-          <td>${sig.four_state ? "4-state" : "2-state"}</td>
-          <td>${sig.signed ? "signed" : "unsigned"}</td>
-          <td>${escapeHtml(sig.packed_dims || "scalar")}</td>
-          <td>${escapeHtml(sig.unpacked_dims || "--")}</td>
-          <td class="num">${sig.width_bits != null ? sig.width_bits : "--"}</td>
+          <td>${escapeHtml(typeDims)}</td>
+          <td>${escapeHtml(stateWidth)}</td>
           <td>${makeLocButtonHtml(sig.file, sig.line, sig.column, `${kindLabel} ${sig.path}`, "info")}</td>
         </tr>`;
       })
       .join("");
   }
 
-  // 4. Processes & Subroutines
+  // 4. Processes & Subroutines (4 columns)
   const allProcs = [];
   for (const inst of selectedInstances) {
     for (const proc of inst.processes || []) {
@@ -955,11 +902,9 @@ function renderHierarchyAndTables(resp) {
     }
     for (const sub of inst.subroutines || []) {
       allProcs.push({
-        badge: `${sub.automatic ? "automatic " : ""}${sub.kind}`,
+        badge: `${sub.automatic ? "auto " : ""}${sub.kind}`,
         scope: inst.path,
-        summary: `${sub.name}(${sub.signature}) [${
-          sub.body_lowered ? "runtime body lowered" : "const-eval / uncalled at runtime"
-        }]`,
+        summary: `${sub.name}(${sub.signature})`,
         file: sub.file,
         line: sub.line,
         column: sub.column
@@ -982,17 +927,17 @@ function renderHierarchyAndTables(resp) {
       .join("");
   }
 
-  // 5. Lexical Packages & Aggregate Types (`iapyx::names`)
+  // 5. Lexical Packages & Aggregate Types (`iapyx::names`) (5 columns)
   const nameItems = nm.items || [];
   dom.countNames.textContent = String(nameItems.length);
   const pkgList =
     nm.packages && nm.packages.length > 0
       ? `Packages: ${nm.packages.join(", ")}`
       : "Packages: none";
-  dom.namesOverviewBar.textContent = `iapyx::names lexical pass — ${nm.elements_count || 0} design element(s), ${nm.scopes_count || 0} scope(s), ${nm.symbols_count || 0} symbol(s), ${nm.references_resolved || 0}/${nm.references_total || 0} references resolved · ${pkgList}`;
+  dom.namesOverviewBar.textContent = `iapyx::names: ${nm.elements_count || 0} elements · ${nm.scopes_count || 0} scopes · ${nm.symbols_count || 0} symbols · ${nm.references_resolved || 0}/${nm.references_total || 0} refs · ${pkgList}`;
 
   if (nameItems.length === 0) {
-    dom.namesTbody.innerHTML = `<tr><td colspan="5" class="muted-note">No package symbols, typedef structs, enums, or type parameters declared in this unit.</td></tr>`;
+    dom.namesTbody.innerHTML = `<tr><td colspan="5" class="muted-note">No package symbols, typedef structs, or enums declared in this unit.</td></tr>`;
   } else {
     dom.namesTbody.innerHTML = nameItems
       .map((item) => {
@@ -1024,17 +969,17 @@ function renderDiagnostics(resp) {
 
   dom.diagExitBanner.dataset.status = resp.status;
   if (resp.status === "ACCEPTED") {
-    dom.diagExitBanner.innerHTML = `<strong class="val-cyan">EXIT 0 · ACCEPTED</strong> — Zero errors across <code class="mono">iapyx-preproc</code>, <code class="mono">iapyx-syntax</code>${
+    dom.diagExitBanner.innerHTML = `<strong class="val-cyan">EXIT 0 · ACCEPTED</strong>: Zero errors across <code class="mono">iapyx-preproc</code>, <code class="mono">iapyx-syntax</code>${
       resp.stage === "elaboration" ? ', and <code class="mono">iapyx::elab</code>' : ""
-    }. Design tables are complete (simulation kernel is not built yet).`;
+    }.`;
   } else if (resp.status === "REJECTED") {
-    dom.diagExitBanner.innerHTML = `<strong class="val-red">EXIT 1 · REJECTED</strong> — ${resp.error_count} front-end error(s) found. Click any <code class="mono">file:line:col</code> link below to highlight and edit the exact line in the source editor.`;
+    dom.diagExitBanner.innerHTML = `<strong class="val-red">EXIT 1 · REJECTED</strong>: ${resp.error_count} front-end error(s). Click any <code class="mono">file:line:col</code> link to jump to the line in the editor.`;
   } else {
-    dom.diagExitBanner.innerHTML = `<strong class="val-orange">EXIT 3 · UNSUPPORTED</strong> — ${resp.unsupported_count} construct(s) hit an honest front-end elaboration boundary (cited by IEEE clause below); surrounding modules still elaborated into the hierarchy tree.`;
+    dom.diagExitBanner.innerHTML = `<strong class="val-orange">EXIT 3 · UNSUPPORTED</strong>: ${resp.unsupported_count} construct(s) outside current elaboration coverage (cited by IEEE clause below); surrounding modules still elaborated.`;
   }
 
   if (diags.length === 0) {
-    dom.diagnosticsList.innerHTML = `<div class="tree-empty">No diagnostics emitted. Try Preset 4 (diagnostic showcase) or introduce a port/width mismatch in the editor to test live file:line:col pinpointing.</div>`;
+    dom.diagnosticsList.innerHTML = `<div class="tree-empty">No diagnostics emitted. Select 04 Diagnostics or edit source to test live file:line:col pinpointing.</div>`;
     return;
   }
 
@@ -1113,14 +1058,14 @@ function renderPreprocAndCst(resp) {
   const pp = resp.preprocessor || {};
   const syn = resp.syntax || {};
 
-  dom.preprocStats.textContent = `${pp.input_files || 0} file(s) -> ${pp.expanded_lines || 0} lines (${pp.expanded_bytes || 0} bytes)`;
+  dom.preprocStats.textContent = `${pp.input_files || 0} file(s) -> ${pp.expanded_lines || 0} lines (${pp.expanded_bytes || 0} B)`;
 
   const macros = pp.active_macros || [];
   if (macros.length === 0) {
-    dom.activeMacrosBar.innerHTML = `<span>Active text macros: <em>none</em></span>`;
+    dom.activeMacrosBar.innerHTML = `<span>Macros: none</span>`;
   } else {
     dom.activeMacrosBar.innerHTML =
-      `<span>Active text macros (${macros.length}):</span>` +
+      `<span>Macros (${macros.length}):</span>` +
       macros.map((m) => `<span class="tag-pill accent-orange">\`${escapeHtml(m)}</span>`).join("");
   }
 
@@ -1131,9 +1076,9 @@ function renderPreprocAndCst(resp) {
   dom.preprocCode.textContent = numbered;
 
   dom.cstRoundtripBadge.textContent = syn.lossless_roundtrip
-    ? `LOSSLESS VERIFIED (${syn.parsed_bytes || 0} B)`
+    ? `LOSSLESS (${syn.parsed_bytes || 0} B)`
     : "ROUNDTRIP MISMATCH";
-  dom.cstStats.textContent = `${syn.total_nodes || 0} nodes · ${syn.code_tokens || 0} code tokens · ${syn.trivia_tokens || 0} trivia · depth ${syn.max_depth || 0}`;
+  dom.cstStats.textContent = `${syn.total_nodes || 0} nodes · ${syn.code_tokens || 0} tokens · depth ${syn.max_depth || 0}`;
 
   const outline = syn.outline || [];
   if (outline.length === 0) {
@@ -1151,34 +1096,9 @@ function renderPreprocAndCst(resp) {
       )
       .join("");
   }
-
-  const topNodes = (syn.top_node_kinds || []).slice(0, 8);
-  const topToks = (syn.top_token_kinds || []).slice(0, 8);
-  const maxNode = topNodes.reduce((m, x) => Math.max(m, x.count), 1);
-  const maxTok = topToks.reduce((m, x) => Math.max(m, x.count), 1);
-
-  let histHtml = "";
-  for (const item of topNodes) {
-    const pct = Math.max(3, Math.round((item.count / maxNode) * 100));
-    histHtml += `<div class="hist-row">
-      <span class="hist-label" title="${escapeHtml(item.kind)}">${escapeHtml(item.kind)}</span>
-      <div class="hist-track"><div class="hist-fill" style="width:${pct}%"></div></div>
-      <span class="hist-count">${item.count}</span>
-    </div>`;
-  }
-  for (const item of topToks) {
-    const pct = Math.max(3, Math.round((item.count / maxTok) * 100));
-    histHtml += `<div class="hist-row">
-      <span class="hist-label" title="token ${escapeHtml(item.kind)}">tok:${escapeHtml(item.kind)}</span>
-      <div class="hist-track"><div class="hist-fill tok" style="width:${pct}%"></div></div>
-      <span class="hist-count">${item.count}</span>
-    </div>`;
-  }
-  dom.cstHistograms.innerHTML = histHtml;
 }
 
 function renderResponse(resp) {
-  renderTopCandidates(resp.module_candidates || []);
   renderKpis(resp);
   renderFileTabs();
   renderGutter();
@@ -1191,14 +1111,12 @@ function renderResponse(resp) {
 // ---- Event Wiring ---------------------------------------------------------
 
 function bindEvents() {
-  // Preset selector
   dom.presetGrid.addEventListener("click", (e) => {
-    const btn = e.target.closest(".preset-btn");
+    const btn = e.target.closest(".preset-pill");
     if (!btn) return;
     loadPreset(btn.dataset.preset);
   });
 
-  // Language toggle
   dom.langToggle.addEventListener("click", (e) => {
     const btn = e.target.closest(".seg-btn");
     if (!btn || btn.dataset.lang === state.language) return;
@@ -1207,7 +1125,6 @@ function bindEvents() {
     triggerAnalyze();
   });
 
-  // Stage toggle
   dom.stageToggle.addEventListener("click", (e) => {
     const btn = e.target.closest(".seg-btn");
     if (!btn || btn.dataset.stage === state.stopAfter) return;
@@ -1216,7 +1133,6 @@ function bindEvents() {
     triggerAnalyze();
   });
 
-  // --top and -D inputs
   dom.topInput.addEventListener("input", () => {
     state.top = dom.topInput.value;
     updateCliReadout();
@@ -1244,7 +1160,6 @@ function bindEvents() {
     triggerAnalyze();
   });
 
-  // Source editor events
   dom.sourceEditor.addEventListener("input", () => {
     saveEditorToActiveFile();
     renderGutter();
@@ -1279,7 +1194,6 @@ function bindEvents() {
     }
   });
 
-  // Inline + File management (no modal prompts!)
   dom.showAddFileBtn.addEventListener("click", () => {
     dom.addFileBar.hidden = !dom.addFileBar.hidden;
     if (!dom.addFileBar.hidden) {
@@ -1341,21 +1255,18 @@ function bindEvents() {
     updateHighlightOverlay();
   });
 
-  // Output view tabs
   dom.outputTabs.addEventListener("click", (e) => {
     const btn = e.target.closest(".tab-btn");
     if (!btn) return;
     setOutputView(btn.dataset.view);
   });
 
-  // Design table sub-tabs
   document.querySelector(".design-subtabs").addEventListener("click", (e) => {
     const btn = e.target.closest(".subtab-btn");
     if (!btn) return;
     setSubtable(btn.dataset.subtable);
   });
 
-  // Hierarchy tree controls
   dom.selectAllInstBtn.addEventListener("click", () => {
     state.selectedInstanceId = null;
     if (state.lastResponse) renderHierarchyAndTables(state.lastResponse);
@@ -1376,7 +1287,6 @@ function bindEvents() {
     renderHierarchyAndTables(state.lastResponse);
   });
 
-  // Delegated click handler for all clickable `file:line:col` jump links
   document.body.addEventListener("click", (e) => {
     const locBtn = e.target.closest(".loc-link");
     if (!locBtn) return;
@@ -1388,13 +1298,12 @@ function bindEvents() {
     jumpToLocation(file, line, col, msg, sev);
   });
 
-  // Copy buttons
   dom.copyJsonBtn.addEventListener("click", async () => {
     if (!state.lastResponse) return;
     try {
       await navigator.clipboard.writeText(JSON.stringify(state.lastResponse, null, 2));
       const orig = dom.copyJsonBtn.textContent;
-      dom.copyJsonBtn.textContent = "Copied JSON";
+      dom.copyJsonBtn.textContent = "Copied";
       setTimeout(() => {
         dom.copyJsonBtn.textContent = orig;
       }, 1200);
@@ -1408,7 +1317,7 @@ function bindEvents() {
     try {
       await navigator.clipboard.writeText(state.lastResponse.preprocessor.text || "");
       const orig = dom.copyPreprocBtn.textContent;
-      dom.copyPreprocBtn.textContent = "Copied SV";
+      dom.copyPreprocBtn.textContent = "Copied";
       setTimeout(() => {
         dom.copyPreprocBtn.textContent = orig;
       }, 1200);

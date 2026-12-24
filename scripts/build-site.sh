@@ -22,13 +22,14 @@ if [[ ! -f "$WASM_BIN" ]]; then
 fi
 
 rm -rf "$DIST_DIR"
-mkdir -p "$DIST_DIR/assets/wasm"
+mkdir -p "$DIST_DIR/assets/wasm" "$DIST_DIR/assets/brand"
 
 cp "$ROOT/site/index.html" "$DIST_DIR/index.html"
 cp "$ROOT/site/404.html" "$DIST_DIR/404.html"
 cp "$ROOT/site/assets/styles.css" "$DIST_DIR/assets/styles.css"
 cp "$ROOT/site/assets/workbench.js" "$DIST_DIR/assets/workbench.js"
 cp "$ROOT/site/assets/workbench-worker.js" "$DIST_DIR/assets/workbench-worker.js"
+cp "$ROOT/site/assets/brand/"*.webp "$DIST_DIR/assets/brand/"
 cp -R "$ROOT/site/presets" "$DIST_DIR/presets"
 # Every file a preset in workbench.js names must be in the built site.
 PRESET_FILES="$(awk '

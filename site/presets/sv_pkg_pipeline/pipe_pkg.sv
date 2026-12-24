@@ -1,6 +1,6 @@
 // IEEE 1800 package + typedef enum + typedef struct packed
 // Parsed by iapyx-syntax & resolved by iapyx::names (see Packages & Types tab);
-// iapyx::elab honestly reports exit 3 UNSUPPORTED on [packages] while lowering
+// iapyx::elab reports exit 3 UNSUPPORTED on [packages] while lowering
 // the 3-stage pipeline hierarchy in pipeline_top.sv around it.
 package pipe_pkg;
   parameter int DATA_W = 16;

@@ -25,7 +25,7 @@ module diagnostic_showcase (
     .nonexistent_en(1'b1)
   );
 
-  // Error 3: Assignment incompatibility — 8-bit packed vector assigned to unpacked array [0:3]
+  // Error 3: Assignment incompatibility: 8-bit packed vector assigned to unpacked array [0:3]
   always_ff @(posedge clk) begin
     history_ring <= wide_in[7:0];
   end
