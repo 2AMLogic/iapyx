@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T13:03:48Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T14:45:44Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -38,7 +38,7 @@ _None._
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration — open PR #1090 (in review)
+- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration — open PR #1092 (fix in progress)
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness — open PR #253 (approved)
 
 ## In Progress
@@ -49,14 +49,12 @@ Issues currently being built (`loom:building`).
 - **#18**: [Epic #17] Architecture note: the kernel
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
-- **#1088**: Keep one copy of the workbench presets: the iapyx-wasm tests check their own drifted versions, not the demos the site ships
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#1089**: refactor(site): keep one copy of the workbench presets
-- **#1090**: feat(elab): hold a wait_order and a cycle delay in the design
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -81,6 +79,7 @@ Issues carrying `loom:curated`.
 - **#868**: Read a macro name after `elsif` and remove the preprocessor's expression evaluator, which silently drops legal code on the directive's line *(hermit)* *(held)*
 - **#966**: Remove the second reading of a parameter override in lowering: it refuses `$bits(int)`, `inside`, `type(...)` and `S.len` written in `#( )` *(hermit)* *(held)*
 - **#1007**: Take each non-ANSI argument's type from the typing layer and remove elaboration's look-ahead, which gives wrong widths without a message *(hermit)* *(held)*
+- **#1093**: Remove the iapyx-wasm response fields that the workbench page never reads, and the code that computes them *(hermit)*
 
 ## Epics
 
@@ -98,11 +97,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 5 |
+| In Progress (`loom:building`) | 4 |
 | Held, no other bucket | 5 |
-| PRs awaiting review | 2 |
+| PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 2 |
 | Curated | 3 |
-| Architect / Hermit proposals | 6 |
+| Architect / Hermit proposals | 7 |
 | Active epics | 5 |
 <!-- guide:plan-body:end -->
