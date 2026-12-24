@@ -641,6 +641,17 @@ impl Elaborator<'_> {
         self.untaken.last().copied()
     }
 
+    /// Whether `node` stands in the branch of an `if` that a constant
+    /// condition of the instance leaves, which cannot run. Lowering reads a
+    /// part select there whatever the order of its bounds, as the typing
+    /// layer does of one it is asked about.
+    pub(super) fn in_untaken_branch(&self, node: &SyntaxNode) -> bool {
+        self.untaken_branch().is_some_and(|branch| {
+            let within = node.text_range();
+            branch.start <= within.start && within.end <= branch.end
+        })
+    }
+
     // ---- the directives -------------------------------------------------
 
     /// Records the `` `default_nettype `` directive by position (IEEE 1364-2005 clause 19).

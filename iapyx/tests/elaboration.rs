@@ -3659,19 +3659,31 @@ fn instance_arrays_report_selects_they_cannot_split() {
         "endmodule\n",
     ));
     let errors = problems(&found, Severity::Error);
-    assert_eq!(errors.len(), 5, "{}", found.render());
-    for (error, actual) in errors.iter().zip([
+    // The reversed select is refused at the select as well, beside the
+    // marker of the gap.
+    assert_eq!(errors.len(), 6, "{}", found.render());
+    let unread: Vec<&String> = errors
+        .iter()
+        .filter(|error| error.contains("not elaborated yet"))
+        .collect();
+    for (error, actual) in unread.iter().zip([
         "words[0]",
         "packed_words[0]",
         "a[1:-1]",
         "a[0:3]",
         "a[1 -: 3]",
     ]) {
-        assert!(
-            error.contains(actual) && error.contains("not elaborated yet"),
-            "{error}"
-        );
+        assert!(error.contains(actual), "{error}");
     }
+    assert!(
+        errors.contains(
+            &"top.sv:10:23: the left bound of a part-select is on the wrong side of its right \
+              bound for the declared direction"
+                .to_owned()
+        ),
+        "{}",
+        found.render()
+    );
     assert!(!found.design.is_complete());
     for (name, count) in [
         ("word", 2),
@@ -5974,6 +5986,337 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
             code != Code::Unsupported,
             "{initializer}"
         );
+    }
+}
+
+/// The one error of a program that holds a single reversed part select: at
+/// the `[` of the select, read by each `readers` entry as its file, over a
+/// design read whole. A select is written after what it selects,
+/// `a[1:2]` or `mem[1][1:2]`, and `select` shall be written once.
+fn assert_refused_at_the_select<const N: usize>(
+    where_: &str,
+    text: &str,
+    select: &str,
+    readers: [(Reader, &str); N],
+) {
+    const WRONG_SIDE: &str = "the left bound of a part-select is on the wrong side of its right \
+                              bound for the declared direction";
+    let mut written = text.match_indices(select);
+    let (at, _) = written
+        .next()
+        .unwrap_or_else(|| panic!("a reversed select {where_}: `{select}` is written"));
+    assert!(
+        written.next().is_none(),
+        "a reversed select {where_}: `{select}` is written once"
+    );
+    let at = at + select.rfind('[').unwrap();
+    let line = text[..at].matches('\n').count() + 1;
+    let column = at - text[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+    for (read, file) in readers {
+        let found = read(text);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("{file}:{line}:{column}: {WRONG_SIDE}")],
+            "a reversed select {where_}, read as {file}:\n{}",
+            found.render()
+        );
+        assert!(
+            found.design.is_complete(),
+            "a reversed select {where_}, read as {file}:\n{}",
+            found.render()
+        );
+    }
+}
+
+/// The first bound of a part select shall address a more significant bit
+/// than the second (IEEE 1800-2017 §11.5.1), so `a[1:2]` of `[3:0]` is
+/// refused where the statement can run. The typing layer found it in the
+/// value of an assignment alone, the one expression elaboration asks it
+/// about; lowering refuses the select itself, in every position it lowers
+/// one, a value or a target (#1077). The last three programs are positions
+/// refused before, which still report the one error they did. Each program
+/// holds one reversed select and nothing else that is wrong. What the
+/// references do with the same positions is
+/// `tests/elaboration_differential/a_reversed_part_select_in_each_position.rs`.
+#[test]
+fn a_reversed_part_select_is_refused_in_every_position_lowering_reads_it() {
+    // (where the select stands, the program, the select as it is written)
+    const PROGRAMS: [(&str, &str, &str); 27] = [
+        (
+            "as the value of a continuous assignment",
+            "module top(input [3:0] a, output [1:0] z);\n  assign z = a[1:2];\nendmodule\n",
+            "a[1:2]",
+        ),
+        (
+            "as the value of a continuous assignment, under an operator",
+            "module top(input [3:0] a, output [1:0] z);\n  assign z = ~a[1:2];\nendmodule\n",
+            "a[1:2]",
+        ),
+        (
+            "as the value of a continuous assignment, of a vector declared ascending",
+            "module top(input [0:3] a, output [1:0] z);\n  assign z = a[2:1];\nendmodule\n",
+            "a[2:1]",
+        ),
+        (
+            "as the assignment of a net declaration",
+            "module top(input [3:0] a);\n  wire [1:0] z = a[1:2];\nendmodule\n",
+            "a[1:2]",
+        ),
+        (
+            "with bounds a parameter gives, as the value of a continuous assignment",
+            "module top(input [3:0] a, output [1:0] z);\n  parameter P = 2;\n  assign z = \
+             a[P-1:2];\nendmodule\n",
+            "a[P-1:2]",
+        ),
+        (
+            "with bounds a constant expression gives, as the value of a continuous assignment",
+            "module top(input [3:0] a, output [1:0] z);\n  assign z = a[2-1:1+1];\nendmodule\n",
+            "a[2-1:1+1]",
+        ),
+        (
+            "as the target of a continuous assignment",
+            "module top(input [1:0] a, output [3:0] z);\n  assign z[1:2] = a;\nendmodule\n",
+            "z[1:2]",
+        ),
+        (
+            "as the target of a blocking assignment",
+            "module top(input [3:0] a);\n  reg [3:0] r;\n  always @* r[1:2] = a[1:0];\n\
+             endmodule\n",
+            "r[1:2]",
+        ),
+        (
+            "as the target of a nonblocking assignment",
+            "module top(input [3:0] a);\n  reg [3:0] r;\n  always @* r[1:2] <= a[1:0];\n\
+             endmodule\n",
+            "r[1:2]",
+        ),
+        (
+            "as the target of an assignment, of a vector declared ascending",
+            "module top(input [1:0] a);\n  reg [0:3] r;\n  always @* r[2:1] = a;\nendmodule\n",
+            "r[2:1]",
+        ),
+        (
+            "as the target of an assignment, with bounds a parameter gives",
+            "module top(input [1:0] a);\n  parameter P = 2;\n  reg [3:0] r;\n  always @* \
+             r[P-1:2] = a;\nendmodule\n",
+            "r[P-1:2]",
+        ),
+        (
+            "as the target of an assignment in the branch a constant condition takes",
+            "module top(input [1:0] a);\n  parameter P = 2;\n  reg [3:0] r;\n  always @* \
+             begin\n    if (P == 2) r[P-1:2] = a;\n    else r = a;\n  end\nendmodule\n",
+            "r[P-1:2]",
+        ),
+        (
+            "as the target of an assignment in the untaken `else` of a condition that is not \
+             constant",
+            "module top(input c, input [3:0] a);\n  reg [3:0] r;\n  always @* begin\n    if (c) \
+             r = a;\n    else r[1:2] = a[1:0];\n  end\nendmodule\n",
+            "r[1:2]",
+        ),
+        (
+            "as the target of an assignment, inside a concatenation",
+            "module top(input [1:0] a);\n  reg [1:0] s;\n  reg [3:0] r;\n  always @* {s, \
+             r[1:2]} = a;\nendmodule\n",
+            "r[1:2]",
+        ),
+        (
+            "as the index of a target",
+            "module top(input [3:0] a);\n  reg [3:0] r;\n  always @* r[a[1:2]] = 1'b1;\n\
+             endmodule\n",
+            "a[1:2]",
+        ),
+        (
+            "as the target of an assignment to an element of an unpacked array",
+            "module top(input [3:0] a);\n  reg [3:0] mem [0:1];\n  always @* mem[1][1:2] = \
+             a[1:0];\nendmodule\n",
+            "mem[1][1:2]",
+        ),
+        (
+            "as the target of an assignment to an integer",
+            "module top(input [1:0] a);\n  integer i;\n  always @* i[2:33] = a;\nendmodule\n",
+            "i[2:33]",
+        ),
+        (
+            "as an input port connection",
+            "module leaf(input [1:0] p);\nendmodule\nmodule top(input [3:0] a);\n  leaf \
+             u(.p(a[1:2]));\nendmodule\n",
+            "a[1:2]",
+        ),
+        (
+            "as an output port connection",
+            "module leaf(output [1:0] p);\n  assign p = 2'b01;\nendmodule\nmodule top;\n  \
+             wire [3:0] a;\n  wire [1:0] z;\n  leaf u(.p(a[1:2]));\n  assign z = a[3:2];\n\
+             endmodule\n",
+            "a[1:2]",
+        ),
+        (
+            "in an event control",
+            "module top(a, y);\n  input [3:0] a;\n  output [1:0] y;\n  reg [1:0] y;\n  \
+             always @(a[1:2]) y = a[1:0];\nendmodule\n",
+            "a[1:2]",
+        ),
+        (
+            "as a task output argument",
+            "module top(input [3:0] a);\n  reg [3:0] r;\n  task k;\n    output [1:0] o;\n    \
+             begin\n      o = 2'b01;\n    end\n  endtask\n  always @* k(r[1:2]);\nendmodule\n",
+            "r[1:2]",
+        ),
+        (
+            "as the condition of an `if`",
+            "module top(a, y);\n  input [3:0] a;\n  output y;\n  reg y;\n  always @* if \
+             (a[1:2]) y = 1'b1;\nendmodule\n",
+            "a[1:2]",
+        ),
+        (
+            "as the expression of a `case`",
+            "module top(a, y);\n  input [3:0] a;\n  output y;\n  reg y;\n  always @* case \
+             (a[1:2])\n    2'b00: y = 1'b0;\n    default: y = 1'b1;\n  endcase\nendmodule\n",
+            "a[1:2]",
+        ),
+        (
+            "as a system task argument",
+            "module top(input [3:0] a);\n  initial $display(a[1:2]);\nendmodule\n",
+            "a[1:2]",
+        ),
+        (
+            "as the value of a blocking assignment, which was refused before",
+            "module top(a, y);\n  input [3:0] a;\n  output [1:0] y;\n  reg [1:0] y;\n  \
+             always @* y = a[1:2];\nendmodule\n",
+            "a[1:2]",
+        ),
+        (
+            "as an argument of a function the value of an assignment calls, which was refused \
+             before",
+            "module top(a, y);\n  input [3:0] a;\n  output [1:0] y;\n  reg [1:0] y;\n  \
+             function [1:0] f;\n    input [1:0] x;\n    f = x;\n  endfunction\n  always @* y = \
+             f(a[1:2]);\nendmodule\n",
+            "a[1:2]",
+        ),
+        (
+            "as the value of an assignment in the body of a function, which was refused before",
+            "module top(a, y);\n  input [3:0] a;\n  output [3:0] y;\n  reg [3:0] y;\n  \
+             function [3:0] f;\n    input [3:0] x;\n    f = x[1:2];\n  endfunction\n  \
+             always @* y = f(a);\nendmodule\n",
+            "x[1:2]",
+        ),
+    ];
+    for (where_, text, select) in PROGRAMS {
+        assert_refused_at_the_select(
+            where_,
+            text,
+            select,
+            [(plain, "top.v"), (systemverilog, "top.sv")],
+        );
+    }
+    // A select after a concatenation or after a replication is read as IEEE
+    // 1800 alone, and is laid out `[width-1:0]` (§11.4.12), as the typing
+    // layer reads it in a constant expression.
+    const BRACED: [(&str, &str, &str); 5] = [
+        (
+            "as the value of a continuous assignment, after a concatenation",
+            "module top(input [3:0] a, input [3:0] b, output [1:0] z);\n  assign z = {a, \
+             b}[1:2];\nendmodule\n",
+            "{a, b}[1:2]",
+        ),
+        (
+            "as the value of a continuous assignment, after a replication",
+            "module top(input [3:0] a, output [1:0] z);\n  assign z = {2{a}}[1:2];\n\
+             endmodule\n",
+            "{2{a}}[1:2]",
+        ),
+        (
+            "as the value of a continuous assignment, after a concatenation of selects",
+            "module top(input [3:0] a, input [3:0] b, output [1:0] z);\n  assign z = {a[3:1], \
+             b[1:0]}[1:2];\nendmodule\n",
+            "{a[3:1], b[1:0]}[1:2]",
+        ),
+        (
+            "as the condition of an `if`, after a concatenation",
+            "module top(input [3:0] a, input [3:0] b, output reg y);\n  always @* if \
+             ({a, b}[1:2]) y = 1'b1;\nendmodule\n",
+            "{a, b}[1:2]",
+        ),
+        (
+            "as the value of a blocking assignment, after a concatenation",
+            "module top(input [3:0] a, input [3:0] b, output reg [1:0] z);\n  always @* \
+             z = {a, b}[1:2];\nendmodule\n",
+            "{a, b}[1:2]",
+        ),
+    ];
+    for (where_, text, select) in BRACED {
+        assert_refused_at_the_select(where_, text, select, [(systemverilog, "top.sv")]);
+    }
+}
+
+/// A part select of a statement that cannot run is read whatever the order
+/// of its bounds, as a target and as an index as well as a value (#1071;
+/// `docs/elaboration-coverage/disagreements/1071-reversed-select-untaken-branch.md`),
+/// and one that runs as its declaration does is read: in either direction,
+/// of one bit, with bounds a parameter gives, of an integer, and a slice of
+/// an unpacked array, which is no part select of bits. The programs read as
+/// IEEE 1800 alone hold a select after a concatenation or after a
+/// replication, which the parser reads as IEEE 1800 alone. Each elaborates
+/// with no diagnostic and a complete design.
+#[test]
+fn a_reversed_part_select_of_a_statement_that_cannot_run_is_read_as_a_target_too() {
+    const READ: [&str; 20] = [
+        "module top(input [3:0] a);\n  reg [3:0] r;\n  always @* if (1'b0) r[1:2] = a;\n\
+         endmodule\n",
+        "module top(input [3:0] a);\n  reg [3:0] r;\n  always @* if (1'b0) r[1:2] <= \
+         a[1:0];\nendmodule\n",
+        "module top(input [3:0] a);\n  reg [1:0] s;\n  reg [3:0] r;\n  always @* if (1'b0) \
+         {s, r[1:2]} = a;\nendmodule\n",
+        "module top(input [3:0] a);\n  reg [3:0] r;\n  always @* if (1'b0) r[a[1:2]] = \
+         1'b1;\nendmodule\n",
+        "module top(input [3:0] a);\n  reg [3:0] r;\n  always @* if (1'b0) begin\n    \
+         r[1:2] = a;\n  end\nendmodule\n",
+        "module top(input [3:0] a);\n  reg [3:0] r;\n  parameter P = 2;\n  always @* begin\n  \
+         if (P == 2) r = a;\n    else r[P-1:2] = a[1:0];\n  end\nendmodule\n",
+        "module top(input [3:0] a);\n  reg [3:0] r;\n  parameter P = 2;\n  initial if (P != 2) \
+         r[P-1:2] = a;\nendmodule\n",
+        "module top(a, y);\n  input [3:0] a;\n  output [1:0] y;\n  reg [1:0] y;\n  \
+         parameter P = 2;\n  always @* begin\n    if (P == 2) y = a;\n    else \
+         y = a[P-1:2];\n  end\nendmodule\n",
+        "module top(input [3:0] a, output [1:0] z);\n  assign z = a[2:1];\nendmodule\n",
+        "module top(input [0:3] a, output [1:0] z);\n  assign z = a[1:2];\nendmodule\n",
+        "module top(input [3:0] a, output z);\n  assign z = a[1:1];\nendmodule\n",
+        "module top(input [3:0] a);\n  reg [3:0] r;\n  always @* r[2:1] = a[1:0];\nendmodule\n",
+        "module top(input [1:0] a);\n  reg [0:3] r;\n  always @* r[1:2] = a;\nendmodule\n",
+        "module top(input [3:0] a, output [2:0] z);\n  parameter P = 2;\n  assign z = a[P:0];\n\
+         endmodule\n",
+        "module top(input [2:0] a);\n  parameter P = 2;\n  reg [3:0] r;\n  always @* r[P:0] = \
+         a;\nendmodule\n",
+        "module top(input [1:0] a);\n  integer i;\n  always @* i[2:1] = a;\nendmodule\n",
+        "module top;\n  reg [3:0] w [0:2];\n  reg [3:0] s [0:1];\n  always @* s = w[0:1];\n\
+         endmodule\n",
+        "module top(input [3:0] a, input [1:0] i, output [1:0] z);\n  assign z = a[i +: 2];\n\
+         endmodule\n",
+        "module top(input [3:0] a, output [2:0] z);\n  assign z = a[5:3];\nendmodule\n",
+        "module leaf(input [1:0] p);\nendmodule\nmodule top(input [3:0] a);\n  leaf \
+         u(.p(a[2:1]));\nendmodule\n",
+    ];
+    let readers: [(Reader, &str); 2] = [(plain, "top.v"), (systemverilog, "top.sv")];
+    for text in READ {
+        for (read, file) in readers {
+            let found = read(text);
+            assert!(found.diagnostics.is_empty(), "{file}:\n{}", found.render());
+            assert!(found.design.is_complete(), "{file}:\n{}", found.render());
+        }
+    }
+    const READ_AS_SYSTEMVERILOG: [&str; 4] = [
+        "module top(input [3:0] a, input [3:0] b, output [1:0] z);\n  assign z = {a, \
+         b}[2:1];\nendmodule\n",
+        "module top(input [3:0] a, output [1:0] z);\n  assign z = {2{a}}[5:4];\nendmodule\n",
+        "module top(input [3:0] a, input [3:0] b, output z);\n  assign z = {a, b}[3:3];\n\
+         endmodule\n",
+        "module top(input [3:0] a, input [3:0] b, output reg [1:0] z);\n  parameter P = 2;\n  \
+         always @* begin\n    if (P == 2) z = a;\n    else z = {a, b}[1:2];\n  end\nendmodule\n",
+    ];
+    for text in READ_AS_SYSTEMVERILOG {
+        let found = systemverilog(text);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
     }
 }
 

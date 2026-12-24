@@ -199,7 +199,7 @@ impl Elaborator<'_> {
 
     /// The bits an actual holds, counted from its least significant bit;
     /// `None` for an expression whose width elaboration does not read.
-    fn connection_width(&self, expr: ExprId) -> Option<u64> {
+    pub(super) fn connection_width(&self, expr: ExprId) -> Option<u64> {
         let design = self.design();
         match &design.expr(expr).kind {
             ExprKind::Const(Const::Int { value, .. }) => Some(u64::from(value.width())),

@@ -1631,22 +1631,16 @@ impl Evaluator<'_> {
             ([msb, lsb], None) => match (self.index(msb), self.index(lsb)) {
                 (Index::Known { number: msb, .. }, Index::Known { number: lsb, .. }) => {
                     // The bounds run in the direction the dimension was declared.
-                    let wrong_way = if layout.range.is_ascending() {
-                        msb > lsb
-                    } else {
-                        msb < lsb
-                    };
                     // The standard gives no exception for a statement that
                     // cannot run (IEEE 1800-2017 §11.5.1). Icarus Verilog 13.0
                     // reads the select in the branch a constant condition of an
                     // `if` leaves, and so does elaboration there, as
                     // `docs/elaboration-coverage/disagreements/1071-reversed-select-untaken-branch.md`
                     // records.
-                    if wrong_way && !self.in_untaken_branch(select) {
-                        return Err(self.error(
-                            select.text_range(),
-                            "the left bound of a part-select is on the wrong side of its right bound for the declared direction",
-                        ));
+                    let reversed = reversed_part_select(ty, msb, lsb)
+                        .filter(|_| !self.in_untaken_branch(select));
+                    if let Some(message) = reversed {
+                        return Err(self.error(select.text_range(), message));
                     }
                     (Some(layout.offset(lsb)), Some(Range::new(msb, lsb)))
                 }
@@ -1853,6 +1847,26 @@ impl Evaluator<'_> {
     }
 }
 
+/// The diagnostic of the part select `[msb:lsb]` of a value of type `ty`
+/// whose bounds run against the direction its first packed dimension was
+/// declared (IEEE 1800-2017 §11.5.1): the first bound shall address a more
+/// significant bit than the second. `None` where the bounds run as
+/// declared, and for a type a part select of bits does not read: an
+/// unpacked array, whose `[lo:hi]` is a slice, a string, an error or a
+/// type with no bits. One rule for the typing layer and for lowering,
+/// which reads it where no typing query stands.
+pub(crate) fn reversed_part_select(ty: &DataType, msb: i128, lsb: i128) -> Option<&'static str> {
+    if ty.array().is_some() || *ty == DataType::String || ty.bit_width().is_none() {
+        return None;
+    }
+    PackedLayout::of(ty)
+        .part_select_reversed(msb, lsb)
+        .then_some(
+            "the left bound of a part-select is on the wrong side of its right bound for the \
+             declared direction",
+        )
+}
+
 /// How the first packed dimension of an integral type is laid out in its
 /// bits: the declared range, the element of one index, and what follows.
 struct PackedLayout {
@@ -1916,6 +1930,16 @@ impl PackedLayout {
             rest: Vec::new(),
             element_width: 1,
             bits: true,
+        }
+    }
+
+    /// Whether the bounds of the part select `[msb:lsb]` run against the
+    /// direction the dimension was declared (IEEE 1800-2017 §11.5.1).
+    fn part_select_reversed(&self, msb: i128, lsb: i128) -> bool {
+        if self.range.is_ascending() {
+            msb > lsb
+        } else {
+            msb < lsb
         }
     }
 

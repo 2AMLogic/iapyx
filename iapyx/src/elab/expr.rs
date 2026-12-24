@@ -441,7 +441,7 @@ impl Elaborator<'_> {
             .collect();
         match bounds.as_slice() {
             [(_, index)] => Some(Select::Bit(*index)),
-            [(_, first), (_, second)] => {
+            [(msb, first), (lsb, second)] => {
                 let select = match token {
                     Some(PLUS_COLON) => Select::Up {
                         base: *first,
@@ -456,6 +456,14 @@ impl Elaborator<'_> {
                         right: *second,
                     },
                 };
+                if let Select::Part { .. } = select {
+                    self.refuse_reversed_part_select(
+                        ctx,
+                        node,
+                        base,
+                        [(msb, *first), (lsb, *second)],
+                    );
+                }
                 if ctx.initializer.is_some() {
                     self.check_initializer_slice(ctx, node, base, &bounds, &select);
                 }
@@ -467,6 +475,77 @@ impl Elaborator<'_> {
                 None
             }
         }
+    }
+
+    /// Refuses a part select whose bounds run against the direction of the
+    /// declaration (IEEE 1800-2017 §11.5.1), at the select. Lowering reads
+    /// it in every position it lowers a select, a value or a target, where
+    /// the typing layer is asked about the value of an assignment alone.
+    /// It is read where lowering knows the type of what is selected and
+    /// both bounds; a select of a statement that cannot run is read
+    /// whatever the order of its bounds, as the typing layer reads it
+    /// ([`Self::lower_untaken`]).
+    fn refuse_reversed_part_select(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        base: ExprId,
+        bounds: [(&SyntaxNode, ExprId); 2],
+    ) {
+        if self.in_untaken_branch(node) {
+            return;
+        }
+        let Some(ty) = self.stored_type(base).or_else(|| self.braced_type(base)) else {
+            return;
+        };
+        let [(msb, left), (lsb, right)] = bounds;
+        let Some((msb, lsb)) = self
+            .select_constant(ctx, msb, left)
+            .zip(self.select_constant(ctx, lsb, right))
+        else {
+            return;
+        };
+        if let Some(message) = crate::typing::reversed_part_select(&ty, msb, lsb) {
+            self.error(Code::Assignment, self.loc(node), message.to_owned());
+        }
+    }
+
+    /// The type a part select of a concatenation or of a replication takes
+    /// its direction from: the unsigned vector of the bits it holds,
+    /// `[width-1:0]` (IEEE 1800-2017 §11.4.12), where lowering reads that
+    /// width. `None` for anything else, and for one of no bit.
+    fn braced_type(&self, expr: ExprId) -> Option<DataType> {
+        match self.design().expr(expr).kind {
+            ExprKind::Concat(_) | ExprKind::Replicate { .. } => {}
+            _ => return None,
+        }
+        let width = u32::try_from(self.connection_width(expr)?).ok()?;
+        (width > 0).then(|| DataType::vector(width, Sign::Unsigned))
+    }
+
+    /// The value of a constant operand of a select: a literal from what
+    /// lowering holds, and any other constant expression, a parameter or a
+    /// specparam among them (IEEE 1800-2017 §11.5.1), read in the scope of
+    /// the select without publishing what the reading reports. `None`
+    /// where it is not a constant the instance knows.
+    fn select_constant(&self, ctx: Ctx, node: &SyntaxNode, lowered: ExprId) -> Option<i128> {
+        if let Some(value) = self.design_constant(lowered) {
+            return Some(value);
+        }
+        let loc = self.loc(node);
+        plan::expression_resolved(
+            self.hierarchy,
+            ctx.plan_scope,
+            node,
+            None,
+            plan::Site {
+                reference: Some(loc),
+                in_specparam: true,
+                declaration: &|name| self.procedural_declaration(ctx, name, loc),
+            },
+        )
+        .value
+        .to_i128()
     }
 
     // ---- calls ----------------------------------------------------------
