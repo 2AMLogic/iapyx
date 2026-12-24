@@ -6320,6 +6320,64 @@ fn a_reversed_part_select_of_a_statement_that_cannot_run_is_read_as_a_target_too
     }
 }
 
+/// The typing layer's other findings in the value of an assignment are
+/// reported beside the reversed part select lowering reported: the select
+/// is the layer's own error, reported once, and it holds back no error
+/// that stands elsewhere in the value. Each program is read as Verilog-2005
+/// and as IEEE 1800, and its errors are as many as the needles it names.
+#[test]
+fn an_error_beside_a_reversed_part_select_in_the_value_of_an_assignment_is_still_reported() {
+    // (the program, each error as the needle its `[` stands at and its message)
+    const PROGRAMS: [(&str, [(&str, &str); 2]); 2] = [
+        (
+            "module top(a, y);\n  input [3:0] a;\n  output [1:0] y;\n  reg [1:0] y;\n  \
+             real r;\n  always @* y = a[1:2] + r[1];\nendmodule\n",
+            [
+                (
+                    "a[1:2]",
+                    "the left bound of a part-select is on the wrong side of its right \
+                     bound for the declared direction",
+                ),
+                ("r[1]", "`real` has no bits to select"),
+            ],
+        ),
+        (
+            "module top(a, y);\n  input [3:0] a;\n  output [1:0] y;\n  reg [1:0] y;\n  \
+             real r;\n  wire [1:0] w = a[1:2];\n  always @* y = w + r[1];\nendmodule\n",
+            [
+                (
+                    "a[1:2]",
+                    "the left bound of a part-select is on the wrong side of its right \
+                     bound for the declared direction",
+                ),
+                ("r[1]", "`real` has no bits to select"),
+            ],
+        ),
+    ];
+    let readers: [(Reader, &str); 2] = [(plain, "top.v"), (systemverilog, "top.sv")];
+    for (text, errors) in PROGRAMS {
+        for (read, file) in readers {
+            let found = read(text);
+            let expected: Vec<String> = errors
+                .iter()
+                .map(|(needle, message)| {
+                    let at = text.find(needle).expect("the program writes the needle")
+                        + needle.rfind('[').unwrap();
+                    let line = text[..at].matches('\n').count() + 1;
+                    let column = at - text[..at].rfind('\n').map_or(0, |at| at + 1) + 1;
+                    format!("{file}:{line}:{column}: {message}")
+                })
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                expected,
+                "read as {file}:\n{}",
+                found.render()
+            );
+        }
+    }
+}
+
 /// `c ? a : b` is read through the typing layer's evaluator (IEEE 1364-2005
 /// §5.1.9; IEEE 1800-2017 §11.4.11): the arm a known condition selects is
 /// evaluated and the other is typed and not run, so a name of a net or a

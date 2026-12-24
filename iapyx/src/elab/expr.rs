@@ -480,7 +480,8 @@ impl Elaborator<'_> {
     /// Refuses a part select whose bounds run against the direction of the
     /// declaration (IEEE 1800-2017 §11.5.1), at the select. Lowering reads
     /// it in every position it lowers a select, a value or a target, where
-    /// the typing layer is asked about the value of an assignment alone.
+    /// the typing layer is asked about the value of an assignment alone
+    /// and finds the same error: there it is this report alone.
     /// It is read where lowering knows the type of what is selected and
     /// both bounds; a select of a statement that cannot run is read
     /// whatever the order of its bounds, as the typing layer reads it
@@ -506,7 +507,9 @@ impl Elaborator<'_> {
             return;
         };
         if let Some(message) = crate::typing::reversed_part_select(&ty, msb, lsb) {
-            self.error(Code::Assignment, self.loc(node), message.to_owned());
+            let loc = self.loc(node);
+            self.reversed_part_selects.insert(loc);
+            self.error(Code::Assignment, loc, message.to_owned());
         }
     }
 
@@ -960,17 +963,29 @@ impl Elaborator<'_> {
     }
 
     /// Whether an error was reported inside `loc`, held back for a call or
-    /// not.
-    fn reported_in(&self, loc: Loc) -> bool {
+    /// not, apart from a reversed part select lowering reported
+    /// ([`Self::refuse_reversed_part_select`]): that one is the typing
+    /// layer's own finding in the value of an assignment, at the same
+    /// place, so it is neither reported again from there nor a reason to
+    /// hold back the rest of what the layer found.
+    fn reported_in_apart_from_selects(&self, loc: Loc) -> bool {
         let within = |diagnostic: &Diagnostic| {
             diagnostic.severity == Severity::Error
                 && diagnostic.loc.is_some_and(|at| loc.contains(at))
+                && !self.is_reversed_part_select(diagnostic)
         };
         self.diagnostics.iter().any(within)
             || self
                 .deferring
                 .as_ref()
                 .is_some_and(|deferred| deferred.iter().any(within))
+    }
+
+    /// Whether `diagnostic` is a reversed part select lowering reported.
+    fn is_reversed_part_select(&self, diagnostic: &Diagnostic) -> bool {
+        diagnostic
+            .loc
+            .is_some_and(|at| self.reversed_part_selects.contains(&at))
     }
 
     /// A variable takes a value assignment-compatible with its type (IEEE
@@ -1020,15 +1035,17 @@ impl Elaborator<'_> {
         // Lowering reports a name that resolves to nothing and a construct
         // it does not read. A slice of an unpacked array is typed from what
         // is lowered, and what the evaluator says of its expression is not
-        // an error of the source.
+        // an error of the source. A reversed part select the layer finds is
+        // lowering's report already.
         if let Err(found) = &queried {
-            if !self.has_array_slice(rhs) && !self.reported_in(loc) {
+            if !self.has_array_slice(rhs) && !self.reported_in_apart_from_selects(loc) {
                 for diagnostic in found {
                     // A call the evaluator reads as a constant function
                     // reports what the callee declares; that is the
                     // callee's, where the callee stands.
                     if diagnostic.code == Code::Unsupported
                         || self.reads_reference_at(diagnostic.loc)
+                        || self.is_reversed_part_select(diagnostic)
                     {
                         continue;
                     }

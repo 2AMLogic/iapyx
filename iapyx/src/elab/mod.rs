@@ -255,6 +255,12 @@ pub(crate) struct Elaborator<'a> {
     reported: std::collections::HashSet<(Severity, Code, Option<Loc>, String)>,
     /// Where each error reported begins, by unit.
     errors_at: std::collections::HashSet<(u32, u32)>,
+    /// Where lowering refused a reversed part select
+    /// ([`Self::refuse_reversed_part_select`]): the typing layer finds the
+    /// same error in the value of an assignment, and it stands to the
+    /// typing query neither as one to report again nor as one to hold back
+    /// the rest of what the layer found.
+    reversed_part_selects: std::collections::HashSet<Loc>,
     /// Where each call of a task that stands where a task cannot begins
     /// ([`Self::refuse_call`]): it is one error, from the constant
     /// evaluator, which can report the name alone, or from the lowering,
@@ -358,6 +364,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         procedural_blocks: HashMap::new(),
         reported: std::collections::HashSet::new(),
         errors_at: std::collections::HashSet::new(),
+        reversed_part_selects: std::collections::HashSet::new(),
         refused_calls: std::collections::HashSet::new(),
         bodies: Vec::new(),
         unreached: BTreeMap::new(),
