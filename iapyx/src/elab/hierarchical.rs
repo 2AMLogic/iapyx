@@ -15,13 +15,15 @@ use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
 use super::decl::ConstantSite;
-use super::stmt::EventOperand;
+use super::stmt::{
+    foreach_dimensions, foreach_no_dimension, foreach_past_dimensions, EventOperand,
+};
 use super::subroutine::HeldCall;
 use super::{plan, Ctx, Elaborator, LexicalDeclaration, NonValueName};
 use crate::design::{
     path_segments, ClockingDirection, ClockingId, ClockingVar, Code, DefKind, Design, Diagnostic,
-    Edge, Element, ExprId, ExprKind, Found, InstanceId, Loc, ObjKind, ObjectId, ScopeId, Section,
-    StmtId, StmtKind, SubroutineId, SubroutineKind,
+    Edge, Element, ExprId, ExprKind, Found, InstanceId, Loc, LoopDimension, LoopVariable, ObjKind,
+    ObjectId, ScopeId, Section, StmtId, StmtKind, SubroutineId, SubroutineKind,
 };
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{hierarchical_name_error, identifier_key};
@@ -217,6 +219,27 @@ enum Check {
     },
     /// The operand of a bit-vector query is no string.
     BitQuery { name: String, operand: ExprId },
+    /// A `foreach` over an array named through a hierarchy: its loop
+    /// variables take the dimensions of the array its path names.
+    Foreach {
+        stmt: StmtId,
+        array: ExprId,
+        array_loc: Loc,
+        path: String,
+        waiting: Vec<AwaitedVariable>,
+    },
+}
+
+/// A loop variable of a `foreach` over an array named through a hierarchy,
+/// whose dimension waits for the object the path names: the position of its
+/// slot in the header, the variable, where it declares nothing for a
+/// reason already reported, and where its name is written.
+#[derive(Clone, Debug)]
+pub(super) struct AwaitedVariable {
+    pub index: usize,
+    pub var: Option<ObjectId>,
+    pub name: String,
+    pub loc: Loc,
 }
 
 /// The hierarchical names met so far, in the order they were lowered.
@@ -503,6 +526,27 @@ impl Elaborator<'_> {
             Check::BitQuery {
                 name: name.to_owned(),
                 operand,
+            },
+        );
+    }
+
+    pub(super) fn check_foreach_later(
+        &mut self,
+        ctx: Ctx,
+        stmt: StmtId,
+        array: ExprId,
+        array_loc: Loc,
+        path: String,
+        waiting: Vec<AwaitedVariable>,
+    ) {
+        self.check_later(
+            ctx,
+            Check::Foreach {
+                stmt,
+                array,
+                array_loc,
+                path,
+                waiting,
             },
         );
     }
@@ -1821,7 +1865,74 @@ impl Elaborator<'_> {
                 }
             }
             Check::BitQuery { name, operand } => self.check_string_operand(&name, operand),
+            Check::Foreach {
+                stmt,
+                array,
+                array_loc,
+                path,
+                waiting,
+            } => self.check_foreach(stmt, array, array_loc, &path, &waiting),
         }
+    }
+
+    /// A `foreach` over an array named through a hierarchy, `foreach
+    /// (u.a[j])` (IEEE 1800 §12.7.3; A.6.8), once every path names what it
+    /// leads to: the loop variables take the dimensions of the array in the
+    /// instance its path leads to, counted as a `foreach` counts them, the
+    /// characters of a string among them. The rules of the header are read
+    /// as they are where the array is declared around the loop. A path
+    /// that leads nowhere was reported where it stands; one that leads to
+    /// what is no array is an error at its name.
+    fn check_foreach(
+        &mut self,
+        stmt: StmtId,
+        array: ExprId,
+        array_loc: Loc,
+        path: &str,
+        waiting: &[AwaitedVariable],
+    ) {
+        let object = match self.design().expr(array).kind {
+            ExprKind::Ref(object) => object,
+            ExprKind::Unsupported => return,
+            _ => {
+                self.error(Code::Loop, array_loc, foreach_no_dimension(path));
+                return;
+            }
+        };
+        let ty = self.design().r#type(self.design().object(object).ty);
+        if ty.is_error() {
+            return;
+        }
+        let dimensions = foreach_dimensions(ty);
+        let characters = (ty.element == Element::String).then_some(dimensions.len());
+        let count = dimensions.len() + usize::from(characters.is_some());
+        if count == 0 {
+            self.error(Code::Loop, array_loc, foreach_no_dimension(path));
+            return;
+        }
+        let mut statement = self.design().stmt(stmt).clone();
+        let StmtKind::Foreach { vars, .. } = &mut statement.kind else {
+            unreachable!("a `foreach` over an array through a hierarchy is held as a `foreach`");
+        };
+        for waited in waiting {
+            let Some(var) = waited.var else {
+                continue;
+            };
+            let dim = if characters == Some(waited.index) {
+                LoopDimension::Characters
+            } else if let Some(dim) = dimensions.get(waited.index).copied() {
+                LoopDimension::Bounds(dim)
+            } else {
+                self.error(
+                    Code::Loop,
+                    waited.loc,
+                    foreach_past_dimensions(&waited.name, waited.index, path, count),
+                );
+                continue;
+            };
+            vars[waited.index] = Some(LoopVariable { var, dim });
+        }
+        self.builder.set_stmt(stmt, statement);
     }
 }
 

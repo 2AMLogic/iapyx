@@ -137,17 +137,21 @@ pub(crate) fn refusals(body: Body, statements: impl Iterator<Item = ast::Stmt>) 
 /// the order of the header: `array` is the array the header names, and
 /// `slots` its loop variables, `None` for an empty slot. A name is compared
 /// by `identifier_key`, so an escaped identifier is the simple identifier
-/// it spells (IEEE 1364-2005 §2.7.1).
+/// it spells (IEEE 1364-2005 §2.7.1). An array named through a hierarchy,
+/// `u.a[i]`, has the identifier of its last name, `a` (IEEE 1800 §12.7.3,
+/// A.6.8).
 pub(crate) fn loop_variables(
     array: Option<&ast::PathExpr>,
     slots: &[Option<SyntaxNode>],
 ) -> Vec<(SyntaxNode, Rule)> {
-    let array = array.and_then(|path| path.name()).map(identifier_key);
+    let array = array
+        .and_then(|path| path.segments().last())
+        .map(|last| identifier_key(&last).to_owned());
     let mut seen: Vec<(TextRange, String)> = Vec::new();
     let mut refused = Vec::new();
     for variable in slots.iter().flatten() {
         let key = identifier_key(variable.text());
-        if Some(key) == array {
+        if array.as_deref() == Some(key) {
             refused.push((variable.clone(), Rule::LoopVariableOfArray));
         }
         if let Some((first, _)) = seen.iter().rev().find(|(_, name)| name == key) {

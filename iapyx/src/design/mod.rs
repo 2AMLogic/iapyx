@@ -53,8 +53,9 @@ pub use specify::{
     TimingCheckEvent, TimingCheckKind,
 };
 pub use stmt::{
-    AssertionKind, CaseArm, CaseKind, Deferred, Delay, Edge, EventControl, Join, LoopVariable,
-    ProcdAssignKind, Qualifier, RandCaseArm, Sensitivity, Stmt, StmtKind, TimingControl,
+    AssertionKind, CaseArm, CaseKind, Deferred, Delay, Edge, EventControl, Join, LoopDimension,
+    LoopVariable, ProcdAssignKind, Qualifier, RandCaseArm, Sensitivity, Stmt, StmtKind,
+    TimingControl,
 };
 pub use types::{
     Charge, Dim, Direction, Drive, Element, NetType, Scale, Strength, TimeScale, TimeUnit, Type,

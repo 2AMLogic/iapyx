@@ -1211,15 +1211,19 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `StmtKind::Foreach` holds the array, an expression lowered in the scope
   the loop stands in; the statement; and one entry for each slot of the
   header, in the order the slots are written: a `LoopVariable`, the
-  variable and the dimension it iterates, or nothing for a slot left
-  empty, which iterates no dimension. The dimensions of the array are
+  variable and the `LoopDimension` it iterates, or nothing for a slot
+  left empty, which iterates no dimension. A dimension is the `Bounds` of
+  one of the declaration or the `Characters` of a string. The dimensions
+  of the array are
   counted as §20.7 numbers them: the unpacked dimensions as they are
   written, then the packed ones, and after them the bits of an integer
   atom, `[31:0]` for an `int`. A loop variable takes the indices of its
   dimension from the left bound to the right bound, `5`, `4`, `3` for
   `[5:3]` and `0`, `1` for `[2]`, and the first loop variable is the
   outermost loop. The bounds are those of the instance the loop stands in,
-  so a dimension a parameter gives differs from instance to instance. The
+  so a dimension a parameter gives differs from instance to instance, and
+  for an array named through a hierarchy, those of the instance its path
+  leads to. The
   loop opens a scope without a name for its loop variables, as a `for`
   header that declares does: each is an `int` variable of that scope,
   hides a name of the scopes around the loop, is no name after the loop,
@@ -1245,12 +1249,21 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   variable named twice is a
   name declared twice in one scope, and a loop variable is read-only: an
   assignment, an increment or a `force` that writes one is an error at
-  the target. The statement is held with each of these errors. Three
-  forms are not read, and each is reported as not elaborated yet where it
-  stands: a select of an array as the array, `foreach (m[1][j])`; an
-  array through a hierarchy, `foreach (u.a[j])`; and a loop variable over
-  the characters of a string, the one dimension §20.7 gives the string
-  data type, whose bounds are known only as the design runs. A loop over a dynamic array, a queue or an associative array is
+  the target. The statement is held with each of these errors. A loop
+  variable over the characters of a string, `foreach (str[i])`, iterates
+  the one dimension §20.7 gives the string data type, which no
+  declaration bounds: the design holds it as `LoopDimension::Characters`,
+  the variable takes the index of each character, and how many a string
+  holds is known as the design runs. An array named through a hierarchy,
+  `foreach (u.a[j])` (A.6.8), is held as the object of the instance its
+  path leads to, once every path names what it leads to, and its loop
+  variables take the dimensions of the array as that instance declares
+  them; the rules of the header are read with it, a loop variable with
+  the name of the array being compared with the identifier of the last
+  name of the path, and a path that leads nowhere being an error at the
+  name as any hierarchical name is. One form is not read, and it is
+  reported as not elaborated yet where it stands: a select of an array as
+  the array, `foreach (m[1][j])`. A loop over a dynamic array, a queue or an associative array is
   left unread with the declaration of its array, which is reported.
   Whether the kernel runs the loop as the standard says, and what each
   loop variable holds in a pass, is for the kernel to check as the design
@@ -1268,10 +1281,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   Verilog 13.0 reads it where the header names a loop variable and stops
   with a fault of the tool where it names none; both refuse a loop over a
   scalar or an event that names no loop variable, and a loop variable
-  past the characters of a string; Verilator reads a select and an array through a
-  hierarchy as the array, where Icarus Verilog refuses each with a syntax
-  error; and Verilator iterates the characters of a string, where Icarus
-  Verilog runs the statement once.
+  past the characters of a string; Verilator reads a select of an array
+  and an array through a hierarchy as the array, where Icarus Verilog
+  refuses each with a syntax error, and Verilator iterates the characters
+  of a string, where Icarus Verilog runs the statement once; the loop
+  through a hierarchy and the one over the characters are held as
+  Verilator runs them.
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records it.
 - **Generate constructs.** The initialization and the step of a loop

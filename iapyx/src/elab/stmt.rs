@@ -11,15 +11,15 @@ use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
 use iapyx_value::Vec4;
 
 use super::expr::binary_op;
-use super::hierarchical::HierarchicalNames;
+use super::hierarchical::AwaitedVariable;
 use super::plan;
 use super::{Ctx, Elaborator};
 use crate::body_rules::{Rule, Timing};
 use crate::design::{
     AssertionKind, BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Deferred, Delay, Dim, Edge,
-    Element, EventControl, Expr, ExprId, ExprKind, Join, Loc, LoopVariable, ObjKind, Object,
-    ProcdAssignKind, Qualifier, RandCaseArm, Scope, ScopeId, Section, Sensitivity, Severity, Stmt,
-    StmtId, StmtKind, SubroutineKind, TimingControl, Type,
+    Element, EventControl, Expr, ExprId, ExprKind, Join, Loc, LoopDimension, LoopVariable, ObjKind,
+    Object, ProcdAssignKind, Qualifier, RandCaseArm, Scope, ScopeId, Section, Sensitivity,
+    Severity, Stmt, StmtId, StmtKind, SubroutineKind, TimingControl, Type,
 };
 use crate::typing::data_type::DataType;
 
@@ -74,7 +74,7 @@ impl Elaborator<'_> {
                 body: self.body(ctx, statement.syntax()),
             },
             WrittenKind::DoWhile(statement) => self.do_while(ctx, statement.syntax()),
-            WrittenKind::Foreach(statement) => self.foreach_stmt(ctx, statement.syntax()),
+            WrittenKind::Foreach(statement) => return self.foreach_stmt(ctx, statement.syntax()),
             WrittenKind::Repeat(statement) => StmtKind::Repeat {
                 count: self.condition(ctx, statement.syntax()),
                 body: self.body(ctx, statement.syntax()),
@@ -168,17 +168,20 @@ impl Elaborator<'_> {
     /// scope without a name, as a `for` header that declares does, and each
     /// loop variable is an `int` of that scope: a name of the loop alone,
     /// which hides the name around it and is read-only in the statement.
-    /// The array is read in the scope the loop stands in.
+    /// The array is read in the scope the loop stands in; an array named
+    /// through a hierarchy, `u.a[j]` (A.6.8), names its object once every
+    /// scope is declared, and the dimensions of its loop variables wait
+    /// with it, read in the instance the path leads to.
     ///
     /// The dimensions are the unpacked dimensions of the array, then its
     /// packed dimensions, each iterated from its left bound to its right
     /// bound, read in each instance, and the characters of a string are one
-    /// more dimension after them. An empty slot skips its dimension. An
-    /// array with no dimension is an error at its name, whatever the header
-    /// names; a loop variable at a position past the dimensions of the
-    /// array, and one with the name of the array, are errors where they
-    /// stand.
-    fn foreach_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+    /// more dimension after them, which no declaration bounds. An empty
+    /// slot skips its dimension. An array with no dimension is an error at
+    /// its name, whatever the header names; a loop variable at a position
+    /// past the dimensions of the array, and one with the name of the
+    /// array, are errors where they stand.
+    fn foreach_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtId {
         let statement = ast::ForeachStmt::from_syntax(node.clone());
         let loc = self.loc(node);
         let Some(path) = statement.array() else {
@@ -187,21 +190,19 @@ impl Elaborator<'_> {
                 loc,
                 "a `foreach` that names no array",
             );
-            return StmtKind::Unsupported;
+            return self.unread_stmt(loc);
         };
         let array_loc = self.loc(path.syntax());
-        let array_ctx = ctx.with_names(HierarchicalNames::Unread(
-            Section::SvStatements,
-            "a `foreach` over an array named through a hierarchy",
-        ));
-        let array = self.lower_expr(array_ctx, path.syntax());
+        let array = self.lower_expr(ctx, path.syntax());
         // The dimensions of the array, when elaboration reads its type: an
         // array that was not read was reported where it stands. The
         // characters of a string are no dimension of a declaration: they
         // are one more dimension, after the declared ones (IEEE 1800
-        // §20.7), which `characters` holds the position of.
+        // §20.7), which `characters` holds the position of. A name through
+        // a hierarchy awaits its object.
         let mut characters = None;
-        let dimensions = match self.design().expr(array).kind {
+        let mut awaited = false;
+        let dimensions: Option<Vec<Dim>> = match self.design().expr(array).kind {
             ExprKind::Ref(object) => {
                 let ty = self.design().r#type(self.design().object(object).ty);
                 (!ty.is_error()).then(|| {
@@ -209,6 +210,10 @@ impl Elaborator<'_> {
                     characters = (ty.element == Element::String).then_some(dimensions.len());
                     dimensions
                 })
+            }
+            ExprKind::Unsupported if self.is_reference(array) => {
+                awaited = true;
+                None
             }
             ExprKind::Unsupported => None,
             _ => {
@@ -231,18 +236,16 @@ impl Elaborator<'_> {
             self.error(
                 Code::Loop,
                 array_loc,
-                format!(
-                    "`{}` has no dimension: the array of a `foreach` is an identifier that \
-                     designates an array (IEEE 1800 §12.7.3)",
-                    path.syntax().text()
-                ),
+                foreach_no_dimension(path.syntax().text()),
             );
         }
-        let mut unread = dimensions.is_none();
+        let unread = dimensions.is_none() && !awaited;
         let mut inner = ctx;
         self.open_block_scope(&mut inner, String::new(), node, loc);
         let int = self.scalar(Element::Int);
         let mut vars = Vec::new();
+        // The loop variables whose dimension waits for the array.
+        let mut waiting = Vec::new();
         for (index, slot) in statement.loop_variable_slots().into_iter().enumerate() {
             let Some(written) = slot else {
                 vars.push(None);
@@ -301,30 +304,26 @@ impl Elaborator<'_> {
                 Some(dimensions) => {
                     let dim = dimensions.get(index).copied();
                     if characters == Some(index) {
-                        unread = true;
-                        self.unsupported(
-                            Section::SvStatements,
-                            name_loc,
-                            "a `foreach` over the characters of a string",
-                        );
-                    } else if dim.is_none() && count > 0 {
-                        self.error(
-                            Code::Loop,
-                            name_loc,
-                            format!(
-                                "`{name}` is the loop variable of dimension {} and `{}` has \
-                                 {}: a `foreach` names no more loop variables than its array \
-                                 has dimensions (IEEE 1800 §12.7.3)",
-                                index + 1,
-                                path.syntax().text(),
-                                match count {
-                                    1 => "1 dimension".to_owned(),
-                                    count => format!("{count} dimensions"),
-                                }
-                            ),
-                        );
+                        Some(LoopDimension::Characters)
+                    } else {
+                        if dim.is_none() && count > 0 {
+                            self.error(
+                                Code::Loop,
+                                name_loc,
+                                foreach_past_dimensions(name, index, path.syntax().text(), count),
+                            );
+                        }
+                        dim.map(LoopDimension::Bounds)
                     }
-                    dim
+                }
+                None if awaited => {
+                    waiting.push(AwaitedVariable {
+                        index,
+                        var,
+                        name: name.to_owned(),
+                        loc: name_loc,
+                    });
+                    None
                 }
                 None => None,
             };
@@ -332,13 +331,27 @@ impl Elaborator<'_> {
         }
         let body = self.body(inner, node);
         if unread {
-            return StmtKind::Unsupported;
+            return self.unread_stmt(loc);
         }
-        StmtKind::Foreach {
-            array,
-            vars: vars.into_boxed_slice(),
-            body,
+        let id = self.builder.add_stmt(Stmt {
+            kind: StmtKind::Foreach {
+                array,
+                vars: vars.into_boxed_slice(),
+                body,
+            },
+            loc,
+        });
+        if awaited {
+            self.check_foreach_later(
+                ctx,
+                id,
+                array,
+                array_loc,
+                path.syntax().text().to_owned(),
+                waiting,
+            );
         }
+        id
     }
 
     /// `break;` jumps out of the enclosing loop, and `continue;` jumps to
@@ -1852,13 +1865,42 @@ impl Elaborator<'_> {
     }
 }
 
+/// The error of an array of a `foreach` that has no dimension, whatever
+/// its header names (IEEE 1800 §12.7.3).
+pub(super) fn foreach_no_dimension(path: &str) -> String {
+    format!(
+        "`{path}` has no dimension: the array of a `foreach` is an identifier that designates \
+         an array (IEEE 1800 §12.7.3)"
+    )
+}
+
+/// The error of a loop variable of a `foreach` at the position `index`
+/// of its header, past the `count` dimensions of its array (IEEE 1800
+/// §12.7.3).
+pub(super) fn foreach_past_dimensions(
+    name: &str,
+    index: usize,
+    path: &str,
+    count: usize,
+) -> String {
+    format!(
+        "`{name}` is the loop variable of dimension {} and `{path}` has {}: a `foreach` names \
+         no more loop variables than its array has dimensions (IEEE 1800 §12.7.3)",
+        index + 1,
+        match count {
+            1 => "1 dimension".to_owned(),
+            count => format!("{count} dimensions"),
+        }
+    )
+}
+
 /// The dimensions a `foreach` over a value of the type `ty` iterates,
 /// outermost first: its unpacked dimensions, then its packed dimensions,
 /// where an integer atom type has the implicit range of its width (IEEE
 /// 1800 §6.3.2, §12.7.3). A scalar, a real and an event have none. A
 /// string has none of these either: its characters are a dimension no
 /// declaration bounds (§20.7), which the loop counts after these.
-fn foreach_dimensions(ty: &Type) -> Vec<Dim> {
+pub(super) fn foreach_dimensions(ty: &Type) -> Vec<Dim> {
     let mut dimensions = ty.unpacked.clone();
     dimensions.extend(ty.packed.iter().copied());
     if let Some(bits) = ty.element.bits().filter(|&bits| bits > 1) {
