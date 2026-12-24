@@ -1,3 +1,0 @@
-| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
-|---|---|---|---|---|
-| A `disable` through a hierarchy of a task no call reaches: `disable u.tk;` with nothing calling `tk` | reads it, and the statement ends nothing | reads it | reports the statement as not elaborated yet: the task has no body in the design to disable | A subroutine nothing calls keeps its body out of the design, as elaboration reads the same statement without a hierarchy. The regression is `tests/elaboration_differential/hierarchical_calls_and_disables.rs::disables_through_a_hierarchy_the_references_read_apart_are_recorded`. Measured on 2026-12-23 with Icarus Verilog 13.0 and Verilator 5.054 |

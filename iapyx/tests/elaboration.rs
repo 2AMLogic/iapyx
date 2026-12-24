@@ -39875,19 +39875,27 @@ fn a_disable_through_a_hierarchy_ends_the_block_or_the_task_its_path_leads_to() 
         targets[4],
         ("$root.top.own".to_owned(), targets[3].1.clone())
     );
-    // A task only a hierarchical `disable` names is not reached by it.
+    // A task only a hierarchical `disable` names is not reached by it: it
+    // has no body in the design, and the statement ends nothing, as both
+    // references read it.
     let found = systemverilog(
         &source.replace("initial begin : own u.tk; end", "initial begin : own ; end"),
     );
     let errors = problems(&found, Severity::Error);
-    assert_eq!(errors.len(), 2, "{}", found.render());
-    for error in &errors {
-        assert!(
-            error.contains("a disable of a task no call reaches through a hierarchy")
-                || error.contains("a disable through what is not elaborated"),
-            "{error}"
-        );
-    }
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(
+        errors[0].contains("a disable through what is not elaborated"),
+        "{errors:?}"
+    );
+    let held: Vec<_> = disable_ids(&found)
+        .into_iter()
+        .filter_map(|id| match &stmt(&found, id).kind {
+            StmtKind::Disable { name, target } => Some((name.clone(), *target)),
+            _ => None,
+        })
+        .filter(|(name, _)| name == "u.tk")
+        .collect();
+    assert_eq!(held, [("u.tk".to_owned(), None)]);
 }
 
 /// What a `disable` through a hierarchy names else than a block or a task
@@ -39956,6 +39964,185 @@ fn a_disable_through_a_hierarchy_names_a_block_or_a_task() {
         problems(&found, Severity::Error),
         ["top.sv:8:11: a disable through what is not elaborated (IEEE 1364-2005 §12.5; IEEE 1800 clause 23) is not elaborated yet"]
     );
+}
+
+/// Each `disable` the design holds, in the order it was lowered.
+fn disable_ids(found: &Elaborated) -> Vec<StmtId> {
+    (0..found.design.stmts().len() as u32)
+        .map(StmtId::from)
+        .filter(|id| matches!(stmt(found, *id).kind, StmtKind::Disable { .. }))
+        .collect()
+}
+
+/// Each `disable` the design holds with its name and, where it has a
+/// target, the path of the task whose body it is.
+fn disables_in(found: &Elaborated) -> Vec<(String, Option<String>)> {
+    let design = &found.design;
+    disable_ids(found)
+        .into_iter()
+        .map(|id| match &stmt(found, id).kind {
+            StmtKind::Disable { name, target } => (name.clone(), *target),
+            _ => unreachable!("a `disable`"),
+        })
+        .map(|(name, target)| {
+            let target = target.map(|target| {
+                let subroutine = design
+                    .subroutines()
+                    .iter()
+                    .find(|subroutine| subroutine.body == Some(target))
+                    .expect("the target of a `disable` of a task is the body of a task");
+                design.scope_path(subroutine.own)
+            });
+            (name, target)
+        })
+        .collect()
+}
+
+/// A `disable` names a task by its name as it names one through a
+/// hierarchy (IEEE 1364-2005 clause 11; IEEE 1800-2017 §9.6.2): the
+/// statement takes the body of that task as its target, in the instance it
+/// is written in, from another process, from inside the task, where it
+/// returns from it, from another task and from a generate block that
+/// declares the task. A task no call reaches has no body in the design:
+/// the statement is held with its name and no target, and ends nothing, as
+/// both references read it. A function cannot be disabled by its name.
+#[test]
+fn a_disable_of_a_task_by_name_takes_its_body_as_its_target() {
+    const HEAD: &str = "module top; integer k = 0;\n";
+    let rows: [(&str, &str, Option<&str>); 5] = [
+        (
+            "from another process",
+            concat!(
+                "  task tk; begin : inner forever begin #3; k = k + 1; end end endtask\n",
+                "  initial tk;\n",
+                "  initial begin #12 disable tk; end\n",
+            ),
+            Some("top.tk"),
+        ),
+        (
+            "from inside the task, which returns from it",
+            concat!(
+                "  task tk; integer n;\n",
+                "    begin\n",
+                "      for (n = 0; n < 10; n = n + 1) begin\n",
+                "        #3; k = k + 1;\n",
+                "        if (k == 3) disable tk;\n",
+                "      end\n",
+                "    end\n",
+                "  endtask\n",
+                "  initial tk;\n",
+            ),
+            Some("top.tk"),
+        ),
+        (
+            "from another task, inside a block of it",
+            concat!(
+                "  task tk; begin : inner forever begin #3; k = k + 1; end end endtask\n",
+                "  task t2; begin : b #12 disable tk; end endtask\n",
+                "  initial begin tk; t2; end\n",
+            ),
+            Some("top.tk"),
+        ),
+        (
+            "from the generate block that declares the task",
+            concat!(
+                "  if (1) begin : g\n",
+                "    task tk; begin : inner forever begin #3; k = k + 1; end end endtask\n",
+                "    initial tk;\n",
+                "    initial begin #12 disable tk; end\n",
+                "  end\n",
+            ),
+            Some("top.g.tk"),
+        ),
+        (
+            "of a task no call reaches, which ends nothing",
+            concat!(
+                "  task tk; begin : inner forever begin #3; k = k + 1; end end endtask\n",
+                "  initial begin #12 disable tk; end\n",
+            ),
+            None,
+        ),
+    ];
+    for (what, body, target) in rows {
+        let source = format!("{HEAD}{body}endmodule\n");
+        for found in [plain(&source), systemverilog(&source)] {
+            assert!(found.diagnostics.is_empty(), "{what}: {}", found.render());
+            assert!(found.design.is_complete(), "{what}: {}", found.render());
+            assert_eq!(
+                disables_in(&found),
+                [("tk".to_owned(), target.map(str::to_owned))],
+                "{what}: {}",
+                found.render()
+            );
+            let held = found
+                .design
+                .subroutines()
+                .iter()
+                .filter(|subroutine| subroutine.name == "tk")
+                .map(|subroutine| subroutine.body.is_some())
+                .collect::<Vec<_>>();
+            assert_eq!(held, [target.is_some()], "{what}: {}", found.render());
+            let [id] = disable_ids(&found)[..] else {
+                panic!("{what}: one `disable` is written");
+            };
+            assert_eq!(found.design.stmt_text(id), "disable tk;", "{what}");
+        }
+    }
+    // An escaped name is held as it is written.
+    let found = plain(concat!(
+        "module top; integer k = 0;\n",
+        "  task \\tk ; begin : inner forever begin #3; k = k + 1; end end endtask\n",
+        "  initial \\tk ;\n",
+        "  initial begin #12 disable \\tk ; end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        disables_in(&found),
+        [(r"\tk".to_owned(), Some(r"top.\tk ".to_owned()))],
+        "{}",
+        found.render()
+    );
+    let [id] = disable_ids(&found)[..] else {
+        panic!("one `disable` is written");
+    };
+    assert_eq!(found.design.stmt_text(id), r"disable \tk ;");
+    // A function cannot be disabled by its name, as by a hierarchy.
+    for (found, at) in [
+        (
+            plain(concat!(
+                "module top; integer r;\n",
+                "  function f; input a; begin f = a; end endfunction\n",
+                "  initial begin r = f(1); disable f; end\n",
+                "endmodule\n",
+            )),
+            "top.v:3:27",
+        ),
+        (
+            systemverilog(concat!(
+                "module top; integer r;\n",
+                "  function f(input integer a); f = a; endfunction\n",
+                "  initial begin r = f(1); disable f; end\n",
+                "endmodule\n",
+            )),
+            "top.sv:3:27",
+        ),
+    ] {
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "{at}: `f` names a function and cannot be disabled (IEEE 1800 §9.6.2)"
+            )],
+            "{}",
+            found.render()
+        );
+        assert_eq!(
+            disables_in(&found),
+            [("f".to_owned(), None)],
+            "{}",
+            found.render()
+        );
+    }
 }
 
 #[test]

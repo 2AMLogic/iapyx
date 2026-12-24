@@ -463,10 +463,8 @@ fn calls_and_disables_through_a_hierarchy_are_refused_as_the_references_refuse_t
 
 /// The `disable` statements through a hierarchy the references read apart,
 /// and what elaboration does with each, pinned. A block inside a task is
-/// disabled as Icarus Verilog 13.0 reads it; Verilator 5.054 refuses it. A
-/// task no call reaches is disabled by both where elaboration reports the
-/// statement as not elaborated yet. The disagreements are recorded in
-/// `docs/elaboration-coverage.md`.
+/// disabled as Icarus Verilog 13.0 reads it; Verilator 5.054 refuses it. The
+/// disagreements are recorded in `docs/elaboration-coverage.md`.
 #[test]
 fn disables_through_a_hierarchy_the_references_read_apart_are_recorded() {
     const LEAF: &str = concat!(
@@ -478,7 +476,7 @@ fn disables_through_a_hierarchy_the_references_read_apart_are_recorded() {
     type Read = Result<(), &'static str>;
     // The statement of the process of `top`, what elaboration reports, and
     // what each reference does.
-    let rows: [(&str, Option<&str>, Read, Read); 3] = [
+    let rows: [(&str, Option<&str>, Read, Read); 2] = [
         (
             "disable u.tk.inner;",
             Some("a disable through what is not elaborated"),
@@ -490,12 +488,6 @@ fn disables_through_a_hierarchy_the_references_read_apart_are_recorded() {
             None,
             Ok(()),
             Err("Node of type MEMBERSEL 'inner' referenced by disable"),
-        ),
-        (
-            "disable u.tk;",
-            Some("a disable of a task no call reaches through a hierarchy"),
-            Ok(()),
-            Ok(()),
         ),
     ];
     let references = references();
@@ -646,4 +638,260 @@ fn nested_calls_run_as_the_references_run_them(name: &str, program: &str, instan
             assert_eq!(lines(&ran), ["z=7"], "{simulator} {version}");
         }
     }
+}
+
+/// Each `disable` the design holds, in the order it was lowered: its name
+/// and, where it has a target, the path of the task whose body it is. A
+/// target that is a block is the path of the block.
+fn disables_held(found: &Elaborated) -> Vec<(String, Option<String>)> {
+    let design = &found.design;
+    (0..design.stmts().len() as u32)
+        .map(iapyx::design::StmtId::from)
+        .filter_map(|id| match &design.stmt(id).kind {
+            StmtKind::Disable { name, target } => Some((name.clone(), *target)),
+            _ => None,
+        })
+        .map(|(name, target)| {
+            let target = target.map(|target| {
+                design
+                    .subroutines()
+                    .iter()
+                    .find(|subroutine| subroutine.body == Some(target))
+                    .map_or_else(
+                        || design.stmt_text(target),
+                        |task| design.scope_path(task.own),
+                    )
+            });
+            (name, target)
+        })
+        .collect()
+}
+
+/// A `disable` names a task by its name as it names one through a
+/// hierarchy (IEEE 1364-2005 clause 11; IEEE 1800-2017 §9.6.2): the task
+/// `tk` is ended by its name from another process, the task `rk` returns
+/// by disabling itself from inside, and a task no call reaches, `nk` of
+/// `top` and of `u`, is disabled by its name and through a hierarchy,
+/// which ends nothing. Icarus Verilog 13.0 and Verilator 5.054 run the
+/// program alike in Verilog-2005 and in SystemVerilog, and elaboration
+/// holds each `disable` with the body of its task as its target, and with
+/// none where no call reaches the task.
+#[test]
+fn disables_of_a_task_by_name_run_as_the_references_run_them() {
+    const BY_NAME: &str = concat!(
+        "module leaf;\n",
+        "  integer c = 0;\n",
+        "  task nk; begin : inner forever begin #3; c = c + 1000; end end endtask\n",
+        "endmodule\n",
+        "module top;\n",
+        "  integer c = 0, d = 0;\n",
+        "  leaf u();\n",
+        "  task tk;\n",
+        "    begin : inner\n",
+        "      forever begin #3; c = c + 100; end\n",
+        "    end\n",
+        "  endtask\n",
+        "  task rk;\n",
+        "    integer n;\n",
+        "    begin\n",
+        "      for (n = 0; n < 10; n = n + 1) begin\n",
+        "        #2 d = d + 1;\n",
+        "        if (d == 3) disable rk;\n",
+        "      end\n",
+        "      d = d + 1000;\n",
+        "    end\n",
+        "  endtask\n",
+        "  task nk;\n",
+        "    begin : inner forever begin #3; c = c + 1000; end end\n",
+        "  endtask\n",
+        "  initial tk;\n",
+        "  initial rk;\n",
+        "  initial begin\n",
+        "    #12 disable tk;\n",
+        "    disable nk;\n",
+        "    disable u.nk;\n",
+        "    #10 $display(\"c=%0d d=%0d u.c=%0d\", c, d, u.c);\n",
+        "    $finish(0);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "disable-by-name");
+    let source = work.path().join("top.v");
+    fs::write(&source, BY_NAME).expect("the source");
+    for (index, language) in [Language::Verilog2005, Language::SystemVerilog]
+        .into_iter()
+        .enumerate()
+    {
+        let parsed = language.parse(BY_NAME);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+        let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language:?}: {}",
+            found.render()
+        );
+        assert!(
+            found.design.is_complete(),
+            "{language:?}: {}",
+            found.render()
+        );
+        assert_eq!(
+            disables_held(&found),
+            [
+                ("tk".to_owned(), Some("top.tk".to_owned())),
+                ("nk".to_owned(), None),
+                ("u.nk".to_owned(), None),
+                ("rk".to_owned(), Some("top.rk".to_owned())),
+            ],
+            "{language:?}"
+        );
+        assert_eq!(
+            held_bodies(&found, "top"),
+            [
+                ("top.tk".to_owned(), true),
+                ("top.rk".to_owned(), true),
+                ("top.nk".to_owned(), false),
+            ],
+            "{language:?}"
+        );
+        assert_eq!(
+            held_bodies(&found, "top.u"),
+            [("top.u.nk".to_owned(), false)],
+            "{language:?}"
+        );
+        for (simulator, _, version) in &references {
+            let (icarus, verilator) = match language {
+                Language::Verilog2005 => ("-g2005", "1364-2005"),
+                Language::SystemVerilog => ("-g2012", "1800-2017"),
+            };
+            let ran = if *simulator == "iverilog" {
+                run_iverilog_as(icarus, &source, work.path(), index)
+            } else {
+                run_verilator_as(Some(verilator), &source, work.path(), index)
+            };
+            let ran = ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&ran), ["c=300 d=3 u.c=0"], "{simulator} {version}");
+        }
+    }
+}
+
+/// A `disable` of a task in the body of a function, by its name and
+/// through a hierarchy: elaboration reads each, and holds the body of the
+/// task as its target, as Icarus Verilog 13.0 reads and runs them in either
+/// generation, ending the task and returning 0 from the function where its
+/// body assigns 2; Verilator 5.054 refuses each, `Functions cannot invoke
+/// tasks (IEEE 1800-2023 13.4)`. The disagreement is a row of
+/// `docs/elaboration-coverage/disagreements/178-disable-of-a-task-in-a-function.md`.
+#[test]
+fn a_disable_of_a_task_in_a_function_is_read_by_icarus_and_refused_by_verilator() {
+    const IN_A_FUNCTION: [&str; 2] = [
+        concat!(
+            "module top;\n",
+            "  integer c = 0;\n",
+            "  task tk;\n",
+            "    begin : inner\n",
+            "      forever begin #3; c = c + 100; end\n",
+            "    end\n",
+            "  endtask\n",
+            "  function f;\n",
+            "    input a;\n",
+            "    begin\n",
+            "      disable tk;\n",
+            "      f = a + 1;\n",
+            "    end\n",
+            "  endfunction\n",
+            "  initial tk;\n",
+            "  initial begin\n",
+            "    #12 c = c + f(1);\n",
+            "    #10 $display(\"c=%0d\", c);\n",
+            "    $finish(0);\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  integer c = 0;\n",
+            "  task tk;\n",
+            "    begin : inner\n",
+            "      forever begin #3; c = c + 100; end\n",
+            "    end\n",
+            "  endtask\n",
+            "  function f;\n",
+            "    input a;\n",
+            "    begin\n",
+            "      disable top.tk;\n",
+            "      f = a + 1;\n",
+            "    end\n",
+            "  endfunction\n",
+            "  initial tk;\n",
+            "  initial begin\n",
+            "    #12 c = c + f(1);\n",
+            "    #10 $display(\"c=%0d\", c);\n",
+            "    $finish(0);\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "disable-in-a-function");
+    let mut failures = Vec::new();
+    for (index, language) in [Language::Verilog2005, Language::SystemVerilog]
+        .into_iter()
+        .enumerate()
+    {
+        let (icarus, _) = match language {
+            Language::Verilog2005 => ("-g2005", "1364-2005"),
+            Language::SystemVerilog => ("-g2012", "1800-2017"),
+        };
+        for (form, program) in IN_A_FUNCTION.iter().enumerate() {
+            let parsed = language.parse(program);
+            assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+            let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+            let rendered = found.render();
+            if !rendered.is_empty() {
+                failures.push(format!(
+                    "iapyx, read as {language:?}, reports the form {form}: {rendered}"
+                ));
+            }
+            let held = disables_held(&found);
+            if held.len() != 1 || held[0].1.as_deref() != Some("top.tk") {
+                failures.push(format!(
+                    "iapyx, read as {language:?}, holds the form {form} as {held:?}"
+                ));
+            }
+            let path = work.path().join(format!("form{index}{form}.v"));
+            fs::write(&path, program).expect("the source");
+            for (simulator, _, version) in &references {
+                if *simulator == "iverilog" {
+                    let ran = run_iverilog_as(icarus, &path, work.path(), index * 2 + form)
+                        .unwrap_or_else(|error| {
+                            failures.push(format!("{simulator} {version}: {error}"));
+                            String::new()
+                        });
+                    if lines(&ran) != ["c=300"] {
+                        failures.push(format!(
+                            "{simulator} {version}, read as {language:?}, runs the form {form} \
+                             otherwise than recorded: {ran}"
+                        ));
+                    }
+                } else {
+                    let flags = reference_flags(simulator, language);
+                    let (accepted, printed) = reference_stderr(
+                        simulator,
+                        &flags,
+                        &path,
+                        &work.path().join(format!("form{index}{form}.vvp")),
+                    );
+                    if accepted || !printed.contains("Functions cannot invoke tasks") {
+                        failures.push(format!(
+                            "{simulator} {version}, read as {language:?}, reads the form {form} \
+                             otherwise than recorded: {printed}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

@@ -926,11 +926,12 @@ impl Elaborator<'_> {
 
     /// A `disable` statement (IEEE 1364-2005 clause 11; IEEE 1800-2017
     /// §9.6.2): the named block it disables, when that block encloses the
-    /// statement; a block or a task named through a hierarchy, `disable
-    /// u.b;`, which is held until every body is lowered and then takes the
-    /// block or the task its path leads to as its target; `disable fork`
-    /// ends every descendant process of the process that runs it (IEEE
-    /// 1800 clause 9).
+    /// statement; a task or a function by its name, `disable tk;`, and a
+    /// block or a task named through a hierarchy, `disable u.b;`, which
+    /// are held until every body is lowered and then take the task or the
+    /// block they name as their target; `disable fork` ends every
+    /// descendant process of the process that runs it (IEEE 1800 clause
+    /// 9).
     fn disable(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtId {
         let statement = ast::DisableStmt::from_syntax(node.clone());
         let loc = self.loc(node);
@@ -967,6 +968,19 @@ impl Elaborator<'_> {
         }
         let name = segments[0].clone();
         let (declaration, _) = self.visible_declaration(ctx, &name, loc);
+        if let Some(super::LexicalDeclaration::NonValue(super::NonValueName::Subroutine(_))) =
+            declaration
+        {
+            // The body of a task is lowered after every scope is, as the
+            // block a hierarchy leads to is, and a task no call reaches
+            // has none: the statement waits for the resolution.
+            let stmt = self.builder.add_stmt(Stmt {
+                kind: StmtKind::Disable { name, target: None },
+                loc,
+            });
+            self.disable_through_hierarchy(ctx, target.syntax(), loc, stmt);
+            return stmt;
+        }
         let target = match declaration {
             Some(super::LexicalDeclaration::NonValue(super::NonValueName::Block(declared))) => self
                 .blocks
