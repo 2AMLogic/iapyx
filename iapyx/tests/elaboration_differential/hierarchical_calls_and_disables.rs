@@ -726,8 +726,16 @@ fn disables_of_a_task_by_name_run_as_the_references_run_them() {
         let parsed = language.parse(BY_NAME);
         assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
         let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
-        assert!(found.diagnostics.is_empty(), "{language:?}: {}", found.render());
-        assert!(found.design.is_complete(), "{language:?}: {}", found.render());
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language:?}: {}",
+            found.render()
+        );
+        assert!(
+            found.design.is_complete(),
+            "{language:?}: {}",
+            found.render()
+        );
         assert_eq!(
             disables_held(&found),
             [
@@ -747,7 +755,11 @@ fn disables_of_a_task_by_name_run_as_the_references_run_them() {
             ],
             "{language:?}"
         );
-        assert_eq!(held_bodies(&found, "top.u"), [("top.u.nk".to_owned(), false)]);
+        assert_eq!(
+            held_bodies(&found, "top.u"),
+            [("top.u.nk".to_owned(), false)],
+            "{language:?}"
+        );
         for (simulator, _, version) in &references {
             let (icarus, verilator) = match language {
                 Language::Verilog2005 => ("-g2005", "1364-2005"),
@@ -759,11 +771,7 @@ fn disables_of_a_task_by_name_run_as_the_references_run_them() {
                 run_verilator_as(Some(verilator), &source, work.path(), index)
             };
             let ran = ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
-            assert_eq!(
-                lines(&ran),
-                ["c=300 d=3 u.c=0"],
-                "{simulator} {version}"
-            );
+            assert_eq!(lines(&ran), ["c=300 d=3 u.c=0"], "{simulator} {version}");
         }
     }
 }
