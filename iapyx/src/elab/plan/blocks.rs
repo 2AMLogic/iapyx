@@ -66,6 +66,47 @@ impl super::Scope {
         }
         None
     }
+
+    /// The label of each generate block the constructs directly in this
+    /// scope name, in the order of the source: the key of the name and the
+    /// node of the label. The alternatives of one construct that share a
+    /// name give it once, and a block is named whether or not its branch is
+    /// selected (IEEE 1800-2017 §27.5). A block of a construct nested in a
+    /// block of these is a name of another scope and is not listed.
+    pub(in crate::elab) fn generate_labels(&self) -> Vec<(String, SyntaxNode)> {
+        let mut labels = Vec::new();
+        let mut named = HashSet::new();
+        for item in &self.items {
+            if let Some(node) = super::hierarchy::generate_construct(item) {
+                super::hierarchy::visit_generate_names(node, &mut |name, block| {
+                    let key = simple_name(name);
+                    if named.insert(key.clone()) {
+                        labels.push((key, block.child_node(NAME).unwrap_or_else(|| block.clone())));
+                    }
+                });
+            }
+        }
+        labels
+    }
+
+    /// Each genvar the scope declares: the key of its name and the node of
+    /// the name in its declaration.
+    pub(in crate::elab) fn genvar_declarations(
+        &self,
+    ) -> impl Iterator<Item = (String, SyntaxNode)> + '_ {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                GenerateKind::Item(Item::Genvar(node)) => Some(node),
+                _ => None,
+            })
+            .flat_map(|node| node.child_nodes(DECL_ITEM))
+            .filter_map(|decl| decl.child_node(NAME))
+            .filter_map(|name| {
+                name.first_token_text()
+                    .map(|text| (simple_name(text), name.clone()))
+            })
+    }
 }
 
 /// All blocks that would appear immediately under one named hierarchy path.

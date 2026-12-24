@@ -1258,6 +1258,17 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   whether it is written as a literal or named by a parameter.
   [The reference results](elaboration-coverage.md#where-the-references-disagree)
   cover both forms and an integral match before a later real item.
+  The label of a generate block is a name of the scope its construct
+  stands in (IEEE 1800-2017 §27.5, §23.9), the name space of the objects
+  and of the genvars of that scope (§3.13): a label that spells a net, a
+  variable, an event, a parameter, a port or a genvar of the scope is
+  declared twice, at the later of the two with a note at the earlier,
+  whether or not the block is selected. Each block of a loop declares the
+  loop index as an implicit localparam (§27.4), which a label in the
+  loop's block spells the same way; Verilator 5.054 refuses that program
+  and Icarus Verilog 13.0 reads it, as
+  [the reference results](elaboration-coverage.md#where-the-references-disagree)
+  record.
 - **Declarations in blocks and in the header of a `for`.** A named block
   opens a scope, and so does a block without a name that declares
   something; its variables and its events declare there, a statement of the
