@@ -12,6 +12,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #1083**: fix(elab): refuse a reversed part select wherever lowering reads it
+- **PR #1082**: chore(loom): resync installed Loom to v0.20.176
+- **Issue #1077** (closed): A reversed part select in a continuous assignment or an assignment target elaborates with no diagnostic
 - **PR #1080**: feat(elab): bind a disable by name to a block that does not enclose it
 - **PR #1073**: feat(elab): bind a disable of a task by its name to its body
 - **PR #1075**: fix(elab): read a reversed part select in an untaken if branch

@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T07:49:29Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T09:30:57Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -50,14 +50,14 @@ Issues currently being built (`loom:building`).
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#1077**: A reversed part select in a continuous assignment or an assignment target elaborates with no diagnostic
 - **#1079**: Hold the position and error-collecting helpers of the elaboration differential modules once, in the root: four of eight modules copy them
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#1084**: test(elab): hold the position and error helpers in the test root
+- **#1085**: feat(elab): hold immediate assertions in the design
 
 ## Approved (Awaiting Merge)
 
@@ -73,7 +73,6 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#1077**: A reversed part select in a continuous assignment or an assignment target elaborates with no diagnostic *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -100,11 +99,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 8 |
+| In Progress (`loom:building`) | 7 |
 | Held, no other bucket | 5 |
-| PRs awaiting review | 0 |
+| PRs awaiting review | 2 |
 | Approved PRs awaiting merge | 2 |
-| Curated | 4 |
+| Curated | 3 |
 | Architect / Hermit proposals | 6 |
 | Active epics | 5 |
 <!-- guide:plan-body:end -->
