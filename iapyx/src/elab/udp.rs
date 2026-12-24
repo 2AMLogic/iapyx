@@ -189,9 +189,12 @@ impl Elaborator<'_> {
             let mut ports = Vec::new();
             for (port, loc) in listed.iter().cloned() {
                 let key = identifier_key(&port);
-                let found = declarations
-                    .iter()
-                    .find(|declaration| identifier_key(&declaration.name) == key);
+                // `reg name ;` declares no port: it modifies the output,
+                // and may stand before the `output` declaration.
+                let found = declarations.iter().find(|declaration| {
+                    declaration.declared != Declared::Reg
+                        && identifier_key(&declaration.name) == key
+                });
                 let Some(found) = found else {
                     self.udp_error(
                         loc,

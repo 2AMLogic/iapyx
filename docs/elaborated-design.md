@@ -1570,29 +1570,30 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
 
 - **User-defined primitives.** A primitive (IEEE 1364-2005 clause 8; IEEE
   1800 clause 29) is held as `Udp`, one per definition the design
-  instantiates, which an instance connects by position: `Design::udps`
-  lists them, `Design::udp` gives the one a definition declares and
-  `Design::udp_text` writes it back. The output is the first port and the
-  only one; each port of a list of names is declared once, as `output` or
-  as `input`; an output declared `reg` makes a sequential primitive, whose
-  rows give the inputs, the current state and the next state, where a
-  combinational primitive's give the inputs and the output alone. A row
-  has a symbol per input, a level for each in a combinational primitive
-  and an edge indicator for one input at most in a sequential one; the
-  output of a row is `0`, `1` or `x`, and the next state of a sequential
-  row one of them or `-`. An `initial` statement names the output and
-  gives it `1'b0`, `1'b1` or `1'bx`. An instance takes one terminal per
-  port. A rule broken is an error with the code `udp` where it stands: a
-  primitive a rule leaves without a known output or input is held by none,
-  and another is held with the rows that could be read, so a design with
-  an error is not run. With the pinned references, both read a primitive
-  written with either header and refuse the rules they check; where they
-  disagree with each other or stop on an assertion of their own,
+  instantiates, which an instance connects by position or by port name:
+  `Design::udps` lists them, `Design::udp` gives the one a definition
+  declares and `Design::udp_text` writes it back. The output is the first
+  port and the only one; each port of a list of names is declared once, as
+  `output` or as `input`; an output declared `reg` makes a sequential
+  primitive, whose rows give the inputs, the current state and the next
+  state, where a combinational primitive's give the inputs and the output
+  alone. A row has a symbol per input, a level for each in a combinational
+  primitive and an edge indicator for one input at most in a sequential
+  one; the output of a row is `0`, `1` or `x`, and the next state of a
+  sequential row one of them or `-`. An `initial` statement names the
+  output and gives it `1'b0`, `1'b1` or `1'bx`. An instance takes one
+  terminal per port. A rule broken is an error with the code `udp` where
+  it stands: a primitive a rule leaves without a known output or input is
+  held by none, and another is held with the rows that could be read, so a
+  design with an error is not run. With the pinned references, both read a
+  primitive written with either header and refuse the rules they check;
+  where they disagree with each other or stop on an assertion of their
+  own,
   [elaboration-coverage.md](elaboration-coverage.md#user-defined-primitives)
-  names the files that record it. The terminals of an array of a
-  primitive, a named connection of an instance of one and running a table
-  are not elaborated. The text of the standard was not opened for this
-  increment: the clauses follow the syntax crate's citations.
+  names the files that record it. The terminals of an array of a primitive
+  and running a table are not elaborated. The text of the standard was not
+  opened for this increment: the clauses follow the syntax crate's
+  citations.
 
 ## What is reported
 

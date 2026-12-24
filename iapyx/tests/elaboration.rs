@@ -2973,6 +2973,52 @@ fn udp_array_terminals_are_reported_and_left_unbound() {
     assert_eq!(connected(&found, "top.scalar"), ["y[0]", "a[0]"]);
 }
 
+#[test]
+fn a_named_connection_of_a_primitive_binds_by_port_name() {
+    let primitive = concat!(
+        "primitive p (o, a, b); input b; reg o; output o; input a;\n",
+        "  table 0 0 : ? : 1 ; endtable\n",
+        "endprimitive\n",
+    );
+    let instance = |connections: &str| {
+        plain(&format!(
+            "{primitive}module top; wire o, a, b; p u1 ({connections}); endmodule\n"
+        ))
+    };
+    for connections in [".b(b), .o(o), .a(a)", ".b, .o(o), .a"] {
+        let found = instance(connections);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(
+            connected(&found, "top.u1"),
+            ["o", "a", "b"],
+            "{connections}"
+        );
+    }
+    for (connections, message) in [
+        (".o(o), .a(a), .z(b)", "the primitive `p` has no port `z`"),
+        (".o(o), .a(a), .a(b)", "the port `a` is connected twice"),
+        ("o, .a(a), .b(b)", "shall not be mixed"),
+        (
+            ".o(o), .a(a)",
+            "the primitive `p` takes 3 terminals, and has 2",
+        ),
+        (
+            ".*",
+            "`.*` does not connect the terminals of the primitive `p`",
+        ),
+    ] {
+        let found = instance(connections);
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains(message)),
+            "{connections}: {}",
+            found.render()
+        );
+    }
+}
+
 /// Where a marker of a text starts, as `line:column`.
 fn at(text: &str, marker: &str) -> String {
     let start = text

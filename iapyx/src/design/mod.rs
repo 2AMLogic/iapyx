@@ -826,12 +826,12 @@ impl Builder {
         id
     }
 
-    /// Gives an instance a clocking block it declares.
     /// Holds the declaration of a user-defined primitive.
     pub fn add_udp(&mut self, udp: Udp) {
         self.design.udps.push(udp);
     }
 
+    /// Gives an instance a clocking block it declares.
     pub fn add_clocking_block(&mut self, block: ClockingBlock) -> ClockingId {
         let id = ClockingId::from(self.design.clocking_blocks.len() as u32);
         self.design.instances[block.instance.index()]

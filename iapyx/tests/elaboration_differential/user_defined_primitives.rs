@@ -90,6 +90,30 @@ fn user_defined_primitives_are_read_as_both_references_read_them() {
             None,
         ),
         (
+            "`reg` declared before `output`",
+            program(
+                &format!(
+                    "primitive p (q, clk, d); reg q; output q; input clk, d;\n{SEQUENTIAL}endprimitive\n"
+                ),
+                "p u1 (q, clk, d);\n",
+            ),
+            Language::Verilog2005,
+            Verdict::Read,
+            Verdict::Read,
+            None,
+        ),
+        (
+            "named connections",
+            program(
+                "primitive p (output o, input a); table 0 : 1 ; 1 : 0 ; endtable endprimitive\n",
+                "p u1 (.a(a), .o(o));\n",
+            ),
+            Language::Verilog2005,
+            Verdict::Read,
+            Verdict::Read,
+            None,
+        ),
+        (
             "the output is not the first port",
             program(
                 "primitive p (input a, output o); table 0 : 0 ; endtable endprimitive\n",
