@@ -629,22 +629,67 @@ impl Elaborator<'_> {
     /// An `if` statement (IEEE 1364-2005 §9.4). A `unique`, `unique0` or
     /// `priority` before it (IEEE 1800 §12.4.2) is held on the statement
     /// as its qualifier, and the statement is lowered as it is without
-    /// one.
+    /// one. A condition that is a constant the instance knows leaves one
+    /// branch that cannot run; its statement is lowered in it
+    /// ([`Self::lower_untaken`]), and either may run otherwise.
     fn if_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::IfStmt::from_syntax(node.clone());
         let qualifier = qualifier(statement.qualifier());
         let cond = self.condition(ctx, node);
-        let then = self.statement(ctx, node, 0);
-        let otherwise = self
-            .branches(node)
-            .get(1)
-            .map(|branch| self.lower_stmt(ctx, branch));
+        let taken = self.constant_condition(ctx, node);
+        let branches = self.branches(node);
+        let then = match branches.as_slice() {
+            [branch, ..] if taken == Some(false) => self.lower_untaken(ctx, branch),
+            [branch, ..] => self.lower_stmt(ctx, branch),
+            [] => self.statement(ctx, node, 0),
+        };
+        let otherwise = match branches.get(1) {
+            Some(branch) if taken == Some(true) => Some(self.lower_untaken(ctx, branch)),
+            Some(branch) => Some(self.lower_stmt(ctx, branch)),
+            None => None,
+        };
         StmtKind::If {
             qualifier,
             cond,
             then,
             otherwise,
         }
+    }
+
+    /// Lowers the statement of the branch of an `if` that its condition
+    /// leaves. The statement cannot run, so nothing it selects is read: the
+    /// part selects in it whose bounds run against the declaration are read
+    /// as Icarus Verilog 13.0 reads them, where a statement that can run
+    /// still refuses them.
+    fn lower_untaken(&mut self, ctx: Ctx, branch: &SyntaxNode) -> StmtId {
+        self.untaken.push(branch.text_range());
+        let lowered = self.lower_stmt(ctx, branch);
+        self.untaken.pop();
+        lowered
+    }
+
+    /// Which branch of the `if` statement `node` runs: the value of its
+    /// condition where that is a constant the instance knows. `None` for a
+    /// condition that reads a net or a variable or holds an unknown bit,
+    /// where either branch may run. Nothing the reading reports is
+    /// published: the condition is lowered as an expression of the process
+    /// and reports what is wrong with it there.
+    fn constant_condition(&self, ctx: Ctx, node: &SyntaxNode) -> Option<bool> {
+        let condition = ast::exprs(node).next()?;
+        let loc = self.loc(&condition);
+        plan::expression_resolved(
+            self.hierarchy,
+            ctx.plan_scope,
+            &condition,
+            None,
+            plan::Site {
+                reference: Some(loc),
+                in_specparam: true,
+                declaration: &|name| self.procedural_declaration(ctx, name, loc),
+            },
+        )
+        .value
+        .truth()
     }
 
     /// A `case`, `casez` or `casex` statement (IEEE 1364-2005 §9.5). A
@@ -1392,7 +1437,9 @@ impl Elaborator<'_> {
             in_specparam: true,
             declaration: &|name| self.procedural_declaration(ctx, name, loc),
         };
-        match plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, operand, site) {
+        let lowered = self.lowered();
+        match plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, operand, site, lowered)
+        {
             Ok(ty) => self.check_edge_type(edge, loc, &ty),
             Err(problems) => {
                 // Lowering already reports unresolved names and unsupported syntax.

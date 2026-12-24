@@ -242,6 +242,11 @@ pub(crate) struct Elaborator<'a> {
     /// The loop variables of the `foreach` loops: each is read-only in the
     /// statement of its loop (IEEE 1800 §12.7.3).
     loop_variables: std::collections::HashSet<ObjectId>,
+    /// The statements of the branches of the `if` statements being lowered
+    /// that a constant condition of the instance leaves, innermost last:
+    /// what the last of them holds cannot run, and a part select there is
+    /// read whatever the order of its bounds.
+    untaken: Vec<TextRange>,
     /// Block labels and hierarchy declarations indexed in their declaring scope.
     non_value_names: HashMap<ScopeId, HashMap<String, NonValueName>>,
     procedural_blocks: ProceduralBlocks,
@@ -348,6 +353,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         blocks: Vec::new(),
         refusals: None,
         loop_variables: std::collections::HashSet::new(),
+        untaken: Vec::new(),
         non_value_names: HashMap::new(),
         procedural_blocks: HashMap::new(),
         reported: std::collections::HashSet::new(),
@@ -618,6 +624,21 @@ impl Elaborator<'_> {
 
     fn design(&self) -> &crate::design::Design {
         self.builder.design()
+    }
+
+    /// What lowering holds of a procedural expression the typing layer is
+    /// asked about.
+    fn lowered(&self) -> plan::Lowered<'_> {
+        plan::Lowered {
+            untaken: self.untaken_branch(),
+            ..plan::Lowered::default()
+        }
+    }
+
+    /// The statement of the branch of an `if` that a constant condition
+    /// leaves, while a statement it holds is being lowered.
+    fn untaken_branch(&self) -> Option<TextRange> {
+        self.untaken.last().copied()
     }
 
     // ---- the directives -------------------------------------------------
