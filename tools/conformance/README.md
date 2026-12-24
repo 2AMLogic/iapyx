@@ -297,3 +297,8 @@ self-checking test prints, and the `conf/runners/libs.json` list of libraries
 a tag needs. A copyleft suite is never read to write an adapter for it: it
 would be fetched by pinned reference and run as external programs, under the
 spec route in `CONTRIBUTING.md`.
+
+The tests hold the tree to this: no tracked `.sv` or `.svh` file, except under
+`site/presets/`, which holds the web workbench's own demo sources. Another
+first-party location is added to `FIRST_PARTY_SV` in
+[`tests/test_baselines.py`](tests/test_baselines.py) and named here.

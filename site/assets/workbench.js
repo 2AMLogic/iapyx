@@ -5,6 +5,8 @@
  */
 "use strict";
 
+const PRESET_ROOT = "./presets";
+
 const PRESETS = {
   gen_datapath: {
     id: "gen_datapath",
@@ -13,127 +15,7 @@ const PRESETS = {
     top: "",
     defines: "LANES=4 PIPE_OUTPUT=1",
     activeFile: "datapath.sv",
-    files: [
-      {
-        name: "datapath_macros.svh",
-        content: `// datapath_macros.svh — included virtual header (-D overrides LANES / PIPE_OUTPUT)
-\`ifndef DATAPATH_MACROS_SVH
-\`define DATAPATH_MACROS_SVH
-
-\`ifndef LANES
-  \`define LANES 4
-\`endif
-
-\`ifndef PIPE_OUTPUT
-  \`define PIPE_OUTPUT 1
-\`endif
-
-\`define SAT_MAX(w) ((1 << ((w) - 1)) - 1)
-
-\`endif
-`
-      },
-      {
-        name: "datapath.sv",
-        content: `\`include "datapath_macros.svh"
-
-module mac_lane #(
-  parameter int DATA_W = 16,
-  parameter int ACC_W  = 18,
-  parameter int LANE_ID = 0,
-  // 4-state parameter demonstrating iapyx-value Vec4 dual bit-planes (0, 1, x, z)
-  parameter logic [7:0] PROBE_MASK = 8'b1010_xz01
-) (
-  input  logic                     clk,
-  input  logic                     rst_n,
-  input  logic signed [DATA_W-1:0] sample_i,
-  input  logic signed [DATA_W-1:0] weight_i,
-  output logic signed [ACC_W-1:0]  lane_sum_o
-);
-  localparam int COEFF_BIAS = (LANE_ID + 1) * 3;
-  logic signed [ACC_W-1:0] prod_q;
-
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n)
-      prod_q <= '0;
-    else
-      prod_q <= (sample_i * weight_i) + COEFF_BIAS;
-  end
-
-  assign lane_sum_o = prod_q;
-endmodule
-
-module datapath_top #(
-  parameter int LANES    = \`LANES,
-  parameter int DATA_W   = 16,
-  parameter bit PIPE_REG = \`PIPE_OUTPUT
-) (
-  input  logic                                    clk,
-  input  logic                                    rst_n,
-  input  logic signed [LANES*DATA_W-1:0]          samples_flat_i,
-  input  logic signed [DATA_W-1:0]                shared_weight_i,
-  output logic signed [DATA_W+clog2_safe(LANES)-1:0] total_o
-);
-  // Constant function evaluated at elaboration time by iapyx::typing
-  function automatic int clog2_safe(input int depth);
-    int v;
-    int bits;
-    begin
-      v = (depth <= 1) ? 1 : (depth - 1);
-      bits = 0;
-      while (v > 0) begin
-        bits = bits + 1;
-        v = v >> 1;
-      end
-      return (depth <= 1) ? 1 : bits;
-    end
-  endfunction
-
-  localparam int GUARD_BITS = clog2_safe(LANES);
-  localparam int ACC_W      = DATA_W + GUARD_BITS;
-  localparam int SAT_LIMIT  = \`SAT_MAX(DATA_W);
-
-  logic signed [ACC_W-1:0] lane_sums [0:LANES-1];
-  logic signed [ACC_W-1:0] tree_acc;
-
-  // Try changing -D LANES=8 above to watch 8 mac_lane scopes elaborate live
-  for (genvar g = 0; g < LANES; g = g + 1) begin : lane
-    mac_lane #(
-      .DATA_W(DATA_W),
-      .ACC_W(ACC_W),
-      .LANE_ID(g)
-    ) u_lane (
-      .clk(clk),
-      .rst_n(rst_n),
-      .sample_i(samples_flat_i[g*DATA_W +: DATA_W]),
-      .weight_i(shared_weight_i),
-      .lane_sum_o(lane_sums[g])
-    );
-  end
-
-  always_comb begin
-    tree_acc = '0;
-    for (int i = 0; i < LANES; i = i + 1) begin
-      tree_acc = tree_acc + lane_sums[i];
-    end
-  end
-
-  if (PIPE_REG) begin : gen_out_reg
-    logic signed [ACC_W-1:0] out_q;
-    always_ff @(posedge clk or negedge rst_n) begin
-      if (!rst_n)
-        out_q <= '0;
-      else
-        out_q <= tree_acc;
-    end
-    assign total_o = out_q;
-  end else begin : gen_comb_bypass
-    assign total_o = tree_acc;
-  end
-endmodule
-`
-      }
-    ]
+    files: ["datapath_macros.svh", "datapath.sv"]
   },
 
   sv_pkg_pipeline: {
@@ -143,149 +25,7 @@ endmodule
     top: "",
     defines: "",
     activeFile: "pipe_pkg.sv",
-    files: [
-      {
-        name: "pipe_pkg.sv",
-        content: `// IEEE 1800 package + typedef enum + typedef struct packed
-// Parsed by iapyx-syntax & resolved by iapyx::names (see Packages & Types tab);
-// iapyx::elab honestly reports exit 3 UNSUPPORTED on [packages] while lowering
-// the 3-stage pipeline hierarchy in pipeline_top.sv around it.
-package pipe_pkg;
-  parameter int DATA_W = 16;
-
-  typedef enum logic [1:0] {
-    OP_NOP = 2'b00,
-    OP_ADD = 2'b01,
-    OP_XOR = 2'b10,
-    OP_SUB = 2'b11
-  } alu_op_e;
-
-  typedef struct packed {
-    logic              valid;
-    alu_op_e           op;
-    logic [DATA_W-1:0] lhs;
-    logic [DATA_W-1:0] rhs;
-  } issue_pkt_t;
-endpackage
-`
-      },
-      {
-        name: "pipeline_top.sv",
-        content: `module decode_stage #(parameter int W = 16) (
-  input  logic         clk,
-  input  logic         rst_n,
-  input  logic         valid_i,
-  input  logic [1:0]   op_i,
-  input  logic [W-1:0] a_i,
-  input  logic [W-1:0] b_i,
-  output logic         valid_o,
-  output logic [1:0]   op_o,
-  output logic [W-1:0] a_o,
-  output logic [W-1:0] b_o
-);
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      valid_o <= 1'b0;
-      op_o    <= 2'b00;
-      a_o     <= '0;
-      b_o     <= '0;
-    end else begin
-      valid_o <= valid_i;
-      op_o    <= op_i;
-      a_o     <= a_i;
-      b_o     <= b_i;
-    end
-  end
-endmodule
-
-module execute_stage #(parameter int W = 16) (
-  input  logic         clk,
-  input  logic         rst_n,
-  input  logic         valid_i,
-  input  logic [1:0]   op_i,
-  input  logic [W-1:0] a_i,
-  input  logic [W-1:0] b_i,
-  output logic         valid_o,
-  output logic [W-1:0] result_o
-);
-  logic [W-1:0] alu_y;
-  always_comb begin
-    case (op_i)
-      2'b01:   alu_y = a_i + b_i;
-      2'b10:   alu_y = a_i ^ b_i;
-      2'b11:   alu_y = a_i - b_i;
-      default: alu_y = a_i;
-    endcase
-  end
-
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      valid_o  <= 1'b0;
-      result_o <= '0;
-    end else begin
-      valid_o  <= valid_i;
-      result_o <= alu_y;
-    end
-  end
-endmodule
-
-module writeback_stage #(parameter int W = 16) (
-  input  logic         clk,
-  input  logic         rst_n,
-  input  logic         valid_i,
-  input  logic [W-1:0] result_i,
-  output logic         retire_valid_o,
-  output logic [W-1:0] retire_data_o
-);
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      retire_valid_o <= 1'b0;
-      retire_data_o  <= '0;
-    end else begin
-      retire_valid_o <= valid_i;
-      retire_data_o  <= result_i;
-    end
-  end
-endmodule
-
-module pipeline_top #(parameter int W = 16) (
-  input  logic         clk,
-  input  logic         rst_n,
-  input  logic         issue_valid_i,
-  input  logic [1:0]   issue_op_i,
-  input  logic [W-1:0] issue_a_i,
-  input  logic [W-1:0] issue_b_i,
-  output logic         retire_valid_o,
-  output logic [W-1:0] retire_data_o
-);
-  import pipe_pkg::*;
-
-  issue_pkt_t   issue_monitor;
-  logic         d_valid, x_valid;
-  logic [1:0]   d_op;
-  logic [W-1:0] d_a, d_b, x_res;
-
-  decode_stage #(.W(W)) u_decode (
-    .clk(clk), .rst_n(rst_n),
-    .valid_i(issue_valid_i), .op_i(issue_op_i), .a_i(issue_a_i), .b_i(issue_b_i),
-    .valid_o(d_valid), .op_o(d_op), .a_o(d_a), .b_o(d_b)
-  );
-
-  execute_stage #(.W(W)) u_execute (
-    .clk(clk), .rst_n(rst_n),
-    .valid_i(d_valid), .op_i(d_op), .a_i(d_a), .b_i(d_b),
-    .valid_o(x_valid), .result_o(x_res)
-  );
-
-  writeback_stage #(.W(W)) u_writeback (
-    .clk(clk), .rst_n(rst_n),
-    .valid_i(x_valid), .result_i(x_res),
-    .retire_valid_o(retire_valid_o), .retire_data_o(retire_data_o)
-  );
-endmodule
-`
-      }
-    ]
+    files: ["pipe_pkg.sv", "pipeline_top.sv"]
   },
 
   v2005_defparam: {
@@ -295,75 +35,7 @@ endmodule
     top: "",
     defines: "",
     activeFile: "legacy_filter.v",
-    files: [
-      {
-        name: "legacy_filter.v",
-        content: `\`timescale 1ns/1ps
-// IEEE 1364-2005 (--verilog) non-ANSI headers, defparam overrides,
-// hierarchical cross-instance probes, and built-in gate primitives.
-// Note: 'priority' is a legal net identifier in Verilog-2005 (reserved in IEEE 1800)!
-
-module tap_stage (clk, rst, din, dout);
-  parameter WIDTH = 8;
-  parameter GAIN  = 1;
-
-  input                  clk;
-  input                  rst;
-  input      [WIDTH-1:0] din;
-  output     [WIDTH-1:0] dout;
-
-  reg  [WIDTH-1:0] acc;
-  wire [WIDTH-1:0] priority;
-
-  assign priority = din * GAIN;
-
-  always @(posedge clk) begin
-    if (rst)
-      acc <= 0;
-    else
-      acc <= acc + priority;
-  end
-
-  assign dout = acc;
-endmodule
-
-module legacy_filter_top (clk, rst, sample_in, filtered_out, tap0_probe, parity_xor_o);
-  input         clk;
-  input         rst;
-  input  [11:0] sample_in;
-  output [11:0] filtered_out;
-  output [11:0] tap0_probe;
-  output        parity_xor_o;
-
-  wire [11:0] mid_bus;
-
-  // Hierarchical defparam overrides re-dimension child ports & registers to 12 bits
-  defparam u_stage0.WIDTH = 12;
-  defparam u_stage0.GAIN  = 3;
-  defparam u_stage1.WIDTH = 12;
-  defparam u_stage1.GAIN  = 5;
-
-  tap_stage u_stage0 (
-    .clk(clk),
-    .rst(rst),
-    .din(sample_in),
-    .dout(mid_bus)
-  );
-
-  tap_stage u_stage1 (
-    .clk(clk),
-    .rst(rst),
-    .din(mid_bus),
-    .dout(filtered_out)
-  );
-
-  // Hierarchical object resolution + IEEE 1364 gate primitive
-  assign tap0_probe = u_stage0.acc;
-  xor u_parity_gate (parity_xor_o, u_stage0.acc[0], u_stage1.acc[0]);
-endmodule
-`
-      }
-    ]
+    files: ["legacy_filter.v"]
   },
 
   diag_mismatch: {
@@ -373,47 +45,7 @@ endmodule
     top: "",
     defines: "",
     activeFile: "diagnostic_showcase.sv",
-    files: [
-      {
-        name: "diagnostic_showcase.sv",
-        content: `\`define BIND_TAP(dst, src) assign dst = src
-
-module byte_lane (
-  input  logic       clk,
-  input  logic [7:0] din,
-  output logic [7:0] dout
-);
-  always_ff @(posedge clk) dout <= din;
-endmodule
-
-module diagnostic_showcase (
-  input  logic        clk,
-  input  logic [31:0] wide_in,
-  output logic [19:0] bad_narrow_out
-);
-  logic [7:0] history_ring [0:3];
-  logic [7:0] tap_mirror;
-
-  // Error 1: 4-element instance array port 'dout' expects 8 (broadcast) or 32 (4*8) bits; got 20
-  // Error 2: Unknown named port '.nonexistent_en' on byte_lane
-  byte_lane u_lanes [3:0] (
-    .clk(clk),
-    .din(wide_in),
-    .dout(bad_narrow_out),
-    .nonexistent_en(1'b1)
-  );
-
-  // Error 3: Assignment incompatibility — 8-bit packed vector assigned to unpacked array [0:3]
-  always_ff @(posedge clk) begin
-    history_ring <= wide_in[7:0];
-  end
-
-  // Error 4: Undeclared RHS identifier inside macro expansion (with macro trace notes)
-  \`BIND_TAP(tap_mirror, missing_bus_sig);
-endmodule
-`
-      }
-    ]
+    files: ["diagnostic_showcase.sv"]
   }
 };
 
@@ -443,6 +75,7 @@ const state = {
 const dom = {};
 let worker = null;
 let debounceTimer = null;
+let presetLoadSeq = 0;
 
 function cacheDom() {
   dom.engineStatus = document.getElementById("engine-status");
@@ -553,14 +186,41 @@ function formatBytes(bytes) {
   return `${(bytes / 1024).toFixed(1)} KiB`;
 }
 
+async function fetchPresetSources(preset) {
+  const sources = {};
+  await Promise.all(
+    preset.files.map(async (name) => {
+      const resp = await fetch(`${PRESET_ROOT}/${preset.id}/${name}`);
+      if (!resp.ok) {
+        throw new Error(`failed to fetch preset ${preset.id}/${name} (HTTP ${resp.status})`);
+      }
+      sources[name] = await resp.text();
+    })
+  );
+  return sources;
+}
+
 function loadPreset(presetId) {
+  const loadId = ++presetLoadSeq;
+  applyPreset(presetId, loadId).catch((err) => {
+    if (loadId !== presetLoadSeq) return;
+    dom.errorBanner.textContent = err && err.message ? err.message : "Failed to load preset";
+    dom.errorBanner.hidden = false;
+  });
+}
+
+async function applyPreset(presetId, loadId) {
   const preset = PRESETS[presetId] || PRESETS.gen_datapath;
+  const sources = await fetchPresetSources(preset);
+  if (loadId !== presetLoadSeq) return;
+  dom.errorBanner.hidden = true;
+
   state.presetId = preset.id;
   state.language = preset.language;
   state.stopAfter = preset.stopAfter;
   state.top = preset.top;
   state.definesText = preset.defines;
-  state.files = preset.files.map((f) => ({ name: f.name, content: f.content }));
+  state.files = preset.files.map((name) => ({ name, content: sources[name] }));
   const activeIdx = state.files.findIndex((f) => f.name === preset.activeFile);
   state.activeFileIndex = activeIdx >= 0 ? activeIdx : 0;
   state.selectedInstanceId = null;
