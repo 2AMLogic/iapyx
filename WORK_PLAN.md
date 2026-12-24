@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T09:30:57Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T13:03:48Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -38,7 +38,8 @@ _None._
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-_None._
+- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration — open PR #1090 (in review)
+- **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness — open PR #253 (approved)
 
 ## In Progress
 
@@ -46,18 +47,16 @@ Issues currently being built (`loom:building`).
 
 - **#11**: [Epic #7] Pass-rate report published on every merge
 - **#18**: [Epic #17] Architecture note: the kernel
-- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
-- **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#1079**: Hold the position and error-collecting helpers of the elaboration differential modules once, in the root: four of eight modules copy them
+- **#1088**: Keep one copy of the workbench presets: the iapyx-wasm tests check their own drifted versions, not the demos the site ships
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#1084**: test(elab): hold the position and error helpers in the test root
-- **#1085**: feat(elab): hold immediate assertions in the design
+- **#1089**: refactor(site): keep one copy of the workbench presets
+- **#1090**: feat(elab): hold a wait_order and a cycle delay in the design
 
 ## Approved (Awaiting Merge)
 
@@ -99,7 +98,7 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 7 |
+| In Progress (`loom:building`) | 5 |
 | Held, no other bucket | 5 |
 | PRs awaiting review | 2 |
 | Approved PRs awaiting merge | 2 |
