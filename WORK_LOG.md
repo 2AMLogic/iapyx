@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #1074**: fix(elab): report a generate block label declared twice in its scope
+- **Issue #1070** (closed): elaboration: a nested generate block labelled with the enclosing loop's genvar is accepted, and the disagreement with Verilator is unrecorded
 - **PR #1054**: feat(elab): read a call and a disable through a hierarchy
 - **PR #1068**: test(elab): hold a loop genvar as a block label beside the references
 - **PR #1067**: fix(syntax): refuse a part-select before a dot in a name as Verilog-2005
