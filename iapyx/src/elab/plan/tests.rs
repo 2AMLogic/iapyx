@@ -6,6 +6,7 @@
 //! `tests/elaboration_differential.rs` runs the references themselves.
 
 use super::{build as elaborate, Origin, Plan, ScopeKind, SourceFile, Value};
+use crate::design::Found;
 use iapyx_syntax::{parse_systemverilog, Language};
 
 fn design(source: &str) -> Plan {
@@ -1650,24 +1651,36 @@ fn a_scope_a_diagnostic_names_is_its_path_from_the_root() {
 }
 
 #[test]
-fn bind_clocking_and_config_report_where_they_stand() {
-    let design = design(concat!(
+fn bind_and_config_report_where_they_stand_beside_a_clocking_block() {
+    let source = concat!(
         "module leaf; endmodule\n",
         "module top;\n",
         "  bind top leaf bound();\n",
         "  clocking cb @(posedge clk); endclocking\n",
         "endmodule\n",
         "config cfg; design work.top; endconfig\n",
-    ));
-    let rendered = design.render_diagnostics();
+    );
+    let rendered = design(source).render_diagnostics();
     for expected in [
         "top.sv:3:3: error: not supported yet: a bind directive",
-        "top.sv:4:3: error: not supported yet: a clocking block",
         "top.sv:6:1: error: not supported yet: a configuration",
     ] {
         assert!(rendered.contains(expected), "{expected}\n{rendered}");
     }
-    assert_eq!(rendered.lines().count(), 3, "{rendered}");
+    assert_eq!(rendered.lines().count(), 2, "{rendered}");
+
+    // The clocking block between them is held rather than reported.
+    let files = vec![SourceFile::new("top.sv", parse_systemverilog(source))];
+    let elaborated = crate::elab::elaborate(files, None);
+    let design = &elaborated.design;
+    let Some(Found::Instance(top)) = design.find("top") else {
+        panic!("`top` is not an instance");
+    };
+    let names: Vec<_> = design
+        .clocking_blocks_of(top)
+        .map(|id| design.clocking_block(id).name.as_deref())
+        .collect();
+    assert_eq!(names, [Some("cb")]);
 }
 
 #[test]
