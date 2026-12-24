@@ -29,6 +29,7 @@ cp "$ROOT/site/404.html" "$DIST_DIR/404.html"
 cp "$ROOT/site/assets/styles.css" "$DIST_DIR/assets/styles.css"
 cp "$ROOT/site/assets/workbench.js" "$DIST_DIR/assets/workbench.js"
 cp "$ROOT/site/assets/workbench-worker.js" "$DIST_DIR/assets/workbench-worker.js"
+cp -R "$ROOT/site/presets" "$DIST_DIR/presets"
 cp "$WASM_BIN" "$DIST_DIR/assets/wasm/iapyx_wasm.wasm"
 
 WASM_BYTES="$(wc -c < "$DIST_DIR/assets/wasm/iapyx_wasm.wasm" | tr -d ' ')"
