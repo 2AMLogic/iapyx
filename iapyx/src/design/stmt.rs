@@ -43,6 +43,46 @@ impl Qualifier {
     }
 }
 
+/// What an immediate assertion asks (IEEE 1800 §16.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssertionKind {
+    Assert,
+    Assume,
+    Cover,
+}
+
+impl AssertionKind {
+    /// The keyword of the kind.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            AssertionKind::Assert => "assert",
+            AssertionKind::Assume => "assume",
+            AssertionKind::Cover => "cover",
+        }
+    }
+}
+
+/// How a deferred immediate assertion is written (IEEE 1800 §16.4.3): the
+/// test is deferred to the end of the time step the statement runs in.
+/// When in that time step the expression is read is the kernel's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deferred {
+    /// `assert #0` and `assume #0`.
+    Zero,
+    /// `assert final` and `assume final`.
+    Final,
+}
+
+impl Deferred {
+    /// The keyword as it is written after `assert` or `assume`.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Deferred::Zero => "#0",
+            Deferred::Final => "final",
+        }
+    }
+}
+
 /// The edge an event control waits for (IEEE 1364-2005 §9.7; IEEE 1800
 /// §9.4.2); `None` is any change in the value of the expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,6 +317,22 @@ pub enum StmtKind {
     /// returns the value of `value`; a task and a function declared `void`
     /// return none.
     Return(Option<ExprId>),
+    /// An immediate assertion (IEEE 1800 §16.4): `assert`, `assume` or
+    /// `cover` of `cond`, simple or deferred by `#0` or by `final`. The
+    /// expression and the statements of its action block are lowered in
+    /// the scope the statement stands in, as the statements around it are.
+    /// `pass` is the statement before `else`, the statement of a `cover`
+    /// and the null statement of an empty action block alike; `fail` is
+    /// the statement after `else`, which a `cover` does not take. Which
+    /// statement runs, and when a deferred assertion is tested, is for the
+    /// kernel to decide as the design runs.
+    ImmediateAssertion {
+        kind: AssertionKind,
+        deferred: Option<Deferred>,
+        cond: ExprId,
+        pass: Option<StmtId>,
+        fail: Option<StmtId>,
+    },
     /// A statement elaboration could not read. It is reported where it
     /// stands, and a design that holds one is not run.
     Unsupported,
@@ -336,6 +392,9 @@ impl Stmt {
             }
             StmtKind::Wait { body, .. } => body.iter().copied().collect(),
             StmtKind::Disable { .. } => Vec::new(),
+            StmtKind::ImmediateAssertion { pass, fail, .. } => {
+                pass.iter().chain(fail).copied().collect()
+            }
         }
     }
 
@@ -401,6 +460,7 @@ impl Stmt {
             }
             StmtKind::Call { call } => vec![*call],
             StmtKind::Return(value) => value.iter().copied().collect(),
+            StmtKind::ImmediateAssertion { cond, .. } => vec![*cond],
         }
     }
 }

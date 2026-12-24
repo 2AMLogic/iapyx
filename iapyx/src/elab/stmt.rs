@@ -16,10 +16,10 @@ use super::plan;
 use super::{Ctx, Elaborator};
 use crate::body_rules::{Rule, Timing};
 use crate::design::{
-    BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Delay, Dim, Edge, Element, EventControl,
-    Expr, ExprId, ExprKind, Join, Loc, LoopVariable, ObjKind, Object, ProcdAssignKind, Qualifier,
-    Scope, ScopeId, Section, Sensitivity, Severity, Stmt, StmtId, StmtKind, SubroutineKind,
-    TimingControl, Type,
+    AssertionKind, BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Deferred, Delay, Dim, Edge,
+    Element, EventControl, Expr, ExprId, ExprKind, Join, Loc, LoopVariable, ObjKind, Object,
+    ProcdAssignKind, Qualifier, Scope, ScopeId, Section, Sensitivity, Severity, Stmt, StmtId,
+    StmtKind, SubroutineKind, TimingControl, Type,
 };
 use crate::typing::data_type::DataType;
 
@@ -104,6 +104,9 @@ impl Elaborator<'_> {
                 return self.disable(ctx, statement.syntax());
             }
             WrittenKind::Trigger(statement) => self.trigger(ctx, statement.syntax()),
+            WrittenKind::Immediate(statement) => {
+                return self.immediate_assertion(ctx, statement);
+            }
             WrittenKind::ProcdAssign(statement) => self.procedural_assign(ctx, statement.syntax()),
             WrittenKind::Blocking(statement) => {
                 return self.assignment(ctx, statement.syntax(), true);
@@ -1056,6 +1059,78 @@ impl Elaborator<'_> {
         }
     }
 
+    /// An immediate assertion (IEEE 1800 §16.4): `assert`, `assume` or
+    /// `cover` of an expression, simple or deferred by `#0` or by `final`,
+    /// is held on the statement, where each was reported as not elaborated
+    /// yet. The expression and the statements of the action block are
+    /// lowered as the statements around them are, in the scope the
+    /// statement stands in; which statement runs, and when a deferred
+    /// assertion is tested, is for the kernel to decide as the design runs.
+    /// The `#0` of a deferred assertion is no timing control. A `cover` is
+    /// not deferred (IEEE 1800 A.6.15): one written with `#0` or `final` is
+    /// an error at the keyword, and the statement is held as written.
+    /// `expect` (IEEE 1800 §16.17) is reported where it stands.
+    fn immediate_assertion(&mut self, ctx: Ctx, written: &ast::ImmediateAssertion) -> StmtId {
+        let node = written.syntax();
+        let loc = self.loc(node);
+        if node
+            .children_with_tokens()
+            .any(|element| element.kind() == KW_expect)
+        {
+            self.unsupported(Section::Assertions, loc, "an `expect` statement");
+            return self.unread_stmt(loc);
+        }
+        let kind = match written.kind() {
+            ast::AssertionKind::Assume => AssertionKind::Assume,
+            ast::AssertionKind::Cover => AssertionKind::Cover,
+            ast::AssertionKind::Assert => AssertionKind::Assert,
+            ast::AssertionKind::Restrict => {
+                self.unsupported(Section::Assertions, loc, "a `restrict` statement");
+                return self.unread_stmt(loc);
+            }
+        };
+        let deferred = if written.is_final() {
+            Some(Deferred::Final)
+        } else if written.is_deferred() {
+            Some(Deferred::Zero)
+        } else {
+            None
+        };
+        // The expression is lowered before the statements, as it is
+        // written first.
+        let cond = match ast::exprs(node).next() {
+            Some(expression) => self.lower_expr(ctx, &expression),
+            None => self.unread_expr(loc),
+        };
+        // A `cover` holds its statement directly: no action block, and
+        // no statement after an `else`.
+        let (pass, fail) = match written.action() {
+            Some(action) => (action.pass(), action.fail()),
+            None => (written.body(), None),
+        };
+        let pass = pass.map(|statement| self.lower_stmt(ctx, statement.syntax()));
+        let fail = fail.map(|statement| self.lower_stmt(ctx, statement.syntax()));
+        if kind == AssertionKind::Cover && deferred.is_some() {
+            self.error(
+                Code::Assertion,
+                loc,
+                "`cover` is not deferred: only `assert` and `assume` take `#0` or `final` \
+                 (IEEE 1800 §16.4.3, A.6.15)"
+                    .to_owned(),
+            );
+        }
+        self.builder.add_stmt(Stmt {
+            kind: StmtKind::ImmediateAssertion {
+                kind,
+                deferred,
+                cond,
+                pass,
+                fail,
+            },
+            loc,
+        })
+    }
+
     /// `assign`, `deassign`, `force` or `release` in a process (IEEE
     /// 1364-2005 §6.3).
     fn procedural_assign(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
@@ -1612,9 +1687,7 @@ fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
         WrittenKind::ClockingBlock(_) => (Section::SvStatements, "a clocking block statement"),
         WrittenKind::Cycle(..) => (Section::SvStatements, "a cycle delay"),
         WrittenKind::Expr(_) => (Section::SvStatements, "an expression statement"),
-        WrittenKind::Assertion(_) | WrittenKind::Immediate(_) => {
-            (Section::Assertions, "an assertion")
-        }
+        WrittenKind::Assertion(_) => (Section::Assertions, "a concurrent assertion"),
         WrittenKind::Randcase(_) => (Section::SvStatements, "a `randcase` statement"),
         WrittenKind::Randsequence(_) => (Section::SvStatements, "a `randsequence` statement"),
         _ => (Section::SvStatements, "a statement of IEEE 1800"),

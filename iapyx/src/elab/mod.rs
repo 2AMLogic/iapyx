@@ -2317,7 +2317,20 @@ impl Elaborator<'_> {
             Item::Constraint(_) => (Section::Constraints, "a constraint declaration"),
             Item::Covergroup(_) => (Section::Coverage, "a covergroup declaration"),
             Item::Checker(_) => (Section::Checkers, "a checker declaration"),
-            Item::Assertion(_) => (Section::Assertions, "an assertion"),
+            // An immediate assertion is a statement alone (A.6.5), and no
+            // item of a module is one (A.1.4): both references refuse it
+            // with a syntax error.
+            Item::Assertion(node) if node.kind() == IMMEDIATE_ASSERTION => {
+                self.error(
+                    Code::Assertion,
+                    loc,
+                    "an immediate assertion is a statement of a process, of a task or of a \
+                     function, and no item of a module (IEEE 1800 A.1.4, A.6.5)"
+                        .to_owned(),
+                );
+                return;
+            }
+            Item::Assertion(_) => (Section::Assertions, "a concurrent assertion"),
             Item::Dpi(_) => (Section::Dpi, "a direct programming interface declaration"),
             Item::Modport(_) => (Section::Interfaces, "a modport declaration"),
             _ => (Section::SvExpressions, "an item of IEEE 1800"),

@@ -92,6 +92,9 @@ pub enum Code {
     /// edge its check needs, a limit that is no constant or is negative
     /// where the check takes none, or a notifier that is no variable.
     TimingCheck,
+    /// An immediate assertion that breaks a rule of the language: a
+    /// `cover` deferred by `#0` or by `final`.
+    Assertion,
 }
 
 impl Code {
@@ -118,6 +121,7 @@ impl Code {
             Code::TimeScale => "time_scale",
             Code::Path => "path",
             Code::TimingCheck => "timing_check",
+            Code::Assertion => "assertion",
         }
     }
 }

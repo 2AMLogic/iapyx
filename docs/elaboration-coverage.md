@@ -69,7 +69,7 @@ table, under a heading that names the row: `What is not elaborated` and
 | Program blocks | IEEE 1800 clause 24 | partial |
 | Classes | IEEE 1800 clause 8 | not started |
 | Checkers | IEEE 1800 clause 17 | not started |
-| Assertions, properties and sequences | IEEE 1800 clause 16 | not started |
+| Assertions, properties and sequences | IEEE 1800 clause 16 | partial |
 | Clocking blocks | IEEE 1800 clause 14 | not started |
 | Covergroups | IEEE 1800 clause 19 | not started |
 | Constraint blocks and randomization | IEEE 1800 clause 18 | not started |
@@ -878,6 +878,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - All three are of IEEE 1800: read as Verilog-2005, each is a syntax error of the parser, where Icarus Verilog 13.0 refuses `disable fork` and `wait fork` with `requires SystemVerilog` and stops with a fault of the tool on `->>`, and Verilator 5.054 reads `disable fork` and `wait fork` and refuses `->>` with a syntax error;
 - three rows of the table of disagreements below record it.
 - A `return` is held with the tasks and functions it stands in (the row of the tasks and functions).
+- An immediate assertion, `assert (x) else ...`, is held on the statement with the assertions row (§16.4).
 - Every other statement of IEEE 1800.
 
 **Tests**
@@ -1247,11 +1248,37 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **What is not elaborated**
 
-- An immediate or a concurrent assertion, `property`, `sequence` and `default disable iff`.
+- An immediate assertion, `assert (expression) action_block`, `assume` and `cover` (IEEE 1800 §16.4), is held on the statement, where each was reported as not elaborated yet: `StmtKind::ImmediateAssertion` holds the expression tested, how the assertion is deferred, by `#0` or by `final` (§16.4.3), or not, and the statements of its action block.
+- The expression and the statements are lowered in the scope the assertion stands in, as the statements around them are: in a process, in a task, in a function a call reaches, in a named block, in a branch of a `fork` block, in a loop and in a block an action block declares.
+- An `else` after the pass statement of an assertion is the `else` of its action block and not of an `if` the assertion stands in (A.6.15), as both references read it.
+- Which statement runs, and when in the time step a deferred assertion reads its expression, is for the kernel to check as the design runs, which it does not yet.
+- A `cover` written with `#0` or `final` is an error at the keyword with code `assertion`: A.6.15 gives the deferred forms to `assert` and `assume` alone.
+- An immediate assertion written among the items of a module is an error at its keyword with code `assertion`: it is a statement alone (A.1.4, A.6.5), and both references refuse it with a syntax error, where the parser reads it.
+- With the pinned references, both run a simple immediate assertion alike, the statement before `else` when the expression is true and the one after it when the expression is false or holds an unknown bit.
+- Neither reference runs the statement of an immediate `cover`, `cover (x) $display("c")`: whether §16.4 has it run is for the kernel to check against the text.
+- Verilator 5.054 reads a deferred assertion, `assert #0` and `assert final` and the `assume` forms, where Icarus Verilog 13.0 refuses every one with `Deferred assertions are not supported`.
+- Verilator 5.054 stops with an internal fault of the tool on an assertion written as a branch of a `fork` block, which Icarus Verilog 13.0 reads.
+- For an assertion that fails and has no `else`, Icarus Verilog 13.0 reports the failure and goes on, and the model Verilator 5.054 builds stops there: the default action is the kernel's to decide.
+- Read as Verilog-2005, `assert`, `assume` and `cover` are identifiers and the statement is a syntax error of the parser, as both references refuse it read as 1364-2005.
+- In the body of a constant function an immediate assertion is reported where it stands, as a verification statement the constant evaluator does not read (#179).
+- Three rows under `docs/elaboration-coverage/disagreements/` record it.
+- `expect`, which neither reference reads; a concurrent assertion, `assert property (...)`, as a statement and as an item of a module; `property`, `sequence` and `default disable iff`.
+- The text of IEEE 1800 was not opened for this increment: the clauses follow the syntax crate's citations, and A.6.15 and A.1.4 were read as this change recalls them; confirm them.
 
 **Tests**
 
 - `tests/elaboration_coverage.rs::assertions`
+- `tests/elaboration.rs::immediate_assertions_are_held_as_written`
+- `tests/elaboration.rs::a_deferred_cover_is_refused_where_it_stands`
+- `tests/elaboration.rs::an_immediate_assertion_among_the_items_of_a_module_is_refused`
+- `tests/elaboration.rs::a_constant_function_refuses_an_immediate_assertion`
+- `tests/elaboration.rs::an_immediate_assertion_requires_systemverilog`
+- `tests/elaboration_differential/immediate_assertions.rs::immediate_assertions_run_as_the_references_run_them`
+- `tests/elaboration_differential/immediate_assertions.rs::deferred_immediate_assertions_are_read_by_verilator_and_refused_by_icarus`
+- `tests/elaboration_differential/immediate_assertions.rs::an_immediate_assertion_requires_systemverilog_as_the_references_do`
+- `tests/elaboration_differential/immediate_assertions.rs::an_immediate_assertion_among_the_items_of_a_module_is_refused_as_the_references_refuse_it`
+- `tests/elaboration_differential/immediate_assertions.rs::a_failed_assertion_without_an_action_stops_verilator_and_icarus_goes_on`
+- `tests/elaboration_differential/immediate_assertions.rs::an_immediate_assertion_as_a_branch_of_a_fork_is_read_by_icarus_and_faults_verilator`
 
 ### Clocking blocks
 
@@ -1369,7 +1396,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ## Totals
 
-43 rows: 12 done, 16 partial, 15 not started.
+43 rows: 12 done, 17 partial, 14 not started.
 
 ## How the table is kept true
 

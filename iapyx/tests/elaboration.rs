@@ -43161,3 +43161,468 @@ fn the_output_actual_of_a_call_through_a_hierarchy_is_checked_as_any() {
         assert!(errors[0].contains(message), "{items}: {}", found.render());
     }
 }
+
+/// The statement of the `initial` process of the instance `path`.
+fn initial_body(found: &Elaborated, path: &str) -> StmtId {
+    found
+        .design
+        .processes_of(instance(found, path))
+        .find_map(|process| match &found.design.process(process).kind {
+            ProcessKind::Procedural {
+                construct: Construct::Initial,
+                body,
+            } => Some(*body),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("`{path}` has no `initial` process"))
+}
+
+/// What an immediate assertion the design holds: its kind, how it is
+/// deferred, its expression and its two statements, as text.
+fn assertion_shown(
+    found: &Elaborated,
+    id: StmtId,
+) -> (
+    &'static str,
+    Option<&'static str>,
+    String,
+    Option<String>,
+    Option<String>,
+) {
+    use iapyx::design::{AssertionKind, Deferred};
+    match &stmt(found, id).kind {
+        StmtKind::ImmediateAssertion {
+            kind,
+            deferred,
+            cond,
+            pass,
+            fail,
+        } => (
+            match kind {
+                AssertionKind::Assert => "assert",
+                AssertionKind::Assume => "assume",
+                AssertionKind::Cover => "cover",
+            },
+            deferred.map(|deferred| match deferred {
+                Deferred::Zero => "#0",
+                Deferred::Final => "final",
+            }),
+            found.design.expr_text(*cond),
+            pass.map(|pass| found.design.stmt_text(pass)),
+            fail.map(|fail| found.design.stmt_text(fail)),
+        ),
+        kind => panic!("{kind:?} is no immediate assertion"),
+    }
+}
+
+/// An immediate assertion (IEEE 1800 §16.4) is held on the statement, where
+/// each was reported as not elaborated yet: `assert`, `assume` and `cover`
+/// of an expression, simple or deferred by `#0` or by `final`. The
+/// expression and the statements of the action block are lowered as the
+/// statements around them are, in the scope the statement stands in, in a
+/// function and in a task as well. The pass statement is the one before
+/// `else`, the statement of a `cover` and the null statement of an empty
+/// action block alike; the fail statement is the one after `else`, which a
+/// `cover` does not take. The text of the statement prints it as written.
+#[test]
+fn immediate_assertions_are_held_as_written() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int x = 1, y = 0;\n",
+        "  function automatic int f(int a);\n",
+        "    assert (a > 0) $display(\"%m f pass\"); else $display(\"%m f fail\");\n",
+        "    return a;\n",
+        "  endfunction\n",
+        "  task automatic t;\n",
+        "    assert #0 (y == 0) else y = 1;\n",
+        "  endtask\n",
+        "  initial begin : run\n",
+        "    lbl: assert (x) $display(\"pass\"); else $display(\"fail\");\n",
+        "    assert (x) $display(\"pass only\");\n",
+        "    assert (y) else $display(\"fail only\");\n",
+        "    assert (x);\n",
+        "    assume (y) else $display(\"assume failed\");\n",
+        "    cover (x) $display(\"covered\");\n",
+        "    cover (y);\n",
+        "    assert #0 (x == 1) else x = 2;\n",
+        "    assert final (x == 1) x = 3;\n",
+        "    assume #0 (y == 0) y = 4;\n",
+        "    assume final (y == 0) y = 5;\n",
+        "    assert (x) begin : act int c = 3; $display(\"%m c=%0d\", c); end\n",
+        "    assert (f(2) == 2) $display(\"f ok\");\n",
+        "    t();\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let body = initial_body(&found, "top");
+    assert_eq!(
+        found.design.stmt_text(body),
+        concat!(
+            "begin : run ",
+            "begin : lbl assert (x) $display(\"pass\"); else $display(\"fail\"); end ",
+            "assert (x) $display(\"pass only\"); ",
+            "assert (y) else $display(\"fail only\"); ",
+            "assert (x) ; ",
+            "assume (y) else $display(\"assume failed\"); ",
+            "cover (x) $display(\"covered\"); ",
+            "cover (y) ; ",
+            "assert #0 (x == 1) else x = 2; ",
+            "assert final (x == 1) x = 3; ",
+            "assume #0 (y == 0) y = 4; ",
+            "assume final (y == 0) y = 5; ",
+            "assert (x) begin : act $display(\"%m c=%0d\", c); end ",
+            "assert (f(2) == 2) $display(\"f ok\"); ",
+            "t(); ",
+            "end"
+        )
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("the body of the process is a block");
+    };
+    assert_eq!(stmts.len(), 14);
+    let at = |index: usize| {
+        found
+            .design
+            .position(stmt(&found, stmts[index]).loc)
+            .expect("a position")
+            .to_string()
+    };
+    assert_eq!(
+        (0..14).map(at).collect::<Vec<_>>(),
+        [
+            "top.sv:11:5",
+            "top.sv:12:5",
+            "top.sv:13:5",
+            "top.sv:14:5",
+            "top.sv:15:5",
+            "top.sv:16:5",
+            "top.sv:17:5",
+            "top.sv:18:5",
+            "top.sv:19:5",
+            "top.sv:20:5",
+            "top.sv:21:5",
+            "top.sv:22:5",
+            "top.sv:23:5",
+            "top.sv:24:5",
+        ]
+    );
+
+    // A label before the assertion names a block around it, as before any
+    // other statement, and the assertion stands at its keyword.
+    let StmtKind::Block {
+        name,
+        stmts: labelled,
+    } = &stmt(&found, stmts[0]).kind
+    else {
+        panic!("`lbl:` names a block around the statement");
+    };
+    assert_eq!(name.as_deref(), Some("lbl"));
+    assert_eq!(labelled.len(), 1);
+    let StmtKind::ImmediateAssertion {
+        cond, pass, fail, ..
+    } = &stmt(&found, labelled[0]).kind
+    else {
+        panic!("an immediate assertion");
+    };
+    assert!(refers(&found, *cond) == "x");
+    assert_eq!(stmt(&found, labelled[0]).exprs(), [*cond]);
+    assert_eq!(
+        stmt(&found, labelled[0]).children(),
+        [pass.unwrap(), fail.unwrap()]
+    );
+    assert_eq!(
+        found
+            .design
+            .position(stmt(&found, labelled[0]).loc)
+            .map(|position| position.to_string()),
+        Some("top.sv:11:10".to_owned())
+    );
+
+    let display = |text: &str| Some(format!("$display(\"{text}\");"));
+    let shown = (1..13)
+        .map(|index| assertion_shown(&found, stmts[index]))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        shown,
+        [
+            ("assert", None, "x".to_owned(), display("pass only"), None),
+            ("assert", None, "y".to_owned(), None, display("fail only")),
+            ("assert", None, "x".to_owned(), Some(";".to_owned()), None),
+            (
+                "assume",
+                None,
+                "y".to_owned(),
+                None,
+                display("assume failed")
+            ),
+            ("cover", None, "x".to_owned(), display("covered"), None),
+            ("cover", None, "y".to_owned(), Some(";".to_owned()), None),
+            (
+                "assert",
+                Some("#0"),
+                "x == 1".to_owned(),
+                None,
+                Some("x = 2;".to_owned()),
+            ),
+            (
+                "assert",
+                Some("final"),
+                "x == 1".to_owned(),
+                Some("x = 3;".to_owned()),
+                None,
+            ),
+            (
+                "assume",
+                Some("#0"),
+                "y == 0".to_owned(),
+                Some("y = 4;".to_owned()),
+                None,
+            ),
+            (
+                "assume",
+                Some("final"),
+                "y == 0".to_owned(),
+                Some("y = 5;".to_owned()),
+                None,
+            ),
+            (
+                "assert",
+                None,
+                "x".to_owned(),
+                Some("begin : act $display(\"%m c=%0d\", c); end".to_owned()),
+                None,
+            ),
+            (
+                "assert",
+                None,
+                "f(2) == 2".to_owned(),
+                display("f ok"),
+                None,
+            ),
+        ]
+    );
+
+    // A statement of the action block that declares opens a scope, as any
+    // block does.
+    assert!(matches!(
+        found.design.find("top.run.act"),
+        Some(Found::Scope(_))
+    ));
+    assert!(matches!(
+        found.design.find("top.run.lbl"),
+        Some(Found::Scope(_))
+    ));
+
+    // The assertion of the function stands in the body a call reaches, and
+    // its expression names the argument of the function.
+    let (function, _) = subroutine(&found, "f");
+    let StmtKind::Block { stmts, .. } = &stmt(&found, function.body.unwrap()).kind else {
+        panic!("the body of the function is a block");
+    };
+    assert_eq!(stmts.len(), 2);
+    assert_eq!(
+        assertion_shown(&found, stmts[0]),
+        (
+            "assert",
+            None,
+            "a > 0".to_owned(),
+            display("%m f pass"),
+            display("%m f fail"),
+        )
+    );
+    let StmtKind::ImmediateAssertion { cond, .. } = &stmt(&found, stmts[0]).kind else {
+        unreachable!()
+    };
+    let Binary {
+        lhs: argument,
+        op: BinaryOp::Greater,
+        ..
+    } = &expr(&found, *cond).kind
+    else {
+        panic!("the expression of the assertion compares the argument");
+    };
+    let Ref(argument) = expr(&found, *argument).kind else {
+        panic!("the left operand of the comparison names the argument");
+    };
+    assert_eq!(found.design.object_path(argument), "top.f.a");
+
+    // The assertion of the task is deferred, and held with the body the
+    // call lowers.
+    let (task, _) = subroutine(&found, "t");
+    assert_eq!(
+        assertion_shown(&found, task.body.unwrap()),
+        (
+            "assert",
+            Some("#0"),
+            "y == 0".to_owned(),
+            None,
+            Some("y = 1;".to_owned()),
+        )
+    );
+}
+
+/// A `cover` is not deferred (IEEE 1800 A.6.15): `cover #0 (x) ...` and
+/// `cover final (x) ...` are errors at the keyword, with the code
+/// `assertion`, and each statement is held as written.
+#[test]
+fn a_deferred_cover_is_refused_where_it_stands() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int x = 1;\n",
+        "  initial begin\n",
+        "    cover #0 (x) $display(\"a\");\n",
+        "    cover final (x) $display(\"b\");\n",
+        "    cover (x) $display(\"c\");\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 2, "{}", found.render());
+    for (error, at) in errors.iter().zip(["top.sv:4:5", "top.sv:5:5"]) {
+        assert!(
+            error.starts_with(&format!(
+                "{at}: `cover` is not deferred: only `assert` and `assume` take `#0` or `final`"
+            )),
+            "{error}"
+        );
+    }
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .all(|diagnostic| diagnostic.code == Code::Assertion),
+        "{}",
+        found.render()
+    );
+    assert!(found.unsupported().next().is_none(), "{}", found.render());
+    let body = initial_body(&found, "top");
+    assert_eq!(
+        found.design.stmt_text(body),
+        "begin cover #0 (x) $display(\"a\"); cover final (x) $display(\"b\"); \
+         cover (x) $display(\"c\"); end"
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("the body of the process is a block");
+    };
+    assert_eq!(
+        (0..3)
+            .map(|index| assertion_shown(&found, stmts[index]))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "cover",
+                Some("#0"),
+                "x".to_owned(),
+                Some("$display(\"a\");".to_owned()),
+                None
+            ),
+            (
+                "cover",
+                Some("final"),
+                "x".to_owned(),
+                Some("$display(\"b\");".to_owned()),
+                None
+            ),
+            (
+                "cover",
+                None,
+                "x".to_owned(),
+                Some("$display(\"c\");".to_owned()),
+                None
+            ),
+        ]
+    );
+}
+
+/// An immediate assertion is a statement alone (IEEE 1800 A.1.4, A.6.5): one
+/// written among the items of a module is an error at its keyword, with the
+/// code `assertion`, as both references refuse it with a syntax error.
+/// `expect` (§16.17), which neither reference reads, and a concurrent
+/// assertion written as a statement are reported where they stand.
+#[test]
+fn an_immediate_assertion_among_the_items_of_a_module_is_refused() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int x;\n",
+        "  assert (x) else $display(\"a\");\n",
+        "  initial begin\n",
+        "    expect (x) else $display(\"c\");\n",
+        "    assert property (@(posedge x) x |=> x);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let item = "an immediate assertion is a statement of a process, of a task or of a \
+                function, and no item of a module (IEEE 1800 A.1.4, A.6.5)";
+    assert_eq!(
+        errors_of(&found),
+        [
+            format!("top.sv:3:3: {item}"),
+            "top.sv:5:5: an `expect` statement (IEEE 1800 clause 16) is not elaborated yet"
+                .to_owned(),
+            "top.sv:6:5: a concurrent assertion (IEEE 1800 clause 16) is not elaborated yet"
+                .to_owned(),
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.message == item)
+            .count(),
+        1
+    );
+    assert!(found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.message == item)
+        .all(|diagnostic| diagnostic.code == Code::Assertion));
+}
+
+/// In the body of a constant function an immediate assertion is reported
+/// where it stands, as the typing layer reads no verification statement
+/// there.
+#[test]
+fn a_constant_function_refuses_an_immediate_assertion() {
+    for (name, statement) in [
+        ("f", "assert (a > 0) else $display(\"no\");"),
+        ("g", "assert #0 (a > 0) else $display(\"no\");"),
+        ("h", "cover (a > 0) $display(\"yes\");"),
+        ("k", "assume (a > 0) else $display(\"no\");"),
+    ] {
+        let text = format!(
+            "module top;\n  localparam P = {name}(1);\n  function automatic int {name}(int a);\n    \
+             {statement}\n    return a;\n  endfunction\nendmodule\n"
+        );
+        let found = systemverilog(&text);
+        assert!(found.has_errors(), "{statement}");
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("a verification statement in a constant function")),
+            "{statement}: {}",
+            found.render()
+        );
+    }
+}
+
+/// An immediate assertion is of IEEE 1800: read as Verilog-2005, `assert`
+/// is an identifier and the statement is a syntax error of the parser, as
+/// both references refuse it read as 1364-2005.
+#[test]
+fn an_immediate_assertion_requires_systemverilog() {
+    let parsed = Language::Verilog2005.parse(concat!(
+        "module top;\n",
+        "  integer x;\n",
+        "  initial begin\n",
+        "    assert (x) $display(\"p\"); else $display(\"f\");\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(!parsed.is_ok(), "{}", parsed.render("top.v"));
+}
