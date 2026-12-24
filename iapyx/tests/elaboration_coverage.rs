@@ -326,7 +326,8 @@ fn probes() -> BTreeMap<&'static str, Probe> {
                 "    cb; ##2 ;\n",
                 "  end\n",
                 "  initial begin ->> ev; fork x = 1; join_none disable fork; wait fork; end\n",
-                "  clocking cb @(posedge clk); endclocking\n",
+                // The cycle delay waits for the default clocking block.
+                "  default clocking cb @(posedge clk); endclocking\n",
                 "endmodule\n",
             )),
         ),
@@ -418,7 +419,19 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "clocking",
-            SV_UNREAD("module top; logic x; clocking cb @(posedge x); endclocking endmodule\n"),
+            // The declarations are read; a clocking block as an event
+            // control is not, and a drive and a read through a block stay
+            // with the hierarchical names.
+            SV_UNREAD(concat!(
+                "module top; logic x; int n;\n",
+                "  default clocking cb @(posedge x); input n; endclocking\n",
+                "  initial begin\n",
+                "    @(cb) n = 1;\n",
+                "    ##1 cb.n <= 2;\n",
+                "    $display(\"%b\", cb.n);\n",
+                "  end\n",
+                "endmodule\n",
+            )),
         ),
         ("coverage", SV_UNREAD("module top; logic x; covergroup cg; endgroup endmodule\n")),
         (

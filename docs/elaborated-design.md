@@ -21,7 +21,7 @@ syntax, so running one never looks at the text it came from.
 | Table | What it holds | Key fields |
 |---|---|---|
 | definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order, a port with the object it binds when the header names it apart from the port or binds the port to a select of it, and with the objects of the concatenation it binds; where it was written |
-| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, the module paths and the system timing checks its specify blocks declare, its port connections, the part of its object, or the concatenation of its objects, each port binds where the header gives one, its parameter overrides, its time scale, where it was written |
+| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, the module paths and the system timing checks its specify blocks declare, the clocking blocks it declares and its default clocking block, its port connections, the part of its object, or the concatenation of its objects, each port binds where the header gives one, its parameter overrides, its time scale, where it was written |
 | scopes | An instance's own scope, a generate scope, a named statement block, a block without a name that declares, or the scope of the variables a `for` header declares | name, empty for a loop's scope; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
 | objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge, delay and vector kind; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
@@ -29,6 +29,7 @@ syntax, so running one never looks at the text it came from.
 | subroutines | A task or a function (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) | name; the scope declaring it and the instance; the scope of its own, holding its arguments with their directions and the default value of an input, the variable a function returns its result through and the variables of its body; whether it is a task or a function and whether the function is `void`; whether it is `automatic`; the statement of its body, or nothing when no call the design lowers reaches it |
 | module paths | A path a specify block declares between ports of its instance (IEEE 1364-2005 clause 14; IEEE 1800 clause 30) | the instance and its scope; the condition, `if (expression)` or `ifnone`, or none; the edge of the source an edge-sensitive path names; the sources and the destinations, each a reference to a port of the instance or a select of one whose index or bounds are constants; the polarity operator; whether the connection is parallel, `=>`, or full, `*>`; the data source of an edge-sensitive path with its polarity; the delays as they are written, one, two, three, six or twelve; where it was written |
 | timing checks | A system timing check a specify block holds (IEEE 1364-2005 clause 15; IEEE 1800 clause 31) | the instance and its scope; which of the twelve checks it is; the reference event and, but for `$period` and `$width`, the data event, each with its edge or its list of transitions, a reference to a port of the instance or a select of one whose index or bounds are constants, and its condition; the limits or the edge offsets as they are written, and the threshold of `$width`; the variable that is its notifier; the timestamp and the timecheck condition and the delayed reference and data signals of `$setuphold` and `$recrem`; the event-based and the remain-active flag of `$timeskew` and `$fullskew`; where it was written |
+| clocking blocks | A clocking block an instance declares (IEEE 1800 clause 14) | the instance and its scope; its name, or nothing; its clocking event, an event control; the default input and output skews of its `default` item; its signals, each with its name, a reference to the net or the variable it stands for, its direction, the input and the output skews its declaration writes, an edge, a delay or `#1step`, and its default value; whether it is the `global clocking`; where it was written. The instance names its default clocking block (§14.11), the one a cycle delay waits for |
 | expressions and statements | Trees of indices | see below |
 
 The names in a scope resolve to an object of the instance whatever the
@@ -1471,10 +1472,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   The count and the statement are lowered in the scope the statement stands
   in: in a process, in a loop and in a task a call reaches; in the body of
   a function the statement is an error at the control. A cycle delay waits
-  for the event of the default clocking block in scope (§14.11): clocking
-  blocks are not read, so elaboration reads a cycle delay without one and
-  reports nothing, where Verilator 5.054 refuses it, and which event is
-  waited for is the kernel's once clocking blocks are read. Elaboration
+  for the event of the default clocking block of its module (§14.11),
+  which the clocking blocks of the instance name: where the module declares
+  none, the statement is an error at the `##` with the code `clocking`, as
+  Verilator 5.054 refuses it, and which event is waited for is the
+  kernel's. Elaboration
   reads the type of the count nowhere, as the clause that gives it was not
   found: a real and a string are held as written, where Verilator 5.054
   reads a real and stops with an internal error on a string. A cycle delay
@@ -1489,6 +1491,45 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records the two disagreements. The text of IEEE 1800 was not opened for
   this increment: the clauses follow the syntax crate's citations.
+- **Clocking blocks.** A clocking block is held by each instance of its
+  module as it is written (IEEE 1800 clause 14), where it was reported as
+  not elaborated yet: `clocking cb @(posedge clk); ... endclocking`,
+  `default clocking ...` and `global clocking ...`, with a name or without
+  one. `Design::clocking_blocks_of` lists the blocks of an instance in the
+  order they are written and `Design::clocking_text` writes one back. Its
+  event is an event control, as the one of a process is; its `default`
+  item gives the default input and output skews, and each other item gives
+  its signals their direction, the skews written after it, `#1step` being
+  the time check unit, and the default value written after the name. A
+  signal names a net or a variable of the scope, held as a reference to
+  it; `input #1 output #2 a` is a signal of both directions with a skew
+  for each, as an `inout` is with one skew for both. The design holds what
+  the block says and runs nothing: when a signal is sampled and driven as
+  its skews say is the kernel's. The name of a block is declared in the
+  first pass, so it is known to every expression of the scope and shares
+  the namespace with every object, block label, instance and task of it;
+  it names no value and nothing to call. The default clocking block of an
+  instance is the one a `default clocking` declares or `default clocking
+  name ;` names, read once the whole body is, so the order of the items
+  does not matter; a module declares one at most. A signal declared twice
+  in one block, a second default clocking block, a `default clocking` that
+  names no block and a skew written `#2step` are errors with the code
+  `clocking`, each where it stands, as Verilator 5.054 refuses each; a
+  block whose name another declaration has is a name declared twice, and a
+  signal that names nothing an undeclared name. A clocking block statement
+  and a clocking block as the event of an event control, `@(cb)`, are
+  reported where they stand; a drive and a read through a block,
+  `cb.q <= 3;` and `cb.a`, are hierarchical names not elaborated yet. A
+  concurrent assertion, a `property`, a `sequence` or a `let` written among
+  the items of a block is reported where it stands, under its own section.
+  With the pinned references, Verilator 5.054 reads a clocking block and
+  Icarus Verilog 13.0 refuses every one with a syntax error, under
+  `-g2012`; Verilator 5.054 refuses a default clocking block declared
+  after the cycle delay that waits for it, which elaboration reads, and an
+  edge written in a skew, which elaboration holds.
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records it. The text of IEEE 1800 was not opened for this increment: the
+  clauses follow the syntax crate's citations.
 
 ## What is reported
 

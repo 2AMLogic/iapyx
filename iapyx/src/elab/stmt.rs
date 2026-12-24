@@ -109,10 +109,16 @@ impl Elaborator<'_> {
             }
             WrittenKind::Randcase(statement) => return self.randcase(ctx, statement),
             WrittenKind::WaitOrder(statement) => return self.wait_order(ctx, statement),
-            WrittenKind::Cycle(control, body) => StmtKind::CycleDelay {
-                count: self.cycle_count(ctx, control.syntax()),
-                body: self.optional(ctx, body.as_deref()),
-            },
+            WrittenKind::Cycle(control, body) => {
+                // The default clocking block the delay waits for is known
+                // once the whole body is lowered (IEEE 1800 §14.11).
+                self.cycle_delays
+                    .push((ctx.instance, self.loc(control.syntax())));
+                StmtKind::CycleDelay {
+                    count: self.cycle_count(ctx, control.syntax()),
+                    body: self.optional(ctx, body.as_deref()),
+                }
+            }
             WrittenKind::ProcdAssign(statement) => self.procedural_assign(ctx, statement.syntax()),
             WrittenKind::Blocking(statement) => {
                 return self.assignment(ctx, statement.syntax(), true);
@@ -1674,7 +1680,24 @@ impl Elaborator<'_> {
                     Some("edge") => Some(Edge::Both),
                     _ => None,
                 };
-                let expr = self.lower_expr(ctx, &item.expr);
+                let loc = self.loc(&item.expr);
+                let operand = item.expr.children().next();
+                let name = operand.as_ref().and_then(super::expr::simple_name);
+                let expr = match (edge, name) {
+                    // `@(cb)` waits for the clocking event of the block
+                    // (IEEE 1800 §14.2): not read yet.
+                    (None, Some(name))
+                        if item.cond.is_none() && self.names_a_clocking_block(ctx, name, loc) =>
+                    {
+                        self.unsupported(
+                            Section::Clocking,
+                            loc,
+                            "a clocking block as the event of an event control",
+                        );
+                        self.unread_expr(loc)
+                    }
+                    _ => self.lower_expr(ctx, &item.expr),
+                };
                 if let Some(edge) = edge {
                     self.check_edge_operand(ctx, edge, &item.expr, expr);
                 }
@@ -1687,6 +1710,16 @@ impl Elaborator<'_> {
             items: items.into_boxed_slice(),
             implicit: false,
         }
+    }
+
+    /// Whether a bare name is declared as a clocking block in the scope.
+    fn names_a_clocking_block(&self, ctx: Ctx, name: &str, loc: Loc) -> bool {
+        matches!(
+            self.visible_declaration(ctx, name, loc).0,
+            Some(super::LexicalDeclaration::NonValue(
+                super::NonValueName::Clocking(_)
+            ))
+        )
     }
 
     /// An edge detects a transition on the low bit of the expression's

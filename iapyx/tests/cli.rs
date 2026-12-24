@@ -202,23 +202,22 @@ fn a_construct_that_is_not_read_yet_is_unsupported_under_its_section() {
 
 /// The rule of the unsupported status: one unread construct is enough,
 /// whatever other errors come with it. The name of a clocking block is its
-/// clocking event (IEEE 1800 §14.10), so the design is legal, and the
-/// second error follows from the first: elaboration does not read the
-/// clocking block that declares `cb`.
+/// clocking event (IEEE 1800 §14.10), so the design is legal, and
+/// elaboration reads the block but not the event through it yet.
 #[test]
 fn an_unread_construct_is_unsupported_whatever_error_follows_from_it() {
     let sources = Sources::new("unsupported-then-error");
     sources.write(
         "top.sv",
-        "module top;\n  bit clk;\n  bit d;\n  clocking cb @(posedge clk);\n    input d;\n  endclocking\n  initial @(cb) $display(\"tick\");\nendmodule\n",
+        "module top;\n  bit clk;\n  bit d;\n  clocking cb @(posedge clk);\n    input d;\n  endclocking\n  initial begin\n    @(cb) $display(\"tick\");\n    $display(x);\n  end\nendmodule\n",
     );
     let run = sources.iapyx(&["top.sv"]);
     assert_eq!(run.status, UNSUPPORTED, "{}", run.stderr);
     let lines = run.lines();
     assert_eq!(lines.len(), 2, "{}", run.stderr);
-    assert!(lines[0].starts_with("top.sv:4:3: error: "), "{}", lines[0]);
+    assert!(lines[0].starts_with("top.sv:8:7: error: "), "{}", lines[0]);
     assert!(lines[0].ends_with(" [clocking]"), "{}", lines[0]);
-    assert_eq!(lines[1], "top.sv:7:13: error: nothing declares `cb`");
+    assert_eq!(lines[1], "top.sv:9:14: error: nothing declares `x`");
 }
 
 /// A `case` generate construct whose selector or one of its items no

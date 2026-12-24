@@ -13,6 +13,7 @@
 //! to the parsed units through [`Loc`](crate::design::Loc).
 
 mod array;
+mod clocking;
 pub mod decl;
 pub mod expr;
 mod hierarchical;
@@ -47,6 +48,7 @@ use crate::design::{
     SubroutineId, Type, TypeId,
 };
 use crate::typing::scope::identifier_key;
+use clocking::DefaultClaim;
 use hierarchical::{HierarchicalNames, References};
 
 /// One parsed compilation unit and the information needed to locate its text.
@@ -148,6 +150,8 @@ enum NonValueName {
     Genvar,
     /// A task or a function of the scope.
     Subroutine(SubroutineId),
+    /// A clocking block of the scope, where its name is written.
+    Clocking(Loc),
 }
 
 impl Elaborator<'_> {
@@ -158,6 +162,7 @@ impl Elaborator<'_> {
             NonValueName::GenerateBlock => "a generate block".to_owned(),
             NonValueName::Instance => "an instance".to_owned(),
             NonValueName::Genvar => return genvar_value_error(name),
+            NonValueName::Clocking(_) => "a clocking block".to_owned(),
             NonValueName::Subroutine(id) => match self.design().subroutine(id).kind {
                 crate::design::SubroutineKind::Task => "a task".to_owned(),
                 crate::design::SubroutineKind::Function { .. } => "a function".to_owned(),
@@ -269,6 +274,13 @@ pub(crate) struct Elaborator<'a> {
     /// The tasks and functions whose bodies are being lowered, innermost
     /// last: the subroutine a `return` stands in.
     bodies: Vec<SubroutineId>,
+    /// The claims to be the default clocking block of an instance (IEEE
+    /// 1800 §14.11), in the order the bodies write them, resolved once
+    /// every scope is lowered ([`Self::finish_clocking`]).
+    clocking_defaults: Vec<(InstanceId, Loc, DefaultClaim)>,
+    /// Where each cycle delay stands, with its instance, for the default
+    /// clocking block it waits for.
+    cycle_delays: Vec<(InstanceId, Loc)>,
     /// The tasks and functions no call reached when their scope was
     /// lowered, kept for a call through a hierarchy that reaches them
     /// once every scope is lowered.
@@ -379,6 +391,8 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         plan_scopes: HashMap::new(),
         declared_twice: std::collections::HashSet::new(),
         held_duplicates: Vec::new(),
+        clocking_defaults: Vec::new(),
+        cycle_delays: Vec::new(),
         references: References::default(),
     };
     elaborator.run();
@@ -460,6 +474,7 @@ impl Elaborator<'_> {
         }
         self.resolve_hierarchical_calls();
         self.resolve_references();
+        self.finish_clocking();
         self.report_held_duplicates();
     }
 
@@ -1425,6 +1440,8 @@ impl Elaborator<'_> {
                     paths: Vec::new(),
                     pulse_styles: Vec::new(),
                     timing_checks: Vec::new(),
+                    clocking_blocks: Vec::new(),
+                    default_clocking: None,
                     connections,
                     params,
                     time_scale: None,
@@ -2144,6 +2161,7 @@ impl Elaborator<'_> {
                     self.record_port(ctx, def, node.syntax());
                 }
             }
+            Item::Clocking(decl) => self.declare_clocking_name(ctx, &decl),
             _ => {}
         }
     }
@@ -2170,6 +2188,7 @@ impl Elaborator<'_> {
             | Item::Genvar(_) => {}
             Item::Specify(block) => self.specify_block(ctx, &block, paths),
             Item::Specparam(decl) => self.specparam_declaration(ctx, &decl, paths),
+            Item::Clocking(decl) => self.clocking_declaration(ctx, &decl),
             Item::Macro(_) => {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
             }
@@ -2310,7 +2329,6 @@ impl Elaborator<'_> {
             Item::Let(_) => (Section::SvExpressions, "a let declaration"),
             Item::Bind(_) => (Section::Bind, "a bind directive"),
             Item::Class(_) => (Section::Classes, "a class declaration"),
-            Item::Clocking(_) => (Section::Clocking, "a clocking declaration"),
             Item::DefaultDisable(_) => (Section::Assertions, "a default disable iff declaration"),
             Item::Property(_) => (Section::Assertions, "a property declaration"),
             Item::Sequence(_) => (Section::Assertions, "a sequence declaration"),

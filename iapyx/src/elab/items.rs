@@ -734,6 +734,8 @@ impl Elaborator<'_> {
             paths: Vec::new(),
             pulse_styles: Vec::new(),
             timing_checks: Vec::new(),
+            clocking_blocks: Vec::new(),
+            default_clocking: None,
             connections: terminals,
             params: Vec::new(),
             time_scale: None,
