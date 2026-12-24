@@ -10,8 +10,15 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-24
+
+- **PR #1065**: docs: record reference verdicts for includes of special files
+- **Issue #1026** (closed): preproc: what the references do with an `include` of a FIFO or a non-null character device is unmeasured
+
 ### 2026-12-23
 
+- **PR #1061**: fix: let a block label in a task or function body hide outer names
+- **Issue #1058** (closed): A block label in a task or function body is reported as declared twice against a module typedef, genvar, instance, generate block or function
 - **PR #1060**: fix(syntax): refuse a part-select before a dot in a disable target
 - **PR #689**: fix(preproc): let an include find a path that is not a regular file
 - **PR #1048**: fix: refuse a header read of the name of a block of a function body
