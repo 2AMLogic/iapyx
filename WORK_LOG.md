@@ -12,6 +12,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #1090**: feat(elab): hold a wait_order and a cycle delay in the design
+- **PR #1089**: refactor(site): keep one copy of the workbench presets
+- **Issue #1088** (closed): Keep one copy of the workbench presets: the iapyx-wasm tests check their own drifted versions, not the demos the site ships
 - **PR #1087**: feat(elab): hold a randcase in the design
 - **PR #1085**: feat(elab): hold immediate assertions in the design
 - **PR #1084**: test(elab): hold the position and error helpers in the test root
