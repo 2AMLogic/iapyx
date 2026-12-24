@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-24T00:05:12Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T01:35:40Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -27,6 +27,7 @@ _None._
 - **#11**: [Epic #7] Pass-rate report published on every merge
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
+- **#1071**: A reversed part select in a branch a constant condition never takes stops the corpus design axil-adapter
 
 ## Ready
 
@@ -50,15 +51,13 @@ Issues currently being built (`loom:building`).
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#1026**: preproc: what the references do with an `include` of a FIFO or a non-null character device is unmeasured
-- **#1062**: syntax: settle whether a sliced primary is a legal method receiver before refusing a part-select in the shared name readers
+- **#1070**: elaboration: a nested generate block labelled with the enclosing loop's genvar is accepted, and the disagreement with Verilator is unrecorded
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#1054**: feat(elab): read a call and a disable through a hierarchy
-- **#1065**: docs: record reference verdicts for includes of special files
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -74,8 +73,7 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#1026**: preproc: what the references do with an `include` of a FIFO or a non-null character device is unmeasured *(curated)*
-- **#1062**: syntax: settle whether a sliced primary is a legal method receiver before refusing a part-select in the shared name readers *(curated)*
+- **#1070**: elaboration: a nested generate block labelled with the enclosing loop's genvar is accepted, and the disagreement with Verilator is unrecorded *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -100,13 +98,13 @@ Issues carrying `loom:curated`.
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 3 |
+| Important | 4 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 8 |
+| In Progress (`loom:building`) | 7 |
 | Held, no other bucket | 5 |
-| PRs awaiting review | 2 |
+| PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 2 |
-| Curated | 5 |
+| Curated | 4 |
 | Architect / Hermit proposals | 6 |
 | Active epics | 5 |
 <!-- guide:plan-body:end -->
