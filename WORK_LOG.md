@@ -12,6 +12,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #1054**: feat(elab): read a call and a disable through a hierarchy
+- **PR #1068**: test(elab): hold a loop genvar as a block label beside the references
+- **PR #1067**: fix(syntax): refuse a part-select before a dot in a name as Verilog-2005
+- **Issue #1064** (closed): elaboration: the references disagree on a generate-loop genvar used as a block label, and no record names it
+- **Issue #1062** (closed): syntax: settle whether a sliced primary is a legal method receiver before refusing a part-select in the shared name readers
 - **PR #1065**: docs: record reference verdicts for includes of special files
 - **Issue #1026** (closed): preproc: what the references do with an `include` of a FIFO or a non-null character device is unmeasured
 
