@@ -409,7 +409,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - An unpacked formal is reported at the connection and left unconnected.
 - An explicit select of a scalar is an error.
 - A declared one-bit vector can be selected.
-- Not elaborated: an actual whose bits the elaborator does not read, an operator expression, a call, an unpacked array, a select of an array word or multidimensional packed value, or a part select with reversed or out-of-range bounds, which is reported where it stands and leaves the port unconnected;
+- Not elaborated: an actual whose bits the elaborator does not read, an operator expression, a call, an unpacked array, a select of an array word or multidimensional packed value, or a part select with reversed or out-of-range bounds, which is reported where it stands and leaves the port unconnected; a reversed one is refused at the select too, as it is wherever it is lowered;
 - terminal binding for arrays of user-defined primitives, reported at the array range;
 - and an instance array of several dimensions, which the parser reads as IEEE 1800 alone and the hierarchy pass reports.
 
