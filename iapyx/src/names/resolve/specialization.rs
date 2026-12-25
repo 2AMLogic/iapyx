@@ -4,8 +4,9 @@
 
 use super::{
     lookup, path, ArrayShape, Builder, Callees, ClassArgument, ClassBindings, Cursor, ElementId,
-    FileId, InstanceId, ResultReceiver, ResultTail, ScopeId, ScopeKind, Site, Substitution,
-    SymbolId, SymbolKind, SyntaxNode, Target, TextRange, TypeActual, TypeName, TypeRef, Use,
+    FileId, HeldArgument, HeldAssignments, InstanceId, ResultReceiver, ResultTail, ScopeId,
+    ScopeKind, Site, Substitution, SymbolId, SymbolKind, SyntaxNode, Target, TextRange, TypeActual,
+    TypeName, TypeRef, Use,
 };
 use crate::names::build::{PackedDimension, UnpackedDimension};
 use crate::names::ElementKind;
@@ -153,6 +154,11 @@ pub(in crate::names) struct DependentMember {
     pub(super) text: String,
     /// The type parameters the declared type is read through.
     pub(super) parameters: Vec<SymbolId>,
+    /// A name of an inline constraint read as a member of the object before
+    /// the scope of the call is searched (§18.7): the whole path and its
+    /// use, to read there where the class of a specialization has no member
+    /// of the name. `None` for any other member.
+    pub(super) constraint: Option<(SyntaxNode, super::PathUse)>,
 }
 
 pub(super) struct ConstructorTarget {
@@ -210,6 +216,20 @@ pub(in crate::names) struct DependentScope {
     pub(super) sites: Option<Vec<InstanceId>>,
 }
 
+/// An `extends` clause of the class `element` that names the type parameter
+/// `parameter` of the header of that class, `extends T` (IEEE 1800 §8.25,
+/// §8.13). Whether what a specialization gives the parameter is a class is
+/// known once the specializations of the class the design uses are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::names) struct DependentBase {
+    pub(super) element: ElementId,
+    /// The type parameter the clause names.
+    pub(super) parameter: SymbolId,
+    pub(super) file: FileId,
+    /// The name of the parameter in the clause, where a report is made.
+    pub(super) range: TextRange,
+}
+
 impl Builder {
     pub(super) fn in_generic_class(&self, scope: ScopeId) -> bool {
         self.lexical_classes(scope)
@@ -234,6 +254,7 @@ impl Builder {
             && self.dependent_members.is_empty()
             && self.dependent_news.is_empty()
             && self.dependent_scopes.is_empty()
+            && self.dependent_bases.is_empty()
         {
             return;
         }
@@ -254,6 +275,7 @@ impl Builder {
             }
         }
         self.check_dependent_uses(&specializations);
+        self.check_dependent_bases(&specializations);
         for class in incomplete {
             let declaration = &self.elements[class];
             self.error(declaration.file, declaration.node.text_range(), format!(
@@ -462,8 +484,12 @@ impl Builder {
             let mut sites = Vec::new();
             let mut callees = Callees::default();
             let mut receivers = Vec::new();
+            let mut classes = Vec::new();
+            // What each specialization read: the instance, the target and
+            // the problem, in the order of the instance tree.
+            let mut reads = Vec::new();
             self.used_specializations(member.scope, found, |instance, enclosing| {
-                let (value, bindings, problem) =
+                let (value, bindings, problem, class) =
                     self.dependent_member_resolution(&member, enclosing);
                 let resolved = value.as_ref().and_then(super::result_target);
                 let site = instance.map(|instance| Site {
@@ -471,10 +497,14 @@ impl Builder {
                     target: resolved,
                     descended: None,
                 });
-                sites.extend(site);
-                target = target.or(resolved);
                 if let Some(super::Cursor::Member(symbol)) = value {
                     callees.add(symbol, instance);
+                }
+                // The arguments of a `randomize` held at a type parameter
+                // name variables of the class each specialization gives it
+                // (§18.11).
+                if member.name == "randomize" {
+                    classes.extend(class);
                 }
                 if member.tail.is_some() {
                     receivers.push(ResultReceiver {
@@ -493,23 +523,102 @@ impl Builder {
                         ..ResultReceiver::default()
                     });
                 }
+                reads.push((instance, resolved, problem));
+            });
+            // A name of an inline constraint that the class of the object
+            // lacks in a specialization is read where the call is written
+            // (§18.7), as it is at once where the class is known there.
+            let lacks = |read: &(Option<InstanceId>, Option<Target>, Option<String>)| {
+                read.1.is_none() && read.2.is_some()
+            };
+            let fallen = member
+                .constraint
+                .as_ref()
+                .filter(|_| reads.iter().any(lacks))
+                .map(|(node, usage)| {
+                    let parsed = path::parse(node);
+                    self.resolve_parsed(member.scope, member.file, node, &parsed, *usage, None)
+                });
+            let all_fallen = fallen.is_some() && reads.iter().all(lacks);
+            for (instance, resolved, problem) in reads {
+                let (resolved, problem) = match (&fallen, resolved, problem) {
+                    (Some(fallback), None, Some(_)) => (fallback.target, None),
+                    (_, resolved, problem) => (resolved, problem),
+                };
+                sites.extend(instance.map(|instance| Site {
+                    instance,
+                    target: resolved,
+                    descended: None,
+                }));
+                target = target.or(resolved);
                 if let Some(problem) = problem {
                     reported.insert(problem);
                 }
-            });
+            }
             let instance_sites = sites.first().copied().map(|first| {
                 target = first.target;
                 super::compact_lexical_sites(&mut sites, target);
                 sites
             });
             targets.insert(at, (target, instance_sites));
+            if all_fallen {
+                // The whole path is read where the call is written, so its
+                // last name denotes what that read found.
+                let names: Vec<SyntaxNode> = member
+                    .constraint
+                    .as_ref()
+                    .map(|(node, _)| node.child_nodes(PATH_NAME).collect())
+                    .unwrap_or_default();
+                if let Some(last) = names.len().checked_sub(1).filter(|&last| last > 0) {
+                    targets.insert(Use::at(member.file, &names[last]), (target, None));
+                }
+            }
             for problem in reported {
                 self.error(member.file, member.range, problem);
             }
-            if let Some(arguments) = member.arguments {
-                self.named_arguments(member.scope, member.file, &arguments, &callees);
+            if let Some(arguments) = &member.arguments {
+                if member.name == "randomize" {
+                    let text = format!("{}{}", member.text, super::compact(arguments));
+                    for class in classes {
+                        self.object_randomize_arguments(
+                            member.scope,
+                            member.file,
+                            arguments,
+                            class,
+                            &text,
+                            true,
+                        );
+                    }
+                }
+                self.named_arguments(member.scope, member.file, arguments, &callees);
             }
-            if let Some(tail) = member.tail {
+            // Nothing follows the held member where every specialization
+            // read the path where the call is written instead.
+            let predicate = member
+                .tail
+                .as_ref()
+                .filter(|_| all_fallen)
+                .and_then(|tail| tail.steps.last())
+                .and_then(|step| step.filter.clone());
+            let tail = member.tail.filter(|_| !all_fallen);
+            if let Some(predicate) = predicate {
+                // An array method whose path is read there keeps its
+                // predicate, which the read after the member held there
+                // walks in each specialization.
+                let after = member
+                    .constraint
+                    .as_ref()
+                    .and_then(|(node, _)| node.child_nodes(PATH_NAME).last())
+                    .map(|last| Use::at(member.file, &last))
+                    .and_then(|last| self.held_ending_at(&last))
+                    .and_then(|at| self.dependent_members.get_mut(&at))
+                    .and_then(|member| member.tail.as_mut())
+                    .and_then(|tail| tail.steps.last_mut());
+                if let Some(step) = after {
+                    step.filter = Some(predicate);
+                }
+            }
+            if let Some(tail) = tail {
                 // The names a dotted path holds are read after the member
                 // in each specialization; the path is the one reference the
                 // ordinary walk recorded, so it resolves to what its last
@@ -627,6 +736,11 @@ impl Builder {
             }
         }
         self.check_dependent_scopes(found);
+        // A name of an inline constraint read where the call is written can
+        // hold a member there in turn (§8.25), which is read the same way.
+        if !self.dependent_members.is_empty() {
+            self.check_dependent_uses(found);
+        }
     }
 
     /// Whether the type parameter `symbol` is declared where nothing gives
@@ -695,18 +809,20 @@ impl Builder {
             {
                 readings.push((None, ClassBindings::new()));
             }
-            // The dimensions an override writes around this path, when it is
-            // the type the override gives a type parameter of an
-            // instantiation (§6.20.3).
+            // The dimensions an override writes around this path and what
+            // the parameter assignments on its names give, when it is the
+            // type the override gives a type parameter of an instantiation
+            // (§6.20.3).
             let type_actual = self
                 .module_type_actuals
                 .iter()
                 .find_map(|((_, scope), actual)| match actual {
-                    TypeActual::Held { path: held, shape }
-                        if *scope == read_in
-                            && super::source_loc(held.file, &held.node) == path =>
-                    {
-                        Some(shape.clone())
+                    TypeActual::Held {
+                        path: held,
+                        shape,
+                        assignments,
+                    } if *scope == read_in && super::source_loc(held.file, &held.node) == path => {
+                        Some((shape.clone(), assignments.clone()))
                     }
                     _ => None,
                 });
@@ -852,6 +968,74 @@ impl Builder {
         }
     }
 
+    /// Read each `extends` clause that names a type parameter of the header
+    /// of its own class, `extends T`, in every specialization of the generic
+    /// class that the design uses: the clause takes a class type (§8.13,
+    /// §8.26.2, A.1.2). A specialization that gives the parameter an
+    /// interface class or a non-class type, including an array of class
+    /// handles (§7.4), is reported at the parameter. Each distinct
+    /// diagnostic is reported once. Unused specializations are not checked.
+    fn check_dependent_bases(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
+        for base in std::mem::take(&mut self.dependent_bases) {
+            let mut readings = Vec::new();
+            self.used_specializations(self.elements[base.element].scope, found, |_, enclosing| {
+                readings.push(enclosing.clone());
+            });
+            let mut said = Vec::new();
+            for enclosing in &readings {
+                let given = TypeRef {
+                    shape: Default::default(),
+                    name: TypeName::Symbol(base.parameter),
+                    arguments: Vec::new(),
+                };
+                let actual = self.substituted(&given, enclosing, 0);
+                let Some(problem) = self.invalid_specialized_base(base.parameter, &actual) else {
+                    continue;
+                };
+                if !said.contains(&problem) {
+                    said.push(problem.clone());
+                    self.error(base.file, base.range, problem);
+                }
+            }
+        }
+    }
+
+    /// Diagnose `extends T` when the specialization gives `T` a type that
+    /// cannot be extended (IEEE 1800 §8.13, §8.26.2). Return `None` for
+    /// a legal base or a type that is still unresolved.
+    fn invalid_specialized_base(&self, parameter: SymbolId, actual: &TypeRef) -> Option<String> {
+        let name = &self.symbols[parameter].name;
+        let given = if !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty() {
+            "an array type".to_owned()
+        } else {
+            if let Some(class) = self
+                .denoted(actual, &[])
+                .and_then(|(scope, _)| self.scopes[scope].element)
+                .map(|id| &self.elements[id])
+                .filter(|element| element.kind == ElementKind::Class)
+            {
+                return class.interface_class.then(|| format!(
+                    "`{name}` is given interface class `{}`, which a class or virtual class cannot extend (§8.26.2)",
+                    class.name
+                ));
+            }
+            match &actual.name {
+                TypeName::Symbol(given)
+                    if matches!(self.symbols[*given].kind, SymbolKind::TypeParam { .. }) =>
+                {
+                    return None;
+                }
+                TypeName::Resolved(ty) if matches!(**ty, DataType::Named(_) | DataType::Error) => {
+                    return None;
+                }
+                _ => format!("`{}`", self.spelled_type(actual)?),
+            }
+        };
+        Some(format!(
+            "`{name}` is given {given}, which is not a class and cannot be extended"
+        ))
+    }
+
     /// A field declaration (§7.2, §7.3) or a type override (§6.20.3) must
     /// name a type in each specialization. For the override itself, also
     /// check that the plan can supply the type with its written dimensions.
@@ -860,17 +1044,14 @@ impl Builder {
         held: &DependentScope,
         target: Option<Target>,
         scope_arguments: &ClassBindings,
-        actual_shape: Option<&ArrayShape>,
+        type_actual: Option<&(ArrayShape, HeldAssignments)>,
         enclosing: &ClassBindings,
     ) {
         let Some(target) = target else {
             return;
         };
-        let range = held
-            .parsed
-            .segments
-            .last()
-            .map_or(held.range, |segment| segment.node.text_range());
+        let last = held.parsed.segments.last();
+        let range = last.map_or(held.range, |segment| segment.node.text_range());
         if let Err(what) = self.require_type(target) {
             self.error(
                 held.file,
@@ -879,18 +1060,35 @@ impl Builder {
             );
             return;
         }
-        let Some(shape) = actual_shape else {
+        let Some((shape, assignments)) = type_actual else {
             return;
         };
+        // The ordinary walk has already read the argument names in the
+        // caller. Check them against this class's formals, retaining only
+        // diagnostics that the lexical read could not give.
+        let typed = self.typed.len();
+        let references = self.references.len();
+        let reported = self.diagnostics.len();
         let read = self.argument_type(
             held.scope,
             held.file,
             &held.node,
-            None,
+            last.and_then(|name| name.assignment.as_ref()),
             target,
             scope_arguments.clone(),
         );
-        if read.is_some() && self.held_type(held, shape, enclosing).is_none() {
+        self.typed.truncate(typed);
+        self.references.truncate(references);
+        for diagnostic in self.diagnostics.split_off(reported) {
+            if !self.diagnostics[..reported].contains(&diagnostic) {
+                self.diagnostics.push(diagnostic);
+            }
+        }
+        if read.is_some()
+            && self
+                .held_type(held, shape, assignments, enclosing)
+                .is_none()
+        {
             self.error(
                 held.file,
                 range,
@@ -909,12 +1107,18 @@ impl Builder {
     /// [`Self::check_dependent_scopes`] reads it, through the classes its
     /// names select, and is the type its last name selects in the last of
     /// them, read against the specialization of the class that declares it
-    /// (§8.25.1). `None` when a name selects no type or no scope, which that
-    /// reading reports, or when the path writes a parameter assignment.
+    /// (§8.25.1). A class a name selects is specialized by the parameter
+    /// assignment the name writes, including when the path ends at
+    /// `T::Inner#(X)`. The assignments are held by segment and read in this
+    /// instantiation, so one that forwards a type parameter of the element
+    /// gives what the instantiation gives that parameter. `None` when a
+    /// name selects no type or no scope, which that reading reports, or
+    /// when a parameter assignment is written on a name that is not a class.
     fn held_type(
         &self,
         held: &DependentScope,
         shape: &ArrayShape,
+        assignments: &HeldAssignments,
         enclosing: &ClassBindings,
     ) -> Option<TypeRef> {
         let prefix = TypeRef {
@@ -935,6 +1139,10 @@ impl Builder {
                 return None;
             }
             if let Some(symbol) = selected.take() {
+                // The reading of the path reports an array before `::`.
+                if self.array_qualifier(symbol, &arguments) {
+                    return None;
+                }
                 let reference = match &self.symbols[symbol].kind {
                     SymbolKind::Typedef { .. } => self.named_types.get(&symbol).cloned()?,
                     _ => TypeRef {
@@ -949,53 +1157,115 @@ impl Builder {
             let class = self.scopes[scope]
                 .element
                 .filter(|&class| self.elements[class].kind == ElementKind::Class)?;
-            // A parameterized class is named with its specialization outside
-            // the class (§8.25.1).
-            let previous = index.checked_sub(1).map(|index| &names[index]);
-            if previous.is_some_and(|previous| {
-                previous.assignment.is_none()
-                    && !self.class_parameters(class).is_empty()
-                    && !self.written_in_class(held.scope, held.file, &previous.node, class)
-            }) {
-                return None;
-            }
-            if segment.assignment.is_some() {
-                return None;
-            }
             let symbol = self.scopes[scope]
                 .symbols
                 .get(&segment.text)
                 .copied()
                 .or_else(|| self.tables().class_member(class, &segment.text))?;
-            let is_class = matches!(
-                &self.symbols[symbol].kind,
-                SymbolKind::Element(inner) if self.elements[*inner].kind == ElementKind::Class
-            );
-            if !is_class
-                && !matches!(
-                    self.symbols[symbol].kind,
-                    SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. }
-                )
-            {
-                return None;
-            }
             // What the qualifier's own defaults and its bases give the type
             // parameters belongs to the specialization its name is read in.
             self.bind_scope_type_defaults(class, &mut arguments);
             self.bind_class_bases(class, &mut arguments, 0, false, Substitution::Forwarding);
-            if index + 1 == names.len() {
+            let last = index + 1 == names.len();
+            match self.symbols[symbol].kind {
+                SymbolKind::Element(inner) if self.elements[inner].kind == ElementKind::Class => {
+                    // A bare class name used before `::` needs a specialization
+                    // outside the class. An alias already denotes one (§8.25.1).
+                    // The last name is the type the path names, not a qualifier.
+                    if !last
+                        && segment.assignment.is_none()
+                        && !self.class_parameters(inner).is_empty()
+                        && !self.written_in_class(held.scope, held.file, &segment.node, inner)
+                    {
+                        return None;
+                    }
+                    scope = self.elements[inner].scope;
+                    if segment.assignment.is_some() {
+                        let written = assignments.get(&(held.start + 1 + index))?;
+                        arguments
+                            .extend(self.held_assignment(inner, held.scope, written, enclosing)?);
+                    }
+                }
+                SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. }
+                    if segment.assignment.is_none() =>
+                {
+                    selected = Some(symbol)
+                }
+                _ => return None,
+            }
+            if last {
                 return Some(TypeRef {
                     shape: shape.clone(),
                     name: TypeName::Symbol(symbol),
                     arguments,
                 });
             }
-            match &self.symbols[symbol].kind {
-                SymbolKind::Element(inner) => scope = self.elements[*inner].scope,
-                _ => selected = Some(symbol),
-            }
         }
         None
+    }
+
+    /// Whether the typedef or the type parameter `symbol`, read in the
+    /// specialization `arguments` of the class that declares it, is an array
+    /// type. Type substitution retains the dimensions each typedef on the way
+    /// declares, and the scope of an array's element cannot qualify a path.
+    fn array_qualifier(&self, symbol: SymbolId, arguments: &ClassBindings) -> bool {
+        let reference = TypeRef {
+            shape: Default::default(),
+            name: TypeName::Symbol(symbol),
+            arguments: Vec::new(),
+        };
+        let actual = self.substituted(&reference, arguments, 0);
+        !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty()
+    }
+
+    /// What the parameter assignment `written` on a name of a held path
+    /// gives the parameters of `class`, the class the name selects in one
+    /// instantiation (IEEE 1800 §8.25), as [`Self::class_assignment`] binds
+    /// an assignment where its class is known when it is written: each
+    /// argument goes to the parameter it names or the one at its position,
+    /// a type parameter taking the type the argument names in `scope`, where
+    /// the path is written, and a value parameter its expression, each read
+    /// against what `enclosing` gives the type parameters of the element
+    /// there. An argument given to no parameter of the class is left to the
+    /// reading of the path, which reports it. `None` when the assignment
+    /// leaves a parameter that has no default without a value, the name
+    /// then being no type, which that reading reports too.
+    fn held_assignment(
+        &self,
+        class: ElementId,
+        scope: ScopeId,
+        written: &[HeldArgument],
+        enclosing: &ClassBindings,
+    ) -> Option<ClassBindings> {
+        let overridable = self.overridable_parameters(class);
+        let mut given = BTreeSet::new();
+        let mut arguments = Vec::new();
+        for (position, argument) in written.iter().enumerate() {
+            let Ok(parameter) =
+                self.assigned_parameter(class, &overridable, position, argument.name.as_deref())
+            else {
+                continue;
+            };
+            let Some(node) = &argument.argument else {
+                continue;
+            };
+            given.insert(parameter);
+            if matches!(self.symbols[parameter].kind, SymbolKind::TypeParam { .. }) {
+                let ty = argument.ty.clone().unwrap_or(TypeRef {
+                    shape: Default::default(),
+                    name: TypeName::Unknown,
+                    arguments: Vec::new(),
+                });
+                arguments.push((parameter, ClassArgument::Type(ty)));
+            } else if let Some(expr) = node.child_node(EXPR) {
+                arguments.push((parameter, ClassArgument::Value { scope, expr }));
+            }
+        }
+        let complete = self
+            .class_parameters(class)
+            .into_iter()
+            .all(|parameter| self.has_default(parameter) || given.contains(&parameter));
+        complete.then(|| self.substituted_bindings(&arguments, enclosing, 0))
     }
 
     /// The named arguments of a call held at a type parameter. The formal a
@@ -1037,11 +1307,18 @@ impl Builder {
     }
 
     /// Resolve the member and check its visibility in one used specialization.
+    /// The last element is the scope of the class the value is of in that
+    /// specialization, when it is one.
     fn dependent_member_resolution(
         &self,
         member: &DependentMember,
         enclosing: &ClassBindings,
-    ) -> (Option<super::Cursor>, ClassBindings, Option<String>) {
+    ) -> (
+        Option<super::Cursor>,
+        ClassBindings,
+        Option<String>,
+        Option<ScopeId>,
+    ) {
         let selected = member
             .qualifier
             .as_ref()
@@ -1051,6 +1328,9 @@ impl Builder {
             Some(ty) => self.cast_type_members(ty, receiver, member.selects.index_dimension),
             None => self.value_members(member.handle, receiver, member.selects.index_dimension),
         };
+        let class = ty
+            .scope
+            .filter(|&scope| self.scopes[scope].kind == ScopeKind::Class);
         // A range select of the bits of the value leaves a vector, which has
         // no member (§11.5.1), whatever the type parameters are given.
         if ty.bits_selected(&member.selects.ranges) {
@@ -1066,7 +1346,7 @@ impl Builder {
                     &member.text,
                 )
             };
-            return (None, Vec::new(), Some(problem));
+            return (None, Vec::new(), Some(problem), class);
         }
         match self.value_member(&ty, &member.name, member.call, member.selects.indices) {
             Ok(super::Cursor::Member(symbol)) => {
@@ -1085,13 +1365,14 @@ impl Builder {
                     &given,
                     enclosing,
                 );
-                (Some(super::Cursor::Member(symbol)), given, problem)
+                (Some(super::Cursor::Member(symbol)), given, problem, class)
             }
-            Ok(cursor) => (Some(cursor), Vec::new(), None),
+            Ok(cursor) => (Some(cursor), Vec::new(), None, class),
             Err(members) => (
                 None,
                 Vec::new(),
                 Some(self.missing_member(member, receiver, members)),
+                class,
             ),
         }
     }
@@ -1456,10 +1737,7 @@ impl Builder {
             }
             let reading = receiver.site.map(|site| site.instance);
             let owner = receiver.callee_instance;
-            // A class body has no elaborated sites of its own. A lexical
-            // call from it uses the sites of the scope declaring the class.
-            let caller = self.scope_outside_classes(scope);
-            for &instance in self.reference_sites(caller, &reading) {
+            for &instance in self.reference_sites(scope, &reading) {
                 let mut contexts = self.site_parameter_bindings(
                     plan,
                     declared,
@@ -1563,11 +1841,16 @@ impl Builder {
                     // is checked, and must not stand for the default.
                     let mut given = given.to_vec();
                     given.extend(held.iter().filter_map(|(symbol, actual)| {
-                        let TypeActual::Held { path, shape } = actual else {
+                        let TypeActual::Held {
+                            path,
+                            shape,
+                            assignments,
+                        } = actual
+                        else {
                             return None;
                         };
                         let ty = self
-                            .held_type(path, shape, &enclosing)
+                            .held_type(path, shape, assignments, &enclosing)
                             .unwrap_or_else(TypeRef::unknown);
                         Some((*symbol, ClassArgument::Type(ty)))
                     }));
@@ -1623,13 +1906,17 @@ impl Builder {
     }
 
     /// A class has no elaborated scope of its own. Its enclosing module or
-    /// generate block provides the instance context for a hierarchical select.
+    /// generate block provides the instance context for a hierarchical select
+    /// when nothing else says which instance reads the name. A reader that
+    /// is given is the one the select is read in: the index is a constant
+    /// expression of that instance, and is compared with what the name
+    /// denotes there (§23.6).
     pub(super) fn select_sites<'a>(
         &'a self,
         read_in: super::ReadIn<'a>,
     ) -> (ScopeId, &'a [InstanceId]) {
         let written = self.scope_outside_classes(read_in.scope);
-        let sites = if written != read_in.scope {
+        let sites = if written != read_in.scope && read_in.sites == [crate::names::ROOT] {
             self.sites(written)
         } else {
             read_in.sites
@@ -1844,9 +2131,11 @@ impl Builder {
                             TypeActual::Read(ty) => self.substituted(ty, &enclosing, 0),
                             // A path through a type parameter of that scope
                             // names its type in the instantiation (§6.20.3).
-                            TypeActual::Held { path, shape } => {
-                                self.held_type(path, shape, &enclosing)?
-                            }
+                            TypeActual::Held {
+                                path,
+                                shape,
+                                assignments,
+                            } => self.held_type(path, shape, assignments, &enclosing)?,
                         })
                     })
                 };
@@ -2320,8 +2609,16 @@ impl Resolver for ArgumentScope<'_> {
                     .0
             }
             [package, name] => {
-                let (prefix, _) =
-                    lookup(&tables, self.scope, path::identifier_text(package), None).ok()?;
+                // A prefix the scope rules do not resolve is a package
+                // (§23.7.1).
+                let package = path::identifier_text(package);
+                let prefix = match lookup(&tables, self.scope, package, None) {
+                    Ok((prefix, _)) => prefix,
+                    Err(super::Miss::NotFound | super::Miss::DeclaredLater(_)) => {
+                        *self.builder.packages.get(package)?
+                    }
+                    Err(_) => return None,
+                };
                 let SymbolKind::Element(package) = self.builder.symbols[prefix].kind else {
                     return None;
                 };
@@ -2409,5 +2706,98 @@ mod tests {
         let one = vec![(0, specialized(1))];
         assert_eq!(Builder::agreed(zero.clone(), &zero), zero);
         assert!(Builder::agreed(zero, &one).is_empty());
+    }
+
+    /// The type each instance of the module `element` gives its type
+    /// parameter `parameter`, spelled once each typedef and type parameter
+    /// it is written through is replaced by what it names, with the
+    /// hierarchical name of the instance.
+    fn given_types(source: &str, element: &str, parameter: &str) -> Vec<(String, String)> {
+        let mut builder = Builder::collect(vec![crate::names::SourceFile::systemverilog(
+            "t.sv", source,
+        )]);
+        builder.resolve();
+        assert!(builder.diagnostics.is_empty(), "{:?}", builder.diagnostics);
+        let SymbolKind::Element(element) = builder.symbols[builder.definitions[element]].kind
+        else {
+            panic!("`{element}` is no design element");
+        };
+        let scope = builder.elements[element].scope;
+        let parameter = builder.scopes[scope].symbols[parameter];
+        let mut given: Vec<_> = builder
+            .instance_parameter_bindings(scope)
+            .into_iter()
+            .map(|(site, bindings)| {
+                let mut path: Vec<_> =
+                    std::iter::successors(site, |&id| builder.instances[id].parent)
+                        .map(|id| builder.instances[id].name.clone())
+                        .collect();
+                path.reverse();
+                let ty = bindings
+                    .iter()
+                    .find(|(id, _)| *id == parameter)
+                    .and_then(|(_, argument)| argument.as_type())
+                    .map(|ty| builder.substituted(ty, &[], 0))
+                    .and_then(|ty| builder.spelled_type(&ty));
+                (path.join("."), ty.unwrap_or_else(|| "?".to_owned()))
+            })
+            .collect();
+        given.sort();
+        given
+    }
+
+    #[test]
+    fn a_held_override_gives_the_type_its_specialized_qualifier_selects() {
+        // `T::Inner#(X)::TD` in an override names `TD` in the specialization
+        // of `Inner` the assignment writes (IEEE 1800 §6.20.3, §8.25.1): the
+        // type the instance is given is the one the argument names, which a
+        // built-in type shows only here, a value of it having no member to
+        // read. The empty assignment gives the default, and an argument that
+        // forwards a type parameter of the instantiating element gives what
+        // each instance of that element gives the parameter.
+        let program = |header: &str, body: &str, top: &str| {
+            format!(
+                "class Outer;\n\
+                 class Inner #(type X = int); typedef X TD; endclass\n\
+                 endclass\n\
+                 module child #(type U = int); U v; endmodule\n\
+                 module m #(type T = Outer{header}); {body} endmodule\n\
+                 module top; {top} endmodule\n"
+            )
+        };
+        let given = |header: &str, body: &str, top: &str| {
+            given_types(&program(header, body, top), "child", "U")
+        };
+        let named = |path: &str, ty: &str| (path.to_owned(), ty.to_owned());
+        assert_eq!(
+            given("", "child #(.U(T::Inner#(byte)::TD)) u();", "m a();"),
+            [named("$root.top.a.u", "byte")]
+        );
+        assert_eq!(
+            given("", "child #(.U(T::Inner#()::TD)) u();", "m a();"),
+            [named("$root.top.a.u", "int")]
+        );
+        assert_eq!(
+            given(
+                "",
+                "child #(.U(T::Inner#(byte)::TD)) u1(); child #(.U(T::Inner#(int)::TD)) u2();",
+                "m a();"
+            ),
+            [
+                named("$root.top.a.u1", "byte"),
+                named("$root.top.a.u2", "int")
+            ]
+        );
+        assert_eq!(
+            given(
+                ", type A = byte",
+                "child #(.U(T::Inner#(A)::TD)) u();",
+                "m a(); m #(.A(int)) b();"
+            ),
+            [
+                named("$root.top.a.u", "byte"),
+                named("$root.top.b.u", "int")
+            ]
+        );
     }
 }

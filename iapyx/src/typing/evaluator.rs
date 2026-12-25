@@ -30,7 +30,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use iapyx_syntax::ast::{self, AstNode};
@@ -39,14 +39,14 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::Sign;
 
-use crate::typing::const_fn::CheckedBodyDeclarations;
+use crate::design::TimeScale;
+use crate::typing::const_fn::{CheckedBodyDeclarations, ResolvedFormals};
 use crate::typing::data_type::{DataType, Range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::expr::ReadPath;
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::ArrayMethod;
 use crate::typing::scope::{FunctionReturnTypes, Resolver};
-use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
 /// What an evaluation may spend before it stops and reports.
@@ -90,6 +90,24 @@ pub(crate) struct Spendings {
     pub(crate) steps: Cell<u64>,
     pub(super) declaration_steps: Cell<u64>,
     pub(crate) calls: Cell<u32>,
+    pub(super) checking_default: bool,
+}
+
+impl Spendings {
+    /// Typing an unused default can need values, e.g. a replication count.
+    /// Give this check its own statement allowance, shared by its nested
+    /// checks, while retaining the actual expression and call stack depth.
+    pub(super) fn for_default_check(self: &Rc<Self>) -> Rc<Self> {
+        if self.checking_default {
+            return Rc::clone(self);
+        }
+        Rc::new(Self {
+            depth: self.depth.clone(),
+            calls: self.calls.clone(),
+            checking_default: true,
+            ..Self::default()
+        })
+    }
 }
 
 /// The width and the signedness an expression takes from its context.
@@ -226,6 +244,14 @@ impl Evaluated {
     }
 }
 
+/// Why the evaluator is trying a value that the surrounding expression may
+/// not need. Only reachability in a skipped operand uses run-time defaults.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ValueProbe {
+    DeclarationConstant,
+    SkippedOperand,
+}
+
 /// A read of a syntax node within the two contexts of one mixed `inside`
 /// selector. Keep the context and the kind of scope/read in the key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -234,7 +260,7 @@ pub(super) struct SelectorRead {
     pub context: Context,
     pub want: bool,
     pub declaration_scope: bool,
-    pub probing_constant: bool,
+    pub value_probe: Option<ValueProbe>,
     pub in_type_reference: bool,
 }
 
@@ -277,6 +303,9 @@ pub(super) struct SkippedReads {
     unbound: SkippedSite,
     pub path: Vec<SyntaxNode>,
     pub functions: Vec<ast::FunctionDecl>,
+    /// The argument types resolved at each path. Resolving them records what
+    /// it finds at the path of the call, so another path resolves them again.
+    resolved_formals: Vec<(Vec<SyntaxNode>, Rc<RefCell<ResolvedFormals>>)>,
     visited_query_args: RefCell<Vec<(Vec<SyntaxNode>, SyntaxNode)>>,
     required_query_args: Vec<(Vec<SyntaxNode>, SyntaxNode)>,
     pending_call_site_selectors: RefCell<Vec<(Vec<SyntaxNode>, SyntaxNode)>>,
@@ -284,11 +313,21 @@ pub(super) struct SkippedReads {
     /// A failed read may need a branch predicate's result. Try validating
     /// both arms before spending any calls to distinguish them.
     pub has_deferred_predicate: bool,
+    /// A read failed in a default of a call whose enclosing body was not
+    /// typed yet. A predicate of the default may leave the read out.
+    pub untyped_default: Cell<bool>,
     pub fold_predicates: bool,
+    /// A default of a call in a body is no constant expression, so whether
+    /// the body reaches the call decides whether the operand is legal.
+    probe_bodies: bool,
 }
 
 #[derive(Default)]
 pub(super) struct SkippedSite {
+    /// The declared types preceding the last omitted argument, by port
+    /// position. Reuse them when checking reads so a function in a port
+    /// dimension runs only when resolving the signature.
+    default_formals: Vec<(SyntaxNode, Vec<Option<DataType>>)>,
     pub value_query_args: Vec<SyntaxNode>,
     /// Queries whose selector decides whether the first argument needs a value.
     pub deferred_query_args: Vec<SyntaxNode>,
@@ -316,6 +355,22 @@ impl SkippedReads {
         &mut self.sites[index].1
     }
 
+    /// The argument types resolved at the current path since the sites were
+    /// last cleared.
+    pub fn resolved_formals(&mut self) -> Rc<RefCell<ResolvedFormals>> {
+        let known = self
+            .resolved_formals
+            .iter()
+            .find(|(path, _)| path == &self.path);
+        if let Some((_, formals)) = known {
+            return Rc::clone(formals);
+        }
+        let formals = Rc::default();
+        self.resolved_formals
+            .push((self.path.clone(), Rc::clone(&formals)));
+        formals
+    }
+
     fn at(&self, path: &[SyntaxNode]) -> Option<&SkippedSite> {
         self.sites
             .iter()
@@ -323,11 +378,81 @@ impl SkippedReads {
             .map(|(_, site)| site)
     }
 
+    /// The path of one use of a default: `call`, made at `path`, leaves an
+    /// argument out and reads `default` for it. Two calls of one function
+    /// share the syntax of its defaults and may bind the arguments before a
+    /// default to different values, so what typing finds in a default (an
+    /// arm its condition leaves, a query that needs a value) is found for
+    /// one call and recorded here, apart from the site of the caller and
+    /// from the body of the call.
+    pub fn default_use(
+        path: &[SyntaxNode],
+        default: &SyntaxNode,
+        call: &SyntaxNode,
+    ) -> Vec<SyntaxNode> {
+        let mut frame = path.to_vec();
+        frame.extend([default.clone(), call.clone()]);
+        frame
+    }
+
+    /// Record what follows for `call`'s use of `default`. Returns the path
+    /// to restore when the default has been read.
+    pub fn enter_default(&mut self, default: &SyntaxNode, call: &SyntaxNode) -> Vec<SyntaxNode> {
+        let frame = Self::default_use(&self.path, default, call);
+        std::mem::replace(&mut self.path, frame)
+    }
+
+    pub fn record_default_formals(&mut self, call: &SyntaxNode, types: &[Option<DataType>]) {
+        let formals = &mut self.site().default_formals;
+        if !formals.iter().any(|(node, _)| node == call) {
+            formals.push((call.clone(), types.to_vec()));
+        }
+    }
+
+    pub fn default_formals(
+        &self,
+        path: &[SyntaxNode],
+        call: &SyntaxNode,
+    ) -> Option<&[Option<DataType>]> {
+        self.at(path)?
+            .default_formals
+            .iter()
+            .find(|(node, _)| node == call)
+            .map(|(_, types)| types.as_slice())
+    }
+
     pub fn has_site(&self, path: &[SyntaxNode]) -> bool {
         self.at(path).is_some()
     }
 
-    pub fn has_body_queries(&self) -> bool {
+    /// Ask for the control flow of the bodies: a default was refused at a
+    /// call that a return, a loop or a branch before it may leave unreached.
+    pub fn probe_reachability(&mut self) {
+        self.has_deferred_predicate = true;
+        self.probe_bodies = true;
+    }
+
+    /// Whether the checks so far depend on the values bound to the calls or
+    /// to the variables of the enclosing body.
+    pub fn used_values(&self) -> bool {
+        self.fold_predicates
+            || !self.required_query_args.is_empty()
+            || !self.call_site_selectors.is_empty()
+            || self.sites.iter().any(|(_, site)| {
+                !site.untaken_arms.is_empty()
+                    || !site.value_query_args.is_empty()
+                    || !site.deferred_query_args.is_empty()
+                    || !site.call_site_query_args.is_empty()
+                    || !site.deferred_dimensions.is_empty()
+            })
+    }
+
+    /// Whether the body of a call has to run for its control flow.
+    pub fn needs_reachability(&self) -> bool {
+        self.probe_bodies || self.has_body_queries()
+    }
+
+    fn has_body_queries(&self) -> bool {
         self.sites.iter().any(|(path, site)| {
             path.starts_with(&self.path)
                 && !site.checked_body_reads
@@ -344,10 +469,10 @@ impl SkippedReads {
     /// Bind function-local dimensions and fold selectors of queries that the
     /// enclosing expression reads. Resolve conditional reachability first.
     pub fn fold_deferred_dimensions(&mut self) -> bool {
+        // Before the fold every site is typed with no call bound: the
+        // skipped expression's own and the uses of defaults.
         if !self.fold_predicates
-            && (self
-                .at(&[])
-                .is_some_and(|site| !site.deferred_dimensions.is_empty())
+            && (self.has_deferred_dimensions()
                 || (self.has_deferred_predicate
                     && !self.pending_call_site_selectors.borrow().is_empty()))
         {
@@ -355,6 +480,12 @@ impl SkippedReads {
             return true;
         }
         self.fold_call_site_selectors()
+    }
+
+    fn has_deferred_dimensions(&self) -> bool {
+        self.sites
+            .iter()
+            .any(|(_, site)| !site.deferred_dimensions.is_empty())
     }
 
     fn fold_call_site_selectors(&mut self) -> bool {
@@ -369,8 +500,13 @@ impl SkippedReads {
 
     fn begin_predicate_fold(&mut self) {
         self.fold_predicates = true;
-        if let Some(index) = self.sites.iter().position(|(path, _)| path.is_empty()) {
-            self.unbound = self.sites.swap_remove(index).1;
+        // What typing found with no call bound, in the skipped expression
+        // and in each use of a default, is what a read with no frame has.
+        for (_, site) in self.sites.drain(..) {
+            self.unbound.value_query_args.extend(site.value_query_args);
+            self.unbound
+                .deferred_dimensions
+                .extend(site.deferred_dimensions);
         }
         self.clear_visits();
     }
@@ -379,6 +515,7 @@ impl SkippedReads {
         self.visited_query_args.get_mut().clear();
         self.pending_call_site_selectors.get_mut().clear();
         self.sites.clear();
+        self.resolved_formals.clear();
     }
 
     pub fn is_untaken(&self, path: &[SyntaxNode], arm: &SyntaxNode) -> bool {
@@ -447,7 +584,11 @@ impl SkippedReads {
     /// Resolve conditional reachability before evaluating any deferred
     /// query selector: the entire query may be in an untaken arm.
     pub fn retry(&mut self, range: TextRange) -> bool {
-        if self.has_deferred_predicate && !self.fold_predicates {
+        if !self.fold_predicates
+            && (self.has_deferred_predicate
+                || self.untyped_default.get()
+                || self.has_deferred_dimensions())
+        {
             self.begin_predicate_fold();
             return true;
         }
@@ -474,17 +615,55 @@ impl SkippedReads {
     }
 }
 
+/// Only a parameter declaration and patterns directly initializing its parts
+/// inherit elaboration's element conversions and bounds on unpacked elements.
+#[derive(Clone, Copy)]
+pub(super) enum PatternOrigin {
+    Expression,
+    Parameter,
+}
+
+impl PatternOrigin {
+    pub(super) fn declared_bits(self, target: &DataType) -> Option<u128> {
+        if let (Self::Parameter, DataType::Array(array)) = (self, target) {
+            let element = array.base_element();
+            if element.is_integral() || matches!(element, DataType::Real(_)) {
+                // Elaboration bounded the table's shape. Check the width
+                // of each word, which is the same for every element.
+                return element.value_bits();
+            }
+        }
+        target.value_bits()
+    }
+}
+
 /// Types and evaluates expressions in a scope.
 pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
+    /// Fixed-size slice types supplied by the elaboration of this expression.
+    pub(crate) fixed_slices: &'a [(SyntaxNode, DataType)],
+    /// The types of the arguments of the functions this expression calls,
+    /// where elaboration already holds them, by the key of each name.
+    pub(crate) lowered_formals: &'a [(SyntaxNode, BTreeMap<String, DataType>)],
     /// The same lexical scope with only declaration-time values visible.
     pub(crate) constant_scope: &'a dyn Resolver,
     /// An optional constant fold may encounter a runtime system call.
-    /// Expressions that require constants are checked with this flag clear.
-    pub(super) probing_constant: bool,
+    /// Expressions that require constants are checked without a probe.
+    pub(super) value_probe: Option<ValueProbe>,
+    /// The value of a predicate is being folded to find the arm it takes,
+    /// here and in the functions it calls. The checks of what a constant
+    /// function skips are made where the function runs.
+    pub(super) folding_value: bool,
+    /// Skipped operands in the bodies of constant functions that passed
+    /// their checks whatever the values of the variables they name.
+    pub(super) checked_operands: Rc<RefCell<Vec<SyntaxNode>>>,
+    /// Defaults validated for a supplied argument in this evaluator's instance.
+    /// An optional constant fold can skip checks required by a constant expression.
+    pub(super) checked_unused_defaults: Rc<RefCell<Vec<(SyntaxNode, bool)>>>,
     /// A constant expression delegated by elaboration records functions
     /// used only in type queries.
     pub(super) in_elaboration_constant: bool,
+    pub(super) pattern_origin: PatternOrigin,
     /// Share the type pass's findings with the constant-read walk, including
     /// in the declaration scopes of default arguments and function bodies.
     pub(super) skipped_reads: Option<Rc<RefCell<SkippedReads>>>,
@@ -493,6 +672,12 @@ pub struct Evaluator<'a> {
     /// Inside the operand of a type reference (§6.23), hierarchical names
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,
+    /// The statement of the innermost branch of a procedural `if` that a
+    /// constant condition of the instance leaves, where the expression
+    /// being read stands; `None` where the statement can run. Elaboration
+    /// gives it: it lowers that branch knowing it cannot run, so what the
+    /// branch selects is never read.
+    pub(crate) untaken: Option<TextRange>,
     /// Functions called by a variable initializer or by one of its callees.
     pub(super) initializer_calls: Option<&'a RefCell<Vec<ast::FunctionDecl>>>,
     pub(crate) diags: &'a mut Diagnostics,
@@ -514,6 +699,13 @@ pub struct Evaluator<'a> {
     pub(super) iterator: Option<ArrayIterate<'a>>,
     pub(crate) spendings: Rc<Spendings>,
     pub(super) checked_body_declarations: Rc<RefCell<CheckedBodyDeclarations>>,
+    /// The argument types of the functions called so far. An evaluation
+    /// reads one scope and those around it, where a declaration has one
+    /// meaning, so the declaration alone is the key. A static function of a
+    /// parameterized class would need the specialization in it too, as
+    /// `C#(4)::g` and `C#(8)::g` share a declaration (IEEE 1800-2017 §8.25);
+    /// no scope resolves a function of a class yet.
+    pub(super) resolved_formals: Rc<RefCell<ResolvedFormals>>,
     pub(super) checking_body_declarations: bool,
     /// Shared only while reading a mixed `inside` selector. A new function
     /// frame has its own values and must never reuse these reads.
@@ -536,12 +728,19 @@ impl<'a> Evaluator<'a> {
     ) -> Self {
         Self {
             scope,
+            fixed_slices: &[],
+            lowered_formals: &[],
             constant_scope: scope,
-            probing_constant: false,
+            value_probe: None,
+            folding_value: false,
+            checked_operands: Rc::default(),
+            checked_unused_defaults: Rc::default(),
             in_elaboration_constant: false,
+            pattern_origin: PatternOrigin::Expression,
             skipped_reads: None,
             skipped_call_probe: None,
             in_type_reference: false,
+            untaken: None,
             initializer_calls: None,
             diags,
             lookup_site: None,
@@ -550,6 +749,7 @@ impl<'a> Evaluator<'a> {
             iterator: None,
             spendings: Rc::new(Spendings::default()),
             checked_body_declarations: Rc::default(),
+            resolved_formals: Rc::default(),
             checking_body_declarations: false,
             selector_reads: None,
             function_returns: scope
@@ -579,7 +779,28 @@ impl<'a> Evaluator<'a> {
     /// constant, reports a diagnostic or is a value that cannot be assigned
     /// to the target.
     pub fn evaluate(&mut self, expr: &SyntaxNode, target: Option<&DataType>) -> Option<Value> {
-        if let Some(evaluated) = self.assignment_pattern(expr, target, true) {
+        self.evaluate_assignment(expr, target, PatternOrigin::Expression)
+    }
+
+    /// Read a parameter initializer against its resolved declaration. The
+    /// target shape has already passed elaboration's parameter size checks.
+    pub(crate) fn evaluate_parameter(
+        &mut self,
+        expr: &SyntaxNode,
+        target: &DataType,
+    ) -> Option<Value> {
+        self.with_elaboration_constant(|this| {
+            this.evaluate_assignment(expr, Some(target), PatternOrigin::Parameter)
+        })
+    }
+
+    fn evaluate_assignment(
+        &mut self,
+        expr: &SyntaxNode,
+        target: Option<&DataType>,
+        origin: PatternOrigin,
+    ) -> Option<Value> {
+        if let Some(evaluated) = self.assignment_pattern_in(expr, target, true, origin) {
             return evaluated.value;
         }
         if let Some(evaluated) = self.new_array(expr, target, true) {
@@ -648,6 +869,16 @@ impl<'a> Evaluator<'a> {
         target: Option<&DataType>,
         want: bool,
     ) -> Option<Evaluated> {
+        self.assignment_pattern_in(expr, target, want, PatternOrigin::Expression)
+    }
+
+    pub(super) fn assignment_pattern_in(
+        &mut self,
+        expr: &SyntaxNode,
+        target: Option<&DataType>,
+        want: bool,
+        origin: PatternOrigin,
+    ) -> Option<Evaluated> {
         let mut expr = expr.clone();
         let start_depth = self.spendings.depth.get();
         for depth in start_depth..self.options.max_depth {
@@ -660,7 +891,9 @@ impl<'a> Evaluator<'a> {
             }
             let pattern = ast::AssignPattern::cast(node)?;
             self.spendings.depth.set(depth + 1);
+            let previous = std::mem::replace(&mut self.pattern_origin, origin);
             let evaluated = self.assign_pattern(&pattern, target, want);
+            self.pattern_origin = previous;
             self.spendings.depth.set(start_depth);
             return Some(evaluated);
         }
@@ -683,12 +916,20 @@ impl<'a> Evaluator<'a> {
     pub(crate) fn in_scope<'b>(&'b mut self, scope: &'b dyn Resolver) -> Evaluator<'b> {
         Evaluator {
             scope,
+            fixed_slices: &[],
+            lowered_formals: &[],
             constant_scope: scope,
-            probing_constant: false,
+            value_probe: None,
+            folding_value: self.folding_value,
+            checked_operands: Rc::clone(&self.checked_operands),
+            checked_unused_defaults: Rc::clone(&self.checked_unused_defaults),
             in_elaboration_constant: false,
+            pattern_origin: PatternOrigin::Expression,
             skipped_reads: self.skipped_reads.clone(),
             skipped_call_probe: self.skipped_call_probe,
             in_type_reference: false,
+            // A body is read as it stands, wherever a call of it is written.
+            untaken: None,
             initializer_calls: self.initializer_calls,
             diags: self.diags,
             lookup_site: self.lookup_site,
@@ -698,6 +939,7 @@ impl<'a> Evaluator<'a> {
             iterator: None,
             spendings: Rc::clone(&self.spendings),
             checked_body_declarations: Rc::clone(&self.checked_body_declarations),
+            resolved_formals: Rc::clone(&self.resolved_formals),
             checking_body_declarations: self.checking_body_declarations,
             selector_reads: None,
             function_returns: Cow::Borrowed(

@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A primitive with an empty list of ports: `primitive p (); table 0 : 1 ; endtable endprimitive` | refuses it with `syntax error` | reads it | refuses it with the code `udp`: the primitive declares no port | IEEE 1364-2005 A.5.1 gives a `udp_port_list` an output port and at least one input port. Elaboration follows the standard and Icarus Verilog 13.0. The regression is `tests/elaboration_differential/user_defined_primitives.rs::user_defined_primitives_are_read_as_both_references_read_them`. Measured on 2026-12-24 with the pinned references |

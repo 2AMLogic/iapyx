@@ -4,6 +4,8 @@
 
 use iapyx_value::{Bit, Sign, Vec4};
 
+use crate::design::Element;
+
 /// The bits of an integer that does not fit them, or an unknown or a high
 /// impedance, as the standard's operators give them (IEEE 1364-2005 §4.8,
 /// §5.1); the real types and the string type are the other two value types.
@@ -84,13 +86,33 @@ impl Value {
         }
     }
 
+    /// Whether the number is less than another: two integral values by what
+    /// each is, whatever its width and its sign, and a real and any other by
+    /// the reals they read as. False when an `x` or a `z` leaves no order, or
+    /// when either is no number.
+    pub(in crate::elab) fn is_below(&self, other: &Value) -> bool {
+        if let (Value::Int(bits, sign), Value::Int(other, other_sign)) = (self, other) {
+            // One bit more than either has holds both as signed values.
+            let width = bits.width().max(other.width()) + 1;
+            return bits
+                .resized(width, *sign)
+                .lt(&other.resized(width, *other_sign), Sign::Signed)
+                == iapyx_value::Bit::One;
+        }
+        let known = |value: &Value| match value {
+            Value::Int(bits, _) if !bits.is_two_state() => None,
+            value => value.real(),
+        };
+        matches!((known(self), known(other)), (Some(this), Some(other)) if this < other)
+    }
+
     /// The real a value reads as where a constant expression makes it one:
     /// an integral value by its known bits, as the typing layer converts it,
     /// with an `x` or a `z` reading 0 (IEEE 1364-2005 §4.8.2), as Icarus
     /// Verilog 13.0 and Verilator 5.054 read `8'hx1 + 0.5` as 1.5; a real as
     /// it is; and a string by its bytes, the unsigned constant it stands for
-    /// (IEEE 1364-2005 §2.6.1). A real parameter and a real generate-case
-    /// comparison use this conversion. `None` for a value that is no number.
+    /// (IEEE 1364-2005 §2.6.1). A `real` or a `realtime` parameter uses this
+    /// conversion. `None` for a value that is no number.
     pub(super) fn real(&self) -> Option<f64> {
         use crate::typing::Value as Typed;
         match self {
@@ -101,6 +123,29 @@ impl Value {
             }
             Value::Type(_) | Value::Array { .. } | Value::Error => None,
         }
+    }
+
+    /// The real a parameter of the real type `element` holds of a value:
+    /// [`Value::real`] for a `real` and a `realtime`, and for a `shortreal`
+    /// the value rounded to single precision once, as the typing layer casts
+    /// it to `shortreal` (IEEE 1800-2017 §6.12, §6.24.1). An integral value
+    /// and a string keep their bits and their sign until that conversion: a
+    /// `real` on the way would round a wide one twice, and to another
+    /// `shortreal` where the first rounding lands on the midpoint of two. An
+    /// `x` or a `z` reads 0 and a string is the unsigned constant it stands
+    /// for, as in [`Value::real`]. `None` for a value that is no number.
+    pub(super) fn real_of(&self, element: Element) -> Option<f64> {
+        use crate::typing::{DataType, Value as Typed};
+        if element != Element::ShortReal {
+            return self.real();
+        }
+        let typed = match self {
+            Value::Int(bits, sign) => Typed::Int(bits.clone(), *sign),
+            Value::Real(real) => Typed::Real(*real),
+            Value::Str(bytes) => Typed::Str(bytes.clone()),
+            Value::Type(_) | Value::Array { .. } | Value::Error => return None,
+        };
+        typed.cast_to_real(&DataType::shortreal()).as_real()
     }
 
     /// Whether a value is true: `x` when an unknown bit makes the answer

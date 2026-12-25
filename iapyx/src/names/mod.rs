@@ -10,15 +10,18 @@
 //! A simple name is found in its own scope first, then in each enclosing
 //! scope up to `$unit`; a scope also holds its package imports (IEEE 1800
 //! clause 26), an explicit import before a wildcard import, and both before
-//! the search moves outward (§23.8). A net or a variable is found only after
-//! its declaration (§6.5), and in the compilation unit so is every name but
-//! a task or a function (§3.12.1): a use before the declaration resolves to
-//! what else is visible, and is reported when nothing is. A hierarchical
-//! name is resolved in two
-//! halves (§23.6–§23.8): its first name is searched in the scopes that
-//! enclose the reference, instance by instance up to `$root`; each name
-//! after it is searched in the scope the name before it denotes, a module
-//! instance, an interface, a generate block or a named block.
+//! the search moves outward (§23.8). A type and a name before `::` that
+//! none of them declares is searched last in the built-in package `std`
+//! (§26.7). A net or a variable is found only after its declaration (§6.5),
+//! and in the compilation unit so is every name but a task or a function
+//! (§3.12.1): a use before the declaration resolves to what else is
+//! visible, and is reported when nothing is. A hierarchical name is
+//! resolved in two halves (§23.6–§23.8): its first name is searched in the
+//! scopes that enclose the reference, instance by instance up to `$root`,
+//! and the search goes on past a scope that has the name without the rest
+//! of the path; each name after it is searched in the scope the name
+//! before it denotes, a module instance, an interface, a generate block or
+//! a named block.
 //!
 //! Nothing here fails: a name that cannot be resolved is a diagnostic with
 //! its file, line and column, and the design is returned with the rest of
@@ -39,6 +42,7 @@
 //! ```
 
 mod build;
+mod builtin;
 mod instances;
 mod path;
 mod resolve;
@@ -170,7 +174,10 @@ pub struct Diagnostic {
 /// A design whose names are resolved.
 #[derive(Debug)]
 pub struct Design {
+    /// The files of the design, then that of `std` when it was read.
     files: Vec<build::File>,
+    /// The built-in package `std` (IEEE 1800 §26.7), when a file names it.
+    std: Option<ElementId>,
     unit: ScopeId,
     elements: Vec<Element>,
     scopes: Vec<Scope>,
@@ -223,7 +230,8 @@ impl Design {
 
     /// Every design element in the order the files declare them: modules,
     /// interfaces, programs, packages, primitives, checkers, classes and
-    /// configurations.
+    /// configurations. The built-in package `std` and its classes (IEEE 1800
+    /// §26.7) are among them when a file names one of them.
     pub fn elements(&self) -> &[Element] {
         &self.elements
     }
@@ -303,11 +311,12 @@ impl Design {
     }
 
     /// The simple name `name` as seen from `scope`: the scope chain up to
-    /// `$unit` and the package imports of each scope. `None` when no scope
-    /// declares it or when two wildcard imports disagree about it. A
-    /// declaration is found wherever it is in its scope: a name used before
-    /// the declaration of a net or a variable is reported by `resolve`
-    /// (§6.5) and still resolves here.
+    /// `$unit` and the package imports of each scope, then the built-in
+    /// package `std` (§26.7) when a file of the design names it or one of
+    /// its classes. `None` when none of them declares it or when two
+    /// wildcard imports disagree about it. A declaration is found wherever
+    /// it is in its scope: a name used before the declaration of a net or a
+    /// variable is reported by `resolve` (§6.5) and still resolves here.
     pub fn lookup(&self, scope: ScopeId, name: &str) -> Option<SymbolId> {
         resolve::lookup_lexical(self, scope, name).ok()
     }
@@ -328,7 +337,7 @@ impl fmt::Display for Design {
         write!(
             f,
             "{} files, {} elements, {} scopes, {} symbols, {} instances, {} references, {} diagnostics",
-            self.files.len(),
+            self.files.len() - usize::from(self.std.is_some()),
             self.elements.len(),
             self.scopes.len(),
             self.symbols.len(),

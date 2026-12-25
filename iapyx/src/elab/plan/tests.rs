@@ -6,6 +6,7 @@
 //! `tests/elaboration_differential.rs` runs the references themselves.
 
 use super::{build as elaborate, Origin, Plan, ScopeKind, SourceFile, Value};
+use crate::design::Found;
 use iapyx_syntax::{parse_systemverilog, Language};
 
 fn design(source: &str) -> Plan {
@@ -1482,6 +1483,96 @@ fn an_empty_named_override_keeps_the_default() {
     assert_eq!(decimal(&design, "top.u", "N"), "3");
 }
 
+/// A parameter value assignment nested in an override, the `#(8)` of the
+/// class type in `.T(C#(8))` or of the class scope in `C#(8)::P`, gives its
+/// values to the class it specializes (IEEE 1800-2017 §8.25). The overrides
+/// of the instance are the values of its own list (§23.10), so a nested
+/// value is not a second override, not one too many and not a parameter
+/// the module lacks, and it takes the place of no later override.
+#[test]
+fn a_parameter_value_nested_in_an_override_is_no_override_of_the_instance() {
+    const DECLARED: &str = concat!(
+        "class C #(parameter int N = 4, parameter int M = 2);\n",
+        "  localparam int P = N;\n",
+        "  typedef logic [N-1:0] TD;\n",
+        "endclass\n",
+        "class Outer;\n",
+        "  class Inner #(type T = int);\n",
+        "    typedef T TD;\n",
+        "  endclass\n",
+        "endclass\n",
+        "module leaf #(parameter type T = int) ();\n",
+        "endmodule\n",
+        "module val #(parameter int W = 1) ();\n",
+        "endmodule\n",
+        "module two #(parameter type T = int, parameter int W = 1) ();\n",
+        "endmodule\n",
+    );
+    // The three reports of an override the module cannot take, as rendered.
+    let reports = |design: &Plan| -> Vec<String> {
+        design
+            .render_diagnostics()
+            .lines()
+            .filter(|line| {
+                [
+                    "is overridden twice",
+                    "too many parameter overrides",
+                    "no parameter named",
+                ]
+                .iter()
+                .any(|report| line.contains(report))
+            })
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let nested = design(&format!(
+        "{DECLARED}{}",
+        concat!(
+            "module top;\n",
+            "  leaf #(.T(C#(8))) c ();\n",
+            "  leaf #(C#(8)) d ();\n",
+            "  leaf #(.T(C#(.N(8)))) e ();\n",
+            "  leaf #(.T(C#(8, 9))) f ();\n",
+            "  leaf #(.T(C#(8)::TD)) g ();\n",
+            "  val #(.W(C#(8)::P)) h ();\n",
+            "  val #(C#(8)::P) i ();\n",
+            "  leaf #(.T(Outer::Inner#(byte)::TD)) u ();\n",
+            "  leaf #(.T(C#(C#(8)::P, 9))) n ();\n",
+            "  two #(C#(8, 9), 5) p ();\n",
+            "  two #(.T(C#(.N(8), .M(9))), .W(6)) q ();\n",
+            "endmodule\n",
+        )
+    ));
+    let misread = reports(&nested);
+    assert!(misread.is_empty(), "{misread:#?}");
+    // The override written after a specialized class is the one its own
+    // place or name gives it: `8` and `9` are values of `C`.
+    assert_eq!(decimal(&nested, "top.p", "W"), "5");
+    assert_eq!(decimal(&nested, "top.q", "W"), "6");
+
+    // What the instance itself writes twice, once too often or for a name
+    // the module does not declare is reported where it is written.
+    let written = design(&format!(
+        "{DECLARED}{}",
+        concat!(
+            "module top;\n",
+            "  leaf #(.T(C#(8)), .T(C#(9))) a ();\n",
+            "  leaf #(C#(8), C#(9)) b ();\n",
+            "  leaf #(.Z(C#(.N(8)))) c ();\n",
+            "endmodule\n",
+        )
+    ));
+    assert_eq!(
+        reports(&written),
+        [
+            "top.sv:17:21: error: the parameter `T` is overridden twice",
+            "top.sv:18:17: error: too many parameter overrides: `leaf` takes at most 1",
+            "top.sv:19:10: error: no parameter named `Z` in `leaf`",
+        ]
+    );
+}
+
 #[test]
 fn an_escaped_instance_name_is_found_by_its_path() {
     let design = design(concat!(
@@ -1560,24 +1651,36 @@ fn a_scope_a_diagnostic_names_is_its_path_from_the_root() {
 }
 
 #[test]
-fn bind_clocking_and_config_report_where_they_stand() {
-    let design = design(concat!(
+fn bind_and_config_report_where_they_stand_beside_a_clocking_block() {
+    let source = concat!(
         "module leaf; endmodule\n",
         "module top;\n",
         "  bind top leaf bound();\n",
         "  clocking cb @(posedge clk); endclocking\n",
         "endmodule\n",
         "config cfg; design work.top; endconfig\n",
-    ));
-    let rendered = design.render_diagnostics();
+    );
+    let rendered = design(source).render_diagnostics();
     for expected in [
         "top.sv:3:3: error: not supported yet: a bind directive",
-        "top.sv:4:3: error: not supported yet: a clocking block",
         "top.sv:6:1: error: not supported yet: a configuration",
     ] {
         assert!(rendered.contains(expected), "{expected}\n{rendered}");
     }
-    assert_eq!(rendered.lines().count(), 3, "{rendered}");
+    assert_eq!(rendered.lines().count(), 2, "{rendered}");
+
+    // The clocking block between them is held rather than reported.
+    let files = vec![SourceFile::new("top.sv", parse_systemverilog(source))];
+    let elaborated = crate::elab::elaborate(files, None);
+    let design = &elaborated.design;
+    let Some(Found::Instance(top)) = design.find("top") else {
+        panic!("`top` is not an instance");
+    };
+    let names: Vec<_> = design
+        .clocking_blocks_of(top)
+        .map(|id| design.clocking_block(id).name.as_deref())
+        .collect();
+    assert_eq!(names, [Some("cb")]);
 }
 
 #[test]
@@ -2069,12 +2172,18 @@ fn multidimensional_packed_parameters_report_their_source_location() {
     let design = design(concat!(
         "module top;\n",
         "  localparam logic [1:0][3:0] P = 8'ha5;\n",
+        "  localparam logic [1:0][3:0] Q = '{4'ha, 4'h5};\n",
         "endmodule\n",
     ));
     let diagnostics = design.render_diagnostics();
     assert!(
         diagnostics
             .contains("top.sv:2:31: error: not supported yet: a multidimensional packed parameter"),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics
+            .contains("top.sv:3:31: error: not supported yet: a multidimensional packed parameter"),
         "{diagnostics}"
     );
     assert_eq!(
@@ -2448,6 +2557,88 @@ fn each_integer_type_keyword_gives_its_width_signing_and_state_to_parameters_and
             design.render_diagnostics()
         );
         assert_eq!(decimal(&design, "top", "R"), value, "{keyword}");
+    }
+}
+
+/// A parameter declared `shortreal` keeps its element through resolution
+/// (IEEE 1800-2017 §6.3.3, §6.20.2): a scalar, each element of an array and
+/// a parameter whose type is a type parameter given `shortreal`, by default
+/// and from an override, and its value is rounded to single precision, as a
+/// `shortreal` variable's is: once, so an integral value one above the
+/// midpoint of two `shortreal` values, 2**54 and 2**54 + 2**31, takes the
+/// upper one, where a `real` on the way would drop its low bit and leave the
+/// midpoint. A `realtime` parameter keeps its element too, and a `real`
+/// parameter's value is not rounded.
+#[test]
+fn a_shortreal_parameter_keeps_its_element_through_resolution() {
+    use super::param::ResolvedType;
+    use crate::design::Element;
+
+    let design = design(concat!(
+        "module child #(parameter shortreal P[2] = '{1.1, 2.0}, parameter shortreal Q = 1.1)();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  localparam shortreal A[2] = '{1.1, 2.0}, S = 1.1;\n",
+        "  parameter type T = shortreal;\n",
+        "  localparam T X = 1.1;\n",
+        "  localparam real R = 1.1;\n",
+        "  localparam realtime RT = 1.1;\n",
+        "  localparam shortreal W = 64'h0040_0000_4000_0001;\n",
+        "  localparam real RW = 64'h0040_0000_4000_0001;\n",
+        "  child d();\n",
+        "  child #(.P('{3.3, 4.0}), .Q(2.2)) o();\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    let single = |real: f64| f64::from(real as f32);
+    let parameter =
+        |path: &str, name: &str| design.parameter(design.find(path).unwrap(), name).unwrap();
+    for (path, name, element, value) in [
+        ("top", "S", Element::ShortReal, single(1.1)),
+        ("top", "X", Element::ShortReal, single(1.1)),
+        ("top", "R", Element::Real, 1.1),
+        ("top", "RT", Element::RealTime, 1.1),
+        ("top", "W", Element::ShortReal, 18_014_400_656_965_632.0),
+        ("top", "RW", Element::Real, 18_014_399_583_223_808.0),
+        ("top.d", "Q", Element::ShortReal, single(1.1)),
+        ("top.o", "Q", Element::ShortReal, single(2.2)),
+    ] {
+        match parameter(path, name) {
+            super::Parameter {
+                ty: ResolvedType::Real(found),
+                value: Value::Real(found_value),
+                ..
+            } => assert_eq!((*found, *found_value), (element, value), "{path}.{name}"),
+            found => panic!("{path}.{name} is {:?}, not a real parameter", found.ty),
+        }
+    }
+    for (path, name, first, second) in [
+        ("top", "A", single(1.1), 2.0),
+        ("top.d", "P", single(1.1), 2.0),
+        ("top.o", "P", single(3.3), 4.0),
+    ] {
+        match parameter(path, name) {
+            super::Parameter {
+                ty: ResolvedType::Array { element, .. },
+                value: Value::Array { elements, .. },
+                ..
+            } => {
+                assert!(
+                    matches!(**element, ResolvedType::Real(Element::ShortReal)),
+                    "{path}.{name}: {element:?}"
+                );
+                assert_eq!(
+                    elements,
+                    &[Value::Real(first), Value::Real(second)],
+                    "{path}.{name}"
+                );
+            }
+            found => panic!("{path}.{name} is {:?}, not an array of reals", found.ty),
+        }
     }
 }
 
@@ -2950,11 +3141,11 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
         ),
         (
             "module top; parameter logic [31:0] p [3:0] = '{1, 2, 3}; endmodule\n",
-            "top.sv:1:46: error: an assignment pattern of 3 elements for an array parameter of 4",
+            "top.sv:1:46: error: the assignment pattern has 3 values, and `logic [31:0] $ [3:0]` has 4 elements",
         ),
         (
             "module top; parameter logic [31:0] p [3:0] = '{1, 2, 3, 4, 5}; endmodule\n",
-            "top.sv:1:46: error: an assignment pattern of 5 elements for an array parameter of 4",
+            "top.sv:1:46: error: the assignment pattern has 5 values, and `logic [31:0] $ [3:0]` has 4 elements",
         ),
         (
             "module leaf #(parameter logic [31:0] p [3:0] = '{1, 2, 3, 4}); endmodule\nmodule top; leaf #(.p(5)) a(); endmodule\n",
@@ -2991,35 +3182,35 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
     for (source, expected) in [
         (
             "module top; parameter [31:0] p = '{1, 2, 3, 4}; endmodule\n",
-            "top.sv:1:34: error: an assignment pattern of 4 values for a packed parameter of 32 bits",
+            "top.sv:1:34: error: the assignment pattern has 4 values, and `logic [31:0]` has 32 elements",
         ),
         (
             "module top; localparam int A[3] = '{0: 1, 2: 2}; endmodule\n",
-            "top.sv:1:35: error: the assignment pattern gives no value to element `1` and has no `default`",
+            "top.sv:1:35: error: the assignment pattern gives no value to element `1` of `int $ [0:2]` and has no `default`",
         ),
         (
             "module top; localparam int A[2] = '{0: 1, 0: 2}; endmodule\n",
-            "top.sv:1:43: error: two entries of the assignment pattern give element `0` its value",
+            "top.sv:1:43: error: two entries of the assignment pattern give a value to element `0` of `int $ [0:1]`",
         ),
         (
             "module top; localparam int A[2] = '{2: 1, default: 0}; endmodule\n",
-            "top.sv:1:37: error: the index `2` of an entry of an assignment pattern is outside the declared range `[0:1]`",
+            "top.sv:1:37: error: the index `2` is outside `[0:1]`, the declared range of `int $ [0:1]`",
         ),
         (
             "module top; localparam int A[2] = '{default: 1, default: 2}; endmodule\n",
-            "top.sv:1:49: error: an assignment pattern has a `default` entry already",
+            "top.sv:1:49: error: the assignment pattern has a `default` entry already",
         ),
         (
             "module top; localparam unsigned U = '{1, 0}; endmodule\n",
-            "top.sv:1:37: error: the parameter `U` of `top` takes no assignment pattern",
+            "top.sv:1:37: error: not supported yet in a constant expression: an assignment pattern",
         ),
         (
             "module top; localparam real R = '{1.5}; endmodule\n",
-            "top.sv:1:33: error: the parameter `R` of `top` takes no assignment pattern",
+            "top.sv:1:33: error: not supported yet in a constant expression: an assignment pattern for a value of type `real`",
         ),
         (
             "module top; localparam logic V = '{1}; endmodule\n",
-            "top.sv:1:34: error: the parameter `V` of `top` takes no assignment pattern",
+            "top.sv:1:34: error: not supported yet in a constant expression: an assignment pattern for a value of type `logic`",
         ),
         (
             "module top; localparam int A[1] = '{0: 1, default: 2 + MISSING}; endmodule\n",
@@ -3036,7 +3227,7 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
     let rendered = one("module top; localparam int A[2] = '{1, 1, default: 0}; endmodule\n");
     assert!(
         rendered.contains(
-            "not supported yet: an assignment pattern that mixes values with no key and entries with a key"
+            "not supported yet in a constant expression: an assignment pattern that mixes values with no key and entries with a key"
         ),
         "{rendered}"
     );

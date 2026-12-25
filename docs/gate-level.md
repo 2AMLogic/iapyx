@@ -4,7 +4,8 @@ Design note for epic #25 (gate-level timing and batched regressions), phase 1.
 It records what IEEE 1364 and IEEE 1497 require of a simulator that annotates
 a gate-level netlist, and which of those constructs the open-PDK standard-cell
 libraries actually contain. The engine work that reads this note is a later
-phase; nothing here is implemented yet.
+phase. Of what it describes, only the SDF file reader is implemented
+([SDF reader coverage](#sdf-reader-coverage)).
 
 ## Sources and editions
 
@@ -333,7 +334,7 @@ the pinned revisions.
 | `RETAIN` output retain delays | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
 | `INTERCONNECT` | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
 | `PORT` | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
-| `NETDELAY` | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
+| `NETDELAY` | SDF 2.1 ch. 3 | 0 | 0 | 0 | 0 |
 | `DEVICE` | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
 | `PATHPULSE` | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
 | `PATHPULSEPERCENT` | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
@@ -449,3 +450,54 @@ Ordered by what the libraries exercise, not by what the standards allow:
 
 Each item lands with differential tests against Icarus Verilog and Verilator
 and the relevant conformance tests, per `CONTRIBUTING.md`.
+
+## SDF reader coverage
+
+`iapyx::sdf` reads a file into typed tables and matches nothing against a
+design. The rules are those of the SDF 3.0 specification, chapter 3 ("SDF
+File Content") and chapter 4 ("Syntax of SDF"), except for `NETDELAY` and
+`LABEL`, whose rows name their sources. Both are read whatever `SDFVERSION`
+says. The P1497 draft is unapproved: the published IEEE 1497 editions were not
+read, and may differ. **Read** means the construct
+is in the tables; **ignored** means it is accepted and has no effect;
+**refused** means it is reported with its line and column and the reader goes
+on at the next balanced entry.
+
+| Construct | Reader | Notes |
+|---|---|---|
+| `DELAYFILE`, `CELL`, `CELLTYPE` | read | |
+| `INSTANCE` with a path, empty or `*` | read | A cell with a missing, second or unreadable `CELLTYPE` or `INSTANCE` is refused whole |
+| `SDFVERSION`, `DESIGN`, `DATE`, `VENDOR`, `PROGRAM`, `VERSION`, `PROCESS` | read | The text of the string |
+| `VOLTAGE`, `TEMPERATURE` | read | The number or triple as written |
+| `DIVIDER` | read | `.` (the default) or `/`; any other value leaves names unknown, so no cell is kept |
+| `TIMESCALE` | read | 1, 10 or 100 of `us`, `ns` or `ps`; 1 ns without one; any other value leaves times unknown, so no cell is kept |
+| `//` and `/* */` comments | read | Accepted between any two tokens |
+| Identifiers, escapes and bit specifications | read | Split at the divider; an escaped character is part of the name |
+| `DELAY`, `ABSOLUTE`, `INCREMENT` | read | Each definition records which of the two holds it |
+| `IOPATH`, with an edge on the input port | read | All eight edge identifiers |
+| `COND`, `CONDELSE` around `IOPATH` | read | The expression is checked and kept as written, with its condition label |
+| `RETAIN` | ignored | Its values are read and kept apart as `ignored_retain` |
+| `INTERCONNECT`, `PORT`, `DEVICE` | read | |
+| Delay value lists of one to twelve | read | Empty slots and `((delay) (r-limit) (e-limit))` groups stay as written; thirteen or more are refused |
+| `min:typ:max` triples | read | An omitted member stays omitted |
+| `PATHPULSE` | read | Negative limits are refused |
+| `PATHPULSEPERCENT` | read | Not scaled by `TIMESCALE`; a limit below 0 or above 100 is refused |
+| `TIMINGCHECK` | read | |
+| `SETUP`, `HOLD`, `RECOVERY`, `REMOVAL`, `WIDTH`, `PERIOD` | read | Negative limits are refused |
+| `SETUPHOLD`, `RECREM`, `SKEW`, `NOCHANGE` | read | Limits may be negative |
+| `COND` on a timing check port, `SCOND`, `CCOND` | read | Kept as written. The expression may be any path-condition expression, which is wider than the grammar's `timing_check_condition` |
+| `TIMINGENV` with `PATHCONSTRAINT`, `PERIODCONSTRAINT`, `SUM`, `DIFF`, `SKEWCONSTRAINT`, `ARRIVAL`, `DEPARTURE`, `SLACK`, `WAVEFORM` | ignored | The section is skipped as balanced parentheses; its contents are not checked |
+| Constraint entries outside `TIMINGENV` | refused | |
+| `NETDELAY` in `ABSOLUTE` or `INCREMENT` | read | Not in SDF 3.0, which removed it. From OVI SDF 2.1, chapter 3 ("Delay Entries"), and IEEE P1497 draft V0.10, clause 5.4.12. The name of a net and of a port look alike, so the annotator tells them apart |
+| `LABEL` with `ABSOLUTE` and `INCREMENT` | read | Not in SDF 3.0 or 2.1. From IEEE P1497 draft V0.10, clause 5.6 and Annex A. Values are scaled by `TIMESCALE`; negative ones are kept; `$` needs no escape in a name (clause 3.2.5) |
+
+A time is held as a signed 64-bit count of femtoseconds. A value that is not
+a whole number of femtoseconds, or is out of that range, is refused; it is
+not rounded.
+
+The reader leaves these rules of the specification to the annotator, because
+they relate one value or entry to another or to the design: the sum of the
+two limits of `SETUPHOLD` and `RECREM` being positive, the edge that
+`NOCHANGE` requires on its control port, increasing `RETAIN` delays, not
+mixing single numbers with triples, and not combining `PORT` with
+`INTERCONNECT` or `DEVICE` with `IOPATH` on one port.

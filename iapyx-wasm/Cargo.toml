@@ -1,0 +1,19 @@
+[package]
+name = "iapyx-wasm"
+description = "Zero-dependency WASI WebAssembly front-end runner (preprocessor, lossless syntax tree, name resolution, typing and hierarchy elaboration) for the iapyx browser workbench."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "iapyx_wasm"
+path = "src/main.rs"
+
+[dependencies]
+iapyx.workspace = true
+iapyx-preproc.workspace = true
+iapyx-syntax.workspace = true
+iapyx-value.workspace = true

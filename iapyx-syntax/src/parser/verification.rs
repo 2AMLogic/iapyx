@@ -23,7 +23,9 @@ use alloc::format;
 use crate::green::Event;
 use crate::syntax_kind::SyntaxKind::{self, *};
 
-use super::{is_compound_assignment, AssertionContext, ExprContext, GenerateContext, Parser};
+use super::{
+    is_compound_assignment, AssertionContext, DelayBefore, ExprContext, GenerateContext, Parser,
+};
 
 impl<'s> Parser<'s> {
     // ---- program blocks ------------------------------------------------------
@@ -32,30 +34,6 @@ impl<'s> Parser<'s> {
     /// §24.3), laid out like a module.
     pub(super) fn program_decl(&mut self) {
         self.description(PROGRAM_DECL, KW_endprogram);
-    }
-
-    /// `extern program name [ ( ports ) ] ;` (§A.1.2, §24.3): the header
-    /// of a program declared elsewhere, ended by its semicolon. The
-    /// definition that follows is a node of its own.
-    pub(super) fn extern_program_decl(&mut self) {
-        let mark = self.start(PROGRAM_DECL);
-        self.attributes();
-        self.bump(); // extern
-        self.bump(); // program
-        let header = self.start(MODULE_HEADER);
-        self.attributes();
-        self.opt_lifetime();
-        self.name();
-        self.opt_import_decls();
-        if self.at(HASH) {
-            self.param_list_paren();
-        }
-        if self.at(LPAREN) {
-            self.port_list();
-        }
-        self.expect(SEMI);
-        self.complete(header);
-        self.complete(mark);
     }
 
     // ---- classes -------------------------------------------------------------
@@ -95,7 +73,7 @@ impl<'s> Parser<'s> {
             self.class_type_list();
         }
         self.expect(SEMI);
-        while !self.at_any(&[KW_endclass, EOF]) {
+        while !self.at_any(&[KW_endclass, EOF]) && !self.at_description_outside(CLASS_DECL) {
             let before = self.raw();
             self.begin_item();
             let item = self.start(CLASS_ITEM);
@@ -451,7 +429,7 @@ impl<'s> Parser<'s> {
         if self.is_sv() && (self.at(EQUIV) || (implication && self.at(ARROW))) {
             self.open_before(start, BINARY_EXPR);
             self.bump();
-            self.attributes();
+            self.operand_attributes();
             self.boolean_expr();
             self.complete(start);
         }
@@ -548,7 +526,7 @@ impl<'s> Parser<'s> {
             self.error(format!("expected a production, found {}", self.found()));
         }
         self.production += 1;
-        while !self.at_any(&[KW_endsequence, EOF]) {
+        while !self.at_any(&[KW_endsequence, EOF]) && !self.at_end_of_description() {
             let before = self.raw();
             self.begin_item();
             self.production_decl();
@@ -602,17 +580,7 @@ impl<'s> Parser<'s> {
         }
         if self.at(LBRACE) {
             self.bump();
-            while !self.at_any(&[RBRACE, EOF]) {
-                let before = self.raw();
-                self.begin_item();
-                self.statement();
-                self.recover_stmts();
-                if self.raw() == before {
-                    let error = self.start(ERROR);
-                    self.bump();
-                    self.complete(error);
-                }
-            }
+            self.block_statements(&[RBRACE]);
             self.expect(RBRACE);
         }
         // Productions may follow the block: `{ ... } fourth ;`.
@@ -649,13 +617,13 @@ impl<'s> Parser<'s> {
     /// Skips a block of statements, `begin ... end` or `fork ... join ...`
     /// and the blocks inside it, inside an `ERROR` node: up to the keyword
     /// that closes it and the name after that keyword, or up to the
-    /// `endsequence` that closes the statement.
+    /// `endsequence` that closes the statement or the next description.
     fn skip_statement_block(&mut self) {
         let mark = self.start(ERROR);
         self.bump(); // begin or fork
         let mut blocks = 1usize;
         let mut sequences = 0usize;
-        while blocks > 0 && !self.at(EOF) {
+        while blocks > 0 && !self.at(EOF) && !self.at_end_of_description() {
             match self.kind() {
                 KW_endsequence if sequences == 0 => break,
                 KW_endsequence => sequences -= 1,
@@ -1855,7 +1823,7 @@ impl<'s> Parser<'s> {
             self.bump();
         }
         if self.at(HASH) {
-            self.delay_control();
+            self.delay_control(DelayBefore::Other);
             // `#1step`: the time check unit of an input skew (§14.4),
             // which the lexer reads as the number `1` and an identifier.
             self.eat_step();
@@ -1878,17 +1846,7 @@ impl<'s> Parser<'s> {
         self.bump(); // clocking
         self.name();
         self.expect(SEMI);
-        while !self.at_any(&[KW_endclocking, EOF]) && !self.at_end_of_description() {
-            let before = self.raw();
-            self.begin_item();
-            self.statement();
-            self.recover_stmts();
-            if self.raw() == before {
-                let error = self.start(ERROR);
-                self.bump();
-                self.complete(error);
-            }
-        }
+        self.block_statements(&[KW_endclocking]);
         self.expect(KW_endclocking);
         self.complete(mark);
     }
@@ -2159,7 +2117,7 @@ impl<'s> Parser<'s> {
     fn checker_instantiation(&mut self) {
         let mark = self.start(INSTANTIATION);
         self.instantiated_name();
-        self.instance(Self::property_actual_arg);
+        self.instance(Self::property_actual_arg, false);
         self.expect(SEMI);
         self.complete(mark);
     }

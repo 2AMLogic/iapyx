@@ -109,6 +109,14 @@ impl SyntaxNode {
         self.children().filter(move |node| node.kind() == kind)
     }
 
+    /// The first child node that is not an attribute instance: what an
+    /// item holds after the attribute instances that precede it (IEEE
+    /// 1364-2005 §5.1; IEEE 1800 §5.12).
+    pub fn child_after_attributes(&self) -> Option<SyntaxNode> {
+        self.children()
+            .find(|node| node.kind() != SyntaxKind::ATTRIBUTE)
+    }
+
     /// The first token in the node, trivia excluded.
     pub fn first_token(&self) -> Option<SyntaxToken> {
         self.descendant_tokens()

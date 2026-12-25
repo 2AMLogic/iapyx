@@ -14,6 +14,8 @@ SELECTION = {
     "shard": None,
 }
 VENDORED = (".loom/", ".claude/", ".codex/", ".agents/")
+# First-party SystemVerilog: the workbench presets (see README, Licence boundary).
+FIRST_PARTY_SV = ("site/presets/",)
 
 
 def tool():
@@ -109,7 +111,8 @@ class TreeTest(unittest.TestCase):
         self.assertTrue(paths, "git ls-files listed nothing")
         for path in paths:
             with self.subTest(path=path):
-                self.assertNotIn(path.rsplit(".", 1)[-1], ("sv", "svh"), path)
+                if not path.startswith(FIRST_PARTY_SV):
+                    self.assertNotIn(path.rsplit(".", 1)[-1], ("sv", "svh"), path)
                 self.assertIsNone(re.search(r"(^|/)chapter-\d+/", path), path)
 
     def test_the_tool_holds_no_test_file_even_untracked(self):

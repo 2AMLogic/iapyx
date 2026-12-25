@@ -16,17 +16,18 @@ use iapyx_syntax::SyntaxNode;
 
 use super::plan::param::{Expressions, Read};
 use super::plan::{param, Value};
+use super::select::SelectSite;
 use super::{
     concatenation_called, direction_of, element_of, header_port, interface_port, net_type, Ctx,
     DefId, Elaborator, HeaderPort, LexicalDeclaration, PortExpression, PortReference,
 };
 use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Expr, ExprId, ExprKind, Loc,
-    NetProps, NetType, ObjKind, Object, ObjectId, ParameterOrigin, Port, Section, Select, Severity,
-    Type, TypeId,
+    NetProps, NetType, ObjKind, Object, ObjectId, ParameterOrigin, Port, Section, Severity,
+    SubroutineKind, Type, TypeId,
 };
-use crate::typing::data_type::DataType;
-use crate::typing::scope::identifier_key;
+use crate::typing::data_type::{ArrayDimension, DataType};
+use crate::typing::scope::{identifier_key, DelayCorner};
 use iapyx_value::Sign;
 
 /// What one declaration says about the object it names.
@@ -70,10 +71,12 @@ pub(super) struct Scan {
     qualifiers: Vec<&'static str>,
 }
 
-/// A bare ANSI declarator inherits the preceding port's base type.
-pub(super) fn inherits_port_type(node: &SyntaxNode) -> bool {
-    node.children_with_tokens()
-        .all(|part| part.is_trivia() || part.kind() == DECL_ITEM)
+impl Scan {
+    /// Whether the type is one the typing layer reads to the same type as
+    /// elaboration: not a type it names or refuses, and no qualifier.
+    pub(super) fn takes_type_from_typing(&self) -> bool {
+        !self.complex && self.type_name.is_none() && self.qualifiers.is_empty()
+    }
 }
 
 impl Elaborator<'_> {
@@ -151,7 +154,7 @@ impl Elaborator<'_> {
             direction = decl.direction().and_then(direction_of).or(direction);
             // An explicit .name(expr) has no declarator here, but starts a
             // fresh declaration for any bare port that follows it.
-            let view = if inherits_port_type(&node) {
+            let view = if decl.inherits_type() {
                 inherited
                     .clone()
                     .unwrap_or_else(|| self.port_view(ctx, &node, direction))
@@ -340,7 +343,7 @@ impl Elaborator<'_> {
                     site: ConstantSite::BlockParameter,
                     defining: Some(name.clone()),
                 };
-                let ty = param::resolve_type(&mut constants, &declared.ty, &declared.decl);
+                let ty = param::resolve_param_type(&mut constants, &declared.ty, &declared.decl);
                 let (value, two_state) = match &declared.default {
                     Some(default) => {
                         param::evaluate(&mut constants, default, &ty, (&name, &module))
@@ -615,7 +618,11 @@ impl Elaborator<'_> {
         selects: &[SyntaxNode],
         loc: Loc,
     ) -> Option<ExprId> {
-        const WHAT: &str = "the index of a select in a port of the header";
+        const PORT: SelectSite = SelectSite {
+            site: ConstantSite::PortSelect,
+            terminal: "port",
+            owner: "the header",
+        };
         let ty = self.design().object(object).ty;
         let ty = self.design().r#type(ty).clone();
         let [select] = selects else {
@@ -657,19 +664,7 @@ impl Elaborator<'_> {
             );
             return None;
         }
-        // The select reads the range the declaration gives the object: its
-        // packed range, or the bits of an atom type.
-        let range = ty
-            .packed
-            .first()
-            .copied()
-            .or_else(|| match ty.element.bits() {
-                Some(bits) if !matches!(ty.element, Element::Logic | Element::Bit) => {
-                    Some(Dim::new(i64::from(bits) - 1, 0))
-                }
-                _ => None,
-            });
-        let Some(range) = range else {
+        let Some(range) = ty.select_range() else {
             self.error(
                 Code::Port,
                 select_loc,
@@ -679,65 +674,7 @@ impl Elaborator<'_> {
             );
             return None;
         };
-        let bounds: Vec<SyntaxNode> = ast::exprs(select).collect();
-        let kind = match bounds.as_slice() {
-            [index] => {
-                let value = self.bound_as(ctx, index, ConstantSite::PortSelect, WHAT)?;
-                if !range.range().contains(&value) {
-                    self.error(
-                        Code::Port,
-                        self.loc(index),
-                        format!(
-                            "index {value} of the port reference `{name}` is out of range: {} to {}",
-                            range.left, range.right
-                        ),
-                    );
-                    return None;
-                }
-                Select::Bit(self.port_bound_expr(value, index))
-            }
-            [first, last] => {
-                let (left, right) = (
-                    self.bound_as(ctx, first, ConstantSite::PortSelect, WHAT)?,
-                    self.bound_as(ctx, last, ConstantSite::PortSelect, WHAT)?,
-                );
-                if !range.range().contains(&left) || !range.range().contains(&right) {
-                    self.error(
-                        Code::Port,
-                        select_loc,
-                        format!(
-                            "the part select `{name}[{left}:{right}]` of the header is out of range: {} to {}",
-                            range.left, range.right
-                        ),
-                    );
-                    return None;
-                }
-                // A part select of one bit, `[1:1]`, runs as either range does.
-                if left != right && range.is_ascending() != (left < right) {
-                    self.error(
-                        Code::Port,
-                        select_loc,
-                        format!(
-                            "the part select `{name}[{left}:{right}]` of the header is reversed: `{name}` is declared `{}:{}`",
-                            range.left, range.right
-                        ),
-                    );
-                    return None;
-                }
-                Select::Part {
-                    left: self.port_bound_expr(left, first),
-                    right: self.port_bound_expr(right, last),
-                }
-            }
-            _ => {
-                self.unsupported(
-                    Section::Ports,
-                    select_loc,
-                    "a select in a port of the header",
-                );
-                return None;
-            }
-        };
+        let (kind, ..) = self.constant_select(ctx, name, select, range, PORT)?;
         let base = self.builder.add_expr(Expr {
             kind: ExprKind::Ref(object),
             loc,
@@ -746,15 +683,6 @@ impl Elaborator<'_> {
             kind: ExprKind::Select { base, select: kind },
             loc,
         }))
-    }
-
-    /// Store the same signed index that passed the instance's range check.
-    fn port_bound_expr(&mut self, value: i64, source: &SyntaxNode) -> ExprId {
-        let width = if i32::try_from(value).is_ok() { 32 } else { 64 };
-        self.builder.add_expr(Expr {
-            kind: ExprKind::Const(Const::int(value as u64, width, true)),
-            loc: self.loc(source),
-        })
     }
 
     /// Declares what a net, variable or event declaration names, or keeps
@@ -1079,6 +1007,26 @@ impl Elaborator<'_> {
         }
     }
 
+    /// The view of a port of a task or a function whose dimensions are
+    /// not read here, for a type the typing layer read.
+    pub(super) fn unevaluated_view(&mut self, node: &SyntaxNode, scan: &Scan) -> View {
+        let ranged = node.child_node(DIMENSION).is_some()
+            || node
+                .child_node(DATA_TYPE)
+                .is_some_and(|ty| ty.child_node(DIMENSION).is_some());
+        View {
+            net: None,
+            ty: self.builder.add_type(Type::ERROR),
+            ranged,
+            signing: scan.signing,
+            reg: scan.reg,
+            net_named: scan.net.is_some(),
+            typed: scan.element.is_some(),
+            props: None,
+            loc: self.name_loc(node),
+        }
+    }
+
     /// The type of the type parameter a declaration's data type names, when
     /// it names one. A range or a signing written after the name is not read.
     fn type_parameter_type(
@@ -1297,8 +1245,9 @@ impl Elaborator<'_> {
     }
 
     /// The value of a range bound, or of the index or of a bound of the
-    /// select a non-ANSI header writes in a port, in the declaring scope.
-    fn bound_as(
+    /// select a non-ANSI header writes in a port or a module path writes in
+    /// a terminal, in the declaring scope.
+    pub(super) fn bound_as(
         &mut self,
         ctx: Ctx,
         expr: &SyntaxNode,
@@ -1325,7 +1274,14 @@ impl Elaborator<'_> {
             // Keep a specific error on the operand. When the evaluator
             // reported only the failing parameter or function declaration,
             // also explain why this port has no binding.
-            Value::Error if matches!(site, ConstantSite::PortSelect) => {
+            Value::Error
+                if matches!(
+                    site,
+                    ConstantSite::PortSelect
+                        | ConstantSite::PathTerminal
+                        | ConstantSite::CheckTerminal
+                ) =>
+            {
                 if !self.diagnostics.iter().any(|diagnostic| {
                     diagnostic.severity == Severity::Error
                         && diagnostic.loc.is_some_and(|at| loc.contains(at))
@@ -1426,22 +1382,47 @@ pub(super) enum ConstantSite {
     InputDefault,
     OutputInitializer,
     PortSelect,
+    /// The index or a bound of the select of a terminal of a module path
+    /// (IEEE 1800 A.7.3 `constant_range_expression`).
+    PathTerminal,
+    /// A delay of a module path, or a pulse limit of one (IEEE 1800 A.7.4,
+    /// A.2.4 `constant_mintypmax_expression`).
+    PathDelay(DelayCorner),
+    /// The index or a bound of the select of a signal of a system timing
+    /// check (IEEE 1800 A.7.3 `constant_range_expression`).
+    CheckTerminal,
+    /// A limit, an offset, a threshold or a flag of a system timing check
+    /// (IEEE 1800 §31.2, A.7.5.2).
+    CheckConstant(DelayCorner),
+    /// The index of an instance or of a generate block in a hierarchical
+    /// name (IEEE 1800 §23.6).
+    InstanceSelect,
 }
 
 impl ConstantSite {
-    fn code(self) -> Code {
+    pub(super) fn code(self) -> Code {
         match self {
-            Self::Range => Code::Range,
+            Self::Range | Self::InstanceSelect => Code::Range,
             Self::BlockParameter => Code::Parameter,
             Self::InputDefault | Self::OutputInitializer | Self::PortSelect => Code::Port,
+            Self::PathTerminal | Self::PathDelay(_) => Code::Path,
+            Self::CheckTerminal | Self::CheckConstant(_) => Code::TimingCheck,
         }
     }
 
     /// A Verilog output variable initializer can read an earlier module
     /// specparam (IEEE 1364-2005 §3.12 and A.2.1.2), including through a
-    /// signedness conversion (§5.5.2).
+    /// signedness conversion (§5.5.2). A specify block reads the
+    /// specparams, which are declared for its delays (IEEE 1800 §6.20.5).
     fn allows_specparam_values(self) -> bool {
-        matches!(self, Self::OutputInitializer)
+        matches!(
+            self,
+            Self::OutputInitializer
+                | Self::PathTerminal
+                | Self::PathDelay(_)
+                | Self::CheckTerminal
+                | Self::CheckConstant(_)
+        )
     }
 }
 
@@ -1537,9 +1518,14 @@ impl Elaborator<'_> {
                     });
                 }
                 matches!(object.kind, ObjKind::Var | ObjKind::Net(_) | ObjKind::Event).then(|| {
-                    super::plan::Declaration::LoweredVariable(super::plan::data_type(
-                        design.r#type(object.ty),
-                    ))
+                    let ty = super::plan::data_type(design.r#type(object.ty));
+                    if ctx.initializer.is_some_and(|owner| matches!(
+                        design.subroutine(owner).kind, SubroutineKind::Function { returns: Some(result) } if result == id
+                    )) {
+                        super::plan::Declaration::FunctionResult(ty)
+                    } else {
+                        super::plan::Declaration::LoweredVariable(ty)
+                    }
                 })
             }
             // A task or a function is the plan's to declare, with its body.
@@ -1581,13 +1567,27 @@ impl RangeConstants<'_, '_> {
     /// What the typing evaluator read of a constant expression of the
     /// finished plan: its diagnostics are reported.
     fn record(&mut self, result: super::plan::ExpressionResult) -> Read {
-        for diagnostic in &result.diagnostics {
+        self.record_diagnostics(&result.diagnostics);
+        Read {
+            value: result.value,
+            two_state: result.two_state,
+        }
+    }
+
+    fn record_diagnostics(&mut self, diagnostics: &[crate::design::Diagnostic]) {
+        for diagnostic in diagnostics {
             // A construct elaboration does not read keeps its section, and
             // an escape a literal writes is the literal's, reported once with
-            // the one the lowering of the expression reports; any other error
-            // of the language is the range's, the port's or the parameter's.
+            // the one the lowering of the expression reports; a name a
+            // constant function declares twice waits until every scope is
+            // lowered; any other error of the language is the range's, the
+            // port's or the parameter's.
             if diagnostic.code == Code::Unsupported {
                 self.elaborator.hierarchy_diagnostic(diagnostic);
+                continue;
+            }
+            if diagnostic.code == Code::Duplicate {
+                self.elaborator.hold_duplicate(diagnostic);
                 continue;
             }
             let loc = diagnostic.loc.unwrap_or(self.at);
@@ -1598,25 +1598,54 @@ impl RangeConstants<'_, '_> {
             };
             self.elaborator.error(code, loc, message);
         }
-        Read {
-            value: result.value,
-            two_state: result.two_state,
-        }
     }
 }
 
 impl Expressions for RangeConstants<'_, '_> {
     fn expression(&mut self, node: &SyntaxNode, target: Option<&DataType>) -> Read {
+        let corner = match self.site {
+            ConstantSite::PathDelay(corner) | ConstantSite::CheckConstant(corner) => corner,
+            _ => DelayCorner::Typ,
+        };
         let result = self.typed(|site| {
-            super::plan::expression_resolved(
+            super::plan::expression_at_corner(
                 self.elaborator.hierarchy,
                 self.ctx.plan_scope,
                 node,
                 target,
                 site,
+                corner,
             )
         });
         self.record(result)
+    }
+
+    fn written_type(&mut self, node: &SyntaxNode) -> Option<DataType> {
+        let read = self.typed(|site| {
+            super::plan::type_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                site,
+                |evaluator| super::plan::written_type(evaluator, node),
+            )
+        });
+        self.record_diagnostics(&read.diagnostics);
+        read.found
+    }
+
+    fn unpacked_dimension(&mut self, node: &SyntaxNode) -> Option<ArrayDimension> {
+        let read = self.typed(|site| {
+            super::plan::type_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                site,
+                |evaluator| super::plan::written_dimension(evaluator, node),
+            )
+        });
+        self.record_diagnostics(&read.diagnostics);
+        read.found
     }
 
     fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read {

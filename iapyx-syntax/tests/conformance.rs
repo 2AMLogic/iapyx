@@ -78,26 +78,20 @@ use oracle_strip_comments::strip_comments;
 /// SystemVerilog. It reads the constructs of the later language in this
 /// mode and refuses most of them with `requires SystemVerilog`, but a few
 /// pass without a refusal: a declaration of one of its types is read as an
-/// instantiation, `bit [7:0] a;` as an instance of a module type `bit`,
-/// and an assertion as an instance of `assert`. The elaborator then reports
-/// the unknown type, which looks like a valid file that does not elaborate
-/// but is no evidence that the text is Verilog-2005. Each entry is a file
-/// of the suite and the oracle's line that shows the misreading; this
-/// parser rejects every one of them, as the grammar of IEEE 1364-2005
-/// requires.
-const MISREAD: [(&str, &str); 10] = [
-    (
-        "chapter-16/16.2--assert0.sv",
-        "error: Unknown module type: assert",
-    ),
-    (
-        "chapter-16/16.2--assume0.sv",
-        "error: Unknown module type: assume",
-    ),
-    (
-        "chapter-16/16.2--cover0.sv",
-        "error: Unknown module type: cover",
-    ),
+/// instantiation, `bit [7:0] a;` as an instance of a module type `bit`. The
+/// elaborator then reports the unknown type, which looks like a valid file
+/// that does not elaborate but is no evidence that the text is
+/// Verilog-2005. Each entry is a file of the suite and the oracle's line
+/// that shows the misreading; this parser rejects every one of them, as the
+/// grammar of IEEE 1364-2005 requires. An assertion written `assert #0
+/// (...)` it reads the same way, as an instance of a primitive `assert`
+/// with a bare delay. This parser now reads that too, so those files are
+/// among the files required to parse. The grammar does not derive them: a
+/// `udp_instance` has at least two terminals. This parser counts them only
+/// where the instantiation carries a drive strength, which a module
+/// instance cannot have; a bare `#` may be a module's parameter value, so
+/// `assert #0 (...)` is not counted (#1013).
+const MISREAD: [(&str, &str); 7] = [
     (
         "chapter-7/arrays/associative/integral.sv",
         "error: Unknown module type: int",
@@ -1200,6 +1194,56 @@ fn probe_verilator(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
         (Outcome::SyntaxError, _) => Verdict::SyntaxError,
         (Outcome::ElaborationFailure, true) => Verdict::Unsupported,
         (Outcome::ElaborationFailure, false) => Verdict::Later,
+    }
+}
+
+#[test]
+fn extern_headers_against_the_references() {
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let scratch = Scratch::new("iapyx-syntax-conformance", "extern-headers");
+    let file = scratch.path().join("probe.sv");
+    for (keyword, end) in [
+        ("module", "endmodule"),
+        ("macromodule", "endmodule"),
+        ("interface", "endinterface"),
+        ("program", "endprogram"),
+    ] {
+        let header = format!("extern {keyword} dut(input logic a);");
+        let definition = format!("{keyword} dut(input logic a); {end}");
+        let mut probes = vec![
+            (
+                format!("{header}\n{definition}\nmodule top; dut u(1'b1); endmodule"),
+                Verdict::Clean,
+            ),
+            (
+                format!("module top; {header} endmodule"),
+                Verdict::Unsupported,
+            ),
+        ];
+        if matches!(keyword, "interface" | "program") {
+            probes.push((
+                format!("interface host; {header} endinterface\nmodule top; endmodule"),
+                Verdict::Unsupported,
+            ));
+        }
+        for (source, verdict) in probes {
+            let parsed = iapyx_syntax::parse_systemverilog(&source);
+            assert!(parsed.is_ok(), "{source}\n{}", parsed.render("probe.sv"));
+            fs::write(&file, &source).unwrap();
+            assert_eq!(
+                probe_icarus(&iverilog, scratch.path(), &file),
+                Verdict::SyntaxError,
+                "{source}"
+            );
+            assert_eq!(
+                probe_verilator(&verilator, scratch.path(), &file),
+                verdict,
+                "{source}"
+            );
+        }
     }
 }
 
