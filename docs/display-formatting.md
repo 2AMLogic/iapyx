@@ -86,7 +86,7 @@ excuses no case. A record excuses a case for one reference only.
 | `%d` of a signed 1-bit value | One place | Two, for the sign of `-1` (IEEE 1364-2005 §17.1.1.3). Verilator agrees. |
 | A string variable after a format string | Reads it as a format | Writes it: only a literal is a format string (IEEE 1364-2005 §17.1.1). Verilator agrees. |
 | `%v` of a value that is not a net | Refuses it | Writes it with the strong strength. Verilator writes it another way too, so only the text above stands behind it. |
-| `%h` of `$time` | Drops the leading zeros | All 16 digits of the 64-bit value (IEEE 1364-2005 §17.7.1). |
+| `%h` of `$time` | Drops the leading zeros | All 16 digits of the 64-bit value (IEEE 1364-2005 §17.1.1.3, §17.7.1). |
 | `%t` of a negative time | Misplaces the sign, as in `0.0-` | `-0.00`, the number itself. Verilator reads the time as unsigned. |
 
 ### iapyx does not write what Verilator 5.054 writes

@@ -230,10 +230,10 @@ pub(super) fn string(spec: Spec, bits: &Vec4) -> Vec<u8> {
     bytes
 }
 
-/// `%u` and `%z` (IEEE 1800-2017 §21.2.1.4, §21.2.1.5): 32-bit words, least
-/// significant first, each in little-endian byte order. `%u` writes the value
-/// with unknown bits as 0; `%z` writes the `aval` and `bval` words of the VPI
-/// encoding.
+/// `%u` and `%z` (IEEE 1800-2017 §21.2.1.2; IEEE 1364-2005 §17.1.1.2): 32-bit
+/// words, least significant first, each in little-endian byte order. `%u`
+/// writes the value with unknown bits as 0; `%z` writes the `aval` and `bval`
+/// words of the VPI encoding.
 pub(super) fn write_unformatted(four_state: bool, bits: &Vec4, out: &mut Vec<u8>) {
     let (zeros, ones) = (bits.zero_plane(), bits.one_plane());
     for word in 0..bits.width().div_ceil(32) as usize {

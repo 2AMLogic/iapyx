@@ -106,8 +106,8 @@ fn percent_signs() {
 }
 
 /// Neither reference writes `%l` as the other does: Icarus Verilog 13.0 has
-/// none, and Verilator 5.054 writes `library.cell` (IEEE 1364-2005
-/// §17.1.1.6).
+/// none, and Verilator 5.054 writes `library.cell` (IEEE 1800-2017
+/// §21.2.1.2; IEEE 1364-2005 §17.1.1.2).
 #[test]
 fn the_scope_and_the_library_binding_come_from_the_context() {
     let context = Context {

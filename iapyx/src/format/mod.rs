@@ -401,8 +401,9 @@ fn refuse(out: &mut Formatted, problem: Problem, conversion: &[u8]) {
 }
 
 /// The bits of a string literal: eight a byte, the first byte the most
-/// significant, and eight zero bits for the empty string (IEEE 1364-2005
-/// §2.6).
+/// significant (IEEE 1364-2005 §3.6; IEEE 1800-2017 §5.9), and eight zero
+/// bits for the empty string (IEEE 1364-2005 §5.2.3.3; IEEE 1800-2017
+/// §11.10.3).
 fn literal_bits(bytes: &[u8]) -> Vec4 {
     let bytes = if bytes.is_empty() { &[0][..] } else { bytes };
     let width = u32::try_from(bytes.len().saturating_mul(8)).unwrap_or(u32::MAX);
