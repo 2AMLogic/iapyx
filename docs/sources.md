@@ -42,6 +42,7 @@ and the new row names the revision read and the specification it produced.
 | IEEE 1364 | The Verilog hardware description language standard, IEEE 1364-2005 | n/a | open to all | 2026-12-22 | — | — |
 | IEEE 1800 | The SystemVerilog language reference manual | n/a | open to all | 2026-12-24 | — | — |
 | IEEE 1497 | The delay and power calculation standard, which specifies Standard Delay Format (SDF) | n/a | open to all | 2026-12-14 | — | — |
+| [Standard Delay Format Specification, Version 3.0](http://web.archive.org/web/2015id_/http://www.eda.org/sdf/sdf_3.0.pdf) | Open Verilog International, May 1995; the SDF text that `iapyx::sdf` follows, read from the Internet Archive copy of the eda.org file | n/a | open to all | 2026-12-25 | — | — |
 | Papers, textbooks and tool manuals | Published methods and vendor documentation | n/a | open to all | 2026-12-14 | — | — |
 | Published standards-committee material | Reflector threads, Mantis items and working-group drafts that a standards committee has published, the record of what a clause was meant to mean; one circulated only inside a working group is not covered | n/a | open to all | 2026-12-22 | — | — |
 | [sv-bc reflector thread 9366](https://accellera.org/images/eda/sv-bc/9366.html) | The thread on Mantis 2611, package and class lookup, cited as background by PR #782 for its reading of §23.7.1 | n/a | open to all | 2026-12-22 | — | — |

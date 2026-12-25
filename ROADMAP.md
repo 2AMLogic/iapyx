@@ -56,7 +56,8 @@ Not done:
 - No kernel: no intermediate representation, event queue, execution engine,
   system tasks or trace output. The annotation and compilation stages are
   *planned* in [`docs/architecture.md`](docs/architecture.md).
-- No VPI layer, no SDF reader, no batched runner, no iapyx performance number.
+- No VPI layer, no SDF annotation (`iapyx::sdf` only reads the file), no
+  batched runner, no iapyx performance number.
 - `docs/status.md`, the pass-rate report every later change is to be measured
   by (#7, #29), is not on `main`.
 - No release: the crates carry the placeholder version `0.0.0`
@@ -97,8 +98,8 @@ In the README's order:
   bench unchanged, then every cocotb bench in the corpus, with the
   crossing-reduction mechanisms of [`docs/cocotb-fast.md`](docs/cocotb-fast.md)
   measured.
-- **Gate-level and SDF** (epic #25, phase 2): the SDF reader and annotated
-  simulation with timing checks.
+- **Gate-level and SDF** (epic #25, phase 2): annotated simulation with timing
+  checks, over the tables of the SDF reader.
 - **Batched regressions** (epic #25, phase 2): compile once, many stimuli per
   word, all cores, with results identical for any thread count and lane width.
 - **Published results for all three benchmarks**, each as a record under
