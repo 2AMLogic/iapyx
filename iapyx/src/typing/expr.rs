@@ -19,7 +19,7 @@ use crate::typing::evaluator::{
 };
 use crate::typing::literal;
 use crate::typing::methods::{
-    bare_pop_name, dotted_method_name, getc_index, string_byte, EnumMethod, Method,
+    bare_pop_name, dotted_method_name, getc_index, string_byte, EnumMethod, Method, MethodCall,
     GETC_INDEX_WIDTH,
 };
 use crate::typing::scope::{identifier_key, Binding, ConstantName};
@@ -555,6 +555,8 @@ impl Evaluator<'_> {
             Some(ExprKind::Concat(concat)) => self.concat(concat.syntax(), ctx, want),
             Some(ExprKind::Replication(replication)) => self.replication(&replication, ctx, want),
             Some(ExprKind::Call(call)) => self.call(&call, want),
+            Some(ExprKind::Member(member)) => self.member_of_value(&member, ctx, want),
+            Some(ExprKind::Select(select)) => self.select_of_value(&select, ctx, want),
             Some(ExprKind::Paren(paren)) => match paren.inner() {
                 Some(inner) => self.eval(&inner, ctx, want),
                 None => self.error(paren.syntax().text_range(), "the parentheses are empty"),
@@ -1048,7 +1050,14 @@ impl Evaluator<'_> {
         if !matches!(receiver.ty, DataType::Enum(_)) || receiver.is_type {
             return None;
         }
-        Some(self.method_call(receiver, Method::Enum(method), name, call, true, None))
+        Some(self.method_call(
+            receiver,
+            Method::Enum(method),
+            name,
+            call.map(MethodCall::from),
+            true,
+            None,
+        ))
     }
 
     /// The name a path starts with, read as a value on its own and without

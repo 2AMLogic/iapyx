@@ -20,7 +20,7 @@ use iapyx_syntax::{SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, EnumType, VectorType};
-use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
+use crate::typing::evaluator::{Context, Evaluated, Evaluator, SELF};
 use crate::typing::expr::{contains_call, value_selections, ReadPath};
 use crate::typing::scope::{identifier_key, Binding};
 use crate::typing::value::Value;
@@ -207,6 +207,32 @@ pub(crate) enum Method {
     String(StringMethod),
     Enum(EnumMethod),
     Array(ArrayMethod),
+}
+
+/// A method called with its argument list (IEEE 1800-2017 Annex A.8.2): of
+/// a method of what a path names, `s.len()`, or of a method called on the
+/// value of an expression, `f().len()` (Annex A.8.1).
+pub(crate) struct MethodCall<'a> {
+    /// The whole call, where a wrong count of arguments is reported.
+    pub(crate) node: &'a SyntaxNode,
+    /// The list of the arguments, `None` where the call writes none.
+    pub(crate) args: Option<ast::ArgList>,
+}
+
+impl<'a> From<&'a ast::Call> for MethodCall<'a> {
+    fn from(call: &'a ast::Call) -> Self {
+        Self {
+            node: call.syntax(),
+            args: call.args(),
+        }
+    }
+}
+
+impl MethodCall<'_> {
+    /// The arguments as written.
+    pub(crate) fn arguments(&self) -> Vec<ast::Arg> {
+        self.args.iter().flat_map(|args| args.args()).collect()
+    }
 }
 
 /// A formal argument of a method.
@@ -547,15 +573,16 @@ impl Evaluator<'_> {
         mut receiver: Evaluated,
         method: Method,
         name: &SyntaxNode,
-        call: Option<&ast::Call>,
+        call: Option<MethodCall<'_>>,
         want: bool,
         receiver_path: Option<&ReadPath<'_>>,
     ) -> Evaluated {
         let ty = method.result_type(&receiver.ty);
         // The `with` clause is the syntax of an array method call (IEEE
         // 1800-2017 Annex A.8.2, §7.12); no method read here takes one.
-        if let Some(clause) =
-            call.and_then(|call| call.syntax().child_node(SyntaxKind::WITH_CLAUSE))
+        if let Some(clause) = call
+            .as_ref()
+            .and_then(|call| call.node.child_node(SyntaxKind::WITH_CLAUSE))
         {
             return self.error(
                 clause.text_range(),
@@ -590,7 +617,7 @@ impl Evaluator<'_> {
         // without reading the actual value: the frame resolves the writable
         // selection once and uses it both to read and to write the key.
         if let Some(iterating) = method.array_iterates() {
-            let Some(call) = call else {
+            let Some(call) = call.as_ref() else {
                 return Self::poison();
             };
             if let Err(reported) = self.method_arguments(method, &receiver.ty, call, false) {
@@ -598,7 +625,7 @@ impl Evaluator<'_> {
             }
             return self.iterate_from_frame(iterating, call, name, &receiver, receiver_path, want);
         }
-        let values = match call {
+        let values = match call.as_ref() {
             Some(call) => match self.method_arguments(method, &receiver.ty, call, want) {
                 Ok(values) => values,
                 Err(reported) => return reported,
@@ -708,11 +735,11 @@ impl Evaluator<'_> {
         &mut self,
         method: Method,
         receiver: &DataType,
-        call: &ast::Call,
+        call: &MethodCall<'_>,
         want: bool,
     ) -> Result<Vec<Option<Value>>, Evaluated> {
         self.method_argument_count(method, receiver, call)?;
-        let args = Self::arguments(call);
+        let args = call.arguments();
         let formals = method.formals_of(receiver);
         let mut values = Vec::with_capacity(args.len());
         for (argument, &(formal, _)) in args.iter().zip(&formals) {
@@ -734,15 +761,18 @@ impl Evaluator<'_> {
         &mut self,
         method: Method,
         receiver: &DataType,
-        call: &ast::Call,
+        call: &MethodCall<'_>,
     ) -> Result<(), Evaluated> {
-        let node = call.syntax();
+        let node = call.node;
         let what = method.name();
-        let args = Self::arguments(call);
+        let args = call.arguments();
         let formals = method.formals_of(receiver);
         let required = formals.iter().filter(|(_, optional)| !optional).count();
         // The parser represents a final omitted argument by its comma alone.
-        let trailing = call.args().is_some_and(|list| list.has_trailing_comma());
+        let trailing = call
+            .args
+            .as_ref()
+            .is_some_and(|list| list.has_trailing_comma());
         let count = args.len() + usize::from(trailing);
         if !(required..=formals.len()).contains(&count) {
             let takes = match (required, formals.len()) {
@@ -777,7 +807,7 @@ impl Evaluator<'_> {
     fn iterate_from_frame(
         &mut self,
         method: ArrayMethod,
-        call: &ast::Call,
+        call: &MethodCall<'_>,
         name: &SyntaxNode,
         receiver: &Evaluated,
         receiver_path: Option<&ReadPath<'_>>,
@@ -821,9 +851,9 @@ impl Evaluator<'_> {
     pub(super) fn iterator_target(
         &mut self,
         method: ArrayMethod,
-        call: &ast::Call,
+        call: &MethodCall<'_>,
     ) -> Result<ast::PathExpr, ()> {
-        let Some(argument) = Self::arguments(call).into_iter().next() else {
+        let Some(argument) = call.arguments().into_iter().next() else {
             return Err(());
         };
         let Some(expression) = argument.expr() else {
@@ -1399,7 +1429,7 @@ impl Evaluator<'_> {
                 receiver,
                 found,
                 &method,
-                Some(call),
+                Some(MethodCall::from(call)),
                 want,
                 receiver_path
                     .as_ref()
@@ -1447,6 +1477,116 @@ impl Evaluator<'_> {
     ) -> Option<Evaluated> {
         bare_write_name(path)?;
         self.pop_from_frame(path, None, want)
+    }
+
+    /// A member, a method call or a select of the value of an expression
+    /// (IEEE 1800-2017 Annex A.8.1; §6.24 for a cast): written after a
+    /// call, a cast, a parenthesized expression, a member or a select of
+    /// one of those, whose value is read first, on its own. With an
+    /// argument list, the method is called on the value as it is on what a
+    /// path names; without one, a name after a string, an enum value or an
+    /// array is a method written without its parentheses, and after a
+    /// struct a member (§6.7). The value is what no variable holds: a
+    /// method that writes the array it is called on is not read here.
+    pub(super) fn member_of_value(
+        &mut self,
+        member: &ast::MemberExpr,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let node = member.syntax();
+        let Some(receiver) = member.receiver() else {
+            return self.error(node.text_range(), "the member is written after no value");
+        };
+        let Some(name) = node.child_node(SyntaxKind::PATH_NAME) else {
+            return self.error(node.text_range(), "the member names nothing");
+        };
+        let receiver = self.value_of_expr(receiver, SELF, want);
+        if receiver.ty == DataType::Error {
+            return Self::poison();
+        }
+        let Some(args) = member.args() else {
+            let selected = self.select(&receiver.ty, receiver.value, &name, want);
+            return self.leaf(selected.ty, selected.value, ctx);
+        };
+        let text = identifier_key(name.first_token_text().unwrap_or_default());
+        let Some(found) = method_of(&receiver.ty, text) else {
+            return match deferred_array_method(&receiver.ty, text) {
+                Some(construct) => self.unsupported(name.text_range(), construct),
+                None => self.error(name.text_range(), no_such_method(text, &receiver.ty, true)),
+            };
+        };
+        // A method that writes the array it is called on, a pop included,
+        // writes no value a variable holds (`array_write`, `pop_operand`
+        // in `const_fn.rs`).
+        if found.array_write().is_some() {
+            return self.unsupported(
+                name.text_range(),
+                format!(
+                    "the `{text}` method of {}, which writes it, called on the value of an \
+                     expression",
+                    array_receiver(&receiver.ty)
+                ),
+            );
+        }
+        // A method that writes its string gives no value where one is read,
+        // as on what a path names (`method_call`).
+        if found.writes().is_some() && !want {
+            return self.unsupported(
+                name.text_range(),
+                format!(
+                    "the `{text}` method of a string, which writes it, called on the value of \
+                     an expression"
+                ),
+            );
+        }
+        self.method_call(
+            receiver,
+            found,
+            &name,
+            Some(MethodCall {
+                node,
+                args: Some(args),
+            }),
+            want,
+            None,
+        )
+    }
+
+    /// A select of the value of an expression (IEEE 1800-2017 Annex A.8.1;
+    /// §11.5.1, §7.4.6, §6.16, §7.6): `[ ... ]` written after a call, a
+    /// cast, a parenthesized expression, a member or a select of one of
+    /// those, whose value is read first, on its own.
+    pub(super) fn select_of_value(
+        &mut self,
+        select: &ast::SelectExpr,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let node = select.syntax();
+        let Some(receiver) = select.receiver() else {
+            return self.error(node.text_range(), "the select is written after no value");
+        };
+        let Some(selector) = select.select() else {
+            return self.error(node.text_range(), "the select has no brackets");
+        };
+        let receiver = self.value_of_expr(receiver, SELF, want);
+        if receiver.ty == DataType::Error {
+            return Self::poison();
+        }
+        let selected = self.select(&receiver.ty, receiver.value, &selector, want);
+        self.leaf(selected.ty, selected.value, ctx)
+    }
+
+    /// The value of an expression written as the receiver of a member or of
+    /// a select, on its own: a string literal stands as it does as an
+    /// argument (Annex A.8.1).
+    fn value_of_expr(&mut self, expr: ast::Expr, ctx: Context, want: bool) -> Evaluated {
+        match expr {
+            ast::Expr::Node(kind) => self.eval(kind.syntax(), ctx, want),
+            ast::Expr::Str(token) => self.string_literal(&token, ctx),
+            ast::Expr::Token(token) => self.token(&token, ctx),
+        }
     }
 
     /// A method of a value of type `ty` named where a member would be,

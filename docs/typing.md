@@ -351,6 +351,23 @@ is typed with what its typing reports dropped, so a name the body reports is
 reported once, by the names. Verilator 5.054 refuses a miscounted call and
 a name that is no method in a branch that is not taken, and Icarus Verilog
 13.0 reads them.
+A method is called on the value of an expression too, as a `primary` ends
+in a member, a method call or a select after a call, a parenthesized
+expression or a cast (IEEE 1800-2017 Annex A.8.1; §6.24):
+`s.substr(0, 1).len()`, `(s).len()`, `e_t'(2).name()`, `ek(0).next()` for a
+function that gives an enum value, `(T).b[1]` for a struct constant and
+`s.substr(0, 1)[0]`. `Evaluator::member_of_value` and
+`Evaluator::select_of_value` read what stands before the `.` or the `[` on
+its own and call the method on the value as on what a path names, with the
+same arguments, types and errors. The value is what no variable holds: a
+method that writes the string or the array it is called on is not read on
+it, and gives no value where one is read. `check_expression_method`
+checks the name, a member of a struct and the count of the arguments of
+such a call in a statement that does not run as `check_method_arguments`
+does for a path. Verilator 5.054 reads the forms at run time and refuses a
+string cast, a literal, a concatenation and a system function call as the
+receiver, and a select after a parenthesized expression; Icarus Verilog
+13.0 parses none of them.
 A branch of a conditional that is not taken pops nothing. Under an
 ambiguous condition both arms are read, as the arms of a real or a string
 conditional are, and arms of an unpacked type give their common value when
@@ -619,8 +636,9 @@ left-hand side or a slice on which a writing method is called, a
 `foreach` over a dynamic array, a queue or an associative array in a
 dimension that follows an empty loop variable,
 a `case ... matches` statement in a constant function, a statement of a
-constant function that is a cast to `void` of anything but a call or a call
-of a system function, classes, interfaces, tagged unions, randomize, and
+constant function that is a cast to `void` of anything but a call, a member
+or a method of the value of an expression, or a call of a system function,
+a function whose return type is a string, a struct or an array, classes, interfaces, tagged unions, randomize, and
 any name or type in another scope.
 
 ## Tests
