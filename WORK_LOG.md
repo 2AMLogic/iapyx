@@ -12,6 +12,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #1124**: Format $display-family text from four-state values
+- **PR #1123**: elab: hold the delay of an instance of a primitive
+- **PR #794**: feat(typing): read array-writing methods called without parentheses
+- **PR #796**: feat(names): require the methods of an implemented interface class
+- **Issue #1101** (closed): Format $display-family text from four-state values
+- **Issue #1118** (closed): A primitive instance with a delay written `#(5)` is refused as a parameter override
 - **PR #1121**: SDF reader: read NETDELAY and LABEL from the editions that define them
 - **PR #1120**: elab: read a parameter override once, so #( ) accepts what a localparam does
 - **Issue #1112** (closed): SDF reader: read NETDELAY and LABEL from the editions that define them
