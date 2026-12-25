@@ -245,33 +245,40 @@ the file still parses.
 - An instance of a user-defined primitive takes a drive strength and a
   `delay2` before its instances (A.5 `udp_instantiation`):
   `ud #1 u1 (o, x, y);`, `ud #1 u1 (o, x, y), u2 (o2, x, y);` and
-  `ud (strong0, strong1) #(1, 2) u1 (o, x, y);`. A `#( ... )` that is also
-  the text of a module's ordered parameter values, `#(1)` and `#(1, 2)`, is
-  read as those, a `PARAM_VALUE_ASSIGNMENT`, since the parser does not know
-  that the name is a primitive's; only a drive strength before it, which a
-  module instance cannot have, or a `min:typ:max` inside it makes it a
-  `DELAY`. The second is ambiguous in IEEE 1800, where an ordered parameter
-  value may be a `min:typ:max` (A.4.1.1 `ordered_parameter_assignment`, A.10
-  `param_expression`), so `sub #(1:2:3) u1 (a);` is also a module's override;
-  IEEE 1364-2005 has no such reading, since it gives the value an
-  `expression`. Both references refuse the override, and elaboration
-  refuses it on an instance of a module, an interface or a program, as it
-  refuses a drive strength there.
-  `Instantiation::drive_strength` and `Instantiation::delay` give them. The
-  references disagree with each other and with the grammar here, in both
-  languages: Icarus Verilog 13.0 reads `ud #1 (o, x, y);`, an instance
-  without a name, and refuses `ud #d u1 (o, x, y);`, a name as the delay,
-  and Verilator 5.054 reads the second and refuses the first. This parser
-  reads both, as the grammar does.
-  Both references refuse a drive strength and a `min:typ:max`,
-  `ud (strong0, strong1) u1 (o, x, y);` and `ud #(1:2:3) u1 (o, x, y);`,
-  which the grammar has and this parser reads, and both refuse a delay that
-  is an expression without parentheses, `ud #1 + 1 u1 (o, x, y);`, which
-  this parser reports as it does everywhere. The grammar of Verible at
-  `877f60da` reads a primitive's instance as any instantiation, without a
-  `delay2` ([`sources.md`](sources.md)). A `bind` instantiation takes
-  parameter values only (§23.11), so it reads neither a drive strength nor
-  a delay.
+  `ud (strong0, strong1) #(1, 2) u1 (o, x, y);`. A `#( ... )` that is
+  also the text of a module's ordered parameter values, `#(1)` and
+  `#(1, 2)`, is read as those, a `PARAM_VALUE_ASSIGNMENT`, since the
+  parser does not know that the name is a primitive's; only a drive
+  strength before it, which a module instance cannot have, or a
+  `min:typ:max` inside it makes it a `DELAY`. Elaboration reads both as
+  the delay of a primitive's instance and holds it on the instance,
+  `design::Instance::delay`: one value, or the rise and fall values.
+  There it refuses three values, a named entry, `#(.a(1))`, which Icarus
+  Verilog 13.0 reads and Verilator 5.054 refuses, and a data type,
+  `#(int)`, which Verilator reads and Icarus Verilog refuses: `delay2`
+  derives neither. The second is ambiguous in IEEE 1800, where an
+  ordered parameter value may be a `min:typ:max` (A.4.1.1
+  `ordered_parameter_assignment`, A.10 `param_expression`), so
+  `sub #(1:2:3) u1 (a);` is also a module's override; IEEE 1364-2005 has
+  no such reading, since it gives the value an `expression`. Both
+  references refuse the override, and elaboration refuses it on an
+  instance of a module, an interface or a program, as it refuses a drive
+  strength there. `Instantiation::drive_strength` and
+  `Instantiation::delay` give them. The references disagree with each
+  other and with the grammar here, in both languages: Icarus Verilog
+  13.0 reads `ud #1 (o, x, y);`, an instance without a name, and refuses
+  `ud #d u1 (o, x, y);`, a name as the delay, and Verilator 5.054 reads
+  the second and refuses the first. This parser reads both, as the
+  grammar does. Both references refuse a drive strength and a
+  `min:typ:max`, `ud (strong0, strong1) u1 (o, x, y);` and
+  `ud #(1:2:3) u1 (o, x, y);`, which the grammar has and this parser
+  reads, and both refuse a delay that is an expression without
+  parentheses, `ud #1 + 1 u1 (o, x, y);`, which this parser reports as
+  it does everywhere. The grammar of Verible at `877f60da` reads a
+  primitive's instance as any instantiation, without a `delay2`
+  ([`sources.md`](sources.md)). A `bind` instantiation takes parameter
+  values only (§23.11), so it reads neither a drive strength nor a
+  delay.
   A `udp_instance` takes an `output_terminal` and at least one
   `input_terminal` (A.5.4), so an instance under a drive strength with
   fewer than two terminals, `p (strong0, strong1) u1 (o);`, is reported

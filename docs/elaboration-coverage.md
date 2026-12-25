@@ -1163,6 +1163,7 @@ table, under a heading that names the row: `What is not elaborated` and
 **What is not elaborated**
 
 - A user-defined primitive (IEEE 1364-2005 clause 8; IEEE 1800 clause 29) is held by the design, `Udp`, where its body was reported as not elaborated yet: the name of its output, which is the first port, whether that output is declared `reg`, which makes a sequential primitive, the names of its inputs in order, the first value its `initial` statement gives the output, and the rows of its table, each with a symbol per input, the current state of a sequential row and what the row gives the output, a level or `-` for no change. `Design::udps` lists the primitives, `Design::udp` gives the one a definition declares and `Design::udp_text` writes it back. An instance of one connects its terminals by position, with its delay and its drive strength, or by the primitive's own port names, `.o(o)` and `.o`, which the grammar of `udp_instance` does not write and both pinned references read.
+- The delay of an instance, its `delay2` (IEEE 1800 A.2.2.3, A.5.4), is held on the instance, `design::Instance::delay`, resolved in the instantiating scope, and is no parameter override, whether the parser read it as a delay or, `#(5)` and `#(3, 4)`, as the values of a parameter value assignment. It is one value, or the rise and fall values; `#()` gives none. Three values or more, a named entry, a data type and a second `#` are errors with the code `udp`, reported once for the statement. Where the references disagree on a form, five files named `1118-*` under `docs/elaboration-coverage/disagreements/` record it.
 - Both headers are read: `output [reg] name` and `input name` in the list of the header, and a list of port names followed by `output [reg] name ;`, `input name {, name} ;` and `reg name ;`, in any order.
 - The rules of the clause are errors with the code `udp`, where they stand, and a primitive a rule leaves without a known output or input is held by none; another is held with the rows that could be read. A rule is not a gap: the design stays complete and is not run for the errors.
   - A primitive has an output and at least one input: an empty list of ports, which Verilator 5.054 reads, and an output alone.
@@ -1186,6 +1187,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::the_rules_of_a_user_defined_primitive_are_errors_with_the_code_udp`
 - `tests/elaboration.rs::udp_array_terminals_are_reported_and_left_unbound`
 - `tests/elaboration.rs::a_named_connection_of_a_primitive_binds_by_port_name`
+- `tests/elaboration.rs::an_instance_of_a_primitive_holds_its_delay`
+- `tests/elaboration.rs::what_is_no_delay_of_an_instance_of_a_primitive_is_refused_once`
+- `tests/elaboration_differential/a_delay_of_an_instance_of_a_primitive.rs::a_delay_of_an_instance_of_a_primitive_is_read_as_recorded`
 - `tests/elaboration_differential/user_defined_primitives.rs::user_defined_primitives_are_read_as_both_references_read_them`
 - `tests/elaboration_differential/user_defined_primitives.rs::user_defined_primitives_run_as_the_references_run_them`
 

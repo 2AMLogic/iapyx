@@ -2218,7 +2218,14 @@ impl Builder {
         if definition.is_some() && !takes_delay {
             self.refuse_primitive_parts(file, inst, &target);
         }
-        let overrides = self.parse_overrides(scope, &inst.param_values(takes_delay));
+        // What a primitive writes in `#( ... )` is its delay, which the
+        // lowering reads.
+        let values = if takes_delay {
+            Vec::new()
+        } else {
+            inst.param_values(takes_delay)
+        };
+        let overrides = self.parse_overrides(scope, &values);
         let target = Target {
             definition,
             name: target,

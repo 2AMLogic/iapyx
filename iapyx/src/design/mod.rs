@@ -414,6 +414,11 @@ pub struct Instance {
     /// it declares one.
     pub default_clocking: Option<ClockingId>,
     pub connections: Vec<Connection>,
+    /// The delay of an instance of a user-defined primitive: one value, or
+    /// the rise and fall values in the order written (IEEE 1800-2017 A.5.4
+    /// `delay2`). `None` without one, and for every other instance; the
+    /// delay of a gate is on its process ([`ProcessKind::Gate`]).
+    pub delay: Option<Delay>,
     pub time_scale: Option<TimeScale>,
     pub loc: Loc,
 }

@@ -46407,3 +46407,104 @@ fn an_override_a_defparam_displaces_is_still_read() {
         assert_eq!(report("  defparam u.W = 3;\n"), alone, "`{expression}`");
     }
 }
+
+/// The name of each instance of the primitive `ud` and the values of its
+/// delay, in the order of the names.
+fn primitive_delays(found: &Elaborated) -> Vec<(String, Vec<String>)> {
+    let design = &found.design;
+    let value = |&id: &ExprId| match &expr(found, id).kind {
+        ExprKind::MinTypMax { min, typ, max } => [min, typ, max]
+            .map(|&corner| design.expr_text(corner))
+            .join(":"),
+        _ => design.expr_text(id),
+    };
+    let mut delays: Vec<(String, Vec<String>)> = design
+        .instances()
+        .iter()
+        .filter(|instance| design.def(instance.def).name == "ud")
+        .map(|instance| {
+            let delay = instance.delay.iter();
+            let values = delay.flat_map(|delay| delay.values.iter()).map(value);
+            (instance.name.clone(), values.collect())
+        })
+        .collect();
+    delays.sort();
+    delays
+}
+
+const PRIMITIVE_UD: &str =
+    "primitive ud (o, i);\n  output o;\n  input i;\n  table 0 : 1; 1 : 0; endtable\nendprimitive\n";
+
+/// A delay of an instance of a primitive, `delay2` (IEEE 1800-2017 A.5.4),
+/// is held on the instance, whichever node the parser gave it (#1118).
+#[test]
+fn an_instance_of_a_primitive_holds_its_delay() {
+    let source = format!(
+        "{PRIMITIVE_UD}module top;\n  parameter d = 2;\n  wire a, b;\n  \
+         ud #(5) u01 (a, b);\n  ud #(3, 4) u02 (a, b), u03 (a, b);\n  ud #1 u04 (a, b);\n  \
+         ud #(1:2:3) u05 (a, b);\n  ud #(1:2:3, 4) u06 (a, b);\n  ud u07 (a, b);\n  \
+         ud #() u08 (a, b);\n  ud #(d) u09 (a, b);\n  ud #(d+1, d) u10 (a, b);\n  \
+         ud #d u11 (a, b);\n  ud #(7) (a, b);\n  \
+         if (1) begin : g\n    ud #(d, 6) u12 (a, b);\n  end\nendmodule\n"
+    );
+    let expected: &[(&str, &[&str])] = &[
+        ("", &["7"]),
+        ("u01", &["5"]),
+        ("u02", &["3", "4"]),
+        ("u03", &["3", "4"]),
+        ("u04", &["1"]),
+        ("u05", &["1:2:3"]),
+        ("u06", &["1:2:3", "4"]),
+        ("u07", &[]),
+        ("u08", &[]),
+        ("u09", &["d"]),
+        ("u10", &["d + 1", "d"]),
+        ("u11", &["d"]),
+        ("u12", &["d", "6"]),
+    ];
+    let expected: Vec<(String, Vec<String>)> = expected
+        .iter()
+        .map(|(name, values)| {
+            let values = values.iter().map(|&value| value.to_owned()).collect();
+            ((*name).to_owned(), values)
+        })
+        .collect();
+    for found in [plain(&source), systemverilog(&source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        assert_eq!(primitive_delays(&found), expected);
+    }
+}
+
+/// What is no `delay2` is refused as a delay and not as a parameter, once a
+/// statement, and an undeclared name in a delay is reported once.
+#[test]
+fn what_is_no_delay_of_an_instance_of_a_primitive_is_refused_once() {
+    const COUNT: &str = "an instance of a primitive takes at most two delays, rise and fall, \
+                         and has 3";
+    const NAMED: &str = "a delay of a primitive instance is written by position, not by name";
+    const UNDECLARED: &str = "nothing declares `nosuch`";
+    for (instances, message) in [
+        ("ud #nosuch u1 (a, b), u2 (a, b);", UNDECLARED),
+        ("ud #(nosuch) u1 (a, b), u2 (a, b);", UNDECLARED),
+        ("ud #(1, 2, 3) u1 (a, b), u2 (a, b);", COUNT),
+        ("ud (strong0, strong1) #(1, 2, 3) u1 (a, b);", COUNT),
+        ("ud #(.a(1)) u1 (a, b), u2 (a, b);", NAMED),
+        ("ud #(.a()) u1 (a, b);", NAMED),
+        (
+            "ud #(int) u1 (a, b), u2 (a, b);",
+            "a data type is no delay of a primitive instance",
+        ),
+        (
+            "ud #1 #(2) u1 (a, b), u2 (a, b);",
+            "an instance of a primitive takes one delay",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "{PRIMITIVE_UD}module top;\n  wire a, b;\n  {instances}\nendmodule\n"
+        ));
+        let errors = errors_of(&found);
+        assert_eq!(errors.len(), 1, "{instances}: {}", found.render());
+        assert!(errors[0].ends_with(message), "{instances}: {errors:?}");
+    }
+}
