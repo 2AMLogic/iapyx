@@ -250,7 +250,12 @@ the file still parses.
   read as those, a `PARAM_VALUE_ASSIGNMENT`, since the parser does not know
   that the name is a primitive's; only a drive strength before it, which a
   module instance cannot have, or a `min:typ:max` inside it makes it a
-  `DELAY`. The second is ambiguous in IEEE 1800, where an ordered parameter
+  `DELAY`. Elaboration reads both as the delay of a primitive's instance
+  and holds it on the instance, `design::Instance::delay`: one value, or
+  the rise and fall values. There it refuses three values, a named entry,
+  `#(.a(1))`, which Icarus Verilog 13.0 reads and Verilator 5.054 refuses,
+  and a data type, `#(int)`, which Verilator reads and Icarus Verilog
+  refuses: `delay2` derives neither. The second is ambiguous in IEEE 1800, where an ordered parameter
   value may be a `min:typ:max` (A.4.1.1 `ordered_parameter_assignment`, A.10
   `param_expression`), so `sub #(1:2:3) u1 (a);` is also a module's override;
   IEEE 1364-2005 has no such reading, since it gives the value an

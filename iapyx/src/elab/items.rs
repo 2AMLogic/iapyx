@@ -11,8 +11,8 @@ use super::array::{self, whole};
 use super::{Ctx, DefId, Elaborator, PortExpression};
 use crate::connections::{match_connections, Matched, Reached, Refusal};
 use crate::design::{
-    Assign, Charge, Code, Connection, Construct, DefKind, Diagnostic, Direction, Drive, Expr,
-    ExprId, ExprKind, GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Port, Process,
+    Assign, Charge, Code, Connection, Construct, DefKind, Delay, Diagnostic, Direction, Drive,
+    Expr, ExprId, ExprKind, GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Port, Process,
     ProcessKind, Section, Select, StmtId, Strength, VectorKind,
 };
 use crate::typing::scope::identifier_key;
@@ -220,13 +220,14 @@ impl Elaborator<'_> {
         ctx: Ctx,
         def: DefId,
         node: &SyntaxNode,
+        instantiation: &ast::Instantiation,
         array_actual: bool,
-    ) -> Vec<Connection> {
+    ) -> (Vec<Connection>, Option<Delay>) {
         let instance = ast::Instance::from_syntax(node.clone());
         // The instance of a primitive takes a delay where the others take
         // their parameter values.
         let takes_delay = self.design().def(def).kind == DefKind::Udp;
-        if takes_delay {
+        let connections = if takes_delay {
             let array_with_actuals = instance.array().filter(|_| {
                 instance
                     .connections()
@@ -244,7 +245,78 @@ impl Elaborator<'_> {
             }
         } else {
             self.connections(ctx.connection(array_actual), &instance, def)
+        };
+        let delay = takes_delay
+            .then(|| self.primitive_delay(ctx, instantiation))
+            .flatten();
+        (connections, delay)
+    }
+
+    /// The delay of an instance of a user-defined primitive (IEEE 1800-2017
+    /// A.5.4 `udp_instantiation`, `delay2`), lowered in the instantiating
+    /// scope. The parser does not know that the name is a primitive's: it
+    /// reads `#1`, `#(1:2:3)` and what follows a drive strength as a delay,
+    /// and `#(5)` and `#(3, 4)` as a parameter value assignment.
+    fn primitive_delay(&mut self, ctx: Ctx, inst: &ast::Instantiation) -> Option<Delay> {
+        let delay = inst.syntax().child_node(DELAY);
+        let params = inst.params();
+        if let (Some(_), Some(second)) = (&delay, &params) {
+            self.error(
+                Code::Udp,
+                self.loc(second),
+                "an instance of a primitive takes one delay".to_owned(),
+            );
+            return None;
         }
+        let (node, values): (SyntaxNode, Vec<SyntaxNode>) = match (delay, params) {
+            (Some(delay), _) => {
+                let values = ast::exprs(&delay).collect();
+                (delay, values)
+            }
+            (None, Some(params)) => {
+                let entries: Vec<SyntaxNode> = params
+                    .child_node(PARAM_VALUE_LIST)
+                    .map_or_else(Vec::new, |list| list.child_nodes(PARAM_VALUE).collect());
+                let mut values = Vec::new();
+                for entry in entries {
+                    let named = entry.first_token().is_some_and(|token| token.kind() == DOT);
+                    let problem = if named {
+                        "a delay of a primitive instance is written by position, not by name"
+                    } else if entry.child_node(DATA_TYPE).is_some() {
+                        "a data type is no delay of a primitive instance"
+                    } else {
+                        values.extend(ast::exprs(&entry).next());
+                        continue;
+                    };
+                    self.error(Code::Udp, self.loc(&entry), problem.to_owned());
+                    return None;
+                }
+                (params, values)
+            }
+            (None, None) => return None,
+        };
+        if values.len() > 2 {
+            self.error(
+                Code::Udp,
+                self.loc(&node),
+                format!(
+                    "an instance of a primitive takes at most two delays, rise and fall, \
+                     and has {}",
+                    values.len()
+                ),
+            );
+            return None;
+        }
+        if values.is_empty() {
+            return None;
+        }
+        let values: Vec<ExprId> = values
+            .iter()
+            .map(|value| self.lower_expr(ctx, value))
+            .collect();
+        Some(Delay {
+            values: values.into_boxed_slice(),
+        })
     }
 
     /// A bare name in a connection can declare an implicit net. Literal
@@ -764,6 +836,7 @@ impl Elaborator<'_> {
             clocking_blocks: Vec::new(),
             default_clocking: None,
             connections: terminals,
+            delay: None,
             time_scale: None,
             loc,
         });
