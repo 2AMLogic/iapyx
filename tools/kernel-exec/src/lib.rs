@@ -193,8 +193,18 @@ pub fn spread(bit: u64) -> u64 {
     0u64.wrapping_sub(bit & 1)
 }
 
+/// The most clocked processes [`design`] can generate. The design has one
+/// clock, one variable per clocked process and one per combinational process
+/// (a quarter as many), and [`Var`] holds a 16-bit index.
+pub const MAX_DESIGN_PROCESSES: usize = 52_428;
+
 pub fn design(processes: usize, width: usize, seed: u64) -> Design {
     assert!(processes >= 4 && processes.is_multiple_of(4));
+    assert!(
+        processes <= MAX_DESIGN_PROCESSES,
+        "{processes} clocked processes need variable indices beyond u16; \
+         the limit is {MAX_DESIGN_PROCESSES}"
+    );
     assert!((1..=64).contains(&width));
     let comb = processes / 4;
     let nvars = 1 + processes + comb;
@@ -589,6 +599,7 @@ impl Engine {
         let n = design.processes.len();
         let mut fanout = vec![Vec::new(); design.nvars];
         let mut outs = Vec::with_capacity(n);
+        let mut updates = 0;
         for (p, proc) in design.processes.iter().enumerate() {
             for v in &proc.sens {
                 fanout[v.0 as usize].push(p as u32);
@@ -599,6 +610,7 @@ impl Engine {
                     o.push(var);
                 }
             }
+            updates += o.len();
             let buf = vec![0; o.len() * 2 * nwords];
             outs.push((o, buf));
         }
@@ -614,8 +626,10 @@ impl Engine {
             fanout,
             active: Vec::with_capacity(n),
             queued: vec![0; n],
-            nba_vars: Vec::new(),
-            nba_vals: Vec::new(),
+            // A round evaluates each process at most once, so these never
+            // grow past one entry per declared output.
+            nba_vars: Vec::with_capacity(updates),
+            nba_vals: Vec::with_capacity(updates * 2 * nwords),
             evaluations: 0,
             rounds: 0,
             slot_rounds: 0,
@@ -737,8 +751,10 @@ impl Engine {
             self.rounds += 1;
             self.slot_rounds += 1;
             assert!(self.slot_rounds < self.slot_round_limit, "zero-delay loop");
-            let vars = std::mem::take(&mut self.nba_vars);
-            let vals = std::mem::take(&mut self.nba_vals);
+            // Borrowed out of `self` for the apply loop and put back below,
+            // so that the buffers keep their storage.
+            let mut vars = std::mem::take(&mut self.nba_vars);
+            let mut vals = std::mem::take(&mut self.nba_vals);
             let stride = 2 * self.nwords;
             for (k, &(var, lanes)) in vars.iter().enumerate() {
                 let new = &vals[k * stride..(k + 1) * stride];
@@ -769,6 +785,10 @@ impl Engine {
                     self.wake(var, changed_lanes);
                 }
             }
+            vars.clear();
+            vals.clear();
+            self.nba_vars = vars;
+            self.nba_vals = vals;
         }
     }
 }

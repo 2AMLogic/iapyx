@@ -40,7 +40,8 @@ has a pinned revision and locked reproduction commands. These commands
 measure the current corrected prototype, including full engine
 construction and initial-state ingestion in the build time.
 
-`--processes` is the number of clocked processes (a multiple of 4); the
+`--processes` is the number of clocked processes (a multiple of 4, at most
+52428, because variable indices are 16 bits wide); the
 design adds one combinational process per four. `--evals` is the target
 number of process evaluations per run. `--repeats` takes the median build
 time and the fastest run. At 64 lanes the C compiler dominates: each

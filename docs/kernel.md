@@ -328,6 +328,7 @@ to make every such policy expressible as data.
 | Active (§ 4.4.3) | Blocking assignments, continuous assignment and primitive evaluation, evaluation of non-blocking right-hand sides, `$display` | The run queue: a deque of process indices, pushed by fanout when a variable commits a change, deduplicated by a pending flag |
 | Inactive (§ 4.4.4) | `#0` and events scheduled for the current time with zero delay | A second deque, drained when the run queue is empty; anything it wakes goes back to the run queue |
 | Non-blocking update (§ 4.4.5) | The updates whose values were sampled in the active region | A bump-allocated list of `(variable, planes)` applied in queue order when active and inactive are both empty; each change wakes its fanout and re-enters the active region |
+| Post-NBA, a PLI region (§ 4.4.3.4) | `cbReadWriteSynch` callbacks, once the design updates have settled | A list of pending callbacks, delivered when the active, inactive and update queues are all empty (§3.6) |
 | Observed (§ 4.4.6) | Evaluation of concurrent assertions on the sampled values | The property evaluators run once per slot over the preponed samples; failures enqueue action blocks |
 | Reactive (§ 4.4.7) | Assertion action blocks, checkers, `clocking` outputs, testbench processes | A third deque with the same mechanics as the run queue; a reactive process that changes a design variable re-enters the active region |
 | Re-Inactive (§ 4.4.8), Re-NBA (§ 4.4.9) | `#0` and non-blocking updates from the reactive region | The same two structures, keyed by region |
@@ -414,6 +415,28 @@ queue is built in phase 2 of epic #17 (§8, question 4).
 The reference simulators' same-time ordering is the scheduling
 specification (#20), which this note defers to.
 
+### 3.6 Where the read-write callback runs
+
+The standard places `cbReadWriteSynch` in the Pre-NBA or the Post-NBA
+region (IEEE 1800-2017 § 4.10, Table 4-1). iapyx uses Post-NBA, so that
+the callback reads the results of the slot's non-blocking updates, as
+Icarus Verilog 13.0 does for a callback registered before `q <= 1` is
+scheduled: it reads 1. It is not ordinary active work, which would run
+before the update region and read the old value.
+
+1. Run the active, inactive and non-blocking update queues until all
+   three are empty.
+2. Deliver the `cbReadWriteSynch` callbacks pending at that moment.
+3. If a callback wrote a value or scheduled an event in the current slot,
+   go back to step 1. A callback registered during step 2 is delivered
+   after that next settling, not in the same delivery.
+4. Otherwise continue to the observed and reactive regions, and last to
+   the postponed region, where `$strobe` and `cbReadOnlySynch` read the
+   final values and nothing may write.
+
+A design event from the reactive region restarts the loop at step 1, so a
+callback still pending then is delivered after that settling.
+
 ## 4. The intermediate representation
 
 The front end elaborates source into an **instance graph**: scopes
@@ -477,15 +500,24 @@ vector width in words. The tag is what the JIT specialises on.
 - Generate loops are unrolled at elaboration; the instance graph has no
   loops left.
 - Constants are folded at lowering; a constant `Load` disappears.
-- Combinational processes whose outputs are delivered as active-region
-  update events (continuous assignments, primitives) or in the update
-  region (`always_comb` with non-blocking assignments) are **levelized**: the kernel evaluates them
-  in an order that follows the data flow, so a change propagates through
-  a chain in one pass of the run queue instead of one delta cycle per
-  link. The standard allows any active-region order (§ 4.4.3). Processes
-  with blocking assignments to shared variables are not reordered: the
-  active-region order is observable through them, so they keep the order
-  the scheduling specification (#20) prescribes.
+- Continuous assignments and primitives, whose outputs are delivered as
+  active-region update events, are **levelized**: among those already
+  ready, the kernel evaluates them in data-flow order, which the standard
+  allows for active events (§ 4.4.3). Levelizing only orders the run
+  queue. It merges no update events: every change of an intermediate
+  signal still commits and wakes its observers. It also never moves work
+  across a region boundary. What a woken observer reads further down the
+  chain depends on the active-region order, where the references differ
+  (`docs/specs/scheduling.md`, S19 and S20).
+- A process that delivers by non-blocking assignment is **not**
+  levelized, `always_comb` included, because each link is a separate
+  update round that the design can observe. With `always_comb b <= a;`,
+  `always_comb c <= b;` and `a` rising from a settled 0, an `@(b)` observer
+  that then waits `#0` reads `b=1 c=0`, and `$strobe` reads `b=1 c=1` (observed on
+  Icarus Verilog 13.0). Processes with blocking assignments to shared
+  variables are not reordered either: the active-region order is
+  observable through them, so they keep the order the scheduling
+  specification (#20) prescribes.
 
 ## 5. Execution strategy
 
@@ -504,7 +536,9 @@ defined individually in §5.3.
   three state variables and computing a 32-bit next value through 12 IR
   instructions (3 loads, 1 constant, and, xor, not, or, add, compare,
   4-state mux, 1 non-blocking store), plus `P/4` combinational processes
-  of 10 instructions sensitive to the clocked processes' outputs. Every
+  of 10 instructions sensitive to the clocked processes' outputs.
+  Variable indices are 16 bits wide, so the generator refuses `P` above
+  52 428. Every
   clock, the scheduler toggles the clock and runs the active and
   non-blocking regions until quiescent. The prototype commits every
   process's output through the non-blocking update region, including the
@@ -515,8 +549,9 @@ defined individually in §5.3.
   lane (a 32-bit vector is one word per plane) and 64 lanes (the vector
   is 32 words per plane, one bit of each of 64 stimuli per word).
 - **Back ends.** (a) *Interpreter*: register-based bytecode, operands
-  pre-resolved to register indices, a jump-table dispatch, no allocation
-  during execution. (b) *JIT*: each process becomes one function through
+  pre-resolved to register indices, a jump-table dispatch, and no
+  allocation during `Engine::run`, in the interpreter or the scheduler (a
+  test counts allocator calls). (b) *JIT*: each process becomes one function through
   Cranelift 0.138.1 (`opt_level = speed`), planes as `i64` values. (c)
   *AOT*: each process becomes one C function, compiled by the system C
   compiler at `-O2` into a shared object that is loaded with `dlopen`.
@@ -546,7 +581,7 @@ defined individually in §5.3.
 | Toolchain | rustc 1.100.0, Cranelift 0.138.1 (from the historical lockfile), gcc 13.3.0 (`cc -O2`), Ubuntu 24.04, Linux 7.0.0 |
 | Repetitions | one run per cell; differences under about 10 % are within noise |
 | Revision | [`6f3eb97a7306dc4d79bf9ada5b2e80b672b8f4d4`](https://github.com/2AMLogic/iapyx/commit/6f3eb97a7306dc4d79bf9ada5b2e80b672b8f4d4), including its `Cargo.lock` and the original `prototypes/kernel-exec` path |
-| Prototype | Historical measurements before the operator, masked-commit, padding and native displacement corrections in #47. Their effects on timing have yet to be measured. |
+| Prototype | Historical measurements before the operator, masked-commit, padding and native displacement corrections in #47. Their effects on timing have yet to be measured. The measured scheduler also allocated its update buffers anew in each update round. |
 | Date | 2026-12-15 |
 
 To reproduce the historical table, use the measured revision in a
@@ -717,8 +752,8 @@ first two and defers the third.
 
 The foreign-language side (VPI for cocotb, #21) calls into the kernel
 from one thread; callbacks are marshalled onto that thread at the region
-boundaries the standard assigns to them (`cbReadWriteSynch` in the active
-region, `cbReadOnlySynch` in the postponed region). The kernel never
+boundaries the standard assigns to them (`cbReadWriteSynch` after the
+design updates settle, §3.6; `cbReadOnlySynch` in the postponed region). The kernel never
 calls out from a compilation thread.
 
 ## 7. Batching and the value layout

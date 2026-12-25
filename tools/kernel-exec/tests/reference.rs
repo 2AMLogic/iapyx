@@ -673,3 +673,24 @@ fn model_vector_condition_cases() {
         assert_eq!(regs[3], vec![expected, model::ZERO]);
     }
 }
+
+#[test]
+fn design_fills_the_variable_index_space_at_its_limit() {
+    let p = kernel_exec_proto::MAX_DESIGN_PROCESSES;
+    let design = kernel_exec_proto::design(p, 1, 42);
+    design.validate().unwrap();
+    let mut written = std::collections::HashSet::new();
+    for process in &design.processes {
+        for var in &process.outs {
+            assert_ne!(var.0, 0, "a process writes the clock");
+            assert!(written.insert(var.0), "variable {} written twice", var.0);
+        }
+    }
+    assert_eq!(written.len(), design.nvars - 1);
+}
+
+#[test]
+#[should_panic(expected = "beyond u16")]
+fn design_refuses_the_first_unsupported_size() {
+    kernel_exec_proto::design(kernel_exec_proto::MAX_DESIGN_PROCESSES + 4, 1, 42);
+}
