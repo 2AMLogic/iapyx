@@ -14,7 +14,11 @@
 //!
 //! The coverage of each SDF construct is in `docs/gate-level.md`, section
 //! "SDF reader coverage". The rules follow Open Verilog International,
-//! *Standard Delay Format Specification, Version 3.0*, May 1995.
+//! *Standard Delay Format Specification, Version 3.0*, May 1995. Two
+//! constructs that edition lacks are read too: `NETDELAY`, from OVI SDF
+//! version 2.1 (February 1994), and `LABEL`, from the unapproved IEEE P1497
+//! draft V0.10 (June 2000), which also has `NETDELAY`. Both are read whatever
+//! `SDFVERSION` says.
 
 mod read;
 mod write;
@@ -68,6 +72,9 @@ impl SdfFile {
             }
             for check in &mut cell.checks {
                 check.position = Position::default();
+            }
+            for label in &mut cell.labels {
+                label.position = Position::default();
             }
         }
     }
@@ -133,7 +140,8 @@ pub enum TimeUnit {
     Ps,
 }
 
-/// A `CELL` entry. `delays` and `checks` are in file order.
+/// A `CELL` entry. `delays`, `checks` and `labels` are each in file order;
+/// their positions order one against another.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cell {
     pub position: Position,
@@ -141,6 +149,19 @@ pub struct Cell {
     pub instance: Instance,
     pub delays: Vec<DelayEntry>,
     pub checks: Vec<TimingCheck>,
+    pub labels: Vec<Label>,
+}
+
+/// One definition of a `LABEL` section: a value for a named variable of the
+/// timing model, such as a specparam.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Label {
+    pub position: Position,
+    pub mode: DelayMode,
+    /// The name with the escape characters removed.
+    pub name: String,
+    /// One to twelve values, in [`Femtoseconds`].
+    pub values: Vec<DelayValue>,
 }
 
 /// The `INSTANCE` of a cell.
@@ -277,6 +298,12 @@ pub enum DelayDef {
     Interconnect {
         source: Path,
         load: Path,
+        values: Vec<DelayValue>,
+    },
+    /// The delay of every path over a net. `net` names the net or a port on
+    /// it; the file does not say which.
+    NetDelay {
+        net: Path,
         values: Vec<DelayValue>,
     },
     Device {

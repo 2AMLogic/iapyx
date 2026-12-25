@@ -14,6 +14,7 @@ const DEFINITIONS: &[&str] = &[
     "PORT",
     "INTERCONNECT",
     "DEVICE",
+    "NETDELAY",
 ];
 const CHECKS: &[&str] = &[
     "SETUP",
@@ -27,7 +28,14 @@ const CHECKS: &[&str] = &[
     "PERIOD",
     "NOCHANGE",
 ];
-const CELL_PARTS: &[&str] = &["CELLTYPE", "INSTANCE", "DELAY", "TIMINGCHECK", "TIMINGENV"];
+const CELL_PARTS: &[&str] = &[
+    "CELLTYPE",
+    "INSTANCE",
+    "DELAY",
+    "TIMINGCHECK",
+    "TIMINGENV",
+    "LABEL",
+];
 const HEADER: [&str; 11] = [
     "SDFVERSION",
     "DESIGN",
@@ -51,6 +59,9 @@ enum Level {
     Delay,
     Definitions,
     Checks,
+    /// The definitions of a `LABEL` list, which start with a name of the
+    /// file's choosing and not with a keyword.
+    Labels,
 }
 
 impl Level {
@@ -61,7 +72,7 @@ impl Level {
             Level::File => false,
             Level::Cell => cell,
             Level::Delay | Level::Checks => cell || part,
-            Level::Definitions => cell || part || SECTION_DELAY.contains(&keyword),
+            Level::Definitions | Level::Labels => cell || part || SECTION_DELAY.contains(&keyword),
         }
     }
 }
@@ -368,14 +379,17 @@ impl<'a> Reader<'a> {
                 }
             }
             let keyword = self.keyword_ahead();
-            if level.encloses(&keyword) {
+            // A label may be spelt like a keyword; its value tells them apart.
+            if level.encloses(&keyword) && !(level == Level::Labels && self.label_ahead()) {
                 let message = format!("missing `)` to close {what} opened at line {}", open.line);
                 self.report(self.last.position(), message);
                 return;
             }
             self.eat(b'(');
             self.space();
-            self.word();
+            if level != Level::Labels {
+                self.word();
+            }
             let failed = entry(self, &keyword, start.position());
             if let Err(error) = failed {
                 self.report(error.position, error.message);
@@ -383,7 +397,7 @@ impl<'a> Reader<'a> {
                     "COND" | "CONDELSE" => 1,
                     _ => 0,
                 };
-                let known = starts_entry(&keyword);
+                let known = level == Level::Labels || starts_entry(&keyword);
                 self.skip(start, inner, level, !known);
             }
         }
@@ -593,9 +607,43 @@ impl<'a> Reader<'a> {
         self.peek() == Some(b'(') && !starts_entry(&self.keyword_ahead())
     }
 
+    /// Whether a `(` that can only open a delay value comes next.
+    fn value_opens(&mut self) -> bool {
+        let (at, last, count) = (self.at, self.last, self.diagnostics.len());
+        self.space();
+        let opens = self.eat(b'(') && {
+            self.space();
+            matches!(
+                self.peek(),
+                Some(b'0'..=b'9' | b'+' | b'-' | b'.' | b':' | b'(' | b')')
+            )
+        };
+        (self.at, self.last) = (at, last);
+        self.diagnostics.truncate(count);
+        opens
+    }
+
+    /// Whether the `(` at the cursor opens a `LABEL` definition: a name and
+    /// then a value.
+    fn label_ahead(&mut self) -> bool {
+        let (at, last, count) = (self.at, self.last, self.diagnostics.len());
+        let label = self.eat(b'(') && {
+            self.space();
+            self.label_name().is_ok() && self.value_opens()
+        };
+        (self.at, self.last) = (at, last);
+        self.diagnostics.truncate(count);
+        label
+    }
+
     fn delay_values(&mut self) -> Parse<Vec<DelayValue>> {
+        self.values_while(|reader| reader.value_follows() && reader.keyword_ahead() != "RETAIN")
+    }
+
+    /// One to twelve delay values, as long as `more` says another comes.
+    fn values_while(&mut self, more: fn(&mut Self) -> bool) -> Parse<Vec<DelayValue>> {
         let mut values = Vec::new();
-        while self.value_follows() && self.keyword_ahead() != "RETAIN" {
+        while more(self) {
             if values.len() == 12 {
                 return self.error("more than twelve delay values");
             }
@@ -607,13 +655,24 @@ impl<'a> Reader<'a> {
         Ok(values)
     }
 
-    /// One identifier: a run of word characters and escaped characters with
-    /// an optional bit specification.
-    fn segment(&mut self) -> Parse<Segment> {
+    /// The name of a `LABEL` definition: one identifier, without a divider or
+    /// a bit specification. IEEE P1497 §3.2.5 lets `$` stand unescaped.
+    fn label_name(&mut self) -> Parse<String> {
+        let name = self.identifier(|byte| is_word(byte) || byte == b'$')?;
+        self.last = self.at;
+        match self.peek() {
+            None | Some(b' ' | b'\t' | b'\r' | b'\n' | 0x0C | b'(' | b')') => Ok(name),
+            Some(b'/') if matches!(self.peek_at(1), Some(b'/' | b'*')) => Ok(name),
+            _ => self.error("character in a label name must be escaped with `\\`"),
+        }
+    }
+
+    /// A run of `plain` and escaped characters, with the escapes removed.
+    fn identifier(&mut self, plain: fn(u8) -> bool) -> Parse<String> {
         let mut name = String::new();
         loop {
             match self.peek() {
-                Some(byte) if is_word(byte) => name.push(char::from(byte)),
+                Some(byte) if plain(byte) => name.push(char::from(byte)),
                 Some(b'\\') => {
                     self.bump();
                     match self.peek() {
@@ -628,6 +687,12 @@ impl<'a> Reader<'a> {
         if name.is_empty() {
             return self.error("expected an identifier");
         }
+        Ok(name)
+    }
+
+    /// One identifier of a path, with an optional bit specification.
+    fn segment(&mut self) -> Parse<Segment> {
+        let name = self.identifier(is_word)?;
         let mut select = None;
         if self.peek() == Some(b'[') {
             self.bump();
@@ -1013,6 +1078,7 @@ impl<'a> Reader<'a> {
         let mut ambiguous = false;
         let mut delays = Vec::new();
         let mut checks = Vec::new();
+        let mut labels = Vec::new();
         self.list("CELL", open, Level::Cell, |reader, keyword, at| {
             match keyword {
                 "CELLTYPE" => {
@@ -1056,6 +1122,12 @@ impl<'a> Reader<'a> {
                         reader.close(keyword, at)?;
                         checks.push(TimingCheck { position: at, kind });
                         Ok(())
+                    });
+                    Ok(())
+                }
+                "LABEL" => {
+                    reader.list("LABEL", at, Level::Delay, |reader, keyword, at| {
+                        reader.label_type(&mut labels, keyword, at)
                     });
                     Ok(())
                 }
@@ -1107,6 +1179,7 @@ impl<'a> Reader<'a> {
                 instance,
                 delays,
                 checks,
+                labels,
             })),
             _ => {
                 self.report(
@@ -1150,6 +1223,37 @@ impl<'a> Reader<'a> {
             delays.push(DelayEntry {
                 position: at,
                 kind: DelayKind::Define { mode, delay },
+            });
+            Ok(())
+        });
+        Ok(())
+    }
+
+    /// An `ABSOLUTE` or `INCREMENT` list of a `LABEL` section.
+    fn label_type(&mut self, labels: &mut Vec<Label>, keyword: &str, open: Position) -> Parse<()> {
+        let mode = match keyword {
+            "ABSOLUTE" => DelayMode::Absolute,
+            "INCREMENT" => DelayMode::Increment,
+            _ => return self.error(unknown(keyword, "LABEL")),
+        };
+        self.list(keyword, open, Level::Labels, |reader, _, at| {
+            let name = reader.label_name()?;
+            // The next definition also starts with `(`, so only what can
+            // be a value is taken as one.
+            let values = reader.values_while(Self::value_opens)?;
+            let what = format!("label `{name}`");
+            reader.space();
+            if reader.label_ahead() {
+                let message = format!("missing `)` to close {what} opened at line {}", at.line);
+                reader.report(reader.last.position(), message);
+            } else {
+                reader.close(&what, at)?;
+            }
+            labels.push(Label {
+                position: at,
+                mode,
+                name,
+                values,
             });
             Ok(())
         });
@@ -1222,6 +1326,10 @@ impl<'a> Reader<'a> {
             "INTERCONNECT" => DelayDef::Interconnect {
                 source: self.path()?,
                 load: self.path()?,
+                values: self.delay_values()?,
+            },
+            "NETDELAY" => DelayDef::NetDelay {
+                net: self.path()?,
                 values: self.delay_values()?,
             },
             "DEVICE" => {
@@ -1367,9 +1475,5 @@ impl<'a> Reader<'a> {
 
 /// The message for a keyword that has no place in `section`.
 fn unknown(keyword: &str, section: &str) -> String {
-    match keyword {
-        "NETDELAY" => "NETDELAY is not part of SDF 3.0, which removed it".to_string(),
-        "LABEL" => "LABEL is not part of SDF 3.0 and is not read".to_string(),
-        _ => format!("unknown keyword `{keyword}` in {section}"),
-    }
+    format!("unknown keyword `{keyword}` in {section}")
 }
