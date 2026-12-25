@@ -7,6 +7,11 @@
 //! declares, and the static tree of instances. It then resolves every name
 //! the files use and reports the ones it cannot.
 //!
+//! Element names, symbol names and lookup keys use the same spelling as
+//! elaboration. An escaped simple identifier such as `\leaf ` names `leaf`
+//! (IEEE 1800 §5.6.1). Other escaped identifiers keep the leading backslash
+//! in the key, so `\a+b ` is stored as `\a+b`.
+//!
 //! A simple name is found in its own scope first, then in each enclosing
 //! scope up to `$unit`; a scope also holds its package imports (IEEE 1800
 //! clause 26), an explicit import before a wildcard import, and both before
