@@ -34,8 +34,8 @@ use crate::typing::expr::{value_selections, variable_read, Bound, ReadPath, Sele
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
     array_receiver, array_written, bare_write_name, deferred_array_method, dotted_method_name,
-    gives_no_value, iterated_key, method_of, putc, sorted_keys, string_byte, string_written,
-    wildcard_index, writing_method, ArrayMethod, Method,
+    gives_no_value, iterated_key, method_of, no_such_method, putc, sorted_keys, string_byte,
+    string_written, wildcard_index, writing_method, ArrayMethod, Method,
 };
 use crate::typing::operators::Operand;
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
@@ -1372,7 +1372,7 @@ impl<'a> Evaluator<'a> {
                     | SyntaxKind::EXPR_STMT
                     | SyntaxKind::ASSIGN_PATTERN
             ) || bare_write(&node).is_some()
-                || names_method(&node)
+                || dotted_name(&node).is_some()
         }) {
             // Nested calls made while checking declarations share the same
             // allowance, including calls that check headers of their own.
@@ -2312,20 +2312,24 @@ impl Frame<'_> {
                 return Ok(value.truth());
             }
         }
-        let (ty, value) = self.read(evaluator, |inner| {
-            (inner.type_of(expression), inner.evaluate(expression, None))
-        });
-        if ty == DataType::Error {
+        // The type and the value are read together. Read one after the
+        // other, a condition reported each error in it twice, as where a
+        // member is missing.
+        let read = self.read(evaluator, |inner| inner.evaluate_whole(expression));
+        if read.ty == DataType::Error {
             return Err(());
         }
-        if !readable_as_truth(&ty) {
+        if !readable_as_truth(&read.ty) {
             return report(
                 evaluator,
                 expression.text_range(),
-                format!("a condition shall be integral, real or a string, and this is a {ty}"),
+                format!(
+                    "a condition shall be integral, real or a string, and this is a {}",
+                    read.ty
+                ),
             );
         }
-        Ok(value.and_then(|value| value.truth()))
+        Ok(read.value.and_then(|value| value.truth()))
     }
 
     fn result(&self) -> Option<Value> {
@@ -2472,8 +2476,24 @@ impl Frame<'_> {
                         .and_then(|call| call.callee())
                         .or_else(|| node.child_node(PATH_EXPR).and_then(ast::PathExpr::cast));
                     let args = call.as_ref().and_then(ast::Call::args);
-                    if self.check_call_statement(evaluator, mode, &node, callee, args.as_ref())? {
+                    if self.check_call_statement(
+                        evaluator,
+                        mode,
+                        &node,
+                        callee.clone(),
+                        args.as_ref(),
+                    )? {
                         continue;
+                    }
+                    // The path alone is the statement: a method written
+                    // without its parentheses (Annex A.8.2), checked as the
+                    // path it is.
+                    if mode == FrameMode::CheckDeclarations && call.is_none() {
+                        if let Some(callee) = callee {
+                            let path = callee.syntax().clone();
+                            self.check_expression_type(evaluator, mode, &path, true);
+                            continue;
+                        }
                     }
                 }
                 EXPR_STMT if mode == FrameMode::CheckDeclarations => {
@@ -2485,7 +2505,7 @@ impl Frame<'_> {
                 // A disable target names a block and is not a value expression.
                 DISABLE_STMT | TF_PORT | ATTRIBUTE | TYPE_EXPR | TYPEDEF_DECL => continue,
                 _ if ast::is_expr(&node) => {
-                    self.check_expression_type(evaluator, mode, &node);
+                    self.check_expression_type(evaluator, mode, &node, false);
                     continue;
                 }
                 // Walk through the statement to its calls without reading unrelated
@@ -2550,12 +2570,13 @@ impl Frame<'_> {
         evaluator: &mut Evaluator<'_>,
         mode: FrameMode,
         expression: &SyntaxNode,
+        statement: bool,
     ) {
         use SyntaxKind::*;
         // The other modes type the expression, and each call with it. A
         // miscounted call is reported once, so nothing types it again.
         if mode == FrameMode::CheckDeclarations
-            && !self.check_method_arguments(evaluator, expression)
+            && !self.check_method_arguments(evaluator, expression, statement)
         {
             return;
         }
@@ -2586,20 +2607,30 @@ impl Frame<'_> {
         }
     }
 
-    /// The count of the arguments of each method of a variable of the
-    /// function that `expression` calls, with parentheses or without them,
-    /// whether or not its statement runs (IEEE 1800-2017 §6.16, §6.19.5,
-    /// §7.5, §7.9, §7.10.2). Only the receiver is typed: no argument is
-    /// read. `false` when a call was reported.
+    /// The count of the arguments of each method that `expression` calls,
+    /// with parentheses or without them, whether or not its statement runs
+    /// (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.9, §7.10.2), and a name
+    /// that is no method of the value it is written after, an error of the
+    /// language as where the call is typed. The receiver is a variable of
+    /// the function or a constant of its scope; only it is typed, no
+    /// argument being read, and each error in it is reported here: the
+    /// names of the body are checked before this walk, and one they refuse
+    /// ends the call. `statement` tells that `expression` is a path that is
+    /// a statement of its own, a method without its parentheses. `false`
+    /// when something was reported.
     fn check_method_arguments(
         &self,
         evaluator: &mut Evaluator<'_>,
         expression: &SyntaxNode,
+        statement: bool,
     ) -> bool {
         let mut valid = true;
         let mut pending = vec![expression.clone()];
-        // The paths that name what a call calls: counted with the call.
+        // The paths that name what a call calls: read with the call.
         let mut callees = Vec::new();
+        // The receivers that reported. What is written in one was typed
+        // with it, so nothing in one is reported again.
+        let mut reported: Vec<TextRange> = Vec::new();
         while let Some(node) = pending.pop() {
             // The operand of a type query is not evaluated, as for
             // [`bare_writes`].
@@ -2618,35 +2649,74 @@ impl Frame<'_> {
                 None => pending.extend(node.children()),
             }
             pending[start..].reverse();
-            if !names_method(&node) {
-                continue;
-            }
             let (callee, call) = match ast::Call::cast(node.clone()) {
                 Some(call) => (call.callee(), Some(call)),
                 None if callees.contains(&node) => continue,
                 None => (ast::PathExpr::cast(node.clone()), None),
             };
-            // A `with` clause is reported where the call is typed.
             let Some(callee) = callee else { continue };
             if call.is_some() {
                 callees.push(callee.syntax().clone());
             }
-            if node.child_node(SyntaxKind::WITH_CLAUSE).is_some()
-                || callee
-                    .segments()
-                    .next()
-                    .is_none_or(|base| self.declared(&base).is_none())
+            let at = callee.syntax().text_range();
+            if reported
+                .iter()
+                .any(|receiver| receiver.start <= at.start && at.end <= receiver.end)
             {
+                continue;
+            }
+            // A `with` clause is reported where the call is typed.
+            if node.child_node(SyntaxKind::WITH_CLAUSE).is_some() {
                 continue;
             }
             let Some(name) = dotted_method_name(&callee) else {
                 continue;
             };
+            if !self.method_receiver_named(&callee) {
+                continue;
+            }
+            let errors = evaluator.diags.error_count();
             let receiver = self.read_declarations(evaluator, |inner| {
                 inner.path_before(&callee, SELF, false, Some(&name))
             });
+            if evaluator.diags.error_count() != errors {
+                reported.push(TextRange::new(at.start, name.text_range().start));
+                valid = false;
+            }
+            // A value of another type has members.
+            if receiver.ty == DataType::Error || receiver.is_type {
+                continue;
+            }
+            if !matches!(
+                receiver.ty,
+                DataType::String | DataType::Enum(_) | DataType::Array(_)
+            ) {
+                continue;
+            }
             let text = identifier_key(name.first_token_text().unwrap_or_default());
             let Some(method) = method_of(&receiver.ty, text) else {
+                // A method this crate does not read yet is reported where
+                // its statement is typed, as every construct is.
+                if deferred_array_method(&receiver.ty, text).is_some() {
+                    continue;
+                }
+                // A path that is a statement of its own is refused where it
+                // runs in the words of a call on an array of the function
+                // (`array_method`), and on another value as a call of what
+                // it names; in an expression, in the words of a member
+                // (`named_method`).
+                let alone = statement && call.is_none() && node == *expression;
+                let written = callee
+                    .segments()
+                    .next()
+                    .is_some_and(|base| self.writable(&base));
+                if !alone || (written && receiver.ty.array().is_some()) {
+                    evaluator.diags.error(
+                        name.text_range(),
+                        no_such_method(text, &receiver.ty, call.is_some() || alone),
+                    );
+                    valid = false;
+                }
                 continue;
             };
             // The receiver's rule comes before any check of the arguments,
@@ -2663,6 +2733,22 @@ impl Frame<'_> {
             valid &= counted;
         }
         valid
+    }
+
+    /// Whether a method is looked for on what the first name of `callee`
+    /// holds, in a statement that does not run: a variable of the function
+    /// or a constant of its scope. A type has no method, and any other name
+    /// is the names of the body's to report.
+    fn method_receiver_named(&self, callee: &ast::PathExpr) -> bool {
+        callee.segments().next().is_some_and(|base| {
+            let base = identifier_key(&base);
+            if let Some(local) = self.bindings.borrow().get(base) {
+                return !matches!(local.binding(), Binding::Type(_));
+            }
+            let scope = self.declaring_scope.resolver();
+            scope.constant_name(base) == ConstantName::ConstantOrType
+                && !matches!(scope.lookup_type(&[base]), Some(Binding::Type(_)))
+        })
     }
 
     /// A method written in `expression` without its parentheses is checked
@@ -2723,7 +2809,7 @@ impl Frame<'_> {
             let item_type = self.read(evaluator, |inner| inner.with_dimensions(&ty, &declared));
             let value = match declared.value() {
                 Some(init) if mode == FrameMode::CheckDeclarations => {
-                    self.check_expression_type(evaluator, mode, &init);
+                    self.check_expression_type(evaluator, mode, &init, false);
                     None
                 }
                 Some(init) if mode != FrameMode::Execute => {
@@ -3281,7 +3367,7 @@ impl Frame<'_> {
     /// `foreach ( a [ i, j ] ) body`: each loop variable takes, in nested
     /// loops, the indices of one dimension of `a`, from the left bound of
     /// its range to its right bound, and the body runs once for each
-    /// (IEEE 1800-2017 §12.7.5). A loop variable is an `int` of the loop
+    /// (IEEE 1800-2017 §12.7.3). A loop variable is an `int` of the loop
     /// alone. An empty slot skips its dimension, and a header that names
     /// no loop variable runs the body not at all.
     fn foreach_loop(
@@ -3309,7 +3395,7 @@ impl Frame<'_> {
                     // The keys of an associative array are read from its
                     // value when the loop over its dimension starts, in the
                     // order of its index type, and the loop variable has
-                    // that type (IEEE 1800-2017 §12.7.5, §7.8). The header
+                    // that type (IEEE 1800-2017 §12.7.3, §7.8). The header
                     // has already refused the wildcard index type (§7.8.1).
                     let index_type = match unpacked_dimensions(&ty).get(index) {
                         Some(ArrayDimension::Associative(index)) => (**index).clone(),
@@ -3319,7 +3405,7 @@ impl Frame<'_> {
                 }
                 // The elements a dynamic array or a queue holds are read
                 // from its value when the loop starts (IEEE 1800-2017
-                // §12.7.5, §7.5.1, §7.10.1). In the first dimension the loop
+                // §12.7.3, §7.5.1, §7.10.1). In the first dimension the loop
                 // variables name, they are read once, here; in a later one,
                 // the loop over it starts at each pass of the loop before,
                 // and reads the elements the loop variables of those select
@@ -3431,7 +3517,7 @@ impl Frame<'_> {
     }
 
     /// The elements of a dynamic array or a queue in a later dimension
-    /// (IEEE 1800-2017 §12.7.5, §7.5.1, §7.10.1): as many as the array
+    /// (IEEE 1800-2017 §12.7.3, §7.5.1, §7.10.1): as many as the array
     /// holds at the element the loop variables of the slots before `level`
     /// select when the loop over it starts, read from 0, the bound kept for
     /// the loop as the one of the first dimension is. `Ok(None)` when it
@@ -3510,7 +3596,7 @@ impl Frame<'_> {
     /// One slot of a `foreach` whose loop variable takes the keys of an
     /// associative array, in the order of its index type, each read when
     /// the loop over that dimension starts, at the element the loop
-    /// variables of the slots before it select (IEEE 1800-2017 §12.7.5,
+    /// variables of the slots before it select (IEEE 1800-2017 §12.7.3,
     /// §7.8): the body runs once for each key in that order, whatever the
     /// body assigns the loop variable, as Verilator reads it, and an entry
     /// the body deletes is still visited. An array that holds no entry,
@@ -3920,10 +4006,7 @@ impl Frame<'_> {
             return report(
                 evaluator,
                 method.text_range(),
-                format!(
-                    "`{}` is not a method of a value of type `{ty}`",
-                    method.text()
-                ),
+                no_such_method(method.text(), &ty, true),
             );
         }
         let at = callee.syntax().text_range();
@@ -4115,10 +4198,9 @@ impl Frame<'_> {
         if let Some(construct) = deferred_array_method(&ty, text) {
             evaluator.diags.unsupported(method.text_range(), construct);
         } else {
-            evaluator.diags.error(
-                method.text_range(),
-                format!("`{text}` is not a method of a value of type `{ty}`"),
-            );
+            evaluator
+                .diags
+                .error(method.text_range(), no_such_method(text, &ty, true));
         }
         Ok(true)
     }
@@ -4424,10 +4506,7 @@ impl Frame<'_> {
         let Some(Method::Array(pop)) = method_of(&receiver.ty, identifier_key(text)) else {
             return Some(evaluator.error(
                 method.text_range(),
-                format!(
-                    "`{text}` is not a method of a value of type `{}`",
-                    receiver.ty
-                ),
+                no_such_method(text, &receiver.ty, true),
             ));
         };
         let arguments = match call {
@@ -5409,7 +5488,7 @@ enum Slot {
     /// The name of a loop variable over the elements of a dynamic array or
     /// a queue in a dimension after the first the loop variables name: they
     /// are counted each time the loop over that dimension starts, at the
-    /// element the loop variables before it select (IEEE 1800-2017 §12.7.5,
+    /// element the loop variables before it select (IEEE 1800-2017 §12.7.3,
     /// §7.5.1, §7.10.1).
     Elements(SyntaxNode),
     /// The name of a loop variable over the keys of an associative array,
@@ -5417,7 +5496,7 @@ enum Slot {
     /// type when the loop over that dimension starts: once for the first
     /// dimension the loop variables name, and at each pass of the loop
     /// before for a later one, from the element the loop variables before
-    /// it select, and are kept for the loop (IEEE 1800-2017 §12.7.5, §7.8).
+    /// it select, and are kept for the loop (IEEE 1800-2017 §12.7.3, §7.8).
     Key(SyntaxNode, DataType),
 }
 
@@ -5444,7 +5523,7 @@ fn loop_variable(index: i128) -> Local {
 }
 
 /// The type a loop variable of a `foreach` over a value of type `ty` has
-/// for the dimension `dimension` (IEEE 1800-2017 §12.7.5): the index type
+/// for the dimension `dimension` (IEEE 1800-2017 §12.7.3): the index type
 /// of an associative array, and `int` for every other dimension; the
 /// wildcard `*` takes no loop variable (§7.8.1), and the header reports one.
 fn loop_variable_type(ty: &DataType, dimension: usize) -> DataType {
@@ -5473,7 +5552,7 @@ enum Iterated {
     /// right bound.
     Fixed(Range),
     /// As many elements as the array holds: `[]`, `[$]` or `[*]` (IEEE
-    /// 1800-2017 §12.7.5).
+    /// 1800-2017 §12.7.3).
     Values(Values),
 }
 
@@ -5500,7 +5579,7 @@ impl std::fmt::Display for Values {
 /// first: the unpacked dimensions of an array, then the packed dimensions
 /// of its element, where an integer atom type has the implicit range of its
 /// width and an enum the range of its base (IEEE 1800-2017 §6.3.2, §7.4,
-/// §12.7.5). A struct, a real and a string have none.
+/// §12.7.3). A struct, a real and a string have none.
 fn foreach_dimensions(ty: &DataType) -> Vec<Iterated> {
     let mut dimensions = Vec::new();
     let mut base = ty;
@@ -5678,20 +5757,16 @@ fn bare_write(node: &SyntaxNode) -> Option<ast::PathExpr> {
     ast::PathExpr::cast(node.clone()).filter(|path| bare_write_name(path).is_some())
 }
 
-/// Whether `node` is a call whose callee ends in the name of a method, as
-/// `q.size()` does, or a path that ends in one, as `q.size` does (IEEE
-/// 1800-2017 Annex A.8.2). The name alone tells it: a member of a struct can
-/// have the same one.
-fn names_method(node: &SyntaxNode) -> bool {
+/// The name a dot of `node` precedes, when `node` is a call whose callee
+/// ends in one, as `q.size()` does, or a path that ends in one, as `s.a`
+/// does (IEEE 1800-2017 Annex A.8.2): where a method is written, whatever
+/// its name. A member of a struct can have the same one.
+fn dotted_name(node: &SyntaxNode) -> Option<SyntaxNode> {
     let callee = match ast::Call::cast(node.clone()) {
         Some(call) => call.callee(),
         None => ast::PathExpr::cast(node.clone()),
     };
-    callee
-        .as_ref()
-        .and_then(dotted_method_name)
-        .and_then(|name| name.first_token_text().map(str::to_owned))
-        .is_some_and(|text| Method::is_name(identifier_key(&text)))
+    dotted_method_name(&callee?)
 }
 
 /// Every path of `expression` that ends in the name of a method that writes

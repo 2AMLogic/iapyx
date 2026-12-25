@@ -5181,7 +5181,7 @@ fn a_constant_function_assigns_a_member_of_a_struct() {
 /// not at all. The loop variable is an `int` of the loop alone: it shadows
 /// a local for the body and is restored after, and its value at the end of
 /// a pass gives the next index. `break`, `continue`, `return` and `disable`
-/// leave the loop as they leave any other (IEEE 1800-2017 §6.3.2, §12.7.5,
+/// leave the loop as they leave any other (IEEE 1800-2017 §6.3.2, §12.7.3,
 /// §13.4).
 #[test]
 fn a_constant_function_iterates_with_foreach() {
@@ -21849,7 +21849,7 @@ fn a_queue_append_counts_against_the_width_limit() {
 
 /// A `foreach` over a dynamic array or a queue in a constant function runs
 /// its body once for each element the array holds when the loop starts, the
-/// loop variable taking 0 on (IEEE 1800-2017 §12.7.5): a local, an argument,
+/// loop variable taking 0 on (IEEE 1800-2017 §12.7.3): a local, an argument,
 /// a member of a struct and a constant of the scope. An array that holds no
 /// element runs the body not at all, and the body may write the elements.
 #[test]
@@ -21893,7 +21893,7 @@ const MISWRITTEN_ROW: &str = "function automatic int miswritten(input int c);
 
 /// A `foreach` whose loop variable takes the elements of a dynamic array or
 /// a queue nested in another dimension of its array (IEEE 1800-2017
-/// §12.7.5, §7.5.1, §7.10.1): the inner loop runs its body once for each
+/// §12.7.3, §7.5.1, §7.10.1): the inner loop runs its body once for each
 /// element the array holds when that loop starts, at the element the loop
 /// variables before it select, whatever the dimension before it is, and for
 /// as many levels as the array has. The body writes the elements, reads
@@ -21903,7 +21903,7 @@ const MISWRITTEN_ROW: &str = "function automatic int miswritten(input int c);
 /// loop starts, at each pass of the loop before it: a row resized before its
 /// loop starts is read at its new size, and one resized by the loop over it
 /// keeps the size it had when that loop started, as the standard leaves the
-/// results of a size that changes during a loop undefined (§12.7.5) and as
+/// results of a size that changes during a loop undefined (§12.7.3) and as
 /// the first dimension is read.
 #[test]
 fn a_foreach_iterates_a_dynamic_array_or_a_queue_nested_in_another_dimension() {
@@ -21961,7 +21961,7 @@ const MISWRITTEN_KEYS: &str = "function automatic int miswritten(input int c);
 
 /// A `foreach` whose loop variable takes the keys of an associative array
 /// in a dimension after the first the loop variables of its array name
-/// (IEEE 1800-2017 §12.7.5, §7.8): the inner loop runs its body once for
+/// (IEEE 1800-2017 §12.7.3, §7.8): the inner loop runs its body once for
 /// each key the array holds when that loop starts, at the element the loop
 /// variables before it select, in the order of the index type, and the
 /// loop variable has that type and belongs to the loop alone, whatever the
@@ -23564,6 +23564,480 @@ fn a_method_in_a_statement_that_does_not_run_has_its_arguments_counted() {
         let (_, diagnostics) = common::module_reporting_sv(&source(body));
         assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
     }
+}
+
+/// A method of a constant of the scope is checked where its statement does
+/// not run as a method of a variable of the function is (IEEE 1800-2017
+/// §6.16, §6.19.5): a string, an enum and a name of an enum the module
+/// declares. The count of the arguments is reported once, at the call or at
+/// the name written without its parentheses, where the statement runs and
+/// where it does not.
+#[test]
+fn a_method_of_a_constant_of_the_scope_is_checked_where_its_statement_does_not_run() {
+    let source = |body: &str| {
+        format!(
+            "module m; localparam string P = \"abc\"; typedef enum {{A, B}} e_t; \
+             localparam e_t E = B; function automatic int f(); int x; \
+             {body} return 1; endfunction localparam int R = f(); endmodule"
+        )
+    };
+    for (body, at, message) in [
+        (
+            "if (0) x = P.len(3);",
+            "P.len(3)",
+            "the `len` method of a string takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = P.getc;",
+            "getc",
+            "`getc` is a method of a string: call it with parentheses",
+        ),
+        (
+            "while (0) x = P.substr(1);",
+            "P.substr(1)",
+            "the `substr` method of a string takes 2 arguments, not 1",
+        ),
+        (
+            "if (0) x = E.next(1, 2);",
+            "E.next(1, 2)",
+            "the `next` method of an enum takes 0 or 1 arguments, not 2",
+        ),
+        (
+            "if (0) x = E.first(1);",
+            "E.first(1)",
+            "the `first` method of an enum takes no arguments, not 1",
+        ),
+        (
+            "for (x = 0; x < 0; x = x + 1) x = A.name(1);",
+            "A.name(1)",
+            "the `name` method of an enum takes no arguments, not 1",
+        ),
+        (
+            "x = 1 ? 1 : B.num(3);",
+            "B.num(3)",
+            "the `num` method of an enum takes no arguments, not 1",
+        ),
+        // Where the statement runs the mistake is reported once too.
+        ("x = P.len(3);", "P.len(3)", "takes no arguments, not 1"),
+        (
+            "x = E.prev(1, 2);",
+            "E.prev(1, 2)",
+            "takes 0 or 1 arguments, not 2",
+        ),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{body}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", error.message);
+    }
+
+    // What each method takes, and the operand of a type query, which is not
+    // evaluated.
+    for body in [
+        "if (0) x = P.len + P.toupper.len() + P.compare(\"b\") + P[0].len();",
+        "if (0) x = E.next + E.prev + E.last + A.first + A.name;",
+        "if (0) x = $bits(P.len(3)) + $bits(E.next(1, 2));",
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source(body));
+        assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+    }
+}
+
+/// A name that is no method of the value it is written after is an error of
+/// the language, reported at the name in a statement that does not run as it
+/// is where the statement runs (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.8,
+/// §7.10.2; Annex A.8.2): a name that is no method at all, and a method of
+/// another kind of value. With parentheses the call is refused, without
+/// them the member. The receiver is a variable of the function, a member, an
+/// element or a slice of one, or a constant of the scope.
+#[test]
+fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does_not_run() {
+    let source = |body: &str| {
+        format!(
+            "module m; typedef enum {{A, B}} e_t; localparam e_t E = B; \
+             localparam string P = \"abc\"; int rtq[$]; \
+             function automatic int f(); int q[$]; int qq[$][$]; int d[]; int a[string]; \
+             string s; e_t e; int x; \
+             {body} return 1; endfunction localparam int R = f(); endmodule"
+        )
+    };
+    for (body, at, message) in [
+        (
+            "if (0) x = q.bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "if (0) q.bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "if (0) x = q.bogus;",
+            "bogus",
+            "a value of type `int $ [$]` has no method `bogus`",
+        ),
+        // A path that is a statement of its own is refused as the call is.
+        (
+            "if (0) q.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "if (0) x = q.len();",
+            "len",
+            "`len` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "if (0) x = q.len;",
+            "len",
+            "a value of type `int $ [$]` has no method `len`",
+        ),
+        (
+            "if (0) x = qq[0].bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "if (0) x = qq[$].bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "if (0) x = d.bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ []`",
+        ),
+        (
+            "if (0) x = a.bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [string]`",
+        ),
+        (
+            "if (0) x = s.bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) x = s.bogus;",
+            "bogus",
+            "a value of type `string` has no method `bogus`",
+        ),
+        (
+            "if (0) x = s.num();",
+            "num",
+            "`num` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) x = s.size;",
+            "size",
+            "a value of type `string` has no method `size`",
+        ),
+        (
+            "if (0) x = s.toupper.bogus;",
+            "bogus",
+            "a value of type `string` has no method `bogus`",
+        ),
+        (
+            "if (0) x = e.len();",
+            "len",
+            "`len` is not a method of a value of type `enum int { A, B }`",
+        ),
+        (
+            "if (0) x = e.size(1);",
+            "size",
+            "`size` is not a method of a value of type `enum int { A, B }`",
+        ),
+        (
+            "if (0) x = e.bogus;",
+            "bogus",
+            "a value of type `enum int { A, B }` has no method `bogus`",
+        ),
+        (
+            "if (0) x = P.bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) x = E.bogus;",
+            "bogus",
+            "a value of type `enum int { A, B }` has no method `bogus`",
+        ),
+        (
+            "begin struct { string name; } t; if (0) x = t.name.bogus(); end",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "begin struct { int m; string name; } t; if (0) x = t.m + t.name.bogus; end",
+            "bogus",
+            "a value of type `string` has no method `bogus`",
+        ),
+        // Every statement of a body that does not run.
+        (
+            "while (0) x = q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "do x = 1; while (s.bogus());",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "for (x = 0; x < 0; x = x + 1) x = q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "repeat (0) x = q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "x = 0 ? q.bogus() : 1;",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "x = 1 ? 1 : q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "case (x) 0: x = 1; default: x = q.bogus(); endcase",
+            "bogus",
+            "is not a method",
+        ),
+        (
+            "if (x) x = q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "foreach (q[i]) x = q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) if (x) x = q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) begin int y = q.bogus(); end",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) return q.bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        // Where the statement runs, the same error in the same words.
+        (
+            "x = q.bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "x = q.bogus;",
+            "bogus",
+            "a value of type `int $ [$]` has no method `bogus`",
+        ),
+        (
+            "q.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "x = s.bogus;",
+            "bogus",
+            "a value of type `string` has no method `bogus`",
+        ),
+        (
+            "x = e.len();",
+            "len",
+            "`len` is not a method of a value of type `enum int { A, B }`",
+        ),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{body}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", error.message);
+    }
+
+    // Each call of a body is reported, once.
+    let body = "if (0) begin x = q.bogus(); x = s.bogus; end";
+    let (_, diagnostics) = common::module_reporting_sv(&source(body));
+    let messages = diagnostics.messages();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(
+        messages[0].contains("`bogus` is not a method"),
+        "{messages:?}"
+    );
+    assert!(
+        messages[1].contains("has no method `bogus`"),
+        "{messages:?}"
+    );
+
+    // An error in the receiver is an error of the language, reported once
+    // whether or not the statement runs, whatever is written after it.
+    let real = "`real` is not an integer";
+    let member = "`int` has no member `y`";
+    for (body, message) in [
+        ("if (0) x = q[r].size(1);", real),
+        ("x = q[r].size(1);", real),
+        ("if (0) x = x.y.size(1);", member),
+        ("if (0) x = x.y.bogus;", member),
+        ("if (0) x = P[x.y].len();", member),
+        ("if (0) x = qq[r].bogus();", real),
+        ("if (0) x = qq[qq[r].size()].size();", real),
+        ("if (0) x = qq[r].delete;", real),
+        ("qq[r].delete;", real),
+    ] {
+        let source = source(&format!("begin real r; {body} end"));
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        assert_eq!(diagnostics.messages(), [message], "{body}");
+    }
+
+    // Members of a struct, a method this crate does not read yet, a type
+    // as the receiver, a value of another type, the operand of a type query
+    // and a `with` clause are left to where the statement is typed.
+    for body in [
+        "begin struct { int len; int bogus; string size; } t; if (0) x = t.len + t.bogus + t.size; end",
+        "begin struct { int len; int bogus; string name; } t; if (0) x = t.len + t.bogus + t.name(); end",
+        "if (0) begin x = q.sum(); x = d.reverse(); x = a.min(); x = q.sort(); end",
+        "if (0) begin typedef int t2; x = t2.bogus(1); end",
+        "if (0) x = e_t.first(1);",
+        "if (0) x = x.bogus();",
+        "if (0) x = x.len;",
+        "if (0) x = q[0].bogus();",
+        "if (0) x = $bits(q.bogus()) + $bits(q.bogus);",
+        "if (0) x = q.bogus() with (x > 1);",
+        "if (0) s.bogus;",
+        "if (0) P.bogus;",
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source(body));
+        assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+    }
+
+    // A receiver the names of the body report is reported by them alone.
+    for (body, message) in [
+        (
+            "if (0) x = y.bogus();",
+            "a constant function shall not read a hierarchical name",
+        ),
+        (
+            "if (0) x = u.v.len(3);",
+            "a constant function shall not read a hierarchical name",
+        ),
+        ("if (0) x = rtq.size(1);", "`rtq` is a variable"),
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source(body));
+        let messages = diagnostics.messages();
+        assert_eq!(messages.len(), 1, "{body}: {messages:?}");
+        assert!(messages[0].contains(message), "{body}: {messages:?}");
+    }
+}
+
+/// An error in the condition of an `if`, of a `while`, of a `do` or of a
+/// `for` in a constant function is reported once: the condition was read
+/// once for its type and again for its value, and each read reported it.
+#[test]
+fn an_error_in_the_condition_of_a_branch_or_of_a_loop_is_reported_once() {
+    let source = |body: &str| {
+        format!(
+            "module m; typedef struct {{ int y; }} st_t; \
+             function automatic int f(); int x; st_t st; real r; string s; \
+             {body} return 1; endfunction localparam int R = f(); endmodule"
+        )
+    };
+    for (body, at, message, unsupported) in [
+        ("if (st.y.z) x = 1;", "z", "`int` has no member `z`", false),
+        ("if (x.y) x = 1;", "y", "`int` has no member `y`", false),
+        ("while (x.y) x = 1;", "y", "`int` has no member `y`", false),
+        (
+            "do x = 1; while (x.y);",
+            "y",
+            "`int` has no member `y`",
+            false,
+        ),
+        (
+            "for (x = 0; x.y; x = x + 1) x = 1;",
+            "y",
+            "`int` has no member `y`",
+            false,
+        ),
+        ("if (st.z.y) x = 1;", "z", "has no member `z`", false),
+        (
+            "if (r.q) x = 1;",
+            "q",
+            "a method of a value of type `real` is not supported yet",
+            true,
+        ),
+        (
+            "if (s.q) x = 1;",
+            "q",
+            "a value of type `string` has no method `q`",
+            false,
+        ),
+        (
+            "while (s.putc(0)) x = 1;",
+            "s.putc(0)",
+            "the `putc` method of a string takes 2 arguments, not 1",
+            false,
+        ),
+        (
+            "if (x++) x = 1;",
+            "x++",
+            "an increment or a decrement in an expression is not supported yet",
+            true,
+        ),
+        (
+            "if (--x) x = 1;",
+            "--x",
+            "`--` is not a unary operator",
+            false,
+        ),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        let reported = diagnostics.all();
+        assert_eq!(reported.len(), 1, "{body}: {diagnostics:?}");
+        assert_eq!(
+            diagnostics.unsupported_constructs().len() == 1,
+            unsupported,
+            "{body}: {diagnostics:?}"
+        );
+        assert!(
+            reported[0].message.contains(message),
+            "{body}: {}",
+            reported[0].message
+        );
+        let (start, end) = reported[0].range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", reported[0].message);
+    }
+
+    // A condition that is read as a value reports what it reads once too.
+    let (_, diagnostics) = common::module_reporting_sv(&source("if (s.len(3)) x = 1;"));
+    assert_eq!(diagnostics.messages().len(), 1, "{diagnostics:?}");
 }
 
 /// `pop_front` and `pop_back` written as an operand of a larger expression
@@ -26972,7 +27446,7 @@ fn a_key_iterator_gives_minus_one_for_an_argument_narrower_than_the_index_type()
 
 /// A `foreach` over an associative array of a constant function runs its
 /// body once for each key the array holds when the loop starts, in the
-/// order of the index type (IEEE 1800-2017 §12.7.5, §7.8). The loop
+/// order of the index type (IEEE 1800-2017 §12.7.3, §7.8). The loop
 /// variable has the index type, belongs to the loop alone, and takes each
 /// key in turn whatever the body assigns it; `break` and `continue` leave
 /// the loop as they leave any other. A second loop variable iterates the

@@ -354,13 +354,6 @@ pub(crate) fn method_of(ty: &DataType, name: &str) -> Option<Method> {
 }
 
 impl Method {
-    /// Whether some receiver has a method of this name.
-    pub(crate) fn is_name(name: &str) -> bool {
-        StringMethod::from_name(name).is_some()
-            || EnumMethod::from_name(name).is_some()
-            || ArrayMethod::from_name(name).is_some()
-    }
-
     pub(crate) fn name(self) -> &'static str {
         match self {
             Method::String(StringMethod::Len) => "len",
@@ -1416,10 +1409,7 @@ impl Evaluator<'_> {
                 Some(construct) => self.unsupported(method.text_range(), construct),
                 None => self.error(
                     method.text_range(),
-                    format!(
-                        "`{text}` is not a method of a value of type `{}`",
-                        receiver.ty
-                    ),
+                    no_such_method(text, &receiver.ty, true),
                 ),
             },
         })
@@ -1473,10 +1463,7 @@ impl Evaluator<'_> {
             if let Some(construct) = deferred_array_method(ty, text) {
                 return self.unsupported(name.text_range(), construct);
             }
-            return self.error(
-                name.text_range(),
-                format!("a value of type `{ty}` has no method `{text}`"),
-            );
+            return self.error(name.text_range(), no_such_method(text, ty, false));
         };
         self.method_call(
             Evaluated::new(ty.clone(), value),
@@ -1486,6 +1473,19 @@ impl Evaluator<'_> {
             want,
             None,
         )
+    }
+}
+
+/// The error of a name that is no method of a value of type `ty`, where
+/// the name stands: called with parentheses, `` `len` is not a method of a
+/// value of type `int $ [$]` ``, or written without them after the value,
+/// where a member would be (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.8,
+/// §7.10.2; Annex A.8.2).
+pub(crate) fn no_such_method(name: &str, ty: &DataType, parentheses: bool) -> String {
+    if parentheses {
+        format!("`{name}` is not a method of a value of type `{ty}`")
+    } else {
+        format!("a value of type `{ty}` has no method `{name}`")
     }
 }
 

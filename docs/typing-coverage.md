@@ -1142,7 +1142,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - The rule also applies after a resolved qualified name such as `p::k`.
 - Verilator 5.054 accepts the whole qualified variable and reports a selection of its packed bits for each of the four methods.
 - The call is read as a statement, as `void'( ... )`, and as an operand of an assignment, a `return` or a condition.
-- A `foreach` over one runs its body once for each key the array holds when the loop starts, in that order (§12.7.5);
+- A `foreach` over one runs its body once for each key the array holds when the loop starts, in that order (§12.7.3);
 - the loop variable has the index type, belongs to the loop alone, and takes each key in turn whatever the body assigns it, a second loop variable iterates the dimensions of the element, and an array that holds no entry runs no pass;
 - the loop over the keys of an associative array in a dimension after the first the loop variables name runs at each pass of the loop before, over the keys the element the loop variables before it select holds when that loop starts, in the order of the index type and with the loop variable of that type, whatever the dimension before it is and for as many levels as the array has.
 - An array with the wildcard index type `*` shall not be used in a `foreach` or with a method that gives an index (§7.8.1), its keys having no one type for the variable that takes one: `first`, `last`, `next` and `prev` are errors at the method name, before their arguments are read, and a `foreach` at the loop variable of the dimension, in the first dimension the loop variables name or in one nested in another, where the function runs, in a call that is not taken and in a function the initializer of a runtime variable calls, as Verilator 5.054 refuses each;
@@ -2727,7 +2727,7 @@ compares the rest with Verilator alone. Where the references do not follow:
   compares 19 calls with Verilator at run time, including a descending
   fixed-size outer dimension. Their loop bodies preserve the size of any
   array a loop over it is running on. Where the body changes that size, the
-  results are undefined (§12.7.5), and Verilator 5.054 reads them otherwise
+  results are undefined (§12.7.3), and Verilator 5.054 reads them otherwise
   than this crate: over `int d[][]` of three rows of two elements, a body
   that at `j == 0` gives the row it iterates `new[5]` makes 15 passes there
   and 6 here, and one that at `i == 0 && j == 0` gives the whole array
@@ -4429,6 +4429,27 @@ Icarus Verilog 13.0, asked of the same bodies on 2026-12-25, reads all but
 the one of an associative array, which it refuses for another reason
 (`Type names are not valid expressions here`).
 
+A method of a constant of the scope is counted there too, and a name that
+is no method of the value it is written after is an error of the language
+there, in the words the statement is refused in where it runs: `if (0) x =
+P.len(3);` and `if (0) x = P.bogus();` for a string constant `P`, `if (0)
+x = E.next(1, 2);` for an enum constant, `if (0) x = q.bogus();` and `if
+(0) x = q.len();`, a method of another kind of value, and, without the
+parentheses, `if (0) x = s.bogus;`. The receiver is typed and nothing its
+typing reports is kept, so a name the body reports is reported once, by the
+names (`validate.rs`). A method this crate does not read yet, as `q.sum()`,
+is left to where the statement is typed, as every construct is, and so are
+a type as the receiver, a value of another type and a method called on the
+result of a call. Verilator 5.054 refuses each of the 18 functions of
+`verilator_refuses_a_name_that_is_no_method_in_a_statement_that_does_not_run`,
+naming the method, as `Unknown built-in queue method 'bogus'`, or the
+count. Icarus Verilog 13.0, asked on 2026-12-25 of the bodies that declare
+no queue, which it refuses in an automatic function for another reason
+(`Queue of type ... is not yet supported`), reads each one at run time, and
+where the statement runs refuses a name that is no method of a string or of
+an enum (`Method bogus is not a string method.`, `Unknown enumeration
+method e.len.len().`).
+
 ### Associative arrays
 
 An associative array holds the entries a write gives it by key (IEEE
@@ -4527,11 +4548,11 @@ bit-select or a part-select of a packed value, a member of a packed
 struct included, is an error at the argument, as the formal is `ref`
 (§13.5.2) and Verilator at 5.050, the build on the measuring host, refuses it. `foreach`
 runs its body once for each key the array holds when the loop starts, in
-that order, the loop variable having the index type (§12.7.5). In a
+that order, the loop variable having the index type (§12.7.3). In a
 dimension after the first the loop variables name, as `j` in
 `foreach (a[i, j])` over `int a[2][string]`, the loop over the keys runs at
 each pass of the loop before it, over the keys the element the loop
-variables before it select holds when that loop starts (§12.7.5): an entry
+variables before it select holds when that loop starts (§12.7.3): an entry
 the loop before gives a later element is visited, one the loop over it
 gives the array it iterates is not, and an entry the body deletes is still
 visited. The wildcard index type takes no loop variable in a later
