@@ -11,7 +11,8 @@ use super::hierarchy::const_fn;
 use super::hierarchy::MAX_ELEMENTS;
 use super::value::Value;
 use crate::design::{Dim, Element, Type};
-use crate::typing::data_type::DataType;
+use crate::typing::data_type::{ArrayDimension, DataType, ElementType, RealType, VectorType};
+use crate::typing::{signing_only, writes_type};
 
 /// The scope a parameter's type and value are read in. A constant
 /// expression of it is read whole by the typing layer's evaluator over the
@@ -22,6 +23,16 @@ pub(crate) trait Expressions {
     /// the parameter it initializes, converted to it as an assignment
     /// converts it (IEEE 1800-2017 §6.20.2).
     fn expression(&mut self, node: &SyntaxNode, target: Option<&DataType>) -> Read;
+
+    /// The type `node` writes before its names, read by the typing layer
+    /// over the scope (Annex A.2.2.1). `None` when it cannot be read, which
+    /// is reported.
+    fn written_type(&mut self, node: &SyntaxNode) -> Option<DataType>;
+
+    /// One dimension written after a declared name, read by the typing layer
+    /// over the scope (IEEE 1800-2017 §7.4.2). `None` when it cannot be
+    /// read, which is reported.
+    fn unpacked_dimension(&mut self, dimension: &SyntaxNode) -> Option<ArrayDimension>;
 
     /// Reads a constant expression in a context of `width` bits: the value
     /// a typed parameter takes from its initializer (§11.8.2).
@@ -56,44 +67,21 @@ pub enum ParamType {
     /// The type of the expression that gives the value (IEEE 1364-2005
     /// §12.2.2).
     Inferred,
-    /// A range, `[msb:lsb]`, with its signing.
-    Range {
-        msb: SyntaxNode,
-        lsb: SyntaxNode,
-        signed: bool,
-        /// The range follows a two-state keyword, `bit [3:0]`: an `x` or `z`
-        /// bit of the value becomes 0 (IEEE 1800 §6.11.2).
-        two_state: bool,
-    },
-    /// An integer type keyword: `integer`, `time`, `int`, `logic` and the
-    /// rest of IEEE 1800 §6.3, as the element it names, with the `signed`
-    /// or `unsigned` that follows it, which overrides the element's own
-    /// signing.
-    Integer {
-        element: Element,
-        sign: Option<Sign>,
-    },
     /// Only `signed` or `unsigned`: the value keeps its width and takes this
     /// signing (IEEE 1364-2005 §12.2.2).
     Signing(Sign),
-    Real(Element),
-    /// `string` (IEEE 1800 §6.16).
-    String,
     /// A type parameter, whose value is a data type (IEEE 1800 §6.20.3).
     Type,
     /// An unpacked array of the element type, with its dimensions as
-    /// written, the first first (IEEE 1800 §6.20.2, §6.7).
+    /// written, the first first (IEEE 1800 §6.20.2, §6.7). An element that
+    /// is `Inferred` or `Signing` is a `logic` (§6.20.2).
     Array {
         element: Box<ParamType>,
         dims: Vec<SyntaxNode>,
     },
-    /// A data type that is one name: a type parameter of the scope, whose
-    /// type the parameter takes.
-    Named {
-        data_type: SyntaxNode,
-    },
-    /// A type this stage does not elaborate yet; the text names it.
-    Unsupported(&'static str),
+    /// A written data type, in the declaration this node is. The typing
+    /// layer reads it in the scope the parameter is resolved in.
+    Written(SyntaxNode),
 }
 
 /// One parameter as its declaration says (A.2.1 `param_assignment`).
@@ -141,7 +129,7 @@ pub fn collect(decl: &iapyx_syntax::ast::ParamDecl, header: bool) -> Vec<Declare
             local = list
                 .children_with_tokens()
                 .any(|element| element.kind() == KW_localparam);
-            ty = declared_type(&list);
+            ty = kind_of_declaration(&list);
         }
         for assign in list.child_nodes(PARAM_ASSIGN) {
             declared.push(from_assign(assign, local, header, &ty));
@@ -156,21 +144,8 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
     let value = parsed.value();
     let dims = assign.child_nodes(UNPACKED_DIMENSION).collect::<Vec<_>>();
     let ty = if !dims.is_empty() && !matches!(declared, ParamType::Type) {
-        // In an unpacked array, implicit elements are scalar logic even when
-        // a signing is written. Scalar parameters can infer the RHS width.
-        let element = match declared {
-            ParamType::Inferred => ParamType::Integer {
-                element: Element::Logic,
-                sign: None,
-            },
-            ParamType::Signing(sign) => ParamType::Integer {
-                element: Element::Logic,
-                sign: Some(*sign),
-            },
-            ty => ty.clone(),
-        };
         ParamType::Array {
-            element: Box::new(element),
+            element: Box::new(declared.clone()),
             dims,
         }
     } else {
@@ -195,7 +170,7 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
 pub fn collect_specparam(decl: &ast::SpecparamDecl, in_specify: bool) -> Vec<Declared> {
     let node = decl.syntax();
     let ty = if node.child_node(DIMENSION).is_some() {
-        declared_type(node)
+        kind_of_declaration(node)
     } else {
         ParamType::Inferred
     };
@@ -227,92 +202,17 @@ fn is_one_name(data_type: &SyntaxNode) -> bool {
         && data_type.child_nodes(DIMENSION).next().is_none()
 }
 
-/// The type the declaration before the assignments names.
-fn declared_type(list: &SyntaxNode) -> ParamType {
-    let decl = iapyx_syntax::ast::ParamDecl::from_syntax(list.clone());
-    if decl.is_type() {
-        return ParamType::Type;
-    }
-    // A `signed` or `unsigned` written in the declaration, before the names.
-    let explicit = list
-        .descendant_tokens()
-        .take_while(|token| token.kind() != EQ)
-        .find_map(|token| match token.kind() {
-            KW_signed => Some(Sign::Signed),
-            KW_unsigned => Some(Sign::Unsigned),
-            _ => None,
-        });
-    // The element the type keyword before the names names. An integer
-    // element gives the parameter its bits, its signing and its state.
-    let element = list
-        .children_with_tokens()
-        .take_while(|element| element.kind() != PARAM_ASSIGN)
-        .filter_map(iapyx_syntax::SyntaxElement::into_token)
-        .find_map(|token| crate::elab::element_of(token.kind()));
-    let integer = element.filter(|element| element.bits().is_some());
-    let typed = list.child_node(DATA_TYPE);
-    // A type that is one name is read when the parameter is resolved: it
-    // names a type parameter of the scope, or it is reported as a type this
-    // stage does not resolve.
-    if let Some(named) = typed.as_ref().filter(|node| is_one_name(node)) {
-        if explicit.is_some() {
-            return ParamType::Unsupported("a parameter of a named type with a signing");
-        }
-        if list.child_nodes(DIMENSION).next().is_some() {
-            return ParamType::Unsupported("a parameter of a named type with a range");
-        }
-        return ParamType::Named {
-            data_type: named.clone(),
-        };
-    }
-    // A typedef or class-scoped name is not an inferred type: its width and
-    // sign come from the declaration it names, which is not resolved yet.
-    if typed
-        .as_ref()
-        .is_some_and(|node| node.child_node(PATH_EXPR).is_some())
-    {
-        return ParamType::Unsupported("a parameter of a named type");
-    }
-    // An inline packed `struct`, `union` or `enum` fixes the width of the
-    // value just as a named type does, and the declaration it sits in is not
-    // resolved yet either.
-    if typed.as_ref().is_some_and(|node| {
-        [STRUCT_DECL, UNION_DECL, ENUM_DECL]
-            .into_iter()
-            .any(|kind| node.child_node(kind).is_some())
-    }) {
-        return ParamType::Unsupported("a parameter of an inline struct, union or enum type");
-    }
-    let mut ranges = list
-        .child_nodes(DIMENSION)
-        .chain(typed.iter().flat_map(|node| node.child_nodes(DIMENSION)));
-    if ranges.nth(1).is_some() {
-        return ParamType::Unsupported("a multidimensional packed parameter");
-    }
-    if let Some(range) = decl.range() {
-        let mut bounds = iapyx_syntax::ast::exprs(&range);
-        if let (Some(msb), Some(lsb)) = (bounds.next(), bounds.next()) {
-            return ParamType::Range {
-                msb,
-                lsb,
-                signed: explicit == Some(Sign::Signed) || decl.is_signed(),
-                two_state: integer.is_some_and(|element| !element.is_four_state()),
-            };
-        }
-    }
-    match element {
-        Some(element @ (Element::Real | Element::ShortReal | Element::RealTime)) => {
-            ParamType::Real(element)
-        }
-        Some(Element::String) => ParamType::String,
-        Some(element) if element.bits().is_some() => ParamType::Integer {
-            element,
-            sign: explicit,
-        },
-        _ => match explicit {
-            Some(sign) => ParamType::Signing(sign),
-            None => ParamType::Inferred,
-        },
+/// What the declaration before the assignments says of the type, by its
+/// syntax alone. A written type is read where the parameter is resolved.
+fn kind_of_declaration(list: &SyntaxNode) -> ParamType {
+    if iapyx_syntax::ast::ParamDecl::from_syntax(list.clone()).is_type() {
+        ParamType::Type
+    } else if let Some(sign) = signing_only(list) {
+        ParamType::Signing(sign)
+    } else if writes_type(list) {
+        ParamType::Written(list.clone())
+    } else {
+        ParamType::Inferred
     }
 }
 
@@ -350,9 +250,6 @@ pub(crate) enum ResolvedType {
     },
     Error,
 }
-
-/// The widest packed range a parameter takes.
-const MAX_BITS: i128 = 1 << 22;
 
 impl ResolvedType {
     /// The bits an integral value takes.
@@ -406,44 +303,83 @@ impl ResolvedType {
         })
     }
 
-    /// The parameter type a data type of the design makes: an integral type
-    /// with its range, a real or a string.
-    pub(crate) fn of_type(cx: &mut impl Expressions, node: &SyntaxNode, ty: &Type) -> Self {
-        let Some(width) = ty.width() else {
-            return match ty.element {
-                element @ (Element::Real | Element::ShortReal | Element::RealTime) => {
-                    Self::Real(element)
-                }
-                Element::String => Self::String,
-                _ => {
-                    unsupported_type(cx, node, "a parameter of a type that holds no value");
-                    Self::Error
-                }
-            };
+    /// The parameter type a written data type makes: an integral type with
+    /// its range, a real or a string.
+    fn of_data_type(cx: &mut impl Expressions, node: &SyntaxNode, ty: &DataType) -> Self {
+        let what = match ty {
+            DataType::Vector(vector) if vector.dims.len() <= 1 => {
+                let range = vector.dims.first();
+                return Self::Integral {
+                    width: range.map_or(vector.element.width(), |range| range.width()),
+                    sign: vector.sign,
+                    range: range.map(|range| (range.left, range.right)),
+                    two_state: vector.element.is_two_state(),
+                    element: design_element(vector.element),
+                };
+            }
+            DataType::Real(real) => return Self::Real(real_element(*real)),
+            DataType::String => return Self::String,
+            DataType::Error => return Self::Error,
+            DataType::Vector(_) | DataType::PackedArray(_) => "a multidimensional packed parameter",
+            DataType::Struct(_) | DataType::Enum(_) => {
+                "a parameter of an inline struct, union or enum type"
+            }
+            _ => "a parameter of a type that holds no value",
         };
-        if ty.packed.len() > 1 {
-            cx.unsupported_type(node, "a multidimensional packed parameter");
-            return Self::Error;
-        }
-        if i128::from(width) >= MAX_BITS {
-            cx.report(node, "a parameter range wider than 2^22 bits".to_owned());
-            return Self::Error;
-        }
-        Self::Integral {
-            width: width as u32,
-            sign: if ty.signed {
-                Sign::Signed
-            } else {
-                Sign::Unsigned
-            },
-            range: ty
-                .packed
-                .first()
-                .map(|dim| (i128::from(dim.left), i128::from(dim.right))),
-            two_state: !ty.element.is_four_state(),
-            element: ty.element,
+        cx.unsupported_type(node, what);
+        Self::Error
+    }
+}
+
+/// The element of the design an integral element of typing is.
+fn design_element(element: ElementType) -> Element {
+    match element {
+        ElementType::Bit => Element::Bit,
+        ElementType::Logic => Element::Logic,
+        ElementType::Byte => Element::Byte,
+        ElementType::Shortint => Element::ShortInt,
+        ElementType::Int => Element::Int,
+        ElementType::Longint => Element::LongInt,
+        ElementType::Integer => Element::Integer,
+        ElementType::Time => Element::Time,
+    }
+}
+
+fn real_element(real: RealType) -> Element {
+    match real {
+        RealType::Real => Element::Real,
+        RealType::Shortreal => Element::ShortReal,
+        RealType::Realtime => Element::RealTime,
+    }
+}
+
+/// Whether the data type `node` writes has a packed dimension of its own.
+fn writes_dimension(node: &SyntaxNode) -> bool {
+    node.child_node(DIMENSION).is_some()
+        || node
+            .child_node(DATA_TYPE)
+            .is_some_and(|inner| writes_dimension(&inner))
+}
+
+/// The data type `node` writes. An integer atom type, a real, a string or an
+/// event takes no packed dimension (IEEE 1800-2017 §7.4.1, Annex A.2.2.1),
+/// which the typing layer's reader accepts.
+fn read_type(cx: &mut impl Expressions, node: &SyntaxNode) -> Option<DataType> {
+    let ty = cx.written_type(node)?;
+    if writes_dimension(node) {
+        let keyword = match &ty {
+            DataType::Vector(vector) if vector.element.width() > 1 => Some(vector.element.name()),
+            DataType::Real(real) => Some(real.name()),
+            DataType::String => Some("string"),
+            DataType::Event => Some("event"),
+            _ => None,
+        };
+        if let Some(keyword) = keyword {
+            cx.report(node, format!("`{keyword}` takes no range"));
+            return None;
         }
     }
+    Some(ty)
 }
 
 fn unsupported_type(cx: &mut impl Expressions, node: &SyntaxNode, what: &str) -> Value {
@@ -451,32 +387,30 @@ fn unsupported_type(cx: &mut impl Expressions, node: &SyntaxNode, what: &str) ->
     Value::Error
 }
 
-/// The bounds `[msb:lsb]` of a packed dimension written in a data type.
-fn packed_dim(cx: &mut impl Expressions, dim: &SyntaxNode) -> Option<(i128, i128)> {
-    let mut bounds = ast::exprs(dim);
-    let (msb, lsb) = match (bounds.next(), bounds.next(), bounds.next()) {
-        (Some(msb), Some(lsb), None) => (msb, lsb),
-        _ => {
-            cx.report(dim, "a packed dimension of a parameter".to_owned());
-            return None;
-        }
+/// What a data type that is a name gives: the type the type parameter of
+/// that name holds, or a report. `None` for a data type that is no name.
+/// A report of a name this stage does not resolve stands at `at`.
+fn named_type(cx: &mut impl Expressions, data_type: &SyntaxNode, at: &SyntaxNode) -> Option<Value> {
+    let path = data_type.child_node(PATH_EXPR)?;
+    // A typedef or a class-scoped name is not resolved yet.
+    let name = path.child_text(PATH_NAME);
+    let (Some(name), true) = (name, is_one_name(data_type)) else {
+        return Some(unsupported_type(cx, at, "a parameter of a named type"));
     };
-    let (msb, lsb) = (
-        cx.expression(&msb, None).value,
-        cx.expression(&lsb, None).value,
-    );
-    match (msb.to_i128(), lsb.to_i128()) {
-        (Some(msb), Some(lsb)) => Some((msb, lsb)),
-        _ => {
-            if !matches!(msb, Value::Error) && !matches!(lsb, Value::Error) {
-                cx.report(
-                    dim,
-                    "a packed dimension whose bounds are not constant integers".to_owned(),
-                );
-            }
-            None
+    let name = super::simple_name(name);
+    Some(match cx.lookup(&name) {
+        Some(value @ Value::Type(_)) => value,
+        // Its own diagnostic was reported where it stands.
+        Some(Value::Error) => Value::Error,
+        Some(_) => {
+            cx.report(
+                &path,
+                format!("`{name}` is a value parameter and does not name a type"),
+            );
+            Value::Error
         }
-    }
+        None => unsupported_type(cx, at, "a parameter of a named type"),
+    })
 }
 
 /// The data type a type parameter names (IEEE 1800 §6.20.3, §23.10.2): an
@@ -484,74 +418,92 @@ fn packed_dim(cx: &mut impl Expressions, dim: &SyntaxNode) -> Option<(i128, i128
 /// packed dimensions, or the type another type parameter names.
 pub(crate) fn data_type(cx: &mut impl Expressions, node: &SyntaxNode) -> Value {
     // The parser wraps a data type that is a name once more.
-    let mut ty = ast::DataType::from_syntax(node.clone());
-    while let Some(inner) = ty.syntax().child_node(DATA_TYPE) {
-        ty = ast::DataType::from_syntax(inner);
+    let mut node = node.clone();
+    while let Some(inner) = node.child_node(DATA_TYPE) {
+        node = inner;
     }
-    let node = ty.syntax();
-    if let Some(path) = ty.type_name() {
-        if !is_one_name(node) {
-            return unsupported_type(cx, node, "a parameter of a named type");
-        }
-        let Some(name) = path.syntax().child_text(PATH_NAME) else {
-            return Value::Error;
-        };
-        let name = super::simple_name(name);
-        return match cx.lookup(&name) {
-            Some(value @ Value::Type(_)) => value,
-            // Its own diagnostic was reported where it stands.
-            Some(Value::Error) => Value::Error,
-            Some(_) => {
-                cx.report(
-                    path.syntax(),
-                    format!("`{name}` is a value parameter and does not name a type"),
-                );
-                Value::Error
-            }
-            None => unsupported_type(cx, node, "a parameter of a named type"),
-        };
+    if let Some(value) = named_type(cx, &node, &node) {
+        return value;
     }
-    let Some(element) = node
-        .first_token()
-        .and_then(|token| crate::elab::element_of(token.kind()))
-    else {
-        return unsupported_type(
-            cx,
-            node,
-            "a type parameter whose data type is a struct, a union, an enum, a class or a chhandle",
-        );
-    };
-    let mut packed = Vec::new();
-    for dim in ty.packed_dimensions() {
-        let Some((msb, lsb)) = packed_dim(cx, &dim) else {
-            return Value::Error;
-        };
-        let (Ok(msb), Ok(lsb)) = (i64::try_from(msb), i64::try_from(lsb)) else {
-            cx.report(
-                &dim,
-                "a packed dimension whose bounds are not 64-bit integers".to_owned(),
-            );
-            return Value::Error;
-        };
-        packed.push(Dim::new(msb, lsb));
-    }
-    if !packed.is_empty() && !matches!(element, Element::Logic | Element::Bit) {
-        cx.report(node, format!("`{}` takes no range", element.name()));
+    // A data type that is missing is a syntax error, already reported.
+    if node.text().trim().is_empty() {
         return Value::Error;
     }
-    let signed = node
-        .descendant_tokens()
-        .find_map(|token| match token.kind() {
-            KW_signed => Some(true),
-            KW_unsigned => Some(false),
-            _ => None,
-        })
-        .unwrap_or_else(|| element.is_signed_by_default());
-    Value::Type(Type {
-        element,
-        packed,
-        unpacked: Vec::new(),
-        signed,
+    let Some(ty) = read_type(cx, &node) else {
+        return Value::Error;
+    };
+    let ty = match ty {
+        DataType::Vector(VectorType {
+            element,
+            sign,
+            dims,
+        }) => {
+            let mut packed = Vec::new();
+            for range in dims {
+                let (Ok(left), Ok(right)) = (i64::try_from(range.left), i64::try_from(range.right))
+                else {
+                    cx.report(
+                        &node,
+                        "a packed dimension whose bounds are not 64-bit integers".to_owned(),
+                    );
+                    return Value::Error;
+                };
+                packed.push(Dim::new(left, right));
+            }
+            Type {
+                element: design_element(element),
+                packed,
+                unpacked: Vec::new(),
+                signed: sign == Sign::Signed,
+            }
+        }
+        DataType::Real(real) => Type::of(real_element(real)),
+        DataType::String => Type::of(Element::String),
+        DataType::Event => Type::of(Element::Event),
+        DataType::Error => return Value::Error,
+        _ => return unsupported_type(
+            cx,
+            &node,
+            "a type parameter whose data type is a struct, a union, an enum, a class or a chhandle",
+        ),
+    };
+    Value::Type(ty)
+}
+
+/// The type of a parameter declared with a written data type.
+fn resolve_written(
+    cx: &mut impl Expressions,
+    list: &SyntaxNode,
+    node: &SyntaxNode,
+) -> ResolvedType {
+    let named = list
+        .child_node(DATA_TYPE)
+        .filter(|typed| typed.child_node(PATH_EXPR).is_some());
+    let ty = match named {
+        None => read_type(cx, list),
+        // A type that is one name is the type the name holds; no signing and
+        // no dimension around it is elaborated yet.
+        Some(typed) => {
+            let signed = list
+                .children_with_tokens()
+                .take_while(|element| element.kind() != PARAM_ASSIGN)
+                .any(|element| matches!(element.kind(), SIGNING | KW_signed | KW_unsigned));
+            if signed {
+                cx.unsupported_type(node, "a parameter of a named type with a signing");
+                None
+            } else if list.child_node(DIMENSION).is_some() {
+                cx.unsupported_type(node, "a parameter of a named type with a range");
+                None
+            } else {
+                match named_type(cx, &typed, node) {
+                    Some(Value::Type(ty)) => Some(const_fn::data_type(&ty)),
+                    _ => None,
+                }
+            }
+        }
+    };
+    ty.map_or(ResolvedType::Error, |ty| {
+        ResolvedType::of_data_type(cx, node, &ty)
     })
 }
 
@@ -559,105 +511,53 @@ pub(crate) fn data_type(cx: &mut impl Expressions, node: &SyntaxNode) -> Value {
 /// (IEEE 1800 §6.7). An array parameter holds at most [`MAX_ELEMENTS`]
 /// elements in all; `inner` is how many the dimensions written after this
 /// one hold.
-fn unpacked_dim(cx: &mut impl Expressions, dim: &SyntaxNode, inner: usize) -> Option<(i128, i128)> {
-    let dimension = ast::UnpackedDimension::from_syntax(dim.clone());
-    if dimension.is_unbounded() || dimension.is_queue() || dimension.is_associative() {
+fn array_bounds(cx: &mut impl Expressions, dim: &SyntaxNode, inner: usize) -> Option<(i128, i128)> {
+    let ArrayDimension::Fixed(range) = cx.unpacked_dimension(dim)? else {
         cx.unsupported_type(
             dim,
             "an array parameter of a dynamic, a queue or an associative dimension",
         );
         return None;
-    }
-    let found = if let Some(size) = dimension.size() {
-        let size = cx.expression(&size, None).value;
-        match size.to_i128() {
-            Some(size) if size > 0 => Some((0, size - 1)),
-            Some(_) => {
-                cx.report(dim, "an unpacked array size must be positive".to_owned());
-                None
-            }
-            None if matches!(size, Value::Error) => None,
-            None => {
-                cx.report(
-                    dim,
-                    "an array dimension whose size is not a constant integer".to_owned(),
-                );
-                None
-            }
-        }
-    } else {
-        let bounds: Vec<SyntaxNode> = dimension.range().collect();
-        match bounds.as_slice() {
-            [left, right] => {
-                let (left, right) = (
-                    cx.expression(left, None).value,
-                    cx.expression(right, None).value,
-                );
-                match (left.to_i128(), right.to_i128()) {
-                    (Some(left), Some(right)) => Some((left, right)),
-                    _ => {
-                        if !matches!(left, Value::Error) && !matches!(right, Value::Error) {
-                            cx.report(
-                                dim,
-                                "an array dimension whose bounds are not constant integers"
-                                    .to_owned(),
-                            );
-                        }
-                        None
-                    }
-                }
-            }
-            _ => {
-                cx.report(dim, "an array dimension of a parameter".to_owned());
-                None
-            }
-        }
     };
-    if let Some((left, right)) = found {
-        let count = left.abs_diff(right).saturating_add(1);
-        if count.saturating_mul(inner as u128) > MAX_ELEMENTS as u128 {
-            cx.report(
-                dim,
-                format!("an array parameter with more than {MAX_ELEMENTS} elements"),
-            );
-            return None;
-        }
+    let count = range.left.abs_diff(range.right).saturating_add(1);
+    if count.saturating_mul(inner as u128) > MAX_ELEMENTS as u128 {
+        cx.report(
+            dim,
+            format!("an array parameter with more than {MAX_ELEMENTS} elements"),
+        );
+        return None;
     }
-    found
+    Some((range.left, range.right))
 }
 
 /// Resolve packed bounds in the declaring scope before evaluating the value.
-pub(crate) fn resolve_type(
+pub(crate) fn resolve_param_type(
     cx: &mut impl Expressions,
     ty: &ParamType,
     node: &SyntaxNode,
 ) -> ResolvedType {
     match ty {
         ParamType::Inferred => ResolvedType::Inferred { two_state: false },
-        ParamType::Unsupported(what) => {
-            cx.unsupported_type(node, what);
-            ResolvedType::Error
-        }
-        ParamType::Real(element) => ResolvedType::Real(*element),
-        ParamType::String => ResolvedType::String,
         ParamType::Type => ResolvedType::Type,
         ParamType::Signing(sign) => ResolvedType::Signing(*sign),
-        ParamType::Named { data_type: named } => match data_type(cx, named) {
-            Value::Type(base) => ResolvedType::of_type(cx, node, &base),
-            _ => ResolvedType::Error,
-        },
-        // The element an integer parameter names always has bits.
-        ParamType::Integer { element, sign } => {
-            ResolvedType::of_integer(*element, *sign).unwrap_or(ResolvedType::Error)
-        }
+        ParamType::Written(list) => resolve_written(cx, list, node),
         ParamType::Array { element, dims } => {
-            let mut ty = resolve_type(cx, element, node);
+            // In an unpacked array, implicit elements are scalar logic even
+            // when a signing is written.
+            let logic = |sign| {
+                ResolvedType::of_integer(Element::Logic, sign).unwrap_or(ResolvedType::Error)
+            };
+            let mut ty = match element.as_ref() {
+                ParamType::Inferred => logic(None),
+                ParamType::Signing(sign) => logic(Some(*sign)),
+                element => resolve_param_type(cx, element, node),
+            };
             if matches!(ty, ResolvedType::Error) {
                 return ResolvedType::Error;
             }
             let mut inner = 1;
             for dim in dims.iter().rev() {
-                let Some((left, right)) = unpacked_dim(cx, dim, inner) else {
+                let Some((left, right)) = array_bounds(cx, dim, inner) else {
                     return ResolvedType::Error;
                 };
                 inner = inner.saturating_mul((left.abs_diff(right).saturating_add(1)) as usize);
@@ -668,44 +568,6 @@ pub(crate) fn resolve_type(
                 };
             }
             ty
-        }
-        ParamType::Range {
-            msb,
-            lsb,
-            signed,
-            two_state,
-        } => {
-            let msb = cx.expression(msb, None).value;
-            let lsb = cx.expression(lsb, None).value;
-            let (Some(left), Some(right)) = (msb.to_i128(), lsb.to_i128()) else {
-                if !matches!(msb, Value::Error) && !matches!(lsb, Value::Error) {
-                    cx.report(
-                        node,
-                        "a parameter range whose bounds are not constant integers".to_owned(),
-                    );
-                }
-                return ResolvedType::Error;
-            };
-            let span = left.abs_diff(right);
-            if span >= MAX_BITS as u128 {
-                cx.report(node, "a parameter range wider than 2^22 bits".to_owned());
-                return ResolvedType::Error;
-            }
-            ResolvedType::Integral {
-                width: span as u32 + 1,
-                sign: if *signed {
-                    Sign::Signed
-                } else {
-                    Sign::Unsigned
-                },
-                range: Some((left, right)),
-                two_state: *two_state,
-                element: if *two_state {
-                    Element::Bit
-                } else {
-                    Element::Logic
-                },
-            }
         }
     }
 }

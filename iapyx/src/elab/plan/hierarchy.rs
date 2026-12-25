@@ -20,7 +20,7 @@ use super::{
     GenerateConstruct, Loc, Origin, Parameter, Plan, Scope, ScopeId, ScopeKind, ScopeSegment,
     Section, Specparam, ValueSource,
 };
-use crate::typing::data_type::DataType;
+use crate::typing::data_type::{ArrayDimension, DataType};
 use crate::typing::{CaseComparison, DontCares, SELF};
 
 /// The most iterations a loop generate construct may take, and the most
@@ -696,6 +696,24 @@ impl Expressions for Context<'_> {
         self.record(read)
     }
 
+    fn written_type(&mut self, node: &SyntaxNode) -> Option<DataType> {
+        let read = const_fn::type_in_building(self, node, |evaluator| {
+            const_fn::written_type(evaluator, node)
+        });
+        self.builder.diagnostics.extend(read.diagnostics);
+        self.builder.ran.extend(read.ran);
+        read.found
+    }
+
+    fn unpacked_dimension(&mut self, node: &SyntaxNode) -> Option<ArrayDimension> {
+        let read = const_fn::type_in_building(self, node, |evaluator| {
+            const_fn::written_dimension(evaluator, node)
+        });
+        self.builder.diagnostics.extend(read.diagnostics);
+        self.builder.ran.extend(read.ran);
+        read.found
+    }
+
     fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read {
         let read = const_fn::expression_in_width(self, node, width);
         self.record(read)
@@ -907,7 +925,7 @@ impl Builder {
             scope,
             in_specparam: false,
         };
-        let ty = param::resolve_type(&mut cx, &ty, &decl);
+        let ty = param::resolve_param_type(&mut cx, &ty, &decl);
         if !cx.builder.applying {
             // resolve() isolated this parameter's calls. Only its type has been read so far.
             cx.builder.scopes[scope].params[index]
@@ -1014,7 +1032,7 @@ impl Builder {
             return ResolvedType::Error;
         }
         specparam.resolving_type = true;
-        let ty = param::resolve_type(
+        let ty = param::resolve_param_type(
             &mut Context {
                 builder: self,
                 design,

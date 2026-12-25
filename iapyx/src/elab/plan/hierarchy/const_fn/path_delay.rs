@@ -3,12 +3,15 @@
 //! them (IEEE 1800 §11.11, §30.5). The hierarchy already holds the typical
 //! values.
 
-use super::{binding, definition, in_width, loc, read, Evaluation, ExpressionResult, Scopes};
+use super::{
+    binding, definition, in_width, loc, read, type_read, written_dimension, written_type,
+    Evaluation, ExpressionResult, Scopes,
+};
 use crate::design::{Code, Diagnostic, Section};
 use crate::elab::plan::param::{self, Expressions, Read};
 use crate::elab::plan::{ScopeId, Value};
+use crate::typing::data_type::{ArrayDimension, DataType};
 use crate::typing::scope::{Binding, DelayCorner};
-use crate::typing::DataType;
 use iapyx_syntax::SyntaxNode;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -151,6 +154,22 @@ impl Initializer<'_, '_> {
 impl Expressions for Initializer<'_, '_> {
     fn expression(&mut self, node: &SyntaxNode, target: Option<&DataType>) -> Read {
         self.record(read(self.scopes, self.id, node, target))
+    }
+
+    fn written_type(&mut self, node: &SyntaxNode) -> Option<DataType> {
+        let read = type_read(self.scopes, self.id, node, |evaluator| {
+            written_type(evaluator, node)
+        });
+        self.diagnostics.borrow_mut().extend(read.diagnostics);
+        read.found
+    }
+
+    fn unpacked_dimension(&mut self, node: &SyntaxNode) -> Option<ArrayDimension> {
+        let read = type_read(self.scopes, self.id, node, |evaluator| {
+            written_dimension(evaluator, node)
+        });
+        self.diagnostics.borrow_mut().extend(read.diagnostics);
+        read.found
     }
 
     fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read {

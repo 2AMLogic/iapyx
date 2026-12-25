@@ -5960,7 +5960,9 @@ endmodule"#,
     assert_eq!(
         messages,
         [
-            "the constant would be 1048577 bits wide: the widest a value may be is 1048576",
+            // The word's own type is refused before the pattern is read
+            // (IEEE 1800-2017 §6.9.1 lets the width be limited).
+            "the type is too wide",
             "the constant would be 1048832 bits wide: the widest a value may be is 1048576",
         ]
     );

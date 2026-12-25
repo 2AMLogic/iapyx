@@ -184,6 +184,60 @@ fn name_of(node: &SyntaxNode) -> Option<String> {
     node.child_text(SyntaxKind::NAME).map(str::to_owned)
 }
 
+/// Whether a declaration writes a signing and nothing else of a type, as
+/// `parameter signed P = 1` does: the parameter then has the type of its
+/// value, signed.
+pub(crate) fn signing_only(node: &SyntaxNode) -> Option<Sign> {
+    let mut signing = None;
+    for element in node.children_with_tokens() {
+        if element.is_trivia()
+            || element.kind() == SyntaxKind::ATTRIBUTE
+            || is_declaration_keyword(element.kind())
+        {
+            continue;
+        }
+        match &element {
+            SyntaxElement::Node(child) => match child.kind() {
+                SyntaxKind::SIGNING => {
+                    signing = Some(if child.first_token_text() == Some("signed") {
+                        Sign::Signed
+                    } else {
+                        Sign::Unsigned
+                    });
+                }
+                // The assignments and the type of another form end it.
+                SyntaxKind::PARAM_ASSIGN | SyntaxKind::NAME => break,
+                _ => return None,
+            },
+            SyntaxElement::Token(token) => match token.kind() {
+                SyntaxKind::KW_signed => signing = Some(Sign::Signed),
+                SyntaxKind::KW_unsigned => signing = Some(Sign::Unsigned),
+                kind if is_declaration_keyword(kind) => {}
+                SyntaxKind::NAME | SyntaxKind::EQ => break,
+                _ => return None,
+            },
+        }
+    }
+    signing
+}
+
+/// Whether a declaration writes anything of a type before its names: a type
+/// keyword, a type name, a range or a signing.
+pub(crate) fn writes_type(node: &SyntaxNode) -> bool {
+    node.children_with_tokens()
+        .find(|element| {
+            !element.is_trivia()
+                && element.kind() != SyntaxKind::ATTRIBUTE
+                && !is_declaration_keyword(element.kind())
+        })
+        .is_some_and(|element| {
+            !matches!(
+                element.kind(),
+                SyntaxKind::PARAM_ASSIGN | SyntaxKind::NAME | SyntaxKind::SEMI
+            )
+        })
+}
+
 /// The type a parameter declaration writes before its names (IEEE
 /// 1364-2005 §3.11): a signing alone, as `parameter signed P` writes, or
 /// the type it writes, and `None` for the one it does not write.
@@ -191,7 +245,7 @@ fn parameter_type(
     evaluator: &mut Evaluator<'_>,
     node: &SyntaxNode,
 ) -> (Option<Sign>, Option<DataType>) {
-    let signing = evaluator.signing_only(node);
+    let signing = signing_only(node);
     let written = if signing.is_some() {
         None
     } else {
@@ -1445,43 +1499,6 @@ impl Evaluator<'_> {
             (ty, read)
         };
         Some((name, Binding::constant(ty, value)))
-    }
-
-    /// Whether a declaration writes a signing and nothing else of a type, as
-    /// `parameter signed P = 1` does: the parameter then has the type of its
-    /// value, signed.
-    pub(crate) fn signing_only(&mut self, node: &SyntaxNode) -> Option<Sign> {
-        let mut signing = None;
-        for element in node.children_with_tokens() {
-            if element.is_trivia()
-                || element.kind() == SyntaxKind::ATTRIBUTE
-                || is_declaration_keyword(element.kind())
-            {
-                continue;
-            }
-            match &element {
-                SyntaxElement::Node(child) => match child.kind() {
-                    SyntaxKind::SIGNING => {
-                        signing = Some(if child.first_token_text() == Some("signed") {
-                            Sign::Signed
-                        } else {
-                            Sign::Unsigned
-                        });
-                    }
-                    // The assignments and the type of another form end it.
-                    SyntaxKind::PARAM_ASSIGN | SyntaxKind::NAME => break,
-                    _ => return None,
-                },
-                SyntaxElement::Token(token) => match token.kind() {
-                    SyntaxKind::KW_signed => signing = Some(Sign::Signed),
-                    SyntaxKind::KW_unsigned => signing = Some(Sign::Unsigned),
-                    kind if is_declaration_keyword(kind) => {}
-                    SyntaxKind::NAME | SyntaxKind::EQ => break,
-                    _ => return None,
-                },
-            }
-        }
-        signing
     }
 
     /// A function's return type: what `function` writes before the name, or
