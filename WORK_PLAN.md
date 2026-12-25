@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T05:04:00Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T08:19:31Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -27,20 +27,19 @@ _None._
 - **#11**: [Epic #7] Pass-rate report published on every merge
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
+- **#868**: Read a macro name after `elsif` and remove the preprocessor's expression evaluator, which silently drops legal code on the directive's line
+- **#966**: Remove the second reading of a parameter override in lowering: it refuses `$bits(int)`, `inside`, `type(...)` and `S.len` written in `#( )`
+- **#1007**: Take each non-ANSI argument's type from the typing layer and remove elaboration's look-ahead, which gives wrong widths without a message
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
-- **#753**: Keep one time-scale model in the iapyx crate: one timeunit declaration reader, and no parallel TimeUnit, Measure and TimeScale in typing
+- **#757**: Verilog-2005 mode reads an empty parameter port list `#()` that IEEE 1364-2005 does not have
 - **#760**: Compare identifiers by one key in the iapyx crate: retire name resolution's own escaped-identifier rule in favour of identifier_key
-- **#805**: Read a parameter's declared type through the typing layer's type reader and retire the elaborator's own in elab/plan/param.rs
-- **#868**: Read a macro name after `elsif` and remove the preprocessor's expression evaluator, which silently drops legal code on the directive's line
 - **#966**: Remove the second reading of a parameter override in lowering: it refuses `$bits(int)`, `inside`, `type(...)` and `S.len` written in `#( )`
 - **#1007**: Take each non-ANSI argument's type from the typing layer and remove elaboration's look-ahead, which gives wrong widths without a message
-- **#1100**: Read SDF 3.0 files into typed delay and timing-check tables
-- **#1101**: Format $display-family text from four-state values
 - **#1102**: Write four-state VCD files and round-trip them through the result comparator's reader
 - **#1103**: Read and write $readmemh and $readmemb memory files
 
@@ -58,13 +57,17 @@ Issues currently being built (`loom:building`).
 - **#18**: [Epic #17] Architecture note: the kernel
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
-- **#757**: Verilog-2005 mode reads an empty parameter port list `#()` that IEEE 1364-2005 does not have
+- **#753**: Keep one time-scale model in the iapyx crate: one timeunit declaration reader, and no parallel TimeUnit, Measure and TimeScale in typing
+- **#805**: Read a parameter's declared type through the typing layer's type reader and retire the elaborator's own in elab/plan/param.rs
+- **#868**: Read a macro name after `elsif` and remove the preprocessor's expression evaluator, which silently drops legal code on the directive's line
+- **#1100**: Read SDF 3.0 files into typed delay and timing-check tables
+- **#1101**: Format $display-family text from four-state values
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#1108**: Read a parameter's declared type through the typing layer (#805)
 
 ## Approved (Awaiting Merge)
 
@@ -104,11 +107,11 @@ Issues carrying `loom:curated`.
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 3 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 11 |
-| In Progress (`loom:building`) | 5 |
+| Important | 6 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 7 |
+| In Progress (`loom:building`) | 9 |
 | Held, no other bucket | 4 |
-| PRs awaiting review | 0 |
+| PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 2 |
 | Curated | 8 |
 | Architect / Hermit proposals | 1 |
