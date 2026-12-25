@@ -23448,6 +23448,124 @@ fn a_method_without_parentheses_is_checked_as_the_call_with_them_is() {
     assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
 }
 
+/// A count of arguments no method takes is an error whether or not its
+/// statement runs, once, at the call or at the name written without
+/// parentheses (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.9, §7.10.2).
+#[test]
+fn a_method_in_a_statement_that_does_not_run_has_its_arguments_counted() {
+    let source = |body: &str| {
+        format!(
+            "module m; typedef enum {{A, B}} e_t; function automatic int f(); int q[$]; \
+             int qq[$][$]; int d[]; int a[string]; string s; string k; e_t e; int x; \
+             {body} return 1; endfunction localparam int R = f(); endmodule"
+        )
+    };
+    for (body, at, message) in [
+        (
+            "if (0) q.push_back();",
+            "q.push_back()",
+            "takes 1 argument, not 0",
+        ),
+        (
+            "if (0) q.push_back;",
+            "push_back",
+            "call it with parentheses",
+        ),
+        (
+            "if (0) q.insert(1);",
+            "q.insert(1)",
+            "takes 2 arguments, not 1",
+        ),
+        (
+            "if (0) q.delete(1, 2);",
+            "q.delete(1, 2)",
+            "takes 0 or 1 arguments, not 2",
+        ),
+        (
+            "if (0) d.delete(0);",
+            "d.delete(0)",
+            "takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = q.size(3);",
+            "q.size(3)",
+            "takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = q.pop_front(1);",
+            "q.pop_front(1)",
+            "takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = qq[$].size(3);",
+            "qq[$].size(3)",
+            "takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = a.exists();",
+            "a.exists()",
+            "takes 1 argument, not 0",
+        ),
+        (
+            "if (0) x = s.len(3);",
+            "s.len(3)",
+            "takes no arguments, not 1",
+        ),
+        ("if (0) s.putc();", "s.putc()", "takes 2 arguments, not 0"),
+        ("if (0) x = s.getc;", "getc", "call it with parentheses"),
+        (
+            "if (0) e = e.next(1, 2);",
+            "e.next(1, 2)",
+            "takes 0 or 1 arguments, not 2",
+        ),
+        (
+            "if (0) begin int y = q.size(3); end",
+            "q.size(3)",
+            "takes no arguments, not 1",
+        ),
+        (
+            "while (0) q.push_back();",
+            "q.push_back()",
+            "takes 1 argument, not 0",
+        ),
+        (
+            "x = 0 ? q.size(3) : 1;",
+            "q.size(3)",
+            "takes no arguments, not 1",
+        ),
+        // Where the statement runs the mistake is reported once too.
+        ("q.push_back();", "q.push_back()", "takes 1 argument, not 0"),
+        ("x = q.size(3);", "q.size(3)", "takes no arguments, not 1"),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{body}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", error.message);
+    }
+
+    // Calls that give each method what it takes, and members of a struct
+    // that have the names of methods, are left alone.
+    for body in [
+        "if (0) begin q.push_back(1); q.insert(0, 1); q.delete(); q.delete(0); end",
+        "if (0) begin q.delete; q.pop_front; d.delete; a.delete; a.delete(\"a\"); end",
+        "if (0) x = q.size + q.size() + d.size() + a.num + a.exists(\"a\") + a.first(k);",
+        "if (0) x = qq[$].size() + s.len + s.substr(0, 1).len() + e.next(1) + e.prev;",
+        "if (0) x = $bits(q.size) + $bits(q.size());",
+        "begin struct { int size; int getc; } t; if (0) x = t.size + t.getc; end",
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source(body));
+        assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+    }
+}
+
 /// `pop_front` and `pop_back` written as an operand of a larger expression
 /// in a constant function give the element they remove, in its type, and
 /// the queue loses it where the call is written: before the operands after

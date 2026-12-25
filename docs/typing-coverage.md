@@ -4420,6 +4420,15 @@ arrays of no elements, one element and multiple elements. The values of a
 constant of either type, of a bounded queue and the errors are checked
 against the standard by the rule tests in `tests/typing_sv.rs`.
 
+A miscounted method in a statement that does not run is refused too, of a
+string, an enum and an array alike: `if (0) q.push_back();`, `if (0) x =
+q.size(3);`, `if (0) x = s.getc;`. Verilator 5.054 refuses each of the 12
+functions of
+`verilator_refuses_a_miscounted_method_in_a_statement_that_does_not_run`;
+Icarus Verilog 13.0, asked of the same bodies on 2026-12-25, reads all but
+the one of an associative array, which it refuses for another reason
+(`Type names are not valid expressions here`).
+
 ### Associative arrays
 
 An associative array holds the entries a write gives it by key (IEEE

@@ -338,6 +338,15 @@ parentheses (`Evaluator::no_arguments`). Icarus Verilog 13.0 and Verilator
 5.054 read the spellings without parentheses at run time, and part on which
 of two pops in one expression comes first: this crate reads the left one
 first, as Icarus Verilog does.
+The count of the arguments of a method does not depend on whether its
+statement runs. `Frame::check_method_arguments` walks a function body
+before it runs, types the receiver of each method of a variable of the
+function and checks the count, with parentheses or without them, reading no
+argument; the operand of a type query is not checked. Verilator 5.054
+refuses a miscounted call in a branch that is not taken, and Icarus Verilog
+13.0 reads it. A method of a constant of the scope, and a name that is no
+method of its receiver, are still reported only where the statement is
+typed.
 A branch of a conditional that is not taken pops nothing. Under an
 ambiguous condition both arms are read, as the arms of a real or a string
 conditional are, and arms of an unpacked type give their common value when

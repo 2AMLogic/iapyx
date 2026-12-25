@@ -35,7 +35,7 @@ use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
     array_receiver, array_written, bare_write_name, deferred_array_method, dotted_method_name,
     gives_no_value, iterated_key, method_of, putc, sorted_keys, string_byte, string_written,
-    writing_method, ArrayMethod, Method,
+    wildcard_index, writing_method, ArrayMethod, Method,
 };
 use crate::typing::operators::Operand;
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
@@ -1372,6 +1372,7 @@ impl<'a> Evaluator<'a> {
                     | SyntaxKind::EXPR_STMT
                     | SyntaxKind::ASSIGN_PATTERN
             ) || bare_write(&node).is_some()
+                || names_method(&node)
         }) {
             // Nested calls made while checking declarations share the same
             // allowance, including calls that check headers of their own.
@@ -2551,6 +2552,13 @@ impl Frame<'_> {
         expression: &SyntaxNode,
     ) {
         use SyntaxKind::*;
+        // The other modes type the expression, and each call with it. A
+        // miscounted call is reported once, so nothing types it again.
+        if mode == FrameMode::CheckDeclarations
+            && !self.check_method_arguments(evaluator, expression)
+        {
+            return;
+        }
         let mut check_calls_only = mode == FrameMode::CheckDeclarations;
         let mut calls = Vec::new();
         let mut pending = vec![expression.clone()];
@@ -2576,6 +2584,85 @@ impl Frame<'_> {
         } else {
             self.read_for_check(evaluator, mode, |inner| inner.type_of(expression));
         }
+    }
+
+    /// The count of the arguments of each method of a variable of the
+    /// function that `expression` calls, with parentheses or without them,
+    /// whether or not its statement runs (IEEE 1800-2017 §6.16, §6.19.5,
+    /// §7.5, §7.9, §7.10.2). Only the receiver is typed: no argument is
+    /// read. `false` when a call was reported.
+    fn check_method_arguments(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        expression: &SyntaxNode,
+    ) -> bool {
+        let mut valid = true;
+        let mut pending = vec![expression.clone()];
+        // The paths that name what a call calls: counted with the call.
+        let mut callees = Vec::new();
+        while let Some(node) = pending.pop() {
+            // The operand of a type query is not evaluated, as for
+            // [`bare_writes`].
+            if node.kind() == SyntaxKind::TYPE_EXPR {
+                continue;
+            }
+            let query = ast::Call::cast(node.clone()).filter(queries_a_type);
+            let start = pending.len();
+            match &query {
+                Some(query) => pending.extend(
+                    Evaluator::arguments(query)
+                        .iter()
+                        .skip(1)
+                        .map(|argument| argument.syntax().clone()),
+                ),
+                None => pending.extend(node.children()),
+            }
+            pending[start..].reverse();
+            if !names_method(&node) {
+                continue;
+            }
+            let (callee, call) = match ast::Call::cast(node.clone()) {
+                Some(call) => (call.callee(), Some(call)),
+                None if callees.contains(&node) => continue,
+                None => (ast::PathExpr::cast(node.clone()), None),
+            };
+            // A `with` clause is reported where the call is typed.
+            let Some(callee) = callee else { continue };
+            if call.is_some() {
+                callees.push(callee.syntax().clone());
+            }
+            if node.child_node(SyntaxKind::WITH_CLAUSE).is_some()
+                || callee
+                    .segments()
+                    .next()
+                    .is_none_or(|base| self.declared(&base).is_none())
+            {
+                continue;
+            }
+            let Some(name) = dotted_method_name(&callee) else {
+                continue;
+            };
+            let receiver = self.read_declarations(evaluator, |inner| {
+                inner.path_before(&callee, SELF, false, Some(&name))
+            });
+            let text = identifier_key(name.first_token_text().unwrap_or_default());
+            let Some(method) = method_of(&receiver.ty, text) else {
+                continue;
+            };
+            // The receiver's rule comes before any check of the arguments,
+            // as where the call is typed (§7.8.1).
+            if method.array_iterates().is_some() && wildcard_index(&receiver.ty) {
+                continue;
+            }
+            let counted = self.read_declarations(evaluator, |inner| match &call {
+                Some(call) => inner
+                    .method_argument_count(method, &receiver.ty, call)
+                    .is_ok(),
+                None => inner.no_arguments(method, &receiver.ty, &name).is_ok(),
+            });
+            valid &= counted;
+        }
+        valid
     }
 
     /// A method written in `expression` without its parentheses is checked
@@ -5589,6 +5676,22 @@ fn void_path(statement: &ast::ExprStmt) -> Option<ast::PathExpr> {
 /// an array before the name (IEEE 1800-2017 Annex A.8.2).
 fn bare_write(node: &SyntaxNode) -> Option<ast::PathExpr> {
     ast::PathExpr::cast(node.clone()).filter(|path| bare_write_name(path).is_some())
+}
+
+/// Whether `node` is a call whose callee ends in the name of a method, as
+/// `q.size()` does, or a path that ends in one, as `q.size` does (IEEE
+/// 1800-2017 Annex A.8.2). The name alone tells it: a member of a struct can
+/// have the same one.
+fn names_method(node: &SyntaxNode) -> bool {
+    let callee = match ast::Call::cast(node.clone()) {
+        Some(call) => call.callee(),
+        None => ast::PathExpr::cast(node.clone()),
+    };
+    callee
+        .as_ref()
+        .and_then(dotted_method_name)
+        .and_then(|name| name.first_token_text().map(str::to_owned))
+        .is_some_and(|text| Method::is_name(identifier_key(&text)))
 }
 
 /// Every path of `expression` that ends in the name of a method that writes
