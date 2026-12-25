@@ -12,6 +12,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #1110**: refactor!: keep one time-scale model and one declaration reader
+- **PR #1114**: fix(syntax): report an empty parameter port list in Verilog-2005
+- **Issue #753** (closed): Keep one time-scale model in the iapyx crate: one timeunit declaration reader, and no parallel TimeUnit, Measure and TimeScale in typing
+- **Issue #757** (closed): Verilog-2005 mode reads an empty parameter port list `#()` that IEEE 1364-2005 does not have
 - **PR #1108**: Read a parameter's declared type through the typing layer (#805)
 - **Issue #805** (closed): Read a parameter's declared type through the typing layer's type reader and retire the elaborator's own in elab/plan/param.rs
 
