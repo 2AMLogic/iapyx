@@ -38779,6 +38779,115 @@ fn a_non_ansi_port_type_reads_the_completed_type_of_an_argument_before_it() {
     assert_eq!(argument_types(&found, "f"), ["logic [1:0]", "logic [1:0]"]);
 }
 
+/// A completion that is circular is an error of a function or a task that a
+/// call reaches, with no constant call to read it, and of none that nothing
+/// calls (IEEE 1800-2017 §13.3, §13.4).
+#[test]
+fn a_circular_completion_is_reported_where_a_call_reaches_the_subroutine() {
+    for declarations in [
+        "input a; input b; reg [$bits(a)-1:0] a; reg [7:0] b;",
+        "input a; input b; reg [$bits(b)-1:0] a; reg [$bits(a)-1:0] b;",
+        "input a; reg [$bits(a)-1:0] a;",
+    ] {
+        for (what, open, close, call) in [
+            (
+                "function",
+                "function automatic int f",
+                "endfunction",
+                "$display(f(1, 1));",
+            ),
+            ("task", "task automatic f", "endtask", "f(1, 1);"),
+        ] {
+            let call = if declarations.contains("input b") {
+                call.to_owned()
+            } else {
+                call.replace("(1, 1)", "(1)")
+            };
+            let module = |statement: &str| {
+                systemverilog(&format!(
+                    "module top;\n  {open};\n    {declarations}\n    begin end\n  {close}\n  \
+                     initial {statement}\nendmodule\n"
+                ))
+            };
+            let found = module(&call);
+            let reported = problems(&found, Severity::Error);
+            assert_eq!(reported.len(), 1, "{declarations}: {}", found.render());
+            assert!(
+                reported[0].contains(&format!(
+                    "the argument `a` of the {what} is completed from a declaration"
+                )),
+                "{declarations}: {}",
+                found.render()
+            );
+            let found = module(";");
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+        }
+    }
+}
+
+/// The lowered function and task give each argument the width a constant
+/// call does: the completing declaration can read an argument completed
+/// further down, and a variable of the body reads the completed type.
+#[test]
+fn a_lowered_argument_has_the_width_of_the_completed_argument_it_reads() {
+    for (declarations, widths) in [
+        (
+            "input a; input b; reg [$bits(b)-1:0] a; reg [2:0] b;",
+            ["logic [2:0]", "logic [2:0]"],
+        ),
+        (
+            "input a; input b; localparam N = 4; reg [$bits(a)-1:0] b; localparam M = 4; \
+             reg [8-1:0] a;",
+            ["logic [7:0]", "logic [7:0]"],
+        ),
+        (
+            "input [31:0] a; input b; reg [$bits(b)-1:0] a; integer b;",
+            ["logic [31:0]", "integer"],
+        ),
+    ] {
+        for (open, close) in [
+            ("function automatic int f", "endfunction"),
+            ("function int f", "endfunction"),
+            ("task automatic f", "endtask"),
+        ] {
+            let found = systemverilog(&format!(
+                "module top;\n  {open};\n    {declarations}\n    begin end\n  {close}\n\
+                 endmodule\n"
+            ));
+            assert!(
+                found.diagnostics.is_empty(),
+                "{declarations}: {}",
+                found.render()
+            );
+            assert_eq!(argument_types(&found, "f"), widths, "{declarations}");
+        }
+    }
+    let found = systemverilog(
+        "module top;\n  function automatic int f;\n    input a; input b;\n    \
+         reg [$bits(a)-1:0] v; localparam M = 4; integer a; reg b;\n    f = $bits(v);\n  \
+         endfunction\n  initial $display(f(1, 1));\nendmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let (subroutine, _) = subroutine(&found, "f");
+    let v = design
+        .scope(subroutine.own)
+        .objects
+        .iter()
+        .map(|&id| design.object(id))
+        .find(|object| object.name == "v")
+        .expect("v");
+    assert_eq!(design.r#type(v.ty).to_string(), "logic [31:0]");
+}
+
+/// What a function reports for an argument whose completion is circular.
+fn circular(argument: &str) -> String {
+    format!(
+        "the argument `{argument}` of the function is completed from a declaration that reads \
+         the type of `{argument}` before it is complete"
+    )
+}
+
 /// A port type waits for the declarations of the body only where it needs
 /// one. An argument no declaration completes has its type already, and one
 /// written with a range keeps that range, as the declaration that completes
@@ -38989,47 +39098,43 @@ fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
         assert_eq!(argument_types(&found, "f"), types, "{body}");
     }
 
-    let refusal = "a port type that names an argument whose later declaration reads a name of \
-                   the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated \
-                   yet";
     // A circular body: the type of `a` reads the type of `x`, which reads
-    // the type of `a`. Each names `a`, at the column given.
-    for (body, column) in [
+    // the type of `a`. The error names the argument the circle is found at,
+    // at the column of the declaration that completes it.
+    for (body, argument, column) in [
         (
             "input x; input a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a; reg [$bits(a)-1:0] x;",
-            36,
+            "x",
+            69,
         ),
         // Circular too: a parameter above the declaration of `a` reads `a`.
         (
             "input a; input [$bits(a)-1:0] b; localparam N = $bits(a) + 1; reg [N-1:0] a;",
-            27,
+            "a",
+            67,
         ),
         // And a variable above it that reads `a`.
         (
             "input a; input [$bits(a)-1:0] b; reg [$bits(a)-1:0] c; reg [$bits(c)-1:0] a;",
-            27,
+            "a",
+            60,
         ),
     ] {
         let found = read(body);
         assert_eq!(
             problems(&found, Severity::Error),
-            [format!("top.sv:4:{column}: {refusal}")],
+            [format!("top.sv:4:{column}: {}", circular(argument))],
             "{body}: {}",
             found.render()
         );
     }
-    // A variable above the declaration of `a` that reads the port being
-    // read: the port is refused, and the widths the body then reads give no
-    // value.
+    // Circular too: a variable above the declaration of `a` reads the port
+    // whose type reads `a`.
     let found =
         read("input a; input [$bits(a)-1:0] b; reg [$bits(b)-1:0] c; reg [$bits(c)-1:0] a;");
     assert_eq!(
         problems(&found, Severity::Error),
-        [
-            format!("top.sv:4:27: {refusal}"),
-            "top.sv:4:43: `$bits(b)-1` gave no value".to_owned(),
-            "top.sv:4:65: `$bits(c)-1` gave no value".to_owned(),
-        ],
+        [format!("top.sv:4:60: {}", circular("a"))],
         "{}",
         found.render()
     );
@@ -39038,7 +39143,6 @@ fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
     assert_eq!(
         problems(&found, Severity::Error),
         [
-            "top.sv:4:21: `$bits(a)-1` gave no value".to_owned(),
             "top.sv:4:56: `c` is a variable: a constant expression may only read \
              parameters, localparams, specparams, genvars and the members of enums"
                 .to_owned(),
@@ -39056,20 +39160,30 @@ fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert_eq!(argument_types(&found, "f"), [byte, byte, byte, byte]);
     // A member of an enum, a type and an event of the body, each reported
-    // where it stands or is read besides: none is the module's.
-    for declarations in [
-        "enum {A = 5, B} e; reg [A-1:0] a;",
-        "enum {A = 5, B} e; localparam N = A; reg [N-1:0] a;",
-        "typedef logic [7:0] T; T a;",
-        "event c; reg [$bits(c)-1:0] a;",
+    // where it stands or is read: none is the module's.
+    for (declarations, first) in [
+        ("enum {A = 5, B} e; reg [A-1:0] a;", "a struct, an enum"),
+        (
+            "enum {A = 5, B} e; localparam N = A; reg [N-1:0] a;",
+            "a struct, an enum",
+        ),
+        (
+            "typedef logic [7:0] T; T a;",
+            "a typedef in a task or a function",
+        ),
+        (
+            "event c; reg [$bits(c)-1:0] a;",
+            "`$bits` requires a fixed-size bit-stream type",
+        ),
     ] {
         let found = read(&format!("input a; input [$bits(a)-1:0] b; {declarations}"));
         let reported = problems(&found, Severity::Error);
-        assert_eq!(reported.len(), 2, "{declarations}: {}", found.render());
-        assert_eq!(
-            reported[0],
-            format!("top.sv:4:27: {refusal}"),
-            "{declarations}"
+        assert!(
+            reported
+                .first()
+                .is_some_and(|problem| problem.contains(first)),
+            "{declarations}: {}",
+            found.render()
         );
     }
 }
@@ -39203,27 +39317,16 @@ fn a_completing_declaration_reads_what_the_body_declares_above_it() {
 
     // A body that is circular stays an error: `a` reads `b`, whose type
     // reads the type of `a`, through a parameter and through a type.
-    let refusal = "a port type that names an argument whose later declaration reads a name of \
-                  the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated \
-                  yet";
-    for (body, rest) in [
-        (
-            "localparam N = $bits(b);\n    reg [N-1:0] a;",
-            &["top.sv:6:20: `$bits(b)` gave no value"][..],
-        ),
-        (
-            "localparam type T = logic [$bits(b)-1:0];\n    T a;",
-            &[
-                "top.sv:6:32: `$bits(b)-1` gave no value",
-                "top.sv:7:5: a struct, an enum, a union, a chandle or a type named by an \
-                 identifier (IEEE 1800 clause 6) is not elaborated yet",
-            ][..],
-        ),
+    for body in [
+        "localparam N = $bits(b);\n    reg [N-1:0] a;",
+        "localparam type T = logic [$bits(b)-1:0];\n    T a;",
     ] {
         let found = read("", body, ports, "f(1, 1)");
-        let mut expected = vec![format!("top.sv:5:18: {refusal}")];
-        expected.extend(rest.iter().map(|problem| (*problem).to_owned()));
-        assert_eq!(problems(&found, Severity::Error), expected, "{body}");
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:7:5: {}", circular("a"))],
+            "{body}"
+        );
     }
 }
 

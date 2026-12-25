@@ -314,11 +314,6 @@ pub(crate) struct Elaborator<'a> {
     error_attempts: usize,
     /// The syntax node each task and function was read from.
     subroutine_nodes: HashMap<SubroutineId, SyntaxNode>,
-    /// The scope of the subroutine whose ports and body are being read in
-    /// the order of the body's declarations. A parameter of it that the
-    /// type of an argument needed is declared ahead of its place there, and
-    /// a declaration before that place does not read it.
-    body_in_order: Option<ScopeId>,
     /// The scope of the plan each instance and generate block of the design
     /// was lowered from.
     plan_scopes: HashMap<ScopeId, plan::ScopeId>,
@@ -391,7 +386,6 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         report_attempts: 0,
         error_attempts: 0,
         subroutine_nodes: HashMap::new(),
-        body_in_order: None,
         plan_scopes: HashMap::new(),
         declared_twice: std::collections::HashSet::new(),
         held_duplicates: Vec::new(),
@@ -1900,10 +1894,8 @@ impl Elaborator<'_> {
             };
             let object = self.design().object(id);
             let later_variable = matches!(object.kind, ObjKind::Var | ObjKind::Net(_));
-            let later_parameter = matches!(object.kind, ObjKind::Param { .. })
-                && self.body_in_order == Some(object.scope);
             if ctx.in_process
-                && (later_variable || later_parameter)
+                && later_variable
                 && object.loc.unit == loc.unit
                 && loc.start < object.loc.start
             {

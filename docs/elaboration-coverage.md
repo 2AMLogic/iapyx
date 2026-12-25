@@ -1021,12 +1021,13 @@ table, under a heading that names the row: `What is not elaborated` and
 - A separate variable declaration completes its formal's type where the variable is declared, including bounds that depend on preceding local parameters.
 - The type of an argument can name one declared before it and read its type, `input int a, input logic [$bits(a)-1:0] b`, in an ANSI-style header and in the body, where a separate variable declaration has completed the earlier one; reading its value there is an error at the name. The argument is the one read where the scope that declares the subroutine knows the name too, as in a default.
 - An earlier argument written with a range keeps that range whatever its later declaration reads, and one named only in a type query of an operand that is not evaluated, `[(1 ? 8 : $bits(a))-1:0]`, does not hold the port back.
-- A port that needs the type of an argument reads the declaration that completes it with what the body declares above it: a type the scope around declares, the parameters and the variables the body declares, each declared ahead of its place once and reported once, and a port the body declares after the port being read, which is read once and is an argument in the order of the direction declarations.
-- The order of the body is kept (IEEE 1800 §13.3, §13.4, §6.20.2, §6.5), so a parameter or a variable the body declares below the completing declaration, or below a parameter above it that reads it, is not read by it: the name is read as it stands there, from the scope around, or reported there.
-- An argument such a parameter names is completed before it, as one the completing declaration names is.
-- A port written above a variable reads the name as it stood there, the declaration of the scope around (§6.5, §23.9), whatever the variable was declared early for the type of an argument: `input [$bits(a)+$bits(c)-1:0] b` reads the module's `c` above `reg [7:0] c;`.
-- The port is reported as not elaborated yet where that declaration, or a declaration above it, names an argument that is being completed, or an event, a type or an aggregate the body declares; none is read from the scope around in its place.
+- A task or a function takes the type of each non-ANSI argument from the typing layer, as a constant call does, before the body is read: a completing declaration and the declarations it waits for are read with what the body declares above them, so the lowered subroutine and the constant call give one width, and a variable of the body that reads an argument reads its completed type.
+- The order of the body is kept (IEEE 1800 §13.3, §13.4, §6.20.2, §6.5), so a parameter or a variable the body declares below the completing declaration is not read by it: the name is read as it stands there, from the scope around, or reported there.
+- A port written above a variable reads the name as it stood there, the declaration of the scope around (§6.5, §23.9): `input [$bits(a)+$bits(c)-1:0] b` reads the module's `c` above `reg [7:0] c;`.
+- A port whose type names what the body declares is read again once the body is declared, for what is wrong with it: a bound that reads a variable, or a range on a type that takes none.
+- With row 1 of #933, `reg [$bits(b)-1:0] a; reg [2:0] b;` after `input a; input b;`, and with its mirror, Icarus Verilog 13.0 refuses the scalar ports and Verilator 5.054 gives the widths elaboration does.
 - A body whose declarations read each other's types in a circle is an error.
+- In a task or a function that is lowered, the circle is one error at the declaration that completes the argument, reported where a call reaches the subroutine, with or without a constant call, and not for one nothing calls.
 - A declaration of the body of a constant function that reads the type of an argument the body completes below it, directly or through another declaration that waits the same way, is bound unread at its place, so that its names still hide the names around the function, and read once that argument is complete, among the names declared above it (IEEE 1800-2017 §6.5, §23.9). Before, the call gave no value with nothing that said why.
 - An argument whose completing declaration reads its own type, directly or through the declarations that wait, is one error at that declaration, and it names an argument of the circle.
 - Where a completing declaration waits for a declaration that is in error for another reason, as `reg w [zz-1:0];` and `reg w [1.5:0];` leave `w`, that error is reported alone and no circle is named after it. A circle through the type of a port, which no declaration that waits shows, is named still.
@@ -1098,6 +1099,9 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_non_ansi_port_type_reads_the_completed_type_of_an_argument_before_it`
 - `tests/elaboration.rs::a_non_ansi_port_type_waits_only_for_a_type_it_needs`
 - `tests/elaboration.rs::a_completing_declaration_reads_what_the_body_declares_above_it`
+- `tests/elaboration.rs::a_circular_completion_is_reported_where_a_call_reaches_the_subroutine`
+- `tests/elaboration.rs::a_lowered_argument_has_the_width_of_the_completed_argument_it_reads`
+- `tests/elaboration_differential.rs::a_completion_that_reads_a_later_completion_has_the_width_the_references_give`
 - `tests/elaboration.rs::a_port_type_does_not_read_the_value_of_an_argument_before_it`
 - `tests/elaboration.rs::a_port_type_reads_the_name_its_default_value_reads`
 - `tests/elaboration_differential.rs::a_port_type_that_reads_the_type_of_an_argument_is_read_as_the_references_read_it`

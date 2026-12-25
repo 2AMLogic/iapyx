@@ -8,19 +8,18 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
-use super::decl::{ConstantSite, View};
-use super::expr::binary_op;
+use super::decl::View;
 use super::hierarchical::Typed;
 use super::{direction_of, plan, Ctx, Elaborator, NonValueName};
 use crate::body_rules::{self, Body, Rule};
 use crate::design::{
-    Argument, BinaryOp, Callee, Code, Direction, Expr, ExprId, ExprKind, Initializer, Loc, ObjKind,
-    Object, ObjectId, Scope, ScopeId, Section, Select, Stmt, StmtKind, Subroutine, SubroutineId,
-    SubroutineKind, Type,
+    Argument, Callee, Code, Direction, Expr, ExprId, ExprKind, Initializer, Loc, ObjKind, Object,
+    ObjectId, Scope, ScopeId, Section, Select, Stmt, StmtKind, Subroutine, SubroutineId,
+    SubroutineKind, Type, TypeId,
 };
-use crate::elab::Diagnostic;
+use crate::elab::{Diagnostic, Severity};
+use crate::typing::const_fn::ArgumentType;
 use crate::typing::scope::identifier_key;
-use crate::typing::system::is_size_query;
 use crate::typing::{ArrayDimension, DataType, Range};
 
 /// A task or a function whose declaration elaboration read. Its body is
@@ -77,6 +76,9 @@ struct Formal {
     name: String,
     direction: Direction,
     view: View,
+    /// The type of the object, where a declaration of the body completes
+    /// the argument with one that is not the type of `view`.
+    completed: Option<TypeId>,
     /// A direction declaration with an implicit type can be completed by
     /// a separate variable declaration.
     can_complete: bool,
@@ -97,46 +99,23 @@ struct Formals {
     /// The arguments a variable declaration of the body can complete, each
     /// as its direction declaration writes it.
     incomplete: HashMap<ObjectId, View>,
-    /// The ports of the body that are read, each with what the port after
-    /// it in the same declaration inherits: the direction, the type, and
-    /// whether a variable declaration can complete it.
-    ports: Vec<(SyntaxNode, Direction, View, bool)>,
-    /// The parameter and variable declarations of the body that the type
-    /// of an argument read ahead of it. The body does not read them again.
-    read: Vec<ReadDeclaration>,
-    /// The variables the declarations of `read` declared.
-    ahead: HashSet<ObjectId>,
-    /// The arguments whose completing declaration is being read, so that
-    /// a type that names itself waits.
-    completing: Vec<ObjectId>,
-    /// The ports and the variable declarations of the body being read
-    /// ahead. One of them that is needed again is circular.
-    reading: Vec<SyntaxNode>,
+    /// The ports of the body, each with a name it declares, whose types
+    /// elaboration has not read, for [`Elaborator::check_port_types`].
+    unchecked: Vec<(SyntaxNode, SyntaxNode)>,
 }
 
-/// A declaration of the body that the type of an argument read ahead of
-/// the body.
-struct ReadDeclaration {
-    node: SyntaxNode,
-    /// The variables a variable declaration declares or completes, each as
-    /// it read it. A parameter declaration declares none.
-    variables: Vec<(String, View)>,
-    /// What was wrong with the declaration when it was read. The body
-    /// reports it in the place of the declaration, once.
-    diagnostics: Vec<Diagnostic>,
-}
-
-impl Formals {
-    /// Whether the type of an argument has read `declaration`, a parameter
-    /// or a variable declaration of the body, ahead of the body.
-    fn has_read(&self, declaration: &SyntaxNode) -> bool {
-        self.read.iter().any(|read| read.node == *declaration)
-    }
-
-    /// Whether a port or a declaration of the body is being read ahead.
-    fn is_reading(&self, declaration: &SyntaxNode) -> bool {
-        self.reading.contains(declaration)
-    }
+/// What the ports of one declaration of the body write, which a port that
+/// inherits its type takes from the port before it.
+#[derive(Clone)]
+struct PortHeader {
+    direction: Direction,
+    /// The written type, with no dimensions after a name.
+    view: View,
+    /// Whether elaboration read the dimensions of the type. It does not
+    /// where one names what the body declares.
+    evaluated: bool,
+    /// Whether a variable declaration can complete the port.
+    can_complete: bool,
 }
 
 /// One actual argument of a call.
@@ -197,53 +176,15 @@ fn path_names(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
     node.descendants().filter(|part| part.kind() == PATH_NAME)
 }
 
-/// Whether a declaration of the body other than a parameter declares the
-/// name of `key`: a port, a variable, an event, a type or a member of an
-/// enum.
-fn declares(decl: &SyntaxNode, key: &str) -> bool {
-    let named = |name: &SyntaxNode| {
-        name.first_token_text()
-            .is_some_and(|text| identifier_key(text) == key)
-    };
-    decl.child_nodes(NAME).any(|name| named(&name))
-        || decl
-            .descendants()
-            .filter(|part| part.kind() == ENUM_NAME)
-            .any(|name| named(&name))
-        || decl
-            .child_nodes(DECL_ITEM)
-            .filter_map(|declared| declared.child_node(NAME))
-            .any(|name| named(&name))
-}
-
-/// Whether a parameter declaration of the body declares the name of `key`.
-fn declares_parameter(parameter: &SyntaxNode, key: &str) -> bool {
-    plan::param::collect(&ast::ParamDecl::from_syntax(parameter.clone()), false)
-        .iter()
-        .any(|declared| identifier_key(&declared.name) == key)
-}
-
-/// Whether a declaration of the body declares an aggregate, which the body
-/// reports where it stands: a struct, a union, an enum or a chandle.
-fn declares_aggregate(decl: &SyntaxNode) -> bool {
-    decl.child_node(DATA_TYPE).is_some_and(|ty| {
-        ty.first_token().is_some_and(|token| {
-            matches!(
-                token.kind(),
-                KW_struct | KW_union | KW_enum | KW_chandle | KW_virtual
-            )
+/// The names the block items of a task or a function declare, by key.
+fn body_names(node: &SyntaxNode) -> HashSet<String> {
+    node.child_nodes(BLOCK_ITEM)
+        .flat_map(|item| item.descendants().collect::<Vec<_>>())
+        .filter(|part| matches!(part.kind(), NAME | ENUM_NAME))
+        .filter_map(|name| {
+            name.first_token_text()
+                .map(|text| identifier_key(text).to_owned())
         })
-    })
-}
-
-/// The names the type of a declaration names: what it writes besides its
-/// declarators, and the unpacked dimensions of `items` among them.
-fn type_names(decl: &SyntaxNode, items: impl Iterator<Item = SyntaxNode>) -> Vec<String> {
-    decl.children()
-        .filter(|part| part.kind() != DECL_ITEM)
-        .chain(items.flat_map(|item| item.child_nodes(UNPACKED_DIMENSION)))
-        .flat_map(|part| path_names(&part).collect::<Vec<_>>())
-        .filter_map(|name| name.first_token_text().map(str::to_owned))
         .collect()
 }
 
@@ -544,11 +485,13 @@ impl Elaborator<'_> {
             ..ctx
         };
         let mut formals = Formals::default();
-        self.body_in_order = Some(own);
-        match &header.ports {
-            Some(list) => self.header_arguments(inner, list, &mut formals),
+        let unread = match &header.ports {
+            Some(list) => {
+                self.header_arguments(inner, list, &mut formals);
+                None
+            }
             None => self.body_arguments(inner, node, &mut formals),
-        }
+        };
         let kind = if header.task {
             SubroutineKind::Task
         } else {
@@ -585,7 +528,18 @@ impl Elaborator<'_> {
         };
         let (initializers, mut startup) =
             self.body_variables(inner, node, automatic, &mut formals, returns);
-        self.body_in_order = None;
+        self.check_port_types(inner, &formals);
+        if let Some(unread) = unread {
+            let reported = self
+                .deferring
+                .iter()
+                .flatten()
+                .chain(&startup)
+                .any(|diagnostic| diagnostic.severity == Severity::Error);
+            if !reported {
+                self.report_unread_arguments(loc, unread);
+            }
+        }
         // Startup initializers can also name arguments and the return
         // variable, whose types were constructed before the body declarations.
         if !automatic && !initializers.is_empty() {
@@ -1001,58 +955,32 @@ impl Elaborator<'_> {
     /// Declares one argument in the scope of the subroutine, before the next
     /// one is read: the type of a later argument can name it, as `input
     /// logic [$bits(a)-1:0] b` after `input int a` does (IEEE 1800 §13.3,
-    /// §13.4). A variable declaration above the port that was read ahead of
-    /// the body, for the type of an argument, declares the argument as it
-    /// does where the body reads it below the port: the two declarations
-    /// shall agree, and the port gives the object its direction.
+    /// §13.4).
     fn declare_formal(&mut self, ctx: Ctx, formal: Formal, formals: &mut Formals) {
         let Formal {
             name,
             direction,
             view,
+            completed,
             can_complete,
             default,
             constant,
         } = formal;
         let loc = view.loc;
-        let key = identifier_key(&name);
-        let read_ahead = self
-            .design()
-            .lookup(ctx.scope, &name)
-            .filter(|object| formals.ahead.contains(object))
-            .map(|object| {
-                let data = formals.read.iter().rev().find_map(|read| {
-                    read.variables
-                        .iter()
-                        .find(|(declared, _)| identifier_key(declared) == key)
-                        .map(|(_, view)| view.clone())
-                });
-                (object, data)
-            });
-        let completed = read_ahead.is_some();
-        let object = match read_ahead {
-            Some((object, data)) => {
-                if let Some(data) = &data {
-                    self.complete_argument(object, &view, data);
-                }
-                self.builder.set_object_port(object, Some(direction));
-                Some(object)
-            }
-            None => self.declare(Object {
-                name: name.clone(),
-                scope: ctx.scope,
-                kind: ObjKind::Var,
-                ty: view.ty,
-                port: Some(direction),
-                implicit: false,
-                net: None,
-                loc,
-            }),
-        };
+        let object = self.declare(Object {
+            name: name.clone(),
+            scope: ctx.scope,
+            kind: ObjKind::Var,
+            ty: completed.unwrap_or(view.ty),
+            port: Some(direction),
+            implicit: false,
+            net: None,
+            loc,
+        });
         let Some(object) = object else {
             return;
         };
-        if can_complete && !completed {
+        if can_complete {
             formals.incomplete.insert(object, view);
         }
         if let Some(default) = default {
@@ -1132,6 +1060,7 @@ impl Elaborator<'_> {
                 name,
                 direction,
                 view: View { loc, ..view },
+                completed: None,
                 can_complete: false,
                 default,
                 constant,
@@ -1142,519 +1071,197 @@ impl Elaborator<'_> {
 
     /// The direction declarations of a non-ANSI task or function (IEEE
     /// 1800 §13.3, §13.4). A separate variable declaration completes an
-    /// implicit type when the body is read in declaration order, or ahead
-    /// of it for a port between the two that names the argument. A port
-    /// after the port being read, which the type of an argument needs, is
-    /// read ahead of the body once, and is an argument in the order of the
-    /// direction declarations.
-    fn body_arguments(&mut self, ctx: Ctx, node: &SyntaxNode, formals: &mut Formals) {
-        for item in node.child_nodes(BLOCK_ITEM) {
-            let mut previous = None;
-            for port in item.child_nodes(TF_PORT) {
-                previous = self.read_port(ctx, node, port, previous, formals);
-            }
-        }
-        formals
-            .arguments
-            .sort_by_key(|argument| (argument.loc.unit, argument.loc.start));
-    }
-
-    /// Reads one port of the body unless it was read already, and gives
-    /// what the port after it in the same declaration inherits: the
-    /// direction, the type, and whether a variable declaration can
-    /// complete it. `None` while the port is being read: its type is not
-    /// known yet, so it cannot be read ahead of the body.
-    fn read_port(
+    /// implicit type, and the declarations between can name the argument, so
+    /// each argument is declared with its final type. The typing layer finds
+    /// those types, as it does for a constant call ([`plan::argument_types`]).
+    ///
+    /// Returns what that reading reported when it left an argument without a
+    /// type, for [`Self::report_unread_arguments`].
+    fn body_arguments(
         &mut self,
         ctx: Ctx,
         node: &SyntaxNode,
-        syntax: SyntaxNode,
-        previous: Option<(Direction, View, bool)>,
         formals: &mut Formals,
-    ) -> Option<(Direction, View, bool)> {
-        if let Some((_, direction, base, can_complete)) =
-            formals.ports.iter().find(|(read, ..)| *read == syntax)
-        {
-            return Some((*direction, base.clone(), *can_complete));
-        }
-        if formals.is_reading(&syntax) {
+    ) -> Option<Vec<Diagnostic>> {
+        let ports: Vec<_> = node
+            .child_nodes(BLOCK_ITEM)
+            .flat_map(|item| item.child_nodes(TF_PORT).collect::<Vec<_>>())
+            .collect();
+        if ports.is_empty() {
             return None;
         }
-        formals.reading.push(syntax.clone());
+        let loc = self.loc(node);
+        let site = plan::Site {
+            reference: Some(loc),
+            in_specparam: false,
+            declaration: &|_| None,
+        };
+        let read = plan::argument_types(self.hierarchy, ctx.plan_scope, node, site);
+        let mut types = read.found.unwrap_or_default().into_iter();
+        let body = body_names(node);
+        let mut unread = false;
+        for item in node.child_nodes(BLOCK_ITEM) {
+            let mut previous = None;
+            for port in item.child_nodes(TF_PORT) {
+                let types = types.next().unwrap_or_default();
+                unread |= matches!(types.ty, None | Some(DataType::Error))
+                    && ast::TfPort::from_syntax(port.clone()).name().is_some();
+                previous = Some(self.read_port(ctx, port, previous, &types, &body, formals));
+            }
+        }
+        unread.then_some(read.diagnostics)
+    }
+
+    /// Whether a path in one of `written`, parts of the type of a port,
+    /// names what the body declares and elaboration has not declared yet.
+    fn names_undeclared(
+        &self,
+        ctx: Ctx,
+        written: impl Iterator<Item = SyntaxNode>,
+        body: &HashSet<String>,
+    ) -> bool {
+        written
+            .flat_map(|part| path_names(&part).collect::<Vec<_>>())
+            .any(|name| {
+                name.first_token_text().is_some_and(|text| {
+                    body.contains(identifier_key(text))
+                        && self.design().lookup(ctx.scope, text).is_none()
+                })
+            })
+    }
+
+    /// Declares the arguments of one port of the body, whose types the
+    /// typing layer read as `types`, and gives what the port after it in the
+    /// same declaration inherits. Elaboration reads the written type itself,
+    /// and reports what is wrong with it, unless a dimension names what the
+    /// body declares, which is not declared yet.
+    fn read_port(
+        &mut self,
+        ctx: Ctx,
+        syntax: SyntaxNode,
+        previous: Option<PortHeader>,
+        types: &ArgumentType,
+        body: &HashSet<String>,
+        formals: &mut Formals,
+    ) -> PortHeader {
         let port = ast::TfPort::from_syntax(syntax.clone());
         let direction = port
             .direction()
             .and_then(direction_of)
-            .or(previous.as_ref().map(|(direction, _, _)| *direction))
+            .or(previous.as_ref().map(|header| header.direction))
             .unwrap_or(Direction::Input);
-        let (base, can_complete) = if port.inherits_type() {
-            previous
-                .as_ref()
-                .map(|(_, view, complete)| (view.clone(), *complete))
-        } else {
-            None
-        }
-        .unwrap_or_else(|| {
-            let scan = self.scan(port.syntax());
-            let written: Vec<_> = port
-                .syntax()
-                .children()
-                .filter(|part| part.kind() != DECL_ITEM)
-                .collect();
-            let base = self.read_among_arguments(ctx, node, &written, formals, |this| {
-                this.view(ctx, port.syntax(), &scan, None)
-            });
-            let implicit = !base.typed
-                && !base.reg
-                && !port
-                    .syntax()
-                    .children_with_tokens()
-                    .any(|part| part.kind() == KW_var);
-            (base, implicit)
-        });
+        let inherited = previous.filter(|_| port.inherits_type());
+        let header = match inherited {
+            Some(header) => PortHeader {
+                direction,
+                ..header
+            },
+            None => {
+                let scan = self.scan(&syntax);
+                let written = syntax.children().filter(|part| part.kind() != DECL_ITEM);
+                let evaluated =
+                    !(scan.takes_type_from_typing() && self.names_undeclared(ctx, written, body));
+                let view = if evaluated {
+                    self.view(ctx, &syntax, &scan, None)
+                } else {
+                    self.unevaluated_view(&syntax, &scan)
+                };
+                let can_complete = !view.typed
+                    && !view.reg
+                    && !syntax
+                        .children_with_tokens()
+                        .any(|part| part.kind() == KW_var);
+                PortHeader {
+                    direction,
+                    view,
+                    evaluated,
+                    can_complete,
+                }
+            }
+        };
         // Read as Verilog-2005, the name is a node of its own.
-        let names: Vec<_> = port
-            .syntax()
+        let names: Vec<_> = syntax
             .child_nodes(DECL_ITEM)
             .filter_map(|decl| Some((decl.clone(), decl.child_node(NAME)?)))
-            .chain(
-                port.syntax()
-                    .child_nodes(NAME)
-                    .map(|name| (name.clone(), name)),
-            )
+            .chain(syntax.child_nodes(NAME).map(|name| (name.clone(), name)))
             .collect();
         for (decl, name_node) in names {
             let name = name_node.first_token_text().unwrap_or_default().to_owned();
             let loc = self.loc(&name_node);
-            let written = std::slice::from_ref(&decl);
-            let view = self.read_among_arguments(ctx, node, written, formals, |this| {
-                this.with_unpacked(ctx, &base, &decl)
-            });
+            let dimensions = decl.children().filter(|part| part.kind() != NAME);
+            let view = if header.evaluated && !self.names_undeclared(ctx, dimensions, body) {
+                self.with_unpacked(ctx, &header.view, &decl)
+            } else {
+                formals.unchecked.push((syntax.clone(), decl.clone()));
+                let ty = self.typed_argument(types.declared.as_ref());
+                View {
+                    ty,
+                    ..header.view.clone()
+                }
+            };
+            // An argument elaboration refused keeps the error type.
+            let completed = types
+                .ty
+                .as_ref()
+                .filter(|ty| {
+                    header.can_complete
+                        && types.declared.as_ref() != Some(*ty)
+                        && !self.design().r#type(view.ty).is_error()
+                })
+                .and_then(plan::elaborated_type)
+                .map(|ty| self.builder.add_type(ty));
             let formal = Formal {
                 name,
                 direction,
                 view: View { loc, ..view },
-                can_complete,
+                completed,
+                can_complete: header.can_complete,
                 default: None,
                 constant: port.is_const(),
             };
             self.declare_formal(ctx, formal, formals);
         }
-        formals.reading.pop();
-        formals
-            .ports
-            .push((syntax, direction, base.clone(), can_complete));
-        Some((direction, base, can_complete))
+        header
     }
 
-    /// Reads the port of the body `syntax` ahead of the body, with the
-    /// ports of its declaration before it, which it can inherit from. They
-    /// stand before the declaration that needs the port. `false` when one
-    /// of them is being read.
-    fn read_port_ahead(
-        &mut self,
-        ctx: Ctx,
-        node: &SyntaxNode,
-        syntax: &SyntaxNode,
-        formals: &mut Formals,
-    ) -> bool {
-        let Some(item) = node
-            .child_nodes(BLOCK_ITEM)
-            .find(|item| item.child_nodes(TF_PORT).any(|port| port == *syntax))
-        else {
-            return false;
-        };
-        let mut previous = None;
-        for port in item.child_nodes(TF_PORT) {
-            let Some(header) = self.read_port(ctx, node, port.clone(), previous, formals) else {
-                return false;
-            };
-            previous = Some(header);
-            if port == *syntax {
-                return true;
-            }
+    /// Reads the type of each port that named what was not declared yet,
+    /// once the body's declarations are, for what is wrong with it: a bound
+    /// that is not a constant, or a range on a type that takes none. The
+    /// argument keeps the type it was declared with.
+    fn check_port_types(&mut self, ctx: Ctx, formals: &Formals) {
+        for (port, decl) in &formals.unchecked {
+            let scan = self.scan(port);
+            let view = self.view(ctx, port, &scan, None);
+            self.with_unpacked(ctx, &view, decl);
         }
-        false
     }
 
-    /// Reads a type a port writes in `written` with `read`, once each
-    /// argument it names has the type a variable declaration of the body
-    /// completes it with: in `input a; input [$bits(a)-1:0] b; integer a;`
-    /// the argument `a` is an integer, wherever its name is read. The port
-    /// is reported when its type needs an argument that cannot be completed
-    /// yet, and is read when it does not: `1 ? 8 : $bits(a)` is 8 whatever
-    /// the type of `a` is.
-    fn read_among_arguments(
-        &mut self,
-        ctx: Ctx,
-        node: &SyntaxNode,
-        written: &[SyntaxNode],
-        formals: &mut Formals,
-        read: impl FnOnce(&mut Self) -> View,
-    ) -> View {
-        let mut waiting = Vec::new();
-        for name in written.iter().flat_map(path_names) {
-            if let Some(argument) = self.named_argument(ctx, &name) {
-                if !self.complete_ahead(ctx, node, argument, formals) {
-                    waiting.push(argument);
-                }
-            } else if let (Some(text), Some(port)) = (name.first_token_text(), written.first()) {
-                // A port stands among the declarations of the body (IEEE
-                // 1800-2017 §13.3, §13.4), and is read before them: what
-                // the body declares above it under the name is read ahead,
-                // as for a declaration that completes an argument.
-                self.reads_ahead(ctx, node, text, port, formals);
-            }
-        }
-        let needed = written
+    /// The type the typing layer read for an argument, as the design holds
+    /// it; the error type where it read none.
+    fn typed_argument(&mut self, ty: Option<&DataType>) -> TypeId {
+        let ty = ty.and_then(plan::elaborated_type).unwrap_or(Type::ERROR);
+        self.builder.add_type(ty)
+    }
+
+    /// Reports why an argument has no type, where nothing else that was
+    /// read of the subroutine is in error: a circular completion, which each
+    /// declaration read on its own does not show.
+    fn report_unread_arguments(&mut self, loc: Loc, diagnostics: Vec<Diagnostic>) {
+        if !diagnostics
             .iter()
-            .find_map(|part| self.needed_argument(ctx, part, &waiting, false));
-        let view = read(self);
-        match needed {
-            Some(at) if !self.design().r#type(view.ty).is_error() => {
-                self.unsupported(
-                    Section::TasksFunctions,
-                    at,
-                    "a port type that names an argument whose later declaration reads a name of \
-                     the body",
-                );
-                let ty = self.builder.add_type(Type::ERROR);
-                View { ty, ..view }
-            }
-            _ => view,
-        }
-    }
-
-    /// The object of the subroutine a name in the type of a port names.
-    fn named_argument(&self, ctx: Ctx, name: &SyntaxNode) -> Option<ObjectId> {
-        self.design().lookup(ctx.scope, name.first_token_text()?)
-    }
-
-    /// Where `node`, a part of the type of a port, first names an argument of
-    /// `waiting` whose type the port needs. An operand the expression does
-    /// not evaluate, `skipped`, still gives it a width and a sign, so an
-    /// argument named there is needed too, except in `$bits` and the other
-    /// queries of a size: each is an `int` whatever it reads (IEEE 1800
-    /// §20.6.2, §20.7).
-    fn needed_argument(
-        &mut self,
-        ctx: Ctx,
-        node: &SyntaxNode,
-        waiting: &[ObjectId],
-        skipped: bool,
-    ) -> Option<Loc> {
-        if waiting.is_empty() {
-            return None;
-        }
-        if skipped && node.kind() == CALL {
-            let callee = ast::Call::from_syntax(node.clone()).callee();
-            let query = callee.filter(ast::PathExpr::is_system).is_some_and(|name| {
-                name.name()
-                    .and_then(|name| name.strip_prefix('$'))
-                    .is_some_and(is_size_query)
-            });
-            if query {
-                return None;
-            }
-        }
-        if node.kind() == PATH_NAME {
-            return self
-                .named_argument(ctx, node)
-                .filter(|argument| waiting.contains(argument))
-                .map(|_| self.loc(node));
-        }
-        let unevaluated = self.unevaluated_operand(ctx, node, waiting);
-        node.children().find_map(|part| {
-            let skipped = skipped || unevaluated.as_ref() == Some(&part);
-            self.needed_argument(ctx, &part, waiting, skipped)
-        })
-    }
-
-    /// The operand of `?:`, `&&` or `||` that a constant condition or first
-    /// operand leaves unevaluated (IEEE 1800 §11.3.5, §11.4.11). One that
-    /// needs an argument of `waiting` itself decides nothing yet.
-    fn unevaluated_operand(
-        &mut self,
-        ctx: Ctx,
-        node: &SyntaxNode,
-        waiting: &[ObjectId],
-    ) -> Option<SyntaxNode> {
-        let (decides, if_true, if_false) = match node.kind() {
-            CONDITIONAL_EXPR => {
-                let conditional = ast::ConditionalExpr::from_syntax(node.clone());
-                let (then, otherwise) = (conditional.then_expr(), conditional.else_expr());
-                (conditional.condition()?, otherwise, then)
-            }
-            BINARY_EXPR => {
-                let binary = ast::BinaryExpr::from_syntax(node.clone());
-                let (first, second) = (binary.lhs()?, binary.rhs());
-                match binary_op(binary.op_token()?.kind())? {
-                    BinaryOp::LogicalAnd => (first, None, second),
-                    BinaryOp::LogicalOr => (first, second, None),
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        };
-        if self
-            .needed_argument(ctx, &decides, waiting, false)
-            .is_some()
+            .any(|diagnostic| diagnostic.severity == Severity::Error)
         {
-            return None;
+            self.unsupported(
+                Section::TasksFunctions,
+                loc,
+                "a task or a function with an argument whose type is not elaborated yet",
+            );
         }
-        let held = self.held_diagnostics();
-        let value = self.declaration_constant(ctx, &decides, ConstantSite::Range);
-        self.take_diagnostics_from(held);
-        if value.truth()? {
-            if_true
-        } else {
-            if_false
+        for diagnostic in diagnostics {
+            self.report(diagnostic);
         }
     }
 
-    /// Gives an argument the type of the variable declaration that completes
-    /// it, when the body has one, and those the type names that stand above
-    /// the declaration: an argument a declaration of the body completes too,
-    /// and the parameters, the variables and the ports the body declares
-    /// there, each read once. A name the body declares below is read as the
-    /// body reads it there, outward. The declaration is read again in its
-    /// turn, which reports what is wrong with it. It waits when its type, or
-    /// one of those declarations, names an argument that waits itself or a
-    /// name of the body that cannot be read ahead (`reads_ahead`). The range
-    /// the argument was declared with is final all the same, as the two
-    /// declarations write the same one. With no such range the argument is
-    /// left, and the result is `false`.
-    fn complete_ahead(
-        &mut self,
-        ctx: Ctx,
-        node: &SyntaxNode,
-        argument: ObjectId,
-        formals: &mut Formals,
-    ) -> bool {
-        let Some(direction) = formals.incomplete.get(&argument).cloned() else {
-            return true;
-        };
-        if formals.completing.contains(&argument) {
-            return false;
-        }
-        let is_named = |name: &SyntaxNode, key: &str| {
-            name.first_token_text()
-                .is_some_and(|text| identifier_key(text) == key)
-        };
-        let name = self.design().object(argument).name.clone();
-        let declaration = node
-            .child_nodes(BLOCK_ITEM)
-            .filter_map(|item| item.child_node(VAR_DECL))
-            .find_map(|decl| {
-                let item = decl.child_nodes(DECL_ITEM).find(|item| {
-                    item.child_node(NAME)
-                        .is_some_and(|declared| is_named(&declared, identifier_key(&name)))
-                })?;
-                Some((decl, item))
-            });
-        let Some((decl, item)) = declaration else {
-            return true;
-        };
-        // The initializer is no part of the type.
-        let named = type_names(&decl, std::iter::once(item.clone()));
-        formals.completing.push(argument);
-        let waits = named
-            .iter()
-            .any(|name| match self.design().lookup(ctx.scope, name) {
-                Some(declared) => !self.complete_ahead(ctx, node, declared, formals),
-                None => !self.reads_ahead(ctx, node, name, &decl, formals),
-            });
-        formals.completing.pop();
-        let held = self.held_diagnostics();
-        let scan = self.scan(&decl);
-        let data = if !waits {
-            let base = self.view(ctx, &decl, &scan, None);
-            Some(self.with_unpacked(ctx, &base, &item))
-        } else if item.child_node(UNPACKED_DIMENSION).is_none() {
-            self.with_range_of(&direction, &scan)
-        } else {
-            None
-        };
-        if let Some(data) = &data {
-            self.complete_argument(argument, &direction, data);
-        }
-        self.take_diagnostics_from(held);
-        data.is_some()
-    }
-
-    /// Whether the declaration `reader` of the body can read `name` ahead
-    /// of the body, as the body reads its declarations in their order
-    /// (IEEE 1800-2017 §13.3, §13.4, §6.20). `reader` names it, and no
-    /// argument of the scope declares it yet. What the body declares first
-    /// under the name decides. A parameter is declared with those above
-    /// `reader`, each once. A variable is read ahead, with what it names
-    /// above it, and a port is read ahead and completed as any argument is.
-    /// What stands below `reader` is not read by it: the name is read as it
-    /// stands there, from the scope around, or reported there. An event, a
-    /// type and an aggregate are reported in their own right, so the name
-    /// waits. So does a name that waits, and a port or a declaration that
-    /// is being read: each is circular. A name the body does not declare is
-    /// read where it stands.
-    fn reads_ahead(
-        &mut self,
-        ctx: Ctx,
-        node: &SyntaxNode,
-        name: &str,
-        reader: &SyntaxNode,
-        formals: &mut Formals,
-    ) -> bool {
-        let key = identifier_key(name);
-        let above = |decl: &SyntaxNode| decl.text_range().end <= reader.text_range().start;
-        let declarations = node
-            .child_nodes(BLOCK_ITEM)
-            .flat_map(|item| item.children().collect::<Vec<_>>())
-            .filter(|decl| decl.kind() != ATTRIBUTE);
-        for decl in declarations {
-            if decl.kind() == PARAM_DECL {
-                if declares_parameter(&decl, key) {
-                    return !above(&decl) || self.read_parameters_above(ctx, node, reader, formals);
-                }
-            } else if declares(&decl, key) {
-                if !above(&decl) {
-                    return true;
-                }
-                return match decl.kind() {
-                    VAR_DECL if !declares_aggregate(&decl) => {
-                        self.read_variable_ahead(ctx, node, &decl, formals)
-                    }
-                    TF_PORT => {
-                        self.read_port_ahead(ctx, node, &decl, formals)
-                            && self.design().lookup(ctx.scope, name).is_some_and(|object| {
-                                self.complete_ahead(ctx, node, object, formals)
-                            })
-                    }
-                    _ => false,
-                };
-            }
-        }
-        true
-    }
-
-    /// Declares the parameters the body declares above `reader`, each once,
-    /// for a name one of them declares. An argument one of them names is
-    /// completed before it, and what else they name is read ahead as
-    /// `reader`'s own names are. One that waits makes them all wait.
-    fn read_parameters_above(
-        &mut self,
-        ctx: Ctx,
-        node: &SyntaxNode,
-        reader: &SyntaxNode,
-        formals: &mut Formals,
-    ) -> bool {
-        let parameters: Vec<SyntaxNode> = node
-            .child_nodes(BLOCK_ITEM)
-            .take_while(|item| item.text_range().end <= reader.text_range().start)
-            .filter_map(|item| item.child_node(PARAM_DECL))
-            .collect();
-        for parameter in &parameters {
-            if formals.has_read(parameter) {
-                continue;
-            }
-            for path in path_names(parameter) {
-                let Some(written) = path.first_token_text() else {
-                    continue;
-                };
-                let waits = match self.design().lookup(ctx.scope, written) {
-                    Some(named) => !self.complete_ahead(ctx, node, named, formals),
-                    None => !self.reads_ahead(ctx, node, written, parameter, formals),
-                };
-                if waits {
-                    return false;
-                }
-            }
-        }
-        for parameter in parameters {
-            // Completing an argument one of them names can have read it.
-            if formals.has_read(&parameter) {
-                continue;
-            }
-            let held = self.held_diagnostics();
-            self.declare_block_parameters(ctx, &parameter);
-            formals.read.push(ReadDeclaration {
-                node: parameter,
-                variables: Vec::new(),
-                diagnostics: self.take_diagnostics_from(held),
-            });
-        }
-        true
-    }
-
-    /// Reads the variable declaration `decl` of the body ahead of the
-    /// body, once each argument it names has the type a declaration
-    /// completes it with and what it names above it is read. Its variables
-    /// are declared in the scope of the subroutine, each at its place, and
-    /// an argument it completes has its type. What is wrong with the
-    /// declaration is reported once, in its turn, and its initializer is
-    /// lowered with the body. `false` when it waits, or when it names the
-    /// return variable of a function, which is declared once the ports are.
-    fn read_variable_ahead(
-        &mut self,
-        ctx: Ctx,
-        node: &SyntaxNode,
-        decl: &SyntaxNode,
-        formals: &mut Formals,
-    ) -> bool {
-        if formals.has_read(decl) {
-            return true;
-        }
-        if formals.is_reading(decl) {
-            return false;
-        }
-        let returns = node
-            .child_node(NAME)
-            .filter(|_| node.kind() == FUNCTION_DECL)
-            .and_then(|name| name.first_token_text().map(str::to_owned));
-        if let Some(returns) = returns {
-            if decl
-                .child_nodes(DECL_ITEM)
-                .filter_map(|item| item.child_node(NAME))
-                .any(|name| name.first_token_text() == Some(returns.as_str()))
-            {
-                return false;
-            }
-        }
-        let named = type_names(decl, decl.child_nodes(DECL_ITEM));
-        formals.reading.push(decl.clone());
-        let waits = named
-            .iter()
-            .any(|name| match self.design().lookup(ctx.scope, name) {
-                Some(declared) => !self.complete_ahead(ctx, node, declared, formals),
-                None => !self.reads_ahead(ctx, node, name, decl, formals),
-            });
-        formals.reading.pop();
-        if waits {
-            return false;
-        }
-        let held = self.held_diagnostics();
-        let variables = self.declaration_views(ctx, decl);
-        for (name, view) in &variables {
-            match self.design().lookup(ctx.scope, name) {
-                // Completed again in its turn, which reports what is wrong
-                // with that.
-                Some(object) => {
-                    let before = self.held_diagnostics();
-                    if let Some(direction) = formals.incomplete.get(&object) {
-                        self.complete_argument(object, direction, view);
-                    }
-                    drop(self.take_diagnostics_from(before));
-                }
-                None => formals
-                    .ahead
-                    .extend(self.declare(variable(ctx, name, view))),
-            }
-        }
-        formals.read.push(ReadDeclaration {
-            node: decl.clone(),
-            variables,
-            diagnostics: self.take_diagnostics_from(held),
-        });
-        true
-    }
     /// Resolves the shared type once for the declarators of this declaration.
     fn declaration_views(&mut self, ctx: Ctx, decl: &SyntaxNode) -> Vec<(String, View)> {
         let mut base = None;
@@ -1678,10 +1285,7 @@ impl Elaborator<'_> {
     /// returned with the variable it initializes, to be lowered in the
     /// scope of the subroutine; read as Verilog-2005 it is refused with
     /// the declaration. Anything else a block item may declare is
-    /// reported where it stands. A parameter or variable declaration a port
-    /// read ahead of the body for the type of an argument, `formals.read`,
-    /// is not read again: what its reading found wrong is reported as its
-    /// reading had, and only its initializer is read here.
+    /// reported where it stands.
     ///
     /// Also returns the diagnostics of the declarations that cannot wait
     /// for a call. A `static` subroutine with an initializer applies it at
@@ -1713,30 +1317,7 @@ impl Elaborator<'_> {
                     let explicit_static = decl
                         .children_with_tokens()
                         .any(|part| part.kind() == KW_static);
-                    // A declaration read ahead of the body gave its variables
-                    // their types already; what was wrong with it is read
-                    // back here.
-                    let (views, recorded) =
-                        match formals.read.iter().position(|read| read.node == decl) {
-                            Some(position) => {
-                                let ReadDeclaration {
-                                    variables,
-                                    diagnostics,
-                                    ..
-                                } = formals.read.swap_remove(position);
-                                (variables, Some(diagnostics))
-                            }
-                            None => {
-                                // As for a parameter below: an argument the
-                                // type names has its completed type.
-                                for name in type_names(&decl, decl.child_nodes(DECL_ITEM)) {
-                                    if let Some(named) = self.design().lookup(ctx.scope, &name) {
-                                        self.complete_ahead(ctx, node, named, formals);
-                                    }
-                                }
-                                (self.declaration_views(ctx, &decl), None)
-                            }
-                        };
+                    let views = self.declaration_views(ctx, &decl);
                     for (name, view) in views {
                         let written = decl
                             .child_nodes(DECL_ITEM)
@@ -1748,9 +1329,7 @@ impl Elaborator<'_> {
                                 let existing = self.design().object(object);
                                 let (port, first) = (existing.port, existing.loc);
                                 let completion = formals.incomplete.remove(&object);
-                                if !(completion.is_some()
-                                    || returns == Some(object)
-                                    || formals.ahead.remove(&object))
+                                if !(completion.is_some() || returns == Some(object))
                                     || !declared_variables.insert(object)
                                 {
                                     // The program's error and not the
@@ -1799,7 +1378,7 @@ impl Elaborator<'_> {
                             }
                         }
                     }
-                    let diagnostics = recorded.unwrap_or_else(|| self.take_diagnostics_from(held));
+                    let diagnostics = self.take_diagnostics_from(held);
                     if explicit_static && initializers.len() > initialized {
                         startup.extend(diagnostics);
                     } else {
@@ -1808,27 +1387,8 @@ impl Elaborator<'_> {
                 }
                 EVENT_DECL => self.declare_event(ctx, None, &decl),
                 PARAM_DECL => {
-                    let found = formals.read.iter().position(|read| read.node == decl);
-                    match found {
-                        Some(position) => {
-                            declarations.extend(formals.read.swap_remove(position).diagnostics)
-                        }
-                        None => {
-                            // An argument the parameter names has the type
-                            // its declaration completes it with, wherever
-                            // that declaration stands, as for one read ahead.
-                            for path in path_names(&decl) {
-                                let named = path
-                                    .first_token_text()
-                                    .and_then(|name| self.design().lookup(ctx.scope, name));
-                                if let Some(named) = named {
-                                    self.complete_ahead(ctx, node, named, formals);
-                                }
-                            }
-                            self.declare_block_parameters(ctx, &decl);
-                            declarations.extend(self.take_diagnostics_from(held));
-                        }
-                    }
+                    self.declare_block_parameters(ctx, &decl);
+                    declarations.extend(self.take_diagnostics_from(held));
                 }
                 TYPEDEF_DECL => self.unsupported(
                     Section::AggregateTypes,

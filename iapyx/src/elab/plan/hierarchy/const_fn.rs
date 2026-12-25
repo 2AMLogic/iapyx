@@ -37,12 +37,13 @@ use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::Sign;
 
 use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
-use crate::design::{Code, Diagnostic, Element, Loc, Section, Type};
+use crate::design::{Code, Diagnostic, Dim, Element, Loc, Section, Type};
 use crate::elab::interface_port;
 use crate::elab::plan::param::{recursive_reference, Declared, ResolvedType};
 use crate::elab::plan::{block_names, loc, simple_name, Parameter, Plan, Value};
+use crate::typing::const_fn::ArgumentType;
 use crate::typing::data_type::{
-    ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
+    ArrayDimension, ArrayType, DataType, ElementType, Range, RealType, VectorType,
 };
 use crate::typing::scope::{Binding, ConstantName, DelayCorner, Resolver};
 use crate::typing::time::{Measure, TimeScale, TimeUnit};
@@ -816,6 +817,8 @@ impl Resolver for ScopeView<'_, '_> {
         // can be checked from a query site that shadows its name (§23.9).
         let is_function = |item: &GenerateKind| match item {
             GenerateKind::Item(Item::Function(declared)) => declared == function,
+            // Elaboration reads the ports of a task as those of a function.
+            GenerateKind::Item(Item::Task(declared)) => declared.syntax() == function.syntax(),
             _ => false,
         };
         // The call site and its first declaration view share a hierarchy ID.
@@ -1025,6 +1028,75 @@ fn type_read<T>(
         diagnostics: reported,
         ran: evaluation.ran.into_inner(),
     }
+}
+
+/// The types of the arguments of the task or function `declaration`, which
+/// the scope `scope` declares, as the typing layer reads them for a constant
+/// call ([`Evaluator::argument_types`]).
+pub(in crate::elab) fn argument_types(
+    plan: &Plan,
+    scope: ScopeId,
+    declaration: &SyntaxNode,
+    site: Site<'_>,
+) -> TypeRead<Vec<ArgumentType>> {
+    type_read(
+        Scopes::resolved(plan, &site),
+        scope,
+        declaration,
+        |evaluator| Ok(evaluator.argument_types(declaration)),
+    )
+}
+
+/// A type of the typing layer as the design holds it, the reverse of
+/// [`data_type`]; `None` for one it does not hold.
+pub(in crate::elab) fn elaborated_type(ty: &DataType) -> Option<Type> {
+    let dim = |range: &Range| {
+        Some(Dim::new(
+            i64::try_from(range.left).ok()?,
+            i64::try_from(range.right).ok()?,
+        ))
+    };
+    Some(match ty {
+        DataType::Vector(vector) => Type {
+            element: match vector.element {
+                ElementType::Logic => Element::Logic,
+                ElementType::Bit => Element::Bit,
+                ElementType::Integer => Element::Integer,
+                ElementType::Time => Element::Time,
+                ElementType::Byte => Element::Byte,
+                ElementType::Shortint => Element::ShortInt,
+                ElementType::Int => Element::Int,
+                ElementType::Longint => Element::LongInt,
+            },
+            packed: vector.dims.iter().map(dim).collect::<Option<_>>()?,
+            unpacked: Vec::new(),
+            signed: vector.sign == Sign::Signed,
+        },
+        DataType::Real(real) => Type::of(match real {
+            RealType::Real => Element::Real,
+            RealType::Shortreal => Element::ShortReal,
+            RealType::Realtime => Element::RealTime,
+        }),
+        DataType::String => Type::of(Element::String),
+        DataType::Event => Type::of(Element::Event),
+        DataType::Array(array) => {
+            let mut element = elaborated_type(&array.element)?;
+            let mut unpacked = array
+                .dims
+                .iter()
+                .map(|dimension| match dimension {
+                    ArrayDimension::Fixed(range) => dim(range),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            unpacked.append(&mut element.unpacked);
+            Type {
+                unpacked,
+                ..element
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// [`type_read`] in the scopes being built, where the declaration stands in

@@ -694,12 +694,6 @@ impl Builder {
         object.loc = loc;
     }
 
-    /// Gives an object the direction of the port that declares it an
-    /// argument, when a variable declaration above the port declared it.
-    pub(crate) fn set_object_port(&mut self, id: ObjectId, port: Option<Direction>) {
-        self.design.objects[id.index()].port = port;
-    }
-
     pub fn add_expr(&mut self, expr: Expr) -> ExprId {
         let id = ExprId::from(self.design.exprs.len() as u32);
         self.design.exprs.push(expr);
