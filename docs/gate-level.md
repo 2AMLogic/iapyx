@@ -334,7 +334,7 @@ the pinned revisions.
 | `RETAIN` output retain delays | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
 | `INTERCONNECT` | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
 | `PORT` | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
-| `NETDELAY` | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
+| `NETDELAY` | SDF 2.1 ch. 3 | 0 | 0 | 0 | 0 |
 | `DEVICE` | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
 | `PATHPULSE` | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
 | `PATHPULSEPERCENT` | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
@@ -455,7 +455,10 @@ and the relevant conformance tests, per `CONTRIBUTING.md`.
 
 `iapyx::sdf` reads a file into typed tables and matches nothing against a
 design. The rules are those of the SDF 3.0 specification, chapter 3 ("SDF
-File Content") and chapter 4 ("Syntax of SDF"). **Read** means the construct
+File Content") and chapter 4 ("Syntax of SDF"), except for `NETDELAY` and
+`LABEL`, whose rows name their sources. Both are read whatever `SDFVERSION`
+says. The P1497 draft is unapproved: the published IEEE 1497 editions were not
+read, and may differ. **Read** means the construct
 is in the tables; **ignored** means it is accepted and has no effect;
 **refused** means it is reported with its line and column and the reader goes
 on at the next balanced entry.
@@ -485,8 +488,8 @@ on at the next balanced entry.
 | `COND` on a timing check port, `SCOND`, `CCOND` | read | Kept as written. The expression may be any path-condition expression, which is wider than the grammar's `timing_check_condition` |
 | `TIMINGENV` with `PATHCONSTRAINT`, `PERIODCONSTRAINT`, `SUM`, `DIFF`, `SKEWCONSTRAINT`, `ARRIVAL`, `DEPARTURE`, `SLACK`, `WAVEFORM` | ignored | The section is skipped as balanced parentheses; its contents are not checked |
 | Constraint entries outside `TIMINGENV` | refused | |
-| `NETDELAY` | refused | Removed by SDF 3.0 (#1112) |
-| `LABEL` | refused | Not in SDF 3.0 (#1112) |
+| `NETDELAY` in `ABSOLUTE` or `INCREMENT` | read | Not in SDF 3.0, which removed it. From OVI SDF 2.1, chapter 3 ("Delay Entries"), and IEEE P1497 draft V0.10, clause 5.4.12. The name of a net and of a port look alike, so the annotator tells them apart |
+| `LABEL` with `ABSOLUTE` and `INCREMENT` | read | Not in SDF 3.0 or 2.1. From IEEE P1497 draft V0.10, clause 5.6 and Annex A. Values are scaled by `TIMESCALE`; negative ones are kept; `$` needs no escape in a name (clause 3.2.5) |
 
 A time is held as a signed 64-bit count of femtoseconds. A value that is not
 a whole number of femtoseconds, or is out of that range, is refused; it is

@@ -1,6 +1,7 @@
 //! The SDF reader: the corpus files, every form of SDF 3.0, printing and
 //! reading back, and recovery from bad input. The expected rules are those
-//! of the OVI SDF 3.0 specification, chapters 3 and 4.
+//! of the OVI SDF 3.0 specification, chapters 3 and 4; those of `NETDELAY`
+//! and `LABEL` are of OVI SDF 2.1 and the IEEE P1497 draft V0.10.
 
 use std::path::PathBuf;
 
@@ -38,6 +39,7 @@ const FORMS: &str = r#"/* every form */
         (PORT r1.a (0.01:0.02:0.03) (-1::2))
         (DEVICE (1) (2) (3))
         (DEVICE q ((1) (2)) ((3) (4) (5)) (() ()) (() (1) ()))
+        (NETDELAY u1.w1 (2.5:3:3.5) (2.9:4:5))
       )
     )
   )
@@ -78,6 +80,10 @@ const FORMS: &str = r#"/* every form */
       (WIDTH (posedge clk) (30))
       (PERIOD (COND en (negedge clk)) (46.5))
       (NOCHANGE (negedge write) addr (4.5) (-3.5))
+    )
+    (LABEL
+      (ABSOLUTE (TCLK_Q (1:2:3) (4)) (t$hold ((5) (6))) (cell (-1)) (a\.b ()))
+      (INCREMENT (DELAY (1)))
     )
   )
 )
@@ -478,10 +484,12 @@ fn kept(file: &SdfFile) -> Vec<String> {
                     DelayDef::Iopath { output, .. } => name(output),
                     DelayDef::Port { port, .. } => name(port),
                     DelayDef::Interconnect { load, .. } => name(load),
+                    DelayDef::NetDelay { net, .. } => name(net),
                     DelayDef::Device { port, .. } => port.as_ref().map(name).unwrap_or_default(),
                 });
             }
         }
+        names.extend(cell.labels.iter().map(|label| label.name.clone()));
         for check in &cell.checks {
             if let CheckKind::Width { port, .. } = &check.kind {
                 names.push(name(&port.port.port));
@@ -615,22 +623,103 @@ fn a_broken_condition_never_leaves_its_path_unconditional() {
 }
 
 #[test]
-fn constructs_outside_sdf_3_are_refused_by_name() {
-    refused(
-        "ABSOLUTE",
-        "(NETDELAY n (1))",
-        3,
-        "NETDELAY is not part of SDF 3.0",
-        &["good"],
+fn net_delays() {
+    let file = read_clean(FORMS);
+    let nets: Vec<_> = defines(&file, 0)
+        .into_iter()
+        .filter_map(|(mode, delay)| match delay {
+            DelayDef::NetDelay { net, values } => Some((mode, name(net), values.clone())),
+            _ => None,
+        })
+        .collect();
+    let triple = |a, b, c| DelayValue::Delay(Value::Triple([Some(a), Some(b), Some(c)]));
+    // The unit is 100 ps.
+    assert_eq!(
+        nets,
+        [(
+            DelayMode::Absolute,
+            "u1|w1".to_string(),
+            vec![
+                triple(250_000, 300_000, 350_000),
+                triple(290_000, 400_000, 500_000)
+            ],
+        )]
     );
-    refused("DELAY", "(NETDELAY n (1))", 3, "NETDELAY", &["good"]);
+}
+
+#[test]
+fn labels() {
+    let file = read_clean(FORMS);
+    let labels = &file.cells[2].labels;
+    let found: Vec<_> = labels
+        .iter()
+        .map(|l| (l.mode, l.name.as_str(), l.values.len()))
+        .collect();
+    use DelayMode::{Absolute, Increment};
+    assert_eq!(
+        found,
+        [
+            (Absolute, "TCLK_Q", 2),
+            (Absolute, "t$hold", 1),
+            (Absolute, "cell", 1),
+            (Absolute, "a.b", 1),
+            (Increment, "DELAY", 1),
+        ]
+    );
+    let single = |v| Value::Single(v);
+    assert_eq!(
+        labels[1].values,
+        [DelayValue::Pulse(single(500_000), single(600_000))]
+    );
+    assert_eq!(labels[2].values, [DelayValue::Delay(single(-100_000))]);
+}
+
+/// A bad `LABEL` definition does not hide the ones after it.
+#[test]
+fn label_faults() {
+    let labels = |bad: &str| format!("(LABEL (ABSOLUTE {bad}");
+    let after = "(b (2)) ))";
+    for (bad, message, names) in [
+        ("(a)", "expected a delay value", &["b"][..]),
+        ("(a (x))", "expected a delay value", &["b"]),
+        ("(a (1) x)", "expected `)`", &["b"]),
+        ("(a.c (1))", "escaped", &["b"]),
+        ("(a[0] (1))", "escaped", &["b"]),
+        ("(a (1)", "missing `)` to close label `a`", &["a", "b"]),
+    ] {
+        let entry = labels(&format!("{bad}\n{after}"));
+        // `kept` lists delay entries before labels.
+        let mut expected = vec!["good"];
+        expected.extend(names);
+        refused("CELL", &entry, 3, message, &expected);
+    }
+    // A list that is not closed ends where the next section starts.
     refused(
         "CELL",
-        "(LABEL (ABSOLUTE (p 1)))",
+        "(LABEL (ABSOLUTE (a (1))",
         3,
-        "LABEL is not part of SDF 3.0",
+        "missing `)`",
+        &["good", "a"],
+    );
+    refused(
+        "CELL",
+        "(LABEL (a (1)))",
+        3,
+        "unknown keyword `A` in LABEL",
         &["good"],
     );
+    // `NETDELAY` is a delay definition and nothing else.
+    refused(
+        "CELL",
+        "(NETDELAY n (1))",
+        3,
+        "unknown keyword `NETDELAY`",
+        &["good"],
+    );
+}
+
+#[test]
+fn constraints_outside_timingenv_are_refused_by_name() {
     // Constraint entries have their place in TIMINGENV only.
     for keyword in [
         "PATHCONSTRAINT",
@@ -802,6 +891,9 @@ fn arbitrary_input_never_panics() {
         "DELAY",
         "TIMINGCHECK",
         "TIMINGENV",
+        "LABEL",
+        "NETDELAY",
+        "$",
         "ABSOLUTE",
         "IOPATH",
         "COND",

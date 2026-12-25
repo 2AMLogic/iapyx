@@ -70,6 +70,18 @@ fn decimal(value: i64, scale: u32) -> String {
     format!("{sign}{whole}.{}", part.trim_end_matches('0'))
 }
 
+/// A name with every character that is not a word character escaped.
+fn escaped(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if !(c.is_ascii_alphanumeric() || c == '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// A value in its parentheses.
 fn value(value: Value, scale: u32) -> String {
     match value {
@@ -97,12 +109,7 @@ impl Writer {
             if index > 0 {
                 out.push(self.divider);
             }
-            for c in segment.name.chars() {
-                if !(c.is_ascii_alphanumeric() || c == '_') {
-                    out.push('\\');
-                }
-                out.push(c);
-            }
+            out.push_str(&escaped(&segment.name));
             match segment.select {
                 None => {}
                 Some(Select::Bit(bit)) => {
@@ -196,7 +203,30 @@ impl Writer {
             }
             out.push_str("    )\n");
         }
+        if !cell.labels.is_empty() {
+            self.labels(out, &cell.labels);
+        }
         out.push_str("  )\n");
+    }
+
+    fn labels(&self, out: &mut String, labels: &[Label]) {
+        out.push_str("    (LABEL\n");
+        for run in labels.chunk_by(|a, b| a.mode == b.mode) {
+            out.push_str(match run[0].mode {
+                DelayMode::Absolute => "      (ABSOLUTE\n",
+                DelayMode::Increment => "      (INCREMENT\n",
+            });
+            for label in run {
+                let _ = writeln!(
+                    out,
+                    "        ({}{})",
+                    escaped(&label.name),
+                    self.values(&label.values)
+                );
+            }
+            out.push_str("      )\n");
+        }
+        out.push_str("    )\n");
     }
 
     fn delay(&self, out: &mut String, kind: &DelayKind) {
@@ -243,6 +273,9 @@ impl Writer {
                         self.path(load),
                         self.values(values)
                     ),
+                    DelayDef::NetDelay { net, values } => {
+                        format!("(NETDELAY {}{})", self.path(net), self.values(values))
+                    }
                     DelayDef::Device { port, values } => {
                         let port = port
                             .as_ref()
