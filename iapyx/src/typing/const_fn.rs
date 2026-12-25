@@ -23,7 +23,7 @@ use iapyx_value::{Bit, Sign};
 use crate::body_rules::{self, Rule};
 use crate::typing::case::{CaseComparison, DontCares};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
-use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum};
+use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum, signing_only};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_total, Context, Evaluated, Evaluator, Options, Spendings, Unwrapped, ValueProbe, SELF,
@@ -2079,7 +2079,7 @@ impl Frame<'_> {
             return Ok(());
         }
         let (signing, written) = self.read_declarations(evaluator, |inner| {
-            let signing = inner.signing_only(decl.syntax());
+            let signing = signing_only(decl.syntax());
             let written = if signing.is_none() {
                 inner.type_in(decl.syntax())
             } else {

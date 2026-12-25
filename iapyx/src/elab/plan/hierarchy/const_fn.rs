@@ -46,7 +46,9 @@ use crate::typing::data_type::{
 };
 use crate::typing::scope::{Binding, ConstantName, DelayCorner, Resolver};
 use crate::typing::time::{Measure, TimeScale, TimeUnit};
-use crate::typing::{Diagnostics, EvaluationContext, Evaluator, LookupSite, Value as Typed, SELF};
+use crate::typing::{
+    Diagnostics, EvaluationContext, Evaluator, Index, LookupSite, Value as Typed, SELF,
+};
 
 const GENERATED_FUNCTION: &str =
     "a constant function may not be declared inside a generate block (IEEE 1800 §13.4.3)";
@@ -926,6 +928,134 @@ pub(in crate::elab) fn data_type(ty: &Type) -> DataType {
                 .collect(),
         })
     }
+}
+
+/// The data type `node` writes, read whole by the typing layer: the bounds
+/// of its packed dimensions are constant expressions (IEEE 1800-2017 §7.4.1).
+pub(in crate::elab) fn written_type(
+    evaluator: &mut Evaluator<'_>,
+    node: &SyntaxNode,
+) -> Result<DataType, Option<SyntaxNode>> {
+    fn dimensions(node: &SyntaxNode, found: &mut Vec<SyntaxNode>) {
+        found.extend(node.child_nodes(SyntaxKind::DIMENSION));
+        if let Some(inner) = node.child_node(SyntaxKind::DATA_TYPE) {
+            dimensions(&inner, found);
+        }
+    }
+    let mut written = Vec::new();
+    dimensions(node, &mut written);
+    let ty = evaluator.with_elaboration_constant(|evaluator| evaluator.type_in(node));
+    match ty {
+        Some(ty) if ty != DataType::Error => constant_bounds(evaluator, &written)
+            .then_some(ty)
+            .ok_or(None),
+        _ => Err(unread_bound(evaluator, &written)),
+    }
+}
+
+/// One dimension after a declared name, as [`written_type`] reads a type.
+pub(in crate::elab) fn written_dimension(
+    evaluator: &mut Evaluator<'_>,
+    node: &SyntaxNode,
+) -> Result<ArrayDimension, Option<SyntaxNode>> {
+    let written = std::slice::from_ref(node);
+    let dimension =
+        evaluator.with_elaboration_constant(|evaluator| evaluator.array_dimension(node));
+    match dimension {
+        Some(dimension) => constant_bounds(evaluator, written)
+            .then_some(dimension)
+            .ok_or(None),
+        None => Err(unread_bound(evaluator, written)),
+    }
+}
+
+fn constant_bounds(evaluator: &mut Evaluator<'_>, dimensions: &[SyntaxNode]) -> bool {
+    dimensions
+        .iter()
+        .flat_map(ast::exprs)
+        .all(|bound| evaluator.check_constant_expression(&bound))
+}
+
+/// The first bound of `dimensions` that gives no index, for the report of a
+/// read that failed and said nothing of why.
+fn unread_bound(evaluator: &mut Evaluator<'_>, dimensions: &[SyntaxNode]) -> Option<SyntaxNode> {
+    if evaluator.diags.has_errors() {
+        return None;
+    }
+    dimensions
+        .iter()
+        .flat_map(ast::exprs)
+        .find(|bound| matches!(evaluator.index(bound), Index::Broken))
+}
+
+/// A part of a declared type read through the typing layer over a scope of
+/// elaboration, with its diagnostics and the functions it checked.
+pub(in crate::elab) struct TypeRead<T> {
+    pub found: Option<T>,
+    pub diagnostics: Vec<Diagnostic>,
+    pub ran: HashSet<Loc>,
+}
+
+fn type_read<T>(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
+    read: impl FnOnce(&mut Evaluator<'_>) -> Result<T, Option<SyntaxNode>>,
+) -> TypeRead<T> {
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let found = scopes.with_evaluator(id, &evaluation, &mut diagnostics, read);
+    let mut reported = reports(file, &evaluation, &diagnostics);
+    // As a value does, a type that is not read reports why, unless the
+    // report of a parameter it reads already stands.
+    if found.is_err() && reported.is_empty() && !evaluation.unnamed_value.get() {
+        let (at, what) = match &found {
+            Err(Some(bound)) => (bound, "value"),
+            _ => (node, "type"),
+        };
+        reported.push(Diagnostic::error(
+            Code::Parameter,
+            loc(file, at.text_range()),
+            format!("`{}` gave no {what}", at.text()),
+        ));
+    }
+    TypeRead {
+        found: found.ok(),
+        diagnostics: reported,
+        ran: evaluation.ran.into_inner(),
+    }
+}
+
+/// [`type_read`] in the scopes being built, where the declaration stands in
+/// the scope `cx`.
+pub(super) fn type_in_building<T>(
+    cx: &mut Context<'_>,
+    node: &SyntaxNode,
+    read: impl FnOnce(&mut Evaluator<'_>) -> Result<T, Option<SyntaxNode>>,
+) -> TypeRead<T> {
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes {
+        plan: cx.design,
+        path_delay: None,
+        building: Some(&builder),
+        site_declaration: &|_| None,
+        reference: None,
+        allow_specparam_values: cx.in_specparam,
+        read_at: None,
+    };
+    type_read(scopes, cx.scope, node, read)
+}
+
+/// [`type_read`] in a finished plan, where the declaration stands in `site`.
+pub(in crate::elab) fn type_resolved<T>(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    site: Site<'_>,
+    read: impl FnOnce(&mut Evaluator<'_>) -> Result<T, Option<SyntaxNode>>,
+) -> TypeRead<T> {
+    type_read(Scopes::resolved(plan, &site), scope, node, read)
 }
 
 /// The assignment context supplied by a parameter declaration, before its

@@ -26,7 +26,7 @@ use crate::design::{
     NetProps, NetType, ObjKind, Object, ObjectId, ParameterOrigin, Port, Section, Severity,
     SubroutineKind, Type, TypeId,
 };
-use crate::typing::data_type::DataType;
+use crate::typing::data_type::{ArrayDimension, DataType};
 use crate::typing::scope::{identifier_key, DelayCorner};
 use iapyx_value::Sign;
 
@@ -335,7 +335,7 @@ impl Elaborator<'_> {
                     site: ConstantSite::BlockParameter,
                     defining: Some(name.clone()),
                 };
-                let ty = param::resolve_type(&mut constants, &declared.ty, &declared.decl);
+                let ty = param::resolve_param_type(&mut constants, &declared.ty, &declared.decl);
                 let (value, two_state) = match &declared.default {
                     Some(default) => {
                         param::evaluate(&mut constants, default, &ty, (&name, &module))
@@ -1558,7 +1558,15 @@ impl RangeConstants<'_, '_> {
     /// What the typing evaluator read of a constant expression of the
     /// finished plan: its diagnostics are reported.
     fn record(&mut self, result: super::plan::ExpressionResult) -> Read {
-        for diagnostic in &result.diagnostics {
+        self.record_diagnostics(&result.diagnostics);
+        Read {
+            value: result.value,
+            two_state: result.two_state,
+        }
+    }
+
+    fn record_diagnostics(&mut self, diagnostics: &[crate::design::Diagnostic]) {
+        for diagnostic in diagnostics {
             // A construct elaboration does not read keeps its section, and
             // an escape a literal writes is the literal's, reported once with
             // the one the lowering of the expression reports; a name a
@@ -1581,10 +1589,6 @@ impl RangeConstants<'_, '_> {
             };
             self.elaborator.error(code, loc, message);
         }
-        Read {
-            value: result.value,
-            two_state: result.two_state,
-        }
     }
 }
 
@@ -1605,6 +1609,34 @@ impl Expressions for RangeConstants<'_, '_> {
             )
         });
         self.record(result)
+    }
+
+    fn written_type(&mut self, node: &SyntaxNode) -> Option<DataType> {
+        let read = self.typed(|site| {
+            super::plan::type_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                site,
+                |evaluator| super::plan::written_type(evaluator, node),
+            )
+        });
+        self.record_diagnostics(&read.diagnostics);
+        read.found
+    }
+
+    fn unpacked_dimension(&mut self, node: &SyntaxNode) -> Option<ArrayDimension> {
+        let read = self.typed(|site| {
+            super::plan::type_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                site,
+                |evaluator| super::plan::written_dimension(evaluator, node),
+            )
+        });
+        self.record_diagnostics(&read.diagnostics);
+        read.found
     }
 
     fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read {
