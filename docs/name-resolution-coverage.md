@@ -1416,7 +1416,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A typedef of a type parameter (`extends B` for `typedef T B`) is still reported as no class.
 - A parameter assignment written on a typedef base, `extends B#(D)`, is not read, as one written on a typedef in a declaration is not.
 - A cycle of base classes is reached only where the base is bound: a class of the compilation unit cannot extend a class declared after it, which is reported as used before its declaration, and a forward declaration `typedef class B;` that `class B` follows is reported as a declaration made twice, so a cycle written through a forward reference is not reached as one.
-- A method, a parameter or a type inherited from two interface classes an interface class extends, or a class implements, is not compared with the others, and a name of two that collide is not reported (§8.26.6).
+- A parameter or a type name an interface class inherits from two different interface classes, or from two specializations of one, is reported at the interface class unless it declares a parameter or a type of the name (§8.26.6.2, §8.26.6.3).
+- A name a type and a method share is reported alike; methods of one name alone are not, one method implementing them all (§8.26.6.1).
+- Two specializations are told apart where a parameter of them is plainly given two built-in type keywords or two integral constants; through a typedef, a class or a type with dimensions they are read as one, so that collision is not reported.
+- Whether one method can implement the prototypes of one name of several interface classes, which compares their arguments and return values (§8.26.6.1), is not read.
 - Whether an implementation of a method of an interface class has the arguments and the return value of the prototype is not compared, which needs the type system (§8.20), and a class that is not virtual is not reported for a pure virtual method that no interface class it implements names (§8.21).
 - Verilator 5.054 reads a `new` and a typed constructor call that construct an abstract class written in the abstract class itself and in a class derived from it, which the resolver refuses;
 - see the abstract class probes below.
@@ -4229,6 +4232,23 @@ prototype, alone, with a method that is not virtual and completed by the
 class derived from it. Verilator reports a `pure virtual` method of a class
 that is not virtual under §8.21, where the resolver reports the class under
 §8.26.
+
+## Inherited interface class name probes against the pinned simulator
+
+Run with Verilator 5.054 (`--lint-only --timing -Wno-fatal --top-module
+top`). Icarus Verilog 13.0 reads no class. Verilator lints every one of these
+programs, so the clause decides.
+
+| Program | IEEE 1800-2017 and the resolver | Verilator 5.054 |
+|---|---|---|
+| `interface class PutGet #(type TYPE = logic) extends PutImp #(TYPE), GetImp #(TYPE); endclass`, both bases with a parameter `T` | `T` is inherited from two interface classes and not overridden: reported at `PutGet` (§8.26.6.2). | Accept |
+| The same with `typedef TYPE T;` in `PutGet` | The declaration overrides the collision. | Accept |
+| `E3 extends E1, E2`, both extending `B #(bit)` | A diamond: one copy of the names of `B` (§8.26.6.3). | Accept |
+| `E3 extends E1, E2`, extending `B #(bit)` and `B #(logic)` | Two specializations: `T` collides (§8.26.6.3). | Accept |
+| `C extends A, B` with `typedef int t;` in `A` and a method `t` in `B` | The type and the method name collide: reported at `C`. | Accept |
+
+`inherited_interface_class_names_that_collide_follow_the_standard_where_verilator_differs`
+holds each to its verdict.
 
 ## Forward typedef probes against the pinned simulators
 

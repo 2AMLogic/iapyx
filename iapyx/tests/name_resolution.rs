@@ -29768,12 +29768,19 @@ fn an_interface_class_inherits_what_every_interface_class_it_extends_declares() 
     let program = concat!(
         "interface class A #(parameter P = 1); typedef int TA; pure virtual function int a(); endclass\n",
         "interface class B #(type U = logic); parameter Q = 2; typedef logic TB; pure virtual function int b(); endclass\n",
-        "interface class M extends A; pure virtual function int m(); endclass\n",
+        "interface class M extends A #(3); pure virtual function int m(); endclass\n",
         "interface class C extends A #(3), B #(bit), M; pure virtual function int c(int x = b() + m()); endclass\n",
         "module top; C c; int y; initial begin y = c.a() + c.b() + c.m() + c.c(); end C::TB tb; C::TA ta; int p = C::P; int q = C::Q; endmodule\n",
     );
     let design = resolve(program);
     clean(&design);
+    // `A` reached through `M` in its default specialization is another
+    // interface class than `A #(3)`, so what they declare collides
+    // (§8.26.6.3).
+    reports(
+        &resolve(&program.replace("M extends A #(3)", "M extends A")),
+        &["`C` inherits `P`", "`C` inherits `TA`"],
+    );
     // A method read through a handle is a member of its value; the same
     // method read unqualified, or through its class, is its declaration.
     for (written, owner, name, handle) in [
@@ -34681,5 +34688,190 @@ fn a_typedef_of_a_type_parameter_of_an_element_a_package_or_the_unit_qualifies_a
         4,
         "TD::P",
         &["`TD` is a typedef of the type parameter `T`, which names no type, which is not a scope; `::` needs a package, a type or a class (TD::P)"],
+    );
+}
+
+/// A design of the interface classes `items`, one to a line.
+fn interface_classes(items: &[&str]) -> Design {
+    resolve(&format!("{}\nmodule top; endmodule\n", items.join("\n")))
+}
+
+#[test]
+fn a_parameter_inherited_from_two_interface_classes_is_overridden() {
+    // §8.26.6.2: the two `T` collide although they match and are not used.
+    let bases = [
+        "interface class PutImp#(type T = logic); pure virtual function void put(T a); endclass",
+        "interface class GetImp#(type T = logic); pure virtual function T get(); endclass",
+    ];
+    let program = format!(
+        "{}\ninterface class PutGet#(type TYPE = logic) extends PutImp#(TYPE), GetImp#(TYPE); endclass\nmodule top; endmodule\n",
+        bases.join("\n")
+    );
+    one_error_at(
+        &program,
+        3,
+        "PutGet",
+        &["interface class `PutGet` inherits `T` from interface class `PutImp` and from interface class `GetImp`, and declares no parameter or type `T` to override them (§8.26.6.2)".to_string()],
+    );
+    // A type or a parameter of the inheriting class overrides them.
+    for declaration in [
+        "typedef TYPE T;",
+        "parameter type T = TYPE;",
+        "localparam int T = 1;",
+    ] {
+        clean(&interface_classes(&[
+            bases[0],
+            bases[1],
+            &format!("interface class PutGet#(type TYPE = logic) extends PutImp#(TYPE), GetImp#(TYPE); {declaration} endclass"),
+        ]));
+    }
+}
+
+#[test]
+fn a_name_in_collision_is_reported_where_it_arises() {
+    let design = interface_classes(&[
+        "interface class A; typedef int t; endclass",
+        "interface class B; parameter int t = 1; endclass",
+        "interface class C extends A, B; endclass",
+        "interface class D extends C; endclass",
+        "interface class E extends D, A; endclass",
+    ]);
+    // `E` meets the `t` of `C` again beside the one of `A`, which `C`
+    // already handed on.
+    reports(&design, &["`C` inherits `t`"]);
+
+    // An enum literal of a type declaration collides as any name does.
+    reports(
+        &interface_classes(&[
+            "interface class A; typedef enum {X, Y} t; endclass",
+            "interface class B; parameter int X = 1; endclass",
+            "interface class C extends A, B; endclass",
+        ]),
+        &["`C` inherits `X`"],
+    );
+
+    // A base that overrides a name it inherits hands on its own, which is
+    // another declaration than the one it overrides.
+    reports(
+        &interface_classes(&[
+            "interface class A; typedef int t; endclass",
+            "interface class B extends A; typedef bit t; endclass",
+            "interface class C extends A, B; endclass",
+        ]),
+        &["`C` inherits `t` from interface class `A` and from interface class `B`"],
+    );
+}
+
+#[test]
+fn a_method_of_a_name_overrides_no_parameter_or_type() {
+    let bases = [
+        "interface class A; typedef int t; endclass",
+        "interface class B; pure virtual function void t(); endclass",
+    ];
+    reports(
+        &interface_classes(&[
+            bases[0],
+            bases[1],
+            "interface class C extends A, B; endclass",
+        ]),
+        &["`C` inherits `t`"],
+    );
+    reports(
+        &interface_classes(&[
+            bases[0],
+            "interface class B; typedef bit t; endclass",
+            "interface class C extends A, B; pure virtual function void t(); endclass",
+        ]),
+        &["`C` inherits `t`"],
+    );
+    // Methods of one name alone are one method to implement (§8.26.6.1).
+    clean(&interface_classes(&[
+        bases[1],
+        "interface class D; pure virtual function void t(); endclass",
+        "interface class C extends B, D; endclass",
+    ]));
+    // `implements` inherits no parameter or type (§8.26.3).
+    clean(&interface_classes(&[
+        "interface class A; typedef int t; endclass",
+        "interface class B; typedef int t; endclass",
+        "class C implements A, B; endclass",
+    ]));
+}
+
+#[test]
+fn an_interface_class_reached_twice_is_inherited_once() {
+    // §8.26.6.3, the diamond.
+    clean(&interface_classes(&[
+        "interface class Base; parameter SIZE = 64; endclass",
+        "interface class E1 extends Base; endclass",
+        "interface class E2 extends Base; endclass",
+        "interface class E3 extends E1, E2; endclass",
+    ]));
+    // One specialization written in different ways, or in ways that are not
+    // told apart, is one interface class.
+    for (parameter, first, second) in [
+        ("int W = 8", "", "#(8)"),
+        ("int W = 8", "#(8)", "#(4 + 4)"),
+        ("W = 8", "#(.W(8))", "#(8)"),
+        ("bit W = 0", "#(0)", "#(2)"),
+        ("bit V = 0, W = 0", "#(.W(0))", "#(.W(2))"),
+        ("type T = int", "", "#(int)"),
+        ("type T = logic", "#(reg)", "#(logic)"),
+        ("type T = int", "#(bit signed [31:0])", "#(int)"),
+    ] {
+        clean(&interface_classes(&[
+            &format!("interface class Base #({parameter}); typedef int t; endclass"),
+            &format!("interface class E1 extends Base{first}; endclass"),
+            &format!("interface class E2 extends Base{second}; endclass"),
+            "interface class E3 extends E1, E2; endclass",
+        ]));
+    }
+    // A generic class passes its own parameter on: which specialization
+    // that is, its declaration does not say.
+    clean(&interface_classes(&[
+        "interface class Base #(type T = int); typedef T t; endclass",
+        "interface class E1 #(type U = int) extends Base#(U); endclass",
+        "interface class E2 #(type U = bit) extends E1#(U), Base#(bit); endclass",
+    ]));
+    // A default is not the specialization: an override makes these one.
+    clean(&interface_classes(&[
+        "interface class Base #(type T = int); typedef T t; endclass",
+        "interface class E1 #(type U = int) extends Base#(U); endclass",
+        "interface class E2 #(type U = int) extends E1#(U), Base#(bit); endclass",
+    ]));
+}
+
+#[test]
+fn different_specializations_of_an_interface_class_collide() {
+    // §8.26.6.3: there is no diamond between different specializations.
+    // The parameter of the interface class collides as its type does.
+    for (parameter, name, first, second) in [
+        ("type T = int", "T", "#(bit)", "#(logic)"),
+        ("type T = int", "T", "", "#(bit)"),
+        ("int W = 8", "W", "#(4)", ""),
+        ("W = 8", "W", "#(.W(4))", "#(.W(5))"),
+        ("int W = 8", "W", "#(4 + 4)", "#(4 * 4)"),
+    ] {
+        reports(
+            &interface_classes(&[
+                &format!("interface class Base #({parameter}); typedef int t; endclass"),
+                &format!("interface class E1 extends Base{first}; endclass"),
+                &format!("interface class E2 extends Base{second}; endclass"),
+                "interface class E3 extends E1, E2; endclass",
+            ]),
+            &[
+                &format!("`E3` inherits `{name}` from two specializations"),
+                "`E3` inherits `t` from two specializations of interface class `Base`, and declares no parameter or type `t` to override them (§8.26.6.2, §8.26.6.3)",
+            ],
+        );
+    }
+    // What the inheriting class gives through a parameter is told apart.
+    reports(
+        &interface_classes(&[
+            "interface class Base #(type T = int); typedef T t; endclass",
+            "interface class E1 #(type U = int) extends Base#(U); endclass",
+            "interface class E2 extends E1#(bit), Base#(logic); endclass",
+        ]),
+        &["`E2` inherits `T`", "`E2` inherits `t`"],
     );
 }

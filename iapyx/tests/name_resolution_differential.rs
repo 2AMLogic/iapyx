@@ -15738,6 +15738,55 @@ fn implemented_interface_methods_follow_the_standard_where_verilator_differs() {
 }
 
 #[test]
+fn inherited_interface_class_names_that_collide_follow_the_standard_where_verilator_differs() {
+    // "The subclass shall provide parameter and/or type declarations that
+    // override all such name collisions" (§8.26.6.2), and there is no
+    // diamond between specializations (§8.26.6.3). Verilator 5.054 lints
+    // each of these programs, the ones the standard refuses too. Icarus
+    // Verilog 13.0 reads no class.
+    const PUT_GET: &str = concat!(
+        "interface class PutImp #(type T = logic); pure virtual function void put(T a); endclass\n",
+        "interface class GetImp #(type T = logic); pure virtual function T get(); endclass\n",
+    );
+    let overridden = format!(
+        "{PUT_GET}interface class PutGet #(type TYPE = logic) extends PutImp #(TYPE), GetImp #(TYPE); typedef TYPE T; endclass\nmodule top; endmodule\n"
+    );
+    let collides = format!(
+        "{PUT_GET}interface class PutGet #(type TYPE = logic) extends PutImp #(TYPE), GetImp #(TYPE); endclass\nmodule top; endmodule\n"
+    );
+    let diamond = |parameter: &str| {
+        format!(
+            "interface class B #(type T = int); endclass\ninterface class E1 extends B #(bit); endclass\ninterface class E2 extends B #({parameter}); endclass\ninterface class E3 extends E1, E2; endclass\nmodule top; endmodule\n"
+        )
+    };
+    let same = diamond("bit");
+    let different = diamond("logic");
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        ("a_parameter_overridden", &overridden, &[], &[]),
+        (
+            "a_parameter_of_two_interface_classes",
+            &collides,
+            &[],
+            &["`PutGet` inherits `T` from interface class `PutImp` and from interface class `GetImp`"],
+        ),
+        ("a_diamond", &same, &[], &[]),
+        (
+            "two_specializations",
+            &different,
+            &[],
+            &["`E3` inherits `T` from two specializations of interface class `B`"],
+        ),
+        (
+            "a_type_and_a_method",
+            "interface class A; typedef int t; endclass\ninterface class B; pure virtual function void t(); endclass\ninterface class C extends A, B; endclass\nmodule top; endmodule\n",
+            &[],
+            &["`C` inherits `t` from interface class `A` and from interface class `B`"],
+        ),
+    ];
+    check_with_verilator("inherited-interface-names", programs);
+}
+
+#[test]
 fn interface_class_disagreements_with_verilator_follow_the_standard() {
     // An interface class shall not be nested within another class, and a
     // nested class and a method that is not pure virtual shall not be

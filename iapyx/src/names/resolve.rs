@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::rc::Rc;
 
+mod interface_names;
 mod specialization;
 use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
 pub(super) use specialization::{
@@ -2358,6 +2359,7 @@ impl Builder {
         self.check_port_dimensions();
         self.resolve_deferred_types();
         self.resolve_type_members();
+        self.check_interface_names();
         self.classify_binds();
         let parameterized = self.resolve_targets();
         self.check_method_lifetimes();
