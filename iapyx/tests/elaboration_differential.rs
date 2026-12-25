@@ -2524,6 +2524,43 @@ fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Where the references part on a `timeunit` declaration (IEEE 1800-2017
+/// §3.14.2): Icarus Verilog 13.0 refuses a number with a fraction of zeros
+/// and a precision longer than its unit, and Verilator 5.054 accepts both.
+/// Elaboration takes the first as the time literal it is (§5.8) and refuses
+/// the second. `docs/elaboration-coverage.md` records the stand.
+#[test]
+fn the_references_part_on_a_timeunit_declaration() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "timeunit");
+    let mut failures = Vec::new();
+    for (index, (declarations, accepted)) in [
+        ("timeunit 1.0ns; timeprecision 1ps;", true),
+        ("timeunit 1ns / 10ns;", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!("module top;\n  {declarations}\nendmodule\n");
+        if ours(&source, Language::SystemVerilog).is_ok() != accepted {
+            failures.push(format!("case {index}: iapyx, `{declarations}`"));
+        }
+        let path = work.path().join(format!("case{index}.sv"));
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            // `lint` is `Ok` when Verilator refuses the program.
+            let as_recorded = match *simulator {
+                "iverilog" => run_iverilog(&path, work.path(), index).is_err(),
+                _ => lint("verilator", &path).is_err(),
+            };
+            if !as_recorded {
+                failures.push(format!("case {index}, {simulator} {version}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
     let references = references();

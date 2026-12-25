@@ -2377,6 +2377,10 @@ references return 32 for `$size(s)` and 1 for `$dimensions(s)`.
 `timeunit`: Icarus Verilog 13.0 keeps `0` (its default precision is one
 second), Verilator 5.054 keeps `10000`. The standards leave the default to
 the tool; this crate's default is `1ns / 1ps`, as Verilator's here.
+A flat scope reads `timeunit` and `timeprecision` by the rule elaboration
+reads them by (§3.14.2), and passes over a declaration that rule refuses,
+which elaboration reports. The regression is
+`tests/typing_sv.rs::a_flat_scope_and_elaboration_read_one_scale_of_time`.
 
 ### An ambiguous condition with real branches
 
