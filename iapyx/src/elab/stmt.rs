@@ -2,7 +2,8 @@
 //!
 //! A statement becomes a node over its expressions and the statements it
 //! holds. A named block opens a scope (IEEE 1364-2005 §9.8.1), so a
-//! `disable` finds it by name among the blocks that enclose it.
+//! `disable` finds it by name among the blocks that enclose it, and the
+//! block or the task any other name leads to once the design is whole.
 
 use iapyx_syntax::ast::{self, AstNode, Stmt as Written, StmtKind as WrittenKind};
 use iapyx_syntax::SyntaxKind::*;
@@ -10,15 +11,17 @@ use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
 use iapyx_value::Vec4;
 
 use super::expr::binary_op;
+use super::hierarchical::AwaitedVariable;
 use super::plan;
-use super::{Ctx, Elaborator, JumpScope};
+use super::{Ctx, Elaborator};
+use crate::body_rules::{Rule, Timing};
 use crate::design::{
-    BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Delay, Dim, Edge, Element, EventControl,
-    Expr, ExprId, ExprKind, Join, Loc, LoopVariable, ObjKind, Object, ProcdAssignKind, Qualifier,
-    Scope, ScopeId, Section, Sensitivity, Severity, Stmt, StmtId, StmtKind, TimingControl, Type,
+    AssertionKind, BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Deferred, Delay, Dim, Edge,
+    Element, EventControl, Expr, ExprId, ExprKind, Join, Loc, LoopDimension, LoopVariable, ObjKind,
+    Object, ProcdAssignKind, Qualifier, RandCaseArm, Scope, ScopeId, Section, Sensitivity,
+    Severity, Stmt, StmtId, StmtKind, SubroutineKind, TimingControl, Type,
 };
 use crate::typing::data_type::DataType;
-use crate::typing::scope::identifier_key;
 
 impl Elaborator<'_> {
     /// Lowers a statement node to a statement of the design.
@@ -56,22 +59,28 @@ impl Elaborator<'_> {
             }
             _ => loc,
         };
+        // A function holds no timing control, and a task and a process do:
+        // the rule is read before the statements are lowered, and reported
+        // where the control stands as lowering meets its statement.
+        if let Some(control) = timing_control(written) {
+            self.refuse_timing(control);
+        }
         let kind = match written {
             WrittenKind::If(statement) => self.if_stmt(ctx, statement.syntax()),
             WrittenKind::Case(statement) => self.case_stmt(ctx, statement.syntax()),
             WrittenKind::For(statement) => self.for_stmt(ctx, statement.syntax()),
             WrittenKind::While(statement) => StmtKind::While {
                 cond: self.condition(ctx, statement.syntax()),
-                body: self.loop_body(ctx, statement.syntax()),
+                body: self.body(ctx, statement.syntax()),
             },
             WrittenKind::DoWhile(statement) => self.do_while(ctx, statement.syntax()),
-            WrittenKind::Foreach(statement) => self.foreach_stmt(ctx, statement.syntax()),
+            WrittenKind::Foreach(statement) => return self.foreach_stmt(ctx, statement.syntax()),
             WrittenKind::Repeat(statement) => StmtKind::Repeat {
                 count: self.condition(ctx, statement.syntax()),
-                body: self.loop_body(ctx, statement.syntax()),
+                body: self.body(ctx, statement.syntax()),
             },
             WrittenKind::Forever(statement) => StmtKind::Forever {
-                body: self.loop_body(ctx, statement.syntax()),
+                body: self.body(ctx, statement.syntax()),
             },
             WrittenKind::Delay(control, body) => StmtKind::Delay {
                 delay: self.delay(ctx, control.syntax()),
@@ -91,8 +100,25 @@ impl Elaborator<'_> {
                     }
                 }
             }
-            WrittenKind::Disable(statement) => self.disable(ctx, statement.syntax()),
+            WrittenKind::Disable(statement) => {
+                return self.disable(ctx, statement.syntax());
+            }
             WrittenKind::Trigger(statement) => self.trigger(ctx, statement.syntax()),
+            WrittenKind::Immediate(statement) => {
+                return self.immediate_assertion(ctx, statement);
+            }
+            WrittenKind::Randcase(statement) => return self.randcase(ctx, statement),
+            WrittenKind::WaitOrder(statement) => return self.wait_order(ctx, statement),
+            WrittenKind::Cycle(control, body) => {
+                // The default clocking block the delay waits for is known
+                // once the whole body is lowered (IEEE 1800 §14.11).
+                self.cycle_delays
+                    .push((ctx.instance, self.loc(control.syntax())));
+                StmtKind::CycleDelay {
+                    count: self.cycle_count(ctx, control.syntax()),
+                    body: self.optional(ctx, body.as_deref()),
+                }
+            }
             WrittenKind::ProcdAssign(statement) => self.procedural_assign(ctx, statement.syntax()),
             WrittenKind::Blocking(statement) => {
                 return self.assignment(ctx, statement.syntax(), true);
@@ -128,7 +154,7 @@ impl Elaborator<'_> {
     /// statement declares is no name in it.
     fn do_while(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::DoWhileStmt::from_syntax(node.clone());
-        let body = self.loop_body(ctx, node);
+        let body = self.body(ctx, node);
         let cond = match statement.condition() {
             Some(condition) => self.lower_expr(ctx, &condition),
             None => self.unread_expr(self.loc(node)),
@@ -142,17 +168,20 @@ impl Elaborator<'_> {
     /// scope without a name, as a `for` header that declares does, and each
     /// loop variable is an `int` of that scope: a name of the loop alone,
     /// which hides the name around it and is read-only in the statement.
-    /// The array is read in the scope the loop stands in.
+    /// The array is read in the scope the loop stands in; an array named
+    /// through a hierarchy, `u.a[j]` (A.6.8), names its object once every
+    /// scope is declared, and the dimensions of its loop variables wait
+    /// with it, read in the instance the path leads to.
     ///
     /// The dimensions are the unpacked dimensions of the array, then its
     /// packed dimensions, each iterated from its left bound to its right
     /// bound, read in each instance, and the characters of a string are one
-    /// more dimension after them. An empty slot skips its dimension. An
-    /// array with no dimension is an error at its name, whatever the header
-    /// names; a loop variable at a position past the dimensions of the
-    /// array, and one with the name of the array, are errors where they
-    /// stand.
-    fn foreach_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+    /// more dimension after them, which no declaration bounds. An empty
+    /// slot skips its dimension. An array with no dimension is an error at
+    /// its name, whatever the header names; a loop variable at a position
+    /// past the dimensions of the array, and one with the name of the
+    /// array, are errors where they stand.
+    fn foreach_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtId {
         let statement = ast::ForeachStmt::from_syntax(node.clone());
         let loc = self.loc(node);
         let Some(path) = statement.array() else {
@@ -161,7 +190,7 @@ impl Elaborator<'_> {
                 loc,
                 "a `foreach` that names no array",
             );
-            return StmtKind::Unsupported;
+            return self.unread_stmt(loc);
         };
         let array_loc = self.loc(path.syntax());
         let array = self.lower_expr(ctx, path.syntax());
@@ -169,9 +198,11 @@ impl Elaborator<'_> {
         // array that was not read was reported where it stands. The
         // characters of a string are no dimension of a declaration: they
         // are one more dimension, after the declared ones (IEEE 1800
-        // §20.7), which `characters` holds the position of.
+        // §20.7), which `characters` holds the position of. A name through
+        // a hierarchy awaits its object.
         let mut characters = None;
-        let dimensions = match self.design().expr(array).kind {
+        let mut awaited = false;
+        let dimensions: Option<Vec<Dim>> = match self.design().expr(array).kind {
             ExprKind::Ref(object) => {
                 let ty = self.design().r#type(self.design().object(object).ty);
                 (!ty.is_error()).then(|| {
@@ -179,6 +210,10 @@ impl Elaborator<'_> {
                     characters = (ty.element == Element::String).then_some(dimensions.len());
                     dimensions
                 })
+            }
+            ExprKind::Unsupported if self.is_reference(array) => {
+                awaited = true;
+                None
             }
             ExprKind::Unsupported => None,
             _ => {
@@ -201,19 +236,16 @@ impl Elaborator<'_> {
             self.error(
                 Code::Loop,
                 array_loc,
-                format!(
-                    "`{}` has no dimension: the array of a `foreach` is an identifier that \
-                     designates an array (IEEE 1800 §12.7.3)",
-                    path.syntax().text()
-                ),
+                foreach_no_dimension(path.syntax().text()),
             );
         }
-        let mut unread = dimensions.is_none();
+        let unread = dimensions.is_none() && !awaited;
         let mut inner = ctx;
         self.open_block_scope(&mut inner, String::new(), node, loc);
-        let array_name = path.name().map(identifier_key);
         let int = self.scalar(Element::Int);
         let mut vars = Vec::new();
+        // The loop variables whose dimension waits for the array.
+        let mut waiting = Vec::new();
         for (index, slot) in statement.loop_variable_slots().into_iter().enumerate() {
             let Some(written) = slot else {
                 vars.push(None);
@@ -221,7 +253,16 @@ impl Elaborator<'_> {
             };
             let name = node.text_at(written.text_range());
             let name_loc = self.loc(&written);
-            if Some(identifier_key(name)) == array_name {
+            // The two rules of a loop variable, read from the body before
+            // it is lowered, in the order they are reported: a loop variable
+            // with the name of the array declares nothing, and one named
+            // twice is a name declared twice in the scope of the loop.
+            let refused: Vec<Rule> = self
+                .refused(name_loc)
+                .iter()
+                .map(|refusal| refusal.rule)
+                .collect();
+            if refused.contains(&Rule::LoopVariableOfArray) {
                 self.error(
                     Code::Loop,
                     name_loc,
@@ -233,70 +274,84 @@ impl Elaborator<'_> {
                 vars.push(None);
                 continue;
             }
-            let var = self.declare(Object {
-                name: name.to_owned(),
-                scope: inner.scope,
-                kind: ObjKind::Var,
-                ty: int,
-                port: None,
-                implicit: false,
-                net: None,
-                loc: name_loc,
+            let twice = refused.iter().find_map(|rule| match rule {
+                Rule::LoopVariableTwice { first } => Some(*first),
+                _ => None,
             });
-            if let Some(var) = var {
-                self.loop_variables.insert(var);
-            }
+            let var = match twice {
+                Some(first) => {
+                    self.duplicate_object(name, name_loc, self.range(first));
+                    None
+                }
+                None => {
+                    let var = self.declare(Object {
+                        name: name.to_owned(),
+                        scope: inner.scope,
+                        kind: ObjKind::Var,
+                        ty: int,
+                        port: None,
+                        implicit: false,
+                        net: None,
+                        loc: name_loc,
+                    });
+                    if let Some(var) = var {
+                        self.loop_variables.insert(var);
+                    }
+                    var
+                }
+            };
             let dim = match &dimensions {
                 Some(dimensions) => {
                     let dim = dimensions.get(index).copied();
                     if characters == Some(index) {
-                        unread = true;
-                        self.unsupported(
-                            Section::SvStatements,
-                            name_loc,
-                            "a `foreach` over the characters of a string",
-                        );
-                    } else if dim.is_none() && count > 0 {
-                        self.error(
-                            Code::Loop,
-                            name_loc,
-                            format!(
-                                "`{name}` is the loop variable of dimension {} and `{}` has \
-                                 {}: a `foreach` names no more loop variables than its array \
-                                 has dimensions (IEEE 1800 §12.7.3)",
-                                index + 1,
-                                path.syntax().text(),
-                                match count {
-                                    1 => "1 dimension".to_owned(),
-                                    count => format!("{count} dimensions"),
-                                }
-                            ),
-                        );
+                        Some(LoopDimension::Characters)
+                    } else {
+                        if dim.is_none() && count > 0 {
+                            self.error(
+                                Code::Loop,
+                                name_loc,
+                                foreach_past_dimensions(name, index, path.syntax().text(), count),
+                            );
+                        }
+                        dim.map(LoopDimension::Bounds)
                     }
-                    dim
+                }
+                None if awaited => {
+                    waiting.push(AwaitedVariable {
+                        index,
+                        var,
+                        name: name.to_owned(),
+                        loc: name_loc,
+                    });
+                    None
                 }
                 None => None,
             };
             vars.push(var.zip(dim).map(|(var, dim)| LoopVariable { var, dim }));
         }
-        let body = self.loop_body(inner, node);
+        let body = self.body(inner, node);
         if unread {
-            return StmtKind::Unsupported;
+            return self.unread_stmt(loc);
         }
-        StmtKind::Foreach {
-            array,
-            vars: vars.into_boxed_slice(),
-            body,
+        let id = self.builder.add_stmt(Stmt {
+            kind: StmtKind::Foreach {
+                array,
+                vars: vars.into_boxed_slice(),
+                body,
+            },
+            loc,
+        });
+        if awaited {
+            self.check_foreach_later(
+                ctx,
+                id,
+                array,
+                array_loc,
+                path.syntax().text().to_owned(),
+                waiting,
+            );
         }
-    }
-
-    /// The statement a loop holds, lowered inside the loop, so that a
-    /// `break` or a `continue` in it finds the loop (IEEE 1800 §12.8).
-    fn loop_body(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtId {
-        self.jumps.push(JumpScope::Loop);
-        let body = self.body(ctx, node);
-        self.jumps.pop();
-        body
+        id
     }
 
     /// `break;` jumps out of the enclosing loop, and `continue;` jumps to
@@ -304,13 +359,18 @@ impl Elaborator<'_> {
     /// §12.8). Each can only be used in a loop, and neither can be used
     /// inside a fork-join block to control a loop outside the block; each is
     /// an error at the keyword where it stands so, and both references
-    /// refuse a statement outside a loop. The statement is held as it is
-    /// written.
+    /// refuse a statement outside a loop. Which loop encloses the statement
+    /// is read from the syntax of the process or of the body before its
+    /// statements are lowered. The statement is held as it is written.
     fn jump(&mut self, r#break: bool, loc: Loc) -> StmtKind {
         let keyword = if r#break { "break" } else { "continue" };
-        match self.jumps.last() {
-            Some(JumpScope::Loop) => {}
-            Some(JumpScope::Fork) if self.jumps.contains(&JumpScope::Loop) => self.error(
+        let rule = self
+            .refused(loc)
+            .iter()
+            .map(|refusal| refusal.rule)
+            .find(|rule| matches!(rule, Rule::Jump { .. } | Rule::JumpAcrossFork { .. }));
+        match rule {
+            Some(Rule::JumpAcrossFork { .. }) => self.error(
                 Code::Jump,
                 loc,
                 format!(
@@ -318,16 +378,79 @@ impl Elaborator<'_> {
                      outside the block (IEEE 1800 §12.8)"
                 ),
             ),
-            _ => self.error(
+            Some(Rule::Jump { .. }) => self.error(
                 Code::Jump,
                 loc,
                 format!("`{keyword}` can only be used in a loop (IEEE 1800 §12.8)"),
             ),
+            _ => {}
         }
         if r#break {
             StmtKind::Break
         } else {
             StmtKind::Continue
+        }
+    }
+
+    /// A delay, an event control, a cycle delay, a `wait` or a
+    /// `wait_order` that is a statement of the body of a function (IEEE
+    /// 1364-2005 §10.3.1; IEEE 1800 §13.4): both references refuse each,
+    /// and it is an error at the control where it stands. A task and a
+    /// process may wait, and so may what a `fork ... join_none` block of a
+    /// function holds (IEEE 1800 §13.4.4), where Icarus Verilog 13.0 refuses
+    /// it and Verilator 5.054 reads it. A control written inside an
+    /// assignment is read as it was, where Icarus Verilog 13.0 reads it and
+    /// Verilator 5.054 refuses it.
+    fn refuse_timing(&mut self, control: &SyntaxNode) {
+        let Some(Rule::Timing(timing)) = self
+            .refused(self.loc(control))
+            .iter()
+            .map(|refusal| refusal.rule)
+            .find(|rule| matches!(rule, Rule::Timing(_)))
+        else {
+            return;
+        };
+        let what = match timing {
+            Timing::Delay => "a delay control",
+            Timing::Event => "an event control",
+            Timing::Cycle => "a cycle delay",
+            Timing::Wait => "a `wait` statement",
+            Timing::WaitOrder => "a `wait_order` statement",
+        };
+        self.error(
+            Code::Timing,
+            self.loc(control),
+            format!(
+                "a function shall not contain {what} (IEEE 1364-2005 §10.3.1; IEEE 1800 \
+                 §13.4)"
+            ),
+        );
+    }
+
+    /// A `fork ... join` or a `fork ... join_any` block that is a statement
+    /// of the body of a function (IEEE 1800 §13.4): it holds the process
+    /// that called the function until its branches end, as a delay control
+    /// holds it, and it is an error at the block, each nested one included.
+    /// What a `fork ... join_none` block of a function holds is read
+    /// (§13.4.4). Verilator 5.054 refuses the block and Icarus Verilog 13.0
+    /// reads it. The rule was not checked against IEEE 1364-2005: read as
+    /// Verilog-2005 the block is read as it was, as Icarus Verilog reads it.
+    fn refuse_joined_fork(&mut self, block: &SyntaxNode) {
+        if !block.language().is_systemverilog() {
+            return;
+        }
+        if self
+            .refused(self.loc(block))
+            .iter()
+            .any(|refusal| refusal.rule == Rule::JoinedFork)
+        {
+            self.error(
+                Code::Timing,
+                self.loc(block),
+                "a function shall not contain a `fork ... join` or a `fork ... join_any` block \
+                 (IEEE 1800 §13.4)"
+                    .to_owned(),
+            );
         }
     }
 
@@ -370,7 +493,6 @@ impl Elaborator<'_> {
             objects: Vec::new(),
             loc,
         });
-        self.block_scopes.insert(ctx.scope);
         self.declare_block_names(ctx.scope, node);
         self.procedural_blocks
             .entry((ctx.plan_scope, node.text_range()))
@@ -383,7 +505,9 @@ impl Elaborator<'_> {
     /// the declarations at its start declare in that scope, and a name of
     /// the block is not a name after it (IEEE 1364-2005 §9.8.1, §9.8.2).
     /// A block without a name that declares is of IEEE 1800; read as
-    /// Verilog-2005 it is an error, as Icarus Verilog reports it.
+    /// Verilog-2005 it is an error reported where the block is written, as
+    /// Icarus Verilog reports it, and lowering only opens the scope
+    /// ([`Self::refuse_verilog_2005_unnamed_block_declarations`]).
     fn block(
         &mut self,
         ctx: Ctx,
@@ -395,21 +519,31 @@ impl Elaborator<'_> {
         let name = label.as_ref().and_then(SyntaxNode::first_token_text);
         let items: Vec<SyntaxNode> = node.child_nodes(BLOCK_ITEM).collect();
         let mut ctx = ctx;
+        // A fork-join block that waits for its branches is refused in the
+        // body of a function, read before the block is lowered.
+        if let WrittenKind::Par(block) = body {
+            self.refuse_joined_fork(node);
+            ctx.in_function &= block.join_kind() != Some("join_none");
+        }
         let id = self.builder.reserve_stmt();
         if let Some((label, name)) = label.as_ref().zip(name) {
             let name_loc = self.loc(label);
             // The label shares its parent's namespace, regardless of the
-            // order in which hierarchy objects and processes are lowered.
+            // order in which hierarchy objects and processes are lowered. A
+            // declaration the plan scope lowers to no design object, a
+            // genvar or a generate block among them, is a name of that
+            // scope alone: the label of a block declared in an inner scope,
+            // a named block's or a subroutine body's, hides it (IEEE
+            // 1800-2017 §23.9) and declares nothing twice.
+            let in_plan_scope = self.plan_scopes.get(&ctx.scope) == Some(&ctx.plan_scope);
             let previous = self
                 .design()
                 .lookup(ctx.scope, name)
                 .map(|object| self.design().object(object).loc)
                 .or_else(|| {
-                    if self.block_scopes.contains(&ctx.scope) {
-                        return None;
-                    }
-                    self.hierarchy.scopes[ctx.plan_scope]
-                        .other_declaration(name)
+                    in_plan_scope
+                        .then(|| self.hierarchy.scopes[ctx.plan_scope].other_declaration(name))
+                        .flatten()
                         .map(|node| self.loc(&node))
                 });
             if let Some(previous) = previous {
@@ -422,33 +556,18 @@ impl Elaborator<'_> {
             }
             self.open_block_scope(&mut ctx, name.to_owned(), node, loc);
             self.blocks.push((name_loc, id));
-        } else if let Some(first) = items.first() {
-            if !node.language().is_systemverilog() {
-                self.error(
-                    Code::Syntax,
-                    self.loc(first),
-                    "a declaration in a block without a name requires SystemVerilog".to_owned(),
-                );
-            }
+            self.block_statements.insert(ctx.scope, id);
+        } else if !items.is_empty() {
             self.open_block_scope(&mut ctx, String::new(), node, loc);
         }
         for item in &items {
             self.block_item(ctx, item);
         }
-        let parallel = matches!(body, WrittenKind::Par(_));
         let stmts = if matches!(body, WrittenKind::Seq(_) | WrittenKind::Par(_)) {
-            if parallel {
-                self.jumps.push(JumpScope::Fork);
-            }
-            let stmts = self
-                .branches(node)
+            self.branches(node)
                 .into_iter()
                 .map(|statement| self.lower_stmt(ctx, &statement))
-                .collect();
-            if parallel {
-                self.jumps.pop();
-            }
-            stmts
+                .collect()
         } else {
             vec![self.lower_statement_kind(ctx, body, loc)]
         };
@@ -476,7 +595,7 @@ impl Elaborator<'_> {
     /// declare in the scope of the block; a typedef, an import and a `let`
     /// are reported where they stand.
     fn block_item(&mut self, ctx: Ctx, item: &SyntaxNode) {
-        let Some(decl) = item.children().next() else {
+        let Some(decl) = item.child_after_attributes() else {
             return;
         };
         let loc = self.loc(item);
@@ -527,48 +646,79 @@ impl Elaborator<'_> {
     /// declaration assignment initializes it
     /// before the processes start, as one at the module level does
     /// (docs/specs/scheduling.md §S4). The assignment is of IEEE 1800: read
-    /// as Verilog-2005 it is an error at the `=`, as Icarus Verilog reports
-    /// it (IEEE 1364-2005 §9.8.1).
+    /// as Verilog-2005 it is an error reported where it is written
+    /// ([`Self::refuse_verilog_2005_initializers`]), and nothing of it is
+    /// lowered.
     fn block_initializers(&mut self, ctx: Ctx, decl: &SyntaxNode) {
         if decl.language().is_systemverilog() {
             self.declaration_assignments(ctx, decl, true);
-            return;
-        }
-        for item in decl.child_nodes(DECL_ITEM) {
-            for token in item
-                .children_with_tokens()
-                .filter_map(SyntaxElement::into_token)
-                .filter(|token| token.kind() == EQ)
-            {
-                self.error(
-                    Code::Syntax,
-                    self.token_loc(&token),
-                    "a variable declaration assignment inside a block requires SystemVerilog"
-                        .to_owned(),
-                );
-            }
         }
     }
 
     /// An `if` statement (IEEE 1364-2005 §9.4). A `unique`, `unique0` or
     /// `priority` before it (IEEE 1800 §12.4.2) is held on the statement
     /// as its qualifier, and the statement is lowered as it is without
-    /// one.
+    /// one. A condition that is a constant the instance knows leaves one
+    /// branch that cannot run; its statement is lowered in it
+    /// ([`Self::lower_untaken`]), and either may run otherwise.
     fn if_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::IfStmt::from_syntax(node.clone());
         let qualifier = qualifier(statement.qualifier());
         let cond = self.condition(ctx, node);
-        let then = self.statement(ctx, node, 0);
-        let otherwise = self
-            .branches(node)
-            .get(1)
-            .map(|branch| self.lower_stmt(ctx, branch));
+        let taken = self.constant_condition(ctx, node);
+        let branches = self.branches(node);
+        let then = match branches.as_slice() {
+            [branch, ..] if taken == Some(false) => self.lower_untaken(ctx, branch),
+            [branch, ..] => self.lower_stmt(ctx, branch),
+            [] => self.statement(ctx, node, 0),
+        };
+        let otherwise = match branches.get(1) {
+            Some(branch) if taken == Some(true) => Some(self.lower_untaken(ctx, branch)),
+            Some(branch) => Some(self.lower_stmt(ctx, branch)),
+            None => None,
+        };
         StmtKind::If {
             qualifier,
             cond,
             then,
             otherwise,
         }
+    }
+
+    /// Lowers the statement of the branch of an `if` that its condition
+    /// leaves. The statement cannot run, so nothing it selects is read: the
+    /// part selects in it whose bounds run against the declaration are read
+    /// as Icarus Verilog 13.0 reads them, where a statement that can run
+    /// still refuses them.
+    fn lower_untaken(&mut self, ctx: Ctx, branch: &SyntaxNode) -> StmtId {
+        self.untaken.push(branch.text_range());
+        let lowered = self.lower_stmt(ctx, branch);
+        self.untaken.pop();
+        lowered
+    }
+
+    /// Which branch of the `if` statement `node` runs: the value of its
+    /// condition where that is a constant the instance knows. `None` for a
+    /// condition that reads a net or a variable or holds an unknown bit,
+    /// where either branch may run. Nothing the reading reports is
+    /// published: the condition is lowered as an expression of the process
+    /// and reports what is wrong with it there.
+    fn constant_condition(&self, ctx: Ctx, node: &SyntaxNode) -> Option<bool> {
+        let condition = ast::exprs(node).next()?;
+        let loc = self.loc(&condition);
+        plan::expression_resolved(
+            self.hierarchy,
+            ctx.plan_scope,
+            &condition,
+            None,
+            plan::Site {
+                reference: Some(loc),
+                in_specparam: true,
+                declaration: &|name| self.procedural_declaration(ctx, name, loc),
+            },
+        )
+        .value
+        .truth()
     }
 
     /// A `case`, `casez` or `casex` statement (IEEE 1364-2005 §9.5). A
@@ -644,11 +794,12 @@ impl Elaborator<'_> {
     /// loop (IEEE 1800 §12.7.1). Initializers and steps are lowered in
     /// order. An assignment of the initialization uses `=` alone: an
     /// increment, a decrement or an operator assignment there is an error
-    /// at its operator and is not lowered. A step can call a function. Two
-    /// or more statements in a clause form an unnamed block (IEEE 1800
-    /// Annex A.6.8). Read as Verilog-2005, which gives each clause one
-    /// assignment, a second is an error at the comma before it. The loop's
-    /// variables are not names after the loop.
+    /// at its operator and is not lowered. A step can call a function or,
+    /// outside the body of a function, a task. Two or more statements in a
+    /// clause form an unnamed block (IEEE 1800 Annex A.6.8). Read as
+    /// Verilog-2005, which gives each clause one assignment, a second is an
+    /// error at the comma before it. The loop's variables are not names
+    /// after the loop.
     fn for_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::ForStmt::from_syntax(node.clone());
         let mut ctx = ctx;
@@ -719,7 +870,12 @@ impl Elaborator<'_> {
                             let assignments = if clause == 0 { &mut inits } else { &mut steps };
                             assignments.push(self.assignment(ctx, &child, true));
                         } else if clause == 2 && matches!(child.kind(), CALL | MEMBER_EXPR) {
-                            let call = self.lower_expr(ctx, &child);
+                            let call = if child.kind() == CALL {
+                                self.call_statement(ctx, &child)
+                            } else {
+                                self.lower_expr(ctx, &child)
+                            };
+                            self.refuse_task_in_function(ctx, call);
                             steps.push(self.builder.add_stmt(Stmt {
                                 kind: StmtKind::Call { call },
                                 loc: self.loc(&child),
@@ -741,12 +897,37 @@ impl Elaborator<'_> {
                 }
             }
         }
-        let body = self.loop_body(ctx, node);
+        let body = self.body(ctx, node);
         StmtKind::For {
             init: self.header_clause(inits, declared),
             cond,
             step: self.header_clause(steps, None),
             body,
+        }
+    }
+
+    /// A task of the design called in the body of a function, as a statement
+    /// or in the step of a `for` header: a function calls no task, whether or
+    /// not the task waits (IEEE 1800 §13.4), and it is an error at the call.
+    /// What a `fork ... join_none` block of the function holds may call one
+    /// (§13.4.4).
+    fn refuse_task_in_function(&mut self, ctx: Ctx, call: ExprId) {
+        let expr = self.design().expr(call);
+        let ExprKind::Call {
+            callee: Callee::Function(id),
+            ..
+        } = expr.kind
+        else {
+            return;
+        };
+        let loc = expr.loc;
+        let subroutine = self.design().subroutine(id);
+        if ctx.in_function && subroutine.kind == SubroutineKind::Task {
+            let message = format!(
+                "`{}` is a task and cannot be called in a function (IEEE 1800 §13.4)",
+                subroutine.name
+            );
+            self.refuse_call(loc, message);
         }
     }
 
@@ -772,57 +953,107 @@ impl Elaborator<'_> {
         }
     }
 
-    /// A `disable` statement (IEEE 1364-2005 clause 11): the named block
-    /// it disables, when that block encloses the statement; `disable fork`
-    /// ends every descendant process of the process that runs it (IEEE
-    /// 1800 clause 9).
-    fn disable(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+    /// A `disable` statement (IEEE 1364-2005 clause 11; IEEE 1800-2017
+    /// §9.6.2): the named block it disables, when that block encloses the
+    /// statement; a task or a function by its name, `disable tk;`, a named
+    /// block that does not enclose the statement, `disable b;`, and a block
+    /// or a task named through a hierarchy, `disable u.b;`, which are held
+    /// until every body is lowered and then take the block or the task they
+    /// name as their target; `disable fork` ends every descendant process
+    /// of the process that runs it (IEEE 1800 clause 9). A name that stands
+    /// for a variable, or a genvar, is refused here.
+    fn disable(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtId {
         let statement = ast::DisableStmt::from_syntax(node.clone());
         let loc = self.loc(node);
         if node
             .children_with_tokens()
             .any(|element| element.kind() == KW_fork)
         {
-            return StmtKind::DisableFork;
+            return self.builder.add_stmt(Stmt {
+                kind: StmtKind::DisableFork,
+                loc,
+            });
         }
         let Some(target) = statement.target() else {
-            return StmtKind::Unsupported;
+            return self.unread_stmt(loc);
         };
+        // A select after the last name, `disable b[0];`, is a syntax error
+        // the parser reports: the name does not name the block without it.
+        let last = target.syntax().children().last();
+        if last.is_some_and(|part| part.kind() == SELECT) {
+            return self.unread_stmt(loc);
+        }
         let segments: Vec<String> = target.segments().collect();
         if segments.len() != 1 {
-            self.unsupported(Section::Names, loc, "a hierarchical reference in a disable");
-            return StmtKind::Unsupported;
+            // The statement is held as unread until its path is resolved.
+            let stmt = self.builder.add_stmt(Stmt {
+                kind: StmtKind::Disable {
+                    name: String::new(),
+                    target: None,
+                },
+                loc,
+            });
+            self.disable_through_hierarchy(ctx, target.syntax(), loc, stmt);
+            return stmt;
         }
         let name = segments[0].clone();
-        let (declaration, _) = self.visible_declaration(ctx, &name, loc);
-        let target = match declaration {
+        let (declaration, later) = self.visible_declaration(ctx, &name, loc);
+        // A block the name declares is the target at once when it encloses
+        // the statement.
+        let enclosing = match declaration {
             Some(super::LexicalDeclaration::NonValue(super::NonValueName::Block(declared))) => self
                 .blocks
                 .iter()
                 .rev()
                 .find(|(block, _)| *block == declared)
                 .map(|(_, id)| *id),
-            Some(super::LexicalDeclaration::Object(id)) => {
-                self.report(
-                    crate::design::Diagnostic::error(
-                        Code::Undeclared,
-                        loc,
-                        format!("`{name}` does not name a block or a task for `disable`"),
-                    )
-                    .with_note(self.design().object(id).loc, "declared here"),
-                );
-                return StmtKind::Disable { name, target: None };
-            }
-            Some(super::LexicalDeclaration::NonValue(_)) | None => None,
+            _ => None,
         };
-        if target.is_none() {
-            self.unsupported(
-                Section::Names,
-                loc,
-                "a disable of a block or a task that does not enclose it",
+        let stmt = self.builder.add_stmt(Stmt {
+            kind: StmtKind::Disable {
+                name: name.clone(),
+                target: enclosing,
+            },
+            loc,
+        });
+        // A variable the name stands for, one declared later in a scope
+        // around included, and a genvar are no block or task.
+        let variable = match declaration {
+            Some(super::LexicalDeclaration::Object(id)) => Some(self.design().object(id).loc),
+            None => later,
+            Some(super::LexicalDeclaration::NonValue(super::NonValueName::Genvar)) => {
+                self.error(
+                    Code::Undeclared,
+                    loc,
+                    format!("`{name}` names a genvar and cannot be disabled"),
+                );
+                return stmt;
+            }
+            Some(_) => None,
+        };
+        if let Some(declared) = variable {
+            self.report(
+                crate::design::Diagnostic::error(
+                    Code::Undeclared,
+                    loc,
+                    format!("`{name}` does not name a block or a task for `disable`"),
+                )
+                .with_note(declared, "declared here"),
             );
+            return stmt;
         }
-        StmtKind::Disable { name, target }
+        if enclosing.is_some() {
+            return stmt;
+        }
+        // A task or a function by its name, a named block that does not
+        // enclose the statement and a name nothing declares wait for the
+        // resolution after every body is lowered, as a `disable` through a
+        // hierarchy does (IEEE 1800-2017 §9.6, §9.6.2, §23.6, §23.7.1): the
+        // body of a task is lowered after every scope is, and a block is
+        // found by the search a hierarchical name goes through, in a
+        // process lowered later or in an instance around.
+        self.disable_through_hierarchy(ctx, target.syntax(), loc, stmt);
+        stmt
     }
 
     /// An event trigger, `-> event` (IEEE 1364-2005 §9.7.2) or `->> event`
@@ -839,13 +1070,248 @@ impl Elaborator<'_> {
             None
         };
         let event = match statement.event() {
-            Some(event) => self.lower_expr(ctx, event.syntax()),
+            Some(event) => {
+                let expr = self.lower_expr(ctx, event.syntax());
+                self.check_event_operand(
+                    ctx,
+                    EventOperand::Trigger { nonblocking },
+                    event.syntax(),
+                    expr,
+                );
+                expr
+            }
             None => self.unread_expr(self.loc(node)),
         };
         StmtKind::Trigger {
             event,
             nonblocking,
             control,
+        }
+    }
+
+    /// A `wait_order` (IEEE 1800 §15.5) is held on the statement as it is
+    /// written, where it was reported as not elaborated yet: the named
+    /// events it waits for, in the order they are written, and the
+    /// statements of its action block, lowered in the scope the statement
+    /// stands in, as the statements around them are. Each event is a named
+    /// event, as the event of a trigger is: a net, a variable and a
+    /// constant are errors at the event. The grammar gives one event or
+    /// more (A.6.5), and the parser reports a list that names none; an
+    /// event it could not read is held as an unread expression. Which
+    /// events trigger, and whether each triggers in its turn, is for the
+    /// kernel to decide as the design runs. A `wait_order` where an
+    /// expression is read, `if (wait_order(a, b))`, is a syntax error of
+    /// the parser.
+    fn wait_order(&mut self, ctx: Ctx, written: &ast::WaitOrderStmt) -> StmtId {
+        let node = written.syntax();
+        let loc = self.loc(node);
+        let mut events = Vec::new();
+        for event in written.events() {
+            let expr = self.lower_expr(ctx, event.syntax());
+            self.check_event_operand(ctx, EventOperand::WaitOrder, event.syntax(), expr);
+            events.push(expr);
+        }
+        let pass = written
+            .action()
+            .map(|statement| self.lower_stmt(ctx, statement.syntax()));
+        let fail = written
+            .else_action()
+            .map(|statement| self.lower_stmt(ctx, statement.syntax()));
+        self.builder.add_stmt(Stmt {
+            kind: StmtKind::WaitOrder {
+                events: events.into_boxed_slice(),
+                pass,
+                fail,
+            },
+            loc,
+        })
+    }
+
+    /// The count of a cycle delay (IEEE 1800 §14.13): a number, a name or
+    /// an expression in parentheses (A.6.2), lowered in the scope the
+    /// statement stands in.
+    fn cycle_count(&mut self, ctx: Ctx, control: &SyntaxNode) -> ExprId {
+        let count = match ast::CycleDelay::from_syntax(control.clone()).count() {
+            Some(ast::Expr::Node(count)) => Some(count.syntax().clone()),
+            _ => ast::exprs(control).next(),
+        };
+        match count {
+            Some(count) => self.lower_expr(ctx, &count),
+            None => self.unread_expr(self.loc(control)),
+        }
+    }
+
+    /// An immediate assertion (IEEE 1800 §16.4): `assert`, `assume` or
+    /// `cover` of an expression, simple or deferred by `#0` or by `final`,
+    /// is held on the statement, where each was reported as not elaborated
+    /// yet. The expression and the statements of the action block are
+    /// lowered as the statements around them are, in the scope the
+    /// statement stands in; which statement runs, and when a deferred
+    /// assertion is tested, is for the kernel to decide as the design runs.
+    /// The `#0` of a deferred assertion is no timing control. A `cover` is
+    /// not deferred (IEEE 1800 A.6.15): one written with `#0` or `final` is
+    /// an error at the keyword, and the statement is held as written.
+    /// `expect` (IEEE 1800 §16.17) is reported where it stands.
+    fn immediate_assertion(&mut self, ctx: Ctx, written: &ast::ImmediateAssertion) -> StmtId {
+        let node = written.syntax();
+        let loc = self.loc(node);
+        if node
+            .children_with_tokens()
+            .any(|element| element.kind() == KW_expect)
+        {
+            self.unsupported(Section::Assertions, loc, "an `expect` statement");
+            return self.unread_stmt(loc);
+        }
+        let kind = match written.kind() {
+            ast::AssertionKind::Assume => AssertionKind::Assume,
+            ast::AssertionKind::Cover => AssertionKind::Cover,
+            ast::AssertionKind::Assert => AssertionKind::Assert,
+            ast::AssertionKind::Restrict => {
+                self.unsupported(Section::Assertions, loc, "a `restrict` statement");
+                return self.unread_stmt(loc);
+            }
+        };
+        let deferred = if written.is_final() {
+            Some(Deferred::Final)
+        } else if written.is_deferred() {
+            Some(Deferred::Zero)
+        } else {
+            None
+        };
+        // The expression is lowered before the statements, as it is
+        // written first.
+        let cond = match ast::exprs(node).next() {
+            Some(expression) => self.lower_expr(ctx, &expression),
+            None => self.unread_expr(loc),
+        };
+        // A `cover` holds its statement directly: no action block, and
+        // no statement after an `else`.
+        let (pass, fail) = match written.action() {
+            Some(action) => (action.pass(), action.fail()),
+            None => (written.body(), None),
+        };
+        let pass = pass.map(|statement| self.lower_stmt(ctx, statement.syntax()));
+        let fail = fail.map(|statement| self.lower_stmt(ctx, statement.syntax()));
+        if kind == AssertionKind::Cover && deferred.is_some() {
+            self.error(
+                Code::Assertion,
+                loc,
+                "`cover` is not deferred: only `assert` and `assume` take `#0` or `final` \
+                 (IEEE 1800 §16.4.3, A.6.15)"
+                    .to_owned(),
+            );
+        }
+        self.builder.add_stmt(Stmt {
+            kind: StmtKind::ImmediateAssertion {
+                kind,
+                deferred,
+                cond,
+                pass,
+                fail,
+            },
+            loc,
+        })
+    }
+
+    /// A `randcase` (IEEE 1800 §18.16) is held on the statement as it is
+    /// written, where it was reported as not elaborated yet: each item with
+    /// its weight and its statement, lowered in the scope the statement
+    /// stands in, as the statements around them are, and a null statement
+    /// as the null statement it is. A weight is a non-negative integral
+    /// value, and one of another type is an error at the weight; a weight
+    /// that is negative or unknown as the design runs is the kernel's. The
+    /// grammar gives one item or more, each `weight : statement` (A.6.7):
+    /// a statement with no item and an item written with `default` are
+    /// errors at the keyword with the code `randomize`, as both references
+    /// refuse each with a syntax error. The parser reads both, and an item
+    /// written with `default` is held by no arm. Which item is taken, each
+    /// weight being read at most once, and what a `randcase` does whose
+    /// weights are all zero is for the kernel to decide as the design runs.
+    fn randcase(&mut self, ctx: Ctx, written: &ast::RandcaseStmt) -> StmtId {
+        let node = written.syntax();
+        let loc = self.loc(node);
+        let mut arms = Vec::new();
+        let mut items = 0;
+        for item in node
+            .children()
+            .filter(|child| matches!(child.kind(), CASE_ITEM | CASE_DEFAULT))
+        {
+            items += 1;
+            if item.kind() == CASE_DEFAULT {
+                self.error(
+                    Code::Randomize,
+                    self.loc(&item),
+                    "a `randcase` takes no `default` item: each item is `weight : statement` \
+                     (IEEE 1800 A.6.7, §18.16)"
+                        .to_owned(),
+                );
+                continue;
+            }
+            // A string literal is a lone token, and is read too: it is a
+            // weight of the wrong type, an error at it.
+            let weight = match ast::all_exprs(item.clone()).next() {
+                Some(ast::Expr::Node(weight)) => {
+                    let weight = weight.syntax().clone();
+                    let expr = self.lower_expr(ctx, &weight);
+                    self.check_weight_operand(ctx, expr, &weight);
+                    expr
+                }
+                Some(ast::Expr::Str(token)) => {
+                    let expr = self.string_const(&token);
+                    self.error(
+                        Code::Randomize,
+                        self.token_loc(&token),
+                        "a weight of a `randcase` is an integral value, found `string`".to_owned(),
+                    );
+                    expr
+                }
+                _ => self.unread_expr(self.loc(&item)),
+            };
+            let body = self
+                .branches(&item)
+                .first()
+                .map(|statement| self.lower_stmt(ctx, statement));
+            arms.push(RandCaseArm { weight, body });
+        }
+        if items == 0 {
+            self.error(
+                Code::Randomize,
+                loc,
+                "a `randcase` names one item or more, each `weight : statement` (IEEE 1800 \
+                 A.6.7, §18.16)"
+                    .to_owned(),
+            );
+        }
+        self.builder.add_stmt(Stmt {
+            kind: StmtKind::RandCase {
+                arms: arms.into_boxed_slice(),
+            },
+            loc,
+        })
+    }
+
+    /// A weight of a `randcase` is an integral value (IEEE 1800 §18.16).
+    /// A weight whose type is that of a hierarchical name is checked when
+    /// its object is known. An operand whose type elaboration could not
+    /// read keeps its diagnostic alone.
+    fn check_weight_operand(&mut self, ctx: Ctx, expr: ExprId, operand: &SyntaxNode) {
+        if self.awaits_type(expr) {
+            self.check_weight_later(ctx, expr, operand);
+            return;
+        }
+        let loc = self.loc(operand);
+        if let Some(ty) = self.operand_type(ctx, operand, Code::Randomize) {
+            self.check_weight_type(loc, &ty);
+        }
+    }
+
+    pub(super) fn check_weight_type(&mut self, loc: Loc, ty: &DataType) {
+        if *ty != DataType::Error && !ty.is_integral() {
+            self.error(
+                Code::Randomize,
+                loc,
+                format!("a weight of a `randcase` is an integral value, found `{ty}`"),
+            );
         }
     }
 
@@ -910,6 +1376,15 @@ impl Elaborator<'_> {
             }
         };
         let control = self.timing_control(ctx, node);
+        // A clockvar is written by a nonblocking assignment alone (IEEE
+        // 1800 §14.16).
+        if !blocking {
+            let written = node
+                .children()
+                .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL))
+                .map(|child| self.loc(&child));
+            self.drive_reference(lhs, written);
+        }
         let kind = StmtKind::Assign {
             blocking,
             lhs,
@@ -1012,7 +1487,9 @@ impl Elaborator<'_> {
     /// A subroutine called as a statement (IEEE 1364-2005 §10.2.2;
     /// IEEE 1800 A.6.9): a system task by name, or the task or the
     /// function of the design a name declares, with or without its
-    /// parentheses when it takes no arguments, `nop;`.
+    /// parentheses when it takes no arguments, `nop;`. A call through a
+    /// hierarchy, `u.t(1, r);` or `u.t;`, is held until its path names the
+    /// task or the function it calls, as a call in an expression is.
     fn task(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let loc = self.loc(node);
         let statement = ast::TaskEnable::from_syntax(node.clone());
@@ -1021,14 +1498,16 @@ impl Elaborator<'_> {
             Some(call) => {
                 let system = call.callee().is_some_and(|path| path.is_system());
                 match system {
-                    true => self.lower_expr(ctx, call.syntax()),
+                    true => self.call_statement(ctx, call.syntax()),
                     false => {
                         let name = call
                             .callee()
                             .map(|path| path.segments().collect::<Vec<String>>().join("."))
                             .unwrap_or_default();
                         if through_scope(&name) {
-                            return self.scoped_call(loc, &name);
+                            return StmtKind::Call {
+                                call: self.call_statement(ctx, call.syntax()),
+                            };
                         }
                         self.user_call(ctx, &name, call.args(), loc, true, verilog_2005)
                     }
@@ -1044,7 +1523,12 @@ impl Elaborator<'_> {
                 .filter(|name| !name.is_empty())
                 .as_deref()
             {
-                Some(name) if through_scope(name) => return self.scoped_call(loc, name),
+                Some(name) if through_scope(name) => {
+                    let path = node.descendant(PATH_EXPR).expect("the path of the name");
+                    return StmtKind::Call {
+                        call: self.scoped_call(ctx, &path, name, loc, verilog_2005),
+                    };
+                }
                 Some(name) if name.starts_with('$') => self.builder.add_expr(Expr {
                     kind: ExprKind::Call {
                         callee: Callee::System(name.trim_start_matches('$').to_owned()),
@@ -1062,17 +1546,31 @@ impl Elaborator<'_> {
                 }
             },
         };
+        self.refuse_task_in_function(ctx, call);
         StmtKind::Call { call }
     }
 
-    /// A call statement through a scope or a hierarchy, `u.t`, is not read.
-    fn scoped_call(&mut self, loc: Loc, path: &str) -> StmtKind {
-        self.unsupported(
-            Section::TasksFunctions,
-            loc,
-            &format!("a call of a task or a function through a scope or a hierarchy, `{path}`"),
-        );
-        StmtKind::Unsupported
+    /// A call statement written without its parentheses whose name reaches
+    /// through a scope or the hierarchy, `u.t;`. One through `$unit` or a
+    /// `::` scope is not read; one through a hierarchy is held as a call in
+    /// an expression is.
+    fn scoped_call(
+        &mut self,
+        ctx: Ctx,
+        path: &SyntaxNode,
+        name: &str,
+        loc: Loc,
+        verilog_2005: bool,
+    ) -> ExprId {
+        if name.starts_with("$unit") || name.contains("::") {
+            self.unsupported(
+                Section::TasksFunctions,
+                loc,
+                &format!("a call of a task or a function through a scope, `{name}`"),
+            );
+            return self.unread_expr(loc);
+        }
+        self.call_through_hierarchy(ctx, path, None, loc, true, verilog_2005)
     }
 
     // ---- parts of statements --------------------------------------------
@@ -1159,12 +1657,10 @@ impl Elaborator<'_> {
         }
     }
 
-    /// A delay: one value, or the rise, fall and turn-off values, each
-    /// possibly a `min:typ:max` (Annex A A.2.2.4).
+    /// A delay: one value, or the rise, fall and turn-off values, each an
+    /// expression of any kind or a `min:typ:max` (Annex A A.2.2.3).
     pub(crate) fn delay(&mut self, ctx: Ctx, node: &SyntaxNode) -> Delay {
-        let values: Vec<ExprId> = node
-            .children()
-            .filter(|child| matches!(child.kind(), EXPR | MIN_TYP_MAX))
+        let values: Vec<ExprId> = ast::exprs(node)
             .map(|value| self.lower_expr(ctx, &value))
             .collect();
         if values.is_empty() || values.len() > 3 {
@@ -1206,9 +1702,27 @@ impl Elaborator<'_> {
                     Some("edge") => Some(Edge::Both),
                     _ => None,
                 };
-                let expr = self.lower_expr(ctx, &item.expr);
+                let loc = self.loc(&item.expr);
+                let operand = item.expr.children().next();
+                let name = operand.as_ref().and_then(super::expr::simple_name);
+                let expr = match (edge, name) {
+                    // `@(cb)` waits for the clocking event of the block
+                    // (IEEE 1800 clause 14): the name is held for the
+                    // resolution, as a name through a hierarchy is.
+                    (None, Some(name)) if self.names_a_clocking_block(ctx, name, loc) => {
+                        match item.expr.descendant(PATH_EXPR) {
+                            Some(path) => self.dotted_name(ctx, &path, loc),
+                            None => self.lower_expr(ctx, &item.expr),
+                        }
+                    }
+                    _ => self.lower_expr(ctx, &item.expr),
+                };
+                // A name that leads to a clocking block, `@(u.cb)` too, is
+                // the clocking event of the block once every scope is
+                // lowered.
+                self.event_item(expr, edge);
                 if let Some(edge) = edge {
-                    self.check_edge_operand(ctx, edge, &item.expr);
+                    self.check_edge_operand(ctx, edge, &item.expr, expr);
                 }
                 let cond = item.cond.map(|cond| self.lower_expr(ctx, &cond));
                 items.push(Sensitivity { edge, expr, cond });
@@ -1221,40 +1735,110 @@ impl Elaborator<'_> {
         }
     }
 
+    /// Whether a bare name is declared as a clocking block in the scope.
+    fn names_a_clocking_block(&self, ctx: Ctx, name: &str, loc: Loc) -> bool {
+        matches!(
+            self.visible_declaration(ctx, name, loc).0,
+            Some(super::LexicalDeclaration::NonValue(
+                super::NonValueName::Clocking(_)
+            ))
+        )
+    }
+
     /// An edge detects a transition on the low bit of the expression's
     /// result (IEEE 1800 §6.12.1, §9.4.2).
-    fn check_edge_operand(&mut self, ctx: Ctx, edge: Edge, operand: &SyntaxNode) {
+    fn check_edge_operand(&mut self, ctx: Ctx, edge: Edge, operand: &SyntaxNode, expr: ExprId) {
+        if self.awaits_type(expr) {
+            self.check_edge_later(ctx, edge, expr, operand);
+            return;
+        }
+        let loc = self.loc(operand);
+        if let Some(ty) = self.operand_type(ctx, operand, Code::EventControl) {
+            self.check_edge_type(edge, loc, &ty);
+        }
+    }
+
+    /// The type of an expression a rule of the statements reads, from the
+    /// typing layer in the scope of the expression. `None` where the
+    /// reading reported what is wrong with the expression, a problem of a
+    /// constant expression under `code`; lowering already reports a name
+    /// nothing declares and a syntax the expression does not read.
+    fn operand_type(&mut self, ctx: Ctx, operand: &SyntaxNode, code: Code) -> Option<DataType> {
         let loc = self.loc(operand);
         let site = plan::Site {
             reference: Some(loc),
             in_specparam: true,
             declaration: &|name| self.procedural_declaration(ctx, name, loc),
         };
-        match plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, operand, site) {
-            Ok(ty) if ty != DataType::Error && !ty.is_integral() => self.error(
+        let lowered = self.lowered();
+        match plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, operand, site, lowered)
+        {
+            Ok(ty) => Some(ty),
+            Err(problems) => {
+                if self.diagnostics.iter().any(|d| {
+                    d.severity == Severity::Error && d.loc.is_some_and(|at| loc.contains(at))
+                }) {
+                    return None;
+                }
+                for mut problem in problems {
+                    if self.reads_reference_at(problem.loc) {
+                        continue;
+                    }
+                    if problem.code == Code::Parameter {
+                        problem.code = code;
+                    }
+                    self.hierarchy_diagnostic(&problem);
+                }
+                None
+            }
+        }
+    }
+
+    pub(super) fn check_edge_type(&mut self, edge: Edge, loc: Loc, ty: &DataType) {
+        if *ty != DataType::Error && !ty.is_integral() {
+            self.error(
                 Code::EventControl,
                 loc,
                 format!(
                     "`{}` requires an integral expression, found `{ty}`",
                     edge.keyword()
                 ),
-            ),
-            Err(problems) => {
-                // Lowering already reports unresolved names and unsupported syntax.
-                if self.diagnostics.iter().any(|d| {
-                    d.severity == Severity::Error && d.loc.is_some_and(|at| loc.contains(at))
-                }) {
-                    return;
-                }
-                for mut problem in problems {
-                    if problem.code == Code::Parameter {
-                        problem.code = Code::EventControl;
-                    }
-                    self.hierarchy_diagnostic(&problem);
-                }
-            }
-            Ok(_) => {}
+            );
         }
+    }
+
+    /// An event trigger names a named event (IEEE 1364-2005 §9.7.2; IEEE
+    /// 1800 §15.5.1), and so does each event of a `wait_order` (IEEE 1800
+    /// §15.5). The type of the operand decides, not the kind of its
+    /// declaration: a formal argument of a task declared `event` is a
+    /// variable. An operand elaboration could not read, or whose type it
+    /// could not, keeps its diagnostic alone.
+    fn check_event_operand(
+        &mut self,
+        ctx: Ctx,
+        operand_of: EventOperand,
+        operand: &SyntaxNode,
+        expr: ExprId,
+    ) {
+        if self.awaits_type(expr) {
+            self.check_event_later(ctx, operand_of, expr, operand);
+            return;
+        }
+        if let Some(ty) = self.stored_type(expr) {
+            self.check_event_type(operand_of, self.loc(operand), &ty);
+        }
+    }
+
+    pub(super) fn check_event_type(&mut self, operand_of: EventOperand, loc: Loc, ty: &DataType) {
+        let keyword = operand_of.keyword();
+        let message = match ty {
+            DataType::Event | DataType::Error => return,
+            DataType::Array(array) if array.base_element() == &DataType::Event => {
+                format!("`{keyword}` requires a named event, and `{ty}` is an array of them")
+            }
+            ty => format!("`{keyword}` requires a named event, found `{ty}`"),
+        };
+        self.error(Code::EventControl, loc, message);
     }
 
     /// A delay or event control and the statement after it, as one
@@ -1281,19 +1865,61 @@ impl Elaborator<'_> {
     }
 }
 
+/// The error of an array of a `foreach` that has no dimension, whatever
+/// its header names (IEEE 1800 §12.7.3).
+pub(super) fn foreach_no_dimension(path: &str) -> String {
+    format!(
+        "`{path}` has no dimension: the array of a `foreach` is an identifier that designates \
+         an array (IEEE 1800 §12.7.3)"
+    )
+}
+
+/// The error of a loop variable of a `foreach` at the position `index`
+/// of its header, past the `count` dimensions of its array (IEEE 1800
+/// §12.7.3).
+pub(super) fn foreach_past_dimensions(
+    name: &str,
+    index: usize,
+    path: &str,
+    count: usize,
+) -> String {
+    format!(
+        "`{name}` is the loop variable of dimension {} and `{path}` has {}: a `foreach` names \
+         no more loop variables than its array has dimensions (IEEE 1800 §12.7.3)",
+        index + 1,
+        match count {
+            1 => "1 dimension".to_owned(),
+            count => format!("{count} dimensions"),
+        }
+    )
+}
+
 /// The dimensions a `foreach` over a value of the type `ty` iterates,
 /// outermost first: its unpacked dimensions, then its packed dimensions,
 /// where an integer atom type has the implicit range of its width (IEEE
 /// 1800 §6.3.2, §12.7.3). A scalar, a real and an event have none. A
 /// string has none of these either: its characters are a dimension no
 /// declaration bounds (§20.7), which the loop counts after these.
-fn foreach_dimensions(ty: &Type) -> Vec<Dim> {
+pub(super) fn foreach_dimensions(ty: &Type) -> Vec<Dim> {
     let mut dimensions = ty.unpacked.clone();
     dimensions.extend(ty.packed.iter().copied());
     if let Some(bits) = ty.element.bits().filter(|&bits| bits > 1) {
         dimensions.push(Dim::new(i64::from(bits) - 1, 0));
     }
     dimensions
+}
+
+/// The delay, the event control, the cycle delay, the `wait` or the
+/// `wait_order` a statement is: where a timing control of the body stands.
+fn timing_control(written: &WrittenKind) -> Option<&SyntaxNode> {
+    match written {
+        WrittenKind::Delay(control, _) => Some(control.syntax()),
+        WrittenKind::Event(control, _) => Some(control.syntax()),
+        WrittenKind::Cycle(control, _) => Some(control.syntax()),
+        WrittenKind::Wait(statement) => Some(statement.syntax()),
+        WrittenKind::WaitOrder(statement) => Some(statement.syntax()),
+        _ => None,
+    }
 }
 
 /// Whether a `wait` statement is `wait fork;` (IEEE 1800 clause 9): the
@@ -1303,6 +1929,31 @@ fn foreach_dimensions(ty: &Type) -> Vec<Dim> {
 fn is_fork_wait(node: &SyntaxNode) -> bool {
     node.children_with_tokens()
         .any(|element| element.kind() == KW_fork)
+}
+
+/// A statement whose operand names a named event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EventOperand {
+    /// An event trigger, `->` or `->>`.
+    Trigger { nonblocking: bool },
+    /// An event of a `wait_order`.
+    WaitOrder,
+}
+
+impl EventOperand {
+    /// The keyword the statement is written with.
+    pub(super) fn keyword(self) -> &'static str {
+        match self {
+            EventOperand::Trigger { nonblocking } => {
+                if nonblocking {
+                    "->>"
+                } else {
+                    "->"
+                }
+            }
+            EventOperand::WaitOrder => "wait_order",
+        }
+    }
 }
 
 /// The `unique`, `unique0` or `priority` written before an `if` or a
@@ -1320,14 +1971,9 @@ fn qualifier(written: Option<&str>) -> Option<Qualifier> {
 fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
     match kind {
         WrittenKind::Unclassified => (Section::Statements, "a statement with unrecognized syntax"),
-        WrittenKind::WaitOrder(_) => (Section::SvStatements, "a `wait_order` statement"),
         WrittenKind::ClockingBlock(_) => (Section::SvStatements, "a clocking block statement"),
-        WrittenKind::Cycle(..) => (Section::SvStatements, "a cycle delay"),
         WrittenKind::Expr(_) => (Section::SvStatements, "an expression statement"),
-        WrittenKind::Assertion(_) | WrittenKind::Immediate(_) => {
-            (Section::Assertions, "an assertion")
-        }
-        WrittenKind::Randcase(_) => (Section::SvStatements, "a `randcase` statement"),
+        WrittenKind::Assertion(_) => (Section::Assertions, "a concurrent assertion"),
         WrittenKind::Randsequence(_) => (Section::SvStatements, "a `randsequence` statement"),
         _ => (Section::SvStatements, "a statement of IEEE 1800"),
     }

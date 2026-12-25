@@ -13,8 +13,9 @@ building the kernel.
 
 Status as of 2026-12-21, `main` @ `c3ec3f53`. This file orders the work. It is
 not the evidence: the evidence of record is the coverage documents under
-[`docs/`](docs/), [`CHANGELOG.md`](CHANGELOG.md) and the epics (#7, #12, #17,
-#21, #25). The plan it restates is the README's §Roadmap and the roadmap issue
+[`docs/`](docs/), [`CHANGELOG.md`](CHANGELOG.md) with the changes not yet
+released under `changelog.d/`, and the epics (#7, #12, #17, #21, #25). The
+plan it restates is the README's §Roadmap and the roadmap issue
 #29, which counts its schedule in days and weeks from 2026-12-15.
 `WORK_PLAN.md` is a generated snapshot of the tracker, not direction.
 
@@ -38,7 +39,7 @@ Done and on `main`:
   [`docs/elaborated-design.md`](docs/elaborated-design.md)).
 - **Constant evaluation during elaboration** now uses the typing evaluator in
   the scope of each instance. #526 removed the elaborator's evaluator. All
-  15 sub-issues of #481 are closed ([`docs/constant-evaluators.md`](docs/constant-evaluators.md)).
+  15 sub-issues of #481 are closed ([`docs/elaboration-coverage.md`](docs/elaboration-coverage.md)).
 - **Kernel groundwork** (epic #17, phase 1, two of three): the four-state value
   library `iapyx-value` (#19) and the scheduling specification (#20,
   [`docs/specs/scheduling.md`](docs/specs/scheduling.md)).
@@ -55,7 +56,8 @@ Not done:
 - No kernel: no intermediate representation, event queue, execution engine,
   system tasks or trace output. The annotation and compilation stages are
   *planned* in [`docs/architecture.md`](docs/architecture.md).
-- No VPI layer, no SDF reader, no batched runner, no iapyx performance number.
+- No VPI layer, no SDF annotation (`iapyx::sdf` only reads the file), no
+  batched runner, no iapyx performance number.
 - `docs/status.md`, the pass-rate report every later change is to be measured
   by (#7, #29), is not on `main`.
 - No release: the crates carry the placeholder version `0.0.0`
@@ -96,8 +98,8 @@ In the README's order:
   bench unchanged, then every cocotb bench in the corpus, with the
   crossing-reduction mechanisms of [`docs/cocotb-fast.md`](docs/cocotb-fast.md)
   measured.
-- **Gate-level and SDF** (epic #25, phase 2): the SDF reader and annotated
-  simulation with timing checks.
+- **Gate-level and SDF** (epic #25, phase 2): annotated simulation with timing
+  checks, over the tables of the SDF reader.
 - **Batched regressions** (epic #25, phase 2): compile once, many stimuli per
   word, all cores, with results identical for any thread count and lane width.
 - **Published results for all three benchmarks**, each as a record under

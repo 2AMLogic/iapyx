@@ -1,5 +1,6 @@
 //! The fixtures of the typing tests: a scope built from the declarations of
-//! one module, and readers for an expression's type and value.
+//! one module, alone or with what building it reports, and readers for an
+//! expression's type and value.
 #![allow(dead_code)]
 
 use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, Sign, Value};
@@ -74,18 +75,63 @@ fn fixture_with_header(params: &str, ports: &str, decls: &str, language: Languag
         "the declarations do not parse:\n{}",
         parse.render("fixture.v")
     );
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    scope.add_ports(&module_decl(&parse), &mut diagnostics);
-    for item in module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = header_reporting_of(&parse);
     assert!(
         !diagnostics.has_errors(),
         "the declarations do not elaborate:\n{}",
         diagnostics.render("fixture.v", parse.source(), parse.line_index())
     );
     Fixture { scope, language }
+}
+
+/// The scope `source` makes, the whole source of one module read in
+/// `language`, with what building it reports: the builder of a test that
+/// reads a diagnostic, where [`scope_of`] and its siblings assert that there
+/// is no error. Nothing is added to `source`, so a reported range indexes the
+/// text the test holds. The source shall parse; a test that reads its parse
+/// again, or whose source does not parse, calls [`scope_reporting_of`].
+pub fn module_reporting_in(language: Language, source: &str) -> (MapScope, Diagnostics) {
+    let parse = language.parse(source);
+    assert!(
+        parse.is_ok(),
+        "{source}\ndoes not parse:\n{}",
+        parse.render("fixture.v")
+    );
+    scope_reporting_of(&parse)
+}
+
+/// [`module_reporting_in`] for a source read as IEEE 1800.
+pub fn module_reporting_sv(source: &str) -> (MapScope, Diagnostics) {
+    module_reporting_in(Language::SystemVerilog, source)
+}
+
+/// The scope the body of the module in `parse` makes, with what building it
+/// reports: its items and its timeunit declarations, in source order. The
+/// ports of the header are not declared; [`header_reporting_of`] declares
+/// them first.
+pub fn scope_reporting_of(parse: &iapyx_syntax::Parse) -> (MapScope, Diagnostics) {
+    reporting(parse, false)
+}
+
+/// [`scope_reporting_of`] for a module whose header declares parameters or
+/// ports (IEEE 1800-2017 §23.2.2): they are declared in the scope before the
+/// items of the body.
+pub fn header_reporting_of(parse: &iapyx_syntax::Parse) -> (MapScope, Diagnostics) {
+    reporting(parse, true)
+}
+
+/// How every typing test gets from a parsed module to a scope: the header,
+/// where `header` asks for it, then the body.
+fn reporting(parse: &iapyx_syntax::Parse, header: bool) -> (MapScope, Diagnostics) {
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    if header {
+        scope.add_ports(&module_decl(parse), &mut diagnostics);
+    }
+    for item in module_items(parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    (scope, diagnostics)
 }
 
 pub(super) fn module_decl(parse: &iapyx_syntax::Parse) -> ast::ModuleDecl {

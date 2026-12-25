@@ -8,6 +8,9 @@ for the project status.
 
 ## What it holds
 
+- **`sdf`** reads SDF 3.0 files into typed delay and timing-check tables;
+  nothing annotates a design with them yet. See its
+  [coverage](../docs/gate-level.md#sdf-reader-coverage).
 - **`names`** resolves scopes, package imports and exports, hierarchical
   names, and interfaces and modports over the syntax tree. It records
   resolved references and reports unresolved names with source locations.

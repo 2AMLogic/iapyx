@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| An `initial` statement that names an input: `primitive p (q, a); output q; reg q; input a; initial a = 1'b0; table 0 : 0 : 1 ; endtable endprimitive` | reads it | refuses it: `Assigning to input/const variable: 'a'` | refuses it at the name with the code `udp`: `` `a` is not the output port of the primitive `` | IEEE 1364-2005 clause 8 and IEEE 1800 clause 29 give the statement `initial output_port_identifier = init_value ;`. Elaboration follows the standard and Verilator 5.054. The regression is `tests/elaboration_differential/user_defined_primitives.rs::user_defined_primitives_are_read_as_both_references_read_them`. Measured on 2026-12-24 with the pinned references |

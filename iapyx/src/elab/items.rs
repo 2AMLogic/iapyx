@@ -9,10 +9,11 @@ use iapyx_syntax::SyntaxNode;
 
 use super::array::{self, whole};
 use super::{Ctx, DefId, Elaborator, PortExpression};
+use crate::connections::{match_connections, Matched, Reached, Refusal};
 use crate::design::{
     Assign, Charge, Code, Connection, Construct, DefKind, Diagnostic, Direction, Drive, Expr,
-    ExprId, ExprKind, GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Override, Port,
-    Process, ProcessKind, Section, Select, StmtId, Strength, VectorKind,
+    ExprId, ExprKind, GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Port, Process,
+    ProcessKind, Section, Select, StmtId, Strength, VectorKind,
 };
 use crate::typing::scope::identifier_key;
 
@@ -163,7 +164,9 @@ impl Elaborator<'_> {
 
     /// A procedural process: an `initial`, a `final` or an `always`
     /// construct, with the delay or event control that opens it (IEEE
-    /// 1364-2005 clause 9; IEEE 1800 §9.2).
+    /// 1364-2005 clause 9; IEEE 1800 §9.2). The rules of its statement that
+    /// need neither a type nor a scope, those of a `break`, a `continue`
+    /// and a `return`, are read once from its syntax before it is lowered.
     pub(crate) fn process(&mut self, ctx: Ctx, node: SyntaxNode) {
         let loc = self.loc(&node);
         let construct = match node.first_token_text() {
@@ -185,6 +188,10 @@ impl Elaborator<'_> {
             in_process: true,
             ..ctx
         };
+        let enclosing = self.refusals.replace(crate::body_rules::refusals(
+            crate::body_rules::Body::Process,
+            std::iter::once(ast::Stmt::from_syntax(statement.clone())),
+        ));
         let body = match node
             .children()
             .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL))
@@ -195,6 +202,7 @@ impl Elaborator<'_> {
             }
             None => self.lower_stmt(ctx, &statement),
         };
+        self.refusals = enclosing;
         self.builder.add_process(Process {
             kind: ProcessKind::Procedural { construct, body },
             instance: ctx.instance,
@@ -212,11 +220,13 @@ impl Elaborator<'_> {
         ctx: Ctx,
         def: DefId,
         node: &SyntaxNode,
-        instantiation: &ast::Instantiation,
         array_actual: bool,
-    ) -> (Vec<Connection>, Vec<Override>) {
+    ) -> Vec<Connection> {
         let instance = ast::Instance::from_syntax(node.clone());
-        let connections = if self.design().def(def).kind == DefKind::Udp {
+        // The instance of a primitive takes a delay where the others take
+        // their parameter values.
+        let takes_delay = self.design().def(def).kind == DefKind::Udp;
+        if takes_delay {
             let array_with_actuals = instance.array().filter(|_| {
                 instance
                     .connections()
@@ -230,19 +240,11 @@ impl Elaborator<'_> {
                 );
                 Vec::new()
             } else {
-                self.terminals(ctx, &instance)
+                self.primitive_terminals(ctx, node, &instance, def)
             }
         } else {
-            self.connections(
-                Ctx {
-                    array_actual,
-                    ..ctx
-                },
-                &instance,
-                def,
-            )
-        };
-        (connections, self.overrides(ctx, instantiation))
+            self.connections(ctx.connection(array_actual), &instance, def)
+        }
     }
 
     /// A bare name in a connection can declare an implicit net. Literal
@@ -251,7 +253,10 @@ impl Elaborator<'_> {
         let expr = match written.node() {
             Some(node) => {
                 let expr = self.lvalue(ctx, node, true);
-                if ctx.array_actual && !self.validate_array_actual(ctx, node, expr) {
+                if ctx.array_actual
+                    && (self.calls_a_system_task(expr)
+                        || !self.validate_array_actual(ctx, node, expr))
+                {
                     return None;
                 }
                 expr
@@ -293,9 +298,70 @@ impl Elaborator<'_> {
                 Some(name) => format!("`{text}` cannot take the value of the port `{name}`"),
                 None => format!("`{text}` cannot take the output of the gate"),
             };
-            self.error(Code::Connection, self.design().expr(expr).loc, message);
+            self.actual_error(expr, Code::Connection, message);
         }
         (!ctx.array_actual).then_some(expr)
+    }
+
+    /// The terminals of an instance of a user-defined primitive, one for
+    /// each it takes. A list of named connections, which the grammar of
+    /// `udp_instance` does not write and both pinned references read, binds
+    /// by the primitive's own port names. `.*`, which Icarus Verilog
+    /// refuses, is an error.
+    fn primitive_terminals(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        instance: &ast::Instance,
+        def: DefId,
+    ) -> Vec<Connection> {
+        let written: Vec<ast::PortConnection> = instance
+            .connections()
+            .map_or_else(Vec::new, |list| list.connections().collect());
+        let name = self.design().def(def).name.clone();
+        let ports = self.design().udp(def).map(|udp| {
+            std::iter::once((&udp.output, Direction::Output))
+                .chain(udp.inputs.iter().map(|input| (input, Direction::Input)))
+                .map(|(port, direction)| Port {
+                    name: port.clone(),
+                    object: Some(port.clone()),
+                    members: Vec::new(),
+                    direction: Some(direction),
+                    default: false,
+                    loc: udp.loc,
+                })
+                .collect::<Vec<Port>>()
+        });
+        if let Some(wildcard) = written.iter().find(|connection| connection.is_wildcard()) {
+            self.error(
+                Code::Udp,
+                self.loc(wildcard.syntax()),
+                format!("`.*` does not connect the terminals of the primitive `{name}`"),
+            );
+            return Vec::new();
+        }
+        if let Some(ports) = &ports {
+            if written.len() != ports.len() {
+                self.error(
+                    Code::Udp,
+                    self.name_loc(node),
+                    format!(
+                        "the primitive `{name}` takes {} terminals, and has {}",
+                        ports.len(),
+                        written.len()
+                    ),
+                );
+            }
+        }
+        if !written.iter().any(ast::PortConnection::is_named) {
+            return self.terminals(ctx, instance);
+        }
+        // A primitive whose ports are unknown is in error already, and a
+        // name has no terminal to reach.
+        match ports {
+            Some(ports) => self.named_connections(ctx, instance, def, &ports),
+            None => Vec::new(),
+        }
     }
 
     /// The terminals of an instance of a user-defined primitive, in
@@ -324,115 +390,64 @@ impl Elaborator<'_> {
             .collect()
     }
 
-    /// The written parameter overrides (IEEE 1364-2005 §12.2).
-    fn overrides(&mut self, ctx: Ctx, inst: &ast::Instantiation) -> Vec<Override> {
-        let mut overrides = Vec::new();
-        let Some(list) = inst.params() else {
-            return overrides;
-        };
-        for value in list.descendants().filter(|node| node.kind() == PARAM_VALUE) {
-            let loc = self.loc(&value);
-            let name = value.child_text(NAME).map(str::to_owned);
-            // A positional override is the expression itself; a named one
-            // holds it in its parentheses, and holds nothing in empty ones.
-            // A data type, an assignment pattern, a cast or a call of a
-            // constant function stands in its place; the value it gives is
-            // read onto the child's parameter, and no expression is lowered
-            // here. What is written is a child of the node that holds it:
-            // an expression below a data type, the bound of a packed
-            // dimension in `.T(bit [3:0])`, is no value of the override.
-            let holder = match value.child_node(ARG_LIST) {
-                Some(args) => args.child_node(ARG),
-                None => Some(value.clone()),
-            };
-            let expression = holder
-                .and_then(|holder| {
-                    holder
-                        .child_node(DATA_TYPE)
-                        .or_else(|| ast::exprs(&holder).next())
-                })
-                .filter(lowers_expression)
-                .map(|expr| self.lower_expr(ctx, &expr));
-            overrides.push(Override {
-                name,
-                value: expression,
-                loc,
-            });
-        }
-        overrides
-    }
-
     /// What an instance connects to the ports of its definition, by order
-    /// or by name (IEEE 1364-2005 §12.3; IEEE 1800 clause 23).
+    /// or by name: `.name` stands for `.name(name)`, `.name()` connects
+    /// nothing and `.*` connects every port left to the object of its name,
+    /// an input with a default keeping it where the scope has no name of
+    /// the port (IEEE 1364-2005 §12.3; IEEE 1800 §23.3.2, §23.3.2.4).
+    /// Positional and named connections are not mixed in one instantiation,
+    /// `.*` is written at most once in the connections of an instance
+    /// (§23.3.2.4; Annex A, footnote 29), a connection the definition
+    /// cannot take is reported where it is written, and a refused
+    /// connection connects nothing.
     fn connections(&mut self, ctx: Ctx, instance: &ast::Instance, def: DefId) -> Vec<Connection> {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
+        self.named_connections(ctx, instance, def, &ports)
+    }
+
+    /// [`Self::connections`] over the ports of `ports`.
+    fn named_connections(
+        &mut self,
+        ctx: Ctx,
+        instance: &ast::Instance,
+        def: DefId,
+        ports: &[Port],
+    ) -> Vec<Connection> {
         let mut found: Vec<Option<ExprId>> = vec![None; ports.len()];
         let mut located: Vec<Option<Loc>> = vec![None; ports.len()];
         let Some(list) = instance.connections() else {
             return Vec::new();
         };
-        let mut positional = 0;
-        let mut star = None;
-        for connection in list.connections() {
-            let node = connection.syntax();
+        let names: Vec<Option<&str>> = ports
+            .iter()
+            .map(|port| (!port.name.is_empty()).then(|| identifier_key(&port.name)))
+            .collect();
+        let matched = match_connections(&list, &names, identifier_key);
+        if let Some(mixed) = matched.mixing() {
+            self.refused_connection(def, ports, mixed);
+        }
+        for matched in &matched.connections {
+            let node = matched.connection.syntax();
             let loc = self.loc(node);
-            let index = if connection.is_named() {
-                if connection.is_wildcard() {
-                    star = Some(loc);
-                    continue;
+            if let Some(refusal) = matched.refusal() {
+                if refusal != Refusal::Mixed {
+                    self.refused_connection(def, ports, matched);
                 }
-                match connection.name() {
-                    Some(name) => match ports
-                        .iter()
-                        .position(|port| identifier_key(&port.name) == identifier_key(name))
-                    {
-                        Some(index) => index,
-                        None => {
-                            let module = self.design().def(def).name.clone();
-                            self.error(
-                                Code::Connection,
-                                loc,
-                                format!("the module `{module}` has no port `{name}`"),
-                            );
-                            continue;
-                        }
-                    },
-                    None => continue,
-                }
-            } else {
-                let index = positional;
-                positional += 1;
-                if index >= ports.len() {
-                    let module = self.design().def(def).name.clone();
-                    self.error(
-                        Code::Connection,
-                        loc,
-                        format!(
-                            "the instance has more connections than the module `{module}` has ports"
-                        ),
-                    );
-                    continue;
-                }
-                index
-            };
-            if located[index].is_some() {
-                let name = ports[index].name.clone();
-                self.error(
-                    Code::Connection,
-                    loc,
-                    format!("the port `{name}` is connected twice"),
-                );
                 continue;
             }
+            let index = match matched.target {
+                Reached::Port(index) => index,
+                _ => continue,
+            };
             let driven = ports[index]
                 .direction
                 .is_some_and(|direction| direction.is_driven());
-            let expr = match connection.expr() {
+            let expr = match matched.connection.expr() {
                 Some(written) => self.connection_expr(ctx, &written, driven),
-                None if connection.is_named() && node.child_node(ARG_LIST).is_none() => {
+                None if matched.connection.is_named() && node.child_node(ARG_LIST).is_none() => {
                     // `.name` stands for `.name(name)`; `.name()` connects
                     // nothing.
-                    let name = connection.name().unwrap_or_default();
+                    let name = matched.connection.name().unwrap_or_default();
                     match self.resolve(ctx, name, self.name_loc(node)) {
                         Some(object) => Some(self.builder.add_expr(Expr {
                             kind: ExprKind::Ref(object),
@@ -449,12 +464,19 @@ impl Elaborator<'_> {
                 _ => expr,
             };
         }
-        if let Some(loc) = star {
-            for (index, port) in ports.iter().enumerate() {
-                if port.name.is_empty() || located[index].is_some() {
-                    continue;
-                }
-                if let Some(object) = self.resolve(ctx, &port.name, loc) {
+        if let Some(wildcard) = matched.connecting_wildcard() {
+            let loc = self.loc(matched.connections[wildcard.index].connection.syntax());
+            for &index in &wildcard.ports {
+                let port = &ports[index];
+                // A defaulted input finds no name: it keeps its default,
+                // and nothing is reported (IEEE 1800 §23.3.2.4).
+                let declared = self.declarations_named(ctx, &port.name).next();
+                let object = match declared {
+                    Some(declaration) => self.referenced_object(declaration, &port.name, loc),
+                    None if port.default => None,
+                    None => self.resolve(ctx, &port.name, loc),
+                };
+                if let Some(object) = object {
                     let expr = self.builder.add_expr(Expr {
                         kind: ExprKind::Ref(object),
                         loc,
@@ -478,6 +500,41 @@ impl Elaborator<'_> {
                 loc: loc.unwrap_or_else(|| Loc::new(self.unit, 0, 0)),
             })
             .collect()
+    }
+
+    /// A connection the definition cannot take (IEEE 1800 §23.3.2),
+    /// reported at the connection.
+    fn refused_connection(&mut self, def: DefId, ports: &[Port], matched: &Matched) {
+        let module = self.design().def(def).name.clone();
+        let kind = match self.design().def(def).kind {
+            DefKind::Udp => "primitive",
+            _ => "module",
+        };
+        let loc = self.loc(matched.connection.syntax());
+        let message = match matched.refusal() {
+            Some(Refusal::Mixed) => format!(
+                "positional and named port connections shall not be mixed in one instantiation of `{module}`"
+            ),
+            Some(Refusal::Unnamed) => format!(
+                "the {kind} `{module}` has no port `{}`",
+                matched.connection.name().unwrap_or_default()
+            ),
+            Some(Refusal::PastLast) => format!(
+                "the instance has more connections than the {kind} `{module}` has ports"
+            ),
+            Some(Refusal::Twice) => {
+                let port = match matched.target {
+                    Reached::Port(index) => &ports[index],
+                    _ => unreachable!("a connection to a port reached twice names the port"),
+                };
+                format!("the port `{}` is connected twice", port.name)
+            }
+            Some(Refusal::WildcardAgain) => format!(
+                "`.*` shall appear at most once in the port connections of an instance of `{module}`"
+            ),
+            None => unreachable!("a connection that connects is not refused"),
+        };
+        self.error(Code::Connection, loc, message);
     }
 
     /// Bind in the child scope once its formal types include the instance's
@@ -611,6 +668,14 @@ impl Elaborator<'_> {
                     &format!("binding a select to ref port `{name}`"),
                 );
             }
+            ExprKind::Unsupported if self.is_reference(expr) => {
+                let text = self.design().expr_text(expr);
+                self.unsupported(
+                    Section::Ports,
+                    loc,
+                    &format!("binding the hierarchical name `{text}` to ref port `{name}`"),
+                );
+            }
             ExprKind::Unsupported => {}
             _ => self.error(
                 Code::Connection,
@@ -663,10 +728,7 @@ impl Elaborator<'_> {
                 format!("the gate `{}` {takes}, and has {count}", kind.name()),
             );
         }
-        let ctx = Ctx {
-            array_actual: element.is_some(),
-            ..ctx
-        };
+        let ctx = ctx.connection(element.is_some());
         let mut terminals = Vec::new();
         for (index, connection) in connections.iter().enumerate() {
             let loc = self.loc(connection.syntax());
@@ -696,8 +758,12 @@ impl Elaborator<'_> {
             children: Vec::new(),
             scope: None,
             processes: Vec::new(),
+            paths: Vec::new(),
+            pulse_styles: Vec::new(),
+            timing_checks: Vec::new(),
+            clocking_blocks: Vec::new(),
+            default_clocking: None,
             connections: terminals,
-            params: Vec::new(),
             time_scale: None,
             loc,
         });
@@ -863,27 +929,4 @@ fn strength_of(kind: SyntaxKind) -> Option<Strength> {
         KW_weak0 | KW_weak1 => Strength::Weak,
         _ => return None,
     })
-}
-
-/// Whether the expression a parameter override writes is lowered into
-/// `Override::value`. A data type at the top, an assignment pattern below
-/// it, or a cast or a call of a function of the design, at the top or below
-/// it, stands in its place: the hierarchy pass reads the value it gives
-/// onto the parameter it overrides. The walk goes below a system call,
-/// whose arguments can call a function of the design.
-fn lowers_expression(written: &SyntaxNode) -> bool {
-    if written.kind() == DATA_TYPE {
-        return false;
-    }
-    let cast_or_call = |node: &SyntaxNode| match node.kind() {
-        CAST_EXPR => true,
-        CALL => ast::Call::from_syntax(node.clone())
-            .callee()
-            .is_some_and(|callee| !callee.is_system()),
-        _ => false,
-    };
-    !cast_or_call(written)
-        && !written
-            .descendants()
-            .any(|node| node.kind() == ASSIGN_PATTERN || cast_or_call(&node))
 }

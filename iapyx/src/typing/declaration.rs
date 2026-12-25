@@ -11,6 +11,8 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
+use crate::design::TimeScale;
+use crate::time_rules;
 use crate::typing::constructs::flag;
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, PackedArrayType,
@@ -24,8 +26,14 @@ use crate::typing::expr::{index_number, Index};
 use crate::typing::literal::{self, MAX_WIDTH};
 use crate::typing::operators::operator_name;
 use crate::typing::scope::{identifier_key, Binding, FunctionReturnTypes, MapScope, Resolver};
-use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
+
+/// The operators that compare two type references (IEEE 1800-2017 §6.23), as
+/// a report names them.
+const TYPE_COMPARISONS: &str = "`==`, `!=`, `===` or `!==`";
+
+/// The report of a type reference that stands where a value is read.
+pub(super) const TYPE_AS_VALUE: &str = "`type ( expression )` is a type, not a value: it is compared with another `type ( expression )` by `==`, `!=`, `===` or `!==`, or in a `case`";
 
 /// The parts of a type as a declaration writes them, before the names.
 #[derive(Default)]
@@ -138,7 +146,7 @@ fn enum_name_number(bound: &SyntaxNode) -> Result<i128, (TextRange, String)> {
         );
         return Err((at, message));
     };
-    let literal = literal::integral_number(&number).map_err(|message| (at, message))?;
+    let literal = literal::integral_number(&number).map_err(|error| (at, error.message()))?;
     match index_number(&literal.value, literal.sign) {
         Ok(Some(number)) if number >= 0 => Ok(number),
         Ok(Some(_)) | Err(i128::MIN) => Err((
@@ -177,6 +185,60 @@ fn name_of(node: &SyntaxNode) -> Option<String> {
     node.child_text(SyntaxKind::NAME).map(str::to_owned)
 }
 
+/// Whether a declaration writes a signing and nothing else of a type, as
+/// `parameter signed P = 1` does: the parameter then has the type of its
+/// value, signed.
+pub(crate) fn signing_only(node: &SyntaxNode) -> Option<Sign> {
+    let mut signing = None;
+    for element in node.children_with_tokens() {
+        if element.is_trivia()
+            || element.kind() == SyntaxKind::ATTRIBUTE
+            || is_declaration_keyword(element.kind())
+        {
+            continue;
+        }
+        match &element {
+            SyntaxElement::Node(child) => match child.kind() {
+                SyntaxKind::SIGNING => {
+                    signing = Some(if child.first_token_text() == Some("signed") {
+                        Sign::Signed
+                    } else {
+                        Sign::Unsigned
+                    });
+                }
+                // The assignments and the type of another form end it.
+                SyntaxKind::PARAM_ASSIGN | SyntaxKind::NAME => break,
+                _ => return None,
+            },
+            SyntaxElement::Token(token) => match token.kind() {
+                SyntaxKind::KW_signed => signing = Some(Sign::Signed),
+                SyntaxKind::KW_unsigned => signing = Some(Sign::Unsigned),
+                kind if is_declaration_keyword(kind) => {}
+                SyntaxKind::NAME | SyntaxKind::EQ => break,
+                _ => return None,
+            },
+        }
+    }
+    signing
+}
+
+/// Whether a declaration writes anything of a type before its names: a type
+/// keyword, a type name, a range or a signing.
+pub(crate) fn writes_type(node: &SyntaxNode) -> bool {
+    node.children_with_tokens()
+        .find(|element| {
+            !element.is_trivia()
+                && element.kind() != SyntaxKind::ATTRIBUTE
+                && !is_declaration_keyword(element.kind())
+        })
+        .is_some_and(|element| {
+            !matches!(
+                element.kind(),
+                SyntaxKind::PARAM_ASSIGN | SyntaxKind::NAME | SyntaxKind::SEMI
+            )
+        })
+}
+
 /// The type a parameter declaration writes before its names (IEEE
 /// 1364-2005 §3.11): a signing alone, as `parameter signed P` writes, or
 /// the type it writes, and `None` for the one it does not write.
@@ -184,7 +246,7 @@ fn parameter_type(
     evaluator: &mut Evaluator<'_>,
     node: &SyntaxNode,
 ) -> (Option<Sign>, Option<DataType>) {
-    let signing = evaluator.signing_only(node);
+    let signing = signing_only(node);
     let written = if signing.is_some() {
         None
     } else {
@@ -226,6 +288,9 @@ impl Evaluator<'_> {
     /// The base type started by this formal and whether it leaves the data
     /// type implicit. A bare continuation inherits both from its predecessor.
     pub(super) fn port_base_type(&mut self, port: &ast::TfPort) -> Option<(DataType, bool)> {
+        if port.inherits_type() {
+            return None;
+        }
         let node = port.syntax();
         let (parts, _) = self.scan_type(node.children_with_tokens(), SyntaxKind::APOSTROPHE);
         let kind_written = node.children_with_tokens().any(|element| {
@@ -234,9 +299,6 @@ impl Evaluator<'_> {
         });
         let implicit = !kind_written && parts.implicit_base();
         let ty = if parts.is_empty() {
-            if port.direction().is_none() && !kind_written {
-                return None;
-            }
             DataType::logic()
         } else {
             self.type_of_parts(parts, node.text_range())
@@ -551,12 +613,13 @@ impl Evaluator<'_> {
     }
 
     /// The comparison of two type references, `type(a) == type(b)` and
-    /// `type(a) != type(b)` (IEEE 1800-2017 §6.23), at the binary operator
-    /// `kind` over the operands `lhs` and `rhs` of `node`: one `bit`, `1`
-    /// when the two types match as a type key of an assignment pattern
-    /// matches a slot (§6.22.1) and `0` otherwise, the other way round for
-    /// `!=`. Each operand gives the type of its expression; no value is
-    /// read. `None` when neither operand is a type reference, through its
+    /// `type(a) != type(b)`, or `===` and `!==`, which compare them alike
+    /// (IEEE 1800-2017 §6.23), at the binary operator `kind` over the
+    /// operands `lhs` and `rhs` of `node`: one `bit`, `1` when the two types
+    /// match as a type key of an assignment pattern matches a slot
+    /// (§6.22.1) and `0` otherwise, the other way round for `!=` and `!==`.
+    /// Each operand gives the type of its expression; no value is read.
+    /// `None` when neither operand is a type reference, through its
     /// grouping parentheses. A type reference beside another operator is an
     /// error at the type references, and one beside an operand that is not
     /// a type reference an error at that operand.
@@ -579,8 +642,14 @@ impl Evaluator<'_> {
         if first.is_none() && second.is_none() {
             return None;
         }
-        // A type reference is an operand of `==` and `!=` alone.
-        if !matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE) {
+        // A type reference is an operand of the equality and the case
+        // equality operators alone (footnote 40 of A.8.4).
+        let equal = match kind {
+            SyntaxKind::EQ2 | SyntaxKind::EQ3 => Some(true),
+            SyntaxKind::NE | SyntaxKind::NE3 => Some(false),
+            _ => None,
+        };
+        let Some(equal) = equal else {
             let range = first
                 .iter()
                 .chain(second.iter())
@@ -590,11 +659,11 @@ impl Evaluator<'_> {
             return Some(self.error(
                 range,
                 format!(
-                    "a type reference is compared with another by `==` or `!=`, not with `{}`",
+                    "a type reference is compared with another by {TYPE_COMPARISONS}, not with `{}`",
                     operator_name(kind)
                 ),
             ));
-        }
+        };
         // There the other operand is a type reference too.
         let (first, second) = match (first, second) {
             (Some(first), Some(second)) => (first, second),
@@ -607,26 +676,101 @@ impl Evaluator<'_> {
                 return Some(self.error(
                     range,
                     format!(
-                        "`{}` is not a type reference: `type ( expression )` is compared with another by `==` or `!=`",
+                        "`{}` is not a type reference: `type ( expression )` is compared with another by {TYPE_COMPARISONS}",
                         node.text_at(range)
                     ),
                 ));
             }
         };
-        let mut resolve = |(reference, depth): (SyntaxNode, u32)| {
-            let previous = self.spendings.depth.replace(depth);
-            let ty = self.type_reference(&reference);
-            self.spendings.depth.set(previous);
-            ty
-        };
-        let first = resolve(first);
-        let second = resolve(second);
+        let first = self.compared_type(&first);
+        let second = self.compared_type(&second);
         if first == DataType::Error || second == DataType::Error {
             return Some(Self::poison());
         }
         let same = first.matches_type(&second);
-        let bit = want.then(|| Bit::from_bool(if kind == SyntaxKind::EQ2 { same } else { !same }));
-        Some(flag(bit, true))
+        Some(flag(want.then(|| Bit::from_bool(same == equal)), true))
+    }
+
+    /// The type a type reference [`type_reference_in`] found names, read at
+    /// the depth its grouping parentheses put it at.
+    fn compared_type(&mut self, (reference, depth): &(SyntaxNode, u32)) -> DataType {
+        let previous = self.spendings.depth.replace(*depth);
+        let ty = self.type_reference(reference);
+        self.spendings.depth.set(previous);
+        ty
+    }
+
+    /// The item a `case` over type references selects (IEEE 1800-2017
+    /// §6.23), where `expressions` are the selector and then every item: the
+    /// index of the first item whose type matches the selector's (§6.22.1),
+    /// or none. A type has no bit, so `casez` and `casex` select as `case`
+    /// does. The types after the match are read when `every_item` is set,
+    /// as a constant function reads its items.
+    ///
+    /// `None` when no expression is a type reference: the `case` compares
+    /// values. One beside an expression that is not a type reference is an
+    /// error whichever item would match, at the first item that is unlike
+    /// the selector. `Err` after a report.
+    pub(crate) fn case_of_types(
+        &mut self,
+        expressions: &[&SyntaxNode],
+        every_item: bool,
+    ) -> Option<Result<Option<usize>, ()>> {
+        let depth = self.spendings.depth.get()..self.options.max_depth;
+        let found: Vec<_> = expressions
+            .iter()
+            .map(|node| type_reference_in(&SyntaxElement::Node((*node).clone()), depth.clone()))
+            .collect();
+        if !found.iter().any(|found| matches!(found, Ok(Some(_)))) {
+            return None;
+        }
+        let over_types = matches!(found.first(), Some(Ok(Some(_))));
+        let mut references = Vec::new();
+        for (node, found) in expressions.iter().zip(found) {
+            match found {
+                Ok(Some(reference)) if over_types => references.push(reference),
+                Ok(Some((reference, _))) => {
+                    self.error(reference.text_range(), TYPE_AS_VALUE);
+                    return Some(Err(()));
+                }
+                Ok(None) if over_types => {
+                    self.error(
+                        node.text_range(),
+                        format!(
+                            "`{}` is not a type reference: every item of a `case` over a `type ( expression )` is one",
+                            node.text()
+                        ),
+                    );
+                    return Some(Err(()));
+                }
+                Ok(None) => {}
+                Err(range) => {
+                    self.depth_error(range);
+                    return Some(Err(()));
+                }
+            }
+        }
+        let (selector, items) = references
+            .split_first()
+            .expect("the selector is a type reference");
+        let selector = self.compared_type(selector);
+        if selector == DataType::Error {
+            return Some(Err(()));
+        }
+        let mut selected = None;
+        for (index, item) in items.iter().enumerate() {
+            if selected.is_some() && !every_item {
+                break;
+            }
+            let item = self.compared_type(item);
+            if item == DataType::Error {
+                return Some(Err(()));
+            }
+            if selected.is_none() && selector.matches_type(&item) {
+                selected = Some(index);
+            }
+        }
+        Some(Ok(selected))
     }
 
     fn type_token(&mut self, token: &iapyx_syntax::SyntaxToken, parts: &mut TypeParts) -> TypeStep {
@@ -1358,43 +1502,6 @@ impl Evaluator<'_> {
         Some((name, Binding::constant(ty, value)))
     }
 
-    /// Whether a declaration writes a signing and nothing else of a type, as
-    /// `parameter signed P = 1` does: the parameter then has the type of its
-    /// value, signed.
-    pub(crate) fn signing_only(&mut self, node: &SyntaxNode) -> Option<Sign> {
-        let mut signing = None;
-        for element in node.children_with_tokens() {
-            if element.is_trivia()
-                || element.kind() == SyntaxKind::ATTRIBUTE
-                || is_declaration_keyword(element.kind())
-            {
-                continue;
-            }
-            match &element {
-                SyntaxElement::Node(child) => match child.kind() {
-                    SyntaxKind::SIGNING => {
-                        signing = Some(if child.first_token_text() == Some("signed") {
-                            Sign::Signed
-                        } else {
-                            Sign::Unsigned
-                        });
-                    }
-                    // The assignments and the type of another form end it.
-                    SyntaxKind::PARAM_ASSIGN | SyntaxKind::NAME => break,
-                    _ => return None,
-                },
-                SyntaxElement::Token(token) => match token.kind() {
-                    SyntaxKind::KW_signed => signing = Some(Sign::Signed),
-                    SyntaxKind::KW_unsigned => signing = Some(Sign::Unsigned),
-                    kind if is_declaration_keyword(kind) => {}
-                    SyntaxKind::NAME | SyntaxKind::EQ => break,
-                    _ => return None,
-                },
-            }
-        }
-        signing
-    }
-
     /// A function's return type: what `function` writes before the name, or
     /// one bit of `logic` (IEEE 1364-2005 §10.2.1; IEEE 1800-2017 §13.4).
     pub fn function_return_type(&mut self, function: &ast::FunctionDecl) -> DataType {
@@ -1536,8 +1643,8 @@ impl MapScope {
     /// reported at the second declaration of it, and the first stands.
     pub fn add_item(&mut self, item: &ast::Item, diags: &mut Diagnostics) {
         if let ast::Item::Timeunit(declaration) = item {
-            let current = self.declared_time_scale().unwrap_or(TimeScale::DEFAULT);
-            if let Some(scale) = current.after(declaration) {
+            // Elaboration reports a declaration the rule refuses.
+            if let Ok(scale) = time_rules::declare(self.declared_time_scale(), declaration) {
                 self.set_time_scale(scale);
             }
             return;
@@ -1923,12 +2030,8 @@ impl MapScope {
                         Evaluator::new(&scope, diags).type_in(&node)
                     })
                     .flatten();
-                let alone = written_direction.is_none()
-                    && written.is_none()
-                    && net_type.is_none()
-                    && !decl.is_var();
                 match inherited {
-                    Some((_, ty, kind)) if alone => (ty, kind),
+                    Some((_, ty, kind)) if decl.inherits_type() => (ty, kind),
                     _ => {
                         let variable = decl.is_var()
                             || direction == PortDirection::Ref
@@ -2067,6 +2170,10 @@ struct EnumScope<'a> {
 }
 
 impl Resolver for EnumScope<'_> {
+    fn enclosing(&self) -> Option<&dyn Resolver> {
+        Some(self.outer)
+    }
+
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
         if self.members.get(name).is_some() {
             None
@@ -2083,22 +2190,6 @@ impl Resolver for EnumScope<'_> {
 
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
         self.outer.function(path)
-    }
-
-    fn enter_constant_function(&self, function: &ast::FunctionDecl) -> Result<(), &'static str> {
-        self.outer.enter_constant_function(function)
-    }
-
-    fn time_scale(&self) -> TimeScale {
-        self.outer.time_scale()
-    }
-
-    fn is_constant_function(&self) -> bool {
-        self.outer.is_constant_function()
-    }
-
-    fn declaring_scope(&self) -> Option<&dyn Resolver> {
-        Some(self.outer.declaring_scope().unwrap_or(self.outer))
     }
 }
 
@@ -2191,8 +2282,8 @@ pub(super) fn bind_typedef(
 }
 
 /// The type reference `type ( expression )` that stands as the operand
-/// `element` of a binary operator, through its grouping parentheses, when
-/// it is one (IEEE 1800-2017 §6.23).
+/// `element` of a binary operator, or as an expression of a `case`, through
+/// its grouping parentheses, when it is one (IEEE 1800-2017 §6.23).
 fn type_reference_in(
     element: &SyntaxElement,
     depths: std::ops::Range<u32>,

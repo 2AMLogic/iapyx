@@ -3,7 +3,8 @@
 //! it came from.
 
 use std::collections::HashMap;
-use std::io;
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -42,9 +43,18 @@ const OPERATORS: &[&str] = &[
 
 /// Reads a file the sources name.
 pub trait Loader {
+    /// Reads a root file named by the caller.
     fn load(&self, path: &Path) -> io::Result<Vec<u8>>;
 
-    /// Whether `include may find a file at `path`.
+    /// Reads a file selected by an include directive. Filesystem loaders can
+    /// restrict which inputs a source file may open. Root and include reads
+    /// are cached separately.
+    fn load_include(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.load(path)
+    }
+
+    /// Whether include lookup finds this path. By default only regular files
+    /// are found. A read error on a found path is reported at the directive.
     fn exists(&self, path: &Path) -> bool {
         path.is_file()
     }
@@ -56,8 +66,57 @@ pub struct FsLoader;
 
 impl Loader for FsLoader {
     fn load(&self, path: &Path) -> io::Result<Vec<u8>> {
-        std::fs::read(path)
+        fs::read(path)
     }
+
+    fn exists(&self, path: &Path) -> bool {
+        // Search passes over directories. Special files are found so the
+        // checked reader can accept the null device or report a read error.
+        fs::metadata(path).is_ok_and(|found| !found.is_dir())
+    }
+
+    fn load_include(&self, path: &Path) -> io::Result<Vec<u8>> {
+        check_include_type(&fs::metadata(path)?)?;
+        let mut options = fs::File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt;
+            // A FIFO substituted after lookup must not block the open.
+            options.custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32);
+        }
+        let mut file = options.open(path)?;
+        let metadata = file.metadata()?;
+        // Validate the opened file as the path could have changed.
+        check_include_type(&metadata)?;
+        let mut bytes = Vec::new();
+        if metadata.is_file() {
+            file.read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    }
+}
+
+fn check_include_type(metadata: &fs::Metadata) -> io::Result<()> {
+    if metadata.is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if metadata.file_type().is_char_device()
+            && fs::metadata("/dev/null").is_ok_and(|null| {
+                null.file_type().is_char_device() && null.rdev() == metadata.rdev()
+            })
+        {
+            return Ok(());
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "include requires a regular file or the null device",
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -156,12 +215,18 @@ struct Cond {
     tick: Origin,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ReadKind {
+    Root,
+    Include,
+}
+
 struct Engine<'a> {
     sources: Sources,
     macros: HashMap<String, Macro>,
     loader: &'a dyn Loader,
     options: &'a Options,
-    loaded: HashMap<PathBuf, FileId>,
+    loaded: HashMap<(PathBuf, ReadKind), FileId>,
     out: String,
     segments: Vec<(usize, Origin)>,
     stack: Vec<Level>,
@@ -254,7 +319,7 @@ impl<'a> Engine<'a> {
     }
 
     fn root(&mut self, path: &Path) {
-        let file = match self.load(path) {
+        let file = match self.load(path, ReadKind::Root) {
             Ok(file) => file,
             Err(message) => {
                 self.diags
@@ -302,18 +367,20 @@ impl<'a> Engine<'a> {
     /// Reads a file and adds it to the sources. A file that cannot be read
     /// is not added: the error names it and says why, for the caller to
     /// report where it asked for the file.
-    fn load(&mut self, path: &Path) -> Result<FileId, String> {
-        if let Some(&file) = self.loaded.get(path) {
+    fn load(&mut self, path: &Path, kind: ReadKind) -> Result<FileId, String> {
+        let key = (path.to_path_buf(), kind);
+        if let Some(&file) = self.loaded.get(&key) {
             return Ok(file);
         }
-        let bytes = self
-            .loader
-            .load(path)
-            .map_err(|error| format!("cannot read {}: {}", path.display(), error))?;
+        let bytes = match kind {
+            ReadKind::Root => self.loader.load(path),
+            ReadKind::Include => self.loader.load_include(path),
+        }
+        .map_err(|error| format!("cannot read {}: {}", path.display(), error))?;
         let text = String::from_utf8(bytes)
             .map_err(|_| format!("{} is not UTF-8 text", path.display()))?;
         let file = self.sources.add_file(path.to_path_buf(), text);
-        self.loaded.insert(path.to_path_buf(), file);
+        self.loaded.insert(key, file);
         Ok(file)
     }
 
@@ -1642,7 +1709,7 @@ impl<'a> Engine<'a> {
                 self.error(origin, format!("cannot find the include file `{}`", name.1));
                 None
             }
-            Some(path) => match self.load(&path) {
+            Some(path) => match self.load(&path, ReadKind::Include) {
                 Ok(file) => Some(file),
                 Err(message) => {
                     self.error(origin, message);

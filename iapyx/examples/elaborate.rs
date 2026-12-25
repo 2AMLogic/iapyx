@@ -2,10 +2,11 @@
 //! file, line and column, the section of the language an unread construct
 //! belongs to, and the macro expansions around it; `--tree` then prints
 //! the design: every instance, its objects, what each port bound to a
-//! select or to a concatenation binds, its processes, the tasks and
-//! functions it declares, and each generate block and named block it
-//! holds, under its path, with the objects and the tasks and functions
-//! the block declares. The files are
+//! select or to a concatenation binds, its processes, the module paths
+//! with their pulse limits, the pulse styles and the timing checks its
+//! specify blocks declare, the tasks and functions it declares, and each
+//! generate block and named block it holds, under its path, with the
+//! objects and the tasks and functions the block declares. The files are
 //! read as IEEE 1800; `--verilog` reads them as Verilog-2005.
 //!
 //! ```sh
@@ -179,6 +180,39 @@ fn instance(design: &iapyx::design::Design, index: &Index, id: InstanceId, out: 
             what
         );
     }
+    for path in design.paths_of(id) {
+        let _ = writeln!(
+            out,
+            "  path {} {}{}",
+            design
+                .position(design.path(path).loc)
+                .map_or_else(String::new, |position| position.to_string()),
+            design.path_text(path),
+            design
+                .pulse_limits_text(path)
+                .map_or_else(String::new, |limits| format!(" pulse limits {limits}"))
+        );
+    }
+    for style in design.pulse_styles_of(id) {
+        let _ = writeln!(
+            out,
+            "  pulse {} {}",
+            design
+                .position(design.pulse_style(style).loc)
+                .map_or_else(String::new, |position| position.to_string()),
+            design.pulse_style_text(style)
+        );
+    }
+    for check in design.timing_checks_of(id) {
+        let _ = writeln!(
+            out,
+            "  check {} {}",
+            design
+                .position(design.timing_check(check).loc)
+                .map_or_else(String::new, |position| position.to_string()),
+            design.timing_check_text(check)
+        );
+    }
     if let Some(scope) = found.scope {
         subroutines(design, index, scope, "  ", out);
         blocks(design, index, id, scope, out);
@@ -264,20 +298,34 @@ fn subroutines(
             )
         );
         for object in design.scope(subroutine.own).objects.iter() {
+            let id = *object;
+            let initializer = subroutine
+                .initializers
+                .iter()
+                .find(|initializer| initializer.object == id)
+                .map_or_else(String::new, |initializer| {
+                    format!(" = {}", design.expr_text(initializer.value))
+                });
+            let object = design.object(id);
+            // An argument is on the line of the subroutine. The initializer
+            // of its variable declaration is no default, so it is its own.
             if subroutine
                 .arguments
                 .iter()
-                .any(|argument| argument.object == *object)
+                .any(|argument| argument.object == id)
             {
+                if !initializer.is_empty() {
+                    let _ = writeln!(out, "{indent}  {} declared{initializer}", object.name);
+                }
                 continue;
             }
-            let object = design.object(*object);
             let _ = writeln!(
                 out,
-                "{indent}  {} {} {}",
+                "{indent}  {} {} {}{}",
                 object.name,
                 kind(object),
-                design.r#type(object.ty)
+                design.r#type(object.ty),
+                initializer
             );
         }
     }

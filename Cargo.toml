@@ -5,6 +5,7 @@ members = [
     "iapyx-syntax",
     "iapyx-value",
     "iapyx-preproc",
+    "iapyx-wasm",
     "tools/preproc-fuzz",
     "tools/timing-census",
     "tools/result-compare",
@@ -16,7 +17,6 @@ version = "0.0.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/2AMLogic/iapyx"
-homepage = "https://github.com/2AMLogic/iapyx"
 authors = ["Two AM Logic, Inc"]
 
 # The intra-workspace crates are declared once, with the version `cargo
@@ -24,6 +24,7 @@ authors = ["Two AM Logic, Inc"]
 # with `workspace = true`, so a version bump touches `workspace.package`
 # and this table, and a new dependency edge cannot omit the version.
 [workspace.dependencies]
+iapyx = { path = "iapyx", version = "0.0.0" }
 iapyx-syntax = { path = "iapyx-syntax", version = "0.0.0" }
 iapyx-preproc = { path = "iapyx-preproc", version = "0.0.0" }
 iapyx-value = { path = "iapyx-value", version = "0.0.0" }

@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>iapyx · SystemVerilog Preprocessor &amp; Elaborator | 2AM Logic</title>
+  <meta name="description" content="Interactive Rust WebAssembly SystemVerilog and Verilog-2005 front-end bench for iapyx: IEEE 1364/1800 preprocessing, lossless syntax trees, 4-state constant evaluation, and hierarchy elaboration." />
+  <meta property="og:title" content="iapyx · SystemVerilog Elaborator | 2AM Logic" />
+  <meta property="og:description" content="Run iapyx IEEE 1364/1800 preprocessing, lossless CST parsing, constant-function evaluation, and hierarchy elaboration live in Rust WebAssembly." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://iapyx.2amlogic.com/" />
+  <meta name="theme-color" content="#0b0e13" />
+  <link rel="icon" type="image/webp" href="./assets/brand/2am.webp" />
+  <link rel="stylesheet" href="./assets/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand-cluster">
+        <a class="owl-sign" href="https://2amlogic.com" aria-label="2AM Logic">
+          <span class="owl-stack" aria-hidden="true">
+            <img src="./assets/brand/owl-hero.webp" alt="" class="owl-layer" />
+            <img src="./assets/brand/owl-hero-blink.webp" alt="" class="owl-layer owl-off" />
+          </span>
+        </a>
+        <a class="brand-wordmark" href="https://2amlogic.com">2AM LOGIC</a>
+        <span class="brand-sep">//</span>
+        <span class="instrument-id">iapyx</span>
+        <span class="instrument-tag">SV ELABORATOR</span>
+      </div>
+      <div class="topbar-right">
+        <div id="engine-status" class="engine-status" data-state="loading" aria-live="polite">
+          <span class="status-dot"></span>
+          <span id="status-text" class="status-text">WASM · LOADING</span>
+          <span id="status-meta" class="mono status-meta"></span>
+        </div>
+        <a class="gh-link" href="https://github.com/2AMLogic/iapyx" target="_blank" rel="noreferrer">GitHub &#8599;</a>
+      </div>
+    </header>
+
+    <section class="toolbar" aria-label="Design presets and front-end options">
+      <div id="preset-grid" class="preset-pills" role="group" aria-label="Select SystemVerilog or Verilog-2005 preset">
+        <button type="button" class="preset-pill active" data-preset="gen_datapath" title="for/if generate + clog2 const fn + `include &amp; 4-state params">
+          01 Gen Datapath
+        </button>
+        <button type="button" class="preset-pill" data-preset="sv_pkg_pipeline" title="SV package, struct packed, enum &amp; 3-stage pipeline">
+          02 Pkg + Struct
+        </button>
+        <button type="button" class="preset-pill" data-preset="v2005_defparam" title="IEEE 1364 --verilog mode, defparam, hierarchical refs &amp; gate">
+          03 V2005 Defparam
+        </button>
+        <button type="button" class="preset-pill" data-preset="diag_mismatch" title="Pinpointed line:col width, port, type &amp; macro-expansion diagnostics">
+          04 Diagnostics
+        </button>
+      </div>
+
+      <div class="toolbar-controls">
+        <div id="lang-toggle" class="seg-group" role="group" aria-label="Language mode">
+          <button type="button" class="seg-btn active" data-lang="systemverilog" title="IEEE 1800 SystemVerilog">SV</button>
+          <button type="button" class="seg-btn" data-lang="verilog2005" title="IEEE 1364-2005 (--verilog)">V2005</button>
+        </div>
+
+        <div id="stage-toggle" class="seg-group" role="group" aria-label="Stop after stage">
+          <button type="button" class="seg-btn active" data-stage="elaboration" title="Run through hierarchy elaboration">Elab</button>
+          <button type="button" class="seg-btn" data-stage="parsing" title="Stop after lossless CST parsing">Parse</button>
+        </div>
+
+        <label class="inline-field" title="--top module name (blank = auto roots)">
+          <span class="field-tag mono">--top</span>
+          <input
+            id="top-input"
+            class="text-input input-top mono"
+            type="text"
+            placeholder="auto"
+            spellcheck="false"
+            autocomplete="off"
+          />
+        </label>
+
+        <label class="inline-field" title="Space-separated macro defines (NAME=VAL)">
+          <span class="field-tag mono">-D</span>
+          <input
+            id="defines-input"
+            class="text-input input-defines mono"
+            type="text"
+            value="LANES=4 PIPE_OUTPUT=1"
+            placeholder="LANES=8 PIPE_OUTPUT=0"
+            spellcheck="false"
+            autocomplete="off"
+          />
+        </label>
+
+        <button id="reset-preset-btn" type="button" class="btn" title="Restore active preset defaults">Reset</button>
+        <button id="elaborate-btn" type="button" class="btn btn-primary">Elaborate</button>
+        <button id="copy-json-btn" type="button" class="btn">Copy JSON</button>
+      </div>
+    </section>
+
+    <div class="readout-strip mono" aria-label="Front-end elaboration telemetry">
+      <div class="readout-metrics">
+        <span id="kpi-exit-card" class="readout-item" data-alert="loading">
+          <span class="readout-key">EXIT STATUS</span>
+          <strong id="kpi-status" class="readout-val">--</strong>
+        </span>
+        <span class="readout-sep">&middot;</span>
+        <span class="readout-item">
+          <span class="readout-key">INSTANCES</span>
+          <strong id="kpi-instances" class="readout-val">--</strong>
+        </span>
+        <span class="readout-sep">&middot;</span>
+        <span class="readout-item">
+          <span class="readout-key">PARAMS</span>
+          <strong id="kpi-params" class="readout-val val-orange">--</strong>
+        </span>
+        <span class="readout-sep">&middot;</span>
+        <span class="readout-item">
+          <span class="readout-key">PORTS/NETS</span>
+          <strong id="kpi-ports-sigs" class="readout-val">--</strong>
+        </span>
+        <span class="readout-sep">&middot;</span>
+        <span class="readout-item">
+          <span class="readout-key">CST NODES</span>
+          <strong id="kpi-cst" class="readout-val">--</strong>
+        </span>
+      </div>
+      <span id="cli-equiv-readout" class="readout-cli">iapyx -DLANES=4 -DPIPE_OUTPUT=1 datapath.sv</span>
+    </div>
+
+    <div id="error-banner" class="error-banner" role="alert" hidden></div>
+
+    <main class="workbench-split" aria-label="Multi-file SystemVerilog editor and elaboration inspector">
+      <div class="panel editor-pane">
+        <div class="tab-bar">
+          <div id="file-tabs" class="tabs-left" role="tablist" aria-label="Virtual compilation-unit source files"></div>
+          <div class="editor-actions">
+            <button id="show-add-file-btn" type="button" class="btn btn-sm" title="Add virtual source or include header file">+ File</button>
+            <button id="delete-file-btn" type="button" class="btn btn-sm" title="Remove active file" hidden>Remove</button>
+          </div>
+        </div>
+
+        <div id="add-file-bar" class="add-file-bar" hidden>
+          <input
+            id="new-file-name"
+            class="text-input mono"
+            type="text"
+            placeholder="filename (e.g. extra_stage.sv or defs.svh)"
+            spellcheck="false"
+            autocomplete="off"
+          />
+          <button id="confirm-add-file-btn" type="button" class="btn btn-primary btn-sm">Create</button>
+          <button id="cancel-add-file-btn" type="button" class="btn btn-sm">Cancel</button>
+        </div>
+
+        <div id="editor-jump-banner" class="editor-jump-banner" hidden>
+          <span id="editor-jump-text" class="mono"></span>
+          <button id="clear-jump-btn" type="button" class="btn btn-sm">Clear</button>
+        </div>
+
+        <div class="editor-surface">
+          <div id="line-gutter" class="line-gutter mono" aria-hidden="true"></div>
+          <div class="editor-stack">
+            <div id="editor-line-highlight" class="editor-line-highlight" hidden></div>
+            <textarea
+              id="source-editor"
+              class="source-editor mono"
+              spellcheck="false"
+              autocapitalize="off"
+              autocomplete="off"
+              wrap="off"
+              aria-label="SystemVerilog or Verilog-2005 source editor"
+            ></textarea>
+          </div>
+        </div>
+
+        <div class="editor-footer">
+          <span id="editor-cursor-info" class="mono">Ln 1, Col 1</span>
+          <span id="editor-hint" class="mono">Cmd/Ctrl+Enter to re-elaborate</span>
+        </div>
+      </div>
+
+      <div class="panel output-pane">
+        <div class="tab-bar">
+          <div id="output-tabs" class="tabs-left" role="tablist" aria-label="Elaborator output views">
+            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-view="hierarchy">
+              Hierarchy &amp; Symbols
+            </button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-view="diagnostics">
+              Diagnostics <span id="diag-tab-count" class="tab-count">0</span>
+            </button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-view="preproc">
+              Preprocessed &amp; CST
+            </button>
+          </div>
+        </div>
+
+        <div id="view-hierarchy" class="output-view">
+          <div class="subpanel-header">
+            <div class="subpanel-title-cluster">
+              <span class="panel-title">Instance Hierarchy</span>
+              <span id="tree-scope-summary" class="mono muted-note"></span>
+            </div>
+            <div class="tree-actions">
+              <button id="select-all-inst-btn" type="button" class="btn btn-sm active-filter">All</button>
+              <button id="expand-all-btn" type="button" class="btn btn-sm">Expand</button>
+              <button id="collapse-all-btn" type="button" class="btn btn-sm">Collapse</button>
+            </div>
+          </div>
+          <div id="hierarchy-tree" class="hierarchy-tree" role="tree" aria-label="Elaborated module and gate instance tree"></div>
+
+          <div class="design-subtabs" role="tablist" aria-label="Design table selector">
+            <button type="button" class="subtab-btn active" data-subtable="params">
+              Params (<span id="count-params">0</span>)
+            </button>
+            <button type="button" class="subtab-btn" data-subtable="ports">
+              Ports (<span id="count-ports">0</span>)
+            </button>
+            <button type="button" class="subtab-btn" data-subtable="signals">
+              Nets &amp; Vars (<span id="count-signals">0</span>)
+            </button>
+            <button type="button" class="subtab-btn" data-subtable="processes">
+              Processes (<span id="count-processes">0</span>)
+            </button>
+            <button type="button" class="subtab-btn" data-subtable="names">
+              Packages &amp; Types (<span id="count-names">0</span>)
+            </button>
+          </div>
+
+          <div class="filter-strip">
+            <span id="active-instance-filter" class="mono">Scope: <strong>Whole Design</strong></span>
+            <span id="subtable-caption" class="mono muted-note">4-state Vec4 constant evaluation</span>
+          </div>
+
+          <div id="subtable-params" class="table-scroll design-table-wrap">
+            <table class="eda-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Kind / Origin</th>
+                  <th>Type / Width</th>
+                  <th>Value (Vec4)</th>
+                  <th>Source</th>
+                </tr>
+              </thead>
+              <tbody id="params-tbody"></tbody>
+            </table>
+          </div>
+
+          <div id="subtable-ports" class="table-scroll design-table-wrap" hidden>
+            <table class="eda-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Dir</th>
+                  <th>Type / Width</th>
+                  <th>Actual</th>
+                  <th>Source</th>
+                </tr>
+              </thead>
+              <tbody id="ports-tbody"></tbody>
+            </table>
+          </div>
+
+          <div id="subtable-signals" class="table-scroll design-table-wrap" hidden>
+            <table class="eda-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Kind</th>
+                  <th>Type / Dims</th>
+                  <th>State / Width</th>
+                  <th>Source</th>
+                </tr>
+              </thead>
+              <tbody id="signals-tbody"></tbody>
+            </table>
+          </div>
+
+          <div id="subtable-processes" class="table-scroll design-table-wrap" hidden>
+            <table class="eda-table">
+              <thead>
+                <tr>
+                  <th>Construct</th>
+                  <th>Scope</th>
+                  <th>Lowered Statement / Expression</th>
+                  <th>Source</th>
+                </tr>
+              </thead>
+              <tbody id="processes-tbody"></tbody>
+            </table>
+          </div>
+
+          <div id="subtable-names" class="table-scroll design-table-wrap" hidden>
+            <div id="names-overview-bar" class="names-overview-bar mono"></div>
+            <table class="eda-table">
+              <thead>
+                <tr>
+                  <th>Symbol / Type</th>
+                  <th>Kind</th>
+                  <th>Scope</th>
+                  <th>Members / Literals</th>
+                  <th>Source</th>
+                </tr>
+              </thead>
+              <tbody id="names-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div id="view-diagnostics" class="output-view" hidden>
+          <div id="diag-exit-banner" class="diag-exit-banner"></div>
+          <div id="diagnostics-list" class="diagnostics-list"></div>
+        </div>
+
+        <div id="view-preproc" class="output-view" hidden>
+          <div class="subpanel-header">
+            <div class="subpanel-title-cluster">
+              <span class="panel-title">Macro-Expanded Unit (<code class="mono">iapyx-preproc</code>)</span>
+              <span id="preproc-stats" class="mono muted-note"></span>
+            </div>
+            <button id="copy-preproc-btn" type="button" class="btn btn-sm">Copy Expanded SV</button>
+          </div>
+          <div id="active-macros-bar" class="macros-bar mono"></div>
+          <pre id="preproc-code" class="preproc-code mono"></pre>
+
+          <div class="subpanel-header" style="border-top: 1px solid var(--night-700);">
+            <div class="subpanel-title-cluster">
+              <span class="panel-title">Lossless CST Outline (<code class="mono">iapyx-syntax</code>)</span>
+              <span id="cst-roundtrip-badge" class="tag-pill accent-cyan">LOSSLESS VERIFIED</span>
+            </div>
+            <span id="cst-stats" class="mono muted-note"></span>
+          </div>
+
+          <div class="table-scroll cst-outline-wrap">
+            <table class="eda-table">
+              <thead>
+                <tr>
+                  <th>SyntaxKind</th>
+                  <th>Name</th>
+                  <th class="num">Children</th>
+                  <th class="num">Bytes</th>
+                  <th>Source</th>
+                </tr>
+              </thead>
+              <tbody id="cst-outline-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <footer class="site-footer">
+      <span><span class="mono">iapyx</span> &middot; MIT &middot; 2AM Logic &middot; <span id="wasm-size-readout" class="mono">iapyx_wasm.wasm</span></span>
+      <span><a href="https://github.com/2AMLogic/iapyx" target="_blank" rel="noreferrer">GitHub</a> &middot; <a href="https://2amlogic.com">2amlogic.com</a></span>
+    </footer>
+  </div>
+
+  <script src="./assets/workbench.js" defer></script>
+</body>
+</html>

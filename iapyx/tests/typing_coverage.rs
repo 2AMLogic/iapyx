@@ -2,15 +2,16 @@
 //! rules of typing and constant evaluation are read, as done, partial or
 //! not started. The table is written by hand, so this test keeps it
 //! honest: every status is one of the three, a row that is done names
-//! nothing not done and no other status an empty cell, a row that reads
+//! nothing not done and every other row names something, a row that reads
 //! something names a function of the crate and a test that shows it, the
 //! totals under the table agree with its rows, and every construct a row
-//! lists as not done is reported as unsupported where it is written.
+//! lists as not done, in the block under the table, is reported as
+//! unsupported where it is written.
 
 mod common;
 
 use common::{
-    code_tables, coverage_table, crate_dir, defines_function, read, rust_files_under, tables,
+    code_tables, coverage_table, crate_dir, defines_function, read, rust_files_under, says_nothing,
     ScanDepth,
 };
 use iapyx::typing::{Diagnostics, MapScope};
@@ -35,11 +36,56 @@ fn code_spans(cell: &str) -> Vec<&str> {
     cell.split('`').skip(1).step_by(2).collect()
 }
 
-fn names(cell: &str) -> Vec<&str> {
+/// The standards a row's `Standard` cell names, split at its commas.
+fn standards(cell: &str) -> Vec<&str> {
     cell.split(',')
-        .map(|name| name.trim().trim_start_matches("tests/"))
+        .map(str::trim)
         .filter(|name| !name.is_empty())
         .collect()
+}
+
+/// The names a block lists under a label, one a line, without the backticks
+/// of code.
+fn listed(cell: &str) -> Vec<String> {
+    cell.replace('`', "")
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether what a row says is not done agrees with its status: a row that
+/// is done says nothing, and every other row says something, which an item
+/// of formatting alone does not.
+fn says_what_its_status_says(status: &str, not_done: &str) -> bool {
+    if status == "done" {
+        not_done.is_empty()
+    } else {
+        !says_nothing(not_done)
+    }
+}
+
+#[test]
+fn a_row_that_is_not_done_says_what_is_left_in_words() {
+    assert!(says_what_its_status_says("done", ""));
+    assert!(!says_what_its_status_says("done", "`tagged`"));
+    assert!(says_what_its_status_says("partial", "`tagged`"));
+    assert!(says_what_its_status_says(
+        "not started",
+        "Classes are not read."
+    ));
+    // A code span around a space is an item of a block and says nothing.
+    for nothing in ["", "` `", "``", "` `\n` `"] {
+        assert!(
+            !says_what_its_status_says("partial", nothing),
+            "{nothing:?}"
+        );
+        assert!(
+            !says_what_its_status_says("not started", nothing),
+            "{nothing:?}"
+        );
+    }
 }
 
 /// Whether a function of this name is defined in the typing module, with
@@ -179,14 +225,14 @@ const HEADER_PROBES: [Probe; 1] = [Probe {
 #[test]
 fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it() {
     let document = read(DOC);
-    let table = coverage_table(&document, &COLUMNS, tables);
+    let table = coverage_table(&document, &COLUMNS, code_tables);
     let rows = &table.rows;
     assert!(rows.len() >= 40, "{} rows under the table", rows.len());
     let mut counts: BTreeMap<&str, usize> = STATUSES.iter().map(|status| (*status, 0)).collect();
     let mut problems = Vec::new();
     for row in rows {
         let section = &row[1];
-        for standard in names(&row[0]) {
+        for standard in standards(&row[0]) {
             if !STANDARDS.contains(&standard) {
                 problems.push(format!("{section}: `{standard}` is neither standard"));
             }
@@ -199,13 +245,13 @@ fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it(
             continue;
         }
         *counts.get_mut(status).unwrap() += 1;
-        if (status == "done") != row[4].is_empty() {
+        if !says_what_its_status_says(status, &row[4]) {
             problems.push(format!(
                 "{section}: a row that is done has nothing not done, and no other status has an empty cell"
             ));
         }
-        let implementers = names(&row[5]);
-        let tests = names(&row[6]);
+        let implementers = listed(&row[5]);
+        let tests = listed(&row[6]);
         if status == "not started" {
             if !implementers.is_empty() || !tests.is_empty() {
                 problems.push(format!(
@@ -230,8 +276,9 @@ fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it(
                 problems.push(format!("{section}: `{test}` is not `file::function`"));
                 continue;
             };
-            if !file.ends_with(".rs")
-                || !defines_function(&crate_dir().join("tests").join(file), function)
+            if !file.starts_with("tests/")
+                || !file.ends_with(".rs")
+                || !defines_function(&crate_dir().join(file), function)
             {
                 problems.push(format!("{section}: `{test}` names no test function"));
             }
@@ -321,12 +368,13 @@ fn every_construct_a_row_lists_as_not_done_is_reported_where_it_is_written() {
                 ));
             }
         }
-        // Only the constructs take backticks in the cell.
-        let words = not_done.split('`').count();
-        if words % 2 == 0 {
-            problems.push(format!(
-                "{section}: a backtick is not closed in `{not_done}`"
-            ));
+        // Only the constructs take backticks, and a statement closes its own.
+        for statement in not_done.lines() {
+            if statement.split('`').count() % 2 == 0 {
+                problems.push(format!(
+                    "{section}: a backtick is not closed in `{statement}`"
+                ));
+            }
         }
     }
     for (probe, _) in probes() {

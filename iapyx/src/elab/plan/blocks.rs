@@ -2,67 +2,28 @@
 
 use std::collections::{HashMap, HashSet};
 
-use iapyx_syntax::ast::{AstNode, GenerateKind, Item, Stmt};
-use iapyx_syntax::SyntaxKind::{
-    BLOCK_ITEM, DECL_ITEM, FOREACH_STMT, FOR_SPEC, FOR_STMT, NAME, PARAM_ASSIGN, VAR_DECL,
-};
+use iapyx_syntax::ast::{self, opened_scope, AstNode, GenerateKind, Item};
+use iapyx_syntax::SyntaxKind::{BLOCK_ITEM, DECL_ITEM, NAME, PARAM_ASSIGN};
 use iapyx_syntax::{SyntaxNode, TextRange};
 
 use super::{simple_name, Plan, ScopeId};
 
-/// The block labels declared directly inside this process, block or loop, in
-/// source order. A control statement or a plain begin/end can wrap a label
-/// without introducing a scope.
+/// The names of the blocks the scope of `container` declares, in source
+/// order ([`ast::block_names`]). A control statement or a plain begin/end
+/// can wrap a label without introducing a scope.
 pub(in crate::elab) fn block_names(container: &SyntaxNode) -> Vec<SyntaxNode> {
-    use iapyx_syntax::SyntaxKind::*;
-    let mut names = Vec::new();
-    let mut pending: Vec<_> = container.children().collect();
-    while let Some(node) = pending.pop() {
-        if matches!(node.kind(), SEQ_BLOCK | PAR_BLOCK | STMT) {
-            if let Some(label) = node.child_node(NAME) {
-                names.push(label);
-                continue;
-            }
-            if node.child_node(BLOCK_ITEM).is_some() {
-                continue;
-            }
-        }
-        match node.kind() {
-            FOREACH_STMT => continue,
-            FOR_STMT
-                if node
-                    .child_node(FOR_SPEC)
-                    .is_some_and(|spec| spec.child_node(VAR_DECL).is_some()) =>
-            {
-                continue
-            }
-            EXPR | LVALUE | ATTRIBUTE => continue,
-            _ => pending.extend(node.children()),
-        }
-    }
-    names.reverse();
-    names
+    ast::block_names(container)
+        .into_iter()
+        .map(|(_, label)| label)
+        .collect()
 }
 
-/// The blocks and loop headers that open scopes, in source order. The
-/// statement carries a prefix label; the inner node identifies the scope.
-/// A `foreach` opens one for its loop variables, whether or not it names
-/// any (IEEE 1800 §12.7.3).
+/// The blocks and loop headers that open scopes, in source order, each with
+/// the label of its block.
 pub(super) fn scoped_blocks(
     process: &SyntaxNode,
 ) -> impl Iterator<Item = (SyntaxNode, Option<SyntaxNode>)> + '_ {
-    process.descendants().filter_map(|node| {
-        if node.kind() == FOR_STMT {
-            node.child_node(FOR_SPEC)?.child_node(VAR_DECL)?;
-            return Some((node, None));
-        }
-        if node.kind() == FOREACH_STMT {
-            return Some((node, None));
-        }
-        let statement = Stmt::cast(node)?;
-        let (block, label) = statement.block_scope()?;
-        (label.is_some() || block.child_node(BLOCK_ITEM).is_some()).then(|| (block.clone(), label))
-    })
+    process.descendants().filter_map(|node| opened_scope(&node))
 }
 
 impl super::Scope {
@@ -104,6 +65,47 @@ impl super::Scope {
             }
         }
         None
+    }
+
+    /// The label of each generate block the constructs directly in this
+    /// scope name, in the order of the source: the key of the name and the
+    /// node of the label. The alternatives of one construct that share a
+    /// name give it once, and a block is named whether or not its branch is
+    /// selected (IEEE 1800-2017 §27.5). A block of a construct nested in a
+    /// block of these is a name of another scope and is not listed.
+    pub(in crate::elab) fn generate_labels(&self) -> Vec<(String, SyntaxNode)> {
+        let mut labels = Vec::new();
+        let mut named = HashSet::new();
+        for item in &self.items {
+            if let Some(node) = super::hierarchy::generate_construct(item) {
+                super::hierarchy::visit_generate_names(node, &mut |name, block| {
+                    let key = simple_name(name);
+                    if named.insert(key.clone()) {
+                        labels.push((key, block.child_node(NAME).unwrap_or_else(|| block.clone())));
+                    }
+                });
+            }
+        }
+        labels
+    }
+
+    /// Each genvar the scope declares: the key of its name and the node of
+    /// the name in its declaration.
+    pub(in crate::elab) fn genvar_declarations(
+        &self,
+    ) -> impl Iterator<Item = (String, SyntaxNode)> + '_ {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                GenerateKind::Item(Item::Genvar(node)) => Some(node),
+                _ => None,
+            })
+            .flat_map(|node| node.child_nodes(DECL_ITEM))
+            .filter_map(|decl| decl.child_node(NAME))
+            .filter_map(|name| {
+                name.first_token_text()
+                    .map(|text| (simple_name(text), name.clone()))
+            })
     }
 }
 
@@ -260,7 +262,7 @@ impl Plan {
 fn declared_names(block: &SyntaxNode) -> HashSet<String> {
     block
         .child_nodes(BLOCK_ITEM)
-        .filter_map(|item| item.children().next())
+        .filter_map(|item| item.child_after_attributes())
         .flat_map(|decl| {
             decl.child_nodes(DECL_ITEM)
                 .chain(decl.child_nodes(PARAM_ASSIGN))

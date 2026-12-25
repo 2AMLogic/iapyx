@@ -218,7 +218,8 @@ node_type!(
     PathDesc = PATH_DESC
 );
 node_type!(
-    /// One end of a path: a name with an optional select.
+    /// One end of a path, or an output of a [`PulseDecl`]: a name with an
+    /// optional select.
     PathTerminal = PATH_TERMINAL
 );
 node_type!(
@@ -228,6 +229,10 @@ node_type!(
 node_type!(
     /// A system timing check.
     TimingCheck = TIMING_CHECK
+);
+node_type!(
+    /// One argument of a system timing check.
+    TimingCheckArg = ARG
 );
 node_type!(
     /// The `edge [ descriptor {, descriptor} ]` before the event of a
@@ -669,6 +674,13 @@ fn first_text_past<'a>(node: &'a SyntaxNode, skip: &[SyntaxKind]) -> Option<&'a 
         .map(|token| node.text_at(token.text_range()))
 }
 
+/// The kind of the first thing a port writes, past its attribute instances.
+fn first_written(port: &SyntaxNode) -> Option<SyntaxKind> {
+    port.children_with_tokens()
+        .map(|element| element.kind())
+        .find(|kind| !kind.is_trivia() && *kind != ATTRIBUTE)
+}
+
 fn port_direction(node: &SyntaxNode) -> Option<&str> {
     direct_tokens(node)
         .find(|token| token.kind().is_port_direction())
@@ -754,6 +766,20 @@ impl Description {
     }
 }
 
+/// The design-unit keyword of an external header (§A.1.2). Only direct
+/// tokens belong to the declaration itself; attributes and body items can
+/// contain keywords of their own.
+pub fn extern_header_keyword(node: &SyntaxNode) -> Option<&str> {
+    if !matches!(node.kind(), MODULE_DECL | INTERFACE_DECL | PROGRAM_DECL) {
+        return None;
+    }
+    let mut tokens = direct_tokens(node).filter(|token| !token.kind().is_trivia());
+    if tokens.next()?.kind() != KW_extern {
+        return None;
+    }
+    Some(node.text_at(tokens.next()?.text_range()))
+}
+
 /// An item of a module body, of an interface, of a package or of a
 /// generate region (§A.1.4, §A.4.2).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -809,6 +835,8 @@ pub enum Item {
     Assertion(SyntaxNode),
     /// An `import "DPI-C"` or `export "DPI-C"` declaration (§35).
     Dpi(SyntaxNode),
+    /// An external design-unit header nested in a module or interface.
+    ExternHeader(SyntaxNode),
     /// The parser could not read this item.
     Error(SyntaxNode),
 }
@@ -857,6 +885,7 @@ impl Item {
             CHECKER_DECL => Item::Checker(CheckerDecl::from_syntax(inner)),
             CONCURRENT_ASSERTION | IMMEDIATE_ASSERTION => Item::Assertion(inner),
             DPI_IMPORT_DECL | DPI_EXPORT_DECL => Item::Dpi(inner),
+            _ if extern_header_keyword(&inner).is_some() => Item::ExternHeader(inner),
             _ => Item::Error(node),
         }
     }
@@ -894,7 +923,7 @@ impl Item {
             Item::Covergroup(node) => node.syntax(),
             Item::Checker(node) => node.syntax(),
             Item::Assertion(node) => node,
-            Item::Dpi(node) => node,
+            Item::Dpi(node) | Item::ExternHeader(node) => node,
             Item::Error(node) => node,
         }
     }
@@ -936,7 +965,7 @@ impl Item {
             Item::Covergroup(_) => COVERGROUP_DECL,
             Item::Checker(_) => CHECKER_DECL,
             Item::Assertion(node) => node.kind(),
-            Item::Dpi(node) => node.kind(),
+            Item::Dpi(node) | Item::ExternHeader(node) => node.kind(),
             Item::Error(_) => ERROR,
         }
     }
@@ -1083,15 +1112,57 @@ impl Stmt {
         Some((block, prefix.or_else(|| block.child_node(NAME))))
     }
 
-    /// The name of the block opened by this statement, when it has one.
-    pub fn block_label(&self) -> Option<SyntaxNode> {
-        self.block_scope()?.1
-    }
-
     /// What the statement does.
     pub fn kind(&self) -> &StmtKind {
         &self.kind
     }
+}
+
+/// The scope `node` opens, when it is a statement or a loop that opens one,
+/// as the node whose names the scope holds and the name of its block.
+///
+/// A block with a name opens a scope, and one without a name opens one only
+/// where it declares something (IEEE 1800 §9.3.4). A label before any other
+/// statement names a block around it (§9.3.5), whose node is the statement
+/// itself. A `for` whose header declares its variable and a `foreach` open a
+/// scope without a name, the latter also where it names no loop variable
+/// (§12.7.1, §12.7.3).
+pub fn opened_scope(node: &SyntaxNode) -> Option<(SyntaxNode, Option<SyntaxNode>)> {
+    match node.kind() {
+        STMT => {
+            let statement = Stmt::from_syntax(node.clone());
+            let (block, label) = statement.block_scope()?;
+            (label.is_some() || block.child_node(BLOCK_ITEM).is_some())
+                .then(|| (block.clone(), label))
+        }
+        FOR_STMT => {
+            node.child_node(FOR_SPEC)?.child_node(VAR_DECL)?;
+            Some((node.clone(), None))
+        }
+        FOREACH_STMT => Some((node.clone(), None)),
+        _ => None,
+    }
+}
+
+/// The blocks the scope of `container` declares by their names, in source
+/// order, each with the name of its block: the node of each one is the node
+/// its names are held in ([`opened_scope`]). A statement that opens no
+/// scope, a control statement or a block without a name that declares
+/// nothing, passes the blocks written inside it to the scope around it, and
+/// an expression declares none. A name is declared for the whole of the
+/// scope it stands in (IEEE 1800-2017 §3.13 f), §23.9).
+pub fn block_names(container: &SyntaxNode) -> Vec<(SyntaxNode, SyntaxNode)> {
+    let mut names = Vec::new();
+    let mut pending: Vec<_> = container.children().collect();
+    while let Some(node) = pending.pop() {
+        if let Some((block, label)) = opened_scope(&node) {
+            names.extend(label.map(|label| (block, label)));
+        } else if !matches!(node.kind(), EXPR | LVALUE | ATTRIBUTE) {
+            pending.extend(node.children());
+        }
+    }
+    names.reverse();
+    names
 }
 
 /// A generate construct: a conditional, a case, a loop or a block.
@@ -1155,9 +1226,36 @@ impl SpecifyItem {
             _ => SpecifyKind::Error(self.0.clone()),
         }
     }
+
+    /// The `if ( expression )` or the `ifnone` before a state-dependent
+    /// path, which the item holds beside its path declaration (A.7.4).
+    pub fn path_condition(&self) -> Option<SyntaxNode> {
+        self.0.child_node(SDP_CONDITION)
+    }
+
+    /// The condition of a state-dependent path, when it has one: the
+    /// expression of its `if ( expression )`.
+    pub fn condition(&self) -> Option<SyntaxNode> {
+        exprs(&self.path_condition()?).next()
+    }
+
+    /// Whether the item is the `ifnone` path.
+    pub fn is_ifnone(&self) -> bool {
+        self.path_condition().is_some_and(|condition| {
+            condition
+                .first_token()
+                .is_some_and(|token| token.kind() == KW_ifnone)
+        })
+    }
 }
 
 impl SourceFile {
+    /// The file's definitions, excluding external design-unit headers (§23.5).
+    pub fn definitions(&self) -> impl Iterator<Item = Description> + use<> {
+        self.descriptions()
+            .filter(|decl| extern_header_keyword(decl.syntax()).is_none())
+    }
+
     /// The descriptions of the file, in order.
     pub fn descriptions(&self) -> impl Iterator<Item = Description> + use<> {
         self.0.children().filter_map(|node| match node.kind() {
@@ -1321,6 +1419,15 @@ impl PortDecl {
     /// §23.2.2.1, §23.2.2.2): the dot follows the direction keyword directly.
     pub fn is_explicit_port(&self) -> bool {
         self.direction().is_some() && self.0.children_with_tokens().any(|part| part.kind() == DOT)
+    }
+
+    /// Whether the port takes the type of the port before it in the list, as
+    /// the `b` of `input [7:0] a, b` does: it writes nothing before its
+    /// declarator but attribute instances (IEEE 1800-2017 §23.2.2.3). A
+    /// `NAME` there is the interface of an interface port, not a declarator.
+    /// The first port of a list has none before it to take a type from.
+    pub fn inherits_type(&self) -> bool {
+        first_written(&self.0) == Some(DECL_ITEM)
     }
 
     /// The names declared.
@@ -1593,9 +1700,45 @@ impl Instantiation {
         Delay::cast(self.0.child_node(DELAY)?)
     }
 
+    /// The `#value` without parentheses, where the parameter values of what
+    /// takes no delay stand. The parser reads it as a delay, since the
+    /// instance of a gate or of a primitive takes one there (A.3, A.5) and
+    /// it does not know what the name is. A delay in parentheses and a
+    /// delay after a drive strength, which names a primitive, are not one;
+    /// [`Self::delay`] gives each delay.
+    pub fn bare_delay(&self) -> Option<Delay> {
+        if self.drive_strength().is_some() {
+            return None;
+        }
+        self.delay().filter(|delay| !delay.parenthesized())
+    }
+
     /// The `#( ... )` parameter overrides, when there are any.
     pub fn params(&self) -> Option<SyntaxNode> {
         self.0.child_node(PARAM_VALUE_ASSIGNMENT)
+    }
+
+    /// The nodes that hold the parameter values the instantiation writes,
+    /// in order: each `PARAM_VALUE` of its `#( ... )`, or, where it has none
+    /// and what is instantiated takes no delay, the `DELAY` of its bare
+    /// `#value` when that is a number ([`Delay::is_number`]). The node holds
+    /// it as a `PARAM_VALUE` holds an ordered one: as a child of its own,
+    /// naming neither a parameter nor a data type.
+    pub fn param_values(&self, takes_delay: bool) -> Vec<SyntaxNode> {
+        if let Some(list) = self
+            .params()
+            .and_then(|params| params.child_node(PARAM_VALUE_LIST))
+        {
+            return list.child_nodes(PARAM_VALUE).collect();
+        }
+        let mut values = Vec::new();
+        if let Some(bare) = self
+            .bare_delay()
+            .filter(|delay| !takes_delay && delay.is_number())
+        {
+            values.push(bare.syntax().clone());
+        }
+        values
     }
 
     /// The instances.
@@ -1708,6 +1851,22 @@ impl Initial {
     }
 }
 
+/// The ports of a task or a function: those of the list in its header, or
+/// those of the declarations of its body when the header has no list.
+fn subroutine_ports(node: &SyntaxNode) -> impl Iterator<Item = TfPort> + use<> {
+    let header = node.child_node(ARG_LIST);
+    let body = header
+        .is_none()
+        .then(|| node.child_nodes(BLOCK_ITEM))
+        .into_iter()
+        .flatten();
+    header
+        .into_iter()
+        .chain(body)
+        .flat_map(|list| list.child_nodes(TF_PORT))
+        .filter_map(TfPort::cast)
+}
+
 impl FunctionDecl {
     /// The function's name.
     pub fn name(&self) -> Option<&str> {
@@ -1730,9 +1889,12 @@ impl FunctionDecl {
             .map(|token| self.0.text_at(token.text_range()))
     }
 
-    /// The ports declared in the header or in the body.
+    /// The ports of the function: the ones its header lists, or the ones its
+    /// body declares when the header has no list. An empty list, `()`, is a
+    /// list. A port the body declares beside a list is illegal (IEEE
+    /// 1800-2017 A.2.6) and is not one of them.
     pub fn ports(&self) -> impl Iterator<Item = TfPort> + use<> {
-        self.0.descendants().filter_map(TfPort::cast)
+        subroutine_ports(&self.0)
     }
 
     /// The declarations at the start of the body.
@@ -1757,9 +1919,12 @@ impl TaskDecl {
         has_direct_token(&self.0, KW_automatic)
     }
 
-    /// The ports declared in the header or in the body.
+    /// The ports of the task: the ones its header lists, or the ones its
+    /// body declares when the header has no list. An empty list, `()`, is a
+    /// list. A port the body declares beside a list is illegal (IEEE
+    /// 1800-2017 A.2.7) and is not one of them.
     pub fn ports(&self) -> impl Iterator<Item = TfPort> + use<> {
-        self.0.descendants().filter_map(TfPort::cast)
+        subroutine_ports(&self.0)
     }
 
     /// The declarations at the start of the body.
@@ -1789,6 +1954,41 @@ impl TfPort {
         direct_token_text(&self.0, &[KW_input, KW_output, KW_inout, KW_ref])
     }
 
+    /// Whether the port takes the type of the port before it in the list, as
+    /// the `b` of `f(input [7:0] a, b)` does: it writes nothing before its
+    /// name but attribute instances (IEEE 1800-2017 §13.3, §13.4, A.2.7).
+    /// Read as Verilog-2005, the name has no declarator around it. The first
+    /// port of a list has none before it to take a type from.
+    pub fn inherits_type(&self) -> bool {
+        matches!(first_written(&self.0), Some(DECL_ITEM | NAME))
+    }
+
+    /// Whether the port is declared `untyped` (IEEE 1800 §11.12, §16.8.1).
+    pub fn is_untyped(&self) -> bool {
+        has_direct_token(&self.0, KW_untyped)
+    }
+
+    /// Whether the port writes a type of its own before its name: a data
+    /// type, an implicit one such as `[7:0]` or `unsigned`, `event`,
+    /// `sequence` or `property`. A direction, `local`, `const` and `var`
+    /// write none, so a port that writes one and no type is untyped (IEEE
+    /// 1800 §11.12, §16.8, §17.2).
+    pub fn writes_type(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .take_while(|element| !matches!(element.kind(), DECL_ITEM | NAME))
+            .any(|element| match element {
+                SyntaxElement::Node(node) => matches!(node.kind(), DATA_TYPE | DIMENSION),
+                SyntaxElement::Token(token) => {
+                    token.kind().is_data_type_keyword()
+                        || matches!(
+                            token.kind(),
+                            KW_event | KW_sequence | KW_property | KW_signed | KW_unsigned
+                        )
+                }
+            })
+    }
+
     /// Whether an assertion port is declared `local` (IEEE 1800 §16.7, §16.15).
     pub fn is_local(&self) -> bool {
         has_direct_token(&self.0, KW_local)
@@ -1816,12 +2016,28 @@ impl TfPort {
 }
 
 impl GenerateRegion {
-    /// The items of the region.
+    /// The items of the region, with those of a region nested in it, which
+    /// the parser reports, in the place of that region.
     pub fn items(&self) -> impl Iterator<Item = GenerateItem> + use<> {
-        self.0
-            .child_nodes(GENERATE_ITEM)
-            .filter_map(GenerateItem::cast)
+        generate_items(&self.0).into_iter()
     }
+}
+
+/// The items a generate region or a generate block holds. A region there is
+/// a syntax error and opens no scope: its items are read where it stands, so
+/// that a name they declare is not reported as undeclared as well.
+fn generate_items(node: &SyntaxNode) -> Vec<GenerateItem> {
+    fn collect(node: &SyntaxNode, items: &mut Vec<GenerateItem>) {
+        for item in node.child_nodes(GENERATE_ITEM) {
+            match item.child_node(GENERATE_REGION) {
+                Some(region) => collect(&region, items),
+                None => items.extend(GenerateItem::cast(item)),
+            }
+        }
+    }
+    let mut items = Vec::new();
+    collect(node, &mut items);
+    items
 }
 
 impl GenerateIf {
@@ -1878,11 +2094,10 @@ impl GenerateBlock {
         name_of(&self.0)
     }
 
-    /// The items of the block.
+    /// The items of the block, with those of a region nested in it, which
+    /// the parser reports, in the place of that region.
     pub fn items(&self) -> impl Iterator<Item = GenerateItem> + use<> {
-        self.0
-            .child_nodes(GENERATE_ITEM)
-            .filter_map(GenerateItem::cast)
+        generate_items(&self.0).into_iter()
     }
 }
 
@@ -1945,22 +2160,6 @@ impl PulseControl {
 }
 
 impl PathDecl {
-    /// The condition of a state-dependent path, when it has one.
-    pub fn condition(&self) -> Option<SyntaxNode> {
-        self.0
-            .child_node(SDP_CONDITION)
-            .filter(|node| node.child_node(EXPR).is_some())
-    }
-
-    /// Whether the path is the `ifnone` path.
-    pub fn is_ifnone(&self) -> bool {
-        self.0.child_node(SDP_CONDITION).is_some_and(|condition| {
-            condition
-                .first_token()
-                .is_some_and(|token| token.kind() == KW_ifnone)
-        })
-    }
-
     /// The path description: its ends, its edge and its data source.
     pub fn path(&self) -> Option<PathDesc> {
         PathDesc::cast(self.0.child_node(PATH_DESC)?)
@@ -1969,6 +2168,12 @@ impl PathDecl {
     /// The delay value.
     pub fn delay(&self) -> Option<SyntaxNode> {
         self.0.child_node(PATH_DELAY_VALUE)
+    }
+
+    /// The delay expressions of the delay value, in the order they are
+    /// written, each an expression or a `min:typ:max` (A.7.4).
+    pub fn delays(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.delay().into_iter().flat_map(|value| exprs(&value))
     }
 }
 
@@ -1998,8 +2203,38 @@ impl PathDesc {
             .any(|element| element.kind() == STAR_GT)
     }
 
+    /// The polarity operator of the path, the `+` or the `-` before its
+    /// `=>` or `*>`, when it has one (A.7.2, A.7.4).
+    pub fn polarity(&self) -> Option<SyntaxToken> {
+        self.0
+            .children_with_tokens()
+            .take_while(|element| !matches!(element.kind(), EQ_GT | STAR_GT))
+            .filter_map(SyntaxElement::into_token)
+            .find(|token| matches!(token.kind(), PLUS | DASH))
+    }
+
+    /// Whether the destinations are written in parentheses of their own,
+    /// `(clk => (q : d))`, as an edge-sensitive path writes them with its
+    /// data source (A.7.4).
+    pub fn has_parenthesized_destinations(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .skip_while(|element| !matches!(element.kind(), EQ_GT | STAR_GT))
+            .any(|element| element.kind() == LPAREN)
+    }
+
+    /// The node of the edge identifier before the first source.
+    pub fn edge_node(&self) -> Option<SyntaxNode> {
+        self.0.child_node(PATH_EDGE)
+    }
+
     /// The data source of an edge-sensitive path, when it has one.
     pub fn data_source(&self) -> Option<SyntaxNode> {
+        exprs(&self.0.child_node(PATH_DATA_SOURCE)?).next()
+    }
+
+    /// A source written outside the destination parentheses during recovery.
+    pub fn misplaced_data_source(&self) -> Option<SyntaxNode> {
         exprs(&self.0).next()
     }
 
@@ -2008,6 +2243,7 @@ impl PathDesc {
     /// without its colon.
     pub fn data_source_polarity(&self) -> Option<&str> {
         self.0
+            .child_node(PATH_DATA_SOURCE)?
             .children_with_tokens()
             .find(|element| matches!(element.kind(), COLON | PLUS_COLON | DASH_COLON))
             .and_then(|element| element.into_token())
@@ -2047,19 +2283,83 @@ impl PathTerminal {
     }
 }
 
+impl PulseDecl {
+    /// The keyword: `pulsestyle_onevent`, `pulsestyle_ondetect`,
+    /// `showcancelled` or `noshowcancelled`.
+    pub fn keyword(&self) -> Option<&str> {
+        first_text(&self.0)
+    }
+
+    /// The outputs the declaration names (A.7.1 `list_of_path_outputs`).
+    pub fn outputs(&self) -> impl Iterator<Item = PathTerminal> + use<> {
+        self.0
+            .child_nodes(PATH_TERMINAL)
+            .filter_map(PathTerminal::cast)
+    }
+}
+
 impl TimingCheck {
     /// The name of the system task.
     pub fn name(&self) -> Option<&str> {
         first_text(&self.0)
     }
 
-    /// The arguments of the check.
-    pub fn args(&self) -> impl Iterator<Item = Expr> + use<> {
+    /// Whether the parser found the `;` that ends the check.
+    pub fn is_terminated(&self) -> bool {
+        has_direct_token(&self.0, SEMI)
+    }
+
+    /// The arguments of the check by position, `None` for one that is null:
+    /// nothing before its comma, or nothing after the last comma. `None` for
+    /// a list the parser did not find both parentheses of.
+    pub fn args(&self) -> Option<Vec<Option<TimingCheckArg>>> {
+        let list = self.0.child_node(ARG_LIST)?;
+        // The list's own, not one of an expression at either end of it.
+        if !has_direct_token(&list, LPAREN) || !has_direct_token(&list, RPAREN) {
+            return None;
+        }
+        let mut args = Vec::new();
+        let mut after_comma = false;
+        for element in list.children_with_tokens() {
+            match element {
+                SyntaxElement::Node(node) => {
+                    if let Some(arg) = TimingCheckArg::cast(node) {
+                        args.push((!arg.0.text().is_empty()).then_some(arg));
+                        after_comma = false;
+                    }
+                }
+                SyntaxElement::Token(token) => after_comma |= token.kind() == COMMA,
+            }
+        }
+        if after_comma {
+            args.push(None);
+        }
+        Some(args)
+    }
+}
+
+impl TimingCheckArg {
+    /// The `posedge`, `negedge` or bare `edge` before the event.
+    pub fn edge(&self) -> Option<&str> {
+        direct_token_text(&self.0, &[KW_posedge, KW_negedge, KW_edge])
+    }
+
+    /// The `edge [ ... ]` list before the event.
+    pub fn edge_specifier(&self) -> Option<EdgeControlSpecifier> {
+        EdgeControlSpecifier::cast(self.0.child_node(EDGE_CONTROL_SPECIFIER)?)
+    }
+
+    /// The value of the argument, or the signal of an event: an expression,
+    /// or a `min:typ:max` of three.
+    pub fn value(&self) -> Option<SyntaxNode> {
         self.0
-            .descendants()
-            .find(|node| node.kind() == ARG_LIST)
-            .into_iter()
-            .flat_map(all_exprs)
+            .children()
+            .find(|node| node.kind() == MIN_TYP_MAX || is_expr(node))
+    }
+
+    /// The expression after the `&&&` of an event.
+    pub fn condition(&self) -> Option<SyntaxNode> {
+        exprs(&self.0.child_node(TIMING_CONDITION)?).next()
     }
 }
 
@@ -2196,12 +2496,13 @@ impl BinaryExpr {
         unattributed(&self.0).next()
     }
 
-    /// The operator.
+    /// The operator. A string literal is a token of the node as well, and
+    /// an operand of it: the left one stands before the operator.
     pub fn op_token(&self) -> Option<SyntaxToken> {
         self.0
             .children_with_tokens()
             .filter_map(|element| element.into_token())
-            .find(|token| !token.is_trivia())
+            .find(|token| !token.is_trivia() && token.kind() != STRING)
     }
 
     /// The operator's text.
@@ -2460,6 +2761,31 @@ impl Delay {
     /// `min:typ:max`.
     pub fn values(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
         exprs(&self.0)
+    }
+
+    /// Whether the delay is written in parentheses, `#( ... )`, which hold
+    /// one to three `min:typ:max` values; a `#value` without them is a
+    /// `delay_value` (A.2.2.3).
+    pub fn parenthesized(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .any(|part| part.kind() == LPAREN)
+    }
+
+    /// Whether the delay is one number, an integer or a real, and no time
+    /// literal: `#5` and `#1.5`.
+    pub fn is_number(&self) -> bool {
+        let mut values = self.values();
+        let Some(value) = values.next() else {
+            return false;
+        };
+        if values.next().is_some() {
+            return false;
+        }
+        let mut children = value.children();
+        children.next().is_some_and(|child| {
+            Number::cast(child).is_some_and(|number| !number.is_time_literal())
+        }) && children.next().is_none()
     }
 }
 
@@ -5043,6 +5369,28 @@ impl ClockingItem {
         self.0
             .child_nodes(CLOCKING_SKEW)
             .map(ClockingSkew::from_syntax)
+    }
+
+    /// The skew written after `input` or `inout`: in `input #1 output #2`
+    /// the one before `output`.
+    pub fn input_skew(&self) -> Option<ClockingSkew> {
+        self.skew_of(false)
+    }
+
+    /// The skew written after `output`.
+    pub fn output_skew(&self) -> Option<ClockingSkew> {
+        self.skew_of(true)
+    }
+
+    /// The first skew that stands after the `output` keyword, or the first
+    /// that does not. A skew belongs to the keyword it follows, so that the
+    /// one skew of `input output #2` is the output's.
+    fn skew_of(&self, after_output: bool) -> Option<ClockingSkew> {
+        let output = direct_tokens(&self.0)
+            .find(|token| token.kind() == KW_output)
+            .map(|token| token.text_range().start);
+        self.skews()
+            .find(|skew| output.is_some_and(|at| skew.0.text_range().start > at) == after_output)
     }
 
     /// The signals of the item with their default values.

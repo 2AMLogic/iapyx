@@ -14,10 +14,11 @@ place, the sources register: [`docs/sources.md`](docs/sources.md). Add a
 row before opening a source that is not there, and read a row again before
 relying on it.
 
-- **Open to all.** Standards, papers, textbooks, tool manuals and
-  permissively licensed projects may be read for understanding and for
-  design ideas. Cite the clause, the paper or the document in the code that
-  implements it. Nothing is copied or transliterated from any of them.
+- **Open to all.** Standards, published standards-committee material,
+  papers, textbooks, tool manuals and permissively licensed projects may
+  be read for understanding and for design ideas. Cite the clause, the
+  paper or the document in the code that implements it. Nothing is copied
+  or transliterated from any of them.
 - **Spec route only.** Copyleft simulators, suites and tools are run as
   external programs and nothing more. Their source is opened only on a
   `Spec:` issue, by a session that writes a specification and no engine
@@ -70,7 +71,14 @@ project's working practice, not as legal advice.
   hardware, the thread count, the reference version and the command that
   reproduces it. The protocol is in [`docs/benchmarks.md`](docs/benchmarks.md).
 - A language feature lands with its conformance tests and a differential
-  test against the references.
+  test against the references. A differential test of elaboration is a file
+  of its own under `iapyx/tests/elaboration_differential/`, and a
+  disagreement between the references that it pins a row in a file of its
+  own under `docs/elaboration-coverage/disagreements/`
+  ([where the references disagree](docs/elaboration-coverage.md#where-the-references-disagree)).
+  Two pull requests that each add one then write no line the other writes,
+  where two that appended to the one test file and the one table always
+  conflicted.
 
 ## Continuous integration
 
@@ -140,9 +148,33 @@ first, an `## [Unreleased]` section always at the top, and one
 `## [X.Y.Z] - YYYY-MM-DD` section per release. A section groups its changes
 under `### Added`, `### Changed`, `### Deprecated`, `### Removed`,
 `### Fixed` or `### Security`, one bullet per change, written for a reader
-who has not seen the code. A change is added under `## [Unreleased]` by the
-pull request that lands it. Until the first release the crates carry the
+who has not seen the code. Until the first release the crates carry the
 placeholder version `0.0.0` and the changelog has no released entry.
+
+The pull request that lands a change writes its bullet, as a file of its own
+under `changelog.d/` and not into `CHANGELOG.md`. Two pull requests that each
+add a bullet under one heading of one file conflict, and the second to merge
+is resolved by hand. Two that each add a file do not.
+
+- The file is named for the kind of change and the issue, in lower case:
+  `fixed-804.md`, `added-178.md`. When an issue lands through more than one
+  pull request, a word or two after the number keeps the name the pull
+  request's own, as in `added-178-foreach.md`. A pull request with no issue
+  uses the words alone.
+- It holds the bullet as the changelog will carry it: `- ` and the text, with
+  continuation lines indented by two spaces. A second change of the same
+  kind is a second bullet in the same file. Nothing else goes in it: no
+  heading and no blank line.
+- `## [Unreleased]` in `CHANGELOG.md` stays empty between releases. Cutting a
+  release fills the changelog: `scripts/collect-changelog.sh` writes the
+  files under the heading of the release, the kinds in the order above and
+  the files of a kind by issue number, and deletes them. With `--preview` it
+  prints that section and changes nothing, which is how to read the changes
+  not yet released as one list.
+
+`cargo test -p iapyx --test docs` fails a pull request that writes under
+`## [Unreleased]` or adds a file the collection would refuse. The tests of
+the script are in `scripts/tests/`.
 
 A release is one version in three places, and they agree or there is no
 release:
@@ -180,10 +212,11 @@ exists.
 
 To cut a release:
 
-1. In one pull request, retitle `## [Unreleased]` to `## [X.Y.Z] - <date>`,
-   add an empty `## [Unreleased]` above it, and set the workspace `version`
-   to `X.Y.Z`. A dry run with `tag` set to `vX.Y.Z` on that branch rehearses
-   the check.
+1. In one pull request, run `scripts/collect-changelog.sh X.Y.Z`, which
+   moves the files of `changelog.d/` into a new `## [X.Y.Z] - <date>` section
+   under the empty `## [Unreleased]`, and set the workspace `version` to
+   `X.Y.Z`. The date is today's in UTC unless `--date` gives another. A dry
+   run with `tag` set to `vX.Y.Z` on that branch rehearses the check.
 2. After it merges, tag the `main` commit: `git tag vX.Y.Z` and
    `git push origin vX.Y.Z`.
 3. Watch the Release run. If it fails after the release exists, re-run its

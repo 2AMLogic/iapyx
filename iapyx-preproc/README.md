@@ -72,9 +72,16 @@ deeply``. Icarus Verilog and Verilator accept some programs nested deeper
 than that, so this is a limit of this crate, not of the language.
 
 The standard says an `` `include `` file is found by the tool's own search
-(IEEE 1364-2005 §19.6); this one searches, in order, the path as written,
-the directory of the including file, then each `-I` directory. The `<file>`
-form searches the `-I` directories alone.
+(IEEE 1364-2005 §19.6, IEEE 1800-2017 §22.4); this one searches, in order,
+the path as written, the directory of the including file, then each `-I`
+directory. The `<file>` form searches the `-I` directories alone. If a
+directory has the include's name, the search continues. The filesystem
+loader reads regular files and accepts the Unix null device, including
+symbolic links to it, as an empty file. Any other special file, a named
+pipe for one, ends the search and is an error at the directive. Both
+references end the search there too, but neither reports an error: a named
+pipe nothing writes to blocks them and `/dev/zero` is read without end. The
+differential record below has the measurement.
 
 A file that cannot be read, whether named on the command line or found by
 an `` `include ``, is an error that names it and the reason: at the
@@ -117,18 +124,21 @@ came from.
 ## Tests and the differential record
 
 `tests/preprocess.rs` runs every directive on in-memory sources and checks
-the map and the diagnostics. `tests/differential.rs` preprocesses twenty-nine
-programs this crate, `iverilog -E` and `verilator -E` all accept, and
-compares the token sequences; seven more both references refuse to compile,
-and this crate reports each one: five with a block comment that never
-closes, on a directive line or in skipped conditional text, and two with a
-`` `resetall `` inside a design element after an escaped identifier. The
-original twenty-two programs were run on 2026-12-15 against Icarus Verilog
-13.0 (stable) and Verilator 5.054 and match both references except where
-recorded below. The two programs added on 2026-12-21 cover a design-element
-keyword in a comment and in a string literal; the five added after them
-cover an escaped identifier. The `pinned-oracles` CI job runs every program
-against the pinned versions.
+the map and the diagnostics. Its filesystem tests also check which files an
+`` `include `` can read. `tests/differential.rs` preprocesses thirty
+programs this crate, `iverilog -E` and `verilator -E` all accept (twenty-nine
+on non-Unix hosts), and compares the token sequences. The last program
+includes `/dev/null` and runs only on Unix. Seven more both references
+refuse to compile, and this crate reports each one: five with a block
+comment that never closes, on a directive line or in skipped conditional
+text, and two with a `` `resetall `` inside a design element after an escaped
+identifier. The original twenty-two programs were run on 2026-12-15 against
+Icarus Verilog 13.0 (stable) and Verilator 5.054 and match both references
+except where recorded below. The two programs added on 2026-12-21 cover a
+design-element keyword in a comment and in a string literal; the five added
+after them cover an escaped identifier. The null-device include was also
+added on 2026-12-21. The `pinned-oracles` CI job runs every program against
+the pinned versions.
 
 The conformance suite's tests tagged `preprocessing` (100 of them at the
 pinned revision) pass 100 for 100 through `iapyx-preproc`, where the same
@@ -198,6 +208,52 @@ Recorded disagreements with the references:
 - Whitespace inside a macro string built from an argument that spans lines:
   Icarus Verilog folds it to one space, Verilator and this crate keep the
   argument's own spaces and fold the line break into one.
+
+### Includes of special files
+
+Neither reference finishes an `` `include `` of a named pipe or of
+`/dev/zero`, so the cases below are not differential programs. Each case
+was run on 2026-12-23 on Linux against Icarus Verilog 13.0 (stable) and
+Verilator 5.054 with the flags the differential test uses, bounded by
+`timeout 20` and `ulimit -v 4000000`, and every run gave the verdict below;
+a regular file through the same limits preprocessed normally. Icarus
+Verilog got the quoted form, as it does not accept `` `include <file> ``.
+In (d) the earlier `-I` directory holds the special file under the
+include's name and the later one a regular file of that name.
+
+| The include names | Icarus Verilog | Verilator | This crate |
+|---|---|---|---|
+| (a) a named pipe nothing writes to | blocks in `open`; killed at 20 s | blocks in `open`; killed at 20 s | error at the directive |
+| (b) a named pipe a process writes to | reads it; exit 0 | blocks in its second `open`; killed at 20 s | error at the directive |
+| (c) `/dev/zero` | reads without end; killed at 20 s | reads without end; killed at 20 s | error at the directive |
+| (d) a named pipe | stops there and blocks; killed at 20 s | stops there and blocks; killed at 20 s | stops there; error |
+| (d) `/dev/null` | stops there, the empty file; exit 0 | stops there, the empty file; exit 0 | stops there, the empty file; exit 0 |
+| (d) `/dev/zero` | stops there, reads without end; killed at 20 s | stops there, reads without end; killed at 20 s | stops there; error |
+
+Both references end the search at a special file, as this crate does, and
+never take the regular file from the later directory: Icarus Verilog
+searches by opening each candidate and Verilator by `stat` on it, and both
+then read what they opened. Neither reports an error for the file. Verilator
+opens each include twice and keeps the second read, so a named pipe needs a
+writer for each `open`; given two writers in turn, it output the second
+one's text. Where Icarus Verilog reads without end it wrote over 300 MB to
+its output file in those 20 seconds; Verilator read `/dev/zero` 64 KB at a
+time. IEEE 1800-2017 §22.4 says where the `<file>` form is searched and
+nothing about the kind of file an include may name, so the error, which
+keeps every include bounded, is this crate's own. To reproduce (d) with a
+named pipe, on Linux:
+
+```sh
+mkdir -p a b && mkfifo a/kind.vh && printf 'wire from_b;\n' > b/kind.vh
+printf '`include "kind.vh"\nmodule m; endmodule\n' > top.v
+timeout 20 tools/oracle/iverilog -E -g2012 -o pp.v -I a -I b top.v
+timeout 20 tools/oracle/verilator -E --default-language 1800-2017 -Wno-fatal +incdir+a+b top.v
+cargo run -p iapyx-preproc -- -I a -I b top.v
+```
+
+The two `timeout` lines are killed at 20 seconds. The last exits 1 with
+`cannot read .../a/kind.vh: include requires a regular file or the null
+device`.
 
 ## Fuzzing
 

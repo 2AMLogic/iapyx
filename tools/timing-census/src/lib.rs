@@ -361,7 +361,7 @@ pub const CONSTRUCTS: &[Construct] = &[
     c(
         "sdf.NETDELAY",
         "`NETDELAY`",
-        "SDF 3.0 ch. 3",
+        "SDF 2.1 ch. 3",
         Group::Annotation,
     ),
     c("sdf.DEVICE", "`DEVICE`", "SDF 3.0 ch. 3", Group::Annotation),

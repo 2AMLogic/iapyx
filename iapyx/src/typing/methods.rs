@@ -272,7 +272,9 @@ impl Formal {
 }
 
 impl StringMethod {
-    fn from_name(name: &str) -> Option<Self> {
+    /// The method of a string a name writes. Name resolution reads the
+    /// same names, so they are listed here once.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "len" => Self::Len,
             "getc" => Self::Getc,
@@ -307,7 +309,9 @@ impl StringMethod {
 }
 
 impl EnumMethod {
-    fn from_name(name: &str) -> Option<Self> {
+    /// The method of an enum value a name writes, which name resolution
+    /// reads as well.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "first" => Self::First,
             "last" => Self::Last,
@@ -419,7 +423,7 @@ impl Method {
 
     /// Whether the method, called on a value of type `receiver`, has a
     /// formal argument that may not be left out.
-    fn takes_arguments(self, receiver: &DataType) -> bool {
+    pub(crate) fn takes_arguments(self, receiver: &DataType) -> bool {
         self.formals_of(receiver)
             .iter()
             .any(|(_, optional)| !optional)

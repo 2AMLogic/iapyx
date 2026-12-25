@@ -83,6 +83,101 @@ fn a_design_without_an_error_is_accepted_and_nothing_is_printed() {
     );
 }
 
+/// The dimension of a query in an omitted default is the argument before it,
+/// and the module's `a` of the same name is not read. A call that is typed
+/// but not run gives the same answer whether the operand makes the call
+/// or a function it calls forwards the argument.
+#[test]
+fn an_array_query_in_an_omitted_default_uses_the_computed_dimension() {
+    let sources = Sources::new("default-dimension");
+    let not_positive = Some("the dimension shall be a positive constant");
+    let mut cases = Vec::new();
+    let (a_is_read, x_is_read) = (Some("`a` is a variable"), Some("`x` is a variable"));
+    for (call, evaluated) in [
+        ("f", a_is_read),
+        ("forward", a_is_read),
+        ("twice", a_is_read),
+        ("assigned", a_is_read),
+        ("nested", x_is_read),
+    ] {
+        cases.extend([
+            // A type query and an untaken arm need the type of the call,
+            // and the dimension an argument selects decides nothing in it.
+            (format!("$bits({call}(1 + 1))"), None),
+            (format!("$bits({call}(2 - 2))"), None),
+            (format!("1 ? 9 : {call}(1 + 1)"), None),
+            (format!("1 ? 9 : {call}(2 - 2)"), None),
+            // The default of a call in a skipped operand shall be a constant
+            // expression, as that of an evaluated call (§13.4.3).
+            (format!("0 && {call}(1 + 1)"), evaluated),
+            (format!("0 && {call}(2)"), evaluated),
+            (format!("{call}(1 + 1)"), evaluated),
+        ]);
+    }
+    for call in ["guarded", "forward_guarded"] {
+        cases.push((format!("0 && {call}(2 - 2)"), a_is_read));
+        cases.push((format!("$bits({call}(2 - 2))"), None));
+    }
+    // A skipped operand binds the argument to check what the body reads. An
+    // arm that the argument leaves reads no dimension.
+    for call in ["in_body", "forward_in_body"] {
+        cases.extend([
+            (format!("0 && {call}(1 + 1)"), None),
+            (format!("0 && {call}(2)"), None),
+            (format!("0 && {call}(2 - 2)"), not_positive),
+            (format!("0 && {call}(0)"), not_positive),
+        ]);
+    }
+    cases.push(("0 && guarded_in_body(2 - 2)".to_owned(), None));
+    for (initializer, diagnostic) in cases {
+        sources.write(
+            "top.sv",
+            &format!(
+                "module top; localparam int a = 1; int q[3][4];
+                 function automatic int f(input int a, input int b = $size(q, a));
+                   return b;
+                 endfunction
+                 function automatic int forward(input int x); return f(x); endfunction
+                 function automatic int twice(input int x); return forward(x); endfunction
+                 function automatic int assigned(input int x);
+                   int y; y = f(x); return y;
+                 endfunction
+                 function automatic int nested(input int x, input int y = f(x));
+                   return y;
+                 endfunction
+                 function automatic int guarded(input int a, input int b = a ? $size(q, a) : 1);
+                   return b;
+                 endfunction
+                 function automatic int forward_guarded(input int x);
+                   return guarded(x);
+                 endfunction
+                 function automatic int in_body(input int x); return $size(q, x); endfunction
+                 function automatic int forward_in_body(input int x); return in_body(x); endfunction
+                 function automatic int guarded_in_body(input int x);
+                   return x ? $size(q, x) : 1;
+                 endfunction
+                 localparam int Q = {initializer};
+                 endmodule"
+            ),
+        );
+        let run = sources.iapyx(&["--top", "top", "top.sv"]);
+        if let Some(message) = diagnostic {
+            assert_eq!(run.status, REJECTED, "{initializer}: {}", run.stderr);
+            assert!(
+                run.stderr.contains(message),
+                "{initializer}: {}",
+                run.stderr
+            );
+        } else {
+            assert_eq!(
+                (run.status, run.stderr.as_str()),
+                (ACCEPTED, ""),
+                "{initializer}"
+            );
+        }
+    }
+}
+
 #[test]
 fn an_error_in_the_source_is_rejected_at_its_file_line_and_column() {
     let sources = Sources::new("rejected");
@@ -106,24 +201,78 @@ fn a_construct_that_is_not_read_yet_is_unsupported_under_its_section() {
 }
 
 /// The rule of the unsupported status: one unread construct is enough,
-/// whatever other errors come with it. The name of a clocking block is its
-/// clocking event (IEEE 1800 §14.10), so the design is legal, and the
-/// second error follows from the first: elaboration does not read the
-/// clocking block that declares `cb`.
+/// whatever other errors come with it. A clocking block statement (IEEE
+/// 1800 clause 14) names a block the design holds, so the design is legal,
+/// and elaboration reads the block but not the statement.
 #[test]
 fn an_unread_construct_is_unsupported_whatever_error_follows_from_it() {
     let sources = Sources::new("unsupported-then-error");
     sources.write(
         "top.sv",
-        "module top;\n  bit clk;\n  bit d;\n  clocking cb @(posedge clk);\n    input d;\n  endclocking\n  initial @(cb) $display(\"tick\");\nendmodule\n",
+        "module top;\n  bit clk;\n  bit d;\n  clocking cb @(posedge clk);\n    input d;\n  endclocking\n  initial begin\n    clocking cb; $display(\"tick\"); endclocking\n    $display(x);\n  end\nendmodule\n",
     );
     let run = sources.iapyx(&["top.sv"]);
     assert_eq!(run.status, UNSUPPORTED, "{}", run.stderr);
     let lines = run.lines();
     assert_eq!(lines.len(), 2, "{}", run.stderr);
-    assert!(lines[0].starts_with("top.sv:4:3: error: "), "{}", lines[0]);
-    assert!(lines[0].ends_with(" [clocking]"), "{}", lines[0]);
-    assert_eq!(lines[1], "top.sv:7:13: error: nothing declares `cb`");
+    assert!(lines[0].starts_with("top.sv:8:5: error: "), "{}", lines[0]);
+    assert!(lines[0].ends_with(" [sv_statements]"), "{}", lines[0]);
+    assert_eq!(lines[1], "top.sv:9:14: error: nothing declares `x`");
+}
+
+/// A `case` generate construct whose selector or one of its items no
+/// comparison reads breaks a rule of the language (IEEE 1800-2017 §12.5): it
+/// is a rejected design, not a construct iapyx does not read yet, and the
+/// report names the rule in the words the same `case` of a constant function
+/// is reported in.
+#[test]
+fn a_generate_case_no_comparison_reads_is_rejected_and_not_unsupported() {
+    let sources = Sources::new("generate-case");
+    for (name, declarations, selector, items, reported) in [
+        (
+            "string_real.sv",
+            "localparam string S = \"AB\";",
+            "S",
+            ["\"AB\"", "1.5"],
+            "string_real.sv:5:5: error: an arm of a `case` beside a string shall be a string or an integral value, and this is a real\n",
+        ),
+        (
+            "array.sv",
+            "localparam int L[2] = '{1, 2};",
+            "L",
+            ["1", "2"],
+            "array.sv:3:9: error: the selector of a `case` shall be integral, a real or a string, and this is a int $ [0:1]\n",
+        ),
+        (
+            "void.sv",
+            "function automatic void v(); endfunction",
+            "v()",
+            ["1", "2"],
+            "void.sv:3:9: error: the selector of a `case` shall be integral, a real or a string, and this is a void\n",
+        ),
+        (
+            "type.sv",
+            "parameter type T = int;",
+            "T",
+            ["1", "2"],
+            "type.sv:3:9: error: `int` is a type, not a value\n",
+        ),
+    ] {
+        sources.write(
+            name,
+            &format!(
+                "module top;\n  {declarations}\n  case ({selector})\n    {}: begin : hit initial $display(\"hit\"); end\n    {}: begin : miss initial $display(\"miss\"); end\n  endcase\nendmodule\n",
+                items[0], items[1]
+            ),
+        );
+        let run = sources.iapyx(&[name]);
+        assert_eq!(
+            (run.status, run.stderr.as_str()),
+            (REJECTED, reported),
+            "{name}"
+        );
+        assert_eq!(run.stdout, "", "{name}");
+    }
 }
 
 #[test]

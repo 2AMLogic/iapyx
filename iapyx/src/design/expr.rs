@@ -196,8 +196,24 @@ pub enum Callee {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
     Const(Const),
-    /// A name that resolves to an object of the design.
+    /// A name that resolves to an object of the design. A hierarchical name
+    /// can resolve to an object of another instance.
     Ref(ObjectId),
+    /// A name of a scope of the design, as a whole argument of a system task
+    /// takes one, `$dumpvars(0, top.u)`: an instance, or the scope of a
+    /// block, a generate block, a task or a function (IEEE 1364-2005
+    /// §17.1.1.2, §12.5; IEEE 1800 §21.7.1.2, §23.6). A scope is no value.
+    Scope(super::Found),
+    /// A clockvar named through its block, `cb.q` (IEEE 1800 §14.2.2,
+    /// §14.16): the value the block samples, in an expression, or the
+    /// signal the block drives, on the left of a nonblocking assignment,
+    /// `cb.q <= 3;`. The signal is the one the block declares, sampled or
+    /// driven with the skews it takes there.
+    Clockvar(super::ClockingVar),
+    /// A clocking block named as an item of an event control, `@(cb)` and
+    /// `@(u.cb)`: the control waits for the clocking event of the block
+    /// (IEEE 1800 clause 14). A clocking block is no value.
+    ClockingEvent(super::ClockingId),
     Unary {
         op: UnaryOp,
         operand: ExprId,
@@ -251,7 +267,12 @@ impl Expr {
     /// Every expression this one takes as an operand, in order.
     pub fn operands(&self) -> Vec<ExprId> {
         match &self.kind {
-            ExprKind::Const(_) | ExprKind::Ref(_) | ExprKind::Unsupported => Vec::new(),
+            ExprKind::Const(_)
+            | ExprKind::Ref(_)
+            | ExprKind::Scope(_)
+            | ExprKind::Clockvar(_)
+            | ExprKind::ClockingEvent(_)
+            | ExprKind::Unsupported => Vec::new(),
             ExprKind::Unary { operand, .. } => vec![*operand],
             ExprKind::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
             ExprKind::Conditional {

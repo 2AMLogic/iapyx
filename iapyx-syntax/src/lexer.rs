@@ -465,6 +465,7 @@ impl<'a> Lexer<'a> {
             }
             _ => false,
         };
+        let mut exponent = false;
         if real {
             if self.bytes.get(self.pos) == Some(&b'.') {
                 self.pos += 1;
@@ -474,6 +475,7 @@ impl<'a> Lexer<'a> {
                 }
             }
             if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+                exponent = true;
                 self.pos += 1;
                 if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
                     self.pos += 1;
@@ -488,8 +490,11 @@ impl<'a> Lexer<'a> {
             self.push(INT_NUMBER, start);
         }
         // A time literal (IEEE 1800 §5.8) is a number and its unit, which
-        // stands directly after it: `1ns`, `2.1ms`.
-        if self.language.is_systemverilog() {
+        // stands directly after it: `1ns`, `2.1ms`. The number is an integer
+        // or a fixed-point number (IEEE 1800-2017 A.8.4), so after an
+        // exponent the letters are a name: `#1e3ns = 1;` waits `1e3` and
+        // assigns to `ns`.
+        if self.language.is_systemverilog() && !exponent {
             if let Some(len) = self.time_unit() {
                 let unit = self.pos;
                 self.pos += len;
