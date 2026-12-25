@@ -12,6 +12,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-24
 
+- **PR #1099**: feat(elab): hold a user-defined primitive in the design
+- **PR #1098**: feat(elab): read a foreach over an array through a hierarchy and over the characters of a string
+- **PR #1097**: feat(elab): read a drive, a read and an event through a clocking block
 - **PR #1095**: refactor(iapyx-wasm): drop the response fields the workbench never reads
 - **PR #1092**: feat(elab): hold a clocking block in the design
 - **Issue #1093** (closed): Remove the iapyx-wasm response fields that the workbench page never reads, and the code that computes them
