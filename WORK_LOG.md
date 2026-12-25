@@ -10,6 +10,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-25
+
+- **PR #1108**: Read a parameter's declared type through the typing layer (#805)
+- **Issue #805** (closed): Read a parameter's declared type through the typing layer's type reader and retire the elaborator's own in elab/plan/param.rs
+
 ### 2026-12-24
 
 - **PR #1099**: feat(elab): hold a user-defined primitive in the design
