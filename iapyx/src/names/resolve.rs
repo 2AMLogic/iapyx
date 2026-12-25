@@ -1318,6 +1318,22 @@ enum Base {
     Typedef(SymbolId, ElementId, ClassBindings),
 }
 
+/// What a class that implements an interface class lacks for one of its
+/// pure virtual methods (IEEE 1800 §8.26, §8.26.7).
+#[derive(Clone, Copy)]
+enum Lack {
+    /// No method of the name in the class or in a base class.
+    Missing,
+    /// A method of the name that is not virtual: an inherited one provides
+    /// no implementation (§8.26.2), and the keyword `virtual` shall be used
+    /// unless the virtual method is inherited.
+    NotVirtual,
+    /// The method is a `pure` prototype, in a class that is not virtual.
+    Pure,
+    /// A virtual class has neither a prototype nor an implementation.
+    Neither,
+}
+
 struct Tables<'a> {
     scopes: &'a [Scope],
     elements: &'a [DesignElement],
@@ -2332,6 +2348,7 @@ impl Builder {
         self.resolve_bases_and_wildcards(&mut other, Vec::new(), &mut bases);
         self.check_extern_prototypes();
         self.check_base_cycles(&bases);
+        self.check_implementations();
         for &scope in &other {
             self.resolve_types(scope);
             if let Some(element) = self.scopes[scope].element {
@@ -7076,6 +7093,234 @@ impl Builder {
         self.error(first.file, site, message);
     }
 
+    /// The class and each class its `extends` clause names as its base, the
+    /// class first. A class reached again around a cycle, and an interface
+    /// class, which a class may not extend (§8.26.2), end the chain.
+    fn class_chain(&self, element: ElementId) -> Vec<ElementId> {
+        let mut chain = vec![element];
+        let mut seen = BTreeSet::from([element]);
+        let mut class = element;
+        while let Some(base) = self.elements[class].base {
+            if self.elements[base].interface_class || !seen.insert(base) {
+                break;
+            }
+            chain.push(base);
+            class = base;
+        }
+        chain
+    }
+
+    /// Whether the class is declared `virtual`, an abstract class (§8.21).
+    fn is_virtual_class(&self, class: ElementId) -> bool {
+        ClassDecl::cast(self.elements[class].node.clone()).is_some_and(|class| class.is_virtual())
+    }
+
+    /// Whether the method `symbol` is declared `virtual`, and whether it is
+    /// declared `pure`, a prototype without an implementation (§8.21).
+    fn method_qualifiers(&self, symbol: SymbolId) -> Option<(bool, bool)> {
+        self.member_qualifiers
+            .get(&symbol)
+            .map(|qualifiers| (qualifiers.is_virtual, qualifiers.is_pure))
+    }
+
+    /// The names of the pure virtual methods the interface class declares
+    /// and inherits from the interface classes it extends (§8.26, §8.26.3).
+    fn interface_prototypes(&self, interface: ElementId) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![interface];
+        while let Some(class) = pending.pop() {
+            if !seen.insert(class) {
+                continue;
+            }
+            for &symbol in self.scopes[self.elements[class].scope].symbols.values() {
+                if matches!(
+                    self.symbols[symbol].kind,
+                    SymbolKind::Function | SymbolKind::Task
+                ) && self.method_qualifiers(symbol) == Some((true, true))
+                {
+                    names.insert(self.symbols[symbol].name.clone());
+                }
+            }
+            pending.extend(self.elements[class].bases());
+        }
+        names
+    }
+
+    /// The methods named `name` that the class `chain` names first and its
+    /// base classes declare, the class's own first, each with whether it is
+    /// declared `virtual` and whether it is `pure`.
+    fn methods_named(&self, chain: &[ElementId], name: &str) -> Vec<(bool, bool)> {
+        chain
+            .iter()
+            .filter_map(|&class| {
+                let symbol = self.scopes[self.elements[class].scope]
+                    .symbols
+                    .get(name)
+                    .copied()?;
+                matches!(
+                    self.symbols[symbol].kind,
+                    SymbolKind::Function | SymbolKind::Task
+                )
+                .then(|| self.method_qualifiers(symbol))
+                .flatten()
+            })
+            .collect()
+    }
+
+    /// Where the name of the class is written in its declaration.
+    fn class_name_site(&self, class: ElementId) -> TextRange {
+        ClassDecl::cast(self.elements[class].node.clone())
+            .and_then(|class| class.child(NAME))
+            .map_or_else(
+                || self.elements[class].node.text_range(),
+                |name| name.text_range(),
+            )
+    }
+
+    /// What the class `chain` names first lacks for the method `name` of an
+    /// interface class it implements (§8.26, §8.26.7): nothing when a class
+    /// that is not virtual has a virtual method implementation of it, or a
+    /// virtual class a pure virtual method prototype or a virtual method
+    /// implementation of it.
+    fn lacks_method(&self, chain: &[ElementId], name: &str, virtual_class: bool) -> Option<Lack> {
+        let methods = self.methods_named(chain, name);
+        let virtual_method = methods.iter().any(|&(is_virtual, _)| is_virtual);
+        if virtual_class {
+            return (!virtual_method && !methods.first().is_some_and(|&(_, pure)| pure))
+                .then_some(Lack::Neither);
+        }
+        match methods.first() {
+            None => Some(Lack::Missing),
+            Some(&(_, true)) => Some(Lack::Pure),
+            Some(_) => (!virtual_method).then_some(Lack::NotVirtual),
+        }
+    }
+
+    /// The diagnostic of the class `class` that lacks `lack` for the method
+    /// `name` of the interface class `interface` it implements (§8.26,
+    /// §8.26.7). The class implements the interface class through the base
+    /// class `through` when its own clause does not name the interface
+    /// class.
+    fn lack_message(
+        &self,
+        class: ElementId,
+        name: &str,
+        through: Option<ElementId>,
+        interface: ElementId,
+        lack: Lack,
+    ) -> String {
+        let class = &self.elements[class].name;
+        let interface = &self.elements[interface].name;
+        let implements = match through {
+            Some(through) => format!(
+                "`{class}` implements `{interface}` through the base class `{}`",
+                self.elements[through].name
+            ),
+            None => format!("`{class}` implements `{interface}`"),
+        };
+        let (what, rule, clauses) = match lack {
+            Lack::Missing => (
+                format!("and has no method `{name}`"),
+                "each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it",
+                "§8.26",
+            ),
+            Lack::NotVirtual => (
+                format!("and `{name}` is not a virtual method in it"),
+                "each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it, and the keyword `virtual` shall be used unless the virtual method is inherited",
+                "§8.26",
+            ),
+            Lack::Pure => (
+                format!(
+                    "and is not virtual, and `{name}` is a pure virtual method prototype in it"
+                ),
+                "each pure virtual method of an interface class shall have a virtual method implementation in order to be implemented by a non-abstract class",
+                "§8.26",
+            ),
+            Lack::Neither => (
+                format!(
+                    "and has neither a virtual method implementation of `{name}` nor a pure virtual method prototype of it"
+                ),
+                "a virtual class shall define or inherit a pure virtual method prototype or a virtual method implementation for each pure virtual method of each interface class it implements",
+                "§8.26, §8.26.7",
+            ),
+        };
+        format!("{implements} {what}; {rule} ({clauses})")
+    }
+
+    /// Report each class that implements an interface class without what
+    /// each pure virtual method of the interface class requires of it
+    /// (IEEE 1800 §8.26, §8.26.2, §8.26.7). Each pure virtual method shall
+    /// have a virtual method implementation in a class that is not virtual:
+    /// one the class declares, or one it inherits from a base class. An
+    /// inherited method that is not virtual provides none, and a method
+    /// stays virtual in the classes that override it (§8.20). A virtual
+    /// class shall define or inherit a pure virtual method prototype or a
+    /// virtual method implementation of each. A subclass implicitly
+    /// implements the interface classes its base classes implement. The
+    /// report is at the name in the `implements` clause of the class; a
+    /// class that implements the interface class through a base class is
+    /// reported at its own name, unless a base class is reported for the
+    /// same method. Whether an implementation has the prototype's
+    /// arguments and return value (§8.20) is the typing's.
+    fn check_implementations(&mut self) {
+        for element in 0..self.elements.len() {
+            if self.elements[element].kind != ElementKind::Class
+                || self.elements[element].interface_class
+            {
+                continue;
+            }
+            let chain = self.class_chain(element);
+            // Each interface class the chain implements, with the index of
+            // the base class whose clause names it (§8.26).
+            let mut implemented: Vec<(ElementId, usize)> = Vec::new();
+            for (index, &class) in chain.iter().enumerate().rev() {
+                for &(interface, _) in &self.elements[class].implemented {
+                    if !implemented.iter().any(|&(other, _)| other == interface) {
+                        implemented.push((interface, index));
+                    }
+                }
+            }
+            let file = self.elements[element].file;
+            let virtual_class = self.is_virtual_class(element);
+            for (interface, owner) in implemented {
+                let own = self.elements[element]
+                    .implemented
+                    .iter()
+                    .find(|&&(other, _)| other == interface)
+                    .map(|&(_, site)| site);
+                for name in self.interface_prototypes(interface) {
+                    let Some(lack) = self.lacks_method(&chain, &name, virtual_class) else {
+                        continue;
+                    };
+                    // A base class that implements the interface class and
+                    // lacks the method is reported for it; the class is
+                    // reported too when its own clause names the interface.
+                    let cascaded = (1..=owner).rev().any(|index| {
+                        self.lacks_method(
+                            &chain[index..],
+                            &name,
+                            self.is_virtual_class(chain[index]),
+                        )
+                        .is_some()
+                    });
+                    if cascaded && own.is_none() {
+                        continue;
+                    }
+                    let (site, through) = match own {
+                        Some(site) => (site, None),
+                        None => (self.class_name_site(element), Some(chain[owner])),
+                    };
+                    self.error(
+                        file,
+                        site,
+                        self.lack_message(element, &name, through, interface, lack),
+                    );
+                }
+            }
+        }
+    }
+
     /// Reads one class type of the `extends` or the `implements` clause of
     /// `element` (IEEE 1800 §8.26.2): what `extends` names is bound as the
     /// base of the class, or as an interface class it further extends, and
@@ -7296,6 +7541,15 @@ impl Builder {
             let further = &mut self.elements[element].further_bases;
             if !further.iter().any(|&(base, _)| base == target) {
                 further.push((target, arguments));
+            }
+        }
+        // What `implements` names is kept for the check that the class has
+        // a method for each pure virtual method of the interface class
+        // (§8.26).
+        if clause == Clause::Implements && target_interface {
+            let implemented = &mut self.elements[element].implemented;
+            if !implemented.iter().any(|&(other, _)| other == target) {
+                implemented.push((target, range));
             }
         }
         // Only what `extends` names closes a cycle of base classes.

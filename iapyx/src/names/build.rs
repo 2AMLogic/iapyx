@@ -329,11 +329,15 @@ pub(super) struct BoundName {
 
 /// Class-item qualifiers belong to the property declaration or method prototype
 /// (§8.9, §8.10, §8.18), including when several names share one declaration.
+/// For a method, whether it is declared `virtual`, and whether it is declared
+/// `pure`, a prototype without an implementation (§8.21).
 #[derive(Clone, Copy)]
 pub(super) struct MemberQualifiers {
     pub is_static: bool,
     pub is_rand: bool,
     pub visibility: Option<&'static str>,
+    pub is_virtual: bool,
+    pub is_pure: bool,
 }
 
 impl MemberQualifiers {
@@ -345,10 +349,13 @@ impl MemberQualifiers {
                 KW_protected => Some("protected"),
                 _ => None,
             });
+        let method = ast::ClassMethod::from_syntax(declaration.clone());
         Self {
             visibility,
             is_static: has_static_qualifier(declaration),
             is_rand: VarDecl::cast(declaration.clone()).is_some_and(|var| var.is_rand()),
+            is_virtual: method.is_virtual(),
+            is_pure: method.is_pure(),
         }
     }
 }
@@ -1034,6 +1041,7 @@ impl Builder {
             base: None,
             base_arguments: Vec::new(),
             further_bases: Vec::new(),
+            implemented: Vec::new(),
             interface_class: kind == ElementKind::Class
                 && ClassDecl::from_syntax(node.clone()).is_interface(),
         });

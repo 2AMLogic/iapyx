@@ -1379,6 +1379,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - a class or a virtual class extends at most one other class, never an interface class, and implements interface classes only;
 - a type parameter is neither extended by an interface class nor implemented (§8.26.2, §8.26.4).
 - An interface class inherits the member types, pure virtual methods and parameters of every interface class it extends: through later bases at any level and unqualified in its body (§8.26, §8.26.3).
+- Each pure virtual method of an interface class has a virtual method implementation in a class that is not virtual and implements it, one declared in the class or inherited from a base class: an inherited method that is not virtual provides none, the keyword `virtual` is used unless the virtual method is inherited, and a method stays virtual in the classes that override it (§8.20, §8.26).
+- A virtual class that implements an interface class defines or inherits a pure virtual method prototype or a virtual method implementation of each of its methods, and a subclass implicitly implements the interface classes its base classes implement (§8.26, §8.26.7).
+- Each interface class a class implements requires each of its methods, the ones it inherits from the interface classes it extends included, once;
+- one method implements the method of that name of every interface class.
+- The report is at the interface class in the `implements` clause, and a class that implements one through a base class is reported at its own name unless a base class is reported for the same method.
 
 **What is not resolved**
 
@@ -1411,7 +1416,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A typedef of a type parameter (`extends B` for `typedef T B`) is still reported as no class.
 - A parameter assignment written on a typedef base, `extends B#(D)`, is not read, as one written on a typedef in a declaration is not.
 - A cycle of base classes is reached only where the base is bound: a class of the compilation unit cannot extend a class declared after it, which is reported as used before its declaration, and a forward declaration `typedef class B;` that `class B` follows is reported as a declaration made twice, so a cycle written through a forward reference is not reached as one.
-- A method or a parameter and a type inherited from two interface classes an interface class extends, or a class implements, is not compared with the others (§8.26.6), and an interface class is not reported when it is implemented or extended before it is declared (§8.26.4).
+- A method, a parameter or a type inherited from two interface classes an interface class extends, or a class implements, is not compared with the others, and a name of two that collide is not reported (§8.26.6).
+- Whether an implementation of a method of an interface class has the arguments and the return value of the prototype is not compared, which needs the type system (§8.20), and a class that is not virtual is not reported for a pure virtual method that no interface class it implements names (§8.21).
 - Verilator 5.054 reads a `new` and a typed constructor call that construct an abstract class written in the abstract class itself and in a class derived from it, which the resolver refuses;
 - see the abstract class probes below.
 - A member after a typed call through a type parameter, `T::new().x` and `Box::T::new().x`, is not read, as one after `C::new()` is not, and Verilator 5.054 refuses the form at syntax.
@@ -1510,6 +1516,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `class_member`
 - `inherited_class_member`
 - `check_type_value`
+- `check_implementations`
 - `held_assignments`
 - `assigned_parameter`
 - `is_array_typedef`
@@ -1684,6 +1691,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_value_read_through_a_type_parameter_is_not_a_type_actual`
 - `tests/name_resolution.rs::a_type_read_through_a_type_parameter_is_reported_where_no_instantiation_gives_it`
 - `tests/name_resolution.rs::an_interface_class_is_declared_before_it_is_implemented_or_extended`
+- `tests/name_resolution.rs::a_class_that_implements_an_interface_class_implements_its_pure_virtual_methods`
+- `tests/name_resolution.rs::a_virtual_class_that_implements_an_interface_class_defines_or_inherits_what_each_method_needs`
+- `tests/name_resolution.rs::a_subclass_implements_the_interface_classes_its_base_classes_implement`
+- `tests/name_resolution.rs::every_interface_class_a_class_implements_requires_each_of_its_methods_once`
 - `tests/name_resolution.rs::a_typedef_of_an_array_of_a_class_is_no_scope`
 - `tests/name_resolution.rs::a_typedef_of_an_array_is_no_scope_whatever_its_elements_and_its_qualifier`
 - `tests/name_resolution.rs::builtin_object_methods_resolve_in_a_method_of_the_class`
@@ -4137,7 +4148,7 @@ interface class nor one of a class names.
 | `constraint c { 1; }` and `covergroup cg; endgroup` in `A` | A constraint block and a covergroup are reported at the declaration. | Refuse, `Interface class cannot contain non-parameter members (IEEE 1800-2023 8.26): 'constraint'`, `: 'cg'` |
 | `class F extends A;` for an interface class `A` | A class or a virtual class may not extend an interface class, reported at the base. | Refuse, `Attempting to extend from interface class 'A'` |
 | `class G implements D;` for a class `D` | A class or a virtual class implements interface classes only, reported at the name. | Refuse, `Attempting to implement from non-interface class 'D'` |
-| `class D implements A; function int a(); return 1; endfunction endclass` for `interface class A; pure virtual function int a(); endclass`, and the type of a method written `A::t1_t` | A class implements an interface class, whose types it reaches through the class (§8.26.3). | Accept |
+| `class D implements A; virtual function int a(); return 1; endfunction endclass` for `interface class A; pure virtual function int a(); endclass`, and the type of a method written `A::t1_t` | A class implements an interface class, whose types it reaches through the class (§8.26.3); its virtual method implements the prototype (§8.26). | Accept |
 | `class Derived extends Base implements Iface;` for `class Base; typedef I Iface; endclass` and `interface class I;` | An `implements` name is read through the types the base inherits before the enclosing scopes, as the reference at the name is. | Accept |
 | The same, with `typedef Plain Iface;` in `Base` and an outer `interface class Iface;` | The inherited typedef shadows the outer interface class, so the clause names the ordinary class `Plain`, reported at the name. | Refuse, `Attempting to implement from non-interface class 'Plain'` |
 | `interface class C extends B;` for `interface class B extends A;`, `v.a()` and `v.b()` | A member is read through the base of a base. | Accept |
@@ -4166,6 +4177,58 @@ virtual constructor, a net and a process as syntax errors, where the
 resolver, whose parser reads them, reports the rule of §8.26. An export
 declaration, the qualifiers `extern` and `protected` and the order `virtual
 pure` have rule tests only.
+
+## Implemented interface method probes against the pinned simulators
+
+Each probe has the one top `top` and was run with Verilator 5.054
+(`--lint-only --timing -Wno-fatal --top-module top`), Icarus Verilog 13.0
+reading no class. "Each pure virtual method from an interface class shall
+have a virtual method implementation in order to be implemented by a
+non-abstract class", which a base class may provide; "An inherited
+non-virtual method does not provide an implementation"; "The keyword
+virtual shall be used unless the virtual method is inherited"; a virtual
+class defines or inherits a pure virtual method prototype or a virtual
+method implementation of each; and a subclass implicitly implements the
+interface classes its superclass implements (§8.26, §8.26.2, §8.26.7).
+Before, the resolver read an `implements` clause as names alone. Verilator
+reports at the class; the resolver reports at the interface class in the
+clause, or at the name of a class that implements one through a base class.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `class C implements I; endclass` for `interface class I; pure virtual function bit f(); endclass`, and with `pure virtual task t(int a);` too | A class that is not virtual has no method `f`, or `t`: reported at `I`, once per method. | Refuse, `Class 'C' implements 'I' but is missing implementation for 'f' (IEEE 1800-2023 8.26)`, then `'t'` |
+| `class C implements I; int f; endclass` | A property of the name is no method implementation: reported at `I`. | Accept |
+| `class C implements I; function bit f(); return 1; endfunction endclass` | The keyword `virtual` is used unless the virtual method is inherited: reported at `I`. | Accept |
+| `class C implements I; pure virtual function bit f(); endclass` | A class that is not virtual holds a pure prototype, which is no implementation: reported at `I`. | Refuse, `Illegal to have 'pure virtual' in non-virtual class (IEEE 1800-2023 8.21)` |
+| `class ExtClass extends BaseClass implements IntfClass; endclass` for `function void f();` in `BaseClass` and `pure virtual function void f();` in `IntfClass` | An inherited method that is not virtual provides no implementation: reported at `IntfClass`. | Refuse, `Class 'ExtClass' implements 'IntfClass' but is missing implementation for 'f' (IEEE 1800-2023 8.26)` |
+| The clause's example, `class ExtClass extends BaseClass implements IntfClass;` with `virtual function bit funcBase();` in `BaseClass` and `virtual function bit funcExt();` in `ExtClass` | An inherited virtual method implements the prototype. | Accept |
+| `class C extends B implements I; function bit f(); return 0; endfunction endclass` for `virtual function bit f();` in `B` | A method stays virtual in the classes that override it (§8.20): the method written without the keyword implements the prototype. | Accept |
+| `class C implements I; extern virtual function bit f(); endclass` and `function bit C::f();` outside | An `extern` prototype declares the implementation (§8.24). | Accept |
+| `class C implements Alias; endclass` for `typedef I Alias;` | The interface class is the one the typedef names (§6.18): reported at `Alias`, naming `I`. | Refuse, `Class 'C' implements 'I' but is missing implementation for 'f'` |
+| `class C implements I2; virtual function bit f(); return 1; endfunction endclass` for `interface class I2 extends I1;` declaring `g`, `I1` declaring `f` | A method an interface class inherits from one it extends is required too (§8.26.3): `g` is reported at `I2`. | Refuse, `Class 'C' implements 'I2' but is missing implementation for 'g' (IEEE 1800-2023 8.26)` |
+| `class C implements I1, I2;` implementing `f` of `I1` only, `I2` declaring `g` | Each interface class of the clause requires its own methods: `g` is reported at `I2`. | Refuse, `Class 'C' implements 'I2' but is missing implementation for 'g' (IEEE 1800-2023 8.26)` |
+| `class Fifo #(type T = logic) implements PutImp #(T); endclass` for `pure virtual function void put(PUT_T a);` | A parameterized interface class requires its methods in any specialization (§8.25): `put` is reported at `PutImp`. | Accept |
+| `class ClassExt extends ClassBase implements IntfBase1, IntfBase2;` with one `virtual function bit funcBase();`, both interface classes and the base declaring `funcBase` | One method implements the method of that name of every interface class the class implements, and overrides the prototype of the base (§8.26.6.1). | Accept |
+| `virtual class ClassA implements IntfClass;` implementing `funcA` and re-declaring `pure virtual function bit funcB();`, and `class ClassB extends ClassA;` implementing `funcB` | The example of §8.26.7: a virtual class may implement an interface class in part. | Accept |
+| `virtual class V implements I; endclass`, with `int f;`, and with `function bit f(); return 1; endfunction endclass` | A virtual class neither implements `f` nor re-declares its prototype with the pure qualifier: reported at `I` (§8.26.7). | Accept |
+| `virtual class V implements I; endclass` and `class C extends V; virtual function bit f(); return 1; endfunction endclass` | The virtual class is reported; the class derived from it implements the method and is not. | Accept |
+| `virtual class B implements I; pure virtual function bit f(); endclass` and `class C extends B; endclass` | A subclass implicitly implements what its base implements: `C` is not virtual and holds the prototype, reported at the name `C`, naming `B`. | Refuse, `Class 'C' extends 'B' but is missing implementation for 'f' (IEEE 1800-2023 8.26)` |
+| `class B implements I; endclass` and `class C extends B; endclass` | `B` is reported at `I`; `C` is not, a base class being reported for the method. | Refuse, `Class 'B' implements 'I' but is missing implementation for 'f' (IEEE 1800-2023 8.26)` |
+| `class B implements I; endclass` and `class C extends B implements I; endclass` | A class that names the interface class again is reported at the name in its clause, whatever its base classes. | Refuse, `B` and `C`, each `implements 'I' but is missing implementation for 'f'` |
+| `virtual class B implements I; pure virtual function bit f(); endclass` and `class C extends B implements I; endclass` | `C` names the interface class and holds the prototype: reported at `I` in its clause. | Refuse, `C` for the prototype it extends, for the clause and for the collision of the name (§8.26.6.2) |
+| `virtual class V implements I1, I2; endclass` for two interface classes declaring `f` | Each interface class requires the method: two reports (§8.26.7). | Refuse, `Class 'V' implements 'I2' but missing inheritance conflict resolution for 'f' (IEEE 1800-2023 8.26.6.2)` |
+
+`implemented_interface_methods_agree_with_verilator` holds Verilator 5.054
+and the resolver to the same verdicts on nineteen of these programs, and
+`implemented_interface_methods_follow_the_standard_where_verilator_differs`
+holds the resolver to the standard on the seven Verilator reads: an
+implementation that is not virtual, one whose return type is a type of the
+interface class, a property of the name, a parameterized interface class,
+and a virtual class that neither implements a method nor re-declares its
+prototype, alone, with a method that is not virtual and completed by the
+class derived from it. Verilator reports a `pure virtual` method of a class
+that is not virtual under §8.21, where the resolver reports the class under
+§8.26.
 
 ## Forward typedef probes against the pinned simulators
 

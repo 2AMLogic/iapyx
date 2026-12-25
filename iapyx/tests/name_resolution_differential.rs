@@ -15454,13 +15454,13 @@ fn interface_classes_agree_with_verilator() {
         ),
         (
             "a_class_implementing_an_interface_class",
-            "interface class A; pure virtual function int a(); endclass\nclass D implements A; function int a(); return 1; endfunction endclass\nmodule top; D d; int y; initial y = d.a(); endmodule\n",
+            "interface class A; pure virtual function int a(); endclass\nclass D implements A; virtual function int a(); return 1; endfunction endclass\nmodule top; D d; int y; initial y = d.a(); endmodule\n",
             &[],
             &[],
         ),
         (
             "a_type_of_an_implemented_interface_class_names_its_class",
-            "interface class A; typedef int t1_t; pure virtual function t1_t a(); endclass\nclass D implements A; function A::t1_t a(); return 1; endfunction endclass\nmodule top; D d; int y; initial y = d.a(); endmodule\n",
+            "interface class A; typedef int t1_t; pure virtual function t1_t a(); endclass\nclass D implements A; virtual function A::t1_t a(); return 1; endfunction endclass\nmodule top; D d; int y; initial y = d.a(); endmodule\n",
             &[],
             &[],
         ),
@@ -15520,6 +15520,221 @@ fn interface_classes_agree_with_verilator() {
         ),
     ];
     check_with_verilator("interface-classes", programs);
+}
+
+#[test]
+fn implemented_interface_methods_agree_with_verilator() {
+    // "Each pure virtual method from an interface class shall have a
+    // virtual method implementation in order to be implemented by a
+    // non-abstract class. When an interface class is implemented by a
+    // class, the required implementations of interface class methods may
+    // be provided by inherited virtual method implementations" (§8.26).
+    // "An inherited non-virtual method does not provide an implementation
+    // for a method of an implemented interface class" (§8.26.2), a virtual
+    // class may implement an interface class in part (§8.26.7), and "A
+    // subclass implicitly implements all of the interface classes
+    // implemented by its superclass" (§8.26). Verilator 5.054 gives the
+    // same verdicts, its report at the class where the resolver's is at
+    // the interface class in the clause. Icarus Verilog 13.0 reads no
+    // class.
+    let missing = |class: &str, interface: &str, name: &str| {
+        format!("Class '{class}' implements '{interface}' but is missing implementation for '{name}' (IEEE 1800-2023 8.26)")
+    };
+    let extended = |class: &str, base: &str, name: &str| {
+        format!("Class '{class}' extends '{base}' but is missing implementation for '{name}' (IEEE 1800-2023 8.26)")
+    };
+    let no_method = |class: &str, interface: &str, name: &str| {
+        format!("`{class}` implements `{interface}` and has no method `{name}`; each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it (§8.26)")
+    };
+    let not_virtual = |class: &str, interface: &str| {
+        format!("`{class}` implements `{interface}` and `f` is not a virtual method in it; each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it, and the keyword `virtual` shall be used unless the virtual method is inherited (§8.26)")
+    };
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_class_without_the_method",
+            "interface class I; pure virtual function bit f(); endclass\nclass C implements I; endclass\nmodule top; endmodule\n",
+            &[&missing("C", "I", "f")],
+            &[&no_method("C", "I", "f")],
+        ),
+        (
+            "a_class_without_the_task",
+            "interface class I; pure virtual task t(int a); endclass\nclass C implements I; endclass\nmodule top; endmodule\n",
+            &[&missing("C", "I", "t")],
+            &[&no_method("C", "I", "t")],
+        ),
+        (
+            "each_method_reported_once",
+            "interface class I; pure virtual function bit f(); pure virtual task t(); endclass\nclass C implements I; endclass\nmodule top; endmodule\n",
+            &[&missing("C", "I", "f"), &missing("C", "I", "t")],
+            &[&no_method("C", "I", "f"), &no_method("C", "I", "t")],
+        ),
+        (
+            "a_class_inheriting_a_method_that_is_not_virtual",
+            "interface class IntfClass; pure virtual function void f(); endclass\nclass BaseClass; function void f(); $display(\"Called BaseClass::f()\"); endfunction endclass\nclass ExtClass extends BaseClass implements IntfClass; endclass\nmodule top; ExtClass e; endmodule\n",
+            &[&missing("ExtClass", "IntfClass", "f")],
+            &[&not_virtual("ExtClass", "IntfClass")],
+        ),
+        (
+            "the_example_of_the_clause",
+            "interface class IntfClass;\n  pure virtual function bit funcA();\n  pure virtual function bit funcB();\nendclass\nvirtual class ClassA implements IntfClass;\n  virtual function bit funcA();\n    return (1);\n  endfunction\n  pure virtual function bit funcB();\nendclass\nclass ClassB extends ClassA;\n  virtual function bit funcB();\n    return (1);\n  endfunction\nendclass\nmodule top; ClassB b; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_inheriting_the_implementation",
+            "interface class IntfClass; pure virtual function bit funcBase(); pure virtual function bit funcExt(); endclass\nclass BaseClass; virtual function bit funcBase(); return (1); endfunction endclass\nclass ExtClass extends BaseClass implements IntfClass; virtual function bit funcExt(); return (0); endfunction endclass\nmodule top; ExtClass e; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_subclass_of_a_class_that_implements",
+            "interface class A; pure virtual function bit f(); endclass\nclass B implements A; virtual function bit f(); return (1); endfunction endclass\nclass C extends B; endclass\nmodule top; C c; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_implementation_through_an_extern_prototype",
+            "interface class I; pure virtual function bit f(); endclass\nclass C implements I; extern virtual function bit f(); endclass\nfunction bit C::f(); return (1); endfunction\nmodule top; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_methods_an_interface_class_inherits",
+            "interface class I1; pure virtual function bit f(); endclass\ninterface class I2 extends I1; pure virtual function bit g(); endclass\nclass C implements I2; virtual function bit f(); return (1); endfunction endclass\nmodule top; endmodule\n",
+            &[&missing("C", "I2", "g")],
+            &[&no_method("C", "I2", "g")],
+        ),
+        (
+            "each_interface_class_of_the_clause",
+            "interface class I1; pure virtual function bit f(); endclass\ninterface class I2; pure virtual function bit g(); endclass\nclass C implements I1, I2; virtual function bit f(); return (1); endfunction endclass\nmodule top; endmodule\n",
+            &[&missing("C", "I2", "g")],
+            &[&no_method("C", "I2", "g")],
+        ),
+        (
+            "an_interface_class_named_through_a_typedef",
+            "interface class I; pure virtual function bit f(); endclass\ntypedef I Alias;\nclass C implements Alias; endclass\nmodule top; endmodule\n",
+            &[&missing("C", "I", "f")],
+            &[&no_method("C", "I", "f")],
+        ),
+        (
+            "a_class_that_extends_a_virtual_class_holding_the_prototype",
+            "interface class I; pure virtual function bit f(); endclass\nvirtual class B implements I; pure virtual function bit f(); endclass\nclass C extends B; endclass\nmodule top; endmodule\n",
+            &[&extended("C", "B", "f")],
+            &["`C` implements `I` through the base class `B` and is not virtual, and `f` is a pure virtual method prototype in it; each pure virtual method of an interface class shall have a virtual method implementation in order to be implemented by a non-abstract class (§8.26)"],
+        ),
+        (
+            "a_class_whose_base_class_lacks_the_method",
+            "interface class I; pure virtual function bit f(); endclass\nclass B implements I; endclass\nclass C extends B; endclass\nmodule top; endmodule\n",
+            &[&missing("B", "I", "f")],
+            &[&no_method("B", "I", "f")],
+        ),
+        (
+            "a_class_that_names_the_interface_class_again",
+            "interface class I; pure virtual function bit f(); endclass\nclass B implements I; endclass\nclass C extends B implements I; endclass\nmodule top; endmodule\n",
+            &[&missing("B", "I", "f"), &missing("C", "I", "f")],
+            &[&no_method("B", "I", "f"), &no_method("C", "I", "f")],
+        ),
+        (
+            "a_virtual_class_then_an_explicit_clause",
+            "interface class I; pure virtual function bit f(); endclass\nvirtual class B implements I; pure virtual function bit f(); endclass\nclass C extends B implements I; endclass\nmodule top; endmodule\n",
+            &[&extended("C", "B", "f"), &missing("C", "I", "f")],
+            &["`C` implements `I` and is not virtual, and `f` is a pure virtual method prototype in it; each pure virtual method of an interface class shall have a virtual method implementation in order to be implemented by a non-abstract class (§8.26)"],
+        ),
+        (
+            "a_pure_prototype_in_a_class_that_is_not_virtual",
+            "interface class I; pure virtual function bit f(); endclass\nclass C implements I; pure virtual function bit f(); endclass\nmodule top; endmodule\n",
+            &["Illegal to have 'pure virtual' in non-virtual class (IEEE 1800-2023 8.21)"],
+            &["`C` implements `I` and is not virtual, and `f` is a pure virtual method prototype in it; each pure virtual method of an interface class shall have a virtual method implementation in order to be implemented by a non-abstract class (§8.26)"],
+        ),
+        (
+            "a_method_that_overrides_an_inherited_virtual_one_without_the_keyword",
+            "interface class I; pure virtual function bit f(); endclass\nclass B; virtual function bit f(); return (1); endfunction endclass\nclass C extends B implements I; function bit f(); return (0); endfunction endclass\nmodule top; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "one_method_of_two_interface_classes",
+            "interface class IntfBase1; pure virtual function bit funcBase(); endclass\ninterface class IntfBase2; pure virtual function bit funcBase(); endclass\nvirtual class ClassBase; pure virtual function bit funcBase(); endclass\nclass ClassExt extends ClassBase implements IntfBase1, IntfBase2;\n  virtual function bit funcBase();\n    return (0);\n  endfunction\nendclass\nmodule top; ClassExt e; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            // Verilator reports the collision of the name (§8.26.6.2) and
+            // not what the virtual class lacks (§8.26.7).
+            "a_virtual_class_of_two_interface_classes_declaring_one_method",
+            "interface class I1; pure virtual function bit f(); endclass\ninterface class I2; pure virtual function bit f(); endclass\nvirtual class V implements I1, I2; endclass\nmodule top; endmodule\n",
+            &["Class 'V' implements 'I2' but missing inheritance conflict resolution for 'f' (IEEE 1800-2023 8.26.6.2)"],
+            &[
+                "`V` implements `I1` and has neither a virtual method implementation of `f` nor a pure virtual method prototype of it; a virtual class shall define or inherit a pure virtual method prototype or a virtual method implementation for each pure virtual method of each interface class it implements (§8.26, §8.26.7)",
+                "`V` implements `I2` and has neither a virtual method implementation of `f` nor a pure virtual method prototype of it; a virtual class shall define or inherit a pure virtual method prototype or a virtual method implementation for each pure virtual method of each interface class it implements (§8.26, §8.26.7)",
+            ],
+        ),
+    ];
+    check_with_verilator("implemented-interface-methods", programs);
+}
+
+#[test]
+fn implemented_interface_methods_follow_the_standard_where_verilator_differs() {
+    // "The keyword virtual shall be used unless the virtual method is
+    // inherited" (§8.26), so an implementation written without it provides
+    // none, and a property of the name is no method. "When an interface
+    // class is implemented by a virtual class, the virtual class must do
+    // one of the following for each interface class method prototype:
+    // Provide a method implementation; Re-declare the method prototype
+    // with the pure qualifier" (§8.26.7). Verilator 5.054 reads each of
+    // these programs, and reads no parameterized interface class for its
+    // methods. Icarus Verilog 13.0 reads no class.
+    let neither = |class: &str, interface: &str| {
+        format!("`{class}` implements `{interface}` and has neither a virtual method implementation of `f` nor a pure virtual method prototype of it; a virtual class shall define or inherit a pure virtual method prototype or a virtual method implementation for each pure virtual method of each interface class it implements (§8.26, §8.26.7)")
+    };
+    let not_virtual = |class: &str, interface: &str, name: &str| {
+        format!("`{class}` implements `{interface}` and `{name}` is not a virtual method in it; each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it, and the keyword `virtual` shall be used unless the virtual method is inherited (§8.26)")
+    };
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "an_implementation_that_is_not_virtual",
+            "interface class I; pure virtual function bit f(); endclass\nclass C implements I; function bit f(); return (1); endfunction endclass\nmodule top; endmodule\n",
+            &[],
+            &[&not_virtual("C", "I", "f")],
+        ),
+        (
+            "an_implementation_whose_return_type_is_a_type_of_the_interface_class",
+            "interface class A; typedef int t1_t; pure virtual function t1_t a(); endclass\nclass D implements A; function A::t1_t a(); return 1; endfunction endclass\nmodule top; D d; int y; initial y = d.a(); endmodule\n",
+            &[],
+            &[&not_virtual("D", "A", "a")],
+        ),
+        (
+            "a_property_of_the_name",
+            "interface class I; pure virtual function bit f(); endclass\nclass C implements I; int f; endclass\nmodule top; endmodule\n",
+            &[],
+            &["`C` implements `I` and has no method `f`; each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it (§8.26)"],
+        ),
+        (
+            "a_parameterized_interface_class",
+            "interface class PutImp #(type PUT_T = logic); pure virtual function void put(PUT_T a); endclass\nclass Fifo #(type T = logic) implements PutImp #(T); endclass\nmodule top; endmodule\n",
+            &[],
+            &["`Fifo` implements `PutImp` and has no method `put`; each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it (§8.26)"],
+        ),
+        (
+            "a_virtual_class_that_neither_implements_nor_redeclares",
+            "interface class I; pure virtual function bit f(); endclass\nvirtual class V implements I; endclass\nmodule top; endmodule\n",
+            &[],
+            &[&neither("V", "I")],
+        ),
+        (
+            "a_virtual_class_with_a_method_that_is_not_virtual",
+            "interface class I; pure virtual function bit f(); endclass\nvirtual class V implements I; function bit f(); return (1); endfunction endclass\nmodule top; endmodule\n",
+            &[],
+            &[&neither("V", "I")],
+        ),
+        (
+            "a_virtual_class_completed_by_the_class_derived_from_it",
+            "interface class I; pure virtual function bit f(); endclass\nvirtual class V implements I; endclass\nclass C extends V; virtual function bit f(); return (1); endfunction endclass\nmodule top; C c; endmodule\n",
+            &[],
+            &[&neither("V", "I")],
+        ),
+    ];
+    check_with_verilator("implemented-interface-standard", programs);
 }
 
 #[test]
