@@ -34807,8 +34807,9 @@ fn an_interface_class_reached_twice_is_inherited_once() {
         "interface class E2 extends Base; endclass",
         "interface class E3 extends E1, E2; endclass",
     ]));
-    // One specialization written in different ways, or in ways that are not
-    // told apart, is one interface class.
+    // One specialization written in different ways is one interface class.
+    // `int` is `bit signed [31:0]` (§6.11.2), and `#(0)` and `#(2)` are one
+    // for a parameter of type `bit` (§6.20.2).
     for (parameter, first, second) in [
         ("int W = 8", "", "#(8)"),
         ("int W = 8", "#(8)", "#(4 + 4)"),
@@ -34874,4 +34875,320 @@ fn different_specializations_of_an_interface_class_collide() {
         ]),
         &["`E2` inherits `T`", "`E2` inherits `t`"],
     );
+}
+
+/// A diamond of `Base` through `E1` and `E2`, after `declarations`, each way
+/// writing what it gives the parameter of the base. Fails with the program
+/// unless its diagnostics are one for each fragment of `expected`, each
+/// containing its fragment.
+fn specializations_apart(
+    declarations: &str,
+    parameter: &str,
+    first: &str,
+    second: &str,
+    expected: &[&str],
+) {
+    let program = format!(
+        "{declarations}\ninterface class Base #({parameter}); typedef int t; endclass\ninterface class E1 extends Base{first}; endclass\ninterface class E2 extends Base{second}; endclass\ninterface class E3 extends E1, E2; endclass\nmodule top; endmodule\n"
+    );
+    let design = resolve(&program);
+    let rendered = rendered(&design);
+    assert!(
+        rendered.len() == expected.len()
+            && rendered
+                .iter()
+                .zip(expected)
+                .all(|(line, fragment)| line.contains(fragment)),
+        "given {first} and {second}:\n{}",
+        design.render()
+    );
+}
+
+#[test]
+fn specializations_are_told_apart_through_a_typedef_a_class_and_a_dimensioned_type() {
+    // §8.26.6.3: there is no diamond between specializations that differ in
+    // what a parameter is given, by whichever way it is written: through a
+    // typedef, which is another name of its type (§6.18), a class with what
+    // it is given (§8.25.1), or a type with dimensions.
+    let apart = [
+        (
+            "typedef int TI; typedef bit TB;",
+            "type T = int",
+            "T",
+            "#(TI)",
+            "#(TB)",
+        ),
+        ("typedef int TI;", "type T = int", "T", "#(TI)", "#(bit)"),
+        (
+            "typedef int TI; typedef TI TA; typedef bit TB;",
+            "type T = int",
+            "T",
+            "#(TA)",
+            "#(TB)",
+        ),
+        (
+            "package pk; typedef int TI; typedef bit TB; endpackage",
+            "type T = int",
+            "T",
+            "#(pk::TI)",
+            "#(pk::TB)",
+        ),
+        (
+            "class C; endclass\nclass D; endclass",
+            "type T = int",
+            "T",
+            "#(C)",
+            "#(D)",
+        ),
+        ("class C; endclass", "type T = int", "T", "#(C)", "#(int)"),
+        (
+            "class C #(type X = int); endclass",
+            "type T = int",
+            "T",
+            "#(C #(bit))",
+            "#(C #(logic))",
+        ),
+        (
+            "class C #(type X = int); endclass\ntypedef C #(bit) CB; typedef C #(logic) CL;",
+            "type T = int",
+            "T",
+            "#(CB)",
+            "#(CL)",
+        ),
+        (
+            "class C; endclass\nclass D; endclass\ntypedef C CA; typedef D CB;",
+            "type T = int",
+            "T",
+            "#(CA)",
+            "#(CB)",
+        ),
+        ("", "type T = int", "T", "#(logic [1:0])", "#(logic)"),
+        ("", "type T = int", "T", "#(logic [1:0])", "#(logic [3:0])"),
+        ("", "type T = int", "T", "#(logic [1:0])", "#(bit [1:0])"),
+        // The bounds of a range are part of the type, which `$left` and
+        // `$right` read (§7.4, §7.5).
+        ("", "type T = int", "T", "#(logic [1:0])", "#(logic [0:1])"),
+        (
+            "typedef logic [1:0] L2; typedef logic [3:0] L4;",
+            "type T = int",
+            "T",
+            "#(L2)",
+            "#(L4)",
+        ),
+        (
+            "typedef int IA2 [2]; typedef int IA3 [3];",
+            "type T = int",
+            "T",
+            "#(IA2)",
+            "#(IA3)",
+        ),
+        (
+            "typedef int IA [1:0]; typedef int IB [0:1];",
+            "type T = int",
+            "T",
+            "#(IA)",
+            "#(IB)",
+        ),
+        (
+            "typedef int IA2 [2];",
+            "type T = int",
+            "T",
+            "#(IA2)",
+            "#(int)",
+        ),
+        (
+            "typedef struct {int a;} s1; typedef struct {int a;} s2;",
+            "type T = int",
+            "T",
+            "#(s1)",
+            "#(s2)",
+        ),
+        (
+            "typedef enum {A1, A2} e1; typedef enum {B1, B2} e2;",
+            "type T = int",
+            "T",
+            "#(e1)",
+            "#(e2)",
+        ),
+        // `int` is two-state and `integer` four-state (§6.11.2).
+        ("", "type T = int", "T", "#(int)", "#(integer)"),
+        ("", "real R = 1.0", "R", "#(1.5)", "#(2.5)"),
+        ("", "string S = \"a\"", "S", "#(\"a\")", "#(\"b\")"),
+        (
+            "parameter int P = 4;\npackage pk; parameter int Q = 5; endpackage",
+            "int W = 8",
+            "W",
+            "#(P)",
+            "#(pk::Q)",
+        ),
+    ];
+    for (declarations, parameter, name, first, second) in apart {
+        specializations_apart(
+            declarations,
+            parameter,
+            first,
+            second,
+            &[
+                &format!("`E3` inherits `{name}` from two specializations of interface class `Base`, and declares no parameter or type `{name}` to override them (§8.26.6.2, §8.26.6.3)"),
+                "`E3` inherits `t` from two specializations of interface class `Base`, and declares no parameter or type `t` to override them (§8.26.6.2, §8.26.6.3)",
+            ],
+        );
+    }
+
+    // One type written in different ways is one specialization.
+    let one = [
+        ("typedef int TI;", "type T = int", "#(TI)", "#(int)"),
+        (
+            "typedef int TI; typedef TI TA;",
+            "type T = int",
+            "#(TI)",
+            "#(TA)",
+        ),
+        (
+            "package pk; class C; endclass typedef C CA; endpackage\nimport pk::C;",
+            "type T = int",
+            "#(C)",
+            "#(pk::CA)",
+        ),
+        (
+            "class C #(type X = int); endclass",
+            "type T = int",
+            "#(C)",
+            "#(C #(int))",
+        ),
+        (
+            "class C #(type X = int); endclass",
+            "type T = int",
+            "#(C #(.X(bit)))",
+            "#(C #(bit))",
+        ),
+        ("", "type T = int", "#(logic [1:0])", "#(reg [1:0])"),
+        (
+            "typedef logic [1:0] L2; typedef logic [1:0] L2b;",
+            "type T = int",
+            "#(L2)",
+            "#(L2b)",
+        ),
+        (
+            "typedef int IA2 [2]; typedef int IA2b [2];",
+            "type T = int",
+            "#(IA2)",
+            "#(IA2b)",
+        ),
+        (
+            "typedef struct {int a;} s1; typedef s1 s2;",
+            "type T = int",
+            "#(s1)",
+            "#(s2)",
+        ),
+        (
+            "typedef enum {A1, A2} e1; typedef e1 e2;",
+            "type T = int",
+            "#(e1)",
+            "#(e2)",
+        ),
+    ];
+    for (declarations, parameter, first, second) in one {
+        specializations_apart(declarations, parameter, first, second, &[]);
+    }
+}
+
+#[test]
+fn a_type_parameter_of_the_element_an_interface_class_is_declared_in_tells_nothing_apart() {
+    // Each instantiation of the element gives its type parameter a type
+    // (§6.20.3), and the collision is read before any does: a base given the
+    // parameter is not told from a base given a type, so no instantiation
+    // that makes the two one is refused.
+    let in_module = |first: &str, second: &str, given: &str| {
+        resolve(&format!(
+            "interface class Base #(type T = int); typedef int t; endclass\nmodule m #(type P = int);\n  interface class E1 extends Base{first}; endclass\n  interface class E2 extends Base{second}; endclass\n  interface class E3 extends E1, E2; endclass\nendmodule\nmodule top; m #(.P({given})) u(); endmodule\n"
+        ))
+    };
+    clean(&in_module("#(P)", "#(bit)", "bit"));
+    clean(&in_module("#(P)", "#(P)", "logic"));
+    // Two types written in the clause are told apart, whatever the
+    // instantiation gives the parameter.
+    reports(
+        &in_module("#(int)", "#(bit)", "bit"),
+        &[
+            "`E3` inherits `T` from two specializations of interface class `Base`, and declares no parameter or type `T` to override them (§8.26.6.2, §8.26.6.3)",
+            "`E3` inherits `t` from two specializations of interface class `Base`, and declares no parameter or type `t` to override them (§8.26.6.2, §8.26.6.3)",
+        ],
+    );
+}
+
+#[test]
+fn a_collision_that_arises_in_one_specialization_of_a_generic_interface_class_is_reported_at_that_class(
+) {
+    // §8.26.6.2, §8.26.6.3: `B#(logic)` extends two specializations of `Base`
+    // and inherits `T` from both, so `B` shall override `T`. `B#(bit)` extends
+    // one and inherits it once. The declaration of the generic class does not
+    // say which specializations the design uses, so the collision is read
+    // where a class extends one that has it, and reported at `B` once.
+    let bases = [
+        "interface class Base #(type T = int); typedef int t; endclass",
+        "interface class B #(type U = int) extends Base#(U), Base#(bit); endclass",
+    ];
+    let collision = [
+        "2:17: error: interface class `B` inherits `T` from two specializations of interface class `Base`, and declares no parameter or type `T` to override them (§8.26.6.2, §8.26.6.3)",
+        "2:17: error: interface class `B` inherits `t` from two specializations of interface class `Base`, and declares no parameter or type `t` to override them (§8.26.6.2, §8.26.6.3)",
+    ];
+    reports(
+        &interface_classes(&[
+            bases[0],
+            bases[1],
+            "interface class C extends B#(logic); endclass",
+        ]),
+        &collision,
+    );
+    // The specialization that extends one specialization of `Base` is legal,
+    // and so is the generic class before a class extends one that is not.
+    clean(&interface_classes(&[
+        bases[0],
+        bases[1],
+        "interface class C extends B#(bit); endclass",
+    ]));
+    clean(&interface_classes(&[bases[0], bases[1]]));
+    // A default is no specialization: `extends B` gives `U` the default.
+    reports(
+        &interface_classes(&[bases[0], bases[1], "interface class C extends B; endclass"]),
+        &[
+            "`B` inherits `T` from two specializations",
+            "`B` inherits `t` from two specializations",
+        ],
+    );
+    // Read through each generic class between.
+    reports(
+        &interface_classes(&[
+            bases[0],
+            bases[1],
+            "interface class C #(type V = int) extends B#(V); endclass",
+            "interface class D extends C#(logic); endclass",
+        ]),
+        &collision,
+    );
+    // Once, for two specializations the design uses; the class that extends
+    // both inherits the names from two specializations of each (§8.26.6.3).
+    reports(
+        &interface_classes(&[
+            bases[0],
+            bases[1],
+            "interface class C #(type V = int) extends B#(V); endclass",
+            "interface class D extends C#(logic), C#(int); endclass",
+        ]),
+        &[
+            "2:17: error: interface class `B` inherits `T` from two specializations",
+            "2:17: error: interface class `B` inherits `t` from two specializations",
+            "4:17: error: interface class `D` inherits `T` from two specializations of interface class `Base`",
+            "4:17: error: interface class `D` inherits `U` from two specializations of interface class `B`",
+            "4:17: error: interface class `D` inherits `V` from two specializations of interface class `C`",
+            "4:17: error: interface class `D` inherits `t` from two specializations of interface class `Base`",
+        ],
+    );
+    // What `B` declares of the name overrides the collision.
+    clean(&interface_classes(&[
+        bases[0],
+        "interface class B #(type U = int) extends Base#(U), Base#(bit); typedef U T; typedef int t; endclass",
+        "interface class C extends B#(logic); endclass",
+    ]));
 }

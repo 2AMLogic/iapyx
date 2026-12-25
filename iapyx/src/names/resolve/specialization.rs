@@ -2273,7 +2273,7 @@ impl Builder {
         }
     }
 
-    fn different_specializations(
+    pub(super) fn different_specializations(
         &self,
         class: ElementId,
         left: &[(SymbolId, ClassArgument)],
