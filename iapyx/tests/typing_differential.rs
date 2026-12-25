@@ -1279,7 +1279,7 @@ fn run_verilator(dir: &Scratch, name: &str, source: &str) -> String {
 /// the number of comparisons, which `counted` words, and the number of
 /// mismatches, and fails with every mismatch. `tag` names the scratch
 /// directory, which no other test shares, and with `_` for `-` the file in
-/// it. The test has found each reference with `have_reference` before.
+/// it.
 fn compare_at_runtime(
     references: &[&str],
     tag: &str,
@@ -1293,7 +1293,8 @@ fn compare_at_runtime(
 
 /// [`compare_at_runtime`] with the twin given as `runtime`, for a test that
 /// rewrote the text of [`runtime_module`]. Where there is more than one
-/// reference, the line printed for each names it.
+/// reference, the line printed for each names it. A reference that is not on
+/// `PATH` is reported and skipped, as `have_reference` does it.
 fn compare_twin(
     references: &[&str],
     tag: &str,
@@ -1305,7 +1306,11 @@ fn compare_twin(
     let source = module(fixture, cases);
     let dir = Scratch::new("iapyx-typing-differential", tag);
     let stem = tag.replace('-', "_");
+    let needs = format!("the run compares {counted} with it");
     for &name in references {
+        if !have_reference(name, &needs) {
+            continue;
+        }
         let output = match name {
             "iverilog" => run_iverilog(&dir, &stem, runtime),
             "verilator" => run_verilator(&dir, &stem, runtime),
