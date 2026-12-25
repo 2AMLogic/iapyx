@@ -18574,8 +18574,7 @@ impl Builder {
         let class_method = call && matches!(name, "strlen" | "puts");
         let recognized = match members {
             None => {
-                let bare_string_method =
-                    matches!(method, Some(method @ Method::String(_)) if !method.takes_arguments());
+                let bare_string_method = matches!(method, Some(method @ Method::String(_)) if !method.takes_arguments(&crate::typing::data_type::DataType::String));
                 builtin_call
                     || array_method
                     || bare_string_method

@@ -254,7 +254,8 @@ completed entry. Compound assignments and `++` read the element first
 through `Frame::selected_value`. `num` and `exists` give an `int`. If evaluating the key of `exists` changes the array, the
 lookup reads its current entries using the receiver selectors already
 evaluated. A constant function calls `delete` as a
-statement or as `void'( ... )`, and `Frame::delete_entries` removes the
+statement or as `void'( ... )`, with its parentheses or, for every entry,
+without them, and `Frame::delete_entries` removes the
 entry its key names or every entry and gives their bits back. An
 assignment pattern gives the array its entries: `Evaluator::assoc_pattern`
 in [`constructs.rs`](../iapyx/src/typing/constructs.rs) reads each `key:
@@ -319,6 +320,24 @@ member or an array element. Earlier indices are evaluated once. With
 `q = '{1, 3, 7}`, the slice `q[q.pop_front():$]` gives `'{7}`.
 A string-width query such as `$bits(a[1].pop_front())` reads the selected
 string and preserves the queue when `a` is a const local.
+`delete`, `pop_front` and `pop_back` take no argument they require, so each
+is also written without its parentheses (Annex A.8.2): `q.delete;`,
+`q.pop_front;` and `x = q.pop_front + 1`. The path is then the call with no
+argument. As a statement `Frame::bare_array_write` reads it, through
+`Frame::array_call`, and where a value is read `Evaluator::path` asks
+`Evaluator::bare_array_write` in
+[`methods.rs`](../iapyx/src/typing/methods.rs) before it reads the path,
+which reaches `Frame::pop_operand` as the call does. The type of what
+precedes the name tells the method from a member of a struct of the same
+name (`Frame::bare_written`), and `Frame::bare_write_target` refuses an
+array that is not the function's to write, a `const` variable or a constant
+of the scope, where the statement runs and where it does not; the operand
+of a type query is not checked. `push_back`, `push_front` and `insert`
+require arguments, and are errors at the method name without their
+parentheses (`Evaluator::no_arguments`). Icarus Verilog 13.0 and Verilator
+5.054 read the spellings without parentheses at run time, and part on which
+of two pops in one expression comes first: this crate reads the left one
+first, as Icarus Verilog does.
 A branch of a conditional that is not taken pops nothing. Under an
 ambiguous condition both arms are read, as the arms of a real or a string
 conditional are, and arms of an unpacked type give their common value when
@@ -583,9 +602,7 @@ or reversed bounds or a mismatched source length, a slice written by a
 compound assignment or increment, a select after the slice on the
 left-hand side or a slice on which a writing method is called, a
 `foreach` over a dynamic array, a queue or an associative array in a
-dimension that follows an empty loop variable, a method that writes a
-dynamic array, a queue or an associative array called without its
-parentheses, as `a.delete;`,
+dimension that follows an empty loop variable,
 a `case ... matches` statement in a constant function, a statement of a
 constant function that is a cast to `void` of anything but a call or a call
 of a system function, classes, interfaces, tagged unions, randomize, and

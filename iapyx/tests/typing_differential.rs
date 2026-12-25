@@ -34,7 +34,8 @@ use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
 use typing_common::{
     ARRAY_METHODS, ASSOCIATIVE_DEFAULTS, ASSOCIATIVE_DEFAULT_RESULTS, ASSOCIATIVE_ITERATORS,
     ASSOCIATIVE_KEYS, ASSOCIATIVE_PATTERNS, ASSOCIATIVE_SIZES, ASSOCIATIVE_SIZE_RESULTS,
-    NESTED_KEYS, NESTED_ROWS, PATTERN_ARGUMENTS, POP_OPERANDS,
+    BARE_ARRAY_WRITES, BARE_ARRAY_WRITES_BOTH, BARE_ARRAY_WRITE_BOTH_RESULTS,
+    BARE_ARRAY_WRITE_RESULTS, NESTED_KEYS, NESTED_ROWS, PATTERN_ARGUMENTS, POP_OPERANDS,
 };
 
 #[path = "../../tools/oracle/iverilog.rs"]
@@ -5669,6 +5670,103 @@ fn pops_as_operands_of_a_larger_expression_match_verilator_at_runtime() {
         &fixture,
         &cases,
     );
+}
+
+/// A method that writes an array called without its parentheses in a
+/// constant function (IEEE 1800-2017 Annex A.8.2, §7.5.3, §7.9.2, §7.10.2),
+/// the functions of [`BARE_ARRAY_WRITES`] run by Verilator at run time:
+/// `delete` of a queue, a dynamic array and an associative array as a
+/// statement, and `pop_front` and `pop_back` as a statement, under a `void'`
+/// cast and where a value is read, over a local, an argument, a member of a
+/// struct, an element of an array and an entry of an associative array.
+/// Verilator 5.054 reads each as it reads the call with its parentheses.
+/// No expression of the fixture pops twice: of `q.pop_front + 10 *
+/// q.pop_front` on `'{4, 5, 6}` Icarus Verilog 13.0 gives 54, the left
+/// operand popped first, and Verilator 5.054 gives 45, the right one first.
+/// This crate reads the left one first, as it does with the parentheses.
+/// Icarus Verilog 13.0 runs none of these automatic functions;
+/// `methods_without_parentheses_match_both_references_at_runtime` holds
+/// what it runs. All results have the return type `int`.
+#[test]
+fn methods_that_write_an_array_without_parentheses_match_verilator_at_runtime() {
+    if !have_reference(
+        "verilator",
+        "compare the methods that write an array, called without parentheses",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: BARE_ARRAY_WRITES,
+    };
+    let calls: Vec<&str> = BARE_ARRAY_WRITE_RESULTS
+        .iter()
+        .map(|(call, _)| *call)
+        .collect();
+    let cases = cases_of(&calls);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "bare-array-writes");
+    let output = run_verilator(&dir, "bare_array_writes", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls of a method that writes an array without its parentheses, {} \
+         mismatches",
+        mismatches.len()
+    );
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The same methods without their parentheses over a queue and a dynamic
+/// array in a function of the static lifetime, the functions of
+/// [`BARE_ARRAY_WRITES_BOTH`], which both references run at run time.
+/// Icarus Verilog 13.0 warns that a pop written as a statement is a
+/// function called as a task, and reads it. All results have the return
+/// type `int`.
+#[test]
+fn methods_without_parentheses_match_both_references_at_runtime() {
+    let task = "compare the methods that write an array, called without parentheses";
+    if !have_reference("iverilog", task) || !have_reference("verilator", task) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: BARE_ARRAY_WRITES_BOTH,
+    };
+    let calls: Vec<&str> = BARE_ARRAY_WRITE_BOTH_RESULTS
+        .iter()
+        .map(|(call, _)| *call)
+        .collect();
+    let cases = cases_of(&calls);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "bare-array-writes-both");
+    for (name, output) in [
+        (
+            "iverilog",
+            run_iverilog(&dir, "bare_array_writes_both", &runtime),
+        ),
+        (
+            "verilator",
+            run_verilator(&dir, "bare_array_writes_both", &runtime),
+        ),
+    ] {
+        let (mismatches, comparisons) = compare(name, &fixture, &cases, &source, &output, true);
+        assert_eq!(comparisons, cases.len());
+        eprintln!(
+            "{comparisons} calls of a method that writes an array without its parentheses, {} \
+             mismatches against {name}",
+            mismatches.len()
+        );
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
 }
 
 /// The functions that give a dynamic array its elements with `new` and

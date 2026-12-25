@@ -421,9 +421,12 @@ impl Method {
         }
     }
 
-    /// Whether the method has a formal argument that may not be left out.
-    pub(crate) fn takes_arguments(self) -> bool {
-        self.formals().iter().any(|(_, optional)| !optional)
+    /// Whether the method, called on a value of type `receiver`, has a
+    /// formal argument that may not be left out.
+    pub(crate) fn takes_arguments(self, receiver: &DataType) -> bool {
+        self.formals_of(receiver)
+            .iter()
+            .any(|(_, optional)| !optional)
     }
 
     /// What the method is called on, for the diagnostics.
@@ -578,15 +581,10 @@ impl Evaluator<'_> {
         }
         // The argument list of a call is optional in the grammar (Annex
         // A.8.2): a method that needs no argument may be written without.
-        if call.is_none() && method.takes_arguments() {
-            return self.error(
-                name.text_range(),
-                format!(
-                    "`{}` is a method of {}: call it with parentheses and its required arguments",
-                    method.name(),
-                    method.receiver(&receiver.ty)
-                ),
-            );
+        if call.is_none() {
+            if let Err(reported) = self.no_arguments(method, &receiver.ty, name) {
+                return reported;
+            }
         }
         // An iterator writes its argument. Check the argument list and types
         // without reading the actual value: the frame resolves the writable
@@ -623,28 +621,14 @@ impl Evaluator<'_> {
             );
         }
         if let Some(array_method) = method.array_write() {
-            // A constant function calls a method that writes an array with
-            // its parentheses, as a statement, and reads a pop as the whole
-            // of the value an assignment, a `return` or a condition takes
+            // A constant function calls a method that writes an array as a
+            // statement, and reads a pop as the whole of the value an
+            // assignment, a `return` or a condition takes
             // (`Frame::array_call` in `const_fn.rs`), and as an operand of a
-            // larger expression while the expression is read (`pops`). What
-            // reaches here is a pop of a queue no variable of the function
-            // holds. The spelling without parentheses (IEEE 1800-2017
-            // §7.10.2) is not read yet.
-            if call.is_none() {
-                return self.unsupported(
-                    name.text_range(),
-                    format!(
-                        "the `{}` method of {} called without parentheses",
-                        method.name(),
-                        if array_method.pops() {
-                            "a queue"
-                        } else {
-                            array_receiver(&receiver.ty)
-                        }
-                    ),
-                );
-            }
+            // larger expression while the expression is read (`pops`), with
+            // its parentheses or without them (IEEE 1800-2017 Annex A.8.2).
+            // What reaches here is a pop of a queue no variable of the
+            // function holds, or a method that gives no value.
             // A pop is read nowhere else: as an operand of a larger
             // expression its write would be passed over in silence, and
             // outside a constant function no variable holds the queue.
@@ -690,6 +674,29 @@ impl Evaluator<'_> {
             Method::Array(method) => array_result(method, receiver.value.as_ref(), &values),
         };
         Evaluated::new(ty, result)
+    }
+
+    /// The arguments of `method` written without its parentheses on a value
+    /// of type `receiver`, at `name`: none, the list being optional (IEEE
+    /// 1800-2017 Annex A.8.2). `Err` is the error of a method with a formal
+    /// argument that may not be left out, as `push_back` has.
+    pub(crate) fn no_arguments(
+        &mut self,
+        method: Method,
+        receiver: &DataType,
+        name: &SyntaxNode,
+    ) -> Result<Vec<Option<Value>>, Evaluated> {
+        if method.takes_arguments(receiver) {
+            return Err(self.error(
+                name.text_range(),
+                format!(
+                    "`{}` is a method of {}: call it with parentheses and its required arguments",
+                    method.name(),
+                    method.receiver(receiver)
+                ),
+            ));
+        }
+        Ok(Vec::new())
     }
 
     /// The arguments of the call `call` of `method`, each read in the type
@@ -1333,7 +1340,7 @@ impl Evaluator<'_> {
         // receiver is resolved once, against the queue without the element
         // (IEEE 1800-2017 §7.10.2).
         if want && ArrayMethod::pops_name(text) {
-            if let Some(popped) = self.pop_from_frame(call) {
+            if let Some(popped) = self.pop_from_frame(callee, Some(call), true) {
                 return Some(popped);
             }
         }
@@ -1402,12 +1409,33 @@ impl Evaluator<'_> {
     /// element the method removes, in its type (`Frame::pop_operand` in
     /// `const_fn.rs`). `None` when the call is no such pop; a value with no
     /// diagnostic of its own after the pop reported one.
-    fn pop_from_frame(&mut self, call: &ast::Call) -> Option<Evaluated> {
+    fn pop_from_frame(
+        &mut self,
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
+        want: bool,
+    ) -> Option<Evaluated> {
         let pops = self.pops?;
-        match pops(self, call) {
+        match pops(self, callee, call, want) {
             Ok(popped) => popped,
             Err(()) => Some(Self::poison()),
         }
+    }
+
+    /// A path that ends in the name of a method that writes an array, as a
+    /// pop written without its parentheses does (IEEE 1800-2017 Annex
+    /// A.8.2, §7.10.2), asked of the frame of a function before the path is
+    /// read, as the call with parentheses is: the array is checked for one
+    /// the function writes, and a pop gives the element it removes where a
+    /// value is read. `None` when the path is no pop of a queue a variable
+    /// of the function holds.
+    pub(super) fn bare_array_write(
+        &mut self,
+        path: &ast::PathExpr,
+        want: bool,
+    ) -> Option<Evaluated> {
+        bare_write_name(path)?;
+        self.pop_from_frame(path, None, want)
     }
 
     /// A method of a value of type `ty` named where a member would be,
@@ -1646,6 +1674,22 @@ pub(crate) fn array_written(
         added -= cut.iter().map(&bits).sum::<u128>() as i128;
     }
     Ok((popped, added))
+}
+
+/// The name `pop_front` or `pop_back` a path ends in, when it ends in one:
+/// what a pop written without its parentheses is, where the path names a
+/// queue before it (IEEE 1800-2017 Annex A.8.2, §7.10.2).
+pub(super) fn bare_pop_name(path: &ast::PathExpr) -> Option<SyntaxNode> {
+    let name = dotted_method_name(path)?;
+    ArrayMethod::pops_name(identifier_key(name.first_token_text()?)).then_some(name)
+}
+
+/// The name of a method that writes an array a path ends in, when it ends
+/// in one: `delete`, `insert`, a push or a pop written without parentheses,
+/// where the path names an array before it (IEEE 1800-2017 Annex A.8.2).
+pub(super) fn bare_write_name(path: &ast::PathExpr) -> Option<SyntaxNode> {
+    let name = dotted_method_name(path)?;
+    ArrayMethod::writes_name(identifier_key(name.first_token_text()?)).then_some(name)
 }
 
 /// The final dot name of a path, if it can name a method.

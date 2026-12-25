@@ -22534,9 +22534,6 @@ fn default_values_charge_fixed_parts_of_variable_size_aggregates() {
 #[test]
 fn array_method_diagnostics_depend_on_the_receiver_and_name() {
     for (body, method, unsupported) in [
-        ("return q.pop_front;", "pop_front", true),
-        ("return s.q.pop_front;", "pop_front", true),
-        ("q.pop_front; return 1;", "pop_front", true),
         ("return q.sum();", "sum", true),
         ("return d.sum;", "sum", true),
         ("return a.sum();", "sum", true),
@@ -22786,12 +22783,10 @@ fn type_query_operand_and_unevaluable_argument_of_array_methods() {
     assert!(errors >= 1);
 }
 
-/// What is not read of a method that writes an array is reported where it
-/// is written: a pop that is an operand of a larger expression, a method
-/// that gives no value where a value is read, a wrong number of arguments
-/// and an argument of another type, a method of the other kind of array, a
-/// call without parentheses, and the methods of an associative array and
-/// the other methods of a queue, which stay unsupported.
+/// A method that writes an array does not write a `const` variable
+/// (IEEE 1800-2017 §6.20.6): the call is an error at its receiver and
+/// method, written with its parentheses or without them, where the
+/// statement runs and where it does not.
 #[test]
 fn methods_that_write_an_array_do_not_write_a_const_variable() {
     for (locals, statement, target) in [
@@ -22801,6 +22796,51 @@ fn methods_that_write_an_array_do_not_write_a_const_variable() {
         ("const int q[$] = '{1};", "q.delete();", "q.delete"),
         ("const int q[$] = '{1};", "q.delete(0);", "q.delete"),
         ("const int q[$] = '{1};", "if (0) q.delete();", "q.delete"),
+        ("const int q[$] = '{1};", "q.delete;", "q.delete"),
+        ("const int q[$] = '{1};", "if (0) q.delete;", "q.delete"),
+        ("const int q[$] = '{1};", "q.pop_front;", "q.pop_front"),
+        ("const int q[$] = '{1};", "if (0) q.pop_back;", "q.pop_back"),
+        ("const int q[$] = '{1};", "void'(q.pop_back);", "q.pop_back"),
+        (
+            "const int q[$] = '{1}; int x = q.pop_front;",
+            "",
+            "q.pop_front",
+        ),
+        (
+            "const int q[$] = '{1}; int x;",
+            "x = 1 + q.pop_back;",
+            "q.pop_back",
+        ),
+        (
+            "const int q[$] = '{0}; int a[1]; int x;",
+            "if (0) x = a[q.pop_front];",
+            "q.pop_front",
+        ),
+        (
+            "const int q[$] = '{1};",
+            "return q.pop_front;",
+            "q.pop_front",
+        ),
+        (
+            "const int q[$] = '{1};",
+            "if (q.pop_back) return 2;",
+            "q.pop_back",
+        ),
+        (
+            "const int q[$] = '{1}; int n = 0;",
+            "while (n < 1) n += q.pop_back;",
+            "q.pop_back",
+        ),
+        (
+            "const int q[$] = '{1}; int x;",
+            "x = $clog2(q.pop_front);",
+            "q.pop_front",
+        ),
+        (
+            "const string q[$] = '{\"ab\"}; string s;",
+            "s = q.pop_front;",
+            "q.pop_front",
+        ),
         (
             "const int q[$] = '{1}; int x = q.pop_front();",
             "",
@@ -22859,10 +22899,12 @@ fn methods_that_write_an_array_do_not_write_a_const_variable() {
 /// What is not read of a method that writes an array is reported where it
 /// is written: a method that gives no value where a value is read, a wrong
 /// number of arguments and an argument of another type, a method of the
-/// other kind of array, a call without parentheses, and the methods of an
-/// associative array and the other methods of a queue, which stay
-/// unsupported. A pop as an operand of a larger expression is read
-/// (`a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written`).
+/// other kind of array, a method that takes arguments called without its
+/// parentheses, and the other methods of a queue, which stay unsupported.
+/// A pop as an operand of a larger expression is read
+/// (`a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written`),
+/// and so is a method that takes no argument written without its
+/// parentheses (`methods_that_write_an_array_are_read_without_parentheses`).
 #[test]
 fn methods_that_write_an_array_report_what_is_not_read() {
     for (body, message, unsupported) in [
@@ -22926,22 +22968,33 @@ fn methods_that_write_an_array_report_what_is_not_read() {
             false,
         ),
         (
-            "q.pop_front; return 1;",
-            "the `pop_front` method of a queue called without parentheses in a constant \
-             function is not supported yet",
-            true,
+            "int x; x = q.delete;",
+            "the `delete` method of a queue gives no value: it writes the array it is called \
+             on, and is called as a statement",
+            false,
         ),
         (
-            "q.delete;",
-            "the `delete` method of a dynamic array or a queue called without parentheses \
-             in a constant function is not supported yet",
-            true,
+            "q.push_back;",
+            "`push_back` is a method of a dynamic array or a queue: call it with parentheses and \
+             its required arguments",
+            false,
         ),
         (
-            "a.delete;",
-            "the `delete` method of an associative array called without parentheses in a \
-             constant function is not supported yet",
-            true,
+            "q.push_front;",
+            "`push_front` is a method of a dynamic array or a queue: call it with parentheses and \
+             its required arguments",
+            false,
+        ),
+        (
+            "q.insert;",
+            "`insert` is a method of a dynamic array or a queue: call it with parentheses and \
+             its required arguments",
+            false,
+        ),
+        (
+            "d.pop_front;",
+            "`pop_front` is not a method of a value of type `int $ []`",
+            false,
         ),
         (
             "q.reverse();",
@@ -23018,6 +23071,362 @@ fn a_pop_outside_a_constant_function_is_reported_as_unsupported() {
                   localparam int S = Q.size(); endmodule";
     let parse = Language::SystemVerilog.parse(source);
     let (scope, diagnostics) = scope_reporting_of(&parse);
+    assert!(scope.get("R").is_none());
+    assert_eq!(
+        scope
+            .get("S")
+            .and_then(Binding::value)
+            .and_then(Value::to_i128),
+        Some(1)
+    );
+    let [unsupported] = diagnostics.unsupported_constructs() else {
+        panic!("{:?}", diagnostics.all())
+    };
+    assert_eq!(
+        unsupported.message,
+        "the `pop_front` method of a queue, which writes it, outside a constant function is \
+         not supported yet"
+    );
+    let (start, end) = unsupported.range.as_usize();
+    assert_eq!(&parse.source()[start..end], "pop_front");
+    assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+}
+
+/// A method that writes an array and takes no argument is read without its
+/// parentheses as it is with them (IEEE 1800-2017 Annex A.8.2, §7.5.3,
+/// §7.9.2, §7.10.2): `delete` of a queue, a dynamic array and an
+/// associative array as a statement, and `pop_front` and `pop_back` as a
+/// statement, under a `void'` cast and wherever a value is read, over a
+/// local, an argument, a member of a struct, an element of an array and an
+/// entry of an associative array, in an automatic function and in a static
+/// one. Verilator 5.054 reads the same bodies at run time and Icarus
+/// Verilog 13.0 those of the static functions
+/// (`tests/typing_differential.rs`). A member of a struct that has the name
+/// of such a method stays a member.
+#[test]
+fn methods_that_write_an_array_are_read_without_parentheses() {
+    let scope = scope_of_sv(&format!(
+        "{}\n{}",
+        common::BARE_ARRAY_WRITES,
+        common::BARE_ARRAY_WRITES_BOTH
+    ));
+    for (text, expected) in common::BARE_ARRAY_WRITE_RESULTS
+        .into_iter()
+        .chain(common::BARE_ARRAY_WRITE_BOTH_RESULTS)
+    {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+
+    // In a call a conditional does not take and in the initializer of a
+    // runtime variable, each spelling is checked and gives no diagnostic.
+    for (item, typed) in [
+        ("localparam int R = 1 ? 0 : f();", Some(0)),
+        ("localparam int R = f();", Some(407)),
+        ("int R = f();", None),
+    ] {
+        let source = format!(
+            "module m; typedef struct {{ int q[$]; int a[string]; }} s_t; \
+             typedef struct {{ int pop_front; int delete; }} names_t; \
+             function automatic int f(); int q[$] = '{{4, 5, 6}}; int d[] = '{{1, 2}}; \
+             int a[string]; s_t s; names_t n; int x; \
+             a[\"k\"] = 1; s.q.push_back(7); s.a[\"k\"] = 2; n.pop_front = 3; n.delete = 4; \
+             x = q.pop_front; q.pop_back; d.delete; a.delete; s.q.pop_front; s.a.delete; \
+             void'(q.pop_front); q.delete; \
+             return 100 * x + 10 * q.size() + d.size() + a.num() + s.q.size() + s.a.num() \
+             + n.pop_front + n.delete; endfunction {item} endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        assert!(diagnostics.is_empty(), "{source}: {:?}", diagnostics.all());
+        assert_eq!(
+            scope
+                .get("R")
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+}
+
+/// A method that writes an array breaks the rules without its parentheses
+/// that it breaks with them, in a call that runs, in one a conditional does
+/// not take and in the initializer of a runtime variable: a write to a
+/// `const` variable (IEEE 1800-2017 §6.20.6) and to what is not a variable
+/// of the function (§13.4.3), a method that gives no value where a value is
+/// read, a method of the other kind of array and a select that appends.
+/// What is read with the parentheses is read without them: a pop in an
+/// index, under a `void'` cast and as the operand of `$bits`, which is not
+/// evaluated. A method that takes arguments is an error at its name without
+/// them, and a pop outside a constant function stays unsupported.
+#[test]
+fn a_method_without_parentheses_is_checked_as_the_call_with_them_is() {
+    const ITEMS: [&str; 3] = [
+        "localparam int R = f();",
+        "localparam int R = 1 ? 0 : f();",
+        "int R = f();",
+    ];
+    // The value of `R` and each diagnostic: its message, whether it reports
+    // an unsupported construct, and the text it is reported at.
+    let report = |body: &str, item: &str| {
+        let source = format!(
+            "module m; localparam int Q[$] = '{{1, 2}}; int g[$]; \
+             function automatic int f(); int q[$] = '{{2, 1, 0}}; int qq[$][$]; int d[]; \
+             int a[string]; int t[3] = '{{10, 20, 30}}; const int c[$] = '{{1}}; \
+             const string cs[$] = '{{\"ab\", \"cde\"}}; const int k[string]; int x; \
+             {body} return x + q.size(); endfunction \
+             {item} endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        let unsupported = diagnostics.unsupported_constructs().len();
+        let reported: Vec<(String, String)> = diagnostics
+            .all()
+            .iter()
+            .map(|diagnostic| {
+                let (start, end) = diagnostic.range.as_usize();
+                (
+                    diagnostic.message.clone(),
+                    parse.source()[start..end].to_string(),
+                )
+            })
+            .collect();
+        let value = scope
+            .get("R")
+            .and_then(Binding::value)
+            .and_then(Value::to_i128);
+        (value, unsupported, reported)
+    };
+
+    for (bare, call, value, message, construct) in [
+        ("q.delete;", "q.delete();", Some(0), "", ""),
+        ("q.pop_front;", "q.pop_front();", Some(2), "", ""),
+        (
+            "x = 10 * q.pop_back;",
+            "x = 10 * q.pop_back();",
+            Some(2),
+            "",
+            "",
+        ),
+        (
+            "void'(q.pop_front);",
+            "void'(q.pop_front());",
+            Some(2),
+            "",
+            "",
+        ),
+        (
+            "x = t[q.pop_front];",
+            "x = t[q.pop_front()];",
+            Some(32),
+            "",
+            "",
+        ),
+        // Of two pops in one expression the left one comes first.
+        (
+            "x = q.pop_front + 10 * q.pop_front;",
+            "x = q.pop_front() + 10 * q.pop_front();",
+            Some(13),
+            "",
+            "",
+        ),
+        (
+            "x = $bits(q.pop_front);",
+            "x = $bits(q.pop_front());",
+            Some(35),
+            "",
+            "",
+        ),
+        (
+            "x = $bits(c.pop_front);",
+            "x = $bits(c.pop_front());",
+            Some(35),
+            "",
+            "",
+        ),
+        // The characters of a string are read for `$bits`, and a `const`
+        // queue keeps the element (§20.6.2).
+        (
+            "x = $bits(cs.pop_front) + 100 * cs.size();",
+            "x = $bits(cs.pop_front()) + 100 * cs.size();",
+            Some(219),
+            "",
+            "",
+        ),
+        (
+            "a[\"k\"] = 1; a.delete; x = a.num();",
+            "a[\"k\"] = 1; a.delete(); x = a.num();",
+            Some(3),
+            "",
+            "",
+        ),
+        (
+            "c.delete;",
+            "c.delete();",
+            None,
+            "cannot assign to const variable `c`",
+            "c.delete",
+        ),
+        (
+            "c.pop_front;",
+            "c.pop_front();",
+            None,
+            "cannot assign to const variable `c`",
+            "c.pop_front",
+        ),
+        (
+            "x = c.pop_back;",
+            "x = c.pop_back();",
+            None,
+            "cannot assign to const variable `c`",
+            "c.pop_back",
+        ),
+        (
+            "x = 1 + c.pop_back;",
+            "x = 1 + c.pop_back();",
+            None,
+            "cannot assign to const variable `c`",
+            "c.pop_back",
+        ),
+        (
+            "k.delete;",
+            "k.delete();",
+            None,
+            "cannot assign to const variable `k`",
+            "k.delete",
+        ),
+        (
+            "Q.delete;",
+            "Q.delete();",
+            None,
+            "a constant function shall only assign its own variables, its arguments and its \
+             name, and `Q` is none of them",
+            "Q.delete",
+        ),
+        (
+            "x = Q.pop_front;",
+            "x = Q.pop_front();",
+            None,
+            "a constant function shall only assign its own variables, its arguments and its \
+             name, and `Q` is none of them",
+            "Q.pop_front",
+        ),
+        (
+            "x = q.delete;",
+            "x = q.delete();",
+            None,
+            "the `delete` method of a queue gives no value: it writes the array it is called \
+             on, and is called as a statement",
+            "delete",
+        ),
+        (
+            "x = qq[qq.size()].pop_back + 1;",
+            "x = qq[qq.size()].pop_back() + 1;",
+            None,
+            "a method that writes an array through a select that appends an element to a \
+             queue in a constant function is not supported yet",
+            "qq[qq.size()].pop_back",
+        ),
+    ] {
+        let taken = report(bare, ITEMS[0]);
+        assert_eq!(taken.0, value, "{bare}: {taken:?}");
+        match taken.2.as_slice() {
+            [] => assert!(message.is_empty(), "{bare}: nothing is reported"),
+            [(reported, at)] => {
+                assert_eq!(reported, message, "{bare}");
+                assert_eq!(at, construct, "{bare}");
+            }
+            more => panic!("{bare}: {more:?}"),
+        }
+        // A diagnostic that quotes the call quotes it as it is written.
+        let spelled = |(value, unsupported, reported): (_, _, Vec<(String, String)>)| {
+            let reported: Vec<(String, String)> = reported
+                .into_iter()
+                .map(|(message, at)| (message.replace("()", ""), at.replace("()", "")))
+                .collect();
+            (value, unsupported, reported)
+        };
+        for item in ITEMS {
+            assert_eq!(
+                spelled(report(bare, item)),
+                spelled(report(call, item)),
+                "{bare} in `{item}`"
+            );
+        }
+    }
+
+    // A pop is no method of a dynamic array, with the parentheses or without
+    // them: an error at the name, worded by where it is found.
+    for body in ["d.pop_front;", "d.pop_front();"] {
+        for item in ITEMS {
+            let (value, unsupported, reported) = report(body, item);
+            assert_eq!(value, None, "{body} in `{item}`");
+            assert_eq!(unsupported, 0, "{body} in `{item}`: {reported:?}");
+            let [(message, at)] = reported.as_slice() else {
+                panic!("{body} in `{item}`: {reported:?}");
+            };
+            assert!(
+                message == "`pop_front` is not a method of a value of type `int $ []`"
+                    || message == "a value of type `int $ []` has no method `pop_front`",
+                "{body} in `{item}`: {message}"
+            );
+            assert_eq!(at, "pop_front", "{body} in `{item}`");
+        }
+    }
+
+    // A method that takes arguments names them, where the statement runs and
+    // where it does not.
+    for (body, method) in [
+        ("q.push_back;", "push_back"),
+        ("q.push_front;", "push_front"),
+        ("q.insert;", "insert"),
+    ] {
+        for item in ITEMS {
+            let (value, unsupported, reported) = report(body, item);
+            assert_eq!(value, None, "{body} in `{item}`");
+            assert_eq!(unsupported, 0, "{body} in `{item}`: {reported:?}");
+            let [(message, at)] = reported.as_slice() else {
+                panic!("{body} in `{item}`: {reported:?}");
+            };
+            assert_eq!(
+                message,
+                &format!(
+                    "`{method}` is a method of a dynamic array or a queue: call it with \
+                     parentheses and its required arguments"
+                ),
+                "{body} in `{item}`"
+            );
+            assert_eq!(at, method, "{body} in `{item}`");
+        }
+    }
+
+    // Outside a constant function there is no variable to write.
+    let source = "module m; localparam int Q[$] = '{1}; localparam int R = Q.pop_front; \
+                  localparam int S = Q.size; endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
     assert!(scope.get("R").is_none());
     assert_eq!(
         scope
@@ -26635,8 +27044,8 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
 /// not integral for the wildcard `*`, an index of another type, a method of
 /// another kind of array, a write to a `const` array, and `first`, `last`,
 /// `next` and `prev` and a `foreach` for the wildcard index type `*`
-/// (§7.8.1). What is not read is unsupported where it is written: a
-/// `delete` without parentheses.
+/// (§7.8.1). A `delete` written without its parentheses breaks the rules a
+/// `delete()` does.
 #[test]
 fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
     for (body, construct, message, unsupported) in [
@@ -26872,11 +27281,17 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
             false,
         ),
         (
-            "a.delete;",
+            "c.delete;",
+            "c.delete",
+            "cannot assign to const variable `c`",
+            false,
+        ),
+        (
+            "int x; x = a.delete;",
             "delete",
-            "the `delete` method of an associative array called without parentheses in a \
-             constant function is not supported yet",
-            true,
+            "the `delete` method of an associative array gives no value: it writes the array \
+             it is called on, and is called as a statement",
+            false,
         ),
         (
             "int i; return q.first(i);",

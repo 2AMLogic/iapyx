@@ -77,7 +77,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 | 1800-2017 | §6.7 | done |
 | 1800-2017 | §7.5, §7.8, §7.10 | done |
 | 1800-2017 | §7.5, §7.8, §7.10 | partial |
-| 1800-2017 | §7.8, §7.9 | partial |
+| 1800-2017 | §7.8, §7.9 | done |
 | 1800-2017 | §10.9 | partial |
 | 1800-2017 | §20.7 | done |
 | 1800-2017 | §11.5.1 | done |
@@ -1037,6 +1037,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - the methods that write one are read in a constant function, called as statements on a local, an argument, a member of a struct or an element of an array: `push_back`, `push_front` and `insert` give a queue the item in the element's type, an `insert` at the end appending and an index that is negative or past the end leaving it as it is;
 - `delete` removes every element or the one at its index, and empties a dynamic array;
 - `pop_front` and `pop_back` remove the first or the last element and give it, as a statement and as the whole of the value an assignment, an initializer or a `return` takes, by a compound assignment and as a condition, and as an operand of a larger expression, read where it is written, before the operands after it and before the element an assignment gives a value to is chosen again, the default value of the element type for a queue that holds none (§7.10.2);
+- `delete`, `pop_front` and `pop_back` written without their parentheses are the calls with none (Annex A.8.2), read and checked as those calls are, as a statement, under `void'( ... )` and wherever a value is read, where the function runs, in a call that is not taken and in a function the initializer of a runtime variable calls, and a method that takes arguments, `push_back`, `push_front` or `insert`, is an error at its name without them;
 - where a pop shortens the destination queue of an assignment, its already evaluated index is checked against the new length;
 - a bounded queue keeps its first N + 1 elements when an insertion would give it more (§7.10.3);
 - each element a method adds counts against the width limit as an element an assignment appends does;
@@ -1072,6 +1073,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `array_written`
 - `write_array`
 - `pop_operand`
+- `bare_array_write`
+- `bare_write_target`
+- `no_arguments`
 
 **Tests**
 
@@ -1087,6 +1091,10 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written`
 - `tests/typing_sv.rs::a_pop_as_an_operand_is_typed_where_no_value_is_read`
 - `tests/typing_differential.rs::pops_as_operands_of_a_larger_expression_match_verilator_at_runtime`
+- `tests/typing_sv.rs::methods_that_write_an_array_are_read_without_parentheses`
+- `tests/typing_sv.rs::a_method_without_parentheses_is_checked_as_the_call_with_them_is`
+- `tests/typing_differential.rs::methods_that_write_an_array_without_parentheses_match_verilator_at_runtime`
+- `tests/typing_differential.rs::methods_without_parentheses_match_both_references_at_runtime`
 - `tests/typing_sv.rs::new_gives_a_dynamic_array_its_elements_in_a_constant_function`
 - `tests/typing_sv.rs::the_value_in_parentheses_of_new_gives_the_elements_their_values`
 - `tests/typing_sv.rs::new_reports_what_breaks_a_rule_where_it_is_written`
@@ -1119,7 +1127,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - A whole array assigned to another, or passed as an `input` argument, is a copy that shares nothing.
 - An assignment pattern gives the array its entries (§10.9): each `key: value` entry gives its key an entry, the key a constant read as an index is and the value in the element type, in the order the entries are written, by an assignment, in the initializer of a local and in a local parameter, and the empty pattern none.
 - A `default: value` entry gives no key an entry: `num`, `exists`, the methods that find a key, `foreach` and `==` see the entries alone, `delete` leaves the value, a copy of the array and an `input` argument take it, and a pattern without one ends it.
-- `num` and `size` give the number of entries (§7.9.1), each an `int`, with or without its parentheses, in a constant function and of a local parameter, `exists` whether a key names one, and `delete`, a statement or `void'( ... )`, removes the entry its key names or every entry;
+- `num` and `size` give the number of entries (§7.9.1), each an `int`, with or without its parentheses, in a constant function and of a local parameter, `exists` whether a key names one, and `delete`, a statement or `void'( ... )`, removes the entry its key names or every entry, and every entry without its parentheses too (Annex A.8.2), a `const` array refusing either spelling;
 - the key of a method is read as an index is, and shall be integral for `*`.
 - A key that is not known names no entry: a read takes the default and a write gives none a value;
 - converted to a two-state index type it takes its `x` and `z` as 0, as any conversion to a two-state type does (§6.3.2).
@@ -1139,10 +1147,6 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - the loop over the keys of an associative array in a dimension after the first the loop variables name runs at each pass of the loop before, over the keys the element the loop variables before it select holds when that loop starts, in the order of the index type and with the loop variable of that type, whatever the dimension before it is and for as many levels as the array has.
 - An array with the wildcard index type `*` shall not be used in a `foreach` or with a method that gives an index (§7.8.1), its keys having no one type for the variable that takes one: `first`, `last`, `next` and `prev` are errors at the method name, before their arguments are read, and a `foreach` at the loop variable of the dimension, in the first dimension the loop variables name or in one nested in another, where the function runs, in a call that is not taken and in a function the initializer of a runtime variable calls, as Verilator 5.054 refuses each;
 - its elements, `num`, `size`, `exists` and `delete` are read
-
-**What is not done**
-
-- the `delete` method called as a statement without its parentheses, which Verilator 5.054 reads
 
 **Implemented by**
 
@@ -1167,6 +1171,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `loop_variable_type`
 - `wildcard_index`
 - `narrower_than_index`
+- `bare_array_write`
 
 **Tests**
 
@@ -1199,6 +1204,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::the_wildcard_index_type_takes_no_key_iterator_and_no_foreach`
 - `tests/typing_differential.rs::verilator_refuses_a_key_iterator_and_a_foreach_for_the_wildcard_index_type`
 - `tests/typing_sv.rs::a_key_iterator_gives_minus_one_for_an_argument_narrower_than_the_index_type`
+- `tests/typing_sv.rs::methods_that_write_an_array_are_read_without_parentheses`
+- `tests/typing_differential.rs::methods_that_write_an_array_without_parentheses_match_verilator_at_runtime`
 
 ### 1800-2017 §10.9
 
@@ -1777,7 +1784,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 ## Totals
 
-57 rows: 47 done, 7 partial, 3 not started.
+57 rows: 48 done, 6 partial, 3 not started.
 
 ## Reference disagreements
 
@@ -4307,7 +4314,10 @@ before. Neither reference reads a constant of either type:
 | `size` of a fixed-size array | not measured | `Unknown built-in array method 'size'` | an error at the name |
 | `q.push_back(1)`, `d.delete()`, the other methods, a pop as the whole of an assignment, an initializer, a `return` or a condition | not measured | reads them at run time, as `methods_that_write_an_array_match_verilator_at_runtime` compares, and warns where a bounded queue overflows | read in a constant function |
 | `int q[$] = '{1, 2}; q[2] = q.pop_back();`, also with a struct member, a bounded queue or `+=` | not measured | all four leave one element, `1`, in the queue (5.054) | all four leave one element, `1`, in the queue; the former append index is now past the end |
-| `q.delete;` and `x = q.pop_front;`, a method that writes a queue called without parentheses | Icarus Verilog 13.0 reads both: the pop gives the first element and the `delete` empties the queue | not measured | unsupported at the method name |
+| `q.delete;`, `d.delete;`, `q.pop_front;`, `q.pop_back;` and `x = q.pop_front;`, a method that writes an array called without parentheses: as a statement, and a pop as the value of an assignment, an initializer, a `return`, a compound assignment and a condition, and as one operand of a larger expression | reads them at run time in a function of the static lifetime, as the 10 calls of `methods_without_parentheses_match_both_references_at_runtime` compare, with the warning `method function 'pop_front' is being called as a task` for a pop that is a statement; in an automatic function it compiles them and aborts in `vthread.cc` where the function runs, as it does with the parentheses | reads them at run time, a pop under `void'( ... )` and a member, an element and an entry of an associative array as the receiver too, as the 26 calls of `methods_that_write_an_array_without_parentheses_match_verilator_at_runtime` and the same 10 compare | read in a constant function as the calls with their parentheses are, the same 36 values |
+| `x = q.pop_front + 10 * q.pop_front;` on `int q[$] = '{4, 5, 6}`, two pops in one expression | `54`: the left operand is popped first | `45`: the right operand is popped first | `54`: each pop is read where it is written, with its parentheses and without them; in `tests/typing_sv.rs` alone |
+| `x = q.pop_front;` of an `int` queue that holds no element | `x`, with the warning `pop_front() on empty queue` | `0` | `0`, the default value of the element type |
+| `q.push_back;`, a method that takes arguments called without parentheses | not measured | not measured | an error at the method name, where the function runs and where it does not |
 | `q.insert(1'bx, 9)` and `q.delete(1'bx)`, an index with an unknown bit | the queue is left as it is | not measured | the queue is left as it is |
 | `q.pop_front()` of a queue of unpacked structs as a condition | not measured | not measured | the diagnostic a condition on an unpacked struct gets |
 | `q.pop_front() + 1`, a pop as an operand of a larger expression: an operand of an arithmetic operator, a comparison and a concatenation, an argument of a call, an index, a branch of a conditional, the right operand of `&&`, `||` and `->` that the left one does not decide, and a condition, of a local, an argument, a member, an element and a queue inside a queue | not measured | reads them at run time: the 34 calls of `pops_as_operands_of_a_larger_expression_match_verilator_at_runtime` give the same values with Verilator 5.054, `q[2] += q.pop_back() + 1` of `{1, 2, 3}` giving `{1, 2, 7}`, `s.q[s.q.pop_front()]` on `{1, 3, 7}` giving 7, and `q[q.pop_front():$]` on the same elements giving `{7}`. On `pop_in_both_indices()`, 5.050 gives 132 and 5.054 gives 172 | read where they are written, the same 34 values |
@@ -4383,6 +4393,24 @@ Verilator 5.054, `verilator --binary -Wno-fatal`, the functions run from an
 [A `foreach` in a constant function](#a-foreach-in-a-constant-function)
 reads.
 
+The rows of a method called without its parentheses were measured on
+2026-12-22 with the pinned builds, `verilator --binary -Wno-fatal -Wno-lint
+-Wno-style` at 5.054 and `iverilog -g2012` at 13.0, the functions run from
+an `initial` block in a reference and evaluated as constants here. The two
+pops in one expression and the pop of a queue that holds none are
+statements of an `initial` block on a queue of the module, which both
+references run; the fixtures of the two differential tests pop once in an
+expression and pop no queue that holds none, so each call has one value in
+both. A method call takes its argument list optionally (Annex A.8.2), and
+`delete`, `pop_front` and `pop_back` take no argument they require (§7.5.3,
+§7.9.2, §7.10.2): `Evaluator::bare_array_write` in
+`iapyx/src/typing/methods.rs` reads a path that ends in one of them where a
+value is read and `Frame::bare_array_write` in `iapyx/src/typing/const_fn.rs`
+where it is a statement, each through the reading of the call with its
+parentheses, and `Frame::bare_write_target` checks the variable it writes
+where no value is read. The clauses were checked against the text of
+IEEE 1800-2017 in review; §7.9.2 gives `map.delete;` as its example.
+
 The array query rows were measured on 2026-12-19 with the pinned builds,
 the functions run from an `initial` block in Verilator 5.054 and those it
 takes called as statements in Icarus Verilog 13.0.
@@ -4405,8 +4433,8 @@ a compound assignment and `++` read the element first. `num`, `size`,
 `exists`, `delete`, `first`, `last`, `next`, `prev` and `foreach` are read
 in a constant function, and `num`, `size` and `exists` of a local parameter
 too. `size` gives what `num` gives, the number of entries (§7.9.1). `delete`
-is read with its parentheses: `a.delete;`, the statement without them, is
-reported as unsupported at the method name, what the row still lacks.
+is read with its parentheses and, for every entry, without them:
+`a.delete;` is the call `a.delete()` (Annex A.8.2).
 
 An array with the wildcard index type `*` shall not be used in a `foreach`
 or with a method that gives an index (§7.8.1): its keys are integral values
@@ -4510,7 +4538,8 @@ there and evaluated as a constant here. Icarus Verilog 13.0 reads none of
 it: `int a[*];` is a syntax error, and `int a[string];` reports `Type names
 are not valid expressions here` and `Dimensions must be constant`. The rows
 of `size`, of the wildcard index type's `first`, `last`, `next`, `prev` and
-`foreach`, and of an argument narrower than the index type were measured on
+`foreach`, of an argument narrower than the index type and of a `delete`
+without parentheses were measured on
 2026-12-22 with the pinned Verilator 5.054 and the same options. The text
 of the standard was not at hand in that session: §7.8.1, §7.9.1 and §7.9.8
 are cited as they are recalled, the example of §7.9.8 with them, and no
@@ -4528,7 +4557,7 @@ reference reads a call the last of them describes.
 | `a.num`, `a.num()`, `a.exists(k)`, `a.delete(k)` and `a.delete()` | reads them at run time | reads them in a constant function, `delete` as a statement and as `void'( ... )` |
 | `a.exists(a[0].pop_back())` on an empty `int a[int][$]` | true, as when the pop is assigned to a temporary first | true in both forms. The pop creates entry zero |
 | `a[receivers.pop_front()].exists(a[1][keys.pop_front()].pop_back())` for receiver index 1 and key 0 | false, with one entry in `a[1]` after the call | true. The lookup sees entry zero created in the selected receiver. Each index queue loses one element in both implementations |
-| `a.delete;`, a `delete` without parentheses | reads it, to an array that holds no entry | unsupported at the method name |
+| `a.delete;`, a `delete` without parentheses, of a local, a member of a struct and an element of an array | reads it, to an array that holds no entry (5.054) | reads it, to an array that holds no entry, as `methods_that_write_an_array_without_parentheses_match_verilator_at_runtime` compares |
 | `int a[int]; a['x] = 5;` and `integer a[integer]; a['x] = 5;` | the entry of key 0 in both, `num` 1 and `exists('x)` 1 | of `int`, whose conversion turns `x` into 0, the entry of key 0 (§6.3.2); of `integer` no entry: `num` 0 and `exists('x)` 0 |
 | `b = a`, a whole array assigned, and `f(a)` for an `input` argument whose element the function writes | the copy shares nothing with `a` | the copy shares nothing with `a` |
 | `a.first(s)`, `a.next(s)`, `a.last(s)` and `a.prev(s)` for `int a[int]` with the keys 1, 5 and 9; `first`, `next`, `last` and `prev` of a string, a `byte` and an enum index type, over a local, an argument and a member of a struct, into a local, an argument and a member, as a statement, as `void'( ... )` and in a condition | `1`, then `5` and `9`, then `9` and `5`: the keys in ascending order; the strings of a string index in ascending order | the same values, in a constant function, as the 9 calls of `associative_array_iterators_match_verilator_at_runtime` compare |
@@ -4568,7 +4597,7 @@ reference reads a call the last of them describes.
 | `int a[string] = '{"x": 1, 2};`, a keyed and a positional entry in one pattern | a syntax error | unsupported at the positional entry |
 | `function automatic int g(ref int a[string]);`, and `const ref`, an argument the callee writes | reads it, the caller seeing the write | an error: a constant function takes `input` ports alone |
 | `$size(a)`, `$left(a)`, `$right(a)`, `$high(a)`, `$low(a)`, `$increment(a)` and `$bits(a)` of `int a[string]` | `0` for each; `$dimensions(a)` 2 and `$unpacked_dimensions(a)` 1 | `$size` and `$bits` an error; `$left` 0, `$right` -1, `$high` -1, `$low` 0 and `$increment` 1 from the type; `$dimensions` 2 and `$unpacked_dimensions` 1 |
-| `a.size()` | the number of entries, and 0 of an array that holds none | unsupported at the method name (§7.9.1) |
+| `a.size()` | the number of entries, and 0 of an array that holds none | the same, the number of entries (§7.9.1) |
 | `localparam int A[*] = '{1, 2};` | `Missing pattern key` | an error at the pattern: each entry has its key |
 
 The five rows of a `foreach` over an associative array in a later
