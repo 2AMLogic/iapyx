@@ -555,9 +555,8 @@ fn a_comma_before_the_close_of_a_parameter_port_list_is_an_error() {
         assert_eq!(starts, closes, "{}", parsed.render("t.v"));
     }
 
-    // The empty list and a comma between two elements parse as before.
+    // A comma between two elements parses as before.
     for source in [
-        "module m #()(); endmodule",
         "module m #(parameter A = 1, B = 2)(); endmodule",
         "module m #(parameter A = 1, parameter B = 2)(); endmodule",
     ] {
@@ -566,9 +565,70 @@ fn a_comma_before_the_close_of_a_parameter_port_list_is_an_error() {
             assert!(parsed.is_ok(), "{source}\n{}", parsed.render("t.v"));
         }
     }
-    let class = "class C #(); endclass class D #(int N = 1, type T = int); endclass";
+    let class = "class D #(int N = 1, type T = int); endclass";
     let parsed = iapyx_syntax::parse_systemverilog(class);
     assert!(parsed.is_ok(), "{}", parsed.render("t.sv"));
+}
+
+#[test]
+fn an_empty_parameter_port_list_is_an_error_in_verilog_2005_alone() {
+    // IEEE 1800-2017 A.1.3 has `#( )` as an alternative of
+    // `parameter_port_list`; the `module_parameter_port_list` of
+    // IEEE 1364-2005 A.1.3 has no empty form. Icarus Verilog 13.0 rejects
+    // it in both languages and Verilator 5.054 accepts it in both.
+    let message = "an empty parameter port list `#()` is not Verilog-2005";
+    for source in [
+        "module m #()(); endmodule",
+        "module m #(); endmodule",
+        "module m #( /* none */ ) (a); input a; endmodule",
+        "macromodule m #()(); endmodule",
+        "module a #()(); endmodule\nmodule b #(); endmodule\n",
+    ] {
+        let parsed = Language::Verilog2005.parse(source);
+        assert!(!parsed.is_ok(), "{source}");
+        let found: Vec<_> = parsed
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.message.as_str(),
+                    diagnostic.range.start.as_usize(),
+                )
+            })
+            .collect();
+        // Each list is reported at the `)` that closes it.
+        let closes: Vec<_> = source
+            .match_indices('#')
+            .map(|(hash, _)| (message, hash + source[hash..].find(')').unwrap()))
+            .collect();
+        assert_eq!(found, closes, "{}", parsed.render("t.v"));
+        let root = parsed.syntax();
+        assert!(
+            root.descendant(ERROR).is_none(),
+            "{source}\n{}",
+            dump(&root)
+        );
+        // A port list after `#()` is still read.
+        assert_eq!(
+            root.descendant(PORT_LIST).is_some(),
+            source.contains(") (a)") || source.contains("#()()"),
+            "{source}\n{}",
+            dump(&root)
+        );
+        assert_eq!(root.text(), source);
+
+        let parsed = Language::SystemVerilog.parse(source);
+        assert!(parsed.is_ok(), "{source}\n{}", parsed.render("t.sv"));
+    }
+    let class = "class C #(); endclass";
+    let parsed = iapyx_syntax::parse_systemverilog(class);
+    assert!(parsed.is_ok(), "{}", parsed.render("t.sv"));
+    // An instance's empty override list is another production.
+    let instance = "module top; DFF #() u (.d(d)); endmodule";
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let parsed = language.parse(instance);
+        assert!(parsed.is_ok(), "{}", parsed.render("t.v"));
+    }
 }
 
 #[test]

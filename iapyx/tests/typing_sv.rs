@@ -18,10 +18,12 @@ use common::{
     scope_of_sv_ports, scope_reporting_of, typed_diags, typed_sv, typed_sv_diags, ARRAY_METHODS,
     ASSOCIATIVE_ITERATORS,
 };
+use iapyx::design::{Const, ObjKind, SourceUnit, TimeScale};
+use iapyx::elab::{elaborate, SourceFile};
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
-    Evaluator, MapScope, Member, Options, PackedArrayType, Range, Sign, StructType, Value,
-    VectorType,
+    Evaluator, MapScope, Member, Options, PackedArrayType, Range, Resolver, Sign, StructType,
+    Value, VectorType,
 };
 use iapyx_syntax::Language;
 use iapyx_value::Vec4;
@@ -28069,5 +28071,76 @@ fn each_call_reports_a_bad_declaration_above_a_completed_argument() {
         let mut diagnostics = Diagnostics::new();
         let _ = typed_diags(&scope, text, &mut diagnostics);
         assert_eq!(diagnostics.messages(), vec![missing; count], "{text}");
+    }
+}
+
+/// The flat scope and elaboration read the `timeunit` and `timeprecision`
+/// declarations of a module by one rule (IEEE 1800-2017 §3.14.2): each gives
+/// one scale and one value of `250ns` for the same text. Elaboration reports
+/// a declaration the rule refuses, which the flat scope passes over.
+#[test]
+fn a_flat_scope_and_elaboration_read_one_scale_of_time() {
+    for (declarations, scale, value, refused) in [
+        ("timeunit 1us; timeprecision 1ps;", "1us/1ps", 0.25, None),
+        ("timeprecision 1ps; timeunit 1us;", "1us/1ps", 0.25, None),
+        ("timeprecision 1ps;", "1ns/1ps", 249.99999999999997, None),
+        ("timeprecision 10ns;", "10ns/10ns", 25.0, None),
+        ("timeunit 1us;", "1us/1us", 0.0, None),
+        (
+            "timeunit 1.0ns; timeprecision 1ps;",
+            "1ns/1ps",
+            249.99999999999997,
+            None,
+        ),
+        ("timeunit 10.0ns / 1.0ps;", "10ns/1ps", 25.0, None),
+        (
+            "timeunit 1ns; timeprecision 10ns;",
+            "1ns/1ns",
+            250.00000000000003,
+            None,
+        ),
+        (
+            "timeunit 1ns / 10ns;",
+            "1ns/1ps",
+            249.99999999999997,
+            Some("`1ns / 10ns` gives a precision longer than its unit"),
+        ),
+        (
+            "timeunit 2ns;",
+            "1ns/1ps",
+            249.99999999999997,
+            Some("`2ns` does not read as a time unit"),
+        ),
+    ] {
+        let decls = format!("{declarations} localparam real P = 250ns;");
+        let flat = scope_of_sv(&decls);
+        assert_eq!(flat.time_scale().to_string(), scale, "{declarations}");
+        assert_eq!(eval_sv(&flat, "P"), Value::Real(value), "{declarations}");
+
+        let text = format!("module m; {decls} endmodule\n");
+        let unit = SourceUnit::file("top.sv", text.as_str().into());
+        let parse = Language::SystemVerilog.parse(&text);
+        let found = elaborate(vec![SourceFile::with_source(parse, unit)], None);
+        let errors: Vec<&str> = found
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(errors, Vec::from_iter(refused), "{declarations}");
+        let design = &found.design;
+        let instance = design.instance(design.roots()[0]);
+        // A module no declaration gives a scale holds none, and is read in
+        // the default one.
+        let elaborated = instance.time_scale.unwrap_or(TimeScale::DEFAULT);
+        assert_eq!(elaborated.to_string(), scale, "{declarations}");
+        let parameter = design
+            .objects()
+            .iter()
+            .find_map(|object| match &object.kind {
+                ObjKind::Param { value, .. } if object.name == "P" => value.clone(),
+                _ => None,
+            })
+            .expect("the parameter has a value");
+        assert_eq!(parameter, Const::Real(value), "{declarations}");
     }
 }

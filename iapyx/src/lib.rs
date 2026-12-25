@@ -22,4 +22,5 @@ pub mod design;
 pub mod elab;
 pub mod names;
 pub mod sdf;
+mod time_rules;
 pub mod typing;

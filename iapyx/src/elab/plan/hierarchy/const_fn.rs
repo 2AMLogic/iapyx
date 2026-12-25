@@ -37,7 +37,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::Sign;
 
 use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
-use crate::design::{Code, Diagnostic, Element, Loc, Section, Type};
+use crate::design::{Code, Diagnostic, Element, Loc, Section, TimeScale, Type};
 use crate::elab::interface_port;
 use crate::elab::plan::param::{recursive_reference, Declared, ResolvedType};
 use crate::elab::plan::{block_names, loc, simple_name, Parameter, Plan, Value};
@@ -45,7 +45,6 @@ use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
 };
 use crate::typing::scope::{Binding, ConstantName, DelayCorner, Resolver};
-use crate::typing::time::{Measure, TimeScale, TimeUnit};
 use crate::typing::{
     Diagnostics, EvaluationContext, Evaluator, Index, LookupSite, Value as Typed, SELF,
 };
@@ -362,16 +361,6 @@ impl Scopes<'_, '_> {
         let time_scale = self.with_scope(module, |scope| {
             definition(self.plan, scope)
                 .and_then(|definition| self.plan.definitions[definition].time_scale)
-                .map(|scale| {
-                    let measure = |scale: crate::design::Scale| Measure {
-                        magnitude: u32::from(scale.magnitude),
-                        unit: TimeUnit::from_design(scale.unit),
-                    };
-                    TimeScale {
-                        unit: measure(scale.unit),
-                        precision: measure(scale.precision),
-                    }
-                })
                 .unwrap_or(TimeScale::DEFAULT)
         });
         let declared = ScopeView {

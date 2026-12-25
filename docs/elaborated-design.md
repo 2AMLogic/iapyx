@@ -1059,8 +1059,15 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over
-  them (IEEE 1364-2005 clause 19; IEEE 1800 §3.14.2). A precision
-  coarser than the unit reads as the unit.
+  them (IEEE 1364-2005 clause 19; IEEE 1800 §3.14.2). One rule reads a
+  declaration for elaboration and for the typing layer's flat scope: each
+  keyword changes its own part, whichever order the two stand in. A module
+  with no scale takes its `timeunit` for a precision it does not declare.
+  One that declares a precision alone is in units of `1ns`, the default,
+  or of the precision where that is longer. The number is 1, 10 or 100,
+  and may carry a fraction of zeros, `1.0ns`. `timeunit 1ns / 10ns` is an
+  error. A precision left longer than the unit otherwise, by two
+  declarations or by a directive under a `timeunit`, reads as the unit.
 - **Operator assignments and increments.** An operator assignment `a op= b`
   lowers to the blocking assignment it stands for, `a = a op b`, and `++a`,
   `a++`, `--a` and `a--` as statements to `a = a + 1` and `a = a - 1` (IEEE
