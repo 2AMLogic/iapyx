@@ -71,6 +71,14 @@ pub(super) struct Scan {
     qualifiers: Vec<&'static str>,
 }
 
+impl Scan {
+    /// Whether the type is one the typing layer reads to the same type as
+    /// elaboration: not a type it names or refuses, and no qualifier.
+    pub(super) fn takes_type_from_typing(&self) -> bool {
+        !self.complex && self.type_name.is_none() && self.qualifiers.is_empty()
+    }
+}
+
 impl Elaborator<'_> {
     /// Declares what a module's header declares: its parameters and, for
     /// a header of port declarations, its ports. A port that inherits the
@@ -999,23 +1007,24 @@ impl Elaborator<'_> {
         }
     }
 
-    /// The view of a variable declaration that completes `port`, with the
-    /// packed range the port writes in place of its own, which is not read:
-    /// the two shall be the same. `None` where the port writes no range, or
-    /// where the declaration names a type that has one of its own.
-    pub(super) fn with_range_of(&mut self, port: &View, scan: &Scan) -> Option<View> {
-        let element = scan.element.unwrap_or(Element::Logic);
-        let vector = matches!(element, Element::Logic | Element::Bit);
-        if !port.ranged || scan.complex || scan.type_name.is_some() || !vector {
-            return None;
-        }
-        let packed = self.design().r#type(port.ty).packed.clone();
-        let ty = self.make_type(element, scan.signing, packed, port.loc);
-        Some(View {
-            ty,
+    /// The view of a port of a task or a function whose dimensions are
+    /// not read here, for a type the typing layer read.
+    pub(super) fn unevaluated_view(&mut self, node: &SyntaxNode, scan: &Scan) -> View {
+        let ranged = node.child_node(DIMENSION).is_some()
+            || node
+                .child_node(DATA_TYPE)
+                .is_some_and(|ty| ty.child_node(DIMENSION).is_some());
+        View {
+            net: None,
+            ty: self.builder.add_type(Type::ERROR),
+            ranged,
             signing: scan.signing,
-            ..port.clone()
-        })
+            reg: scan.reg,
+            net_named: scan.net.is_some(),
+            typed: scan.element.is_some(),
+            props: None,
+            loc: self.name_loc(node),
+        }
     }
 
     /// The type of the type parameter a declaration's data type names, when

@@ -11,6 +11,8 @@
 mod formals;
 mod validate;
 
+pub(crate) use formals::ArgumentType;
+
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -1692,8 +1694,29 @@ impl<'a> Evaluator<'a> {
         // them again when a later initializer takes the types from memory.
         let errors = self.diags.error_count();
         let earlier = self.initializer_calls.map(RefCell::take);
-        let types = formals::resolve(self, function, ports, declaring_scope, range);
+        let asker = formals::Asker::ConstantCall;
+        let (types, complete) =
+            formals::resolve(self, function, ports, declaring_scope, range, asker);
+        let types = complete.then(|| types.into_iter().map(|argument| argument.ty).collect());
         self.remember_port_types(&resolved, function, types, earlier, errors)
+    }
+
+    /// The types of the arguments of the task or function `declaration`, by
+    /// the position of its port, as elaboration declares them. The scope of
+    /// this evaluator is the one that declares it. An argument whose type was
+    /// not read has none, and the diagnostics say why.
+    pub(crate) fn argument_types(&mut self, declaration: &SyntaxNode) -> Vec<ArgumentType> {
+        // A task declares its ports and its body as a function does.
+        let function = ast::FunctionDecl::from_syntax(declaration.clone());
+        let ports: Vec<_> = function.ports().collect();
+        let asker = if declaration.kind() == SyntaxKind::TASK_DECL {
+            formals::Asker::Task
+        } else {
+            formals::Asker::Function
+        };
+        let scope = self.scope;
+        let range = declaration.text_range();
+        formals::resolve(self, &function, &ports, scope, range, asker).0
     }
 
     /// The argument types of `function` if `resolved` has them, with the

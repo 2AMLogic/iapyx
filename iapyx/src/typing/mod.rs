@@ -50,7 +50,7 @@
 
 mod case;
 pub(crate) use case::{CaseComparison, DontCares};
-mod const_fn;
+pub(crate) mod const_fn;
 mod constructs;
 pub mod data_type;
 mod declaration;

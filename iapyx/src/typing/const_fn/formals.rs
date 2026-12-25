@@ -17,31 +17,70 @@ use crate::typing::declaration::{declares_enum, enum_member_names, name_range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::scope::{identifier_key, Binding, Resolver};
 
+/// Who asks for the types of the arguments.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Asker {
+    /// A constant call, which needs every type: the first argument that has
+    /// none ends the reading.
+    ConstantCall,
+    /// Elaboration of a function, which declares each argument with what
+    /// could be read of it.
+    Function,
+    /// Elaboration of a task.
+    Task,
+}
+
+impl Asker {
+    fn subroutine(self) -> &'static str {
+        match self {
+            Self::ConstantCall => "constant function",
+            Self::Function => "function",
+            Self::Task => "task",
+        }
+    }
+}
+
+/// The types of one argument, each `None` where it was not read.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ArgumentType {
+    /// The type the direction declaration writes, with the dimensions after
+    /// the name. Read for elaboration alone.
+    pub(crate) declared: Option<DataType>,
+    /// The type of the argument, with what a declaration of the body
+    /// completes it with.
+    pub(crate) ty: Option<DataType>,
+}
+
+/// The types of `ports`, by position, and whether the reading ended with no
+/// error of its own. `function` can be the syntax of a task.
 pub(super) fn resolve(
     evaluator: &mut Evaluator<'_>,
     function: &ast::FunctionDecl,
     ports: &[ast::TfPort],
     declaring_scope: &dyn Resolver,
     range: TextRange,
-) -> Option<Vec<Option<DataType>>> {
-    let mut signature = FormalTypes::new(function, ports);
+    asker: Asker,
+) -> (Vec<ArgumentType>, bool) {
+    let mut signature = FormalTypes::new(function, ports, asker);
     let mut frame = Frame::declarations(evaluator.scope, function, FrameMode::Signature);
     // The ports of a header stand above the whole body.
-    signature.read_ready(evaluator, declaring_scope, &mut frame)?;
-    if signature.unresolved() {
+    let mut read = signature.read_ready(evaluator, declaring_scope, &mut frame);
+    if read.is_some() && signature.unresolved() {
         // A body parameter used in a completion can itself call this
         // function. Charge the same depth as a constant call.
-        evaluator.one_call_deep(range, |evaluator| {
+        read = evaluator.one_call_deep(range, |evaluator| {
             signature.read_body(evaluator, function, declaring_scope, &mut frame)
-        })?;
+        });
     }
-    Some(
-        signature
-            .formals
-            .into_iter()
-            .map(|formal| formal.ty)
-            .collect(),
-    )
+    let types = signature
+        .formals
+        .into_iter()
+        .map(|formal| ArgumentType {
+            declared: formal.declared,
+            ty: formal.ty,
+        })
+        .collect();
+    (types, read.is_some())
 }
 
 /// The written base (inherited by a comma continuation) and the final
@@ -51,6 +90,7 @@ struct Formal<'a> {
     base: Option<(DataType, bool)>,
     completion: Option<(ast::VarDecl, ast::DeclItem)>,
     body_type: Option<DataType>,
+    declared: Option<DataType>,
     ty: Option<DataType>,
     /// Whether the frame of the body holds the argument, and then whether
     /// it holds the final type.
@@ -63,6 +103,7 @@ impl Formal<'_> {
         signature: &mut Evaluator<'_>,
         header: Option<&SyntaxNode>,
         item: Option<&ast::DeclItem>,
+        asker: Asker,
     ) -> Option<()> {
         let Some((base, implicit)) = &self.base else {
             return Some(());
@@ -77,6 +118,20 @@ impl Formal<'_> {
                 .contains(self.port.syntax().text_range().start)
         });
         let unpacked = item.is_some_and(|i| i.unpacked_dimensions().next().is_some());
+        if *implicit && !in_header && unpacked && asker != Asker::ConstantCall {
+            // A task or a function elaboration lowers can take an unpacked
+            // array, whose two declarations write the same dimensions.
+            let Some(ty) = self.body_type.take() else {
+                return Some(());
+            };
+            if let (Some(DataType::Array(port)), DataType::Array(var)) = (&self.declared, &ty) {
+                if port.dims == var.dims && compatible_port_range(base, &var.element) {
+                    self.ty = Some(ty);
+                    return Some(());
+                }
+            }
+            self.body_type = Some(ty);
+        }
         if *implicit && !in_header && !unpacked {
             let Some(ty) = self.body_type.take() else {
                 return Some(());
@@ -97,11 +152,18 @@ impl Formal<'_> {
             var.name()?,
             name_range(var.syntax()),
         ));
-        None
+        if asker == Asker::ConstantCall {
+            return None;
+        }
+        // Elaboration reports the two declarations in its own words and
+        // needs the types of the other arguments.
+        self.ty.clone_from(&self.declared);
+        Some(())
     }
 }
 
 struct FormalTypes<'a> {
+    asker: Asker,
     formals: Vec<Formal<'a>>,
     by_name: BTreeMap<&'a str, usize>,
     header: Option<SyntaxNode>,
@@ -117,7 +179,7 @@ struct FormalTypes<'a> {
 }
 
 impl<'a> FormalTypes<'a> {
-    fn new(function: &ast::FunctionDecl, ports: &'a [ast::TfPort]) -> Self {
+    fn new(function: &ast::FunctionDecl, ports: &'a [ast::TfPort], asker: Asker) -> Self {
         let mut formals: Vec<_> = ports
             .iter()
             .map(|port| Formal {
@@ -125,6 +187,7 @@ impl<'a> FormalTypes<'a> {
                 base: None,
                 completion: None,
                 body_type: None,
+                declared: None,
                 ty: None,
                 bound: None,
             })
@@ -146,6 +209,7 @@ impl<'a> FormalTypes<'a> {
             }
         }
         Self {
+            asker,
             formals,
             by_name,
             header: function.syntax().child_node(SyntaxKind::ARG_LIST),
@@ -225,8 +289,21 @@ impl<'a> FormalTypes<'a> {
             } else {
                 previous.clone_from(&formal.base);
             }
+            if self.asker != Asker::ConstantCall && formal.declared.is_none() {
+                if let Some((base, _)) = &formal.base {
+                    formal.declared = Some(item.as_ref().map_or_else(
+                        || base.clone(),
+                        |item| signature.with_dimensions(base, item),
+                    ));
+                }
+            }
             if formal.ty.is_none() {
-                formal.finish(&mut signature, self.header.as_ref(), item.as_ref())?;
+                formal.finish(
+                    &mut signature,
+                    self.header.as_ref(),
+                    item.as_ref(),
+                    self.asker,
+                )?;
             }
             if formal.ty == Some(DataType::Error) {
                 return None;
@@ -430,8 +507,9 @@ impl<'a> FormalTypes<'a> {
         evaluator.diags.error(
             at,
             format!(
-                "the argument `{name}` of the constant function is completed from a declaration \
-                 that reads the type of `{name}` before it is complete"
+                "the argument `{name}` of the {} is completed from a declaration that reads the \
+                 type of `{name}` before it is complete",
+                self.asker.subroutine()
             ),
         );
         None

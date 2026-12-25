@@ -18569,6 +18569,95 @@ fn a_local_initializer_uses_the_declared_type_of_a_ref_argument() {
     }
 }
 
+/// A completing declaration that reads the width of an argument completed
+/// further down (rows 1 to 3 of #933): the constant call gives the widths
+/// Verilator does, and the lowered function and task give each argument the
+/// same. Icarus Verilog refuses the scalar ports of the first two.
+#[test]
+fn a_completion_that_reads_a_later_completion_has_the_width_the_references_give() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "later-completion");
+    let path = work.path().join("top.sv");
+    for (declarations, widths, sum, scalar) in [
+        (
+            "input a; input b; reg [$bits(b)-1:0] a; reg [2:0] b;",
+            ["logic [2:0]", "logic [2:0]"],
+            303,
+            true,
+        ),
+        (
+            "input a; input b; localparam N = 4; reg [$bits(a)-1:0] b; localparam M = 4; \
+             reg [8-1:0] a;",
+            ["logic [7:0]", "logic [7:0]"],
+            808,
+            true,
+        ),
+        (
+            "input [31:0] a; input b; reg [$bits(b)-1:0] a; integer b;",
+            ["logic [31:0]", "integer"],
+            3232,
+            false,
+        ),
+    ] {
+        let source = format!(
+            "module top;\n  function automatic int f;\n    {declarations}\n    \
+             f = $bits(a) + 100 * $bits(b);\n  endfunction\n  localparam int Q = f(1, 1);\n  \
+             initial $display(\"out=%0d\", Q);\nendmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declarations}: {}",
+            found.render()
+        );
+        // The constant call: the parameter it initializes holds the sum.
+        let value = found
+            .design
+            .objects()
+            .iter()
+            .find_map(|object| match &object.kind {
+                ObjKind::Param { value, .. } if object.name == "Q" => value.clone(),
+                _ => None,
+            });
+        assert_eq!(value, Some(Const::int(sum, 32, true)), "{declarations}");
+        let design = &found.design;
+        let lowered = design
+            .subroutines()
+            .iter()
+            .find(|subroutine| subroutine.name == "f")
+            .expect("f");
+        let types: Vec<_> = lowered
+            .arguments
+            .iter()
+            .map(|argument| design.r#type(design.object(argument.object).ty).to_string())
+            .collect();
+        assert_eq!(types, widths, "{declarations}");
+
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            if *simulator == "iverilog" && scalar {
+                let flags = reference_flags(simulator, Language::SystemVerilog);
+                let (accepted, stderr) =
+                    reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+                assert!(
+                    !accepted && stderr.contains("vectored net declaration"),
+                    "{simulator} {version}, {declarations}: {stderr}"
+                );
+                continue;
+            }
+            let outcome = match *simulator {
+                "iverilog" => run_iverilog(&path, work.path(), 0),
+                _ => run_verilator(&path, work.path(), 0),
+            };
+            assert!(
+                matches!(&outcome, Ok(output) if lines(output) == [format!("out={sum}")]),
+                "{simulator} {version}, {declarations}: {outcome:?}"
+            );
+        }
+    }
+}
+
 /// The type of a port reads the type of an argument declared before it
 /// (IEEE 1800 §13.3, §13.4, §20.6.2): `input logic [$bits(a)-1:0] b` after
 /// `input int a` is 32 bits wide in a constant call, in a call that runs,
@@ -19304,8 +19393,7 @@ fn a_port_type_that_needs_what_the_body_declares_above_it_is_read_as_the_referen
         );
     }
 
-    let refusal = "a port type that names an argument whose later declaration reads a name of \
-                   the body";
+    let refusal = "of the function is completed from a declaration that reads the type of";
     for (index, (ports, body, arguments, icarus, verilator, ours)) in [
         (
             "input x; input a; input [$bits(a)-1:0] b;",
