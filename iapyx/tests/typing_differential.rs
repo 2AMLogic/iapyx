@@ -7410,6 +7410,74 @@ fn verilator_refuses_a_key_iterator_and_a_foreach_for_the_wildcard_index_type() 
     assert_eq!(refused, 5);
 }
 
+/// A count of arguments no method takes, in a statement that does not run,
+/// is refused by Verilator 5.054, which names the method. Icarus Verilog
+/// 13.0 reads such a statement and is not asked (IEEE 1800-2017 §7.10.2
+/// gives each method its formal arguments).
+#[test]
+fn verilator_refuses_a_miscounted_method_in_a_statement_that_does_not_run() {
+    if !have_reference(
+        "verilator",
+        "compare the argument counts of methods in statements that do not run",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "method-counts");
+    let mut refused = 0;
+    for (name, body, method) in [
+        ("push_back", "if (0) q.push_back();", "push_back"),
+        ("bare_push_back", "if (0) q.push_back;", "push_back"),
+        ("insert", "if (0) q.insert(1);", "insert"),
+        ("delete", "if (0) q.delete(1, 2);", "delete"),
+        ("dynamic_delete", "if (0) d.delete(0);", "delete"),
+        ("size", "if (0) x = q.size(3);", "size"),
+        ("pop_front", "if (0) x = q.pop_front(1);", "pop_front"),
+        ("exists", "if (0) x = a.exists();", "exists"),
+        ("len", "if (0) x = s.len(3);", "len"),
+        ("putc", "if (0) s.putc();", "putc"),
+        ("getc", "if (0) x = s.getc;", "getc"),
+        ("next", "if (0) e = e.next(1, 2);", "next"),
+    ] {
+        let function = format!(
+            "typedef enum {{A, B}} e_t;\nfunction automatic int f(); int q[$]; int d[]; \
+             int a[string]; string s; e_t e; int x; {body} return 1; endfunction"
+        );
+        let source = format!("module m;\n{function}\nlocalparam int R = f();\nendmodule\n");
+        let (_, diagnostics) = typing_common::module_reporting_sv(&source);
+        assert_eq!(diagnostics.errors().len(), 1, "{name}: {diagnostics:?}");
+
+        let runtime = format!(
+            "module m;\n{function}\ninitial begin $display(\"%0d\", f()); $finish; end\nendmodule\n"
+        );
+        let file = dir.path().join(format!("count_{name}.sv"));
+        std::fs::write(&file, runtime).unwrap();
+        let out = std::process::Command::new("verilator")
+            .args([
+                "--lint-only",
+                "-Wno-fatal",
+                "-Wno-lint",
+                "-Wno-style",
+                "--Mdir",
+            ])
+            .arg(dir.path().join(format!("count_{name}_obj")))
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run verilator");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{name}: Verilator reads the function:\n{said}"
+        );
+        assert!(
+            said.contains(&format!("passed to .{method} method")),
+            "{name}: Verilator refuses the function for another reason:\n{said}"
+        );
+        refused += 1;
+    }
+    assert_eq!(refused, 12);
+}
+
 /// A `disable` ends the statement its label names in a constant function as
 /// it does where Verilator calls the function at run time, for each kind of
 /// statement, with a call that reaches the `disable` and one that does not.

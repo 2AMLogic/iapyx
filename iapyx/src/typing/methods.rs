@@ -354,6 +354,13 @@ pub(crate) fn method_of(ty: &DataType, name: &str) -> Option<Method> {
 }
 
 impl Method {
+    /// Whether some receiver has a method of this name.
+    pub(crate) fn is_name(name: &str) -> bool {
+        StringMethod::from_name(name).is_some()
+            || EnumMethod::from_name(name).is_some()
+            || ArrayMethod::from_name(name).is_some()
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Method::String(StringMethod::Len) => "len",
@@ -711,6 +718,31 @@ impl Evaluator<'_> {
         call: &ast::Call,
         want: bool,
     ) -> Result<Vec<Option<Value>>, Evaluated> {
+        self.method_argument_count(method, receiver, call)?;
+        let args = Self::arguments(call);
+        let formals = method.formals_of(receiver);
+        let mut values = Vec::with_capacity(args.len());
+        for (argument, &(formal, _)) in args.iter().zip(&formals) {
+            let errors = self.diags.error_count();
+            let Some(value) = self.method_argument(method, receiver, formal, argument, want) else {
+                return Err(Self::poison());
+            };
+            if formal == Formal::Index && want && value.is_none() {
+                return Err(self.missing_assoc_key(argument.syntax().text_range(), errors));
+            }
+            values.push(value);
+        }
+        Ok(values)
+    }
+
+    /// The count of the arguments of the call `call` of `method`, and that
+    /// none is empty, told without reading any. `Err` is what was reported.
+    pub(crate) fn method_argument_count(
+        &mut self,
+        method: Method,
+        receiver: &DataType,
+        call: &ast::Call,
+    ) -> Result<(), Evaluated> {
         let node = call.syntax();
         let what = method.name();
         let args = Self::arguments(call);
@@ -744,18 +776,7 @@ impl Evaluator<'_> {
                 format!("the `{what}` method takes no empty argument"),
             ));
         }
-        let mut values = Vec::with_capacity(args.len());
-        for (argument, &(formal, _)) in args.iter().zip(&formals) {
-            let errors = self.diags.error_count();
-            let Some(value) = self.method_argument(method, receiver, formal, argument, want) else {
-                return Err(Self::poison());
-            };
-            if formal == Formal::Index && want && value.is_none() {
-                return Err(self.missing_assoc_key(argument.syntax().text_range(), errors));
-            }
-            values.push(value);
-        }
-        Ok(values)
+        Ok(())
     }
 
     /// A key iterator writes through the frame of a constant function.
