@@ -269,7 +269,7 @@ reported as unsupported where it is written.
 
 The methods that find a key, `first`, `last`, `next` and `prev`, and a
 `foreach` over the array take the keys in the order of the index type (IEEE
-1800-2017 §7.8, §12.7.5): `key_before`, `sorted_keys` and `iterated_key` in
+1800-2017 §7.8, §12.7.3): `key_before`, `sorted_keys` and `iterated_key` in
 [`methods.rs`](../iapyx/src/typing/methods.rs) order two strings by their
 characters and two integral values by their size with the signedness of
 the index type, and find the smallest key, the largest, the smallest one
@@ -341,12 +341,16 @@ first, as Icarus Verilog does.
 The count of the arguments of a method does not depend on whether its
 statement runs. `Frame::check_method_arguments` walks a function body
 before it runs, types the receiver of each method of a variable of the
-function and checks the count, with parentheses or without them, reading no
-argument; the operand of a type query is not checked. Verilator 5.054
-refuses a miscounted call in a branch that is not taken, and Icarus Verilog
-13.0 reads it. A method of a constant of the scope, and a name that is no
-method of its receiver, are still reported only where the statement is
-typed.
+function or of a constant of the scope and checks the count, with
+parentheses or without them, reading no argument; the operand of a type
+query is not checked. A name that is no method of the value it is written
+after is an error there too, as where the statement runs (`no_such_method`
+in [`methods.rs`](../iapyx/src/typing/methods.rs)), a method this crate
+does not read yet being left to where the statement is typed. The receiver
+is typed with what its typing reports dropped, so a name the body reports is
+reported once, by the names. Verilator 5.054 refuses a miscounted call and
+a name that is no method in a branch that is not taken, and Icarus Verilog
+13.0 reads them.
 A branch of a conditional that is not taken pops nothing. Under an
 ambiguous condition both arms are read, as the arms of a real or a string
 conditional are, and arms of an unpacked type give their common value when
@@ -385,7 +389,7 @@ name and in a later one alike:
 [`const_fn.rs`](../iapyx/src/typing/const_fn.rs) counts the elements of a
 dynamic array or a queue in a later dimension each time the loop over it
 starts, at the element the loop variables before it select, and keeps that
-bound while the loop runs (§12.7.5). A fixed-size dimension maps its declared
+bound while the loop runs (§12.7.3). A fixed-size dimension maps its declared
 index to its position from the left bound before selecting that element,
 through a dynamic, a queue or an associative dimension alike
 (`Frame::foreach_selected`).
@@ -534,7 +538,9 @@ declared range names, a whole struct or a member of one, a member of a
 packed struct as a part select of its bits), and costs a step of a budget
 per statement and per pass of a loop, so one that never ends is reported.
 The values it reads are evaluated with the same walk as any expression,
-including nested calls.
+including nested calls. The condition of an `if`, of a `while`, of a `do`
+or of a `for` is read once, for its type and its value together
+(`Evaluator::evaluate_whole`), so an error in it is reported once.
 An index outside the declared range, or one with an `x` or a `z`, gives no
 element a value (IEEE 1800-2017 §11.5.1).
 A `foreach` gives each loop variable, in nested loops, the indices of one

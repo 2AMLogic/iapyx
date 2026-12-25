@@ -7478,6 +7478,131 @@ fn verilator_refuses_a_miscounted_method_in_a_statement_that_does_not_run() {
     assert_eq!(refused, 12);
 }
 
+/// A name that is no method of the value it is written after, and a method
+/// of a constant of the scope given a count of arguments it does not take,
+/// in a statement that does not run, is refused by Verilator 5.054, which
+/// names the method or its receiver. Icarus Verilog 13.0 reads such a
+/// statement and is not asked (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.8,
+/// §7.10.2).
+#[test]
+fn verilator_refuses_a_name_that_is_no_method_in_a_statement_that_does_not_run() {
+    if !have_reference(
+        "verilator",
+        "compare the methods a statement that does not run names",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "no-such-method");
+    let mut refused = 0;
+    for (name, body, said) in [
+        ("queue", "if (0) x = q.bogus();", "queue method 'bogus'"),
+        ("queue_bare", "if (0) x = q.bogus;", "queue method 'bogus'"),
+        ("queue_statement", "if (0) q.bogus;", "queue method 'bogus'"),
+        (
+            "queue_other_kind",
+            "if (0) x = q.len();",
+            "queue method 'len'",
+        ),
+        (
+            "queue_slice",
+            "if (0) x = qq[$].bogus();",
+            "queue method 'bogus'",
+        ),
+        (
+            "dynamic",
+            "if (0) x = d.bogus();",
+            "dynamic array method 'bogus'",
+        ),
+        (
+            "associative",
+            "if (0) x = a.bogus();",
+            "associative array method 'bogus'",
+        ),
+        ("string", "if (0) x = s.bogus();", "string method 'bogus'"),
+        (
+            "string_bare",
+            "if (0) x = s.bogus;",
+            "string method 'bogus'",
+        ),
+        (
+            "string_other_kind",
+            "if (0) x = s.num();",
+            "string method 'num'",
+        ),
+        ("enum", "if (0) x = e.len();", "enum method 'len'"),
+        ("enum_bare", "if (0) x = e.bogus;", "enum method 'bogus'"),
+        ("constant", "if (0) x = P.bogus();", "string method 'bogus'"),
+        (
+            "constant_bare",
+            "if (0) x = E.bogus;",
+            "enum method 'bogus'",
+        ),
+        (
+            "member",
+            "begin struct { string name; } t; if (0) x = t.name.bogus(); end",
+            "string method 'bogus'",
+        ),
+        (
+            "constant_count",
+            "if (0) x = P.len(3);",
+            "passed to .len method",
+        ),
+        (
+            "constant_enum_count",
+            "if (0) x = E.next(1, 2);",
+            "passed to .next method",
+        ),
+        (
+            "constant_name_count",
+            "if (0) x = A.name(1);",
+            "Can't find definition of task/function: 'name'",
+        ),
+    ] {
+        let function = format!(
+            "typedef enum {{A, B}} e_t;\nlocalparam e_t E = B;\nlocalparam string P = \"abc\";\n\
+             function automatic int f(); int q[$]; int qq[$][$]; int d[]; int a[string]; \
+             string s; e_t e; int x; {body} return 1; endfunction"
+        );
+        let source = format!("module m;\n{function}\nlocalparam int R = f();\nendmodule\n");
+        let (_, diagnostics) = typing_common::module_reporting_sv(&source);
+        assert_eq!(diagnostics.errors().len(), 1, "{name}: {diagnostics:?}");
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{name}: {diagnostics:?}"
+        );
+
+        let runtime = format!(
+            "module m;\n{function}\ninitial begin $display(\"%0d\", f()); $finish; end\nendmodule\n"
+        );
+        let file = dir.path().join(format!("method_{name}.sv"));
+        std::fs::write(&file, runtime).unwrap();
+        let out = std::process::Command::new("verilator")
+            .args([
+                "--lint-only",
+                "-Wno-fatal",
+                "-Wno-lint",
+                "-Wno-style",
+                "--Mdir",
+            ])
+            .arg(dir.path().join(format!("method_{name}_obj")))
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run verilator");
+        let output = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{name}: Verilator reads the function:\n{output}"
+        );
+        assert!(
+            output.contains(said),
+            "{name}: Verilator refuses the function for another reason:\n{output}"
+        );
+        refused += 1;
+    }
+    assert_eq!(refused, 18);
+}
+
 /// A `disable` ends the statement its label names in a constant function as
 /// it does where Verilator calls the function at run time, for each kind of
 /// statement, with a call that reaches the `disable` and one that does not.
