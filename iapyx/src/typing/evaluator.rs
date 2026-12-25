@@ -39,6 +39,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::Sign;
 
+use crate::design::TimeScale;
 use crate::typing::const_fn::{CheckedBodyDeclarations, ResolvedFormals};
 use crate::typing::data_type::{DataType, Range};
 use crate::typing::diagnostics::Diagnostics;
@@ -46,7 +47,6 @@ use crate::typing::expr::ReadPath;
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::ArrayMethod;
 use crate::typing::scope::{FunctionReturnTypes, Resolver};
-use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
 /// What an evaluation may spend before it stops and reports.

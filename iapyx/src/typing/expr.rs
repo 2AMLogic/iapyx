@@ -7,6 +7,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
+use crate::design::TimeUnit;
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, PackedArrayType, Range, VectorType,
 };
@@ -21,7 +22,6 @@ use crate::typing::methods::{
     dotted_method_name, getc_index, string_byte, EnumMethod, Method, GETC_INDEX_WIDTH,
 };
 use crate::typing::scope::{identifier_key, Binding, ConstantName};
-use crate::typing::time::TimeUnit;
 use crate::typing::value::Value;
 
 /// How an operator reads its operands and what it gives.
@@ -928,7 +928,7 @@ impl Evaluator<'_> {
         let Some(unit_text) = number.time_unit() else {
             return self.error(node.text_range(), "the time literal has no unit");
         };
-        let Some(unit) = TimeUnit::from_name(unit_text) else {
+        let Some(unit) = TimeUnit::parse(unit_text) else {
             return self.error(
                 node.text_range(),
                 format!("`{unit_text}` is not a unit of time"),

@@ -382,11 +382,12 @@ the file still parses.
   `-g2012`) and Verilator 5.054 (`--lint-only`, with `--language
   1364-2005` for Verilog-2005) refuse it in a module header in both
   languages and in an interface and a class header, Verilator at the `)`.
-  The empty list `#()` parses in both languages. On
-  `module m #()(); endmodule` the references part: Verilator accepts it in
-  both languages and Icarus Verilog reports a syntax error in both. IEEE
-  1800-2017 has `#( )` as a `parameter_port_list`, and the production of
-  IEEE 1364-2005 has no empty form.
+  The empty list `#()` parses in SystemVerilog and is an error at the `)`
+  in Verilog-2005: IEEE 1800-2017 A.1.3 has `#( )` as a
+  `parameter_port_list`, and the `module_parameter_port_list` of IEEE
+  1364-2005 A.1.3 has no empty form. On `module m #()(); endmodule` the
+  references part: Verilator accepts it in both languages and Icarus
+  Verilog reports a syntax error in both.
 
 ## Forms of IEEE 1800 that look like gaps
 

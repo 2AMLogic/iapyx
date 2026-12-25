@@ -1070,11 +1070,15 @@ impl<'s> Parser<'s> {
     /// interface, a program and a class. A comma stands between two
     /// elements of the list (A.1.3 `module_parameter_port_list`, IEEE 1800
     /// A.1.3 `parameter_port_list`), so one before the `)` is an error at
-    /// the `)`; `#()` is the empty list.
+    /// the `)`. `#()`, the empty list, is an alternative of IEEE 1800
+    /// alone, so Verilog-2005 reports it at the `)`.
     fn param_list_paren(&mut self) {
         let mark = self.start(PARAM_DECL);
         self.expect(HASH);
-        self.expect(LPAREN);
+        let opened = self.expect(LPAREN);
+        if opened && !self.is_sv() && self.at(RPAREN) {
+            self.error("an empty parameter port list `#()` is not Verilog-2005");
+        }
         let mut type_param = false;
         while !self.at_any(&[RPAREN, EOF]) {
             let before = self.raw();
