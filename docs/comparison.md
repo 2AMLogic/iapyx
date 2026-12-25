@@ -47,6 +47,20 @@ changes within that time:
 > change, every signal compared holds the same value in both once all
 > the changes of that time are applied.
 
+The [iapyx VCD writer](../iapyx/src/vcd.rs) follows this rule. It writes
+each changed signal once, with its final value, when time advances or the
+caller finishes the dump. Equal time stamps stay in the same step. An
+explicit time with no changes is preserved, including the end of a run.
+
+The initial checkpoint is `$dumpvars`. A checkpoint takes the place of
+ordinary changes for that step. Switching dumping on or off replaces
+any pending checkpoint, so the final switch at a time wins. `$dumpoff` records
+unknowns (`x` for a bit, `bx` for a vector). A real has no four-state
+digit in the real change syntax of IEEE 1364-2005 §18.2.5, so the writer
+uses `rNaN` as observed with Icarus Verilog 13.0. The writer keeps tracking
+values while dumping is off. `$dumpon` records the current values and
+resumes dumping. `$dumpall` records all values while dumping is on.
+
 The times compared are the union of both dumps' times. A signal holds
 its last value until it changes, so a change present in one dump and
 absent from the other is seen at that time as a value the other dump
