@@ -423,19 +423,17 @@ fn time_calls(calls: &mut Vec<Call>) {
             negated("1.25"),
             operand("$time", Argument::Time(1)),
         ] {
-            calls.push(Call {
-                base: Base::Decimal,
-                operands: vec![
-                    lit("[%t][%0t][%12t][%-12t][%012t][%5t]"),
-                    value.clone(),
-                    value.clone(),
-                    value.clone(),
-                    value.clone(),
-                    value.clone(),
-                    value,
-                ],
-                time_format: Some(state.clone()),
-            });
+            // `%5t` and `%012t` stand alone: Verilator carries the `-` of
+            // `%-12t` on to the next conversion, and parts on `%012t`.
+            for format in ["[%t][%0t][%12t][%-12t]", "[%5t]", "[%012t]"] {
+                let mut operands = vec![lit(format)];
+                operands.resize(1 + format.matches('%').count(), value.clone());
+                calls.push(Call {
+                    base: Base::Decimal,
+                    operands,
+                    time_format: Some(state.clone()),
+                });
+            }
         }
         for value in [
             bin("xxxxxxxx", Sign::Unsigned),

@@ -2,7 +2,7 @@
 
 use iapyx_value::{Sign, Vec4};
 
-use super::{integer, real, Argument, Context, Problem, Spec, TimeFormat, MAX_FIELD_WIDTH};
+use super::{integer, real, Argument, Context, Problem, Spec, TimeFormat};
 
 /// The width of `%t` before any `$timeformat`.
 const DEFAULT_WIDTH: u32 = 20;
@@ -38,11 +38,11 @@ pub(super) fn write(
         _ => return Err(Problem::Incompatible),
     };
     let mut text = text.into_bytes();
-    let room = MAX_FIELD_WIDTH.saturating_sub(text.len());
-    text.extend(format.suffix.iter().take(room));
+    let limit = super::width_limit(out.len());
+    text.extend(format.suffix.iter().take(limit));
     let width = spec
         .width
-        .unwrap_or_else(|| (format.min_width as usize).min(MAX_FIELD_WIDTH));
+        .unwrap_or_else(|| (format.min_width as usize).min(limit));
     spec.pad(out, &text, width, spec.fill());
     Ok(())
 }

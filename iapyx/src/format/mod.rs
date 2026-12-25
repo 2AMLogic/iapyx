@@ -27,6 +27,10 @@ use iapyx_value::{Bit, Sign, Strength, Vec4};
 /// choosing.
 pub const MAX_FIELD_WIDTH: usize = 1 << 16;
 
+/// The length of a text past which widths stop padding, so that many wide
+/// fields in one call are bounded too.
+pub const MAX_PADDED_LENGTH: usize = 1 << 24;
+
 /// The largest precision of `%e`, `%f`, `%g` and `$timeformat`. A larger one
 /// is reported and held to this.
 pub const MAX_PRECISION: usize = 1024;
@@ -158,13 +162,7 @@ pub struct Formatted {
 #[must_use]
 pub fn display(arguments: &[Argument], context: &Context<'_>) -> Formatted {
     let mut out = Formatted::default();
-    let mut rest = arguments.iter();
-    while let Some(argument) = rest.next() {
-        match argument {
-            Argument::Literal(format) => expand(format, &mut rest, context, &mut out),
-            other => unformatted(other, context, &mut out),
-        }
-    }
+    list(&mut arguments.iter(), context, &mut out);
     out
 }
 
@@ -176,15 +174,22 @@ pub fn format(format: &[u8], arguments: &[Argument], context: &Context<'_>) -> F
     let mut out = Formatted::default();
     let mut rest = arguments.iter();
     expand(format, &mut rest, context, &mut out);
-    for argument in rest {
+    list(&mut rest, context, &mut out);
+    out
+}
+
+/// An argument list, from where `arguments` stands.
+fn list(
+    arguments: &mut std::slice::Iter<'_, Argument>,
+    context: &Context<'_>,
+    out: &mut Formatted,
+) {
+    while let Some(argument) = arguments.next() {
         match argument {
-            Argument::Literal(format) => {
-                expand(format, &mut std::slice::Iter::default(), context, &mut out);
-            }
-            other => unformatted(other, context, &mut out),
+            Argument::Literal(format) => expand(format, arguments, context, out),
+            other => unformatted(other, context, out),
         }
     }
-    out
 }
 
 /// The flags, width and precision of one conversion.
@@ -287,8 +292,9 @@ fn expand(
             at += 1;
         }
         if let Some(width) = number(format, &mut at) {
-            too_large |= width > MAX_FIELD_WIDTH;
-            spec.width = Some(width.min(MAX_FIELD_WIDTH));
+            let limit = width_limit(out.text.len());
+            too_large |= width > limit;
+            spec.width = Some(width.min(limit));
         }
         if format.get(at) == Some(&b'.') {
             at += 1;
@@ -361,6 +367,11 @@ fn expand(
             Err(problem) => refuse(out, problem, written),
         }
     }
+}
+
+/// The widest field that can follow `length` bytes of text.
+fn width_limit(length: usize) -> usize {
+    MAX_FIELD_WIDTH.min(MAX_PADDED_LENGTH.saturating_sub(length))
 }
 
 /// The decimal number at `at`, saturating, when a digit stands there.
