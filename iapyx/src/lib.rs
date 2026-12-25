@@ -20,4 +20,5 @@ mod connections;
 pub mod design;
 pub mod elab;
 pub mod names;
+mod time_rules;
 pub mod typing;

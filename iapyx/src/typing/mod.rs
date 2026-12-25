@@ -63,7 +63,7 @@ mod operators;
 pub(crate) use operators::is_unsized_literal;
 pub mod scope;
 pub(crate) mod system;
-pub mod time;
+mod time;
 pub mod value;
 
 pub use data_type::{
@@ -77,5 +77,4 @@ pub(crate) use expr::reversed_part_select;
 pub use iapyx_value::Sign;
 pub(crate) use operators::compound_step;
 pub use scope::{Binding, MapScope, Resolver};
-pub use time::{Measure, TimeScale, TimeUnit};
 pub use value::Value;

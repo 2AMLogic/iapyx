@@ -11,6 +11,8 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
+use crate::design::TimeScale;
+use crate::time_rules;
 use crate::typing::constructs::flag;
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, PackedArrayType,
@@ -24,7 +26,6 @@ use crate::typing::expr::{index_number, Index};
 use crate::typing::literal::{self, MAX_WIDTH};
 use crate::typing::operators::operator_name;
 use crate::typing::scope::{identifier_key, Binding, FunctionReturnTypes, MapScope, Resolver};
-use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
 /// The operators that compare two type references (IEEE 1800-2017 §6.23), as
@@ -1625,8 +1626,8 @@ impl MapScope {
     /// reported at the second declaration of it, and the first stands.
     pub fn add_item(&mut self, item: &ast::Item, diags: &mut Diagnostics) {
         if let ast::Item::Timeunit(declaration) = item {
-            let current = self.declared_time_scale().unwrap_or(TimeScale::DEFAULT);
-            if let Some(scale) = current.after(declaration) {
+            // Elaboration reports a declaration the rule refuses.
+            if let Ok(scale) = time_rules::declare(self.declared_time_scale(), declaration) {
                 self.set_time_scale(scale);
             }
             return;

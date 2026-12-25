@@ -14,9 +14,9 @@ use std::sync::Mutex;
 use iapyx_syntax::ast::{AstNode, FunctionDecl};
 use iapyx_syntax::{SyntaxKind, SyntaxNode, TextRange};
 
+use crate::design::TimeScale;
 use crate::typing::data_type::DataType;
 use crate::typing::diagnostics::Diagnostics;
-use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
 /// A dot after a name with no value binding crosses a scope boundary
@@ -536,7 +536,8 @@ impl Resolver for MapScope {
     }
 
     fn time_scale(&self) -> TimeScale {
-        self.time_scale.unwrap_or(TimeScale::DEFAULT)
+        self.time_scale
+            .map_or(TimeScale::DEFAULT, TimeScale::coherent)
     }
 }
 
@@ -545,8 +546,8 @@ mod tests {
     use iapyx_value::Sign;
 
     use super::{Binding, MapScope, Resolver};
+    use crate::design::{Scale, TimeScale, TimeUnit};
     use crate::typing::data_type::DataType;
-    use crate::typing::time::{Measure, TimeScale, TimeUnit};
     use crate::typing::value::Value;
 
     #[test]
@@ -568,14 +569,17 @@ mod tests {
         assert!(scope.lookup(&["W", "x"]).is_none());
         assert_eq!(scope.bindings().count(), 2);
         assert_eq!(scope.time_scale(), TimeScale::DEFAULT);
-        scope.set_time_scale(TimeScale::parse("10ns/1ns").unwrap());
-        assert_eq!(scope.time_scale().precision.unit, TimeUnit::NANOSECOND);
+        scope.set_time_scale(TimeScale {
+            unit: Scale::parse("10ns").unwrap(),
+            precision: Scale::parse("1ns").unwrap(),
+        });
+        assert_eq!(scope.time_scale().precision.unit, TimeUnit::Ns);
         assert_eq!(scope.time_scale().unit.magnitude, 10);
         assert_eq!(
             TimeScale::DEFAULT.unit,
-            Measure {
+            Scale {
                 magnitude: 1,
-                unit: TimeUnit::NANOSECOND
+                unit: TimeUnit::Ns
             }
         );
         assert!(Binding::Type(DataType::logic()).value().is_none());
