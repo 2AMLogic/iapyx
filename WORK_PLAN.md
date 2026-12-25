@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T10:34:16Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T13:04:23Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -29,7 +29,6 @@ _None._
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#868**: Read a macro name after `elsif` and remove the preprocessor's expression evaluator, which silently drops legal code on the directive's line
 - **#966**: Remove the second reading of a parameter override in lowering: it refuses `$bits(int)`, `inside`, `type(...)` and `S.len` written in `#( )`
-- **#1007**: Take each non-ANSI argument's type from the typing layer and remove elaboration's look-ahead, which gives wrong widths without a message
 
 ## Ready
 
@@ -38,10 +37,10 @@ Human-approved issues (`loom:issue`) ready for implementation — excluding held
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 - **#760**: Compare identifiers by one key in the iapyx crate: retire name resolution's own escaped-identifier rule in favour of identifier_key
 - **#868**: Read a macro name after `elsif` and remove the preprocessor's expression evaluator, which silently drops legal code on the directive's line
-- **#966**: Remove the second reading of a parameter override in lowering: it refuses `$bits(int)`, `inside`, `type(...)` and `S.len` written in `#( )`
 - **#1101**: Format $display-family text from four-state values
 - **#1102**: Write four-state VCD files and round-trip them through the result comparator's reader
 - **#1103**: Read and write $readmemh and $readmemb memory files
+- **#1112**: SDF reader: read NETDELAY and LABEL from the editions that define them
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -57,16 +56,13 @@ Issues currently being built (`loom:building`).
 - **#18**: [Epic #17] Architecture note: the kernel
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
-- **#753**: Keep one time-scale model in the iapyx crate: one timeunit declaration reader, and no parallel TimeUnit, Measure and TimeScale in typing
-- **#757**: Verilog-2005 mode reads an empty parameter port list `#()` that IEEE 1364-2005 does not have
-- **#1007**: Take each non-ANSI argument's type from the typing layer and remove elaboration's look-ahead, which gives wrong widths without a message
-- **#1100**: Read SDF 3.0 files into typed delay and timing-check tables
+- **#966**: Remove the second reading of a parameter override in lowering: it refuses `$bits(int)`, `inside`, `type(...)` and `S.len` written in `#( )`
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#1110**: refactor!: keep one time-scale model and one declaration reader
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -82,11 +78,10 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#757**: Verilog-2005 mode reads an empty parameter port list `#()` that IEEE 1364-2005 does not have *(curated)*
-- **#1100**: Read SDF 3.0 files into typed delay and timing-check tables *(curated)*
 - **#1101**: Format $display-family text from four-state values *(curated)*
 - **#1102**: Write four-state VCD files and round-trip them through the result comparator's reader *(curated)*
 - **#1103**: Read and write $readmemh and $readmemb memory files *(curated)*
+- **#1112**: SDF reader: read NETDELAY and LABEL from the editions that define them *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -106,13 +101,13 @@ Issues carrying `loom:curated`.
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 6 |
+| Important | 5 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 7 |
-| In Progress (`loom:building`) | 8 |
-| Held, no other bucket | 4 |
-| PRs awaiting review | 1 |
+| In Progress (`loom:building`) | 5 |
+| Held, no other bucket | 3 |
+| PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 2 |
-| Curated | 8 |
+| Curated | 7 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 5 |
 <!-- guide:plan-body:end -->

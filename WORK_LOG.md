@@ -12,6 +12,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #1117**: Read SDF 3.0 files into typed delay and timing-check tables
+- **PR #1115**: Take non-ANSI argument types from the typing layer and remove elaboration's look-ahead
+- **Issue #1100** (closed): Read SDF 3.0 files into typed delay and timing-check tables
+- **Issue #933** (closed): A lowered function accepts a circular argument completion with no diagnostic
+- **Issue #1007** (closed): Take each non-ANSI argument's type from the typing layer and remove elaboration's look-ahead, which gives wrong widths without a message
 - **PR #1110**: refactor!: keep one time-scale model and one declaration reader
 - **PR #1114**: fix(syntax): report an empty parameter port list in Verilog-2005
 - **Issue #753** (closed): Keep one time-scale model in the iapyx crate: one timeunit declaration reader, and no parallel TimeUnit, Measure and TimeScale in typing
