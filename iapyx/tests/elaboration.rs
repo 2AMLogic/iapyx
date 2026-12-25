@@ -5416,48 +5416,22 @@ fn type_array_and_string_parameters_are_read_into_the_design() {
     );
     assert_eq!(parameter("top.s").0, Some(Const::Str(b"bar".to_vec())));
     assert_eq!(parameter("top.u.s").0, Some(Const::Str(b"e".to_vec())));
-    // A data type or an assignment pattern written as an override has no
-    // expression; its value is on the child's parameter.
-    let written = |path: &str| {
-        design
-            .instance(instance(&found, path))
-            .params
-            .iter()
-            .map(|override_value| (override_value.name.clone(), override_value.value))
-            .collect::<Vec<_>>()
-    };
-    let u = written("top.u");
-    assert_eq!(u.len(), 3);
-    assert_eq!((u[0].0.as_deref(), u[0].1), (None, None));
-    assert_eq!((u[1].0.as_deref(), u[1].1), (None, None));
-    assert_eq!(u[2].0.as_deref(), None);
-    let ExprKind::Const(Const::Str(text)) = &design.expr(u[2].1.unwrap()).kind else {
-        panic!("the override `\"e\"`");
-    };
-    assert_eq!(text, b"e");
-    let v = written("top.v");
-    assert_eq!(v[0].0.as_deref(), Some("p"));
-    let ExprKind::Ref(array) = design.expr(v[0].1.unwrap()).kind else {
-        panic!("the override `p` names the array parameter `p`");
-    };
-    assert_eq!(design.object_path(array), "top.p");
-    assert_eq!(v[1].0.as_deref(), Some("T"));
-    let ExprKind::Ref(source) = design.expr(v[1].1.unwrap()).kind else {
-        panic!("the override `U` names the type parameter `U`");
-    };
-    assert_eq!(design.object_path(source), "top.U");
-    assert!(written("top.n").is_empty());
+    assert_eq!(
+        parameter("top.v.T").0,
+        Some(Const::Type(type_of("top.v.T")))
+    );
+    assert_eq!(parameter("top.n.T").1, ParameterOrigin::Default);
 }
 
 /// A data type in the parentheses of a named override, `.T(bit [3:0])`,
-/// stands in place of the expression as a positional one does, so the
-/// override the instance records holds none (IEEE 1800-2017 §6.20.3,
-/// §23.10). An expression below the data type is no value of the override:
+/// stands in place of the expression as a positional one does
+/// (IEEE 1800-2017 §6.20.3, §23.10). An expression below the data type is
+/// no value of the override:
 /// not the bound of a packed dimension, of a member's dimension or of an
 /// enumeration's base type, nor a value a class type is specialized with.
 /// The type is on the child's parameter.
 #[test]
-fn a_named_data_type_override_records_no_expression() {
+fn a_named_data_type_override_gives_the_parameter_its_type() {
     use iapyx::design::Type;
 
     let found = systemverilog(concat!(
@@ -5479,23 +5453,18 @@ fn a_named_data_type_override_records_no_expression() {
         unpacked: Vec::new(),
         signed: false,
     };
-    for (path, name, ty) in [
-        ("top.u", Some("T"), nibble.clone()),
-        ("top.v", None, nibble),
-        ("top.w", Some("T"), Type::of(Element::Int)),
-        ("top.x", Some("T"), Type::logic(vec![Dim::new(7, 0)], true)),
+    for (path, ty) in [
+        ("top.u", nibble.clone()),
+        ("top.v", nibble),
+        ("top.w", Type::of(Element::Int)),
+        ("top.x", Type::logic(vec![Dim::new(7, 0)], true)),
     ] {
-        let written = &design.instance(instance(&found, path)).params;
-        assert_eq!(written.len(), 1, "{path}");
-        assert_eq!(written[0].name.as_deref(), name, "{path}");
-        assert_eq!(written[0].value, None, "{path}");
         let parameter = design.object(object(&found, &format!("{path}.T")));
         assert_eq!(design.r#type(parameter.ty), &ty, "{path}");
     }
 
     // A struct, an enumeration and a class type given to a type parameter
-    // are reported as not elaborated yet. The override is recorded all the
-    // same, and it holds no expression either.
+    // are reported as not elaborated yet, and as nothing else.
     let found = systemverilog(concat!(
         "class C #(parameter int N = 4);\n",
         "endclass\n",
@@ -5508,12 +5477,9 @@ fn a_named_data_type_override_records_no_expression() {
         "  leaf #(.T(C#(8))) c ();\n",
         "endmodule\n",
     ));
-    for path in ["top.s", "top.t", "top.e", "top.c"] {
-        let written = &found.design.instance(instance(&found, path)).params;
-        assert_eq!(written.len(), 1, "{path}");
-        assert_eq!(written[0].name.as_deref(), Some("T"), "{path}");
-        assert_eq!(written[0].value, None, "{path}");
-    }
+    let errors = problems(&found, Severity::Error);
+    assert!(!errors.is_empty());
+    assert_eq!(found.unsupported().count(), errors.len(), "{errors:#?}");
 
     // The bound is read with the data type and nowhere else, so a name it
     // does not know is reported once, as in a positional override.
@@ -5537,9 +5503,9 @@ fn a_named_data_type_override_records_no_expression() {
 /// A parameter value assignment written inside an override, the `#(8)` of
 /// the class type in `.T(C#(8))` or of the class scope in `C#(8)::P`, gives
 /// its values to the class it specializes (IEEE 1800-2017 §8.25) and none
-/// to the instance (§23.10). The instance records the overrides of its own
-/// list, one for each one written, and the hierarchy pass reports none of
-/// the nested values as a second override, as one override too many or as
+/// to the instance (§23.10). Each value of the instance's own list reaches
+/// its parameter, by position or by name, and the hierarchy pass reports
+/// none of the nested values as a second override, as one override too many or as
 /// a parameter the module lacks.
 #[test]
 fn a_parameter_value_nested_in_an_override_is_no_override_of_the_instance() {
@@ -5573,27 +5539,27 @@ fn a_parameter_value_nested_in_an_override_is_no_override_of_the_instance() {
         "  two #(.W(C#(8, 9)::P), .T(C#(.N(8), .M(9)))) q ();\n",
         "endmodule\n",
     ));
-    for (path, names) in [
-        ("top.c", &[Some("T")][..]),
-        ("top.d", &[None]),
-        ("top.e", &[Some("T")]),
-        ("top.f", &[Some("T")]),
-        ("top.g", &[Some("T")]),
-        ("top.h", &[Some("W")]),
-        ("top.i", &[None]),
-        ("top.u", &[Some("T")]),
-        ("top.n", &[Some("T")]),
-        ("top.p", &[None, None]),
-        ("top.q", &[Some("W"), Some("T")]),
+    use iapyx::design::ParameterOrigin::{Named, Positional};
+    for (parameter, expected) in [
+        ("top.c.T", Named),
+        ("top.d.T", Positional),
+        ("top.e.T", Named),
+        ("top.f.T", Named),
+        ("top.g.T", Named),
+        ("top.h.W", Named),
+        ("top.i.W", Positional),
+        ("top.u.T", Named),
+        ("top.n.T", Named),
+        ("top.p.T", Positional),
+        ("top.p.W", Positional),
+        ("top.q.W", Named),
+        ("top.q.T", Named),
     ] {
-        let written: Vec<_> = found
-            .design
-            .instance(instance(&found, path))
-            .params
-            .iter()
-            .map(|written| written.name.as_deref())
-            .collect();
-        assert_eq!(written, names, "{path}");
+        let ObjKind::Param { origin, .. } = &found.design.object(object(&found, parameter)).kind
+        else {
+            panic!("`{parameter}` is a parameter");
+        };
+        assert_eq!(*origin, expected, "{parameter}");
     }
     let errors = problems(&found, Severity::Error);
     for report in [
@@ -5609,13 +5575,13 @@ fn a_parameter_value_nested_in_an_override_is_no_override_of_the_instance() {
     }
 }
 
-/// An expression in the parentheses of a named override is recorded whole,
+/// An expression in the parentheses of a named override is read whole,
 /// as a positional one is: a conditional is one expression, not the
 /// operand it gives when its condition holds, and an implication or an
 /// equivalence is not its left operand (IEEE 1800-2017 §11.4.7, §11.4.11,
 /// §23.10).
 #[test]
-fn a_named_override_records_its_expression_whole() {
+fn a_named_override_reads_its_expression_whole() {
     let found = systemverilog(concat!(
         "module leaf #(parameter int W = 1) ();\n",
         "endmodule\n",
@@ -5630,17 +5596,13 @@ fn a_named_override_records_its_expression_whole() {
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     let design = &found.design;
-    for (path, text, value) in [
-        ("top.a", "P ? P + 1 : 4", 4),
-        ("top.b", "P ? P + 1 : 4", 4),
-        ("top.c", "1 -> P", 0),
-        ("top.d", "1 -> P", 0),
-        ("top.e", "1 <-> 1", 1),
+    for (path, value) in [
+        ("top.a", 4),
+        ("top.b", 4),
+        ("top.c", 0),
+        ("top.d", 0),
+        ("top.e", 1),
     ] {
-        let written = &design.instance(instance(&found, path)).params;
-        assert_eq!(written.len(), 1, "{path}");
-        let expr = written[0].value.expect("the override writes an expression");
-        assert_eq!(design.expr_text(expr), text, "{path}");
         let ObjKind::Param { value: given, .. } =
             &design.object(object(&found, &format!("{path}.W"))).kind
         else {
@@ -14652,12 +14614,10 @@ fn a_constant_function_runs_with_the_parameters_of_each_instance() {
     assert_eq!(value("top.blk.R"), integer(8));
 }
 
-/// A system function written as an override is lowered into the instance's
-/// record, as `$clog2(K)` is; a function of the design called among its
-/// arguments is not, so `$clog2(twice(K))` has no expression. The child's
-/// parameter takes the value of either.
+/// A system function written as an override gives the child's parameter its
+/// value, with or without a function of the design among its arguments.
 #[test]
-fn a_system_function_in_an_override_is_lowered_unless_it_calls_a_function_of_the_design() {
+fn a_system_function_in_an_override_gives_the_parameter_its_value() {
     let top = concat!(
         "module leaf #(parameter P = 1) ();\n",
         "endmodule\n",
@@ -14673,26 +14633,6 @@ fn a_system_function_in_an_override_is_lowered_unless_it_calls_a_function_of_the
     let found = systemverilog(top);
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert!(found.design.is_complete());
-    let written = |path: &str| found.design.instance(instance(&found, path)).params.clone();
-    let line = |loc: iapyx::design::Loc| found.design.position(loc).map(|at| at.line);
-    let a = written("top.a");
-    assert_eq!(a.len(), 1);
-    assert_eq!(a[0].name.as_deref(), Some("P"));
-    assert_eq!(line(a[0].loc), Some(8));
-    let ExprKind::Call {
-        callee: iapyx::design::Callee::System(name),
-        args,
-    } = &found.design.expr(a[0].value.unwrap()).kind
-    else {
-        panic!("the override `$clog2(K)` is lowered, {}", found.render());
-    };
-    assert_eq!(name, "clog2");
-    assert_eq!(args.len(), 1);
-    assert_eq!(refers(&found, args[0]), "K");
-    let b = written("top.b");
-    assert_eq!(b.len(), 1);
-    assert_eq!((b[0].name.as_deref(), b[0].value), (Some("P"), None));
-    assert_eq!(line(b[0].loc), Some(9));
     let value = |path: &str| match &found.design.object(object(&found, path)).kind {
         ObjKind::Param { value, .. } => value.clone(),
         other => panic!("`{path}` is {other:?}"),
@@ -43743,8 +43683,7 @@ fn a_delay_or_a_strength_on_a_module_instance_is_reported() {
 /// Verilog 13.0 and Verilator 5.054 print the same lines for `sub #5`,
 /// `sub #1.5`, `sub #5.5`, `sub #0.5` and `sub #1.5e0`, in IEEE 1364-2005
 /// and in IEEE 1800 alike, with several instances and an instance array
-/// under the one value. The instance records the value as it records an
-/// ordered override.
+/// under the one value. The value is that of an ordered override.
 #[test]
 fn a_bare_number_after_the_name_of_a_module_is_the_first_parameter_value() {
     use iapyx::design::ParameterOrigin;
@@ -43760,11 +43699,8 @@ fn a_bare_number_after_the_name_of_a_module_is_the_first_parameter_value() {
     ];
     for language in [Language::Verilog2005, Language::SystemVerilog] {
         for (number, printed, held) in &values {
-            // The value after the name, and the text the instance records.
-            for (value, recorded) in [
-                (format!("#{number}"), format!("#{number}")),
-                (format!("#({number})"), number.to_string()),
-            ] {
+            // The value after the name, bare and as an ordered override.
+            for value in [format!("#{number}"), format!("#({number})")] {
                 let text = format!(
                     "module sub #(parameter P = 1, parameter Q = 2) ();\n\
                      \x20 initial $display(\"%m P=%0d Q=%0d\", P, Q);\n\
@@ -43822,16 +43758,6 @@ fn a_bare_number_after_the_name_of_a_module_is_the_first_parameter_value() {
                         );
                         assert_eq!(*read, origin, "{language:?}: `{value}`: {path}.{name}");
                     }
-                    let overrides = &design.instance(instance(&found, path)).params;
-                    assert_eq!(overrides.len(), 1, "{language:?}: `{value}`: {path}");
-                    assert_eq!(overrides[0].name, None, "{language:?}: `{value}`: {path}");
-                    let at = &text[overrides[0].loc.start as usize..overrides[0].loc.end as usize];
-                    assert_eq!(at, recorded, "{language:?}: `{value}`: {path}");
-                    assert_eq!(
-                        design.expr(overrides[0].value.expect("an expression")).kind,
-                        ExprKind::Const(held.clone()),
-                        "{language:?}: `{value}`: {path}"
-                    );
                 }
             }
         }
@@ -46381,4 +46307,103 @@ fn a_clocking_block_is_reached_through_the_hierarchy_and_is_no_value() {
         found.design.clocking_blocks_of(element).collect::<Vec<_>>(),
         [var.block]
     );
+}
+
+/// A parameter override is a constant expression like any other (IEEE 1800
+/// §11.2.1, §23.10): what a `localparam` accepts, `#( )` accepts, and both
+/// give one value. That holds for an instance array, and where a `defparam`
+/// gives the parameter its value in place of the override.
+#[test]
+fn an_override_accepts_what_a_localparam_accepts() {
+    for expression in [
+        "$bits(int)",
+        "$bits(logic [6:0])",
+        "3 inside {1, 3}",
+        "!(2 inside {1, 3})",
+        "(3 inside {[1:4]}) ? 5 : 6",
+        "1 + (3 inside {3})",
+        "type(int) == type(int)",
+        "type(int) != type(byte)",
+        "$bits(type(K))",
+        "$bits(type(byte))",
+        "S.len",
+        "S.len + 1",
+        "{<<{8'hA5}}",
+        "{>>{8'hA5}}",
+        "{<<4{8'hA5}}",
+        "{<<{K}}",
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf #(parameter W = 0) ();\n\
+             endmodule\n\
+             module top;\n\
+             \x20 localparam K = 4;\n\
+             \x20 localparam string S = \"abc\";\n\
+             \x20 localparam L = {expression};\n\
+             \x20 leaf #(.W({expression})) named ();\n\
+             \x20 leaf #({expression}) ordered ();\n\
+             \x20 leaf #(.W({expression})) array [1:0] ();\n\
+             \x20 leaf #(.W({expression})) replaced ();\n\
+             \x20 defparam replaced.W = 9;\n\
+             endmodule\n"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "`{expression}`: {}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "`{expression}`");
+        let value = |path: &str| match &found.design.object(object(&found, path)).kind {
+            ObjKind::Param { value, .. } => value.clone(),
+            other => panic!("`{path}` is {other:?}"),
+        };
+        let local = value("top.L");
+        assert!(local.is_some(), "`{expression}`");
+        for path in [
+            "top.named.W",
+            "top.ordered.W",
+            "top.array[0].W",
+            "top.array[1].W",
+        ] {
+            assert_eq!(value(path), local, "`{expression}`: {path}");
+        }
+        assert_eq!(value("top.replaced.W"), Some(Const::int(9, 32, true)));
+    }
+}
+
+/// An override that a `defparam` displaces gives no value (IEEE 1364-2005
+/// §12.2.1; IEEE 1800 §23.10.1) and is still a constant expression of the
+/// instantiation (§11.2.1): it is reported as it is without the `defparam`,
+/// once.
+#[test]
+fn an_override_a_defparam_displaces_is_still_read() {
+    for expression in [
+        "nope",
+        "x",
+        "nope + 1",
+        "$bits(nope)",
+        "$random",
+        "top.K",
+        "f(x)",
+        "{<<{nope}}",
+    ] {
+        let report = |defparam: &str| {
+            let found = systemverilog(&format!(
+                "module leaf #(parameter W = 1) ();\n\
+                 endmodule\n\
+                 module top;\n\
+                 \x20 localparam K = 4;\n\
+                 \x20 logic x;\n\
+                 \x20 function automatic int f(int v); return v; endfunction\n\
+                 \x20 leaf #(.W({expression})) u ();\n\
+                 {defparam}\
+                 endmodule\n"
+            ));
+            problems(&found, Severity::Error)
+        };
+        let alone = report("");
+        assert_eq!(alone.len(), 1, "`{expression}`: {alone:#?}");
+        assert!(alone[0].starts_with("top.sv:7:"), "{alone:#?}");
+        assert_eq!(report("  defparam u.W = 3;\n"), alone, "`{expression}`");
+    }
 }

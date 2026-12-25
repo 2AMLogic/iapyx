@@ -133,6 +133,10 @@ enum Given {
         index: usize,
         value: Value,
         two_state: bool,
+        /// The instantiation's override of the same parameter, which the
+        /// `defparam` displaces, and where it is read. It gives no value
+        /// but still has to be a legal constant expression.
+        displaced: Option<(GivenValue, ScopeId)>,
     },
 }
 
@@ -939,8 +943,20 @@ impl Builder {
         // here, since another defparam can change its bounds.
         let value = match given {
             Some(Given::Defparam {
-                value, two_state, ..
+                value,
+                two_state,
+                displaced,
+                ..
             }) => {
+                if let Some((displaced, scope)) = displaced {
+                    let mut cx = Context {
+                        builder: &mut *cx.builder,
+                        design,
+                        scope,
+                        in_specparam: false,
+                    };
+                    param::evaluate(&mut cx, displaced.node(), &ty, of);
+                }
                 let value = param::convert(&mut cx, value, &ty, &decl);
                 Some((value, Some(two_state)))
             }
@@ -1314,10 +1330,15 @@ impl Builder {
                     continue;
                 }
                 self.applied.insert(*index);
+                let displaced = match param.given.take() {
+                    Some(Given::Instance { value, scope }) => Some((value, scope)),
+                    _ => None,
+                };
                 param.given = Some(Given::Defparam {
                     index: *index,
                     value: value.clone(),
                     two_state: *two_state,
+                    displaced,
                 });
                 param.origin = Origin::Defparam;
                 let defparam = &self.defparams[*index];

@@ -1395,15 +1395,11 @@ impl Elaborator<'_> {
                         }
                     }
                 };
-                let (connections, params) = match (parent, site, &scope.instantiation) {
-                    (Some(parent), Some(node), Some(instantiation)) => self.instance_inputs(
-                        parent,
-                        def,
-                        node,
-                        instantiation,
-                        scope.element.is_some(),
-                    ),
-                    _ => (Vec::new(), Vec::new()),
+                let connections = match (parent, site) {
+                    (Some(parent), Some(node)) => {
+                        self.instance_inputs(parent, def, node, scope.element.is_some())
+                    }
+                    _ => Vec::new(),
                 };
                 let instance = self.builder.add_instance(Instance {
                     def,
@@ -1419,7 +1415,6 @@ impl Elaborator<'_> {
                     clocking_blocks: Vec::new(),
                     default_clocking: None,
                     connections,
-                    params,
                     time_scale: None,
                     loc,
                 });

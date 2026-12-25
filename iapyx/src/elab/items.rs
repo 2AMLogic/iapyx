@@ -8,13 +8,12 @@ use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::SyntaxNode;
 
 use super::array::{self, whole};
-use super::hierarchical::HierarchicalNames;
 use super::{Ctx, DefId, Elaborator, PortExpression};
 use crate::connections::{match_connections, Matched, Reached, Refusal};
 use crate::design::{
     Assign, Charge, Code, Connection, Construct, DefKind, Diagnostic, Direction, Drive, Expr,
-    ExprId, ExprKind, GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Override, Port,
-    Process, ProcessKind, Section, Select, StmtId, Strength, VectorKind,
+    ExprId, ExprKind, GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Port, Process,
+    ProcessKind, Section, Select, StmtId, Strength, VectorKind,
 };
 use crate::typing::scope::identifier_key;
 
@@ -221,14 +220,13 @@ impl Elaborator<'_> {
         ctx: Ctx,
         def: DefId,
         node: &SyntaxNode,
-        instantiation: &ast::Instantiation,
         array_actual: bool,
-    ) -> (Vec<Connection>, Vec<Override>) {
+    ) -> Vec<Connection> {
         let instance = ast::Instance::from_syntax(node.clone());
         // The instance of a primitive takes a delay where the others take
         // their parameter values.
         let takes_delay = self.design().def(def).kind == DefKind::Udp;
-        let connections = if takes_delay {
+        if takes_delay {
             let array_with_actuals = instance.array().filter(|_| {
                 instance
                     .connections()
@@ -246,8 +244,7 @@ impl Elaborator<'_> {
             }
         } else {
             self.connections(ctx.connection(array_actual), &instance, def)
-        };
-        (connections, self.overrides(ctx, instantiation, takes_delay))
+        }
     }
 
     /// A bare name in a connection can declare an implicit net. Literal
@@ -391,52 +388,6 @@ impl Elaborator<'_> {
                 }
             })
             .collect()
-    }
-
-    /// The written parameter overrides (IEEE 1364-2005 §12.2): the values
-    /// of the instantiation's own list, or of the bare `#value`, a number
-    /// that the parser reads as a delay and that is the first ordered value
-    /// of what takes none. A list nested in one of them, the `#(8)` of
-    /// `.T(C#(8))` or of `.W(C#(8)::P)`, holds the values of the class it
-    /// specializes (IEEE 1800-2017 §8.25) and no override of the instance.
-    fn overrides(
-        &mut self,
-        ctx: Ctx,
-        inst: &ast::Instantiation,
-        takes_delay: bool,
-    ) -> Vec<Override> {
-        let mut overrides = Vec::new();
-        let ctx = ctx.with_names(HierarchicalNames::Refused(Code::Parameter));
-        for value in inst.param_values(takes_delay) {
-            let loc = self.loc(&value);
-            let name = value.child_text(NAME).map(str::to_owned);
-            // A positional override is the expression itself; a named one
-            // holds it in its parentheses, and holds nothing in empty ones.
-            // A data type, an assignment pattern, a cast or a call of a
-            // constant function stands in its place; the value it gives is
-            // read onto the child's parameter, and no expression is lowered
-            // here. What is written is a child of the node that holds it:
-            // an expression below a data type, the bound of a packed
-            // dimension in `.T(bit [3:0])`, is no value of the override.
-            let holder = match value.child_node(ARG_LIST) {
-                Some(args) => args.child_node(ARG),
-                None => Some(value.clone()),
-            };
-            let expression = holder
-                .and_then(|holder| {
-                    holder
-                        .child_node(DATA_TYPE)
-                        .or_else(|| ast::exprs(&holder).next())
-                })
-                .filter(lowers_expression)
-                .map(|expr| self.lower_expr(ctx, &expr));
-            overrides.push(Override {
-                name,
-                value: expression,
-                loc,
-            });
-        }
-        overrides
     }
 
     /// What an instance connects to the ports of its definition, by order
@@ -813,7 +764,6 @@ impl Elaborator<'_> {
             clocking_blocks: Vec::new(),
             default_clocking: None,
             connections: terminals,
-            params: Vec::new(),
             time_scale: None,
             loc,
         });
@@ -979,27 +929,4 @@ fn strength_of(kind: SyntaxKind) -> Option<Strength> {
         KW_weak0 | KW_weak1 => Strength::Weak,
         _ => return None,
     })
-}
-
-/// Whether the expression a parameter override writes is lowered into
-/// `Override::value`. A data type at the top, an assignment pattern below
-/// it, or a cast or a call of a function of the design, at the top or below
-/// it, stands in its place: the hierarchy pass reads the value it gives
-/// onto the parameter it overrides. The walk goes below a system call,
-/// whose arguments can call a function of the design.
-fn lowers_expression(written: &SyntaxNode) -> bool {
-    if written.kind() == DATA_TYPE {
-        return false;
-    }
-    let cast_or_call = |node: &SyntaxNode| match node.kind() {
-        CAST_EXPR => true,
-        CALL => ast::Call::from_syntax(node.clone())
-            .callee()
-            .is_some_and(|callee| !callee.is_system()),
-        _ => false,
-    };
-    !cast_or_call(written)
-        && !written
-            .descendants()
-            .any(|node| node.kind() == ASSIGN_PATTERN || cast_or_call(&node))
 }
