@@ -7,6 +7,7 @@
 //! The third resolves names; it is in `resolve`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use iapyx_syntax::ast::{
     self, AstNode, ClassDecl, DataType, Description, GenerateBlock, GenerateCase, GenerateFor,
@@ -23,10 +24,12 @@ use super::symbol::{
     SymbolKind, WildcardImport,
 };
 use super::{
-    path, resolve, Design, Diagnostic, ElementId, FileId, InstanceId, Reference, ScopeId,
+    builtin, path, resolve, Design, Diagnostic, ElementId, FileId, InstanceId, Reference, ScopeId,
     SourceFile, SymbolId, TextRange,
 };
+use crate::connections::Matches;
 use crate::elab::plan;
+use crate::typing::{ArrayDimension, Range};
 
 /// A file with its tree.
 #[derive(Debug)]
@@ -41,6 +44,8 @@ pub(super) struct PendingTarget {
     pub symbol: SymbolId,
     /// The name of the module or interface instantiated.
     pub node: SyntaxNode,
+    /// Shared by all instances of one declaration; collected once.
+    pub parameterized_instantiation: Option<SyntaxNode>,
 }
 
 /// A declaration whose named type decides what it declares: a variable
@@ -52,9 +57,86 @@ pub(super) struct PendingType {
     /// Every name declared with that type.
     pub symbols: Vec<SymbolId>,
     pub interface_candidate: bool,
-    /// The `class_type` the name is written in, with its parameter
-    /// assignment, when the type is one (IEEE 1800 §8.25).
-    pub class_type: Option<SyntaxNode>,
+    /// The written type, including its packed dimensions and class arguments.
+    pub data_type: Option<DataType>,
+}
+
+/// One declaration of a type that a forward typedef declares (IEEE 1800
+/// §6.18): a forward declaration, or the definition of the type.
+#[derive(Clone, Debug)]
+pub(super) struct TypeDeclaration {
+    pub file: FileId,
+    pub node: SyntaxNode,
+    /// Whether it is a forward declaration; the definition otherwise.
+    pub forward: bool,
+    /// The basic data type a forward declaration names, `None` for one by
+    /// name alone. What a definition defines is read from the definition
+    /// once the types are resolved (`defined_as`).
+    pub basic: Option<&'static str>,
+}
+
+/// What a declaration of a type says the type is, for the rule that the
+/// definition conforms to the basic data type a forward declaration names
+/// (IEEE 1800 §6.18), and for the class type an `extends` or an
+/// `implements` clause takes (§8.13, §8.26.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Declared {
+    /// `class`, `interface class`, `enum`, `struct` or `union`.
+    Basic(&'static str),
+    /// A definition with a dimension, packed or unpacked: an array of
+    /// whatever its element is.
+    Array,
+    /// A definition of any other type: a built-in type, a covergroup, a
+    /// virtual interface.
+    Other,
+}
+
+/// Dimensions surrounding the element type, retained across typedef substitution.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct ArrayShape {
+    /// Innermost first, including dimensions contributed by typedefs.
+    pub packed: Vec<PackedDimension>,
+    /// Innermost first. A dimension of unknown extent still requires an index.
+    pub unpacked: Vec<UnpackedDimension>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum PackedDimension {
+    Written { scope: ScopeId, node: SyntaxNode },
+    Known(Range),
+}
+
+/// Associative dimensions retain their key declaration across typedef
+/// substitution. Fixed, dynamic, queue and wildcard dimensions are evaluated.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum UnpackedDimension {
+    IndexType(TypeRef),
+    Evaluated(ArrayDimension),
+    Unknown,
+}
+
+impl ArrayShape {
+    pub(super) fn of_type(scope: ScopeId, ty: &DataType) -> Self {
+        Self::of_node(scope, ty.syntax())
+    }
+
+    /// A simple built-in typedef writes the type directly in its declaration.
+    pub(super) fn of_node(scope: ScopeId, node: &SyntaxNode) -> Self {
+        Self::of_packed(scope, node.child_nodes(DIMENSION).collect())
+    }
+
+    /// The packed dimensions written after a type in `scope`, in the order
+    /// they are written.
+    pub(super) fn of_packed(scope: ScopeId, dimensions: Vec<SyntaxNode>) -> Self {
+        Self {
+            packed: dimensions
+                .into_iter()
+                .rev()
+                .map(|node| PackedDimension::Written { scope, node })
+                .collect(),
+            unpacked: Vec::new(),
+        }
+    }
 }
 
 /// A type as a declaration writes it (IEEE 1800 §8.25): the class, the
@@ -62,6 +144,7 @@ pub(super) struct PendingType {
 /// parameter assignment, the bindings of its type and value parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct TypeRef {
+    pub shape: ArrayShape,
     pub name: TypeName,
     /// Actual parameters, including those of an enclosing class.
     pub arguments: ClassBindings,
@@ -73,6 +156,9 @@ pub(super) enum TypeName {
     Inline {
         scope: ScopeId,
         node: SyntaxNode,
+        /// The fields of a struct or union, or the literals of an enum
+        /// declared in `scope` (§6.19). Built-in types have no member scope.
+        members: Option<ScopeId>,
     },
     /// The concrete type of a parameter in an elaborated module instance.
     Resolved(Box<crate::typing::DataType>),
@@ -80,6 +166,14 @@ pub(super) enum TypeName {
 }
 
 impl TypeRef {
+    pub(super) fn unknown() -> Self {
+        Self {
+            shape: ArrayShape::default(),
+            name: TypeName::Unknown,
+            arguments: Vec::new(),
+        }
+    }
+
     pub(super) fn symbol(&self) -> Option<SymbolId> {
         match self.name {
             TypeName::Symbol(symbol) => Some(symbol),
@@ -105,6 +199,47 @@ impl ClassArgument {
             _ => None,
         }
     }
+}
+
+/// The type an override gives a type parameter of an element (IEEE 1800
+/// §6.20.3).
+#[derive(Clone)]
+pub(super) enum TypeActual {
+    /// A type the third pass read where the override is written.
+    Read(TypeRef),
+    /// A path held at a type parameter of the element the override is
+    /// written in, `T::TD`, with the dimensions written around it. Keep
+    /// the path available to the plan while deferred references are checked.
+    /// `assignments` holds what each name of the path that writes a
+    /// parameter assignment gives, by segment, including the final name
+    /// in `T::Inner#(X)`.
+    Held {
+        path: Box<resolve::DependentScope>,
+        shape: ArrayShape,
+        assignments: HeldAssignments,
+    },
+}
+
+/// The parameter assignments the names of a held path write, each by the
+/// segment of its name.
+pub(super) type HeldAssignments = BTreeMap<usize, Vec<HeldArgument>>;
+
+/// One argument of a parameter assignment written on a name of a path held
+/// at a type parameter, `#(X)` in `T::Inner#(X)::TD` (IEEE 1800 §8.25).
+/// Which class the name denotes, and so which parameter takes the argument,
+/// is known only in each instantiation that gives the type parameter its
+/// type; what the argument itself names is read once, where it is written.
+#[derive(Clone)]
+pub(super) struct HeldArgument {
+    /// The parameter the argument names, `.X(...)`; one given by position
+    /// names none.
+    pub name: Option<String>,
+    /// The argument, absent in the empty `.X()`, which leaves the parameter
+    /// its default.
+    pub argument: Option<SyntaxNode>,
+    /// The type the argument names where it is written, for a type
+    /// parameter; `None` when it names no type.
+    pub ty: Option<TypeRef>,
 }
 
 /// The external name and local declaration at one position in an element header.
@@ -141,6 +276,12 @@ pub(super) enum BindForm {
 /// The instances of one element that a `bind` directive binds into (IEEE
 /// 1800 §23.11).
 pub(super) type BoundInstances = (ElementId, Vec<InstanceId>);
+
+/// Where a name is read: where it is written and the scope it is read in.
+/// The two differ for the instantiation of a `bind` directive alone, which
+/// is written once and read in the scope of each definition it is bound
+/// into (IEEE 1800 §23.11).
+pub(super) type ReadAt = (crate::design::Loc, ScopeId);
 
 /// The instances a `bind` directive binds into, by the element they
 /// instantiate.
@@ -191,6 +332,7 @@ pub(super) struct BoundName {
 #[derive(Clone, Copy)]
 pub(super) struct MemberQualifiers {
     pub is_static: bool,
+    pub is_rand: bool,
     pub visibility: Option<&'static str>,
 }
 
@@ -206,6 +348,7 @@ impl MemberQualifiers {
         Self {
             visibility,
             is_static: has_static_qualifier(declaration),
+            is_rand: VarDecl::cast(declaration.clone()).is_some_and(|var| var.is_rand()),
         }
     }
 }
@@ -219,8 +362,38 @@ fn has_static_qualifier(declaration: &SyntaxNode) -> bool {
         .is_some_and(|part| part.kind() == KW_static)
 }
 
+/// What a declaration outside its class completes there.
+#[derive(Clone, Copy)]
+pub(super) enum OutsideClass {
+    /// The body of a method, `function C::m` (IEEE 1800 §8.24), with the
+    /// kind of subprogram it is written as.
+    Method(ScopeKind),
+    /// The block of a constraint, `constraint C::k { ... }` (§18.5.1).
+    Constraint,
+}
+
+/// Whether a constraint declaration gives its block to a prototype of the
+/// class its name is qualified with, `constraint C::k { ... }` (IEEE 1800
+/// §18.5.1). A prototype has a simple name; the parser reports a qualified
+/// one, which stays the declaration of the constraint it names.
+pub(super) fn completes_constraint(declaration: &SyntaxNode) -> bool {
+    ast::ConstraintDecl::cast(declaration.clone()).is_some_and(|constraint| {
+        constraint.qualified_name().is_some() && !constraint.is_extern() && !constraint.is_pure()
+    })
+}
+
+/// Where a declaration names what it declares, or where it starts.
+pub(super) fn named_range(declaration: &SyntaxNode) -> TextRange {
+    declaration
+        .child_node(NAME)
+        .map_or_else(|| declaration.text_range(), |name| name.text_range())
+}
+
 pub(crate) struct Builder {
+    /// The files of the design, then that of `std` when it is read.
     pub files: Vec<File>,
+    /// The built-in package `std` (IEEE 1800 §26.7), when a file names it.
+    pub(super) std: Option<ElementId>,
     pub unit: ScopeId,
     pub elements: Vec<Element>,
     pub scopes: Vec<Scope>,
@@ -231,6 +404,8 @@ pub(crate) struct Builder {
     pub(super) instance_children: HashMap<(InstanceId, SymbolId), InstanceId>,
     /// A slot can be reached by its external name or its local declaration.
     pub(super) port_slots: HashMap<SymbolId, PortSlot>,
+    /// Matching depends on the written instance and the header it instantiates.
+    pub(super) connection_matches: HashMap<(FileId, TextRange, ElementId), Rc<Matches>>,
     pub(super) resolving_connections: Vec<resolve::ActiveConnection>,
     pub references: Vec<Reference>,
     pub diagnostics: Vec<Diagnostic>,
@@ -241,7 +416,18 @@ pub(crate) struct Builder {
     pub(super) explicit_imports: Vec<Vec<(SymbolId, SyntaxNode, FileId)>>,
     /// Global definitions occupy their own namespace (IEEE 1800 §3.13).
     pub(super) definitions: BTreeMap<String, SymbolId>,
+    /// The package name space, which unifies the packages of every
+    /// compilation unit and is apart from the name space of the
+    /// compilation-unit scope (IEEE 1800 §3.13): the search of a simple
+    /// name does not read it, and a declaration of `$unit` can share the
+    /// name of a package.
+    pub(super) packages: BTreeMap<String, SymbolId>,
     pub(super) targets: Vec<PendingTarget>,
+    /// Instantiated design elements whose callers can override a type.
+    pub(super) modules_with_type_parameters: BTreeSet<ElementId>,
+    /// Parameter lists resolved before walking function bodies. That of a
+    /// `bind` directive is one entry for each scope it is read in (§23.11).
+    pub(super) checked_parameters: BTreeSet<(resolve::Use, Option<ScopeId>)>,
     /// Scopes whose instances depend on a generate condition or loop.
     pub(super) guarded_scopes: BTreeSet<ScopeId>,
     /// The source node elaboration uses for each generated scope. A loop body
@@ -257,16 +443,89 @@ pub(crate) struct Builder {
     /// a value whose type is a type parameter is read in the specialization
     /// of the parameterized class (IEEE 1800 §8.25).
     pub(super) named_types: BTreeMap<SymbolId, TypeRef>,
-    /// Class qualifiers and the scope in which their arguments are written.
-    pub(super) class_qualifiers: BTreeMap<resolve::Use, (ScopeId, TypeRef)>,
+    /// Each declaration whose written type is a virtual interface (IEEE
+    /// 1800 §25.9), with the interface it names and the modport its type
+    /// selects, which is part of its type (§25.5).
+    pub(super) virtual_interfaces: BTreeMap<SymbolId, resolve::VirtualInterface>,
+    /// The member scopes declared by a union, where a virtual interface
+    /// is not a member (§25.9).
+    pub(super) union_members: BTreeSet<ScopeId>,
+    /// The member scope of each aggregate type written in place where a
+    /// type parameter is given its type (IEEE 1800 §8.25), by where it is
+    /// written and the scope reading it. Each bind target declares its
+    /// own members, once even if the type is read again (§23.11).
+    pub(super) inline_aggregates: HashMap<ReadAt, Option<ScopeId>>,
+    /// What declaring the members of those aggregates reported, as a name
+    /// declared twice is (§7.2, §6.19), in the order they were declared.
+    /// Only the first reading of a type declares its members, so a reading
+    /// that discards what it reports keeps what is listed here.
+    pub(super) inline_reported: Vec<Diagnostic>,
+    /// Each name a forward typedef declares, which stays one symbol
+    /// whether a definition completes it (IEEE 1800 §6.18): every
+    /// declaration of the type in the scope, each forward declaration and
+    /// the definition, in the order they are read.
+    pub(super) forward_typedefs: BTreeMap<SymbolId, Vec<TypeDeclaration>>,
+    /// The named types of the fields of those aggregates, to be read once
+    /// the declarations of every scope have been read.
+    pub(super) deferred_types: Vec<(ScopeId, PendingType)>,
+    /// Class qualifiers and type-query operands, with the scope of each use.
+    pub(super) class_type_uses: BTreeMap<crate::design::Loc, (ScopeId, TypeRef)>,
+    /// Type actuals of module parameters, kept in the scope where they are
+    /// written because the constant elaborator cannot represent class types.
+    /// The instantiation of a `bind` directive is read in the scope of each
+    /// definition it is bound into (IEEE 1800 §23.11), so an actual is one
+    /// entry for each scope that reads where it is written.
+    pub(super) module_type_actuals: BTreeMap<ReadAt, TypeActual>,
+    /// Actual arguments at instances placed by a bind, whose hierarchy is
+    /// absent from the elaboration plan. Names are resolved in the target.
+    pub(super) bound_arguments: HashMap<InstanceId, ClassBindings>,
+    /// The type actuals among them that are held at a type parameter of the
+    /// bind target, which each instantiation of the target gives its type.
+    pub(super) bound_held_types: HashMap<InstanceId, Vec<(SymbolId, TypeActual)>>,
+    /// The instance of the interface an interface port is connected to in
+    /// the instance that reads the port, and that interface, as the last
+    /// connection read found them (§25.3): a member of the interface is
+    /// declared against the parameters of that instance.
+    pub(super) port_instances: HashMap<(SymbolId, Option<InstanceId>), (InstanceId, ElementId)>,
     /// Member reads whose implicit object or visibility depends on specialization.
     pub(super) scoped_members: BTreeMap<resolve::Use, resolve::ScopedMember>,
+    /// Member reads through a value whose type a type parameter of an
+    /// enclosing generic class gives (§8.25), read once the specializations
+    /// the design uses are known.
+    pub(super) dependent_members: BTreeMap<resolve::Use, resolve::DependentMember>,
+    /// Constructors whose target or visibility depends on the reader's
+    /// class specialization (§8.7, §8.18, §8.25).
+    pub(super) dependent_news: BTreeMap<resolve::Use, resolve::DependentNew>,
+    /// A `new` assigned through a dotted path whose names are held for the
+    /// specializations of a generic class, read once they resolve there.
+    pub(super) held_news: Vec<(ScopeId, FileId, SyntaxNode)>,
+    /// Paths that name a type parameter of a generic class or of an
+    /// element with a type parameter, `T::new` and `T::P`, or name it after
+    /// a class qualifier that uses the enclosing bindings, such as
+    /// `Box::T::new` or `Box#(T)::T::new` in `Box` (§8.25, §8.25.1,
+    /// §6.20.3), read in each specialization or instantiation used. A path
+    /// the instantiation of a `bind` directive writes is one entry for each
+    /// definition the directive is bound into, whose own type parameter it
+    /// names there (§23.11).
+    pub(super) dependent_scopes: BTreeMap<ReadAt, resolve::DependentScope>,
+    /// `extends` clauses that name a type parameter of the header of the
+    /// class they are written in, `extends T` (§8.25, §8.13), checked in
+    /// each specialization of the class the design uses.
+    pub(super) dependent_bases: Vec<resolve::DependentBase>,
+    /// The declaration reached by a path in each instance and the parameters
+    /// in which to read its type when the path is assigned a `new` (§8.7).
+    pub(super) member_bindings: BTreeMap<resolve::Use, Vec<(SymbolId, ClassBindings)>>,
     pub(super) member_qualifiers: HashMap<SymbolId, MemberQualifiers>,
     /// Static property declarations have no implicit object in their initializers.
     pub(super) static_property_ranges: BTreeMap<(FileId, TextSize), TextSize>,
     pub(super) variable_lifetimes: BTreeMap<SymbolId, bool>,
     /// Non-ANSI ports whose net or variable declaration may appear separately.
     split_ports: BTreeSet<SymbolId>,
+    /// The input ports whose header declaration gives them a default value,
+    /// `input logic a = 1'b0` (IEEE 1800 §23.2.2.4). A `.*` that finds no
+    /// name of such a port in the instantiating scope reports nothing and
+    /// the port takes its default (§23.3.2.4).
+    pub(super) defaulted_ports: BTreeSet<SymbolId>,
     /// The type names the third pass has read, so that the walk of names
     /// does not read them again.
     pub(super) typed: Vec<SyntaxNode>,
@@ -283,6 +542,7 @@ pub(crate) struct Builder {
     /// as the actual of an array port, which may name a modport of a
     /// subarray, or of one interface port. Either shall not resolve through
     /// an arrayed instance or a generate block (§25.3).
+    /// A system call operand can also name a type (§20.6).
     pub(super) actual_uses: HashMap<(FileId, TextRange), resolve::PathUse>,
     /// The elaboration plan of the design, from its top-level elements, when
     /// name resolution reads it: the generate scopes active in each instance
@@ -296,14 +556,23 @@ pub(crate) struct Builder {
     pub(super) instance_scopes: Vec<Vec<plan::ScopeId>>,
     /// Lexical uses collected before resolving names in pass order.
     pub(super) wildcard_uses: Option<Vec<(resolve::Use, resolve::OrderedUse)>>,
-    /// The declarations of methods outside their class, `function C::m`
-    /// (IEEE 1800 §8.24), each with the scope it is written in, its file and
-    /// the kind of subprogram it is, to give its body to the prototype the
-    /// class declares.
-    pub(super) out_of_block: Vec<(ScopeId, FileId, SyntaxNode, ScopeKind)>,
+    /// The declarations of methods and constraints outside their class,
+    /// `function C::m` (IEEE 1800 §8.24) and `constraint C::k { ... }`
+    /// (§18.5.1), each with the scope it is written in, its file and what it
+    /// completes, to give its body to the prototype the class declares.
+    pub(super) out_of_block: BTreeMap<ScopeId, Vec<(FileId, SyntaxNode, OutsideClass)>>,
     /// The scope of each method whose body is written outside its class,
     /// and that body with its file.
     pub(super) out_of_block_bodies: BTreeMap<ScopeId, (SyntaxNode, FileId, ScopeId)>,
+    /// The prototype of each constraint whose block is written outside its
+    /// class (§18.5.1), and the declaration that gives the block with its
+    /// file. A constraint has no scope of its own: the block is read in the
+    /// scope of the class.
+    pub(super) out_of_block_constraints: BTreeMap<SymbolId, (SyntaxNode, FileId)>,
+    /// The class and the member each refused declaration outside a class
+    /// names, as it writes them: the prototype it names is not reported a
+    /// second time, for the body it is then without.
+    pub(super) refused_outside: BTreeSet<(String, String)>,
     /// The prototypes a class declares with `extern`, whose body a
     /// declaration outside the class gives (IEEE 1800 §8.24).
     pub(super) extern_methods: BTreeSet<SymbolId>,
@@ -328,6 +597,11 @@ pub(crate) struct Builder {
     /// The range of the expression of a `with` filter of a coverpoint bin,
     /// in which `item` is the candidate value (IEEE 1800 §19.5.1.1).
     pub(super) item_in: Option<TextRange>,
+    /// Lexically nested iterator names of array method predicates (§7.12).
+    pub(super) array_iterators: Vec<resolve::ArrayIterator>,
+    /// The inline constraints whose constraint blocks are being read, the
+    /// innermost last (§18.7).
+    pub(super) inline_constraints: Vec<resolve::InlineConstraint>,
     /// The range of the expression of a `with` filter of a cross's bin,
     /// and the cross: the coverpoints it lists stand for the crossed values
     /// in it (IEEE 1800 §19.6.1.2).
@@ -343,6 +617,28 @@ pub(crate) struct Builder {
     /// written: one with no name has a symbol too, which no name reaches
     /// (IEEE 1800 §19.5, §19.6).
     pub(super) coverage_owner: BTreeMap<(FileId, TextSize), SymbolId>,
+    /// How deep the walk of names recurses at this point. A chain of
+    /// operators or of members is read without recursing; the depth counts
+    /// the constructs a function of their own reads.
+    pub(super) walk_depth: usize,
+    /// The deepest the walk recurses: `MAX_WALK_DEPTH`, which a test lowers.
+    pub(super) walk_depth_limit: usize,
+    /// Whether this walk reported a nesting past the limit, so that it
+    /// reports one once.
+    pub(super) depth_reported: bool,
+    /// The scope of the loop variables of each `foreach` of a constraint
+    /// (IEEE 1800 §18.5.8.1), by where it is written and the scope it is
+    /// written in. The third pass declares it where it reads the loop, and
+    /// a later pass reads the same scope.
+    pub(super) constraint_loops: BTreeMap<ReadAt, ScopeId>,
+    /// Each call of the `randomize` built into every object, by where its
+    /// name is written (IEEE 1800 §18.11): the scope of the class of the
+    /// object, and whether the type of the object depends on a type
+    /// parameter, which reads the arguments in each specialization.
+    pub(super) randomized: BTreeMap<resolve::Use, resolve::Randomized>,
+    /// Each call of the scope randomize function, by where its name is
+    /// written (IEEE 1800 §18.12).
+    pub(super) scope_randomize: BTreeSet<resolve::Use>,
 }
 
 /// The body name in an explicit header port of the form `.external(internal)`.
@@ -366,7 +662,7 @@ fn plain_port_name(path: &SyntaxNode) -> Option<SyntaxNode> {
 
 impl Builder {
     /// Collect the declarations and index their scopes before name resolution.
-    fn collect(sources: Vec<SourceFile>) -> Self {
+    pub(super) fn collect(sources: Vec<SourceFile>) -> Self {
         let files: Vec<File> = sources
             .into_iter()
             .map(|source| File {
@@ -376,6 +672,7 @@ impl Builder {
             .collect();
         let mut builder = Self {
             files,
+            std: None,
             unit: 0,
             elements: Vec::new(),
             scopes: Vec::new(),
@@ -384,13 +681,17 @@ impl Builder {
             sites_of: Vec::new(),
             instance_children: HashMap::new(),
             port_slots: HashMap::new(),
+            connection_matches: HashMap::new(),
             resolving_connections: Vec::new(),
             references: Vec::new(),
             diagnostics: Vec::new(),
             base_reported: HashMap::new(),
             explicit_imports: Vec::new(),
             definitions: BTreeMap::new(),
+            packages: BTreeMap::new(),
             targets: Vec::new(),
+            modules_with_type_parameters: BTreeSet::new(),
+            checked_parameters: BTreeSet::new(),
             guarded_scopes: BTreeSet::new(),
             generate_sources: BTreeMap::new(),
             loop_indices: BTreeMap::new(),
@@ -399,12 +700,29 @@ impl Builder {
             types: Vec::new(),
             type_bindings: BTreeMap::new(),
             named_types: BTreeMap::new(),
+            virtual_interfaces: BTreeMap::new(),
+            union_members: BTreeSet::new(),
+            forward_typedefs: BTreeMap::new(),
+            inline_aggregates: HashMap::new(),
+            inline_reported: Vec::new(),
+            deferred_types: Vec::new(),
             scoped_members: BTreeMap::new(),
-            class_qualifiers: BTreeMap::new(),
+            dependent_members: BTreeMap::new(),
+            dependent_news: BTreeMap::new(),
+            held_news: Vec::new(),
+            dependent_scopes: BTreeMap::new(),
+            dependent_bases: Vec::new(),
+            member_bindings: BTreeMap::new(),
+            class_type_uses: BTreeMap::new(),
+            module_type_actuals: BTreeMap::new(),
+            bound_arguments: HashMap::new(),
+            bound_held_types: HashMap::new(),
+            port_instances: HashMap::new(),
             member_qualifiers: HashMap::new(),
             static_property_ranges: BTreeMap::new(),
             variable_lifetimes: BTreeMap::new(),
             split_ports: BTreeSet::new(),
+            defaulted_ports: BTreeSet::new(),
             typed: Vec::new(),
             binding_ports: false,
             implicit_ports: Vec::new(),
@@ -412,8 +730,10 @@ impl Builder {
             plan: None,
             instance_scopes: Vec::new(),
             wildcard_uses: None,
-            out_of_block: Vec::new(),
+            out_of_block: BTreeMap::new(),
             out_of_block_bodies: BTreeMap::new(),
+            out_of_block_constraints: BTreeMap::new(),
+            refused_outside: BTreeSet::new(),
             extern_methods: BTreeSet::new(),
             binds: Vec::new(),
             bound: BTreeMap::new(),
@@ -422,13 +742,22 @@ impl Builder {
             config_lens: None,
             checker_scope: None,
             item_in: None,
+            array_iterators: Vec::new(),
+            inline_constraints: Vec::new(),
             crossed_in: None,
             in_bins: None,
             coverage_options: BTreeSet::new(),
             coverage_owner: BTreeMap::new(),
+            walk_depth: 0,
+            walk_depth_limit: resolve::MAX_WALK_DEPTH,
+            depth_reported: false,
+            constraint_loops: BTreeMap::new(),
+            randomized: BTreeMap::new(),
+            scope_randomize: BTreeSet::new(),
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();
+        builder.declare_std();
         builder.declare_unit();
         // A package is built before what imports it.
         // Elements appended while building (nested classes) are built where
@@ -447,7 +776,6 @@ impl Builder {
         for (element, owner, item) in std::mem::take(&mut builder.modport_items) {
             builder.define_modport(element, owner, &item);
         }
-        builder.resolve_out_of_block();
         builder.index_scopes();
         builder
     }
@@ -458,8 +786,13 @@ impl Builder {
         builder.diagnostics.sort_by(|a, b| {
             (a.file, a.range.start, a.range.end).cmp(&(b.file, b.range.start, b.range.end))
         });
+        // The names of `std` are none of the files'.
+        if let Some(std) = builder.std_file() {
+            builder.references.retain(|name| name.file != std);
+        }
         let Builder {
             files,
+            std,
             unit,
             elements,
             scopes,
@@ -471,6 +804,7 @@ impl Builder {
         } = builder;
         Design {
             files,
+            std,
             unit,
             elements,
             scopes,
@@ -481,7 +815,7 @@ impl Builder {
         }
     }
 
-    fn new_scope(
+    pub(super) fn new_scope(
         &mut self,
         kind: ScopeKind,
         name: Option<String>,
@@ -556,8 +890,13 @@ impl Builder {
         let definition = scope == self.unit
             && matches!(kind, SymbolKind::Element(id)
             if self.elements[id].kind.is_instantiated() || self.elements[id].kind == ElementKind::Primitive);
+        let package = scope == self.unit
+            && matches!(kind, SymbolKind::Element(id)
+            if self.elements[id].kind == ElementKind::Package);
         let names = if definition {
             &mut self.definitions
+        } else if package {
+            &mut self.packages
         } else if kind == SymbolKind::PortAlias {
             let element = self.scopes[scope]
                 .element
@@ -580,19 +919,32 @@ impl Builder {
             if both_imports {
                 return Some(first);
             }
+            // A class is the definition of a forward typedef of its name
+            // declared before it in the scope (IEEE 1800 §6.18, §8.27): the
+            // forward declaration stays the symbol of the name, which is
+            // declared from there on and is the class from here on.
+            if let SymbolKind::Element(element) = kind {
+                if self.elements[element].kind == ElementKind::Class
+                    && self.completes_forward_typedef(first, file, &node)
+                {
+                    self.symbols[first].kind = kind;
+                    return Some(first);
+                }
+            }
             let first = &self.symbols[first];
+            let (first_file, first_node) = first.declared_from();
             let message = if matches!(&first_kind, SymbolKind::Imported { .. })
                 || matches!(&kind, SymbolKind::Imported { .. })
             {
                 format!(
                     "`{name}` is imported into this scope and also declared here; the import is at {}",
-                    self.position(first.file, first.node.text_range())
+                    self.position(first_file, first_node.text_range())
                 )
             } else {
                 format!(
                     "`{name}` is already declared in this scope as {}; the first declaration is at {}",
                     first_kind.as_str(),
-                    self.position(first.file, first.node.text_range())
+                    self.position(first_file, first_node.text_range())
                 )
             };
             self.error(file, node.text_range(), message);
@@ -605,11 +957,38 @@ impl Builder {
             scope,
             file,
             node,
+            forward: None,
             members: None,
             array: false,
         });
         names.insert(name.to_owned(), id);
+        self.declare_index_keys(scope, file, id);
         Some(id)
+    }
+
+    /// Declares an inline associative key in its lexical scope along with
+    /// the array `symbol` declares. Hierarchical uses may be walked before
+    /// this declaration.
+    fn declare_index_keys(&mut self, scope: ScopeId, file: FileId, symbol: SymbolId) {
+        let declaration = self.symbols[symbol].node.clone();
+        for key in declaration
+            .child_nodes(UNPACKED_DIMENSION)
+            .filter_map(|dim| dim.child_node(DATA_TYPE).and_then(DataType::cast))
+        {
+            let members = self.inline_members(scope, file, None, &key);
+            let node = key.syntax().clone();
+            let location = resolve::source_loc(file, &node);
+            let ty = TypeRef {
+                shape: ArrayShape::of_type(scope, &key),
+                name: TypeName::Inline {
+                    scope,
+                    node,
+                    members,
+                },
+                arguments: Vec::new(),
+            };
+            self.class_type_uses.insert(location, (scope, ty));
+        }
     }
 
     fn new_element(
@@ -654,6 +1033,9 @@ impl Builder {
             exports: Vec::new(),
             base: None,
             base_arguments: Vec::new(),
+            further_bases: Vec::new(),
+            interface_class: kind == ElementKind::Class
+                && ClassDecl::from_syntax(node.clone()).is_interface(),
         });
         if let Some(symbol) = self.declare(parent, name, SymbolKind::Element(id), node, file) {
             self.symbols[symbol].members = Some(scope);
@@ -661,12 +1043,12 @@ impl Builder {
         id
     }
 
-    /// The first pass: every description of every file, by name.
+    /// The first pass: every compilation-unit definition, by name.
     fn collect_elements(&mut self) {
         for file in 0..self.files.len() {
             let root = self.files[file].parse.syntax();
             let source = ast::SourceFile::cast(root).expect("the root is a source file");
-            for description in source.descriptions() {
+            for description in source.definitions() {
                 let kind = match &description {
                     Description::Module(module) => {
                         if module.keyword() == Some("macromodule") {
@@ -692,6 +1074,36 @@ impl Builder {
                 self.new_element(kind, &name, self.unit, description.syntax().clone(), file);
             }
         }
+    }
+
+    /// Reads the built-in package `std` (IEEE 1800 §26.7) when a file names
+    /// it, as a file after the others. A package of that name the files
+    /// declare is the one `std::` reads.
+    fn declare_std(&mut self) {
+        if !self.files.iter().any(|file| builtin::is_named(&file.parse)) {
+            return;
+        }
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(builtin::SOURCE);
+        let node = parse
+            .syntax()
+            .child_node(PACKAGE_DECL)
+            .expect("the source of `std` is one package");
+        let file = self.files.len();
+        self.files.push(File {
+            name: builtin::PACKAGE.to_owned(),
+            parse,
+        });
+        let declared = self.packages.remove(builtin::PACKAGE);
+        let kind = ElementKind::Package;
+        self.std = Some(self.new_element(kind, builtin::PACKAGE, self.unit, node, file));
+        if let Some(declared) = declared {
+            self.packages.insert(builtin::PACKAGE.to_owned(), declared);
+        }
+    }
+
+    /// The file of the built-in package `std`, when it is read.
+    pub(super) fn std_file(&self) -> Option<FileId> {
+        self.std.map(|package| self.elements[package].file)
     }
 
     /// Declares what the files declare outside every description.
@@ -769,11 +1181,7 @@ impl Builder {
             let mut ty = None;
             let mut symbols = Vec::new();
             for port in ports.ports() {
-                let header = port
-                    .syntax()
-                    .children_with_tokens()
-                    .find(|child| !child.is_trivia() && child.kind() != ATTRIBUTE);
-                if header.is_some_and(|child| child.kind() != DECL_ITEM) {
+                if !port.inherits_type() {
                     self.bind_declared_type(scope, file, ty.take(), std::mem::take(&mut symbols));
                     ty = port.child(DATA_TYPE).and_then(DataType::cast);
                 }
@@ -822,12 +1230,7 @@ impl Builder {
                 let mut items = header.names();
                 // With no header of its own a declarator inherits the preceding
                 // port's type, including its interface and modport (§23.2.2.3).
-                while let Some(port) = ports.next_if(|port| {
-                    port.syntax()
-                        .children_with_tokens()
-                        .find(|child| !child.is_trivia())
-                        .is_some_and(|child| child.kind() == DECL_ITEM)
-                }) {
+                while let Some(port) = ports.next_if(ast::PortDecl::inherits_type) {
                     items.extend(port.names());
                 }
                 self.declare_port(scope, file, &header, direction, items, false);
@@ -930,6 +1333,7 @@ impl Builder {
         let body = entries.peek().is_none().then(|| params.syntax().clone());
         let mut local = body_local;
         let mut type_parameter = false;
+        let mut has_overridable_type = false;
         let mut ty = None;
         let mut symbols = Vec::new();
         for entry in entries.chain(body) {
@@ -943,13 +1347,14 @@ impl Builder {
                             } else {
                                 SymbolKind::Param { local }
                             };
-                            symbols.extend(self.declare(
-                                scope,
-                                name,
-                                kind,
-                                assign.syntax().clone(),
-                                file,
-                            ));
+                            if let Some(symbol) =
+                                self.declare(scope, name, kind, assign.syntax().clone(), file)
+                            {
+                                // The declaration groups below drain `symbols`.
+                                // Remember every successfully declared overridable type.
+                                has_overridable_type |= type_parameter && !local;
+                                symbols.push(symbol);
+                            }
                         }
                     }
                     child
@@ -983,6 +1388,11 @@ impl Builder {
                     }
                     _ => {}
                 }
+            }
+        }
+        if let Some(element) = self.scopes[scope].element {
+            if self.elements[element].kind.is_instantiated() && has_overridable_type {
+                self.modules_with_type_parameters.insert(element);
             }
         }
         self.bind_declared_type(scope, file, ty, symbols);
@@ -1059,8 +1469,21 @@ impl Builder {
             };
             self.symbols[symbol].array |= item.dimensions().next().is_some();
             if let Some(ty) = &data_type {
-                self.symbols[symbol].members =
-                    *members.get_or_insert_with(|| self.inline_members(scope, file, symbol, ty));
+                self.symbols[symbol].members = *members
+                    .get_or_insert_with(|| self.inline_members(scope, file, Some(symbol), ty));
+            }
+            // Only a header declaration gives a default: a non-ANSI
+            // declaration in the body takes no initializer (A.2.1.2).
+            if item.value().is_some()
+                && !body_declaration
+                && matches!(
+                    kind,
+                    SymbolKind::Port {
+                        direction: Direction::Input
+                    }
+                )
+            {
+                self.defaulted_ports.insert(symbol);
             }
             symbols.push(symbol);
         }
@@ -1069,32 +1492,33 @@ impl Builder {
                 node,
                 symbols,
                 interface_candidate,
-                class_type: data_type
-                    .as_ref()
-                    .and_then(|ty| ty.class_type())
-                    .map(|class| class.syntax().clone()),
+                data_type,
             });
         }
     }
 
-    /// The member scope of a type declared in place: a struct, a union or
-    /// an enum written in the declaration itself.
-    fn inline_members(
+    /// The members of a type declared in place: a struct, a union or an
+    /// enum written in the declaration itself. `owner` is the symbol whose
+    /// type it is, when a declaration writes it; `None` where a type
+    /// parameter is given the type.
+    pub(super) fn inline_members(
         &mut self,
         scope: ScopeId,
         file: FileId,
-        owner: SymbolId,
+        owner: Option<SymbolId>,
         data_type: &DataType,
     ) -> Option<ScopeId> {
         if let Some(structure) = data_type.struct_decl() {
             return Some(self.member_scope(scope, file, owner, structure.members()));
         }
         if let Some(union) = data_type.union_decl() {
-            return Some(self.member_scope(scope, file, owner, union.members()));
+            let members = self.member_scope(scope, file, owner, union.members());
+            self.union_members.insert(members);
+            return Some(members);
         }
         if let Some(enumeration) = data_type.enum_decl() {
             let members = self.new_scope(ScopeKind::Enum, None, Some(scope), None, file);
-            self.scopes[members].owner = Some(owner);
+            self.scopes[members].owner = owner;
             for literal in enumeration.names() {
                 if let Some(name) = literal.name() {
                     if let Some(range) = literal.range() {
@@ -1120,15 +1544,18 @@ impl Builder {
         None
     }
 
+    /// The scope of the members of a struct or a union written in place
+    /// (IEEE 1800 §7.2, §7.3). Its parent is the scope the type is written
+    /// in, where the types of its fields are read.
     fn member_scope(
         &mut self,
         parent: ScopeId,
         file: FileId,
-        owner: SymbolId,
+        owner: Option<SymbolId>,
         members: impl Iterator<Item = StructMember>,
     ) -> ScopeId {
         let scope = self.new_scope(ScopeKind::Struct, None, Some(parent), None, file);
-        self.scopes[scope].owner = Some(owner);
+        self.scopes[scope].owner = owner;
         for member in members {
             let mut symbols = Vec::new();
             for item in member.names() {
@@ -1210,6 +1637,12 @@ impl Builder {
             Item::Instantiation(instantiation) => {
                 let gate = instantiation.is_gate();
                 let target = instantiation.syntax().child_node(PATH_EXPR);
+                // The bare `#value` counts as a value here, though it is
+                // the delay of a primitive's instance: no primitive has a
+                // type parameter.
+                let mut parameterized_instantiation =
+                    (!instantiation.param_values(false).is_empty())
+                        .then(|| instantiation.syntax().clone());
                 for instance in instantiation.instances() {
                     let Some(name) = instance.name().map(str::to_owned) else {
                         continue;
@@ -1229,6 +1662,7 @@ impl Builder {
                             scope,
                             symbol,
                             node: target.clone(),
+                            parameterized_instantiation: parameterized_instantiation.take(),
                         });
                     }
                 }
@@ -1309,16 +1743,7 @@ impl Builder {
                 let node = sequence.syntax().clone();
                 self.declare_subprogram(scope, file, &node, ScopeKind::Block, SymbolKind::Sequence);
             }
-            Item::Constraint(constraint) => {
-                let name = constraint.name().unwrap_or_default();
-                self.declare(
-                    scope,
-                    name,
-                    SymbolKind::Constraint,
-                    constraint.syntax().clone(),
-                    file,
-                );
-            }
+            Item::Constraint(constraint) => self.declare_constraint(scope, file, &constraint),
             Item::Covergroup(covergroup) => self.build_covergroup(scope, file, &covergroup),
             Item::Checker(_) => {
                 let checker = ast::CheckerDecl::from_syntax(item.syntax().clone());
@@ -1363,6 +1788,7 @@ impl Builder {
             | Item::DefaultDisable(_)
             | Item::Assertion(_)
             | Item::Dpi(_)
+            | Item::ExternHeader(_)
             | Item::Error(_) => {}
         }
     }
@@ -1434,11 +1860,7 @@ impl Builder {
         let mut ty = None;
         let mut symbols = Vec::new();
         for port in list.child_nodes(TF_PORT).map(TfPort::from_syntax) {
-            let header = port
-                .syntax()
-                .children_with_tokens()
-                .find(|child| !child.is_trivia() && child.kind() != ATTRIBUTE);
-            if header.is_some_and(|child| child.kind() != DECL_ITEM) {
+            if !port.inherits_type() {
                 self.bind_declared_type(group, file, ty.take(), std::mem::take(&mut symbols));
                 ty = port.child(DATA_TYPE).and_then(DataType::cast);
             }
@@ -1526,11 +1948,7 @@ impl Builder {
                 node: named,
                 symbols: vec![symbol],
                 interface_candidate: false,
-                class_type: node
-                    .child_node(DATA_TYPE)
-                    .and_then(DataType::cast)
-                    .and_then(|ty| ty.class_type())
-                    .map(|class| class.syntax().clone()),
+                data_type: node.child_node(DATA_TYPE).and_then(DataType::cast),
             });
         }
     }
@@ -1629,6 +2047,7 @@ impl Builder {
             scope: group,
             file,
             node,
+            forward: None,
             members: None,
             array: false,
         });
@@ -1685,54 +2104,361 @@ impl Builder {
                 node: named.syntax().clone(),
                 symbols,
                 interface_candidate: false,
-                class_type: ty.class_type().map(|class| class.syntax().clone()),
+                data_type: Some(ty),
             });
-        } else if let Some(members) = self.inline_members(scope, file, first, &ty) {
+        } else if let Some(members) = self.inline_members(scope, file, Some(first), &ty) {
             for symbol in symbols {
                 self.symbols[symbol].members = Some(members);
+                if ty.packed_dimensions().next().is_some() {
+                    self.named_types.insert(
+                        symbol,
+                        TypeRef {
+                            shape: ArrayShape::of_type(scope, &ty),
+                            name: TypeName::Inline {
+                                scope,
+                                node: ty.syntax().clone(),
+                                members: Some(members),
+                            },
+                            arguments: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Completes the forward typedef `symbol` with the definition of its
+    /// type at `node`, a typedef or a class (IEEE 1800 §6.18, §8.27): the
+    /// symbol is that definition from here on, with its file, and stays
+    /// declared from its first forward declaration. `false`, with nothing
+    /// done, when no forward typedef declares `symbol` or a definition has
+    /// completed it already.
+    fn completes_forward_typedef(
+        &mut self,
+        symbol: SymbolId,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> bool {
+        let Some(declarations) = self.forward_typedefs.get_mut(&symbol) else {
+            return false;
+        };
+        if declarations.iter().any(|declaration| !declaration.forward) {
+            return false;
+        }
+        declarations.push(TypeDeclaration {
+            file,
+            node: node.clone(),
+            forward: false,
+            basic: None,
+        });
+        let declared = &mut self.symbols[symbol];
+        let first = (
+            std::mem::replace(&mut declared.file, file),
+            std::mem::replace(&mut declared.node, node.clone()),
+        );
+        declared.forward = None;
+        self.declared_forward(symbol, first.0, &first.1);
+        true
+    }
+
+    /// Notes the forward typedef at `node` of the type `symbol`: the name
+    /// is declared from the first of its forward declarations written
+    /// before the definition of the type (IEEE 1800 §6.18, §8.27).
+    fn declared_forward(&mut self, symbol: SymbolId, file: FileId, node: &SyntaxNode) {
+        let at = |file: FileId, node: &SyntaxNode| resolve::Use {
+            file,
+            start: node.text_range().start,
+        };
+        let declared = &mut self.symbols[symbol];
+        let (from_file, from_node) = declared.declared_from();
+        if at(file, node) < at(from_file, from_node) {
+            declared.forward = Some((file, node.clone()));
+        }
+    }
+
+    /// What the definition of the type `symbol` defines, for the basic data
+    /// type a forward declaration of it names (IEEE 1800 §6.18): the class
+    /// or the interface class a class is, the struct, the union or the enum
+    /// a typedef writes, and what the type a typedef names defines, through
+    /// each typedef in turn. A definition with a dimension defines an array
+    /// of its element, and one of a built-in type none of the basic data
+    /// types. `None` when the type is not known here: a type parameter, the
+    /// type of an expression, a name that did not resolve, an alias cycle
+    /// or a forward declaration nothing completes. A typedef is followed
+    /// through the type the third pass has read for it, so one that pass
+    /// has not reached is not known here either.
+    pub(super) fn defined_as(&self, mut symbol: SymbolId) -> Option<Declared> {
+        let mut visited = BTreeSet::new();
+        while visited.insert(symbol) {
+            let declaration = &self.symbols[symbol];
+            match declaration.kind {
+                SymbolKind::Element(element) => {
+                    let element = &self.elements[element];
+                    return Some(match element.kind {
+                        ElementKind::Class if element.interface_class => {
+                            Declared::Basic("interface class")
+                        }
+                        ElementKind::Class => Declared::Basic("class"),
+                        // A virtual interface.
+                        _ => Declared::Other,
+                    });
+                }
+                SymbolKind::Covergroup => return Some(Declared::Other),
+                SymbolKind::Typedef { .. } => {}
+                _ => return None,
+            }
+            let typedef = ast::TypedefDecl::cast(declaration.node.clone())?;
+            if typedef.is_forward() {
+                return None;
+            }
+            if declaration
+                .node
+                .child_nodes(UNPACKED_DIMENSION)
+                .next()
+                .is_some()
+            {
+                return Some(Declared::Array);
+            }
+            // A built-in type is written in the declaration itself.
+            let Some(ty) = typedef.data_type() else {
+                return Some(Declared::Other);
+            };
+            let dimensioned = ty.packed_dimensions().next().is_some();
+            let basic = if ty.struct_decl().is_some() {
+                Some("struct")
+            } else if ty.union_decl().is_some() {
+                Some("union")
+            } else if ty.enum_decl().is_some() {
+                Some("enum")
+            } else {
+                None
+            };
+            if let Some(basic) = basic {
+                return Some(if dimensioned {
+                    Declared::Array
+                } else {
+                    Declared::Basic(basic)
+                });
+            }
+            if ty.type_expression().is_some() {
+                return None;
+            }
+            if ty.type_name().is_none() {
+                return Some(Declared::Other);
+            }
+            if dimensioned {
+                return Some(Declared::Array);
+            }
+            symbol = self.named_types.get(&symbol)?.symbol()?;
+        }
+        None
+    }
+
+    /// Reports the declaration `later` of the type `name`, which says
+    /// another basic data type than the declaration `earlier` of it written
+    /// before (IEEE 1800 §6.18): "It shall be an error if a basic data type
+    /// was specified by the forward type declaration and the actual type
+    /// definition does not conform to the specified basic data type." The
+    /// report is at the later of the two and names the earlier where it is
+    /// written, with its file when that is another.
+    fn nonconforming(
+        &mut self,
+        name: &str,
+        later: (&TypeDeclaration, Declared),
+        earlier: (&TypeDeclaration, Declared),
+    ) {
+        let article = |basic: &str| {
+            if basic.starts_with(['a', 'e', 'i', 'o']) {
+                "an"
+            } else {
+                "a"
+            }
+        };
+        // What a declaration says, beside what the `other` one does.
+        let said = |(declaration, declared): (&TypeDeclaration, Declared), other: Declared| match (
+            declared, other,
+        ) {
+            (Declared::Basic(basic), _) if declaration.forward => {
+                format!("declared forward as {} {basic}", article(basic))
+            }
+            (Declared::Basic(basic), _) => format!("defined as {} {basic}", article(basic)),
+            (Declared::Array, _) => "defined as an array".to_owned(),
+            (Declared::Other, Declared::Basic(basic)) => {
+                format!("defined as a type that is not {} {basic}", article(basic))
+            }
+            (Declared::Other, _) => "defined as another type".to_owned(),
+        };
+        let position = self.position(earlier.0.file, named_range(&earlier.0.node));
+        let position = if earlier.0.file == later.0.file {
+            position
+        } else {
+            format!("{}:{position}", self.files[earlier.0.file].name)
+        };
+        self.error(
+            later.0.file,
+            named_range(&later.0.node),
+            format!(
+                "`{name}` is {}, but it is {} at {position}; the actual type definition of a forward typedef shall conform to the basic data type its forward declaration names (§6.18)",
+                said(later, earlier.1),
+                said(earlier, later.1),
+            ),
+        );
+    }
+
+    /// The rules of a forward typedef that are read once every type of the
+    /// design is resolved (IEEE 1800 §6.18). One that nothing completes in
+    /// its scope is reported at its first declaration: "The actual data
+    /// type definition of a forward typedef declaration shall be resolved
+    /// within the same local scope or generate block. It shall be an error
+    /// if the type_identifier does not resolve to a data type." And each
+    /// declaration of the type, read in the order written, conforms to the
+    /// basic data type the declarations before it name: the definition once
+    /// it is written, which is what the type is, and the first forward
+    /// declaration that names one until then. A forward declaration by name
+    /// alone conforms to any.
+    pub(super) fn check_forward_typedefs(&mut self) {
+        let forward_typedefs: Vec<(SymbolId, Vec<TypeDeclaration>)> = self
+            .forward_typedefs
+            .iter()
+            .map(|(&symbol, declarations)| (symbol, declarations.clone()))
+            .collect();
+        for (symbol, mut declarations) in forward_typedefs {
+            let name = self.symbols[symbol].name.clone();
+            // The classes of the compilation unit are read before its
+            // typedefs.
+            declarations.sort_by_key(|declaration| resolve::Use {
+                file: declaration.file,
+                start: declaration.node.text_range().start,
+            });
+            let complete = declarations.iter().any(|declaration| !declaration.forward);
+            if !complete {
+                let first = &declarations[0];
+                self.error(
+                    first.file,
+                    named_range(&first.node),
+                    format!(
+                        "`{name}` is declared forward as a typedef, and no definition of the type is declared in the scope; the actual data type definition of a forward typedef shall be resolved within the same local scope (§6.18)"
+                    ),
+                );
+            }
+            let defined = complete.then(|| self.defined_as(symbol)).flatten();
+            let mut held: Option<(usize, Declared)> = None;
+            for (index, declaration) in declarations.iter().enumerate() {
+                let said = if declaration.forward {
+                    declaration.basic.map(Declared::Basic)
+                } else {
+                    defined
+                };
+                let Some(said) = said else {
+                    continue;
+                };
+                if let Some((earlier, before)) = held {
+                    if before != said {
+                        self.nonconforming(
+                            &name,
+                            (declaration, said),
+                            (&declarations[earlier], before),
+                        );
+                    }
+                }
+                if held.is_none() || !declaration.forward {
+                    held = Some((index, said));
+                }
             }
         }
     }
 
     fn declare_typedef(&mut self, scope: ScopeId, file: FileId, typedef: &ast::TypedefDecl) {
-        let Some(name) = typedef.name().map(str::to_owned) else {
+        // Keep the written spelling for `declare`, which strips the escape
+        // when inserting the name into the scope (IEEE 1800 §5.6.1).
+        let Some(name) = typedef.name() else {
             return;
         };
-        let Some(symbol) = self.declare(
-            scope,
-            &name,
-            SymbolKind::Typedef { members: None },
-            typedef.syntax().clone(),
+        let forward = typedef.is_forward();
+        let node = typedef.syntax().clone();
+        let declaration = TypeDeclaration {
             file,
-        ) else {
+            node: node.clone(),
+            forward,
+            basic: typedef.basic_data_type().filter(|_| forward),
+        };
+        // A forward typedef of a name its scope declares as a type already
+        // is another forward declaration of that type, before or after the
+        // definition, and a definition of a name a forward typedef declared
+        // completes it: the name stays one symbol, declared from its first
+        // forward declaration on (IEEE 1800 §6.18, §8.27).
+        let mut completed = None;
+        if let Some(&existing) = self.scopes[scope].symbols.get(path::identifier_text(name)) {
+            let is_type = match self.symbols[existing].kind {
+                SymbolKind::Typedef { .. } => true,
+                SymbolKind::Element(element) => self.elements[element].kind == ElementKind::Class,
+                _ => false,
+            };
+            if forward && is_type {
+                // Without a forward declaration so far, the symbol is the
+                // definition of the type.
+                let defined = TypeDeclaration {
+                    file: self.symbols[existing].file,
+                    node: self.symbols[existing].node.clone(),
+                    forward: false,
+                    basic: None,
+                };
+                self.forward_typedefs
+                    .entry(existing)
+                    .or_insert_with(|| vec![defined])
+                    .push(declaration);
+                self.declared_forward(existing, file, &node);
+                return;
+            }
+            if !forward && self.completes_forward_typedef(existing, file, &node) {
+                self.declare_index_keys(scope, file, existing);
+                completed = Some(existing);
+            }
+        }
+        let symbol = match completed {
+            Some(symbol) => Some(symbol),
+            None => self.declare(
+                scope,
+                name,
+                SymbolKind::Typedef { members: None },
+                node,
+                file,
+            ),
+        };
+        let Some(symbol) = symbol else {
             return;
         };
+        if forward {
+            self.forward_typedefs.insert(symbol, vec![declaration]);
+        }
         let data_type = typedef.data_type();
         if let Some(named) = data_type.as_ref().and_then(DataType::type_name) {
             self.types[scope].push(PendingType {
                 node: named.syntax().clone(),
                 symbols: vec![symbol],
                 interface_candidate: false,
-                class_type: data_type
-                    .as_ref()
-                    .and_then(DataType::class_type)
-                    .map(|class| class.syntax().clone()),
+                data_type,
             });
         } else if !typedef.is_forward() {
+            let members = data_type
+                .as_ref()
+                .and_then(|data_type| self.inline_members(scope, file, Some(symbol), data_type));
             self.named_types.insert(
                 symbol,
                 TypeRef {
+                    shape: data_type.as_ref().map_or_else(
+                        || ArrayShape::of_node(scope, typedef.syntax()),
+                        |ty| ArrayShape::of_type(scope, ty),
+                    ),
                     name: TypeName::Inline {
                         scope,
                         node: typedef.syntax().clone(),
+                        members,
                     },
                     arguments: Vec::new(),
                 },
             );
-            if let Some(members) = data_type
-                .as_ref()
-                .and_then(|data_type| self.inline_members(scope, file, symbol, data_type))
-            {
+            if let Some(members) = members {
                 self.symbols[symbol].members = Some(members);
                 self.symbols[symbol].kind = SymbolKind::Typedef {
                     members: Some(members),
@@ -1746,8 +2472,7 @@ impl Builder {
             let Some(package) = item.package().map(str::to_owned) else {
                 continue;
             };
-            let package = resolve::element_named(self, &package)
-                .filter(|&element| self.elements[element].kind == ElementKind::Package);
+            let package = self.package_named(&package);
             if item.is_wildcard() {
                 let node = item.syntax().clone();
                 self.scopes[scope].wildcard_imports.push(WildcardImport {
@@ -1902,7 +2627,11 @@ impl Builder {
         // declared here: its scope is the class, which declares the
         // prototype it gives its body to (IEEE 1800 §8.24).
         if name_node.child_node(PATH_EXPR).is_some() {
-            self.out_of_block.push((scope, file, node.clone(), kind));
+            self.out_of_block.entry(scope).or_default().push((
+                file,
+                node.clone(),
+                OutsideClass::Method(kind),
+            ));
             return None;
         }
         let name = path::identifier(&name_node)?;
@@ -1912,6 +2641,35 @@ impl Builder {
         if matches!(kind, ScopeKind::Function | ScopeKind::Task) {
             self.symbols[symbol].members = Some(inner);
         }
+        // A named return type is a use of that type even if no variable of
+        // that type is declared in the subprogram.
+        if kind == ScopeKind::Function {
+            if let Some(ty) = node.child_node(DATA_TYPE).and_then(DataType::cast) {
+                if ty.type_name().is_some() {
+                    self.bind_declared_type(inner, file, Some(ty), vec![symbol]);
+                } else if let Some(members) = self.inline_members(scope, file, Some(symbol), &ty) {
+                    // An inline return type is declared in the enclosing
+                    // scope, including its enum literals (§6.19).
+                    // An aggregate written in place as the return type gives
+                    // the result of a call its members (§7.2, §6.19), read
+                    // through the type of the result alone: the subprogram's
+                    // own scope stays what its name denotes.
+                    let node = ty.syntax().clone();
+                    self.named_types.insert(
+                        symbol,
+                        TypeRef {
+                            shape: ArrayShape::of_type(scope, &ty),
+                            name: TypeName::Inline {
+                                scope,
+                                node,
+                                members: Some(members),
+                            },
+                            arguments: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
         for list in node
             .children()
             .filter(|child| matches!(child.kind(), ARG_LIST | BLOCK_ITEM))
@@ -1919,11 +2677,7 @@ impl Builder {
             let mut ty = None;
             let mut symbols = Vec::new();
             for port in list.child_nodes(TF_PORT).map(TfPort::from_syntax) {
-                let header = port
-                    .syntax()
-                    .children_with_tokens()
-                    .find(|child| !child.is_trivia() && child.kind() != ATTRIBUTE);
-                if header.is_some_and(|child| child.kind() != DECL_ITEM) {
+                if !port.inherits_type() {
                     self.bind_declared_type(inner, file, ty.take(), std::mem::take(&mut symbols));
                     ty = port.child(DATA_TYPE).and_then(DataType::cast);
                 }
@@ -1946,13 +2700,64 @@ impl Builder {
         Some(symbol)
     }
 
+    /// Declares a constraint or its prototype. One written outside its
+    /// class, `constraint C::k { ... }`, is not declared here: it gives its
+    /// block to the prototype the class declares (IEEE 1800 §18.5.1).
+    fn declare_constraint(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        constraint: &ast::ConstraintDecl,
+    ) {
+        let node = constraint.syntax().clone();
+        if completes_constraint(&node) {
+            self.out_of_block.entry(scope).or_default().push((
+                file,
+                node,
+                OutsideClass::Constraint,
+            ));
+            return;
+        }
+        let name = constraint.name().unwrap_or_default();
+        self.declare(scope, name, SymbolKind::Constraint, node, file);
+    }
+
     fn build_class(&mut self, scope: ScopeId, class: &ClassDecl) {
         let file = self.scopes[scope].file;
+        // Whether the class is an interface class is read once, from the
+        // flag its element stores: finding the keyword walks the children of
+        // the class, its items included, so asking per item is quadratic in
+        // the items of every class.
+        let interface = self.scopes[scope]
+            .element
+            .is_some_and(|element| self.elements[element].interface_class);
+        // An interface class shall not be nested within another class
+        // (§8.26).
+        if interface {
+            let outer = self.scopes[scope]
+                .parent
+                .filter(|&outer| self.scopes[outer].kind == ScopeKind::Class);
+            if let Some(outer) = outer {
+                self.error(
+                    file,
+                    named_range(class.syntax()),
+                    format!(
+                        "interface class `{}` is nested in class `{}`; an interface class shall not be nested within another class (§8.26)",
+                        class.name().unwrap_or_default(),
+                        self.scopes[outer].name.clone().unwrap_or_default()
+                    ),
+                );
+            }
+        }
 
         if let Some(params) = class.parameters() {
             self.declare_params(scope, file, &params, false);
         }
+        let name = class.name().unwrap_or_default();
         for item in class.items().collect::<Vec<_>>() {
+            if interface {
+                self.check_interface_class_item(file, name, &item);
+            }
             match item.kind() {
                 ast::ClassItemKind::Method(method) => {
                     if let Some(body) = method.body() {
@@ -1975,14 +2780,7 @@ impl Builder {
                 }
                 ast::ClassItemKind::Property(property) => self.declare_var(scope, file, &property),
                 ast::ClassItemKind::Constraint(constraint) => {
-                    let name = constraint.name().unwrap_or_default();
-                    self.declare(
-                        scope,
-                        name,
-                        SymbolKind::Constraint,
-                        constraint.syntax().clone(),
-                        file,
-                    );
+                    self.declare_constraint(scope, file, &constraint);
                 }
                 ast::ClassItemKind::Param(param) => self.declare_params(scope, file, &param, false),
                 ast::ClassItemKind::Typedef(typedef) => self.declare_typedef(scope, file, &typedef),
@@ -2002,6 +2800,117 @@ impl Builder {
                 ast::ClassItemKind::Error(_) => {}
             }
         }
+    }
+
+    /// What an interface class may contain (IEEE 1800 §8.26, Syntax 8-3):
+    /// type declarations, pure virtual methods, parameter declarations and
+    /// the empty item. A method is `pure virtual method_prototype ;`: both
+    /// keywords in that order, no other qualifier, and the prototype of a
+    /// function or a task, which a constructor is not. A property, an event
+    /// included, a method written another way, a constraint block, a
+    /// covergroup, a nested class, an import declaration and any other item
+    /// the parser read are each reported at the item.
+    fn check_interface_class_item(&mut self, file: FileId, class: &str, item: &ast::ClassItem) {
+        const ONLY: &str =
+            "an interface class shall only contain pure virtual methods, type declarations and parameter declarations (§8.26)";
+        const METHOD: &str =
+            "a method of an interface class is `pure virtual method_prototype ;` (§8.26, Syntax 8-3)";
+        let (range, message) = match item.kind() {
+            ast::ClassItemKind::Method(method) => {
+                let named = method
+                    .body()
+                    .and_then(|body| body.syntax().child_node(NAME));
+                let name = named.as_ref().and_then(path::identifier).unwrap_or_default();
+                let range = named.as_ref().map_or_else(
+                    || item.syntax().text_range(),
+                    SyntaxNode::text_range,
+                );
+                // The qualifiers are the tokens written before the
+                // `function` or the `task`, in the order they are written.
+                let qualifiers: Vec<_> = method
+                    .syntax()
+                    .children_with_tokens()
+                    .filter_map(|part| match part {
+                        SyntaxElement::Token(token) if !token.is_trivia() => Some(token),
+                        _ => None,
+                    })
+                    .collect();
+                let constructor = named
+                    .as_ref()
+                    .and_then(SyntaxNode::first_token)
+                    .is_some_and(|token| token.kind() == KW_new);
+                let message = if !(method.is_pure() && method.is_virtual()) {
+                    format!("`{name}` is a method of interface class `{class}` that is not pure virtual; {ONLY}")
+                } else if constructor {
+                    format!("`new` is a constructor of interface class `{class}`; a constructor is not the prototype of a function or a task, and {METHOD}")
+                } else if !qualifiers
+                    .iter()
+                    .map(|qualifier| qualifier.kind())
+                    .eq([KW_pure, KW_virtual])
+                {
+                    let written = qualifiers
+                        .iter()
+                        .map(|qualifier| qualifier.text())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("`{name}` is a method of interface class `{class}` written `{written}`; {METHOD}")
+                } else {
+                    return;
+                };
+                (range, message)
+            }
+            ast::ClassItemKind::Property(property) => (
+                named_range(property.syntax()),
+                format!("a property of interface class `{class}`; {ONLY}"),
+            ),
+            ast::ClassItemKind::Constraint(constraint) => (
+                named_range(constraint.syntax()),
+                format!(
+                    "`{}` is a constraint block of interface class `{class}`; a constraint block shall not be declared in an interface class (§8.26)",
+                    constraint.name().unwrap_or_default()
+                ),
+            ),
+            ast::ClassItemKind::Class(nested) => (
+                named_range(nested.syntax()),
+                format!(
+                    "`{}` is a class nested in interface class `{class}`; a nested class shall not be declared in an interface class (§8.26)",
+                    nested.name().unwrap_or_default()
+                ),
+            ),
+            ast::ClassItemKind::Covergroup(covergroup) => (
+                named_range(covergroup.syntax()),
+                format!(
+                    "`{}` is a covergroup of interface class `{class}`; a covergroup shall not be declared in an interface class (§8.26)",
+                    covergroup.name().unwrap_or_default()
+                ),
+            ),
+            // Package import items name a package. DPI imports name none.
+            ast::ClassItemKind::Import(import)
+                if import.items().any(|imported| imported.package().is_some()) =>
+            {
+                (
+                    item.syntax().text_range(),
+                    format!("an import declaration in interface class `{class}`; {ONLY}"),
+                )
+            }
+            // An event is a data type (§6.17), so a declaration of one is a
+            // property, which the class item reader gives no kind of its
+            // own.
+            ast::ClassItemKind::Error(node) if node.kind() == EVENT_DECL => (
+                named_range(&node),
+                format!("a property of interface class `{class}`; {ONLY}"),
+            ),
+            // Anything else the parser read as an item: a net, a process, a
+            // continuous assignment, an export declaration. The empty item
+            // has no node and is legal, and an item the parser could not
+            // read is its to report.
+            ast::ClassItemKind::Error(node) if node != *item.syntax() && node.kind() != ERROR => (
+                item.syntax().text_range(),
+                format!("an item of interface class `{class}` that an interface class may not contain; {ONLY}"),
+            ),
+            _ => return,
+        };
+        self.error(file, range, message);
     }
 
     fn declare_generate(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
@@ -2042,13 +2951,32 @@ impl Builder {
                     if let Some((node, text)) =
                         genvar.and_then(|node| path::identifier(&node).map(|text| (node, text)))
                     {
-                        if spec
-                            .descendant_tokens()
-                            .any(|token| token.kind() == KW_genvar)
-                        {
-                            self.declare(inner, &text, SymbolKind::Genvar, node, file);
+                        // Each block of the loop declares an implicit
+                        // localparam of the genvar's name (§27.4), for a
+                        // genvar declared in the loop header as for one
+                        // declared before the loop.
+                        let at = node.text_range();
+                        self.declare(inner, &text, SymbolKind::Genvar, node, file);
+                        self.loop_indices.insert(inner, text.clone());
+                        // Inside a block of the loop that name is the
+                        // localparam, so a loop nested in the block cannot
+                        // use the same genvar (§27.4). A loop whose header
+                        // declares a genvar of its own can.
+                        let declares = spec.child_node(BLOCKING_ASSIGN).is_some_and(|init| {
+                            init.descendant_tokens()
+                                .any(|token| token.kind() == KW_genvar)
+                        });
+                        if !declares && self.enclosing_loop(scope, &text) {
+                            self.error(
+                                file,
+                                at,
+                                format!(
+                                    "`{text}` is the index of an enclosing loop generate \
+                                     construct: two nested loop generate constructs cannot use \
+                                     the same genvar"
+                                ),
+                            );
                         }
-                        self.loop_indices.insert(inner, text);
                     }
                 }
                 if let Some(block) = block {
@@ -2064,6 +2992,29 @@ impl Builder {
             }
             _ => {}
         }
+    }
+
+    /// Whether a loop generate construct whose index is `name` encloses
+    /// `scope`: the generate blocks and the conditionals between the two
+    /// loops do not end the nesting, and a design element does (§27.4).
+    fn enclosing_loop(&self, scope: ScopeId, name: &str) -> bool {
+        let mut current = Some(scope);
+        while let Some(id) = current {
+            match self.scopes[id].kind {
+                ScopeKind::GenerateLoop | ScopeKind::GenerateBlock => {
+                    if self
+                        .loop_indices
+                        .get(&id)
+                        .is_some_and(|declared| declared == name)
+                    {
+                        return true;
+                    }
+                    current = self.scopes[id].parent;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     // Directly nested conditionals (including else-if) form one set of
@@ -2194,9 +3145,87 @@ impl Builder {
     /// Declares the blocks of the statements under `node`, each in a scope
     /// of its own: a named block is reached by hierarchical name, and what
     /// a block declares is not visible outside it.
+    ///
+    /// The nodes still to read sit in a work list, one level of the tree
+    /// per entry, and not in a stack frame per level: every node under a
+    /// statement is read down to its operands, and a chain of operators is
+    /// as deep as it is long.
     pub(super) fn walk_statements(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
-        for child in node.children() {
-            self.statement_node(scope, file, child);
+        let mut levels = vec![(scope, node.children())];
+        while let Some((scope, children)) = levels.last_mut() {
+            let Some(child) = children.next() else {
+                levels.pop();
+                continue;
+            };
+            let scope = *scope;
+            // The scope the children of `child` are read in, with `child`.
+            let next = match child.kind() {
+                FOR_STMT
+                    if !child
+                        .child_node(FOR_SPEC)
+                        .is_some_and(|spec| spec.child_node(VAR_DECL).is_some()) =>
+                {
+                    Some((scope, child))
+                }
+                FOR_STMT | FOREACH_STMT => {
+                    let inner = self.new_scope(
+                        ScopeKind::Block,
+                        None,
+                        Some(scope),
+                        Some(child.clone()),
+                        file,
+                    );
+                    if child.kind() == FOR_STMT {
+                        if let Some(spec) = child.child_node(FOR_SPEC) {
+                            for var in spec.child_nodes(VAR_DECL) {
+                                self.declare_var(inner, file, &VarDecl::from_syntax(var));
+                            }
+                        }
+                    } else if let Some(foreach) = ast::ForeachStmt::cast(child.clone()) {
+                        for name in foreach.loop_variables() {
+                            self.declare(inner, name, SymbolKind::Var, child.clone(), file);
+                        }
+                    }
+                    Some((inner, child))
+                }
+                STMT => {
+                    let statement = ast::Stmt::from_syntax(child.clone());
+                    match statement.block_scope() {
+                        None => Some((scope, child)),
+                        Some((block, label_node)) => {
+                            let label = label_node.as_ref().and_then(path::identifier);
+                            let inner = self.new_scope(
+                                ScopeKind::Block,
+                                label.clone(),
+                                Some(scope),
+                                Some(block.clone()),
+                                file,
+                            );
+                            if let Some((label, label_node)) = label.as_ref().zip(label_node) {
+                                let declaration_scope = self.block_label_scope(scope);
+                                if let Some(symbol) = self.declare(
+                                    declaration_scope,
+                                    label,
+                                    SymbolKind::Scope,
+                                    label_node,
+                                    file,
+                                ) {
+                                    self.symbols[symbol].members = Some(inner);
+                                }
+                            }
+                            for item in block.child_nodes(BLOCK_ITEM) {
+                                self.declare_item(inner, file, Item::from_node(item));
+                            }
+                            Some((inner, block.clone()))
+                        }
+                    }
+                }
+                FUNCTION_DECL | TASK_DECL | CLASS_DECL => None,
+                _ => Some((scope, child)),
+            };
+            if let Some((scope, node)) = next {
+                levels.push((scope, node.children()));
+            }
         }
     }
 
@@ -2219,105 +3248,45 @@ impl Builder {
         scope
     }
 
-    fn statement_node(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode) {
-        match node.kind() {
-            FOR_STMT
-                if !node
-                    .child_node(FOR_SPEC)
-                    .is_some_and(|spec| spec.child_node(VAR_DECL).is_some()) =>
-            {
-                self.walk_statements(scope, file, &node);
-            }
-            FOR_STMT | FOREACH_STMT => {
-                let inner = self.new_scope(
-                    ScopeKind::Block,
-                    None,
-                    Some(scope),
-                    Some(node.clone()),
-                    file,
-                );
-                if node.kind() == FOR_STMT {
-                    if let Some(spec) = node.child_node(FOR_SPEC) {
-                        for var in spec.child_nodes(VAR_DECL) {
-                            self.declare_var(inner, file, &VarDecl::from_syntax(var));
-                        }
-                    }
-                } else if let Some(foreach) = ast::ForeachStmt::cast(node.clone()) {
-                    for name in foreach.loop_variables() {
-                        self.declare(inner, name, SymbolKind::Var, node.clone(), file);
-                    }
-                }
-                self.walk_statements(inner, file, &node);
-            }
-            STMT => {
-                let statement = ast::Stmt::from_syntax(node.clone());
-                if let Some((block, label_node)) = statement.block_scope() {
-                    let label = label_node.as_ref().and_then(path::identifier);
-                    let inner = self.new_scope(
-                        ScopeKind::Block,
-                        label.clone(),
-                        Some(scope),
-                        Some(block.clone()),
-                        file,
-                    );
-                    if let Some((label, label_node)) = label.as_ref().zip(label_node) {
-                        let declaration_scope = self.block_label_scope(scope);
-                        if let Some(symbol) = self.declare(
-                            declaration_scope,
-                            label,
-                            SymbolKind::Scope,
-                            label_node,
-                            file,
-                        ) {
-                            self.symbols[symbol].members = Some(inner);
-                        }
-                    }
-                    for item in block.child_nodes(BLOCK_ITEM) {
-                        self.declare_item(inner, file, Item::from_node(item));
-                    }
-                    self.walk_statements(inner, file, block);
-                    return;
-                }
-                self.walk_statements(scope, file, &node);
-            }
-            FUNCTION_DECL | TASK_DECL | CLASS_DECL => {}
-            _ => self.walk_statements(scope, file, &node),
-        }
-    }
-
     /// Gives every scope the element it is written in, and the element the
     /// list of its scopes.
     fn index_scopes(&mut self) {
         for scope in 0..self.scopes.len() {
-            let mut owner = self.scopes[scope].element;
-            let mut parent = self.scopes[scope].parent;
-            while owner.is_none() {
-                match parent {
-                    Some(next) => {
-                        owner = self.scopes[next].element;
-                        parent = self.scopes[next].parent;
-                    }
-                    None => break,
+            self.index_scope(scope);
+        }
+    }
+
+    /// [`Self::index_scopes`] for one scope, for a scope the third pass
+    /// declares after the builder has indexed the others.
+    pub(super) fn index_scope(&mut self, scope: ScopeId) {
+        let mut owner = self.scopes[scope].element;
+        let mut parent = self.scopes[scope].parent;
+        while owner.is_none() {
+            match parent {
+                Some(next) => {
+                    owner = self.scopes[next].element;
+                    parent = self.scopes[next].parent;
                 }
+                None => break,
             }
-            if let Some(element) = owner {
-                self.elements[element].scopes.push(scope);
-                // The scopes of a checker exist in each instance of the
-                // element it is declared in too: its names are resolved from
-                // there (§17.2), an upward hierarchical name included.
-                let mut checker = Some(element);
-                while let Some(declared) =
-                    checker.filter(|&declared| self.elements[declared].kind == ElementKind::Checker)
-                {
-                    let around = self.scopes[self.elements[declared].scope]
-                        .parent
-                        .and_then(|parent| element_of(self, parent));
-                    let Some(around) = around else {
-                        break;
-                    };
-                    self.elements[around].scopes.push(scope);
-                    checker = Some(around);
-                }
+        }
+        if let Some(element) = owner {
+            self.elements[element].scopes.push(scope);
+            // The scopes of a checker exist in each instance of the
+            // element it is declared in too: its names are resolved from
+            // there (§17.2), an upward hierarchical name included.
+            let mut checker = Some(element);
+            while let Some(declared) =
+                checker.filter(|&declared| self.elements[declared].kind == ElementKind::Checker)
+            {
+                let around = self.scopes[self.elements[declared].scope]
+                    .parent
+                    .and_then(|parent| element_of(self, parent));
+                let Some(around) = around else {
+                    break;
+                };
+                self.elements[around].scopes.push(scope);
+                checker = Some(around);
             }
         }
     }
@@ -2463,7 +3432,11 @@ mod tests {
         );
         let mut builder = Builder::collect(vec![SourceFile::systemverilog("t.sv", source)]);
         // Exercise member lookup even if base binding rejects cycles at declaration time.
-        let reader = resolve::element_named(&builder, "Reader").unwrap();
+        let reader = builder
+            .elements
+            .iter()
+            .position(|element| element.name == "Reader")
+            .unwrap();
         builder.elements[reader].base = Some(reader);
         builder.resolve();
 
@@ -2476,6 +3449,94 @@ mod tests {
         assert_eq!(
             diagnostic.message,
             "`x` is a property of the class `Owner` that is not static, so it is read through an object, not after `::` outside the class (Owner::x)"
+        );
+    }
+
+    /// Fails unless every use of the name `text` resolved.
+    fn all_resolved(builder: &Builder, text: &str) {
+        let uses: Vec<_> = builder
+            .references
+            .iter()
+            .filter(|reference| reference.node.text() == text)
+            .collect();
+        assert!(!uses.is_empty(), "no name {text:?} in the design");
+        assert!(
+            uses.iter().all(|reference| reference.target.is_some()),
+            "{text:?} did not resolve: {:?}",
+            builder.diagnostics
+        );
+    }
+
+    #[test]
+    fn a_nesting_past_the_depth_limit_of_the_walk_is_reported_once() {
+        // The arguments of a call are read by a walk of their own, so calls
+        // nested three deep recurse three levels. Past a limit of two the
+        // outermost argument list is reported once, where the nesting is too
+        // deep, and what it holds is not read; every name around it is. No
+        // tree the parser accepts reaches `MAX_WALK_DEPTH`, so the limit is
+        // lowered here to reach the report.
+        let source = concat!(
+            "module m; int w; function int f(int x); return x; endfunction\n",
+            "initial w = f(f(f(1)));\n",
+            "endmodule\n",
+            "module n; int q; assign r = q; endmodule\n",
+        );
+        let mut builder = Builder::collect(vec![SourceFile::systemverilog("t.sv", source)]);
+        builder.walk_depth_limit = 2;
+        builder.resolve();
+
+        let [depth, undeclared] = builder.diagnostics.as_slice() else {
+            panic!("unexpected diagnostics: {:?}", builder.diagnostics);
+        };
+        let too_deep = source.find("(f(f(1)))").unwrap();
+        assert_eq!(depth.range.as_usize(), (too_deep, too_deep + 9));
+        assert_eq!(
+            depth.message,
+            "the names under this construct are not resolved: it is nested more than 2 levels, deeper than the resolver reads without overflowing the stack"
+        );
+        assert!(undeclared.message.contains("`r` is not declared"));
+        // The call is read where the nesting is too deep; the calls it
+        // holds are not.
+        let calls = builder
+            .references
+            .iter()
+            .filter(|reference| reference.node.text() == "f")
+            .count();
+        assert_eq!(calls, 1);
+        for name in ["w", "f", "x", "q"] {
+            all_resolved(&builder, name);
+        }
+    }
+
+    #[test]
+    fn a_chain_of_operators_is_not_bounded_by_the_depth_limit() {
+        // A chain of operators is read without recursing, however long, so
+        // it counts no level. A declaration, a statement and a continuous
+        // assignment are each read by one walk within the walk of the
+        // module; with the limit at that depth, a chain two thousand
+        // operators long resolves whole in each, and every name in it.
+        let chain = format!("w{}", " + w".repeat(2_000));
+        let source = format!(
+            "module m; int w; int q = {chain}; initial w = {chain}; assign r = {chain}; endmodule\n"
+        );
+        let mut builder = Builder::collect(vec![SourceFile::systemverilog("t.sv", &source)]);
+        builder.walk_depth_limit = 2;
+        builder.resolve();
+
+        let [undeclared] = builder.diagnostics.as_slice() else {
+            panic!("unexpected diagnostics: {:?}", builder.diagnostics);
+        };
+        assert!(undeclared.message.contains("`r` is not declared"));
+        all_resolved(&builder, "w");
+        let uses = builder
+            .references
+            .iter()
+            .filter(|reference| reference.node.text() == "w")
+            .count();
+        assert_eq!(
+            uses,
+            3 * 2_001 + 1,
+            "one use per operand, and the target of the statement"
         );
     }
 }

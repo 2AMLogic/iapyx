@@ -8,8 +8,8 @@
 mod common;
 
 use common::{
-    bin, dec, declared_in, eval, eval_in, eval_sv_diags, expr, hex, scope_of, scope_of_sv, typed,
-    typed_diags, with_scope,
+    bin, dec, declared_in, eval, eval_in, eval_sv, eval_sv_diags, expr, hex, scope_of, scope_of_sv,
+    typed, typed_diags, typed_sv, with_scope,
 };
 use iapyx::typing::{
     ArrayDimension, ArrayType, DataType, Diagnostics, Evaluator, MapScope, Options, Range, Sign,
@@ -156,6 +156,17 @@ fn a_constant_function_runs_its_body_on_constant_arguments() {
     );
 }
 
+/// Non-ANSI function inputs use the Verilog-2005 port syntax tree.
+#[test]
+fn non_ansi_input_declarations_complete_the_verilog_function_port() {
+    let scope = scope_of(
+        "function automatic integer f; input [7:0] n; reg [7:0] n; begin f = n; end endfunction \
+         function automatic integer g; input signed n; reg n; begin g = n; end endfunction",
+    );
+    assert_eq!(eval(&scope, "f(7)").to_i128(), Some(7));
+    assert_eq!(eval(&scope, "g(1)").to_i128(), Some(-1));
+}
+
 // ---- literals (IEEE 1364-2005 §2.5, §2.6; Table 5-22) -----------------------
 
 /// A decimal literal is 32 bits and signed, whatever its value: a value too
@@ -194,6 +205,34 @@ fn unsized_based_literals_are_unsigned_and_at_least_32_bits() {
     assert_eq!(typed(&scope, "'d5"), DataType::vector(32, Sign::Unsigned));
     assert_eq!(typed(&scope, "'sd5"), DataType::vector(32, Sign::Signed));
     assert_eq!(eval(&scope, "'h1_0000_0000").to_i128(), Some(1 << 32));
+    // IEEE 1800-2017 §5.7.1 specifies a minimum of 32 bits for an
+    // unsized based number. Both pinned references keep these magnitudes.
+    for (literal, width, value) in [
+        ("'d4294967295", 32, 4_294_967_295),
+        ("'d4294967296", 33, 4_294_967_296),
+        ("'d4_294_967_297", 33, 4_294_967_297),
+        ("'d8589934593", 34, 8_589_934_593),
+        ("'d18446744073709551615", 64, i128::from(u64::MAX)),
+    ] {
+        assert_eq!(
+            typed(&scope, literal),
+            DataType::vector(width, Sign::Unsigned),
+            "{literal}"
+        );
+        assert_eq!(
+            eval(&scope, literal),
+            Value::int(value, width, Sign::Unsigned),
+            "{literal}"
+        );
+    }
+    assert_eq!(
+        typed(&scope, "'sd4294967296"),
+        DataType::vector(33, Sign::Signed)
+    );
+    assert_eq!(
+        eval(&scope, "'sd4294967296"),
+        Value::int(-4_294_967_296, 33, Sign::Signed)
+    );
 }
 
 /// A sized based literal is padded on the left, with zeros or with the `x`
@@ -220,6 +259,10 @@ fn sized_based_literals_pad_and_truncate() {
         "32'bzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
     );
     assert_eq!(eval(&scope, "8'd300").to_u128(), Some(44));
+    assert_eq!(
+        eval(&scope, "32'd4294967296"),
+        Value::int(0, 32, Sign::Unsigned)
+    );
     let mut diagnostics = Diagnostics::new();
     assert_eq!(
         typed_diags(&scope, "0'd1", &mut diagnostics),
@@ -383,13 +426,31 @@ fn a_net_keeps_its_range_and_signing() {
 /// after it as unpacked ones: `reg [7:0] mem [0:3]` is four elements of
 /// eight bits, as `logic [7:0] mem [0:3]` is in IEEE 1800, so the array
 /// queries answer for the array first and for its element next (IEEE
-/// 1800-2017 §20.7, §20.6.2). The bounds may be constant expressions.
+/// 1800-2017 §20.7, §20.6.2). The bounds may be constant expressions. The
+/// array query functions are of IEEE 1800 alone, so they read these
+/// declarations as IEEE 1800; in Verilog-2005 each is an error.
 #[test]
 fn a_memory_keeps_its_element_type_and_unpacked_range() {
-    let scope = scope_of(
-        "reg [7:0] mem [0:3]; reg [3:0] grid [1:0][0:2]; integer ages [4:7]; wire [7:0] bus [3:0]; \
-         localparam integer W = 4; reg [W-1:0] word [0:W];",
-    );
+    let declarations = "reg [7:0] mem [0:3]; reg [3:0] grid [1:0][0:2]; integer ages [4:7]; \
+         wire [7:0] bus [3:0]; localparam integer W = 4; reg [W-1:0] word [0:W];";
+    let scope = scope_of(declarations);
+    let queries = scope_of_sv(declarations);
+    for expression in ["$size(mem)", "$left(mem)", "$dimensions(grid)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression} in Verilog-2005"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("requires SystemVerilog")),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
     let bound = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
     let fixed = |left: i128, right: i128| ArrayDimension::Fixed(Range::new(left, right));
     assert_eq!(
@@ -445,12 +506,12 @@ fn a_memory_keeps_its_element_type_and_unpacked_range() {
         ("$bits(word)", 20),
     ] {
         assert_eq!(
-            eval(&scope, expression).to_i128(),
+            eval_sv(&queries, expression).to_i128(),
             Some(expected),
             "{expression}"
         );
         assert_eq!(
-            typed(&scope, expression),
+            typed_sv(&queries, expression),
             DataType::int(),
             "the type of `{expression}`"
         );
@@ -710,7 +771,7 @@ fn a_concatenation_sums_its_operands() {
         Value::int(0b11_0010, 6, Sign::Unsigned)
     );
     assert_eq!(eval(&scope, "{i[7:0], 4'h0}").to_u128(), Some(0xFF0));
-    for operand in ["5", "'h1"] {
+    for operand in ["5", "'h1", "((5))", "('h1)"] {
         let mut diagnostics = Diagnostics::new();
         let unknown = typed_diags(&scope, &format!("{{a, {operand}}}"), &mut diagnostics);
         assert_eq!(unknown, DataType::Error, "`{{{operand}}}`");
@@ -873,13 +934,17 @@ fn an_unknown_condition_merges_the_branches() {
     assert_eq!(eval(&scope, "4'bxx00 ? a : b").to_string(), "8'bxxxxxxxx");
 }
 
-/// `min:typ:max` gives the typical value at the width of the widest.
+/// `min:typ:max` gives the typical value and its width (§11.11).
 #[test]
 fn min_typ_max_gives_the_typical_value() {
     let scope = scope_of("localparam [3:0] a = 4'd3; localparam [7:0] b = 8'd7;");
     assert_eq!(
         typed(&scope, "(a:b:a)"),
         DataType::vector(8, Sign::Unsigned)
+    );
+    assert_eq!(
+        typed(&scope, "(b:a:b)"),
+        DataType::vector(4, Sign::Unsigned)
     );
     assert_eq!(
         eval(&scope, "(a : b : 4'd1)"),
@@ -891,7 +956,9 @@ fn min_typ_max_gives_the_typical_value() {
 
 /// A real operand makes the result real; a real assigned to an integer
 /// rounds half away from zero; an integer assigned to a real is converted
-/// by its sign.
+/// by its sign. An `x` or a `z` bit of an integral operand reads 0 where
+/// it becomes a real (IEEE 1364-2005 §4.8.2), as Icarus Verilog 13.0 and
+/// Verilator 5.054 read `'x` as 0 and `1.0 + 'x` as 1.
 #[test]
 fn real_operands_make_a_real_result() {
     let scope = scope_of("localparam real r = 1.5; localparam integer i = -7; localparam [7:0] u = 8'hFF; localparam signed [7:0] s = -8'sd1;");
@@ -954,8 +1021,8 @@ fn real_operands_make_a_real_result() {
         eval_in(&scope, "-1.9", "reg signed [31:0] s32").to_i128(),
         Some(-2)
     );
-    assert!(eval_in(&scope, "'x", "real r").as_real().unwrap().is_nan());
-    assert!(eval(&scope, "1.0 + 'x").as_real().unwrap().is_nan());
+    assert_eq!(eval_in(&scope, "'x", "real r"), Value::Real(0.0));
+    assert_eq!(eval(&scope, "1.0 + 'x"), Value::Real(1.0));
 }
 
 /// Where bits are needed, a real operand is an error (§5.1.5, §5.1.6,
@@ -1059,7 +1126,10 @@ fn clog2() {
     assert!(eval(&scope, "$clog2(u)").is_unknown());
 }
 
-/// The mathematical functions give a real from real or integral arguments.
+/// The mathematical functions give a real from real or integral
+/// arguments. An `x` or a `z` bit of an integral argument reads 0, as
+/// Icarus Verilog 13.0 and Verilator 5.054 read it (IEEE 1364-2005
+/// §4.8.2, §17.11).
 #[test]
 fn mathematical_functions() {
     let scope = scope_of(
@@ -1098,7 +1168,8 @@ fn mathematical_functions() {
     close("$hypot(3.0, 4.0)", 5.0);
     close("$acosh(1.0)", 0.0);
     assert!(eval(&scope, "$sqrt(-1.0)").as_real().unwrap().is_nan());
-    assert!(eval(&scope, "$ln(u)").as_real().unwrap().is_nan());
+    // `4'b1x00` reads 8.
+    close("$ln(u)", 8f64.ln());
 }
 
 /// `$itor` makes a real from an integer, `$rtoi` truncates a real toward
@@ -1290,6 +1361,57 @@ fn a_constant_function_reports_what_it_may_not_contain() {
     }
 }
 
+/// The name of a block is declared for the whole of the scope the block
+/// stands in, before the block as after it (IEEE 1364-2005 §4.1; IEEE
+/// 1800-2017 §3.13 f), §23.9). In a constant function a read of the name
+/// before the block is an error at the read, where a parameter of the module
+/// of the same name was read: in the body of the function, in a `begin ...
+/// end` without a name, in an arm that is not taken and in the index of a
+/// select. Icarus Verilog 13.0 and Verilator 5.054 refuse each program.
+#[test]
+fn a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function() {
+    for (statements, site) in [
+        (
+            "r = W; begin begin : W r = r + 1; end end",
+            "W; begin begin",
+        ),
+        ("r = W; begin : W r = r + 1; end", "W; begin : W"),
+        (
+            "if (n == 0) r = W; begin : W r = r + 1; end",
+            "W; begin : W",
+        ),
+        ("r = n[W]; begin : W r = 1; end", "W]; begin"),
+    ] {
+        let function = format!(
+            "function automatic integer f(input integer n); integer r; \
+             begin {statements} f = r; end endfunction"
+        );
+        let scope = scope_of(&format!("parameter W = 9; {function}"));
+        let node = expr("f(3)");
+        let mut diagnostics = Diagnostics::new();
+        let value = with_scope(&scope, &mut diagnostics, |evaluator| {
+            evaluator.evaluate(&node, None)
+        });
+        assert_eq!(value, None, "{statements}");
+        let [error] = diagnostics.errors() else {
+            panic!("{statements}: {:?}", diagnostics.messages())
+        };
+        assert_eq!(
+            error.message, "`W` names a block, not a value",
+            "{statements}"
+        );
+        let source = format!("module m;\nparameter W = 9; {function}\nendmodule\n");
+        let at = source.find(site).expect("the site");
+        assert_eq!(error.range.as_usize(), (at, at + 1), "{statements}");
+    }
+    // A block of an inner scope keeps the parameter of the module.
+    let scope = scope_of(
+        "parameter W = 9; function automatic integer f(input integer n); integer r; \
+         begin r = W; begin : a begin : W r = r + 1; end end f = r; end endfunction",
+    );
+    assert_eq!(eval(&scope, "f(3)").to_i128(), Some(10));
+}
+
 #[test]
 fn an_unclassified_statement_stops_constant_function_evaluation() {
     let source = "module m; function f; input a; begin f = a; (* k *) +; end endfunction endmodule";
@@ -1376,10 +1498,11 @@ fn constant_functions_call_one_another_to_a_bounded_depth() {
 /// elements, as the same declaration is when it is read as IEEE 1800
 /// (IEEE 1364-2005 §3.10, §10.3.5): a select names an element, of the
 /// declaration's type, `$bits` and `$size` count the array, and an element
-/// assigned in the function is read the same way in either notation.
+/// assigned in the function is read the same way in either notation. The
+/// declarations are read as IEEE 1800, since `$size` is of IEEE 1800 alone.
 #[test]
 fn a_constant_function_local_keeps_its_unpacked_range() {
-    let scope = scope_of(
+    let scope = scope_of_sv(
         "function integer bits_of; integer L[0:2]; begin bits_of = $bits(L); end endfunction \
          function integer size_of; integer L[0:2]; begin size_of = $size(L); end endfunction \
          function integer element; input integer i; integer L[0:2]; \
@@ -1391,13 +1514,13 @@ fn a_constant_function_local_keeps_its_unpacked_range() {
          localparam integer E = element(0); localparam [7:0] D = word(1); localparam integer R = row(0);",
     );
     for (name, expected) in [("B", 96), ("S", 3), ("E", 32), ("R", 2)] {
-        assert_eq!(eval(&scope, name).to_i128(), Some(expected), "{name}");
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(expected), "{name}");
     }
     assert_eq!(
-        typed(&scope, "word(1)"),
+        typed_sv(&scope, "word(1)"),
         DataType::vector(8, Sign::Unsigned)
     );
-    assert_eq!(eval(&scope, "D").to_string(), "8'bxxxxxxxx");
+    assert_eq!(eval_sv(&scope, "D").to_string(), "8'bxxxxxxxx");
     let function = "function integer f; input integer i; integer L[0:2]; \
                     begin L[0] = 7; L[1] = 8; L[2] = 9; f = L[i]; end endfunction";
     let call = |language: Language, scope: &MapScope| {

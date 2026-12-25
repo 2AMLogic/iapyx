@@ -9,7 +9,10 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
-use crate::typing::evaluator::{checked_total, checked_width, Context, Evaluated, Evaluator, SELF};
+use crate::typing::diagnostics::Diagnostics;
+use crate::typing::evaluator::{
+    checked_total, checked_width, Context, Evaluated, Evaluator, OperandState, SELF,
+};
 use crate::typing::expr::{
     class_of, integral_bits, real_of, signs_together, truth_of, wildcard_eq, Class, Index,
 };
@@ -17,15 +20,16 @@ use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::compare;
 use crate::typing::value::Value;
 
-/// The type of `i ? j : k`: a real when a branch is one, a string when both
-/// are, and else the wider branch with the signedness of both (Table 5-22:
-/// `max(L(j), L(k))`), of a two-state element when the condition and each
-/// branch give a two-state type to the result.
+/// The type of `i ? j : k`: a real when a branch is one, a string when a
+/// branch is one (IEEE 1800-2017 §6.16), and else the wider branch with the
+/// signedness of both (Table 5-22: `max(L(j), L(k))`), of a two-state
+/// element when the condition and each branch give a two-state type to the
+/// result.
 fn type_of_branches(if_true: &DataType, if_false: &DataType, two_state: bool) -> DataType {
     if if_true.is_real() || if_false.is_real() {
         return real_result(if_true, if_false);
     }
-    if *if_true == DataType::String && *if_false == DataType::String {
+    if string_branches(if_true, if_false) {
         return DataType::String;
     }
     // Branches of one enum type keep it (IEEE 1800-2017 §11.4.11).
@@ -44,6 +48,16 @@ fn type_of_branches(if_true: &DataType, if_false: &DataType, two_state: bool) ->
         sign,
         two_state,
     )
+}
+
+/// Two string arms give a string result. As an extension, a bare integral
+/// arm beside a string is converted as if cast to `string`. A string
+/// literal beside an integral value stays integral (§5.9).
+fn string_branches(if_true: &DataType, if_false: &DataType) -> bool {
+    let string_or_integral = |ty: &DataType| *ty == DataType::String || ty.is_integral();
+    (*if_true == DataType::String || *if_false == DataType::String)
+        && string_or_integral(if_true)
+        && string_or_integral(if_false)
 }
 
 /// The type of an integral operator's result, `width` bits wide: a `bit`
@@ -83,12 +97,21 @@ fn bits_of(value: &Option<Value>) -> Option<Vec4> {
     value.as_ref().and_then(integral_bits)
 }
 
-/// The real of an evaluated operand of an operator over reals: NaN when
-/// an unknown bit is in it.
+/// The real of an evaluated operand of an operator over reals.
 fn real_number(value: &Option<Value>) -> Option<f64> {
     value
         .as_ref()
         .map(|value| real_of(value).unwrap_or(f64::NAN))
+}
+
+/// The result determined by the left operand alone, if any.
+fn short_circuit(kind: SyntaxKind, left: &Evaluated) -> Option<bool> {
+    match (kind, left.value.as_ref().and_then(truth_of)) {
+        (SyntaxKind::AND2 | SyntaxKind::ARROW, Some(false)) | (SyntaxKind::OR2, Some(true)) => {
+            Some(kind != SyntaxKind::AND2)
+        }
+        _ => None,
+    }
 }
 
 /// A binary operand, including a value read through an already resolved lvalue.
@@ -282,8 +305,9 @@ impl Evaluator<'_> {
                 "this token is not a binary operator here",
             );
         };
-        // A type reference stands as an operand of `==` or `!=` alone,
-        // compared with another (IEEE 1800-2017 §6.23).
+        // A type reference stands as an operand of an equality or a case
+        // equality operator alone, compared with another (IEEE 1800-2017
+        // §6.23).
         if let Some(evaluated) = self.type_comparison(node, kind, lhs, rhs, want) {
             return evaluated;
         }
@@ -601,7 +625,8 @@ impl Evaluator<'_> {
     /// accepts two strings or a string and an integral value. String
     /// ordering accepts two strings or a string and a string literal
     /// (§6.16, Table 6-9), and gives a two-state bit in the lexicographic
-    /// order whose sign `compare` gives (§6.16.6).
+    /// order whose sign `compare` gives (§6.16.6). `==` and `!=` compare
+    /// two values of one unpacked type part by part.
     fn comparison(
         &mut self,
         kind: SyntaxKind,
@@ -640,6 +665,10 @@ impl Evaluator<'_> {
             };
             return flag(value, string_order);
         }
+        let equality = matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE);
+        if equality && (first.is_aggregate() || second.is_aggregate()) {
+            return self.unpacked_equality(kind, lhs, rhs, first, second, want);
+        }
         if !numeric(first) || !numeric(second) {
             return self.error(
                 range,
@@ -673,7 +702,9 @@ impl Evaluator<'_> {
             let left = self.eval_element(lhs, SELF, want);
             let right = self.eval_element(rhs, SELF, want);
             let value = match (real_number(&left.value), real_number(&right.value)) {
-                (Some(left), Some(right)) if !left.is_nan() && !right.is_nan() => {
+                (Some(left), Some(right)) => {
+                    // A NaN compares as in IEEE 754: every relation is
+                    // false but `!=`, which is true.
                     Some(Bit::from_bool(match kind {
                         SyntaxKind::LT => left < right,
                         SyntaxKind::LE => left <= right,
@@ -740,6 +771,51 @@ impl Evaluator<'_> {
         flag(bit, left.operand_two_state() && right.operand_two_state())
     }
 
+    /// `==` and `!=` over two values of one unpacked type (IEEE 1800-2017
+    /// §11.4.6): the operands shall be of equivalent types (§6.22.2), and
+    /// each pair of elements or members compares under `==`, so a pair that
+    /// differs makes the whole differ and otherwise a pair that is ambiguous
+    /// makes the whole ambiguous. The bit is `bit` when each operand is of a
+    /// two-state type in every part, and `logic` otherwise.
+    fn unpacked_equality(
+        &mut self,
+        kind: SyntaxKind,
+        lhs: &SyntaxElement,
+        rhs: &SyntaxElement,
+        first: &DataType,
+        second: &DataType,
+        want: bool,
+    ) -> Evaluated {
+        if !(first.is_aggregate() && second.is_aggregate() && first.equivalent_element(second)) {
+            return self.error(
+                lhs.text_range().cover(rhs.text_range()),
+                format!(
+                    "`{}` compares operands of equivalent types, not `{first}` and `{second}`",
+                    operator_name(kind)
+                ),
+            );
+        }
+        let two_state = first.wholly_two_state() && second.wholly_two_state();
+        if !want {
+            return flag(None, two_state);
+        }
+        let left = self.eval_element(lhs, SELF, want);
+        let right = self.eval_element(rhs, SELF, want);
+        if left.ty == DataType::Error || right.ty == DataType::Error {
+            return Self::poison();
+        }
+        let bit = match (&left.value, &right.value) {
+            (Some(left), Some(right)) => Some(match logical_equality(left, right) {
+                equal if kind == SyntaxKind::EQ2 => equal,
+                Bit::Zero => Bit::One,
+                Bit::One => Bit::Zero,
+                _ => Bit::X,
+            }),
+            _ => None,
+        };
+        flag(bit, two_state)
+    }
+
     /// `&& || -> <->`: one bit, from the truth of self-determined operands.
     /// The bit is `bit` when each operand is of a two-state type.
     fn logical(
@@ -771,7 +847,19 @@ impl Evaluator<'_> {
             );
         }
         let left = self.eval_element(lhs, SELF, want);
-        let right = self.eval_element(rhs, SELF, want);
+        // The right operand of `&&`, `||` and `->` is not evaluated once the
+        // left one decides the result, so a pop it holds removes nothing
+        // (IEEE 1800-2017 §11.4.7); it is still typed.
+        let right = if let Some(result) = short_circuit(kind, &left) {
+            let right = self.skipped_logical_operand(rhs);
+            if left.ty == DataType::Error || right.ty == DataType::Error {
+                return Self::poison();
+            }
+            let two_state = left.operand_two_state() && right.operand_two_state();
+            return flag(Some(Bit::from_bool(result)), two_state);
+        } else {
+            self.eval_element(rhs, SELF, want)
+        };
         if left.ty == DataType::Error || right.ty == DataType::Error {
             return Self::poison();
         }
@@ -807,13 +895,28 @@ impl Evaluator<'_> {
         flag(Some(decided.map_or(Bit::X, Bit::from_bool)), two_state)
     }
 
+    /// A skipped conditional may use a constant function's result to select
+    /// an arm. Fold its predicate with the enclosing evaluator's limits
+    /// and keep speculative diagnostics local to the probe.
+    fn skipped_predicate_truth(&self, condition: &SyntaxElement) -> Option<bool> {
+        let SyntaxElement::Node(condition) = condition else {
+            return None;
+        };
+        self.skipped_value(|probe| probe.eval(condition, SELF, true).value)
+            .as_ref()
+            .and_then(truth_of)
+    }
+
     // ---- conditional (IEEE 1364-2005 §5.1.8; IEEE 1800-2017 §11.4.11) ----
 
     /// `i ? j : k`: the condition is self-determined; the branches take the
     /// width of the wider one and the context (Table 5-22: `max(L(j), L(k))`).
     /// The result has a two-state type when the condition and each branch
     /// are of two-state types, and gives a two-state type to the expression
-    /// it stands in when each of the three gives it one.
+    /// it stands in when each of the three gives it one. Under an ambiguous
+    /// condition, arms of an unpacked type give their common value when they
+    /// agree and the default of the type otherwise (IEEE 1800-2017 §11.4.11,
+    /// Table 7-1).
     pub(crate) fn conditional(
         &mut self,
         conditional: &ast::ConditionalExpr,
@@ -829,27 +932,33 @@ impl Evaluator<'_> {
             );
         };
         let condition_operand = self.value_of_element(condition, SELF, false);
+        let early_truth = condition_operand.value.as_ref().and_then(truth_of);
         let true_operand = self.value_of_element(if_true, SELF, false);
         let false_operand = self.value_of_element(if_false, SELF, false);
         let typed_two_state = condition_operand.operand_two_state()
             && true_operand.operand_two_state()
             && false_operand.operand_two_state();
         let (condition_type, true_type, false_type) =
-            (condition_operand.ty, true_operand.ty, false_operand.ty);
-        if [&condition_type, &true_type, &false_type].contains(&&DataType::Error) {
+            (&condition_operand.ty, true_operand.ty, false_operand.ty);
+        if [condition_type, &true_type, &false_type].contains(&&DataType::Error) {
             return Self::poison();
         }
-        if !truthful(&condition_type) {
+        if !truthful(condition_type) {
             return self.error(
                 condition.text_range(),
                 format!("the condition of `?:` shall be integral, real or a string, not `{condition_type}`"),
             );
         }
         let aggregate = true_type.is_aggregate() || false_type.is_aggregate();
-        if aggregate
-            && !(true_type.is_aggregate()
-                && false_type.is_aggregate()
-                && true_type.equivalent_element(&false_type))
+        // The call of a function declared `void` gives neither branch a
+        // value (IEEE 1800-2017 §13.4.1), whichever one is selected and
+        // whether or not the value is asked for here.
+        if true_type == DataType::Void
+            || false_type == DataType::Void
+            || aggregate
+                && !(true_type.is_aggregate()
+                    && false_type.is_aggregate()
+                    && true_type.equivalent_element(&false_type))
         {
             return self.error(
                 node.text_range(),
@@ -857,6 +966,23 @@ impl Evaluator<'_> {
             );
         }
         if !want {
+            if let Some(reads) = &self.skipped_reads {
+                // Check both arms first. If both are legal value reads,
+                // even a recursive predicate can stay unevaluated.
+                let truth = early_truth.or_else(|| {
+                    if reads.borrow().fold_predicates {
+                        self.skipped_predicate_truth(condition)
+                    } else {
+                        reads.borrow_mut().has_deferred_predicate = true;
+                        None
+                    }
+                });
+                if let Some(take_true) = truth {
+                    if let SyntaxElement::Node(node) = if take_true { if_false } else { if_true } {
+                        reads.borrow_mut().site().untaken_arms.push(node.clone());
+                    }
+                }
+            }
             let ty = if aggregate {
                 true_type
             } else {
@@ -871,7 +997,7 @@ impl Evaluator<'_> {
         let truth = condition.value.as_ref().and_then(truth_of);
         if let Some(take_true) = truth {
             let skipped = if take_true { if_false } else { if_true };
-            if !self.check_untaken_calls(skipped) {
+            if !self.check_untaken_expression(skipped) {
                 return Self::poison();
             }
         }
@@ -879,14 +1005,20 @@ impl Evaluator<'_> {
             let selected = match truth {
                 Some(true) => if_true,
                 Some(false) => if_false,
+                // Under an ambiguous condition both arms are read and
+                // compared, as the arms of a real or a string conditional
+                // are.
                 None => {
-                    return self.unsupported(
-                        node.text_range(),
-                        "an ambiguous condition with unpacked branches",
+                    return self.ambiguous_branches(
+                        node,
+                        &condition.value,
+                        if_true,
+                        if_false,
+                        &true_type,
                     );
                 }
             };
-            let branch = self.value_of_element(selected, SELF, true);
+            let branch = self.branch(selected, SELF, true, true);
             return if branch.ty == DataType::Error {
                 branch
             } else {
@@ -904,6 +1036,12 @@ impl Evaluator<'_> {
             // the other may be a call that never ends.
             let left = self.branch(if_true, SELF, want, truth != Some(false));
             let right = self.branch(if_false, SELF, want, truth != Some(true));
+            if left.ty == DataType::Error || right.ty == DataType::Error {
+                return Self::poison();
+            }
+            // An integral arm reads as a real by its known bits, an `x` or a
+            // `z` bit reading 0 (IEEE 1364-2005 §4.8.2), as Icarus Verilog
+            // 13.0 and Verilator 5.054 read `1 ? 8'hx1 : 2.0`: 1.0.
             let value = match truth {
                 Some(true) => real_number(&left.value),
                 Some(false) => real_number(&right.value),
@@ -916,13 +1054,43 @@ impl Evaluator<'_> {
             .map(Value::Real);
             return Evaluated::new(real_result(&true_type, &false_type), value);
         }
-        if true_type == DataType::String && false_type == DataType::String {
+        if true_type == DataType::String || false_type == DataType::String {
+            if !string_branches(&true_type, &false_type) {
+                return self.error(
+                    node.text_range(),
+                    format!("the branches of `?:` are `{true_type}` and `{false_type}`"),
+                );
+            }
             let left = self.branch(if_true, SELF, want, truth != Some(false));
             let right = self.branch(if_false, SELF, want, truth != Some(true));
+            if left.ty == DataType::Error || right.ty == DataType::Error {
+                return Self::poison();
+            }
+            // Only the evaluated arms can contribute to the result. An `x`
+            // or a `z` bit in an integral arm names no character.
+            let left = left.value.filter(|_| truth != Some(false));
+            let right = right.value.filter(|_| truth != Some(true));
+            if [&left, &right]
+                .iter()
+                .any(|value| matches!(value, Some(Value::Int(bits, _)) if !bits.is_two_state()))
+            {
+                return self.error(
+                    node.text_range(),
+                    "a branch of `?:` read as a string holds an `x` or a `z` bit",
+                );
+            }
+            let left = left.map(|value| value.convert_to(&DataType::String));
+            let right = right.map(|value| value.convert_to(&DataType::String));
             let value = match truth {
-                Some(true) => left.value,
-                Some(false) => right.value,
-                None => Some(Value::Str(Vec::new())),
+                Some(true) => left,
+                Some(false) => right,
+                // Under x or z, equal strings keep their value and unequal
+                // strings give "" (IEEE 1800-2017 §11.4.11, Table 7-1).
+                None if left == right => left,
+                None if condition.value.is_some() && left.is_some() && right.is_some() => {
+                    Some(Value::string(""))
+                }
+                None => None,
             };
             return Evaluated::new(DataType::String, value);
         }
@@ -940,10 +1108,10 @@ impl Evaluator<'_> {
             true_type.sign().unwrap_or_default(),
             false_type.sign().unwrap_or_default(),
         );
-        let vector = result_vector(width, own_sign, [&true_type, &false_type]);
-        if !want {
-            return Evaluated::new(vector, None).computed(typed_two_state);
-        }
+        // The type is the one a read without a value gives (above): the
+        // wider branch, of a two-state element when the condition and each
+        // branch give a two-state type to the operator they stand in.
+        let vector = type_of_branches(&true_type, &false_type, typed_two_state);
         let sign = ctx.sign.unwrap_or(own_sign);
         let at = Context {
             width: Some(ctx.width.map_or(width, |context| context.max(width))),
@@ -990,28 +1158,75 @@ impl Evaluator<'_> {
         self.eval_element(node, ctx, want && run)
     }
 
+    /// The arms of a conditional over unpacked values under an ambiguous
+    /// condition (IEEE 1800-2017 §11.4.11): both are read, as the arms of a
+    /// real or a string conditional are, and compared for logical equality
+    /// (§11.4.5). Arms that agree give their common value; arms that differ
+    /// give what Table 7-1 gives an aggregate, the default of each of its
+    /// members and elements (Table 6-7), a variable-size dimension holding
+    /// none. A condition that is no constant, or an arm that is one, gives
+    /// no value.
+    fn ambiguous_branches(
+        &mut self,
+        node: &SyntaxNode,
+        condition: &Option<Value>,
+        if_true: &SyntaxElement,
+        if_false: &SyntaxElement,
+        ty: &DataType,
+    ) -> Evaluated {
+        let left = self.branch(if_true, SELF, true, true);
+        if left.ty == DataType::Error {
+            return Self::poison();
+        }
+        let right = self.branch(if_false, SELF, true, true);
+        if right.ty == DataType::Error {
+            return Self::poison();
+        }
+        let (Some(left), Some(right)) = (left.value, right.value) else {
+            return Evaluated::new(ty.clone(), None);
+        };
+        if arms_agree(&left, &right) {
+            return Evaluated::new(ty.clone(), Some(left));
+        }
+        if condition.is_none() {
+            return Evaluated::new(ty.clone(), None);
+        }
+        match Value::checked_initial(ty) {
+            Ok(default) => Evaluated::new(ty.clone(), Some(default)),
+            Err(message) => self.error(node.text_range(), message),
+        }
+    }
+
     // ---- concatenation and replication (§5.1.9, §5.1.10; §11.4.12) ----
 
     /// `{i, ..., j}`: every operand is self-determined and sized; the width
     /// is their sum and the result unsigned (Table 5-22). An operand of the
     /// string type makes the whole a string (IEEE 1800-2017 §6.16): each
     /// operand is then converted to a string as an assignment converts it,
-    /// and the characters are joined in order. The one select after it
+    /// and the characters are joined in order. A replication with a count of
+    /// zero stands among the operands as one that is ignored, of no width
+    /// and of no state type, when another operand has a positive size, and
+    /// is an error when none does (§11.4.12.1). The one select after it
     /// (IEEE 1800-2017 Annex A.8.1) reads an unsigned vector (§11.4.12)
     /// or one byte of a string (§6.16).
     pub(crate) fn concat(&mut self, concat: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let node = concat;
         let operands = operands_of(node);
         let at = Context {
-            zero_replication: ctx.zero_replication,
+            zero_replication: true,
             ..SELF
         };
         let mut read = Vec::new();
         let mut width = 0u32;
+        let mut ignored = false;
         for (i, operand) in operands.iter().enumerate() {
             let evaluated = self.concat_operand(operand, at, want);
             if evaluated.ty == DataType::Error {
                 return Self::poison();
+            }
+            if evaluated.state == OperandState::Ignored {
+                ignored = true;
+                continue;
             }
             let part = evaluated.ty.bit_width();
             read.push(evaluated);
@@ -1041,12 +1256,19 @@ impl Evaluator<'_> {
             let joined = self.joined(node, read, remaining, at, want);
             return self.selected(joined, node, ctx, want);
         }
+        if width == 0 && ignored {
+            return self.error(
+                node.text_range(),
+                "a replication with a count of zero shall appear only in a concatenation with \
+                 an operand of a positive size",
+            );
+        }
         let packed = self.concatenated(read, width);
         self.selected(packed, node, ctx, want)
     }
 
     fn concat_operand(&mut self, operand: &SyntaxElement, at: Context, want: bool) -> Evaluated {
-        if is_unsized_literal(operand) {
+        if matches!(operand, SyntaxElement::Node(node) if is_unsized_literal(node)) {
             return self.error(
                 operand.text_range(),
                 "an operand of a concatenation shall be sized",
@@ -1120,6 +1342,9 @@ impl Evaluator<'_> {
         for evaluated in prefix.into_iter().chain(rest) {
             if evaluated.ty == DataType::Error {
                 return Self::poison();
+            }
+            if evaluated.state == OperandState::Ignored {
+                continue;
             }
             let Some(value) = evaluated.value else {
                 known = false;
@@ -1309,6 +1534,11 @@ impl Evaluator<'_> {
             }),
             value,
         );
+        // A count of zero gives no bits: the concatenation that reads the
+        // replication ignores it (IEEE 1800-2017 §11.4.12.1).
+        if count == 0 {
+            return replicated.ignored();
+        }
         self.selected(replicated, node, ctx, want)
     }
 
@@ -1337,7 +1567,8 @@ impl Evaluator<'_> {
         self.leaf(evaluated.ty, evaluated.value, ctx)
     }
 
-    /// `min:typ:max`: the typical value, at the width of the widest.
+    /// Type-check all three expressions and read the selected corner in the
+    /// context of the enclosing operand (IEEE 1800-2017 §11.11).
     pub(crate) fn min_typ_max(
         &mut self,
         min_typ_max: &ast::MinTypMax,
@@ -1346,28 +1577,25 @@ impl Evaluator<'_> {
     ) -> Evaluated {
         let node = min_typ_max.syntax();
         let values = operands(node);
-        if values.is_empty() {
+        let Some(selected) = self.scope.delay_corner().select(&values) else {
             return self.error(node.text_range(), "`min:typ:max` has no values");
-        }
-        let mut widest = ctx.width;
-        for value in &values {
-            let ty = self.element_type(value);
-            if ty == DataType::Error {
-                return Self::poison();
-            }
-            if let (Some(bits), Some(context)) = (ty.bit_width(), widest) {
-                widest = Some(bits.max(context));
-            } else {
-                widest = widest.or(ty.bit_width());
-            }
+        };
+        // The other corners are typed without reading their values.
+        let valid = values
+            .iter()
+            .filter(|value| *value != selected)
+            .all(|value| {
+                let ty = self.element_type(value);
+                ty != DataType::Error && (!want || self.check_untaken_expression(value))
+            });
+        if !valid {
+            return Self::poison();
         }
         let at = Context {
-            width: widest,
-            sign: ctx.sign,
             zero_replication: false,
+            ..ctx
         };
-        let typical = values.get(1).unwrap_or(&values[0]);
-        self.eval_element(typical, at, want)
+        self.value_of_element(selected, at, want)
     }
 }
 
@@ -1396,14 +1624,58 @@ pub(super) fn compare_strings(kind: SyntaxKind, first: &[u8], second: &[u8]) -> 
     })
 }
 
-/// Whether two values are equal as `==` compares them beside a string, by
-/// their characters (IEEE 1800-2017 §6.16); `None` when either gives no
-/// string.
-pub(super) fn strings_equal(first: &Value, second: &Value) -> Option<bool> {
-    match (string_of(first), string_of(second)) {
-        (Some(first), Some(second)) => Some(compare(&first, &second, false) == 0),
-        _ => None,
+/// `==` over two values of one type (IEEE 1800-2017 §11.4.6): each pair of
+/// parts compares under `==`, and the results combine as `&&` combines them,
+/// so a pair that differs makes the whole `0` and otherwise a pair that is
+/// ambiguous makes the whole `x`; an `x` or a `z` bit in either is not equal
+/// to itself. A real and a string compare their value and their bytes, the
+/// elements of an array and the members of a struct compare in order, two
+/// variable-size arrays of different lengths differ, and two associative
+/// arrays agree when each key of one names an entry of the other whose
+/// element agrees; the value a `default` gave one is no entry and is not
+/// compared. Values of different kinds do not compare.
+fn logical_equality(left: &Value, right: &Value) -> Bit {
+    fn combined(all: Bit, part: Bit) -> Bit {
+        match (all, part) {
+            (Bit::Zero, _) | (_, Bit::Zero) => Bit::Zero,
+            (Bit::One, Bit::One) => Bit::One,
+            _ => Bit::X,
+        }
     }
+    match (left, right) {
+        (Value::Int(left, _), Value::Int(right, _)) => left.eq(right, Sign::Unsigned),
+        (Value::Real(left), Value::Real(right)) => Bit::from_bool(left == right),
+        (Value::Str(left), Value::Str(right)) => Bit::from_bool(left == right),
+        (Value::Array(left), Value::Array(right)) | (Value::Struct(left), Value::Struct(right)) => {
+            if left.len() != right.len() {
+                return Bit::Zero;
+            }
+            left.iter()
+                .zip(right)
+                .map(|(left, right)| logical_equality(left, right))
+                .fold(Bit::One, combined)
+        }
+        (Value::Assoc(left, _), Value::Assoc(right, _)) => {
+            if left.len() != right.len() {
+                return Bit::Zero;
+            }
+            left.iter()
+                .map(|(key, value)| {
+                    right
+                        .iter()
+                        .find(|(seen, _)| Value::key_names(key, seen))
+                        .map_or(Bit::Zero, |(_, element)| logical_equality(value, element))
+                })
+                .fold(Bit::One, combined)
+        }
+        _ => Bit::Zero,
+    }
+}
+
+/// Whether two values of one type are equal under `==` (IEEE 1800-2017
+/// §11.4.11): the comparison is `1`, so an ambiguous pair makes them differ.
+fn arms_agree(left: &Value, right: &Value) -> bool {
+    logical_equality(left, right) == Bit::One
 }
 
 /// String ordering permits a string on both sides, or a string and a string literal.
@@ -1417,46 +1689,36 @@ pub(super) fn can_order_strings(
         || (*second == DataType::String && is_string_literal(lhs))
 }
 
-/// A string literal, including one surrounded by grouping parentheses.
-fn is_string_literal(operand: &SyntaxElement) -> bool {
-    let mut expr = match operand {
-        SyntaxElement::Token(token) => return token.kind() == SyntaxKind::STRING,
-        SyntaxElement::Node(node) => ast::expr_of(node.clone()),
-    };
-    while let Some(ast::Expr::Node(ast::ExprKind::Paren(paren))) = expr {
-        expr = paren.inner().and_then(ast::expr_of);
+/// The expression inside any grouping parentheses around an operand.
+fn unparenthesized(node: &SyntaxNode) -> Option<ast::Expr> {
+    let mut expr = ast::expr_of(node.clone())?;
+    while let ast::Expr::Node(ast::ExprKind::Paren(paren)) = expr {
+        expr = ast::expr_of(paren.inner()?)?;
     }
-    matches!(expr, Some(ast::Expr::Str(_)))
+    Some(expr)
 }
 
-/// Whether an operand shall be sized to stand in a concatenation: a decimal
-/// number, an unsized based number and an unbased literal are not (IEEE
-/// 1364-2005 §5.1.10; IEEE 1800-2017 §11.4.12).
-fn is_unsized_literal(operand: &SyntaxElement) -> bool {
-    let inner = match operand {
-        // An unbased literal may stand in a concatenation: it is one bit there.
-        SyntaxElement::Token(_) => return false,
-        SyntaxElement::Node(node) if node.kind() == SyntaxKind::EXPR => node
-            .children_with_tokens()
-            .find(|element| !element.is_trivia()),
-        SyntaxElement::Node(node) => Some(SyntaxElement::Node(node.clone())),
-    };
-    match inner {
-        Some(SyntaxElement::Token(_)) => false,
-        Some(SyntaxElement::Node(inner)) => match ast::Number::cast(inner) {
-            Some(number) => {
-                number
-                    .syntax()
-                    .first_token()
-                    .is_none_or(|token| token.kind() != SyntaxKind::UNBASED)
-                    && !number.is_real()
-                    && !number.is_time_literal()
-                    && number.size().is_none()
-            }
-            None => false,
-        },
-        None => false,
+/// A string literal, including one surrounded by grouping parentheses.
+fn is_string_literal(operand: &SyntaxElement) -> bool {
+    match operand {
+        SyntaxElement::Token(token) => token.kind() == SyntaxKind::STRING,
+        SyntaxElement::Node(node) => matches!(unparenthesized(node), Some(ast::Expr::Str(_))),
     }
+}
+
+/// Unsized integer literals are illegal concatenation operands. Unbased
+/// literals have a self-determined width of one bit (IEEE 1800 §11.4.12).
+pub(crate) fn is_unsized_literal(node: &SyntaxNode) -> bool {
+    let Some(ast::Expr::Node(ast::ExprKind::Number(number))) = unparenthesized(node) else {
+        return false;
+    };
+    number
+        .syntax()
+        .first_token()
+        .is_none_or(|token| token.kind() != SyntaxKind::UNBASED)
+        && !number.is_real()
+        && !number.is_time_literal()
+        && number.size().is_none()
 }
 
 /// The operands of a concatenation, of a replication or of `inside`: its
@@ -1510,4 +1772,47 @@ pub(super) fn operator_name(kind: SyntaxKind) -> &'static str {
         SyntaxKind::ARROW => "->",
         _ => "<->",
     }
+}
+
+/// The operation of the step of a loop generate (IEEE 1800-2017 §27.4),
+/// `i += 1` or `i <<= 2`, over two integral or real values: as
+/// [`Evaluator::arithmetic`] and [`Evaluator::shift`] read the operands of
+/// the operator, each in its own type, with the result in the width of the
+/// wider one and the signedness of both (Table 11-21), converted to no
+/// type. `None` for a value of another kind, and after a diagnostic at
+/// `range`.
+pub(crate) fn compound_step(
+    diags: &mut Diagnostics,
+    kind: SyntaxKind,
+    lhs: &Value,
+    rhs: &Value,
+    range: TextRange,
+) -> Option<Value> {
+    let scope = crate::typing::MapScope::new();
+    let mut evaluator = Evaluator::new(&scope, diags);
+    let scalar = |value: &Value| match value {
+        Value::Int(bits, sign) => Some(DataType::vector(bits.width(), *sign)),
+        Value::Real(_) => Some(DataType::real()),
+        _ => None,
+    };
+    let (Some(first), Some(second)) = (scalar(lhs), scalar(rhs)) else {
+        return evaluator
+            .error(
+                range,
+                format!("`{}` needs integral or real operands", operator_name(kind)),
+            )
+            .value;
+    };
+    let (lhs, rhs) = (
+        Operand::Value(&first, Some(lhs), range),
+        Operand::Value(&second, Some(rhs), range),
+    );
+    match class_of(kind) {
+        Some(Class::Arithmetic | Class::Bitwise) => {
+            evaluator.arithmetic(kind, lhs, rhs, SELF, true)
+        }
+        Some(Class::Shift) => evaluator.shift(kind, lhs, rhs, SELF, true),
+        _ => unreachable!("assignment operators use arithmetic, bitwise or shift operators"),
+    }
+    .value
 }

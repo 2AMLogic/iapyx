@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-19T15:28:46Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T13:04:23Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -26,18 +26,27 @@ _None._
 
 - **#11**: [Epic #7] Pass-rate report published on every merge
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
+- **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
+- **#868**: Read a macro name after `elsif` and remove the preprocessor's expression evaluator, which silently drops legal code on the directive's line
+- **#966**: Remove the second reading of a parameter override in lowering: it refuses `$bits(int)`, `inside`, `type(...)` and `S.len` written in `#( )`
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
+- **#760**: Compare identifiers by one key in the iapyx crate: retire name resolution's own escaped-identifier rule in favour of identifier_key
+- **#868**: Read a macro name after `elsif` and remove the preprocessor's expression evaluator, which silently drops legal code on the directive's line
+- **#1101**: Format $display-family text from four-state values
+- **#1102**: Write four-state VCD files and round-trip them through the result comparator's reader
+- **#1103**: Read and write $readmemh and $readmemb memory files
+- **#1112**: SDF reader: read NETDELAY and LABEL from the editions that define them
 
 ## Issues with Open PRs (Not Dispatchable)
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-_None._
+- **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness — open PR #253 (approved)
 
 ## In Progress
 
@@ -45,20 +54,15 @@ Issues currently being built (`loom:building`).
 
 - **#11**: [Epic #7] Pass-rate report published on every merge
 - **#18**: [Epic #17] Architecture note: the kernel
-- **#71**: [Epic #2] Release workflow and changelog for the first functional crate version
-- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
-- **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#511**: Measure elaborator eval.rs vs typing Evaluator agreement per construct family (#481 step 1)
+- **#966**: Remove the second reading of a parameter override in lowering: it refuses `$bits(int)`, `inside`, `type(...)` and `S.len` written in `#( )`
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#47**: docs: add kernel architecture note with measured execution prototype
-- **#74**: chore: add release workflow, changelog and version agreement check
-- **#510**: feat(elab): declare the specparams a specify block declares
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -74,16 +78,17 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#511**: Measure elaborator eval.rs vs typing Evaluator agreement per construct family (#481 step 1) *(curated)*
+- **#1101**: Format $display-family text from four-state values *(curated)*
+- **#1102**: Write four-state VCD files and round-trip them through the result comparator's reader *(curated)*
+- **#1103**: Read and write $readmemh and $readmemb memory files *(curated)*
+- **#1112**: SDF reader: read NETDELAY and LABEL from the editions that define them *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#71**: [Epic #2] Release workflow and changelog for the first functional crate version *(architect)*
-- **#481**: Retire the elaborator's second constant-expression evaluator in favour of the typing Evaluator *(hermit)*
+- **#1106**: Remove the one-off coverage-table layout converter once PRs #794 and #796 are merged or closed *(hermit)* *(held)*
 
 ## Epics
 
-- **#2**: Epic: Project foundation — CI gates, licence gate and pinned reference simulators
 - **#7**: Epic: Conformance and differential infrastructure — suites, corpus, comparator, dashboard
 - **#12**: Epic: Front end — preprocessor, parser and elaboration for IEEE 1364 and 1800
 - **#17**: Epic: Simulation kernel — four-state values, the stratified event queue, compiled execution
@@ -96,13 +101,13 @@ Issues carrying `loom:curated`.
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 2 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 8 |
-| Held, no other bucket | 0 |
-| PRs awaiting review | 3 |
+| Important | 5 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 7 |
+| In Progress (`loom:building`) | 5 |
+| Held, no other bucket | 3 |
+| PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 2 |
-| Curated | 4 |
-| Architect / Hermit proposals | 2 |
-| Active epics | 6 |
+| Curated | 7 |
+| Architect / Hermit proposals | 1 |
+| Active epics | 5 |
 <!-- guide:plan-body:end -->

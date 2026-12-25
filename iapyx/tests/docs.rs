@@ -16,6 +16,16 @@ use std::path::{Component, Path, PathBuf};
 
 const README: &str = "README.md";
 const CONTRIBUTING: &str = "CONTRIBUTING.md";
+const CHANGELOG: &str = "CHANGELOG.md";
+const CHANGE_FILES: &str = "changelog.d";
+const CHANGE_KINDS: [&str; 6] = [
+    "added",
+    "changed",
+    "deprecated",
+    "removed",
+    "fixed",
+    "security",
+];
 const CLAUDE: &str = "CLAUDE.md";
 const CARGO_MANIFEST: &str = "Cargo.toml";
 const ARCHITECTURE: &str = "docs/architecture.md";
@@ -25,9 +35,11 @@ const BENCHMARKS_TABLE: &str = "tools/bench/benchmarks.toml";
 const DENY: &str = "deny.toml";
 const LICENCE_LIST_END: &str = "; the list deny.toml enforces)";
 const SKELETON: [&str; 3] = [ARCHITECTURE, BENCHMARKS, SOURCES];
-const LINKED_DOCS: [&str; 6] = [
+const LINKED_DOCS: [&str; 8] = [
     README,
+    "ROADMAP.md",
     CONTRIBUTING,
+    CHANGELOG,
     ARCHITECTURE,
     BENCHMARKS,
     SOURCES,
@@ -173,26 +185,18 @@ fn is_date(text: &str) -> bool {
     (1..=12).contains(&month) && (1..=days_in_month(year, month)).contains(&day)
 }
 
+/// The entries of `workspace.members` of the root manifest, in file order.
 fn workspace_members(manifest: &str) -> Vec<String> {
-    let mut lines = manifest
-        .lines()
-        .skip_while(|line| !line.trim_start().starts_with("members"));
-    let mut list = String::new();
-    let mut closed = false;
-    for line in lines.by_ref() {
-        match line.split_once(']') {
-            Some((before, _)) => {
-                list.push_str(before);
-                closed = true;
-                break;
-            }
-            None => list.push_str(line),
-        }
-    }
-    assert!(closed, "Cargo.toml declares its workspace members");
-    list.split('"')
-        .skip(1)
-        .step_by(2)
+    let manifest = toml_edit::Document::parse(manifest)
+        .unwrap_or_else(|err| panic!("{CARGO_MANIFEST}: {err}"));
+    manifest
+        .get("workspace")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|workspace| workspace.get("members"))
+        .and_then(toml_edit::Item::as_array)
+        .expect("Cargo.toml declares its workspace members")
+        .iter()
+        .map(|member| member.as_str().expect("a workspace member is a string"))
         .map(String::from)
         .collect()
 }
@@ -470,33 +474,33 @@ fn results_problems(benchmarks: &str) -> Vec<String> {
     problems
 }
 
-/// The name of every `[[benchmark]]` entry of the benchmark table.
-fn benchmark_names(table: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut inside = false;
-    for line in table.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("[[benchmark]]") {
-            inside = true;
-        } else if trimmed.starts_with('[') {
-            inside = false;
-        } else if inside {
-            if let Some(name) = trimmed
-                .strip_prefix("name = \"")
-                .and_then(|rest| rest.strip_suffix('"'))
-            {
-                names.push(name.to_owned());
-            }
-        }
-    }
-    names
+/// The name of every `[[benchmark]]` entry of the benchmark table, in file
+/// order; `None` when the table is not valid TOML. An inline array of
+/// tables under the same key is the same list to `tools/bench/bench`, so
+/// it is read as one here.
+fn benchmark_names(table: &str) -> Option<Vec<String>> {
+    let table = toml_edit::Document::parse(table).ok()?;
+    let entries = table
+        .get("benchmark")
+        .cloned()
+        .and_then(|entries| entries.into_array_of_tables().ok());
+    Some(
+        entries
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.get("name").and_then(toml_edit::Item::as_str))
+            .map(String::from)
+            .collect(),
+    )
 }
 
 /// Every benchmark of the table has a section of its own and records for
 /// at least two designs, and every record's design names a benchmark the
 /// table knows.
 fn benchmark_problems(benchmarks: &str, table: &str) -> Vec<String> {
-    let names = benchmark_names(table);
+    let Some(names) = benchmark_names(table) else {
+        return vec![format!("{BENCHMARKS_TABLE}: not valid TOML")];
+    };
     let mut problems = Vec::new();
     if names.is_empty() {
         return vec![format!("no [[benchmark]] entry in {BENCHMARKS_TABLE}")];
@@ -578,6 +582,129 @@ fn licence_boundary_problems(md: &str) -> Vec<String> {
     }
 }
 
+/// A version is `X.Y.Z`, optionally followed by a pre-release or build part.
+fn is_version(text: &str) -> bool {
+    let core = text
+        .split(['-', '+'])
+        .next()
+        .unwrap_or_default()
+        .split('.')
+        .map(str::parse::<u32>)
+        .collect::<Vec<_>>();
+    core.len() == 3 && core.iter().all(|part| part.is_ok())
+}
+
+/// Entries the changelog format does not allow (CONTRIBUTING.md, "Releases"):
+/// `## [Unreleased]` must come first and every other entry must be
+/// `## [X.Y.Z] - YYYY-MM-DD`, with or without a link after the bracket.
+fn changelog_problems(md: &str) -> Vec<String> {
+    let headings: Vec<&str> = unfenced(md)
+        .into_iter()
+        .filter(|line| line.starts_with("## ["))
+        .collect();
+    let mut problems = Vec::new();
+    match headings.first() {
+        Some(heading) if heading.starts_with("## [Unreleased") => {}
+        Some(_) => problems.push("the first entry is not `## [Unreleased]`".to_string()),
+        None => problems.push("no `## [` entry heading".to_string()),
+    }
+    for heading in headings
+        .iter()
+        .filter(|heading| !heading.starts_with("## [Unreleased"))
+    {
+        let Some((entry, rest)) = heading[4..].split_once(']') else {
+            problems.push(format!("{heading}: the bracket never closes"));
+            continue;
+        };
+        if !is_version(entry) {
+            problems.push(format!("{heading}: the entry is not X.Y.Z"));
+        }
+        let rest = match rest.trim_start().strip_prefix('(') {
+            Some(link) => link.split_once(')').map_or("", |(_, after)| after),
+            None => rest,
+        };
+        if !rest
+            .trim()
+            .strip_prefix('-')
+            .map(str::trim)
+            .is_some_and(is_date)
+        {
+            problems.push(format!(
+                "{heading}: a released entry is `## [X.Y.Z] - YYYY-MM-DD`"
+            ));
+        }
+    }
+    problems
+}
+
+/// What `## [Unreleased]` holds when it should hold nothing (CONTRIBUTING.md,
+/// "Releases"). Between releases a change is a file of its own under
+/// `changelog.d/`, so that no two pull requests write to the same lines of
+/// the changelog; a release collects the files under its own heading.
+fn unreleased_problems(md: &str) -> Vec<String> {
+    let held: Vec<&str> = md
+        .lines()
+        .skip_while(|line| !line.starts_with("## [Unreleased"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("## ["))
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    match held.first() {
+        Some(first) => vec![format!(
+            "`## [Unreleased]` holds {} lines, the first `{first}`: a change not yet released is a file under `{CHANGE_FILES}/`",
+            held.len()
+        )],
+        None => Vec::new(),
+    }
+}
+
+/// What keeps a file of `changelog.d/` from being collected into a release
+/// (CONTRIBUTING.md, "Releases"). Its name is `<kind>-<issue>.md` in lower
+/// case, with words after the number or in its place, and it holds bullets
+/// as the changelog carries them and nothing else. These are the rules of
+/// `scripts/collect-changelog.sh`, which refuses what is reported here.
+fn change_file_problems(name: &str, text: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let named = name
+        .strip_suffix(".md")
+        .and_then(|stem| stem.split_once('-'))
+        .is_some_and(|(kind, rest)| {
+            CHANGE_KINDS.contains(&kind)
+                && rest.split('-').all(|word| {
+                    !word.is_empty()
+                        && word
+                            .bytes()
+                            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+                })
+        });
+    if !named {
+        problems.push(format!(
+            "{name}: the name is not `<kind>-<issue>.md` in lower case, with a kind of {}",
+            CHANGE_KINDS.join(", ")
+        ));
+    }
+    if text.is_empty() {
+        problems.push(format!("{name}: holds no change"));
+    }
+    for (index, line) in text.lines().enumerate() {
+        let bullet = line
+            .strip_prefix("- ")
+            .is_some_and(|text| !text.is_empty() && !text.starts_with(' '));
+        let continuation = line.starts_with("  ") && line.chars().any(|found| found != ' ');
+        if index == 0 && !bullet {
+            problems.push(format!(
+                "{name}:1: a change file opens with a bullet, `- ` and its text"
+            ));
+        } else if !bullet && !continuation {
+            problems.push(format!(
+                "{name}:{}: neither a bullet nor a continuation line indented by two spaces",
+                index + 1
+            ));
+        }
+    }
+    problems
+}
+
 /// Read the licence identifiers from `licenses.allow` in file order.
 fn allowed_licences(deny: &str) -> Result<Vec<String>, String> {
     let config = toml_edit::Document::parse(deny).map_err(|err| format!("{DENY}: {err}"))?;
@@ -599,6 +726,89 @@ fn allowed_licences(deny: &str) -> Result<Vec<String>, String> {
             })
         })
         .collect()
+}
+
+/// Whether a dependency entry names a path and no version, once a
+/// `workspace = true` entry is resolved against the root's
+/// `[workspace.dependencies]`.
+fn is_unversioned_path(
+    entry: &toml_edit::Item,
+    root: &toml_edit::Document<&str>,
+    name: &str,
+) -> bool {
+    let Some(table) = entry.as_table_like() else {
+        return false;
+    };
+    let inherited = table
+        .get("workspace")
+        .and_then(toml_edit::Item::as_bool)
+        .unwrap_or(false);
+    if inherited {
+        return root
+            .get("workspace")
+            .and_then(toml_edit::Item::as_table_like)
+            .and_then(|workspace| workspace.get("dependencies"))
+            .and_then(toml_edit::Item::as_table_like)
+            .and_then(|dependencies| dependencies.get(name))
+            .is_some_and(|shared| is_unversioned_path(shared, root, name));
+    }
+    table.contains_key("path") && !table.contains_key("version")
+}
+
+/// The path dependencies of publishable workspace members that carry no
+/// version requirement. `cargo package` refuses such a dependency, so the
+/// release workflow could not package the crate. `members` pairs each member's
+/// directory with its manifest text; a member with `publish = false` is never
+/// packaged and is skipped.
+fn unversioned_path_dependencies(root: &str, members: &[(String, String)]) -> Vec<String> {
+    let Ok(root) = toml_edit::Document::parse(root) else {
+        return vec![format!("{CARGO_MANIFEST}: not valid TOML")];
+    };
+    let mut problems = Vec::new();
+    for (dir, text) in members {
+        let manifest = format!("{dir}/{CARGO_MANIFEST}");
+        let Ok(member) = toml_edit::Document::parse(text.as_str()) else {
+            problems.push(format!("{manifest}: not valid TOML"));
+            continue;
+        };
+        let unpublished = member
+            .get("package")
+            .and_then(toml_edit::Item::as_table_like)
+            .and_then(|package| package.get("publish"))
+            .and_then(toml_edit::Item::as_bool)
+            == Some(false);
+        if unpublished {
+            continue;
+        }
+        let mut tables = Vec::new();
+        for kind in ["dependencies", "build-dependencies"] {
+            tables.push((kind.to_string(), member.get(kind)));
+        }
+        if let Some(targets) = member
+            .get("target")
+            .and_then(toml_edit::Item::as_table_like)
+        {
+            for (target, body) in targets.iter() {
+                for kind in ["dependencies", "build-dependencies"] {
+                    let found = body.as_table_like().and_then(|body| body.get(kind));
+                    tables.push((format!("target.{target}.{kind}"), found));
+                }
+            }
+        }
+        for (kind, table) in tables {
+            let Some(table) = table.and_then(toml_edit::Item::as_table_like) else {
+                continue;
+            };
+            for (name, entry) in table.iter() {
+                if is_unversioned_path(entry, &root, name) {
+                    problems.push(format!(
+                        "{manifest}: [{kind}] `{name}` is a path dependency with no version requirement"
+                    ));
+                }
+            }
+        }
+    }
+    problems
 }
 
 /// The parenthesised licence list that the dependency rule of `md` calls the
@@ -710,6 +920,30 @@ fn contributing_keeps_the_rule_and_links_the_register() {
     );
 }
 
+/// A differential test of elaboration and the disagreement it pins are
+/// files of their own, or two pull requests that each add one meet on a
+/// line (#1046): `CONTRIBUTING.md` names both directories and the section
+/// that reads the rows.
+#[test]
+fn contributing_gives_a_differential_test_and_its_row_a_file_each() {
+    let contributing = read(CONTRIBUTING);
+    for directory in [
+        "iapyx/tests/elaboration_differential/",
+        "docs/elaboration-coverage/disagreements/",
+    ] {
+        assert!(
+            contributing.contains(directory),
+            "{CONTRIBUTING} does not name `{directory}`"
+        );
+    }
+    assert!(
+        link_targets(&contributing)
+            .iter()
+            .any(|target| target == "docs/elaboration-coverage.md#where-the-references-disagree"),
+        "{CONTRIBUTING} does not link to where the references disagree"
+    );
+}
+
 #[test]
 fn the_allow_list_of_deny_toml_is_the_licence_list_of_contributing() {
     let problems = licence_list_problems(&read(DENY), &read(CONTRIBUTING));
@@ -748,6 +982,63 @@ fn the_crate_table_matches_the_workspace() {
 }
 
 #[test]
+fn every_published_path_dependency_carries_a_version() {
+    let root = read(CARGO_MANIFEST);
+    let members: Vec<(String, String)> = workspace_members(&root)
+        .into_iter()
+        .map(|dir| {
+            let text = read(&format!("{dir}/{CARGO_MANIFEST}"));
+            (dir, text)
+        })
+        .collect();
+    let problems = unversioned_path_dependencies(&root, &members);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_path_dependency_without_a_version_is_reported() {
+    let root = "\
+[workspace]
+members = [\"a\", \"b\", \"c\"]
+
+[workspace.dependencies]
+shared = { path = \"shared\", version = \"0.0.0\" }
+bare = { path = \"bare\" }
+";
+    let member = |manifest: &str| manifest.to_string();
+    let members = [
+        (
+            "a".to_string(),
+            member(
+                "[package]\nname = \"a\"\n\n[dependencies]\n\
+                 direct = { path = \"../direct\" }\n\
+                 versioned = { path = \"../versioned\", version = \"0.0.0\" }\n\
+                 shared.workspace = true\n\
+                 bare.workspace = true\n\
+                 external = \"1\"\n\n\
+                 [target.'cfg(unix)'.build-dependencies]\n\
+                 gated = { path = \"../gated\" }\n\n\
+                 [dev-dependencies]\n\
+                 dev-only = { path = \"../dev-only\" }\n",
+            ),
+        ),
+        (
+            "b".to_string(),
+            member("[package]\nname = \"b\"\npublish = false\n\n[dependencies]\nlocal = { path = \"../local\" }\n"),
+        ),
+        ("c".to_string(), member("[package]\nname = \"c\"\n")),
+    ];
+    assert_eq!(
+        unversioned_path_dependencies(root, &members),
+        [
+            "a/Cargo.toml: [dependencies] `direct` is a path dependency with no version requirement",
+            "a/Cargo.toml: [dependencies] `bare` is a path dependency with no version requirement",
+            "a/Cargo.toml: [target.cfg(unix).build-dependencies] `gated` is a path dependency with no version requirement",
+        ]
+    );
+}
+
+#[test]
 fn every_stage_names_a_listed_crate() {
     let problems = stage_problems(&read(ARCHITECTURE));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -756,6 +1047,41 @@ fn every_stage_names_a_listed_crate() {
 #[test]
 fn every_result_carries_every_listed_field() {
     let problems = results_problems(&read(BENCHMARKS));
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn the_changelog_opens_with_unreleased_and_dates_every_release() {
+    let problems = changelog_problems(&read(CHANGELOG));
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_change_not_yet_released_is_a_file_of_its_own() {
+    let mut problems = unreleased_problems(&read(CHANGELOG));
+    // No directory is no change file: the state right after a release.
+    let mut names: Vec<String> = fs::read_dir(repo_root().join(CHANGE_FILES))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| !name.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    for name in names {
+        let relative = format!("{CHANGE_FILES}/{name}");
+        if !repo_root().join(&relative).is_file() {
+            problems.push(format!("{relative}: not a file"));
+            continue;
+        }
+        problems.extend(
+            change_file_problems(&name, &read(&relative))
+                .into_iter()
+                .map(|problem| format!("{CHANGE_FILES}/{problem}")),
+        );
+    }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
@@ -1003,6 +1329,149 @@ fn a_result_with_an_empty_field_is_reported() {
 }
 
 #[test]
+fn a_changelog_entry_out_of_form_is_reported() {
+    let md = "\
+# Changelog
+
+## [0.1.0] - 2026-12-15
+
+## [Unreleased]
+
+## [next] - 2026-12-15
+
+## [0.0.1]
+
+## [0.0.2](https://example.invalid/compare) - 2026-13-40
+
+## [0.0.3 - never closed
+
+## [0.0.4-rc.1](https://example.invalid/compare) - 2026-02-28
+";
+    assert_eq!(
+        changelog_problems(md),
+        [
+            "the first entry is not `## [Unreleased]`",
+            "## [next] - 2026-12-15: the entry is not X.Y.Z",
+            "## [0.0.1]: a released entry is `## [X.Y.Z] - YYYY-MM-DD`",
+            "## [0.0.2](https://example.invalid/compare) - 2026-13-40: a released entry is `## [X.Y.Z] - YYYY-MM-DD`",
+            "## [0.0.3 - never closed: the bracket never closes",
+        ]
+    );
+    assert!(changelog_problems("# Changelog\n\n## [Unreleased]\n").is_empty());
+    assert_eq!(
+        changelog_problems("# Changelog\n"),
+        ["no `## [` entry heading"]
+    );
+}
+
+#[test]
+fn a_line_under_unreleased_is_reported() {
+    let md = "\
+# Changelog
+
+- A bullet of the header is not a change.
+
+## [Unreleased]
+
+### Added
+
+- A change.
+  Its second line.
+
+## [0.1.0] - 2026-12-15
+
+### Added
+
+- Released.
+";
+    assert_eq!(
+        unreleased_problems(md),
+        ["`## [Unreleased]` holds 3 lines, the first `### Added`: a change not yet released is a file under `changelog.d/`"]
+    );
+    let empty = "\
+# Changelog
+
+## [Unreleased](https://example.invalid/compare/v0.1.0...HEAD)
+
+## [0.1.0] - 2026-12-15
+
+### Added
+
+- Released.
+";
+    assert!(unreleased_problems(empty).is_empty());
+    assert!(unreleased_problems("# Changelog\n\n## [Unreleased]\n").is_empty());
+    assert!(unreleased_problems("# Changelog\n").is_empty());
+}
+
+#[test]
+fn a_change_file_out_of_form_is_reported() {
+    let change = "- A change.\n  Its second line.\n- Another of the same kind.\n";
+    for name in [
+        "fixed-804.md",
+        "added-178-foreach.md",
+        "security-words-alone.md",
+        "changed-2state.md",
+    ] {
+        assert!(change_file_problems(name, change).is_empty(), "{name}");
+    }
+    for name in [
+        "Fixed-804.md",
+        "fixed-804.txt",
+        "fixed-804",
+        "fixed.md",
+        "fixed-.md",
+        "fixed-804-.md",
+        "fixed--804.md",
+        "fixed_804.md",
+        "fixed-Foreach.md",
+        "fixed-804 copy.md",
+        "804-fixed.md",
+        "misc-804.md",
+        "README.md",
+    ] {
+        assert_eq!(
+            change_file_problems(name, change),
+            [format!(
+                "{name}: the name is not `<kind>-<issue>.md` in lower case, with a kind of added, changed, deprecated, removed, fixed, security"
+            )]
+        );
+    }
+    let name = "added-1.md";
+    assert_eq!(
+        change_file_problems(name, ""),
+        ["added-1.md: holds no change"]
+    );
+    for text in [
+        "\n- A change.\n",
+        "A change.\n",
+        "  A continuation line first.\n",
+        "-  A change after two spaces.\n",
+        "-\n",
+        "* A change.\n",
+    ] {
+        assert_eq!(
+            change_file_problems(name, text)[0],
+            "added-1.md:1: a change file opens with a bullet, `- ` and its text",
+            "{text:?}"
+        );
+    }
+    for second in [
+        "",
+        "### Fixed",
+        " Its second line.",
+        "Its second line.",
+        "  ",
+    ] {
+        assert_eq!(
+            change_file_problems(name, &format!("- A change.\n{second}\n- Another.\n")),
+            ["added-1.md:2: neither a bullet nor a continuation line indented by two spaces"],
+            "{second:?}"
+        );
+    }
+}
+
+#[test]
 fn tables_and_links_inside_code_are_not_read() {
     let md = "\
 | Field | What it records |
@@ -1087,4 +1556,74 @@ fn workspace_members_are_read_from_the_members_array() {
     let many_lines = "[workspace]\nmembers = [\n    \"iapyx\",\n    \"iapyx-value\",\n]\nexclude = [\n    \".loom\",\n]\n";
     assert_eq!(workspace_members(one_line), ["iapyx"]);
     assert_eq!(workspace_members(many_lines), ["iapyx", "iapyx-value"]);
+    for manifest in [
+        "[workspace]\nmembers = [\n    \"iapyx\", # the engine (see [README])\n    \"iapyx-value\",\n]\n",
+        "[workspace]\nmembers = [\n    \"iapyx\", # the \"engine\"\n    \"iapyx-value\",\n]\n",
+        "[workspace]\nmembers = ['iapyx', 'iapyx-value']\n",
+    ] {
+        assert_eq!(
+            workspace_members(manifest),
+            ["iapyx", "iapyx-value"],
+            "{manifest}"
+        );
+    }
+    let another_key_first =
+        "[package.metadata]\nmembers-note = \"x\"\n\n[workspace]\nmembers = [\"iapyx\"]\n";
+    assert_eq!(workspace_members(another_key_first), ["iapyx"]);
+}
+
+#[test]
+#[should_panic(expected = "Cargo.toml declares its workspace members")]
+fn a_manifest_without_workspace_members_is_refused() {
+    workspace_members("[package]\nname = \"iapyx\"\n\n[package.metadata]\nmembers = [\"docs\"]\n");
+}
+
+#[test]
+fn benchmark_names_are_read_from_every_benchmark_entry() {
+    let table = "\
+[[benchmark]]
+name = \"rtl-run\" # one process
+
+[[benchmark]]
+name=\"gate-level-sdf\"
+
+[[benchmark]]
+name = 'regression'
+
+[[benchmark]]
+name = \"kept\"
+unsupported = { verilator = \"no SDF\" }
+
+[tool]
+name = \"not-a-benchmark\"
+";
+    assert_eq!(
+        benchmark_names(table).unwrap(),
+        ["rtl-run", "gate-level-sdf", "regression", "kept"]
+    );
+    let inline = "benchmark = [{ name = \"rtl-run\" }, { name = \"kept\" }]\n";
+    assert_eq!(benchmark_names(inline).unwrap(), ["rtl-run", "kept"]);
+}
+
+#[test]
+fn a_benchmark_named_with_a_trailing_comment_is_held_to_the_rule() {
+    let table = "[[benchmark]]\nname = \"solo\" # one process\n\n[[benchmark]]\nname = \"kept\"\n";
+    let md = "## Benchmark: kept\n\n## Results\n\n| Design | Stimulus |\n|---|---|\n| kept: a | x |\n| kept: b | y |\n";
+    assert_eq!(
+        benchmark_problems(md, table),
+        [
+            "solo has no `## Benchmark: solo` section in docs/benchmarks.md",
+            "solo has records for 0 design(s); a benchmark is published for at least 2",
+        ]
+    );
+}
+
+#[test]
+fn a_benchmark_table_that_is_not_toml_is_reported() {
+    let table = "[[benchmark]]\nname = \"solo\"\ndesigns = [\n";
+    let md = "## Benchmark: solo\n\n## Results\n\n| Design | Stimulus |\n|---|---|\n| solo: a | x |\n| solo: b | y |\n";
+    assert_eq!(
+        benchmark_problems(md, table),
+        ["tools/bench/benchmarks.toml: not valid TOML"]
+    );
 }

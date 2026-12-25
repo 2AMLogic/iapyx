@@ -7,20 +7,27 @@
 //! the two views have to agree; a port of a header that declares its ports
 //! has one view.
 
+use std::collections::HashSet;
+
 use iapyx_syntax::ast::{self, AstNode, ModuleDecl, UnpackedDimension};
 use iapyx_syntax::SyntaxElement::{Node, Token};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
-use super::plan::{eval, param, Value};
+use super::plan::param::{Expressions, Read};
+use super::plan::{param, Value};
+use super::select::SelectSite;
 use super::{
-    direction_of, element_of, interface_port, net_type, Ctx, DefId, Elaborator, LexicalDeclaration,
+    concatenation_called, direction_of, element_of, header_port, interface_port, net_type, Ctx,
+    DefId, Elaborator, HeaderPort, LexicalDeclaration, PortExpression, PortReference,
 };
 use crate::design::{
-    Code, Const, Design, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind,
-    Object, ParameterOrigin, Port, Section, Type, TypeId,
+    Code, Const, Design, Diagnostic, Dim, Direction, Element, Expr, ExprId, ExprKind, Loc,
+    NetProps, NetType, ObjKind, Object, ObjectId, ParameterOrigin, Port, Section, Severity,
+    SubroutineKind, Type, TypeId,
 };
-use crate::typing::scope::identifier_key;
+use crate::typing::data_type::{ArrayDimension, DataType};
+use crate::typing::scope::{identifier_key, DelayCorner};
 use iapyx_value::Sign;
 
 /// What one declaration says about the object it names.
@@ -37,6 +44,9 @@ pub(crate) struct View {
     pub reg: bool,
     /// Whether the declaration named a net type.
     pub net_named: bool,
+    /// Whether the declaration named a data type, `int`, `logic`, a struct
+    /// or a type name, rather than a range or signing alone.
+    pub typed: bool,
     /// A net's strength, charge and delay.
     pub props: Option<NetProps>,
     pub loc: Loc,
@@ -44,7 +54,7 @@ pub(crate) struct View {
 
 /// What the tokens of a declaration say before its names.
 #[derive(Debug, Default)]
-struct Scan {
+pub(super) struct Scan {
     element: Option<Element>,
     /// An explicit variable kind, or a Verilog-2005 `reg` port.
     variable: bool,
@@ -61,10 +71,12 @@ struct Scan {
     qualifiers: Vec<&'static str>,
 }
 
-/// A bare ANSI declarator inherits the preceding port's base type.
-pub(super) fn inherits_port_type(node: &SyntaxNode) -> bool {
-    node.children_with_tokens()
-        .all(|part| part.is_trivia() || part.kind() == DECL_ITEM)
+impl Scan {
+    /// Whether the type is one the typing layer reads to the same type as
+    /// elaboration: not a type it names or refuses, and no qualifier.
+    pub(super) fn takes_type_from_typing(&self) -> bool {
+        !self.complex && self.type_name.is_none() && self.qualifiers.is_empty()
+    }
 }
 
 impl Elaborator<'_> {
@@ -94,11 +106,17 @@ impl Elaborator<'_> {
         let ansi = nodes.iter().any(|node| node.kind() == PORT_DECL);
         let mut direction = Some(Direction::Inout);
         let mut inherited: Option<View> = None;
+        let mut connected_ports = None;
         for node in nodes {
             match node.kind() {
                 PORT_DECL => {}
                 PORT if ansi => {
-                    let Some(path) = node.child_node(PATH_EXPR) else {
+                    // A port that is not a plain name is reported by
+                    // `header_ports` and declares nothing here.
+                    let Some(path) = node
+                        .child_node(PATH_EXPR)
+                        .filter(|_| header_port(&node) == HeaderPort::Name)
+                    else {
                         continue;
                     };
                     let view = inherited.clone().unwrap_or_else(|| View {
@@ -108,6 +126,7 @@ impl Elaborator<'_> {
                         signing: None,
                         reg: false,
                         net_named: false,
+                        typed: false,
                         props: None,
                         loc: self.loc(&path),
                     });
@@ -117,13 +136,11 @@ impl Elaborator<'_> {
                     self.declare(object);
                     continue;
                 }
-                PORT => {
-                    if node.child_node(CONCAT).is_some() {
-                        let loc = self.loc(&node);
-                        self.unsupported(Section::Ports, loc, "a concatenated port expression");
-                    }
-                    continue;
-                }
+                // A port of a header that lists names, a concatenation of
+                // references included, declares nothing here:
+                // `finish_ports` declares its objects from the declarations
+                // of the body.
+                PORT => continue,
                 _ => continue,
             }
             let decl = ast::PortDecl::from_syntax(node.clone());
@@ -135,7 +152,9 @@ impl Elaborator<'_> {
                 continue;
             }
             direction = decl.direction().and_then(direction_of).or(direction);
-            let view = if inherits_port_type(&node) {
+            // An explicit .name(expr) has no declarator here, but starts a
+            // fresh declaration for any bare port that follows it.
+            let view = if decl.inherits_type() {
                 inherited
                     .clone()
                     .unwrap_or_else(|| self.port_view(ctx, &node, direction))
@@ -153,26 +172,56 @@ impl Elaborator<'_> {
                 self.declare(object);
             }
             // An initializer in the header, `output reg q = 1`, runs like
-            // one in the body (IEEE 1364-2005 §12.3.3).
-            // An input's default applies only to a connection left out
-            // (IEEE 1800 §23.2.2.4); the design has no such binding yet,
-            // and driving it would override a connected actual.
+            // one in the body (IEEE 1364-2005 §12.3.3). An input's default
+            // is the value the port takes in an instance that leaves it
+            // unconnected (IEEE 1800 §23.2.2.4).
             if direction == Some(Direction::Input) {
-                for item in node.child_nodes(DECL_ITEM) {
-                    if ast::exprs(&item).next().is_none() {
-                        continue;
-                    }
-                    let loc = self.loc(&item);
-                    let name = item.child_text(NAME).unwrap_or_default().to_owned();
-                    self.unsupported(
-                        Section::Ports,
-                        loc,
-                        &format!("the default value of the input port `{name}`"),
-                    );
-                }
+                self.input_port_defaults(ctx, &decl, view.net.is_none(), &mut connected_ports);
                 continue;
             }
             self.declaration_assignments(ctx, &node, view.net.is_none());
+        }
+    }
+
+    /// Every declared input default must be a constant expression, even in an
+    /// instance that supplies an actual. Only an unconnected port gets a driver.
+    fn input_port_defaults(
+        &mut self,
+        ctx: Ctx,
+        decl: &ast::PortDecl,
+        variable: bool,
+        connected_ports: &mut Option<HashSet<Loc>>,
+    ) {
+        for item in decl.names() {
+            let Some(value) = item.value() else { continue };
+            match self.declaration_constant(ctx, &value, ConstantSite::InputDefault) {
+                Value::Error => continue,
+                Value::Type(_) => {
+                    self.error(
+                        Code::Port,
+                        self.loc(&value),
+                        "an input port default requires a value expression".to_owned(),
+                    );
+                    continue;
+                }
+                _ => {}
+            }
+            // Binding has already placed actuals in formal-port order. Index
+            // the connected declarations once, only if a default needs it.
+            let connected = connected_ports.get_or_insert_with(|| {
+                let design = self.design();
+                let instance = design.instance(ctx.instance);
+                instance
+                    .connections
+                    .iter()
+                    .zip(&design.def(instance.def).ports)
+                    .filter(|(connection, _)| connection.expr.is_some())
+                    .map(|(_, port)| port.loc)
+                    .collect()
+            });
+            if !connected.contains(&self.name_loc(item.syntax())) {
+                self.declaration_assignment(ctx, item.syntax(), &value, variable);
+            }
         }
     }
 
@@ -182,17 +231,26 @@ impl Elaborator<'_> {
         let Some(net) = decl.net_type().and_then(net_type) else {
             return;
         };
-        if let Some(kind) = node.child_node(VECTOR_KIND) {
-            let keyword = kind.first_token_text().unwrap_or_default();
-            self.unsupported(
-                Section::Nets,
-                self.loc(&kind),
-                &format!("a `{keyword}` net modifier"),
-            );
-        }
         let scan = self.scan(node);
         let view = self.view(ctx, node, &scan, Some(net));
         let props = self.net_props(ctx, node);
+        // `vectored` and `scalared` stand only in a declaration with a range
+        // (IEEE 1364-2005 §4.2.1, Syntax 4-1; IEEE 1800-2023 §6.7, Syntax
+        // 6-2 note 16). A type parameter can supply the packed dimension.
+        if let Some(kind) = node.child_node(VECTOR_KIND) {
+            let ty = self.design().r#type(view.ty);
+            if !ty.is_error() && ty.packed.is_empty() {
+                let keyword = kind.first_token_text().unwrap_or_default();
+                self.error(
+                    Code::Syntax,
+                    self.loc(&kind),
+                    format!(
+                        "`{keyword}` needs a range: a net declared `{keyword}` has at least one \
+                         packed dimension (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7)"
+                    ),
+                );
+            }
+        }
         for item in decl.names() {
             let Some(name) = item.name() else {
                 continue;
@@ -240,6 +298,7 @@ impl Elaborator<'_> {
                 signing: None,
                 reg: false,
                 net_named: false,
+                typed: false,
                 props: None,
                 loc,
             };
@@ -281,10 +340,10 @@ impl Elaborator<'_> {
                     elaborator: self,
                     ctx,
                     at: loc,
-                    code: Code::Parameter,
+                    site: ConstantSite::BlockParameter,
                     defining: Some(name.clone()),
                 };
-                let ty = param::resolve_type(&mut constants, &declared.ty, &declared.decl);
+                let ty = param::resolve_param_type(&mut constants, &declared.ty, &declared.decl);
                 let (value, two_state) = match &declared.default {
                     Some(default) => {
                         param::evaluate(&mut constants, default, &ty, (&name, &module))
@@ -329,7 +388,7 @@ impl Elaborator<'_> {
                 continue;
             };
             let loc = self.name_loc(item.syntax());
-            let key = (ctx.instance, name.to_owned());
+            let key = (ctx.instance, identifier_key(name).to_owned());
             if !self.is_port(def, name) {
                 self.error(
                     Code::Port,
@@ -356,49 +415,274 @@ impl Elaborator<'_> {
     /// their declarations gave, and reports a port nothing declares.
     pub(crate) fn finish_ports(&mut self, ctx: Ctx, def: DefId) {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
-        for port in &ports {
-            let name = port.name.as_str();
+        for (index, port) in ports.iter().enumerate() {
+            if let Some(PortExpression::Concatenation { references, .. }) =
+                self.port_selects.get(&(def, index)).cloned()
+            {
+                let called = concatenation_called(port);
+                for (name, reference) in port.members.iter().zip(references) {
+                    let undirected = format!(
+                        "the port reference `{name}` of the concatenation port `{called}` has no input, output or inout declaration"
+                    );
+                    self.finish_port_object(
+                        ctx,
+                        name,
+                        self.loc(&reference.path),
+                        reference.direction,
+                        &undirected,
+                    );
+                }
+                continue;
+            }
+            // A port a non-ANSI header names apart from its object binds
+            // that object (IEEE 1364-2005 §12.3.2).
+            let name = port.object_name();
             if name.is_empty() {
                 continue;
             }
-            if let Some(id) = self.lookup(ctx, name) {
-                let object = self.design().object(id);
-                if matches!(object.kind, ObjKind::Specparam { .. }) {
-                    self.duplicate_object(name, object.loc, port.loc);
-                }
-                continue;
+            // A port bound to a select has no name of its own.
+            let called = if port.name.is_empty() {
+                name
+            } else {
+                port.name.as_str()
+            };
+            let undirected =
+                format!("the port `{called}` has no input, output or inout declaration");
+            self.finish_port_object(ctx, name, port.loc, port.direction, &undirected);
+        }
+        self.bind_ports(ctx, def, &ports);
+        self.builder.sort_scope(ctx.scope);
+    }
+
+    /// Declares the object a port of a header that lists names binds,
+    /// `name`, from the views of its declarations and the direction of the
+    /// port, or reports a port nothing gives a direction with `undirected`.
+    fn finish_port_object(
+        &mut self,
+        ctx: Ctx,
+        name: &str,
+        loc: Loc,
+        direction: Option<Direction>,
+        undirected: &str,
+    ) {
+        if let Some(id) = self.design().lookup(ctx.scope, name) {
+            let object = self.design().object(id);
+            if object.port.is_some() {
+                return;
             }
-            let key = (ctx.instance, port.name.clone());
-            let view = self.port_views.remove(&key);
-            let data = self.port_data.remove(&key);
-            let Some(direction) = port.direction else {
-                let loc = data.as_ref().map_or(port.loc, |data| data.loc);
-                self.error(
-                    Code::Port,
+            if direction.is_some() || matches!(object.kind, ObjKind::Specparam { .. }) {
+                self.duplicate_object(name, object.loc, loc);
+                return;
+            }
+        }
+        let key = (ctx.instance, identifier_key(name).to_owned());
+        let view = self.port_views.remove(&key);
+        let data = self.port_data.remove(&key);
+        let Some(direction) = direction else {
+            let loc = data.as_ref().map_or(loc, |data| data.loc);
+            self.error(Code::Port, loc, undirected.to_owned());
+            if let Some(data) = data {
+                let kind = data.net.map_or(ObjKind::Var, ObjKind::Net);
+                self.declare(Object {
+                    name: name.to_owned(),
+                    scope: ctx.scope,
+                    kind,
+                    ty: data.ty,
+                    port: None,
+                    implicit: false,
+                    net: data.props.clone(),
                     loc,
-                    format!("the port `{name}` has no input, output or inout declaration"),
-                );
-                if let Some(data) = data {
-                    let kind = data.net.map_or(ObjKind::Var, ObjKind::Net);
-                    self.declare(Object {
-                        name: port.name.clone(),
-                        scope: ctx.scope,
-                        kind,
-                        ty: data.ty,
-                        port: None,
-                        implicit: false,
-                        net: data.props.clone(),
-                        loc,
-                    });
-                }
+                });
+            }
+            return;
+        };
+        let object = self.port_object(ctx, name, loc, Some(direction), view.as_ref(), data);
+        self.declare(object);
+    }
+
+    /// Gives the instance the concatenation its port binds, `.CX({b, c})`
+    /// or `{b, c[1]}` (IEEE 1364-2005 §12.3.2): each reference as an
+    /// lvalue in the scope of the instance, a select of it as
+    /// [`Self::bind_selected_port`] reads one. The port binds nothing when
+    /// a select of a reference is reported. A concatenation in a `ref`
+    /// port is reported as a select in one is, and leaves the connection
+    /// unbound.
+    pub(super) fn bind_concatenated_port(
+        &mut self,
+        ctx: Ctx,
+        index: usize,
+        port: &Port,
+        references: &[PortReference],
+        bindable: bool,
+    ) {
+        if bindable && port.direction == Some(Direction::Ref) {
+            self.unsupported(
+                Section::Ports,
+                port.loc,
+                "a concatenation in a ref port of the header",
+            );
+            let connected = index < self.design().instance(ctx.instance).connections.len();
+            if let Some(first) = self
+                .design()
+                .lookup(ctx.scope, &port.members[0])
+                .filter(|_| connected)
+            {
+                self.builder.bind_ref_port(ctx.instance, index, first, None);
+            }
+            return;
+        }
+        let mut parts = Vec::with_capacity(references.len());
+        let mut complete = bindable;
+        for (name, reference) in port.members.iter().zip(references) {
+            let path = &reference.path;
+            let key = (ctx.instance, identifier_key(name).to_owned());
+            // A member binds only as the object of a port this instance
+            // declared; a parameter or a conflicting declaration is not.
+            let object = self
+                .design()
+                .lookup(ctx.scope, name)
+                .filter(|&id| {
+                    let object = self.design().object(id);
+                    object.port.is_some() && !self.design().r#type(object.ty).is_error()
+                })
+                .filter(|_| !self.port_conflicts.contains(&key));
+            let Some(object) = object else {
+                complete = false;
                 continue;
             };
-            let object =
-                self.port_object(ctx, name, port.loc, Some(direction), view.as_ref(), data);
-            self.declare(object);
+            let loc = self.loc(path);
+            let written = path.child_nodes(SELECT).collect::<Vec<_>>();
+            if written.is_empty() {
+                parts.push(self.builder.add_expr(Expr {
+                    kind: ExprKind::Ref(object),
+                    loc,
+                }));
+                continue;
+            }
+            // Every select is read, so each bad one is reported.
+            match self.port_select(ctx, name, object, &written, loc) {
+                Some(select) => parts.push(select),
+                None => complete = false,
+            }
         }
-        self.bind_ref_ports(ctx, &ports);
-        self.builder.sort_scope(ctx.scope);
+        if !complete {
+            return;
+        }
+        let concatenation = self.builder.add_expr(Expr {
+            kind: ExprKind::Concat(parts.into_boxed_slice()),
+            loc: port.loc,
+        });
+        self.builder
+            .bind_port_select(ctx.instance, index, concatenation);
+    }
+
+    /// Binds the selected part after the instance has declared the whole object.
+    pub(super) fn bind_selected_port(
+        &mut self,
+        ctx: Ctx,
+        index: usize,
+        port: &Port,
+        selects: &[SyntaxNode],
+    ) {
+        let name = port.object_name();
+        let Some(object) = self.design().lookup(ctx.scope, name) else {
+            return;
+        };
+        if port.direction == Some(Direction::Ref) {
+            self.unsupported(
+                Section::Ports,
+                port.loc,
+                &format!("a select of `{name}` in a ref port of the header"),
+            );
+            if index < self.design().instance(ctx.instance).connections.len() {
+                self.builder
+                    .bind_ref_port(ctx.instance, index, object, None);
+            }
+        } else if let Some(select) = self.port_select(ctx, name, object, selects, port.loc) {
+            self.builder.bind_port_select(ctx.instance, index, select);
+        }
+    }
+
+    /// The part of `object` a select in a non-ANSI header binds its port
+    /// to, `bus[1]` or `bus[3:0]` (IEEE 1364-2005 §12.3.2), as an lvalue in
+    /// the scope of the instance. The index or the bounds are constant
+    /// expressions the instance reads; they shall be known integers within
+    /// the range the declaration gives the object, and a part select shall
+    /// run as that range does, as Icarus Verilog refuses each. `None` when
+    /// the select is reported.
+    fn port_select(
+        &mut self,
+        ctx: Ctx,
+        name: &str,
+        object: ObjectId,
+        selects: &[SyntaxNode],
+        loc: Loc,
+    ) -> Option<ExprId> {
+        const PORT: SelectSite = SelectSite {
+            site: ConstantSite::PortSelect,
+            terminal: "port",
+            owner: "the header",
+        };
+        let ty = self.design().object(object).ty;
+        let ty = self.design().r#type(ty).clone();
+        let [select] = selects else {
+            self.error(
+                Code::Port,
+                self.loc(&selects[1]),
+                format!("a second select in the port of the header for `{name}`: a port reference takes one"),
+            );
+            return None;
+        };
+        let select_loc = self.loc(select);
+        if ty.unpacked.is_empty() && self.is_vectored_net(object) {
+            self.refuse_vectored_select(name, select_loc);
+            return None;
+        }
+        if select
+            .children_with_tokens()
+            .any(|part| matches!(part.kind(), PLUS_COLON | DASH_COLON))
+        {
+            self.error(
+                Code::Port,
+                select_loc,
+                format!(
+                    "an indexed part select in the port of the header for `{name}`: a port reference takes a bit select or a part select"
+                ),
+            );
+            return None;
+        }
+        if ty.is_error() {
+            return None;
+        }
+        if !ty.unpacked.is_empty() {
+            self.error(
+                Code::Port,
+                select_loc,
+                format!(
+                    "the port of the header selects an element of the array `{name}`: a port reference selects a bit or a part of a vector"
+                ),
+            );
+            return None;
+        }
+        let Some(range) = ty.select_range() else {
+            self.error(
+                Code::Port,
+                select_loc,
+                format!(
+                    "the port of the header selects a bit of `{name}`, which its declaration gives no range"
+                ),
+            );
+            return None;
+        };
+        let (kind, ..) = self.constant_select(ctx, name, select, range, PORT)?;
+        let base = self.builder.add_expr(Expr {
+            kind: ExprKind::Ref(object),
+            loc,
+        });
+        Some(self.builder.add_expr(Expr {
+            kind: ExprKind::Select { base, select: kind },
+            loc,
+        }))
     }
 
     /// Declares what a net, variable or event declaration names, or keeps
@@ -414,7 +698,14 @@ impl Elaborator<'_> {
         view: View,
     ) {
         if def.is_some_and(|def| self.is_port(def, name)) && self.lookup(ctx, name).is_none() {
-            self.port_data.insert((ctx.instance, name.to_owned()), view);
+            let key = (ctx.instance, identifier_key(name).to_owned());
+            if let Some(first) = self.port_data.get(&key).map(|first| first.loc) {
+                // The first declaration stays; the port binds nothing.
+                self.duplicate_object(name, view.loc, first);
+                self.port_conflicts.insert(key);
+            } else {
+                self.port_data.insert(key, view);
+            }
         } else {
             self.declare(Object {
                 name: name.to_owned(),
@@ -449,10 +740,27 @@ impl Elaborator<'_> {
         let (net, ty, props) = match (view, data) {
             (None, Some(data)) => (data.net, data.ty, data.props),
             (Some(view), None) => (view.net, view.ty, view.props.clone()),
+            (Some(view), Some(data))
+                if (view.typed && view.net.is_some() && data.net.is_some())
+                    || ((view.net_named || view.net.is_none()) && view.net == data.net) =>
+            {
+                // An explicitly typed net port already declares its object,
+                // even if another declaration specifies a different net kind.
+                // Keep the first declaration for recovery.
+                let (first, second) = if view.loc < data.loc {
+                    (view, &data)
+                } else {
+                    (&data, view)
+                };
+                self.duplicate_object(name, second.loc, first.loc);
+                self.port_conflicts
+                    .insert((ctx.instance, identifier_key(name).to_owned()));
+                (first.net, first.ty, first.props.clone())
+            }
             (Some(view), Some(data)) => {
-                let net = self.agreeing_net(name, keyword, view, &data);
-                let ty = self.agreeing_type(name, keyword, view, &data);
-                (net, ty, data.props.or_else(|| view.props.clone()))
+                self.check_port_net(ctx, name, keyword, view, &data);
+                let ty = self.agreeing_type(ctx, name, keyword, view, &data);
+                (data.net, ty, data.props.or_else(|| view.props.clone()))
             }
             (None, None) => (Some(NetType::Wire), self.scalar(Element::Logic), None),
         };
@@ -462,29 +770,33 @@ impl Elaborator<'_> {
                 !view.net_named && self.directives_at(view.loc.start).default_nettype.is_none()
             })
         {
-            self.error(
-                Code::Port,
+            self.port_declaration_error(
+                ctx,
+                name,
                 loc,
                 format!("the port `{name}` requires a net type under `default_nettype none`"),
             );
         }
         if net.is_none() && direction == Some(Direction::Inout) {
-            self.error(
-                Code::Port,
+            self.port_declaration_error(
+                ctx,
+                name,
                 loc,
                 format!("the inout port `{name}` must be a net"),
             );
         }
         if net.is_some() && direction == Some(Direction::Ref) {
-            self.error(
-                Code::Port,
+            self.port_declaration_error(
+                ctx,
+                name,
                 loc,
                 format!("the ref port `{name}` must be a variable"),
             );
         }
         if reg == Some(true) && direction == Some(Direction::Input) {
-            self.error(
-                Code::Port,
+            self.port_declaration_error(
+                ctx,
+                name,
                 loc,
                 format!("the input port `{name}` is declared as a `reg`"),
             );
@@ -501,54 +813,45 @@ impl Elaborator<'_> {
         }
     }
 
-    /// The net type two views agree on. An `output` port declared without
-    /// a net type may be declared a variable in the other declaration; an
-    /// `input` or `inout` port, or a port declared with a net type or with
-    /// `reg`, may not (IEEE 1364-2005 §12.3.3).
-    fn agreeing_net(
-        &mut self,
-        name: &str,
-        keyword: &str,
-        view: &View,
-        data: &View,
-    ) -> Option<NetType> {
-        let variable = view.net.is_none();
-        match data.net {
-            None if variable || keyword == "output" => None,
-            None => {
-                self.error(
-                    Code::Port,
-                    data.loc,
-                    format!("the {keyword} port `{name}` is also declared as a variable"),
-                );
-                None
+    /// Retain the member for name lookup, but prevent concatenation ports
+    /// from binding it in this instance, even if the diagnostic was already
+    /// reported for another instance.
+    fn port_declaration_error(&mut self, ctx: Ctx, name: &str, loc: Loc, message: String) {
+        self.port_conflicts
+            .insert((ctx.instance, identifier_key(name).to_owned()));
+        self.error(Code::Port, loc, message);
+    }
+
+    /// Only an output with an implicit net kind can take its variable
+    /// kind from a separate declaration (IEEE 1364-2005 §12.3.3).
+    fn check_port_net(&mut self, ctx: Ctx, name: &str, keyword: &str, view: &View, data: &View) {
+        let message = match (view.net, data.net) {
+            (Some(_), None) if keyword != "output" || view.net_named => {
+                format!("the {keyword} port `{name}` is also declared as a variable")
             }
-            Some(net) => {
-                if variable {
-                    self.error(
-                        Code::Port,
-                        data.loc,
-                        format!("the {keyword} port `{name}` is also declared as a net"),
-                    );
-                } else if view.net_named && view.net != Some(net) {
-                    self.error(
-                        Code::Port,
-                        data.loc,
-                        format!(
-                            "the port `{name}` is declared as a `{}` net and as a `{}` net",
-                            view.net.map_or("", NetType::name),
-                            net.name()
-                        ),
-                    );
-                }
-                Some(net)
+            (None, Some(_)) => format!("the {keyword} port `{name}` is also declared as a net"),
+            (Some(port_net), Some(data_net)) if view.net_named && port_net != data_net => {
+                format!(
+                    "the port `{name}` is declared as a `{}` net and as a `{}` net",
+                    port_net.name(),
+                    data_net.name()
+                )
             }
-        }
+            _ => return,
+        };
+        self.port_declaration_error(ctx, name, data.loc, message);
     }
 
     /// The type two views agree on: a range in one declaration and not in
     /// the other is a disagreement, as are two different ranges.
-    fn agreeing_type(&mut self, name: &str, keyword: &str, view: &View, data: &View) -> TypeId {
+    fn agreeing_type(
+        &mut self,
+        ctx: Ctx,
+        name: &str,
+        keyword: &str,
+        view: &View,
+        data: &View,
+    ) -> TypeId {
         let port_ty = self.design().r#type(view.ty);
         let data_ty = self.design().r#type(data.ty);
         if port_ty.is_error() {
@@ -558,7 +861,9 @@ impl Elaborator<'_> {
             return data.ty;
         }
         let other = format!("its {keyword} declaration");
-        let report = |this: &mut Self, message: String| this.error(Code::Port, data.loc, message);
+        let report = |this: &mut Self, message: String| {
+            this.port_declaration_error(ctx, name, data.loc, message)
+        };
         match (view.ranged, data.ranged) {
             (true, false) => report(
                 self,
@@ -595,7 +900,12 @@ impl Elaborator<'_> {
 
     /// Apply the port-kind defaults of IEEE 1800 §23.2.2.3. An explicit
     /// data type implies a variable only for an output port.
-    fn port_view(&mut self, ctx: Ctx, node: &SyntaxNode, direction: Option<Direction>) -> View {
+    pub(crate) fn port_view(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        direction: Option<Direction>,
+    ) -> View {
         let scan = self.scan(node);
         let variable = scan.variable
             || direction == Some(Direction::Ref)
@@ -612,9 +922,32 @@ impl Elaborator<'_> {
         view
     }
 
+    /// The view of the type a function's header writes before its name,
+    /// a bit when it writes none (IEEE 1364-2005 §10.3.1; IEEE 1800
+    /// §13.4): `None` for a function declared `void`. The lifetime keyword
+    /// of the header is no qualifier of a variable.
+    pub(super) fn return_view(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<View> {
+        if node
+            .children_with_tokens()
+            .take_while(|element| element.kind() != NAME)
+            .any(|element| element.kind() == KW_void)
+        {
+            return None;
+        }
+        let mut scan = self.scan(node);
+        scan.qualifiers.clear();
+        Some(self.view(ctx, node, &scan, None))
+    }
+
     /// The view of a declaration from what its tokens say and the net
     /// type it declares, when it declares one.
-    fn view(&mut self, ctx: Ctx, node: &SyntaxNode, scan: &Scan, net: Option<NetType>) -> View {
+    pub(super) fn view(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        scan: &Scan,
+        net: Option<NetType>,
+    ) -> View {
         let loc = self.name_loc(node);
         for qualifier in &scan.qualifiers {
             let what = match *qualifier {
@@ -639,6 +972,7 @@ impl Elaborator<'_> {
                 signing: None,
                 reg: scan.reg,
                 net_named: scan.net.is_some(),
+                typed: scan.element.is_some() || scan.complex || scan.type_name.is_some(),
                 props: None,
                 loc,
             };
@@ -667,8 +1001,29 @@ impl Elaborator<'_> {
             signing: scan.signing,
             reg: scan.reg,
             net_named: scan.net.is_some(),
+            typed: scan.element.is_some() || scan.complex || scan.type_name.is_some(),
             props: None,
             loc,
+        }
+    }
+
+    /// The view of a port of a task or a function whose dimensions are
+    /// not read here, for a type the typing layer read.
+    pub(super) fn unevaluated_view(&mut self, node: &SyntaxNode, scan: &Scan) -> View {
+        let ranged = node.child_node(DIMENSION).is_some()
+            || node
+                .child_node(DATA_TYPE)
+                .is_some_and(|ty| ty.child_node(DIMENSION).is_some());
+        View {
+            net: None,
+            ty: self.builder.add_type(Type::ERROR),
+            ranged,
+            signing: scan.signing,
+            reg: scan.reg,
+            net_named: scan.net.is_some(),
+            typed: scan.element.is_some(),
+            props: None,
+            loc: self.name_loc(node),
         }
     }
 
@@ -703,7 +1058,7 @@ impl Elaborator<'_> {
 
     /// The view with the unpacked dimensions a name of the declaration
     /// adds, `reg mem [0:255]`.
-    fn with_unpacked(&mut self, ctx: Ctx, view: &View, item: &SyntaxNode) -> View {
+    pub(super) fn with_unpacked(&mut self, ctx: Ctx, view: &View, item: &SyntaxNode) -> View {
         let ty = match self.unpacked_dims(ctx, item) {
             Some(dims) if dims.is_empty() => view.ty,
             Some(dims) => {
@@ -719,15 +1074,16 @@ impl Elaborator<'_> {
     }
 
     fn is_port(&self, def: DefId, name: &str) -> bool {
+        let key = identifier_key(name);
         self.design()
             .def(def)
             .ports
             .iter()
-            .any(|port| port.name == name)
+            .any(|port| port.objects().any(|object| identifier_key(object) == key))
     }
 
     /// Reads the tokens of a declaration before its names.
-    fn scan(&self, node: &SyntaxNode) -> Scan {
+    pub(super) fn scan(&self, node: &SyntaxNode) -> Scan {
         fn read(scan: &mut Scan, node: &SyntaxNode) {
             for element in node.children_with_tokens() {
                 match element {
@@ -885,80 +1241,107 @@ impl Elaborator<'_> {
 
     /// The value of a range bound in the declaring scope.
     fn bound(&mut self, ctx: Ctx, expr: &SyntaxNode) -> Option<i64> {
+        self.bound_as(ctx, expr, ConstantSite::Range, "a range bound")
+    }
+
+    /// The value of a range bound, or of the index or of a bound of the
+    /// select a non-ANSI header writes in a port or a module path writes in
+    /// a terminal, in the declaring scope.
+    pub(super) fn bound_as(
+        &mut self,
+        ctx: Ctx,
+        expr: &SyntaxNode,
+        site: ConstantSite,
+        what: &str,
+    ) -> Option<i64> {
         if expr.kind() == EXPR {
-            return expr
-                .children()
-                .next()
-                .and_then(|inner| self.bound(ctx, &inner));
+            // A string literal is a token directly inside EXPR. Let the
+            // constant evaluator read its packed value.
+            if let Some(inner) = expr.children().find(|child| child.kind() != ATTRIBUTE) {
+                return self.bound_as(ctx, &inner, site, what);
+            }
         }
         let loc = self.loc(expr);
-        let value = match expr.kind() {
-            NUMBER => self.literal_bound(expr, false),
-            UNARY_EXPR => {
-                let unary = ast::UnaryExpr::from_syntax(expr.clone());
-                match (unary.op(), unary.operand()) {
-                    (Some(op @ ("+" | "-")), Some(operand)) => {
-                        self.literal_bound(&operand, op == "-")
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        if value.is_some() {
-            return value;
+        if let Some(value) = crate::typing::literal::decimal_index(expr) {
+            return Some(value);
         }
-        let mut constants = RangeConstants {
-            elaborator: self,
-            ctx,
-            at: loc,
-            code: Code::Range,
-            defining: None,
-        };
-        let evaluated = eval::eval(&mut constants, expr);
-        match evaluated {
+        if expr.kind() == NUMBER {
+            if let Some(value) = self.literal_bound(expr) {
+                return Some(value);
+            }
+        }
+        match self.declaration_constant(ctx, expr, site) {
+            // Keep a specific error on the operand. When the evaluator
+            // reported only the failing parameter or function declaration,
+            // also explain why this port has no binding.
+            Value::Error
+                if matches!(
+                    site,
+                    ConstantSite::PortSelect
+                        | ConstantSite::PathTerminal
+                        | ConstantSite::CheckTerminal
+                ) =>
+            {
+                if !self.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.severity == Severity::Error
+                        && diagnostic.loc.is_some_and(|at| loc.contains(at))
+                }) {
+                    self.error(site.code(), loc, format!("{what} could not be evaluated"));
+                }
+                None
+            }
             Value::Error => None,
-            value => value
-                .to_i128()
-                .and_then(|integer| i64::try_from(integer).ok())
-                .or_else(|| {
-                    self.error(
-                        Code::Range,
-                        loc,
-                        "a range bound must be a known 64-bit integer".to_owned(),
-                    );
-                    None
-                }),
+            value => match value {
+                Value::Int(bits, sign) => Self::integer_bound(&bits, sign),
+                _ => None,
+            }
+            .or_else(|| {
+                self.error(
+                    site.code(),
+                    loc,
+                    format!("{what} must be a known 64-bit integer"),
+                );
+                None
+            }),
         }
     }
 
-    fn literal_bound(&mut self, number: &SyntaxNode, negate: bool) -> Option<i64> {
+    pub(super) fn declaration_constant(
+        &mut self,
+        ctx: Ctx,
+        expr: &SyntaxNode,
+        site: ConstantSite,
+    ) -> Value {
+        let at = self.loc(expr);
+        let mut constants = RangeConstants {
+            elaborator: self,
+            ctx,
+            at,
+            site,
+            defining: None,
+        };
+        constants.expression(expr, None).value
+    }
+
+    fn literal_bound(&mut self, number: &SyntaxNode) -> Option<i64> {
         use iapyx_value::Sign;
-        if number.kind() != NUMBER {
-            return None;
-        }
-        // A plain decimal bound may use the full range of the design's indices.
-        if number.first_token()?.kind() == INT_NUMBER && number.first_token() == number.last_token()
-        {
-            let value: i128 = number.first_token_text()?.replace('_', "").parse().ok()?;
-            return i64::try_from(if negate { -value } else { value }).ok();
-        }
-        let (mut value, signed) = match self.number(number) {
+        let (value, signed) = match self.number(number) {
             Const::Int { value, signed } => (value, signed),
             // A range bound supplies no context width to a fill literal.
             Const::Fill(bit) => (iapyx_value::Vec4::from_bits(&[bit]), false),
             _ => return None,
         };
         let sign = if signed { Sign::Signed } else { Sign::Unsigned };
-        if negate {
-            value = value.neg(value.width(), sign);
-        }
+        Self::integer_bound(&value, sign)
+    }
+
+    fn integer_bound(value: &iapyx_value::Vec4, sign: iapyx_value::Sign) -> Option<i64> {
         let narrowed = value.resized(64, sign);
-        if value.width() > 64 && narrowed.resized(value.width(), sign) != value {
+        if value.width() > 64 && narrowed.resized(value.width(), sign) != *value {
             return None;
         }
         let bits = narrowed.to_u64()?;
-        if signed {
+        if sign.is_signed() {
             Some(bits as i64)
         } else {
             i64::try_from(bits).ok()
@@ -992,42 +1375,80 @@ impl Elaborator<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ConstantSite {
+    Range,
+    BlockParameter,
+    InputDefault,
+    OutputInitializer,
+    PortSelect,
+    /// The index or a bound of the select of a terminal of a module path
+    /// (IEEE 1800 A.7.3 `constant_range_expression`).
+    PathTerminal,
+    /// A delay of a module path, or a pulse limit of one (IEEE 1800 A.7.4,
+    /// A.2.4 `constant_mintypmax_expression`).
+    PathDelay(DelayCorner),
+    /// The index or a bound of the select of a signal of a system timing
+    /// check (IEEE 1800 A.7.3 `constant_range_expression`).
+    CheckTerminal,
+    /// A limit, an offset, a threshold or a flag of a system timing check
+    /// (IEEE 1800 §31.2, A.7.5.2).
+    CheckConstant(DelayCorner),
+    /// The index of an instance or of a generate block in a hierarchical
+    /// name (IEEE 1800 §23.6).
+    InstanceSelect,
+}
+
+impl ConstantSite {
+    pub(super) fn code(self) -> Code {
+        match self {
+            Self::Range | Self::InstanceSelect => Code::Range,
+            Self::BlockParameter => Code::Parameter,
+            Self::InputDefault | Self::OutputInitializer | Self::PortSelect => Code::Port,
+            Self::PathTerminal | Self::PathDelay(_) => Code::Path,
+            Self::CheckTerminal | Self::CheckConstant(_) => Code::TimingCheck,
+        }
+    }
+
+    /// A Verilog output variable initializer can read an earlier module
+    /// specparam (IEEE 1364-2005 §3.12 and A.2.1.2), including through a
+    /// signedness conversion (§5.5.2). A specify block reads the
+    /// specparams, which are declared for its delays (IEEE 1800 §6.20.5).
+    fn allows_specparam_values(self) -> bool {
+        matches!(
+            self,
+            Self::OutputInitializer
+                | Self::PathTerminal
+                | Self::PathDelay(_)
+                | Self::CheckTerminal
+                | Self::CheckConstant(_)
+        )
+    }
+}
+
 /// A constant expression read where the design is being lowered, in the
-/// scope of a block or of the instance: a range bound, or the value of a
-/// parameter a block declares.
+/// scope of a block or of the instance: a range bound, a port initializer,
+/// or the value of a parameter a block declares.
 struct RangeConstants<'a, 'plan> {
     elaborator: &'a mut Elaborator<'plan>,
     ctx: Ctx,
     at: Loc,
-    /// The code of a report: `Range` for a range bound, `Parameter` for
-    /// the value of a parameter a block declares.
-    code: Code,
+    site: ConstantSite,
     /// The parameter a block declares whose type or value is being read:
     /// its name hides an enclosing one in the whole block, so a reference
     /// to it from its own declaration is a cycle (IEEE 1800 §6.20.1).
     defining: Option<String>,
 }
 
-/// The parameter an object is, as a constant expression reads it: its
-/// value, its declared packed bounds, whether its type is two-state, and
-/// the dimensions the array queries read of its type. `None` for an
-/// object that is not a parameter.
-pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Option<eval::Constant> {
+/// The value of the parameter an object is, as a constant expression reads
+/// it. `None` for an object that is not a parameter.
+pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Option<Value> {
     let object = design.object(id);
     let ObjKind::Param { value, .. } = &object.kind else {
         return None;
     };
     let ty = design.r#type(object.ty);
-    let value = constant_value(design, ty, value.as_ref());
-    Some(eval::Constant {
-        range: ty
-            .packed
-            .first()
-            .map(|dim| (i128::from(dim.left), i128::from(dim.right))),
-        two_state: !ty.element.is_four_state(),
-        dimensions: declared_dimensions(ty, &value),
-        value,
-    })
+    Some(constant_value(design, ty, value.as_ref()))
 }
 
 /// A parameter's value as the evaluator reads it: an array keeps the bounds
@@ -1075,212 +1496,199 @@ fn scalar(value: &Const) -> Value {
     }
 }
 
+impl Elaborator<'_> {
+    /// The declaration visible to the typing evaluator at a procedural use site.
+    pub(super) fn procedural_declaration(
+        &self,
+        ctx: Ctx,
+        name: &str,
+        at: Loc,
+    ) -> Option<super::plan::Declaration> {
+        match self.visible_declaration(ctx, name, at).0? {
+            LexicalDeclaration::Object(id) => {
+                let design = self.design();
+                let object = design.object(id);
+                if matches!(object.kind, ObjKind::Param { .. }) {
+                    // A parameter of a block hides the module's of the same
+                    // name, so an argument reads the value the block gave it.
+                    let value = constant_of(design, id)?;
+                    return Some(super::plan::Declaration::LoweredConstant {
+                        ty: super::plan::data_type(design.r#type(object.ty)),
+                        value,
+                    });
+                }
+                matches!(object.kind, ObjKind::Var | ObjKind::Net(_) | ObjKind::Event).then(|| {
+                    let ty = super::plan::data_type(design.r#type(object.ty));
+                    if ctx.initializer.is_some_and(|owner| matches!(
+                        design.subroutine(owner).kind, SubroutineKind::Function { returns: Some(result) } if result == id
+                    )) {
+                        super::plan::Declaration::FunctionResult(ty)
+                    } else {
+                        super::plan::Declaration::LoweredVariable(ty)
+                    }
+                })
+            }
+            // A task or a function is the plan's to declare, with its body.
+            LexicalDeclaration::NonValue(super::NonValueName::Subroutine(_)) => None,
+            LexicalDeclaration::NonValue(kind) => Some(super::plan::Declaration::NoValue(
+                self.value_error(kind, name),
+            )),
+        }
+    }
+}
+
 impl RangeConstants<'_, '_> {
     fn is_defining(&self, name: &str) -> bool {
         self.defining.as_deref() == Some(identifier_key(name))
     }
 
-    /// The type of a variable already lowered in a procedural scope, or the
-    /// enclosing hierarchy. Resolve it at the range's source position.
     fn site_declaration(&self, name: &str) -> Option<super::plan::Declaration> {
-        self.reference_position()?;
+        let at = self.reference_position()?;
         if self.is_defining(name) {
             return Some(super::plan::Declaration::DefiningParameter);
         }
-        match self.declaration(name)? {
-            LexicalDeclaration::Object(id) => {
-                let design = self.elaborator.design();
-                let object = design.object(id);
-                if matches!(object.kind, ObjKind::Param { .. }) {
-                    // A parameter of a block hides the module's of the same
-                    // name, so an argument reads the value the block gave it.
-                    let constant = constant_of(design, id)?;
-                    return Some(super::plan::Declaration::LoweredConstant {
-                        ty: super::plan::data_type(design.r#type(object.ty)),
-                        value: constant.value,
-                    });
-                }
-                matches!(object.kind, ObjKind::Var | ObjKind::Net(_) | ObjKind::Event).then(|| {
-                    super::plan::Declaration::LoweredVariable(super::plan::data_type(
-                        design.r#type(object.ty),
-                    ))
-                })
-            }
-            LexicalDeclaration::NonValue(_) => Some(super::plan::Declaration::Other),
-        }
-    }
-
-    fn read_function(&mut self, call: &ast::Call, name: &str, want_value: bool) -> eval::Called {
-        let result = super::plan::call_resolved(
-            self.elaborator.hierarchy,
-            self.ctx.plan_scope,
-            call,
-            name,
-            want_value,
-            self.reference_position(),
-            &|name| self.site_declaration(name),
-        );
-        self.elaborator.constant_functions.extend(result.ran);
-        for diagnostic in &result.diagnostics {
-            self.elaborator.hierarchy_diagnostic(diagnostic);
-        }
-        eval::Called {
-            value: result.value,
-            two_state: result.two_state,
-            dimensions: result.dimensions,
-        }
+        self.elaborator.procedural_declaration(self.ctx, name, at)
     }
 
     fn reference_position(&self) -> Option<Loc> {
         self.ctx.in_process.then_some(self.at)
     }
 
-    fn declaration(&self, name: &str) -> Option<LexicalDeclaration> {
-        self.elaborator
-            .visible_declaration(self.ctx, name, self.at)
-            .0
+    /// Reads a constant expression through the typing layer over the plan
+    /// scope, where the expression stands at its declaration site.
+    fn typed<T>(&self, read: impl FnOnce(super::plan::Site<'_>) -> T) -> T {
+        read(super::plan::Site {
+            reference: self.reference_position(),
+            in_specparam: self.site.allows_specparam_values(),
+            declaration: &|name| self.site_declaration(name),
+        })
     }
 
-    /// The parameter a name denotes in the declaration's scope, with its
-    /// declared packed bounds and whether its type is two-state; reports
-    /// nothing.
-    fn parameter(&self, id: crate::design::ObjectId) -> Option<eval::Constant> {
-        constant_of(self.elaborator.design(), id)
+    /// What the typing evaluator read of a constant expression of the
+    /// finished plan: its diagnostics are reported.
+    fn record(&mut self, result: super::plan::ExpressionResult) -> Read {
+        self.record_diagnostics(&result.diagnostics);
+        Read {
+            value: result.value,
+            two_state: result.two_state,
+        }
     }
-}
 
-/// The dimensions the array queries read of a parameter's type: the type's
-/// own, and for a string, the bytes of its value after them.
-fn declared_dimensions(ty: &Type, value: &Value) -> eval::Dimensions {
-    let mut dimensions = eval::Dimensions::of_type(ty);
-    if ty.element == Element::String {
-        let mut current = value;
-        for _ in 0..ty.unpacked.len() {
-            match current {
-                Value::Array { elements, .. } => match elements.first() {
-                    Some(first) => current = first,
-                    None => return dimensions,
-                },
-                _ => return dimensions,
+    fn record_diagnostics(&mut self, diagnostics: &[crate::design::Diagnostic]) {
+        for diagnostic in diagnostics {
+            // A construct elaboration does not read keeps its section, and
+            // an escape a literal writes is the literal's, reported once with
+            // the one the lowering of the expression reports; a name a
+            // constant function declares twice waits until every scope is
+            // lowered; any other error of the language is the range's, the
+            // port's or the parameter's.
+            if diagnostic.code == Code::Unsupported {
+                self.elaborator.hierarchy_diagnostic(diagnostic);
+                continue;
             }
+            if diagnostic.code == Code::Duplicate {
+                self.elaborator.hold_duplicate(diagnostic);
+                continue;
+            }
+            let loc = diagnostic.loc.unwrap_or(self.at);
+            let message = diagnostic.message.clone();
+            let code = match diagnostic.code {
+                Code::Literal => Code::Literal,
+                _ => self.site.code(),
+            };
+            self.elaborator.error(code, loc, message);
         }
-        dimensions
-            .ranges
-            .extend(eval::Dimensions::of_value(current).ranges);
     }
-    dimensions
 }
 
-impl eval::Constants for RangeConstants<'_, '_> {
-    fn lookup(&mut self, name: &str) -> Option<Value> {
-        if self.is_defining(name) {
-            return None;
-        }
-        let LexicalDeclaration::Object(id) = self.declaration(name)? else {
-            return None;
+impl Expressions for RangeConstants<'_, '_> {
+    fn expression(&mut self, node: &SyntaxNode, target: Option<&DataType>) -> Read {
+        let corner = match self.site {
+            ConstantSite::PathDelay(corner) | ConstantSite::CheckConstant(corner) => corner,
+            _ => DelayCorner::Typ,
         };
-        self.parameter(id).map(|constant| constant.value)
+        let result = self.typed(|site| {
+            super::plan::expression_at_corner(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                target,
+                site,
+                corner,
+            )
+        });
+        self.record(result)
     }
 
-    fn has_value_name(&self, name: &str) -> bool {
-        self.is_defining(name)
-            || matches!(self.declaration(name), Some(LexicalDeclaration::Object(_)))
+    fn written_type(&mut self, node: &SyntaxNode) -> Option<DataType> {
+        let read = self.typed(|site| {
+            super::plan::type_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                site,
+                |evaluator| super::plan::written_type(evaluator, node),
+            )
+        });
+        self.record_diagnostics(&read.diagnostics);
+        read.found
     }
 
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<eval::Constant> {
-        if self.is_defining(name) {
-            self.report(at, param::recursive_reference(identifier_key(name)));
-            return None;
-        }
-        let message = match self.declaration(name) {
-            Some(LexicalDeclaration::NonValue(kind)) => Some(kind.value_error(name)),
-            Some(LexicalDeclaration::Object(id)) => {
-                if let Some(constant) = self.parameter(id) {
-                    return Some(constant);
-                }
-                let object = self.elaborator.design().object(id);
-                // A declaration range cannot use a specparam's value (IEEE 1800 §6.20.5).
-                matches!(object.kind, ObjKind::Specparam { .. }).then(|| {
-                    let ordered = matches!(object.kind, ObjKind::Specparam { ordered: true, .. });
-                    super::plan::specparam_order_error(
-                        &object.name,
-                        ordered.then_some(object.loc),
-                        self.elaborator.loc(at),
-                    )
-                    .unwrap_or_else(|| crate::typing::specparam_read(name))
-                })
-            }
-            None => None,
-        }
-        .unwrap_or_else(|| format!("`{name}` does not name a constant in this scope"));
-        self.report(at, message);
-        None
+    fn unpacked_dimension(&mut self, node: &SyntaxNode) -> Option<ArrayDimension> {
+        let read = self.typed(|site| {
+            super::plan::type_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                site,
+                |evaluator| super::plan::written_dimension(evaluator, node),
+            )
+        });
+        self.record_diagnostics(&read.diagnostics);
+        read.found
     }
 
-    fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        let mut diagnostics = Vec::new();
-        let result = super::plan::operand_bits_resolved(
+    fn expression_in_width(&mut self, node: &SyntaxNode, width: Option<u32>) -> Read {
+        let result = self.typed(|site| {
+            super::plan::in_width_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                width,
+                site,
+            )
+        });
+        self.record(result)
+    }
+
+    /// The value a parameter or a loop index of this scope denotes, when the
+    /// name is one; reports nothing.
+    fn lookup(&mut self, name: &str) -> Option<Value> {
+        super::plan::lookup_resolved(
             self.elaborator.hierarchy,
             self.ctx.plan_scope,
-            node,
+            name,
             self.reference_position(),
-            // The evaluator uses the already lowered types of visible
-            // objects. It reports literals after the lookup is finished.
             &|name| self.site_declaration(name),
-            |diagnostic| diagnostics.push(diagnostic),
-        );
-        for diagnostic in diagnostics {
-            self.elaborator.report(diagnostic);
-        }
-        result
+            self.site.allows_specparam_values(),
+            |_| {},
+        )
     }
 
-    fn constant_function(
-        &mut self,
-        _node: &SyntaxNode,
-        call: &ast::Call,
-        name: &str,
-    ) -> eval::Called {
-        self.read_function(call, name, true)
-    }
-
-    fn constant_function_type(
-        &mut self,
-        _node: &SyntaxNode,
-        call: &ast::Call,
-        name: &str,
-    ) -> eval::Called {
-        self.read_function(call, name, false)
-    }
-
-    fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {
+    fn report(&mut self, node: &SyntaxNode, message: String) {
         self.elaborator
-            .error(self.code, self.elaborator.range(range), message);
+            .error(self.site.code(), self.elaborator.loc(node), message);
     }
 
     fn unsupported_type(&mut self, node: &SyntaxNode, what: &str) {
         // A parameter of a type this stage does not read is reported under
         // the parameters, as the plan reports one, and not as a constant
         // expression it cannot read.
-        if self.code == Code::Parameter {
+        if matches!(self.site, ConstantSite::BlockParameter) {
             self.elaborator
                 .unsupported(Section::Parameters, self.elaborator.loc(node), what);
             return;
         }
-        self.unsupported(node, what);
-    }
-
-    fn undefined_escape(
-        &mut self,
-        _literal: &SyntaxNode,
-        backslash: iapyx_syntax::TextRange,
-        message: String,
-    ) {
-        self.elaborator
-            .error(Code::Literal, self.elaborator.range(backslash), message);
-    }
-
-    fn unsupported(&mut self, node: &SyntaxNode, what: &str) {
         self.elaborator
             .unsupported(Section::Typing, self.elaborator.loc(node), what);
     }

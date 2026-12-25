@@ -9,8 +9,8 @@
 //! * [`Evaluator`]: one walk over an expression that gives its type (IEEE
 //!   1364-2005 §5.4.1, §5.5.1; IEEE 1800-2017 §11.6) and, when it is
 //!   constant, its value. The methods it reads declarations with are in
-//!   `declaration`; `const_fn` runs a constant function and `system` the
-//!   constant system functions.
+//!   `declaration`; `const_fn` runs a constant function, `case` compares the
+//!   expressions of a `case` and `system` the constant system functions.
 //! * [`scope`]: what typing needs from name resolution: a [`Resolver`] the
 //!   scope tree of a design answers and a [`MapScope`] a flat table answers.
 //!
@@ -48,19 +48,23 @@
 //! );
 //! ```
 
-mod const_fn;
+mod case;
+pub(crate) use case::{CaseComparison, DontCares};
+pub(crate) mod const_fn;
 mod constructs;
 pub mod data_type;
 mod declaration;
+pub(crate) use declaration::{signing_only, writes_type};
 pub mod diagnostics;
 mod evaluator;
 mod expr;
 pub(crate) mod literal;
-mod methods;
+pub(crate) mod methods;
 mod operators;
+pub(crate) use operators::is_unsized_literal;
 pub mod scope;
 pub(crate) mod system;
-pub mod time;
+mod time;
 pub mod value;
 
 pub use data_type::{
@@ -68,11 +72,10 @@ pub use data_type::{
     Range, RealType, StructType, VectorType,
 };
 pub use diagnostics::Diagnostics;
+pub(crate) use evaluator::{Context as EvaluationContext, LookupSite, SELF};
 pub use evaluator::{Evaluator, Options};
-pub(crate) use expr::{integral_bits, specparam_read};
+pub(crate) use expr::{reversed_part_select, Index};
 pub use iapyx_value::Sign;
-pub(crate) use methods::{getc_index, string_byte, GETC_INDEX_WIDTH};
+pub(crate) use operators::compound_step;
 pub use scope::{Binding, MapScope, Resolver};
-pub(crate) use system::bits_of;
-pub use time::{Measure, TimeScale, TimeUnit};
 pub use value::Value;

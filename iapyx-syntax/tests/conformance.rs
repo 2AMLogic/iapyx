@@ -38,7 +38,20 @@
 //!
 //! The suite holds no chapter for checkers (§17), so the third test probes
 //! their forms by hand ([`CHECKER_PROBES`]): every probe parses here, and a
-//! probe a reference parses must.
+//! probe a reference parses must. It holds no test of a member, a method
+//! call or a select written after the argument list of a call either, so
+//! the fourth test probes those forms by hand ([`POST_CALL_PROBES`]): every
+//! probe parses here, Verilator reads each and Icarus Verilog refuses each
+//! at syntax, as `docs/syntax.md` records. Nor one of a member or a method
+//! call written after a parenthesized expression or after a cast, which the
+//! fifth test probes by hand ([`PAREN_AND_CAST_PROBES`]) to the same
+//! verdict. Nor one of a statement that opens with `(`: the sixth test
+//! probes a method called on a receiver in parentheses by hand
+//! ([`PAREN_STATEMENT_PROBES`]) to that verdict again, and the seventh
+//! probes an assignment to the expression in parentheses or to a member of
+//! it ([`PAREN_LVALUE_PROBES`]), which Annex A derives no left-hand side
+//! for: refused here and by Icarus Verilog, and read by Verilator when the
+//! left-hand side is a member, as `docs/syntax.md` records.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -65,26 +78,20 @@ use oracle_strip_comments::strip_comments;
 /// SystemVerilog. It reads the constructs of the later language in this
 /// mode and refuses most of them with `requires SystemVerilog`, but a few
 /// pass without a refusal: a declaration of one of its types is read as an
-/// instantiation, `bit [7:0] a;` as an instance of a module type `bit`,
-/// and an assertion as an instance of `assert`. The elaborator then reports
-/// the unknown type, which looks like a valid file that does not elaborate
-/// but is no evidence that the text is Verilog-2005. Each entry is a file
-/// of the suite and the oracle's line that shows the misreading; this
-/// parser rejects every one of them, as the grammar of IEEE 1364-2005
-/// requires.
-const MISREAD: [(&str, &str); 10] = [
-    (
-        "chapter-16/16.2--assert0.sv",
-        "error: Unknown module type: assert",
-    ),
-    (
-        "chapter-16/16.2--assume0.sv",
-        "error: Unknown module type: assume",
-    ),
-    (
-        "chapter-16/16.2--cover0.sv",
-        "error: Unknown module type: cover",
-    ),
+/// instantiation, `bit [7:0] a;` as an instance of a module type `bit`. The
+/// elaborator then reports the unknown type, which looks like a valid file
+/// that does not elaborate but is no evidence that the text is
+/// Verilog-2005. Each entry is a file of the suite and the oracle's line
+/// that shows the misreading; this parser rejects every one of them, as the
+/// grammar of IEEE 1364-2005 requires. An assertion written `assert #0
+/// (...)` it reads the same way, as an instance of a primitive `assert`
+/// with a bare delay. This parser now reads that too, so those files are
+/// among the files required to parse. The grammar does not derive them: a
+/// `udp_instance` has at least two terminals. This parser counts them only
+/// where the instantiation carries a drive strength, which a module
+/// instance cannot have; a bare `#` may be a module's parameter value, so
+/// `assert #0 (...)` is not counted (#1013).
+const MISREAD: [(&str, &str); 7] = [
     (
         "chapter-7/arrays/associative/integral.sv",
         "error: Unknown module type: int",
@@ -1151,7 +1158,7 @@ const CHECKER_PROBES: &[(&str, &str)] = &[
     ),
 ];
 
-/// What a reference does with a checker probe.
+/// What a reference does with a probe.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Verdict {
     /// Parsed, and nothing reported.
@@ -1171,8 +1178,8 @@ impl Verdict {
     }
 }
 
-/// What Icarus Verilog does with a checker probe.
-fn checker_icarus(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
+/// What Icarus Verilog does with a probe.
+fn probe_icarus(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
     match sv_icarus(binary, scratch, file) {
         Outcome::Parses => Verdict::Clean,
         Outcome::SyntaxError => Verdict::SyntaxError,
@@ -1180,13 +1187,63 @@ fn checker_icarus(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
     }
 }
 
-/// What Verilator does with a checker probe.
-fn checker_verilator(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
+/// What Verilator does with a probe.
+fn probe_verilator(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
     match sv_verilator_detailed(binary, scratch, file) {
         (Outcome::Parses, _) => Verdict::Clean,
         (Outcome::SyntaxError, _) => Verdict::SyntaxError,
         (Outcome::ElaborationFailure, true) => Verdict::Unsupported,
         (Outcome::ElaborationFailure, false) => Verdict::Later,
+    }
+}
+
+#[test]
+fn extern_headers_against_the_references() {
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let scratch = Scratch::new("iapyx-syntax-conformance", "extern-headers");
+    let file = scratch.path().join("probe.sv");
+    for (keyword, end) in [
+        ("module", "endmodule"),
+        ("macromodule", "endmodule"),
+        ("interface", "endinterface"),
+        ("program", "endprogram"),
+    ] {
+        let header = format!("extern {keyword} dut(input logic a);");
+        let definition = format!("{keyword} dut(input logic a); {end}");
+        let mut probes = vec![
+            (
+                format!("{header}\n{definition}\nmodule top; dut u(1'b1); endmodule"),
+                Verdict::Clean,
+            ),
+            (
+                format!("module top; {header} endmodule"),
+                Verdict::Unsupported,
+            ),
+        ];
+        if matches!(keyword, "interface" | "program") {
+            probes.push((
+                format!("interface host; {header} endinterface\nmodule top; endmodule"),
+                Verdict::Unsupported,
+            ));
+        }
+        for (source, verdict) in probes {
+            let parsed = iapyx_syntax::parse_systemverilog(&source);
+            assert!(parsed.is_ok(), "{source}\n{}", parsed.render("probe.sv"));
+            fs::write(&file, &source).unwrap();
+            assert_eq!(
+                probe_icarus(&iverilog, scratch.path(), &file),
+                Verdict::SyntaxError,
+                "{source}"
+            );
+            assert_eq!(
+                probe_verilator(&verilator, scratch.path(), &file),
+                verdict,
+                "{source}"
+            );
+        }
     }
 }
 
@@ -1236,8 +1293,8 @@ fn every_checker_probe_a_reference_parses_is_parsed() {
     for (index, (name, source)) in CHECKER_PROBES.iter().enumerate() {
         let file = scratch.path().join(format!("probe{index}.sv"));
         fs::write(&file, source).unwrap();
-        let icarus = checker_icarus(&iverilog, scratch.path(), &file);
-        let verilator = checker_verilator(&verilator, scratch.path(), &file);
+        let icarus = probe_icarus(&iverilog, scratch.path(), &file);
+        let verilator = probe_verilator(&verilator, scratch.path(), &file);
         let _ = fs::remove_file(&file);
         eprintln!("  {name}: Icarus Verilog {icarus:?}, Verilator {verilator:?}");
         if icarus.parsed() || verilator.parsed() {
@@ -1255,6 +1312,482 @@ fn every_checker_probe_a_reference_parses_is_parsed() {
         "{} checker probes a reference parses did not parse:\n{}",
         failures.len(),
         failures.join("\n")
+    );
+}
+
+// ---- a member, a method call or a select after a call (§A.8.1) ---------------
+//
+// The suite holds no test of a member, a method call or a select written
+// after the argument list of a call either, so those forms are probed by
+// hand too. The references part on every one of them: Verilator reads the
+// form and Icarus Verilog reports a syntax error at it, so the grammar of
+// Annex A decides and Verilator is the reference for the forms, as
+// `docs/syntax.md` records. Each probe parses here, Verilator reads it and
+// Icarus Verilog refuses it at syntax; a reference that changes its verdict
+// moves the form out of that record.
+
+/// Probes of what follows the argument list of a call in IEEE 1800 (§A.8.1
+/// `primary`), each with what it exercises.
+const POST_CALL_PROBES: &[(&str, &str)] = &[
+    (
+        "a member of the result of a call",
+        "class C; int x; endclass\n\
+         function C make(); make = new; endfunction\n\
+         module top; initial $display(make().x); endmodule\n",
+    ),
+    (
+        "a method called on the result of a call, a member of it selected, a \
+         method call selected, and the chain as a statement",
+        "class D; int z[3]; function int g(input int a); g = a; endfunction endclass\n\
+         class C; function D f(input int a); f = new; endfunction endclass\n\
+         module top;\n\
+         C u;\n\
+         initial begin\n\
+         $display(u.f(1).g(2));\n\
+         $display(u.f(3).z[1]);\n\
+         $display(u.f(5).g(6)[1]);\n\
+         u.f(7).g(8);\n\
+         end\n\
+         endmodule\n",
+    ),
+    (
+        "a select of the result of a call, in an expression and in the \
+         initializer of a net",
+        "module top;\n\
+         function int f(input int a); f = a; endfunction\n\
+         wire [3:0] w = f(32'hA5)[3:0];\n\
+         initial $display(f(32'hA5)[7:4]);\n\
+         endmodule\n",
+    ),
+    (
+        "a member named by a keyword",
+        "module top;\n\
+         typedef int q_t[$];\n\
+         function q_t bag(); bag = {1, 2}; endfunction\n\
+         initial $display(bag().unique);\n\
+         endmodule\n",
+    ),
+    (
+        "a `with` clause after a method called on the result of a call",
+        "module top;\n\
+         typedef int q_t[$];\n\
+         function q_t bag(); bag = {1, 2}; endfunction\n\
+         initial $display(bag().sum() with (item > 0));\n\
+         endmodule\n",
+    ),
+    (
+        "a select of the result of a system call",
+        "module top; int n; initial $display($clog2(n)[0]); endmodule\n",
+    ),
+    (
+        "a select of the result of a call through a package",
+        "package p; function int f(int x); return x; endfunction endpackage\n\
+         module top; initial $display(p::f(1)[3:0]); endmodule\n",
+    ),
+    (
+        "an enum method and an enum query called on the result of a call",
+        "typedef enum { A, B } e_t;\n\
+         module top;\n\
+         function e_t pick(); return B; endfunction\n\
+         initial begin\n\
+         $display(pick().next());\n\
+         $display(pick().num);\n\
+         end\n\
+         endmodule\n",
+    ),
+    (
+        "an attribute instance before the argument list of a method called on \
+         the result of a call",
+        "class D; int z[3]; function int g(input int a); g = a; endfunction endclass\n\
+         class C; function D f(input int a); f = new; endfunction endclass\n\
+         module top;\n\
+         C u;\n\
+         initial $display(u.f(1).g (* keep *) (2));\n\
+         endmodule\n",
+    ),
+    (
+        "a method called on the result of a call, as a sequence match item",
+        "class D; function void t(int x); endfunction endclass\n\
+         class C; function D f(); f = new; endfunction endclass\n\
+         module top;\n\
+         logic a, b, clk;\n\
+         C u;\n\
+         assert property (@(posedge clk) (a, u.f().t(2)) |-> b);\n\
+         endmodule\n",
+    ),
+    (
+        "a chain of calls",
+        "class C; int z[3]; function C f(int a); f = new; endfunction endclass\n\
+         module top;\n\
+         C u;\n\
+         initial $display(u.f(1).f(2).z[1]);\n\
+         endmodule\n",
+    ),
+];
+
+#[test]
+fn every_probe_of_a_suffix_after_a_call_is_read_as_the_references_part() {
+    let mut unread = Vec::new();
+    for &(name, source) in POST_CALL_PROBES {
+        let parsed = iapyx_syntax::parse_systemverilog(source);
+        if !parsed.is_ok() || parsed.syntax().text() != source {
+            unread.push(format!("{name}:\n{}", parsed.render("probe.sv")));
+        }
+    }
+    assert!(
+        unread.is_empty(),
+        "probes of a member, a method call or a select after a call that this parser \
+         does not read:\n{}",
+        unread.join("\n")
+    );
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        eprintln!("skipped: Icarus Verilog or Verilator is not on PATH");
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let scratch = Scratch::new("iapyx-syntax-conformance", "post-call");
+    let mut moved = Vec::new();
+    for (index, (name, source)) in POST_CALL_PROBES.iter().enumerate() {
+        let file = scratch.path().join(format!("probe{index}.sv"));
+        fs::write(&file, source).unwrap();
+        let icarus = probe_icarus(&iverilog, scratch.path(), &file);
+        let verilator = probe_verilator(&verilator, scratch.path(), &file);
+        let _ = fs::remove_file(&file);
+        eprintln!("  {name}: Icarus Verilog {icarus:?}, Verilator {verilator:?}");
+        if !verilator.parsed() {
+            moved.push(format!(
+                "{name}: Verilator reports {verilator:?} and does not read the form"
+            ));
+        }
+        if icarus.parsed() {
+            moved.push(format!(
+                "{name}: Icarus Verilog reports {icarus:?} and reads the form"
+            ));
+        }
+    }
+    assert!(
+        moved.is_empty(),
+        "the references no longer part on a suffix after a call as `docs/syntax.md` \
+         records:\n{}",
+        moved.join("\n")
+    );
+}
+
+// ---- a member or a method call after parentheses or a cast (§A.8.1, §6.24) ---
+//
+// The parentheses are the expression they enclose, and a cast has the type
+// written before its apostrophe, so a member after either is read as the
+// member of a value of that type is. The suite holds no test of the forms,
+// so they are probed by hand as the suffixes of a call are: the references
+// part on each, Verilator reading it and Icarus Verilog refusing it at
+// syntax, so Verilator is the reference, as `docs/syntax.md` records. Every
+// probe parses here, Verilator reads it and Icarus Verilog refuses it at
+// syntax.
+
+/// Probes of a member or a method call written after a parenthesized
+/// expression or after a cast in IEEE 1800 (§A.8.1 `primary`; §6.24), each
+/// with what it exercises.
+const PAREN_AND_CAST_PROBES: &[(&str, &str)] = &[
+    (
+        "a member of a parenthesized name, of a name in parentheses within \
+         parentheses and of an indexed element in parentheses",
+        "typedef struct packed {int a; int b;} s_t;\n\
+         module top;\n\
+         s_t v;\n\
+         s_t arr[4];\n\
+         initial $display((v).a, ((v)).b, (arr[0]).a);\n\
+         endmodule\n",
+    ),
+    (
+        "a method called on a parenthesized handle, a method called on its \
+         result and a member of a parenthesized call result",
+        "class D; int z[3]; function int g(input int a); g = a; endfunction endclass\n\
+         class C; int x; function D f(input int a); f = new; endfunction endclass\n\
+         function C make(); make = new; endfunction\n\
+         module top;\n\
+         C c;\n\
+         initial begin\n\
+         $display((c).f(1).g(2));\n\
+         $display((make()).x);\n\
+         end\n\
+         endmodule\n",
+    ),
+    (
+        "a member of a cast, read in the type the cast names, and of a cast \
+         in parentheses",
+        "typedef struct packed {int a; int b;} s_t;\n\
+         module top;\n\
+         int y;\n\
+         wire [31:0] w = s_t'(y).a;\n\
+         initial $display(s_t'(y).b, (s_t'(y)).a);\n\
+         endmodule\n",
+    ),
+    (
+        "a member of a cast the type does not have, which the reference \
+         reads and then refuses",
+        "typedef struct packed {int a; int b;} s_t;\n\
+         module top;\n\
+         int y;\n\
+         initial $display(s_t'(y).nope);\n\
+         endmodule\n",
+    ),
+    (
+        "a member after parentheses in a property, and a method called \
+         through parentheses as a sequence match item",
+        "typedef struct packed {int a; int b;} s_t;\n\
+         class C; function void t(int x); endfunction endclass\n\
+         module top(input logic clk, a, b);\n\
+         C h;\n\
+         s_t s;\n\
+         sequence q; first_match(a, (h).t(2)); endsequence\n\
+         assert property (@(posedge clk) (s).a |-> b);\n\
+         endmodule\n",
+    ),
+];
+
+#[test]
+fn every_probe_of_a_member_after_parentheses_or_a_cast_is_read_as_the_references_part() {
+    let mut unread = Vec::new();
+    for &(name, source) in PAREN_AND_CAST_PROBES {
+        let parsed = iapyx_syntax::parse_systemverilog(source);
+        if !parsed.is_ok() || parsed.syntax().text() != source {
+            unread.push(format!("{name}:\n{}", parsed.render("probe.sv")));
+        }
+    }
+    assert!(
+        unread.is_empty(),
+        "probes of a member or a method call after parentheses or a cast that this parser \
+         does not read:\n{}",
+        unread.join("\n")
+    );
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        eprintln!("skipped: Icarus Verilog or Verilator is not on PATH");
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let scratch = Scratch::new("iapyx-syntax-conformance", "paren-cast");
+    let mut moved = Vec::new();
+    for (index, (name, source)) in PAREN_AND_CAST_PROBES.iter().enumerate() {
+        let file = scratch.path().join(format!("probe{index}.sv"));
+        fs::write(&file, source).unwrap();
+        let icarus = probe_icarus(&iverilog, scratch.path(), &file);
+        let verilator = probe_verilator(&verilator, scratch.path(), &file);
+        let _ = fs::remove_file(&file);
+        eprintln!("  {name}: Icarus Verilog {icarus:?}, Verilator {verilator:?}");
+        if !verilator.parsed() {
+            moved.push(format!(
+                "{name}: Verilator reports {verilator:?} and does not read the form"
+            ));
+        }
+        if icarus.parsed() {
+            moved.push(format!(
+                "{name}: Icarus Verilog reports {icarus:?} and reads the form"
+            ));
+        }
+    }
+    assert!(
+        moved.is_empty(),
+        "the references no longer part on a member after parentheses or a cast as \
+         `docs/syntax.md` records:\n{}",
+        moved.join("\n")
+    );
+}
+
+// ---- a statement that opens with a parenthesis (A.6.2, A.6.9) ---
+//
+// The suite holds no test of a statement that opens with `(` either, so its
+// forms are probed by hand. A method called on a receiver in parentheses is
+// a subroutine call statement, whose argument list is optional: every probe
+// parses here, Verilator reads it and Icarus Verilog refuses it at syntax,
+// as for a member after parentheses in an expression. An assignment to the
+// expression in parentheses or to a member of it has no left-hand side
+// Annex A derives, a `variable_lvalue` (A.8.5), so this parser refuses it
+// with a diagnostic, as Icarus Verilog does; Verilator reads the two forms
+// whose left-hand side is a member and refuses the third, the disagreement
+// `docs/syntax.md` records with the production that decides it.
+
+/// Probes of a method called on a receiver in parentheses at the start of
+/// a statement (A.6.9 `subroutine_call_statement`, A.8.2 `method_call`),
+/// each with what it exercises.
+const PAREN_STATEMENT_PROBES: &[(&str, &str)] = &[
+    (
+        "a method called on a parenthesized handle as a statement, with \
+         an argument, with an empty list and without one",
+        "class C; int x; function void m(); endfunction\n\
+         function void n(int i); endfunction endclass\n\
+         module top;\n\
+         C c;\n\
+         initial begin\n\
+         (c).n(1);\n\
+         ((c)).n(2);\n\
+         (c).m();\n\
+         (c).m;\n\
+         end\n\
+         endmodule\n",
+    ),
+    (
+        "a method called on the result of a call in parentheses as a \
+         statement, and a randomization of it with an inline constraint",
+        "class C; int x; function void m(); endfunction endclass\n\
+         function C make(); make = new; endfunction\n\
+         module top;\n\
+         initial begin\n\
+         (make()).m();\n\
+         (make()).randomize() with { x == 1; };\n\
+         end\n\
+         endmodule\n",
+    ),
+    (
+        "a method called on a parenthesized min:typ:max expression",
+        "class C; function void m(); endfunction endclass\n\
+         module top; C a, b, c;\n\
+         initial (a:b:c).m();\n\
+         endmodule\n",
+    ),
+    (
+        "a member of a parenthesized variable as a statement, which syntax \
+         reads as a call and the reference refuses after parsing",
+        "typedef struct packed {int a; int b;} s_t;\n\
+         module top;\n\
+         s_t v;\n\
+         initial (v).a;\n\
+         endmodule\n",
+    ),
+];
+
+/// Probes of an assignment to the expression in parentheses or to a member
+/// of it at the start of a statement, each with whether Verilator reads it.
+const PAREN_LVALUE_PROBES: &[(&str, &str, bool)] = &[
+    (
+        "an assignment to a member of a parenthesized variable",
+        "typedef struct packed {int a; int b;} s_t;\n\
+         module top;\n\
+         s_t v;\n\
+         initial (v).a = 1;\n\
+         endmodule\n",
+        true,
+    ),
+    (
+        "an assignment to a member of a parenthesized call result",
+        "typedef struct packed {int a; int b;} s_t;\n\
+         module top;\n\
+         function s_t make(); s_t r; return r; endfunction\n\
+         initial (make()).a = 1;\n\
+         endmodule\n",
+        true,
+    ),
+    (
+        "an assignment to a parenthesized variable",
+        "module top;\n\
+         int a;\n\
+         initial (a) = 1;\n\
+         endmodule\n",
+        false,
+    ),
+];
+
+#[test]
+fn a_method_called_on_a_parenthesized_receiver_is_read_as_the_references_part() {
+    let mut unread = Vec::new();
+    for &(name, source) in PAREN_STATEMENT_PROBES {
+        let parsed = iapyx_syntax::parse_systemverilog(source);
+        if !parsed.is_ok() || parsed.syntax().text() != source {
+            unread.push(format!("{name}:\n{}", parsed.render("probe.sv")));
+        }
+    }
+    assert!(
+        unread.is_empty(),
+        "probes of a method called on a receiver in parentheses as a statement that this parser \
+         does not read:\n{}",
+        unread.join("\n")
+    );
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        eprintln!("skipped: Icarus Verilog or Verilator is not on PATH");
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let scratch = Scratch::new("iapyx-syntax-conformance", "paren-statement");
+    let mut moved = Vec::new();
+    for (index, (name, source)) in PAREN_STATEMENT_PROBES.iter().enumerate() {
+        let file = scratch.path().join(format!("probe{index}.sv"));
+        fs::write(&file, source).unwrap();
+        let icarus = probe_icarus(&iverilog, scratch.path(), &file);
+        let verilator = probe_verilator(&verilator, scratch.path(), &file);
+        let _ = fs::remove_file(&file);
+        eprintln!("  {name}: Icarus Verilog {icarus:?}, Verilator {verilator:?}");
+        if !verilator.parsed() {
+            moved.push(format!(
+                "{name}: Verilator reports {verilator:?} and does not read the form"
+            ));
+        }
+        if icarus.parsed() {
+            moved.push(format!(
+                "{name}: Icarus Verilog reports {icarus:?} and reads the form"
+            ));
+        }
+    }
+    assert!(
+        moved.is_empty(),
+        "the references no longer part on a method called on a receiver in parentheses as a \
+         statement as `docs/syntax.md` records:\n{}",
+        moved.join("\n")
+    );
+}
+
+#[test]
+fn an_assignment_to_a_left_hand_side_in_parentheses_is_refused_as_the_references_part() {
+    let mut read = Vec::new();
+    for &(name, source, _) in PAREN_LVALUE_PROBES {
+        let parsed = iapyx_syntax::parse_systemverilog(source);
+        if !parsed
+            .render("probe.sv")
+            .contains("is not a left-hand side")
+        {
+            read.push(format!("{name}:\n{}", parsed.render("probe.sv")));
+        }
+    }
+    assert!(
+        read.is_empty(),
+        "assignments to the expression in parentheses or to a member of it that this parser \
+         does not report as having no left-hand side, which Annex A derives (A.8.5):\n{}",
+        read.join("\n")
+    );
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        eprintln!("skipped: Icarus Verilog or Verilator is not on PATH");
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let scratch = Scratch::new("iapyx-syntax-conformance", "paren-lvalue");
+    let mut moved = Vec::new();
+    for (index, (name, source, verilator_reads)) in PAREN_LVALUE_PROBES.iter().enumerate() {
+        let file = scratch.path().join(format!("probe{index}.sv"));
+        fs::write(&file, source).unwrap();
+        let icarus = probe_icarus(&iverilog, scratch.path(), &file);
+        let verilator = probe_verilator(&verilator, scratch.path(), &file);
+        let _ = fs::remove_file(&file);
+        eprintln!("  {name}: Icarus Verilog {icarus:?}, Verilator {verilator:?}");
+        if icarus.parsed() {
+            moved.push(format!(
+                "{name}: Icarus Verilog reports {icarus:?} and reads the form"
+            ));
+        }
+        if verilator.parsed() != *verilator_reads {
+            let recorded = if *verilator_reads {
+                "reads the form"
+            } else {
+                "refuses the form"
+            };
+            moved.push(format!(
+                "{name}: Verilator reports {verilator:?}, and `docs/syntax.md` records that it \
+                 {recorded}"
+            ));
+        }
+    }
+    assert!(
+        moved.is_empty(),
+        "the references no longer part on an assignment to a left-hand side in parentheses as \
+         `docs/syntax.md` records:\n{}",
+        moved.join("\n")
     );
 }
 
@@ -1401,7 +1934,7 @@ mod selected_binary {
 
         let source = dir.path().join("probe.sv");
         fs::write(&source, "checker c; endchecker").unwrap();
-        let lint = catch_unwind(|| super::checker_verilator(&missing, dir.path(), &source));
+        let lint = catch_unwind(|| super::probe_verilator(&missing, dir.path(), &source));
         assert_pin_diagnostic(
             lint,
             &format!("run {} on {}", missing.display(), source.display()),

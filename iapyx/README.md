@@ -8,6 +8,9 @@ for the project status.
 
 ## What it holds
 
+- **`sdf`** reads SDF 3.0 files into typed delay and timing-check tables;
+  nothing annotates a design with them yet. See its
+  [coverage](../docs/gate-level.md#sdf-reader-coverage).
 - **`names`** resolves scopes, package imports and exports, hierarchical
   names, and interfaces and modports over the syntax tree. It records
   resolved references and reports unresolved names with source locations.
@@ -37,6 +40,38 @@ assert_eq!(found.design.processes_of(found.design.roots()[0]).count(), 1);
 
 Each call can take several parsed files and an optional top module. Use
 `SourceFile::with_source` to attach the preprocessor’s source map.
+
+## The command
+
+The `iapyx` command runs the front end over the files of its command line,
+read in order as one design: preprocessing, parsing and elaboration. It
+prints each diagnostic with its file, line and column and prints nothing
+for a design it accepts.
+
+```sh
+cargo run -p iapyx -- -I include -D WIDTH=8 --top top src/top.sv src/leaf.sv
+```
+
+| Option | Effect |
+|---|---|
+| `-I DIR`, `--include DIR` | Search `DIR` for `` `include `` files (repeatable). |
+| `-D NAME[=VALUE]`, `--define NAME[=VALUE]` | Define a text macro before reading (repeatable). |
+| `--top MODULE` | Elaborate from `MODULE`; without it, from every module no other module instantiates. |
+| `--verilog` | Read the files as Verilog-2005 instead of IEEE 1800. |
+| `--stop-after STAGE` | The last stage to run: `parsing` or `elaboration`, the default. `simulation` is refused, because the kernel is not built. |
+
+The exit status tells the outcomes apart:
+
+| Status | Meaning |
+|---|---|
+| 0 | No error was reported. |
+| 1 | The design is rejected: errors, none of them a construct iapyx does not read yet. |
+| 2 | Usage error. |
+| 3 | At least one error is a construct iapyx does not read yet, whatever other errors come with it. Such a diagnostic ends with the name of its language section in brackets, as `[classes]`; the sections are the rows of the [elaboration coverage table](../docs/elaboration-coverage.md). A run asked for a stage that is not built exits 3 as well. |
+
+The conformance runner reads status 3 as unsupported, with no pattern over
+the messages; see
+[the front end's tests](../tools/conformance/README.md#the-front-ends-tests).
 
 ## Coverage
 

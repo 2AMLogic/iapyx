@@ -2,6 +2,13 @@
 //! with the diagnostic a violation gets. The rules are tracked by language
 //! section in `docs/name-resolution-coverage.md`.
 
+#[path = "common/array_base.rs"]
+mod array_base;
+#[path = "common/array_qualifier.rs"]
+mod array_qualifier;
+#[path = "common/nested_type_actual.rs"]
+mod nested_type_actual;
+
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -43,6 +50,19 @@ fn one_error(design: &Design, expected: &[&str]) {
             rendered[0].contains(fragment),
             "{} does not contain {fragment:?}",
             rendered[0]
+        );
+    }
+}
+
+/// Fails unless the design has one diagnostic for each entry of `expected`,
+/// in the order of the source, and each contains its entry.
+fn reports(design: &Design, expected: &[&str]) {
+    let rendered = rendered(design);
+    assert_eq!(rendered.len(), expected.len(), "{}", rendered.join("\n"));
+    for (line, fragment) in rendered.iter().zip(expected) {
+        assert!(
+            line.contains(fragment),
+            "{line} does not contain {fragment:?}"
         );
     }
 }
@@ -202,6 +222,30 @@ fn a_declaration_is_found_whatever_the_file_it_is_declared_in() {
     ]);
     clean(&design);
     assert!(matches!(target(&design, "top.w"), Target::Symbol(_)));
+}
+
+#[test]
+fn extern_headers_leave_members_to_the_definition() {
+    for (keyword, end) in [
+        ("module", "endmodule"),
+        ("macromodule", "endmodule"),
+        ("interface", "endinterface"),
+        ("program", "endprogram"),
+    ] {
+        let text = format!(
+            "extern {keyword} unit();\n{keyword} unit(); int member; {end}\n\
+             module top; extern {keyword} unit(); unit u(); int x = u.member; endmodule"
+        );
+        let design = resolve(&text);
+        clean(&design);
+        target(&design, "u.member");
+    }
+    let design = resolve("extern module missing(); module top; missing absent(); endmodule");
+    assert!(!design
+        .elements()
+        .iter()
+        .any(|element| element.name == "missing"));
+    one_error(&design, &["unknown module type `missing`"]);
 }
 
 #[test]
@@ -1261,6 +1305,51 @@ fn two_parents(p1: &str, p2: &str) -> String {
     )
 }
 
+fn check_upward_field(design: &Design, path: &str, good: &str, bad: &str) {
+    let sites = &reference(design, path).sites;
+    assert_eq!(sites.len(), 2);
+    for (reader, target) in [(good, Some(field(design, "a"))), (bad, None)] {
+        let expected = Site {
+            instance: instance_at(design, reader),
+            target,
+            descended: None,
+        };
+        assert!(sites.contains(&expected), "{reader}: {sites:?}");
+    }
+}
+
+#[test]
+fn an_upward_value_uses_the_type_of_each_enclosing_instance() {
+    let design = resolve(concat!(
+        "typedef struct packed {int a;} s_t;\n",
+        "module mid #(type T = int); T x; leaf l(); endmodule\n",
+        "module leaf; int y = x.a; endmodule\n",
+        "module top; mid bad(); mid #(s_t) good(); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`x` is a variable and has no member `a` (x.a in the instance `top.bad.l`)"],
+    );
+    check_upward_field(&design, "x.a", "top.good.l", "top.bad.l");
+}
+
+#[test]
+fn an_upward_value_uses_the_type_forwarded_to_the_declaring_instance() {
+    let design = resolve(concat!(
+        "typedef struct packed {int a;} s_t;\n",
+        "module mid #(type T = int); leaf #(T) l(); endmodule\n",
+        "module leaf #(type T = int); T v; relay r(); endmodule\n",
+        "module relay; reader u(); endmodule\n",
+        "module reader; int y = v.a; endmodule\n",
+        "module top; mid #(s_t) good(); mid bad(); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`v` is a variable and has no member `a` (v.a in the instance `top.bad.l.r.u`)"],
+    );
+    check_upward_field(&design, "v.a", "top.good.l.r.u", "top.bad.l.r.u");
+}
+
 #[test]
 fn an_upward_name_is_searched_through_every_instance_of_its_element() {
     let design = resolve("module leaf; wire q; endmodule module p1; leaf l(); child c(); endmodule module p2; leaf l(); child c(); endmodule module top; p1 a(); p2 b(); endmodule module child; wire z; assign z = l.q; endmodule");
@@ -1390,6 +1479,367 @@ fn an_upward_name_no_instance_finds_is_reported_once() {
     assert!(reference.sites.iter().all(|site| site.target.is_none()));
 }
 
+// ---- upward name referencing from a class body (§23.8, §23.9, §3.2)
+
+/// An element instantiated under each of two parents under `top`, where each
+/// parent declares what the upward name `l.q` finds in a method of a class
+/// declared in `child`.
+fn two_parents_of_a_class(p1: &str, p2: &str) -> String {
+    format!(
+        "module top; p1 a(); p2 b(); endmodule module p1; {p1} child c(); endmodule \
+         module p2; {p2} child c(); endmodule \
+         module child; class C; function int f(); return l.q; endfunction endclass C c = new; endmodule"
+    )
+}
+
+/// A class declared in `mid`, whose method reads `path`, and `top`, which
+/// instantiates `mid` as `m`.
+fn class_in_mid(path: &str, mid: &str) -> String {
+    format!(
+        "module mid;\n  class C; function int f(); return {path}; endfunction endclass\n  C c = new;\n{mid}endmodule\n\
+         module top; mid m(); leaf foo(); endmodule\nmodule leaf; int y = 5; endmodule\n"
+    )
+}
+
+#[test]
+fn a_hierarchical_name_in_a_class_body_is_searched_from_the_instances_of_the_element_that_declares_the_class(
+) {
+    let design = resolve(&class_in_mid(
+        "foo.y",
+        "  initial #1 $display(\"y=%0d\", c.f());\n",
+    ));
+    clean(&design);
+    let y = Some(Target::Symbol(symbol_of(&design, "leaf", "y")));
+    let reference = reference(&design, "foo.y");
+    assert_eq!(
+        reference.sites,
+        [Site {
+            instance: instance_at(&design, "top.m"),
+            target: y,
+            descended: Some(instance_at(&design, "top.foo")),
+        }]
+    );
+    assert_eq!(
+        (reference.target, reference.instance),
+        (y, Some(instance_at(&design, "top.foo")))
+    );
+}
+
+#[test]
+fn a_class_body_names_its_element_and_its_instance_by_an_upward_name() {
+    let design = resolve(concat!(
+        "module mid;\n",
+        "  int q = 3;\n",
+        "  class C; function int f(); return mid.q + m.q; endfunction endclass\n",
+        "  C c = new;\n",
+        "endmodule\n",
+        "module top; mid m(); endmodule\n",
+    ));
+    clean(&design);
+    let m = instance_at(&design, "top.m");
+    let q = Some(Target::Symbol(symbol_of(&design, "mid", "q")));
+    for path in ["mid.q", "m.q"] {
+        let reference = reference(&design, path);
+        assert_eq!(
+            (reference.target, reference.instance),
+            (q, Some(m)),
+            "{path}"
+        );
+        assert_eq!(
+            reference.sites,
+            [Site {
+                instance: m,
+                target: q,
+                descended: Some(m),
+            }],
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn an_upward_name_in_a_class_body_may_denote_a_different_declaration_in_each_instance() {
+    let design = resolve(&format!(
+        "{} {}",
+        "module leaf; wire q; endmodule module leaf2; wire q; endmodule",
+        two_parents_of_a_class("leaf l();", "leaf2 l();")
+    ));
+    clean(&design);
+    let reference = reference(&design, "l.q");
+    let q_of = |name: &str| {
+        Some(Target::Symbol(
+            *design.symbols_of(body(&design, name)).get("q").unwrap(),
+        ))
+    };
+    let (first, second) = (&reference.sites[0], &reference.sites[1]);
+    assert_eq!(first.instance, instance_at(&design, "top.a.c"));
+    assert_eq!(first.target, q_of("leaf"));
+    assert_eq!(first.descended, Some(instance_at(&design, "top.a.l")));
+    assert_eq!(second.instance, instance_at(&design, "top.b.c"));
+    assert_eq!(second.target, q_of("leaf2"));
+    assert_eq!(second.descended, Some(instance_at(&design, "top.b.l")));
+    assert_eq!(
+        (reference.target, reference.instance),
+        (first.target, first.descended)
+    );
+}
+
+#[test]
+fn an_upward_name_in_a_class_body_one_instance_cannot_find_is_reported_there() {
+    let design = resolve(&format!(
+        "{} {}",
+        "module leaf; wire q; endmodule",
+        two_parents_of_a_class("leaf l();", "")
+    ));
+    one_error(&design, &["`l` is not declared in the instance `top.b.c`: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance (l.q)"]);
+    let reference = reference(&design, "l.q");
+    assert_eq!(reference.sites.len(), 2);
+    assert_eq!(reference.sites[0].instance, instance_at(&design, "top.a.c"));
+    assert_eq!(
+        reference.sites[0].target,
+        Some(Target::Symbol(
+            *design.symbols_of(body(&design, "leaf")).get("q").unwrap()
+        ))
+    );
+    assert_eq!(
+        reference.sites[1],
+        Site {
+            instance: instance_at(&design, "top.b.c"),
+            target: None,
+            descended: None,
+        }
+    );
+}
+
+#[test]
+fn an_upward_name_in_a_class_body_no_instance_finds_is_reported_once() {
+    let design = resolve(concat!(
+        "module mid;\n  class C; function int f(); return foo.y; endfunction endclass\nendmodule\n",
+        "module top; mid m(); endmodule\n",
+    ));
+    one_error(&design, &["`foo` is not declared: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance (foo.y)"]);
+    assert_eq!(
+        reference(&design, "foo.y").sites,
+        [Site {
+            instance: instance_at(&design, "top.m"),
+            target: None,
+            descended: None,
+        }]
+    );
+}
+
+#[test]
+fn a_class_no_instance_encloses_keeps_the_root_as_its_only_start() {
+    let root = [Site {
+        instance: ROOT,
+        target: None,
+        descended: None,
+    }];
+    for (program, path) in [
+        (
+            concat!(
+                "package pk; class C; function int f(); return foo.y; endfunction endclass endpackage\n",
+                "module leaf; int y; endmodule\n",
+                "module top; import pk::*; leaf foo(); pk::C c = new; endmodule\n",
+            ),
+            "foo.y",
+        ),
+        (
+            concat!(
+                "class C; function int f(); return foo.y; endfunction endclass\n",
+                "module leaf; int y; endmodule\n",
+                "module top; leaf foo(); C c = new; endmodule\n",
+            ),
+            "foo.y",
+        ),
+    ] {
+        let design = resolve(program);
+        one_error(&design, &["`foo` is not declared: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance (foo.y)"]);
+        assert_eq!(reference(&design, path).sites, root, "{program}");
+    }
+    // A name of a top-level instance is found from `$root` as it is outside
+    // a class. The names of a package are read before any instance exists,
+    // so from a class of one no instance is reached.
+    let design = resolve(concat!(
+        "class C; function int f(); return top.foo.y; endfunction endclass\n",
+        "module leaf; int y; endmodule\n",
+        "module top; leaf foo(); C c = new; endmodule\n",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "top.foo.y"), Target::Symbol(_)));
+    let design = resolve(concat!(
+        "package pk; class C; function int f(); return top.foo.y; endfunction endclass endpackage\n",
+        "module leaf; int y; endmodule\n",
+        "module top; import pk::*; leaf foo(); pk::C c = new; endmodule\n",
+    ));
+    one_error(&design, &["`top` is not declared"]);
+    assert_eq!(
+        reference(&design, "top.foo.y").sites,
+        root,
+        "a class of a package"
+    );
+}
+
+#[test]
+fn a_generic_interface_port_is_read_in_each_instance_of_the_element_that_declares_the_class() {
+    let design = resolve(concat!(
+        "interface bus; int x = 8; endinterface\n",
+        "module mid(interface ib);\n",
+        "  class C; function int f(); return ib.x; endfunction endclass\n",
+        "  C c = new;\n",
+        "endmodule\n",
+        "module top; bus b(); mid m(b); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        (
+            reference(&design, "ib.x").target,
+            reference(&design, "ib.x").instance
+        ),
+        (Some(interface_member(&design, "bus", "x")), None)
+    );
+
+    let design = resolve(concat!(
+        "interface bus; int x = 8; endinterface interface bare; int w; endinterface\n",
+        "module mid(interface ib);\n",
+        "  class C; function int f(); return ib.x; endfunction endclass\n",
+        "endmodule\n",
+        "module top; bus b(); mid m(b); bare n(); mid m2(n); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["t.sv:3:40: error: `x` is not declared in interface `bare` (ib.x in the instance `top.m2`)"],
+    );
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [
+            (
+                "top.m".to_owned(),
+                Some(interface_member(&design, "bus", "x"))
+            ),
+            ("top.m2".to_owned(), None),
+        ]
+    );
+}
+
+#[test]
+fn an_upward_name_in_a_class_resolves_wherever_the_class_is_declared() {
+    let declared = [
+        // A nested class.
+        "module mid; class C; class D; function int f(); return foo.y; endfunction endclass endclass C c = new; endmodule\n",
+        // A method declared outside its class, in the element that declares it (§8.24).
+        "module mid; class C; extern function int f(); endclass\n  function int C::f(); return foo.y; endfunction C c = new; endmodule\n",
+        // A parameterized class (§8.25).
+        "module mid; class C #(int W = 1); function int f(); return foo.y; endfunction endclass C c = new; endmodule\n",
+        // A constraint (§18.5).
+        "module mid; class C; rand int x; constraint k { x > foo.y; } endclass C c = new; endmodule\n",
+    ];
+    for declared in declared {
+        let design = resolve(&format!(
+            "{declared}module top; mid m(); leaf foo(); endmodule\nmodule leaf; int y = 5; endmodule\n"
+        ));
+        clean(&design);
+        assert!(
+            matches!(target(&design, "foo.y"), Target::Symbol(_)),
+            "{declared}"
+        );
+    }
+    // A class of an interface, and a class of a module instantiated in a
+    // live generate block.
+    for (element, ends) in [("interface", "endinterface"), ("module", "endmodule")] {
+        let design = resolve(&format!(
+            "module leaf; int y = 5; endmodule\n{element} mid; class C; function int f(); return foo.y; endfunction endclass C c = new; {ends}\n\
+             module top; if (1) begin : g mid m(); leaf foo(); end endmodule\n"
+        ));
+        clean(&design);
+        assert_eq!(
+            reference(&design, "foo.y").sites[0].instance,
+            instance_at(&design, "top.m"),
+            "{element}"
+        );
+    }
+    // A class declared in a live generate block (§27.5) is searched from
+    // the instances the block is a scope of.
+    let design = resolve(concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module sub; if (1) begin : g class C; function int f(); return foo.y; endfunction endclass end endmodule\n",
+        "module top; sub s(); leaf foo(); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        reference(&design, "foo.y").sites,
+        [Site {
+            instance: instance_at(&design, "top.s"),
+            target: Some(Target::Symbol(symbol_of(&design, "leaf", "y"))),
+            descended: Some(instance_at(&design, "top.foo")),
+        }]
+    );
+    // A task called upward.
+    let design = resolve(concat!(
+        "module leaf; task t(); $display(\"t\"); endtask endmodule\n",
+        "module mid; class C; task f(); foo.t(); endtask endclass C c = new; endmodule\n",
+        "module top; mid m(); leaf foo(); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "foo.t"),
+        Target::Symbol(symbol_of(&design, "leaf", "t"))
+    );
+}
+
+#[test]
+fn an_instance_enclosing_a_class_is_read_before_the_builtin_object_method() {
+    // §23.8 finds the instance `get_randstate` of `top` before the method
+    // built into every object is read (§18.13.3).
+    let with = |leaf: &str| {
+        format!(
+            "module leaf; {leaf} endmodule\n\
+             module mid;\n  class C; function int f(); return get_randstate.len(); endfunction endclass\n  C c = new;\nendmodule\n\
+             module top; mid m(); leaf get_randstate(); initial $display(\"%0d\", m.c.f()); endmodule\n"
+        )
+    };
+    let design = resolve(&with("function int len(); return 3; endfunction"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "get_randstate.len"),
+        Target::Symbol(symbol_of(&design, "leaf", "len"))
+    );
+    let design = resolve(&with(""));
+    // Reported at `len`, in the single instance that reads it.
+    one_error(
+        &design,
+        &["t.sv:3:51: error: `len` is not declared in `get_randstate` (get_randstate.len)"],
+    );
+}
+
+#[test]
+fn a_class_in_a_generate_block_that_is_not_elaborated_reads_no_instance() {
+    // Only the selected block of a conditional generate construct is
+    // instantiated (§27.5), so a name written in one that is not has no
+    // instance to be searched from.
+    let design = resolve(concat!(
+        "module top;\n",
+        "  if (0) begin : dead class C; function int f(); return nosuch.y; endfunction endclass end\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert!(reference(&design, "nosuch.y").sites.is_empty());
+}
+
+#[test]
+fn a_simple_name_in_a_class_body_does_not_reach_an_enclosing_instance() {
+    // A simple name is searched in the scopes that lexically enclose it,
+    // as before (§23.9).
+    let design = resolve(&class_in_mid("z", ""));
+    one_error(&design, &["`z` is not declared"]);
+    let design = resolve(concat!(
+        "module mid;\n  class C; function int f(); return z; endfunction endclass\nendmodule\n",
+        "module top; int z; mid m(); endmodule\n",
+    ));
+    one_error(&design, &["`z` is not declared"]);
+    assert!(reference(&design, "z").sites.is_empty());
+}
+
 #[test]
 fn every_instance_of_an_element_is_a_site_wherever_it_is_instantiated() {
     let design = resolve(concat!(
@@ -1477,6 +1927,325 @@ fn an_upward_search_before_the_instance_tree_is_built_starts_from_root() {
     );
 }
 
+// ---- the upward search goes on past a scope that lacks the rest of the path (§23.8)
+
+/// The `x` of the module `leaf`, as a path that reads it resolves to.
+fn x_of_leaf(design: &Design) -> Option<Target> {
+    Some(Target::Symbol(
+        *design.symbols_of(body(design, "leaf")).get("x").unwrap(),
+    ))
+}
+
+#[test]
+fn the_upward_search_goes_on_past_a_scope_that_lacks_the_rest_of_the_path() {
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+        "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+        "module mid; none s(); user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "s.x");
+    assert_eq!(
+        (found.target, found.instance),
+        (x_of_leaf(&design), Some(instance_at(&design, "top.s")))
+    );
+    assert_eq!(
+        found.sites,
+        [Site {
+            instance: instance_at(&design, "top.m.u"),
+            target: x_of_leaf(&design),
+            descended: Some(instance_at(&design, "top.s")),
+        }]
+    );
+    // The nearest scope that reads the whole path decides it.
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule\n",
+        "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+        "module mid; leaf s(); user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        reference(&design, "s.x").instance,
+        Some(instance_at(&design, "top.m.s"))
+    );
+}
+
+#[test]
+fn the_upward_search_goes_on_past_an_instance_array_index_out_of_range() {
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule\n",
+        "module user; wire [3:0] y; assign y = s[3].x; endmodule\n",
+        "module mid; leaf s [0:1] (); user u(); endmodule\n",
+        "module top; mid m(); leaf s [0:3] (); endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "s[3].x");
+    assert_eq!(
+        (found.target, found.instance),
+        (x_of_leaf(&design), Some(instance_at(&design, "top.s")))
+    );
+    // No enclosing scope completes the path: the nearest array reports the index.
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule\n",
+        "module user; wire [3:0] y; assign y = s[3].x; endmodule\n",
+        "module mid; leaf s [0:1] (); user u(); endmodule module top; mid m(); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["index 3 of instance array `s` is out of range: its elements are indexed from 0 to 1 (s[3].x)"],
+    );
+}
+
+#[test]
+fn an_upward_task_call_goes_on_to_the_task_of_an_enclosing_instance() {
+    let design = resolve(concat!(
+        "module leaf; task t; $display(\"t\"); endtask endmodule module none; endmodule\n",
+        "module user; initial s.t; endmodule\n",
+        "module mid; none s(); user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "s.t");
+    assert!(matches!(found.target, Some(Target::Symbol(id)) if design.symbol(id).name == "t"));
+    assert_eq!(found.instance, Some(instance_at(&design, "top.s")));
+    assert_eq!(
+        found.sites[0].descended,
+        Some(instance_at(&design, "top.s"))
+    );
+}
+
+#[test]
+fn an_upward_name_goes_on_past_the_module_it_is_written_in_to_an_instance_of_its_name() {
+    // `u` is an instance of `m`, whose element has the first name, and `m`
+    // has no `x`; the instance `m` of `top` has it.
+    let design = resolve(concat!(
+        "module m; wire [3:0] y; assign y = m.x; endmodule module leaf; reg [3:0] x; endmodule\n",
+        "module top; m u(); leaf m(); endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "m.x");
+    assert_eq!(
+        (found.target, found.instance),
+        (
+            Some(Target::Symbol(
+                *design.symbols_of(body(&design, "leaf")).get("x").unwrap()
+            )),
+            Some(instance_at(&design, "top.m"))
+        )
+    );
+}
+
+#[test]
+fn a_net_of_the_first_name_that_does_not_complete_the_path_does_not_end_the_upward_search() {
+    // `mid` comes before `user`, so its `s` is declared before the use and
+    // is the nearest scope the first name is found in.
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule\n",
+        "module mid; wire s; user u(); endmodule\n",
+        "module user; wire [3:0] y; assign y = s.x; endmodule module top; mid m(); leaf s(); endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "s.x");
+    assert_eq!(
+        (found.target, found.instance),
+        (x_of_leaf(&design), Some(instance_at(&design, "top.s")))
+    );
+}
+
+#[test]
+fn a_path_that_reaches_a_structure_after_its_first_name_goes_no_further_up() {
+    let program = concat!(
+        "module leafb; typedef struct packed {int a; int b;} q_t; q_t q; endmodule\n",
+        "module leafa; typedef struct packed {int a;} q_t; q_t q; endmodule\n",
+        "module user; wire [31:0] y; assign y = s.q.b; endmodule\n",
+        "module mid; leafa s(); user u(); endmodule module top; mid m(); leafb s(); endmodule\n",
+    );
+    one_error_at(
+        program,
+        3,
+        "b",
+        &["`q` is a variable and has no member `b` (s.q.b)".to_owned()],
+    );
+}
+
+/// "Once a component of the item name matches the name of a structure,
+/// union, class or covergroup object, no further upwards steps shall occur,
+/// even if the item name does not find a match" (§23.8 b)). The rule holds
+/// wherever the path fails after the object, not only in the object itself.
+/// `user` reads `s.h.a.<member>.P`. In the nearest `s`, an instance of
+/// `near`, `h` is a class handle and `a` its virtual interface, whose
+/// modport, function and generate block have no `P`; in the `s` of `top`, an
+/// instance of `far`, `h`, `a` and the member are instances that reach the
+/// `P` of `leaf`. The path is reported at `P` from the nearest `s`, and
+/// reads the `P` of the `s` of `top` only when `mid` has no `s`.
+#[test]
+fn a_path_that_reached_a_class_object_goes_no_further_up_whatever_scope_it_fails_in() {
+    let program = |interface: &str, inner: &str, member: &str, near: &str| {
+        format!(
+            "interface bus; int n; modport mp(input n); {interface} endinterface\n\
+             class Box; virtual bus a; endclass\n\
+             module near; Box h = new; endmodule module leaf; int P = 3; endmodule\n\
+             module inner; leaf mp(); {inner} endmodule\n\
+             module outer; inner a(); endmodule module far; outer h(); endmodule\n\
+             module user; initial #1 $display(\"%0d\", s.h.a.{member}.P); endmodule\n\
+             module mid; {near} user u(); endmodule module top; mid m(); far s(); endmodule\n"
+        )
+    };
+    let cases = [
+        (
+            "a modport",
+            "",
+            "",
+            "mp",
+            "`mp` is a modport and has no member `P`",
+        ),
+        (
+            "a function",
+            "function void fn(); endfunction ",
+            "leaf fn(); ",
+            "fn",
+            "`P` is not declared in `fn`",
+        ),
+        (
+            "a generate block",
+            "if (1) begin : gb int q; end ",
+            "leaf gb(); ",
+            "gb",
+            "`P` is not declared in generate block `gb`",
+        ),
+    ];
+    for (what, interface, inner, member, reported) in cases {
+        let path = format!("s.h.a.{member}.P");
+        one_error_at(
+            &program(interface, inner, member, "near s();"),
+            6,
+            "P)",
+            &[format!("{reported} ({path})")],
+        );
+        // Without the instance that holds the class object, the nearest `s`
+        // is the one of `top`, which reads the whole path down to the `P`
+        // of the instance the member denotes there.
+        let design = resolve(&program(interface, inner, member, ""));
+        clean(&design);
+        let found = reference(&design, &path);
+        let read_in = instance_at(&design, &format!("top.s.h.a.{member}"));
+        assert_eq!(
+            (found.target, found.instance),
+            (
+                Some(Target::Symbol(
+                    *design.symbols_of(body(&design, "leaf")).get("P").unwrap()
+                )),
+                Some(read_in)
+            ),
+            "{what}: {path}"
+        );
+        assert_eq!(
+            found.sites,
+            [Site {
+                instance: instance_at(&design, "top.m.u"),
+                target: Some(target(&design, &path)),
+                descended: Some(read_in),
+            }],
+            "{what}: {path}"
+        );
+    }
+}
+
+#[test]
+fn a_path_no_enclosing_scope_completes_is_reported_where_the_nearest_scope_fails() {
+    let design = resolve(concat!(
+        "module leaf; reg w; endmodule module none; endmodule\n",
+        "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+        "module mid; none s(); user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+    ));
+    one_error(&design, &["`x` is not declared in `s` (s.x)"]);
+    // The nearest `s` has `t`, which has no `x`: the path is reported at `x`.
+    let program = concat!(
+        "module witht; task t; int v; endtask endmodule module plain; reg w; endmodule\n",
+        "module user; wire [3:0] y; assign y = s.t.x; endmodule\n",
+        "module mid; witht s(); user u(); endmodule module top; mid m(); plain s(); endmodule\n",
+    );
+    one_error_at(
+        program,
+        2,
+        "x",
+        &["`x` is not declared in `t` (s.t.x)".to_owned()],
+    );
+}
+
+#[test]
+fn a_first_name_of_the_module_itself_decides_the_path() {
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+        "module user; none s(); wire [3:0] y; assign y = s.x; endmodule\n",
+        "module mid; user u(); endmodule module top; mid m(); leaf s(); endmodule\n",
+    ));
+    one_error(&design, &["`x` is not declared in `s` (s.x)"]);
+}
+
+#[test]
+fn each_instance_goes_on_through_its_own_enclosing_instances() {
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+        "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+        "module p1; leaf s(); user u(); endmodule module p2; none s(); user u(); endmodule\n",
+        "module top; p1 a(); p2 b(); leaf s(); endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "s.x");
+    let read: Vec<(usize, Option<usize>)> = found
+        .sites
+        .iter()
+        .map(|site| (site.instance, site.descended))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (
+                instance_at(&design, "top.a.u"),
+                Some(instance_at(&design, "top.a.s"))
+            ),
+            (
+                instance_at(&design, "top.b.u"),
+                Some(instance_at(&design, "top.s"))
+            )
+        ]
+    );
+    assert!(found
+        .sites
+        .iter()
+        .all(|site| site.target == x_of_leaf(&design)));
+}
+
+#[test]
+fn the_upward_search_goes_on_from_a_generate_block_and_to_a_top_level_instance() {
+    // A generate block that has the first name, then the module around it.
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+        "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+        "module mid; leaf s(); if (1) begin : g none s(); user u(); end endmodule\n",
+        "module top; mid m(); endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "s.x");
+    assert_eq!(
+        (found.target, found.instance),
+        (x_of_leaf(&design), Some(instance_at(&design, "top.m.s")))
+    );
+    // No enclosing instance has the first name: a top-level instance does.
+    let design = resolve(concat!(
+        "module leaf; reg [3:0] x; endmodule module none; endmodule\n",
+        "module user; wire [3:0] y; assign y = s.x; endmodule\n",
+        "module mid; none s(); user u(); endmodule module top; mid m(); endmodule\n",
+        "module s; reg [3:0] x; endmodule\n",
+    ));
+    clean(&design);
+    let found = reference(&design, "s.x");
+    assert!(
+        matches!(found.target, Some(Target::Symbol(id)) if design.symbol(id).scope == body(&design, "s"))
+    );
+    assert_eq!(found.instance, Some(instance_at(&design, "s")));
+}
+
 #[test]
 fn a_downward_name_is_searched_in_the_scope_it_reaches_only() {
     let design = resolve(
@@ -1498,6 +2267,246 @@ fn an_instance_array_is_indexed_and_a_scalar_instance_is_not() {
     one_error(
         &design,
         &["`u` is not an array and cannot be indexed (u[1].z)"],
+    );
+}
+
+// ---- a downward name written in a class body (§23.8 step a, §23.6)
+//
+// A name found in an enclosing scope is a downward reference from the scope
+// it is found in. A class has no instance of its own, so the instance, the
+// generate block or the interface port declared beside it is read in each
+// instance of the module or generate block that declares the class.
+
+/// The `y` of `leaf`.
+fn y_of_leaf(design: &Design) -> Target {
+    Target::Symbol(*design.symbols_of(body(design, "leaf")).get("y").unwrap())
+}
+
+#[test]
+fn an_instance_beside_a_class_is_read_by_its_name_from_the_class_body() {
+    let leaf = "module leaf; int y = 5; endmodule\n";
+    let class = "class C; function int f(); return foo.y; endfunction endclass";
+    // As a block of the element reads it, and in each instance of the element.
+    for (reader, instances) in [
+        (class, "mid a(); mid b();"),
+        ("initial begin int w = foo.y; end", "mid a(); mid b();"),
+    ] {
+        let design = resolve(&format!(
+            "{leaf}module mid; leaf foo(); {reader} endmodule module top; {instances} endmodule"
+        ));
+        clean(&design);
+        assert_eq!(target(&design, "foo.y"), y_of_leaf(&design), "{reader}");
+        assert_eq!(
+            reference(&design, "foo.y").instance,
+            Some(instance_at(&design, "top.a.foo")),
+            "{reader}"
+        );
+    }
+    // The program of the issue, with one instance of the element.
+    let design = resolve(concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module top; leaf foo(); class C; function int f(); return foo.y; endfunction endclass endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "foo.y"), y_of_leaf(&design));
+    assert_eq!(
+        reference(&design, "foo.y").instance,
+        Some(instance_at(&design, "top.foo"))
+    );
+}
+
+#[test]
+fn a_downward_name_from_a_class_declared_in_a_generate_block_reaches_the_block() {
+    // The class and `foo` in the block `g` of `top`.
+    for name in ["foo.y", "g.foo.y"] {
+        let design = resolve(&format!(
+            "{}module top; if (1) begin : g leaf foo(); class C; function int f(); return {name}; endfunction endclass end endmodule",
+            "module leaf; int y = 5; endmodule\n",
+        ));
+        clean(&design);
+        assert_eq!(target(&design, name), y_of_leaf(&design), "{name}");
+        // A generate block is a scope, not an instance: `foo` is under `top`.
+        assert_eq!(
+            reference(&design, name).instance,
+            Some(instance_at(&design, "top.foo")),
+            "{name}"
+        );
+    }
+    // A class of `top` reads `g` of `top`, by name and by index.
+    let design = resolve(concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module top; if (1) begin : g leaf foo(); end\n",
+        "  class C; function int f(); return g.foo.y; endfunction endclass endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "g.foo.y"), y_of_leaf(&design));
+    assert_eq!(
+        reference(&design, "g.foo.y").instance,
+        Some(instance_at(&design, "top.foo"))
+    );
+    let design = resolve(concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module top; for (genvar i = 0; i < 2; i++) begin : g leaf foo(); end\n",
+        "  class C; function int f(); return g[1].foo.y; endfunction endclass endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "g[1].foo.y"), y_of_leaf(&design));
+    assert!(reference(&design, "g[1].foo.y").instance.is_some());
+}
+
+#[test]
+fn a_downward_name_through_an_instance_beside_a_class_follows_the_port_of_each_instance() {
+    let design = resolve(concat!(
+        "module pl(interface p); int k = p.x; endmodule\n",
+        "interface ia; int x = 1; endinterface\n",
+        "interface ib; int x = 2; endinterface\n",
+        "module mid(interface ip); pl foo(ip); class C; function int f(); return foo.p.x; endfunction endclass endmodule\n",
+        "module top; ia a(); ib b(); mid ma(a); mid mb(b); endmodule\n",
+    ));
+    clean(&design);
+    // Each instance of `mid` connects another interface to `foo`, so `p.x`
+    // is another declaration in each: the target tells the instances apart.
+    let x_of = |interface: &str| {
+        Some(Target::Symbol(
+            *design
+                .symbols_of(body(&design, interface))
+                .get("x")
+                .unwrap(),
+        ))
+    };
+    let sites = &reference(&design, "foo.p.x").sites;
+    assert_eq!(sites.len(), 2);
+    for (reader, x) in [("top.ma", x_of("ia")), ("top.mb", x_of("ib"))] {
+        assert!(
+            sites
+                .iter()
+                .any(|site| site.instance == instance_at(&design, reader) && site.target == x),
+            "{reader}: {sites:?}"
+        );
+    }
+}
+
+#[test]
+fn an_index_written_in_a_class_body_is_read_in_the_instance_that_reads_the_name() {
+    let source = concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module mid #(int N = 1, int S = 2); leaf foo[S](); ",
+        "class C; function int f(); return foo[N].y; endfunction endclass endmodule\n",
+    );
+    // The index and the array are read in the same instance.
+    let design = resolve(&format!(
+        "{source}module top; mid #(1, 2) a(); mid #(4, 5) b(); endmodule"
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "foo[N].y"), y_of_leaf(&design));
+    // Out of range in one instance alone, which is named alone.
+    let design = resolve(&format!(
+        "{source}module top; mid #(1, 2) a(); mid #(4, 3) b(); endmodule"
+    ));
+    one_error(
+        &design,
+        &[
+            "index 4 of instance array `foo` is out of range",
+            "(foo[N].y in the instance `top.b`)",
+        ],
+    );
+}
+
+#[test]
+fn an_upward_index_written_in_a_class_body_is_read_in_the_instance_that_reads_the_name() {
+    // `foo` is declared in neither `mid` nor its class: each instance of `mid`
+    // finds the array of its parent (§23.8). `N` is 4 in `top.b.m` alone,
+    // where `foo` has five elements; in `top.a.m` it has two.
+    let design = resolve(concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module mid #(int N = 1); class C; function int f(); return foo[N].y; endfunction endclass endmodule\n",
+        "module p1; leaf foo[2](); mid #(1) m(); endmodule\n",
+        "module p2; leaf foo[5](); mid #(4) m(); endmodule\n",
+        "module top; p1 a(); p2 b(); endmodule\n",
+    ));
+    clean(&design);
+    let sites = &reference(&design, "foo[N].y").sites;
+    assert_eq!(sites.len(), 2, "{sites:?}");
+    for reader in ["top.a.m", "top.b.m"] {
+        assert!(
+            sites
+                .iter()
+                .any(|site| site.instance == instance_at(&design, reader)
+                    && site.target == Some(y_of_leaf(&design))),
+            "{reader}: {sites:?}"
+        );
+    }
+}
+
+#[test]
+fn a_loop_generate_block_indexed_in_a_class_body_is_read_in_the_instance_that_reads_the_name() {
+    let design = resolve(concat!(
+        "module mid #(int N = 1, int S = 2); genvar i;\n",
+        "  for (i = 0; i < S; i++) begin : g int v = i; end\n",
+        "  class C; function int f(); return g[N].v; endfunction endclass endmodule\n",
+        "module top; mid #(1, 2) a(); mid #(4, 5) b(); endmodule\n",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "g[N].v"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_member_an_instance_beside_a_class_does_not_declare_is_reported_at_the_member() {
+    one_error_at(
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); class C; function int f(); return foo.nosuch; endfunction endclass endmodule\n",
+        ),
+        2,
+        "nosuch",
+        &["`nosuch` is not declared in `foo` (foo.nosuch)".to_owned()],
+    );
+}
+
+#[test]
+fn a_downward_name_is_read_from_each_scope_of_a_class_body() {
+    let leaf = "module leaf; int y = 5; endmodule\n";
+    for reader in [
+        // A nested class.
+        "class C; class D; function int f(); return foo.y; endfunction endclass endclass",
+        // A method declared outside its class.
+        "class C; extern function int f(); endclass; function int C::f(); return foo.y; endfunction",
+        // A parameterized class.
+        "class C#(int W = 1); function int f(); return foo.y; endfunction endclass",
+        // A constraint.
+        "class C; constraint c { foo.y == 5; } endclass",
+        // A property initializer.
+        "class C; int q = foo.y; endclass",
+    ] {
+        let design = resolve(&format!(
+            "{leaf}module top; leaf foo(); {reader} endmodule"
+        ));
+        clean(&design);
+        assert_eq!(target(&design, "foo.y"), y_of_leaf(&design), "{reader}");
+    }
+    // A task of the instance, called.
+    let design = resolve(concat!(
+        "module leaf; int y = 5; task t(); endtask endmodule\n",
+        "module top; leaf foo(); class C; task run(); foo.t(); endtask endclass endmodule\n",
+    ));
+    clean(&design);
+    let Target::Symbol(task) = target(&design, "foo.t") else {
+        panic!("`foo.t` does not name the task");
+    };
+    assert_eq!(design.symbol(task).scope, body(&design, "leaf"));
+    // Through an interface port of the element, to an instance in it.
+    let design = resolve(concat!(
+        "module leaf; int z = 3; endmodule\n",
+        "interface ia; leaf s(); endinterface\n",
+        "module mid(ia ib); class C; function int f(); return ib.s.z; endfunction endclass endmodule\n",
+        "module top; ia a(); mid m(a); endmodule\n",
+    ));
+    clean(&design);
+    let z = Target::Symbol(*design.symbols_of(body(&design, "leaf")).get("z").unwrap());
+    assert_eq!(target(&design, "ib.s.z"), z);
+    assert_eq!(
+        reference(&design, "ib.s.z").instance,
+        Some(instance_at(&design, "top.a.s"))
     );
 }
 
@@ -1637,6 +2646,32 @@ fn an_instance_select_is_compared_wherever_the_hierarchy_is_entered() {
         "module leaf(bus ib, bus p[2]); wire w = ib.x + p[0].x; endmodule\n",
         "module top; bus a[2](); leaf u(.ib(a[1]), .p(a[0:1])); endmodule",
     )));
+}
+
+/// An instance select whose index is an index of a string is compared as
+/// the plan reads a constant (IEEE 1800-2017 §6.16, Table 6-9; §23.6):
+/// through the typing layer's evaluator over the scope of the plan, which
+/// keeps no reading of the index of its own.
+#[test]
+fn an_instance_select_indexed_by_an_index_of_a_string_is_compared() {
+    let program = |index: &str| {
+        format!(
+            "module child; wire z; endmodule module top; localparam string S = \"ab\"; \
+             child u[1:0](); wire y = u[{index}].z; endmodule"
+        )
+    };
+    // `S[1]` is 98: an index of 1 selects an element, and one of 98 none.
+    clean(&resolve(&program("S[1] - 97")));
+    one_error(
+        &resolve(&program("S[1]")),
+        &[selects_nothing(
+            "98",
+            "instance array `u`",
+            "its elements are indexed from 0 to 1",
+            "u[S[1]].z",
+        )
+        .as_str()],
+    );
 }
 
 #[test]
@@ -1782,6 +2817,22 @@ fn an_index_of_a_loop_generate_block_out_of_range_is_reported_at_the_index() {
     );
 }
 
+/// The index of a hierarchical name is a constant expression that a
+/// finished plan reads, and a select of a parameter in it is read there by
+/// the typing layer's evaluator as everywhere else (#515): `b[V[3:0]]` of
+/// `localparam [7:0] V = 8'hA5` names `b[5]`, which selects nothing, and a
+/// bit select of a parameter names a block of the array.
+#[test]
+fn an_index_of_a_loop_generate_block_is_read_through_a_select_of_a_parameter() {
+    one_error_at(
+        "module top; localparam [7:0] V = 8'hA5, N = 2; for (genvar i = 0; i < 2; i++) begin : b wire x; end\n\
+         initial $display(b[V[1]].x, b[N[2] * V[1]].x, b[V[3:0]].x); endmodule",
+        2,
+        "[V[3:0]].x",
+        &[selects_nothing("5", "loop generate block `b`", "its blocks are indexed from 0 to 1", "b[V[3:0]].x")],
+    );
+}
+
 #[test]
 fn an_index_of_a_loop_generate_block_is_compared_through_another_instance() {
     // The index is read in the caller, and the bounds come from the
@@ -1874,8 +2925,7 @@ fn an_index_is_compared_with_the_declaration_its_own_instance_reaches() {
 
 #[test]
 fn an_index_reads_the_name_a_named_block_declares() {
-    // `N` is the local parameter of the block, which the plan has no scope
-    // for: the index is not compared.
+    // The local parameter of the block supplies the legal index 1.
     clean(&resolve(concat!(
         "module child; wire z; endmodule\n",
         "module top; localparam N = 2; child u[1:0]();\n",
@@ -2043,9 +3093,7 @@ fn an_instance_array_in_a_loop_is_compared_in_the_iteration_the_path_selects() {
         )),
         &[selects_nothing("1", "instance array `u`", "its elements are indexed 0", "c.g[1].u[1].z").as_str()],
     );
-    // An index of the loop that reads a name a named block declares is not
-    // compared, as no instance select is: the plan has no scope for the
-    // block, and the value of the name in the scope around it is not its.
+    // The block-local N selects iteration 2, whose array has element 1.
     clean(&resolve(concat!(
         "module child; wire z; endmodule\n",
         "module top; localparam N = 1; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
@@ -2662,6 +3710,375 @@ fn the_genvar_of_a_loop_header_belongs_to_the_loop() {
     assert!(design.lookup(body(&design, "top"), "i").is_none());
 }
 
+/// "Within the generate block of a loop generate construct, there is an
+/// implicit localparam declaration" of the name of the loop index variable,
+/// and "It can be referenced with a hierarchical name" (IEEE 1800 §27.4).
+/// The index "shall be declared in a genvar declaration prior to its use in
+/// a loop generate scheme", so a genvar declared before the loop gives each
+/// block that declaration as a genvar declared in the loop header does.
+#[test]
+fn a_loop_generate_block_declares_a_genvar_declared_before_the_loop() {
+    for (header, in_module) in [
+        ("for (genvar i = 0; i < 2; i = i + 1)", false),
+        ("genvar i; for (i = 0; i < 2; i = i + 1)", true),
+    ] {
+        let design = resolve(&format!(
+            "module top; integer y; {header} begin : g reg q; end\n  initial y = g[1].i; endmodule"
+        ));
+        clean(&design);
+        let top = body(&design, "top");
+        let loop_scope = design
+            .scopes()
+            .iter()
+            .position(|scope| scope.kind == ScopeKind::GenerateLoop && scope.parent == Some(top))
+            .unwrap();
+        let index = design.symbols_of(loop_scope)["i"];
+        assert_eq!(design.symbol(index).kind, SymbolKind::Genvar);
+        assert_eq!(target(&design, "g[1].i"), Target::Symbol(index));
+        // The genvar of the loop header belongs to the loop alone; one
+        // declared before the loop stays declared in the module.
+        assert_eq!(design.symbols_of(top).contains_key("i"), in_module);
+        assert_eq!(design.lookup(loop_scope, "i"), Some(index));
+    }
+}
+
+/// Each block of a nested loop declares its own loop index (IEEE 1800
+/// §27.4), for genvars declared before the loops: a hierarchical name reads
+/// the index of the block it names, and an inner block does not declare the
+/// index of the loop around it.
+#[test]
+fn nested_loops_over_genvars_declared_before_them_read_each_index_in_its_block() {
+    let program = concat!(
+        "module top; genvar i, j; integer y, z;\n",
+        "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+        "    for (j = 0; j < 2; j = j + 1) begin : h reg q; end\n",
+        "  end\n",
+        "  initial y = g[1].h[0].j;\n",
+        "  initial z = g[1].i;\n",
+        "endmodule",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for (path, block) in [("g[1].h[0].j", "h"), ("g[1].i", "g")] {
+        let Target::Symbol(index) = target(&design, path) else {
+            panic!("{path} reads no declaration")
+        };
+        assert_eq!(design.symbol(index).kind, SymbolKind::Genvar);
+        assert_eq!(
+            design.scopes()[design.symbol(index).scope].name.as_deref(),
+            Some(block)
+        );
+    }
+    // The inner block declares `j` alone: `i` is the index of the loop around it.
+    one_error_at(
+        &program.replace("g[1].h[0].j", "g[1].h[0].i"),
+        5,
+        "i;",
+        &["`i` is not declared in loop generate block `h` (g[1].h[0].i)".to_owned()],
+    );
+}
+
+/// A hierarchical name whose first name no scope of the child declares is
+/// searched upward through the instances that enclose it (IEEE 1800 §23.8),
+/// so a child reads the loop index of the block that instantiates it
+/// (§27.4), for a genvar declared before the loop as for one declared in
+/// the loop header.
+#[test]
+fn a_child_reads_the_loop_index_of_its_block_upward() {
+    for header in [
+        "for (genvar i = 0; i < 2; i = i + 1)",
+        "genvar i; for (i = 0; i < 2; i = i + 1)",
+    ] {
+        let design = resolve(&format!(
+            "module child; integer y; initial y = g[1].i; endmodule\n\
+             module top; {header} begin : g child c(); reg q; end\nendmodule"
+        ));
+        clean(&design);
+        let top = body(&design, "top");
+        let loop_scope = design
+            .scopes()
+            .iter()
+            .position(|scope| scope.kind == ScopeKind::GenerateLoop && scope.parent == Some(top))
+            .unwrap();
+        assert_eq!(
+            target(&design, "g[1].i"),
+            Target::Symbol(design.symbols_of(loop_scope)["i"])
+        );
+    }
+}
+
+/// Two loops over one genvar each give their blocks the loop index (IEEE
+/// 1800 §27.4), with the values of their own loop.
+#[test]
+fn two_loops_over_one_genvar_declare_their_own_index() {
+    let design = resolve(concat!(
+        "module top; genvar i; integer y;\n",
+        "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+        "  for (i = 2; i < 4; i = i + 1) begin : k reg q; end\n",
+        "  initial y = g[0].i + k[3].i;\n",
+        "endmodule",
+    ));
+    clean(&design);
+    let (Target::Symbol(g), Target::Symbol(k)) =
+        (target(&design, "g[0].i"), target(&design, "k[3].i"))
+    else {
+        panic!("each name reads the index of its block")
+    };
+    assert_ne!(g, k);
+    for index in [g, k] {
+        assert_eq!(design.symbol(index).kind, SymbolKind::Genvar);
+    }
+}
+
+/// A block of a loop over a genvar declared before the loop declares its
+/// loop index and nothing else that it does not declare (IEEE 1800 §23.6,
+/// §27.4).
+#[test]
+fn a_loop_block_over_a_genvar_declared_before_it_refuses_what_it_does_not_declare() {
+    let program = concat!(
+        "module top; genvar i; integer y;\n",
+        "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+        "  initial y = g[1].nope;\n",
+        "endmodule",
+    );
+    one_error_at(
+        program,
+        3,
+        "nope",
+        &["`nope` is not declared in loop generate block `g` (g[1].nope)".to_owned()],
+    );
+    one_error_at(
+        &program.replace("g[1].nope", "g[5].i"),
+        3,
+        "[5]",
+        &[selects_nothing(
+            "5",
+            "loop generate block `g`",
+            "its blocks are indexed from 0 to 1",
+            "g[5].i",
+        )],
+    );
+}
+
+/// A block that declares its loop index by name declares the name twice, as
+/// "there is an implicit localparam declaration" of it in every block of
+/// the loop (IEEE 1800 §27.4). The declaration of the block is reported for
+/// a genvar declared in the loop header and for one declared before the
+/// loop, and the first declaration is the one of the loop header.
+#[test]
+fn a_block_declaring_its_loop_index_by_name_is_reported_in_both_forms_of_the_loop() {
+    for (program, line, first) in [
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+                "    reg i;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            3,
+            "2:15",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    reg i;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            4,
+            "3:8",
+        ),
+    ] {
+        one_error_at(
+            program,
+            line,
+            "i;",
+            &[
+                "`i` is already declared in this scope as a genvar".to_owned(),
+                format!("the first declaration is at {first}"),
+            ],
+        );
+    }
+}
+
+/// "Within the generate block of a loop generate construct, the loop index
+/// variable is effectively a localparam", so "it is not possible to have
+/// two nested loop generate constructs that use the same genvar" (IEEE
+/// 1800-2017 §27.4). A loop nested in the block of another over the same
+/// genvar is reported at its index, for a genvar declared before the loop
+/// around it and for one the header of that loop declares, and the generate
+/// blocks and the conditionals between the two loops do not end the
+/// nesting. A loop whose header declares a genvar of its own declares
+/// another one, and two loops side by side over one genvar and two nested
+/// ones over two genvars are legal. The rule is read from the source: a
+/// loop of no iteration is reported as any other.
+#[test]
+fn nested_loop_generate_constructs_over_one_genvar_are_reported() {
+    const SAME: &str = "`i` is the index of an enclosing loop generate construct: two nested \
+                        loop generate constructs cannot use the same genvar";
+    // Elaboration refuses the loop around the nested one, so name resolution
+    // also says that its active scopes cannot be determined.
+    const OPEN: &str = ": error: cannot determine the active generate scopes for name lookup";
+    for (program, open, at) in [
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "t.sv:2:8",
+            "t.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 0; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "t.sv:2:8",
+            "t.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    if (1) begin : c\n",
+                "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "    end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "t.sv:2:8",
+            "t.sv:4:12",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  for (i = 0; i < 2; i = i + 1)\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "endmodule\n",
+            ),
+            "t.sv:2:8",
+            "t.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "t.sv:2:8",
+            "t.sv:3:10",
+        ),
+        (
+            concat!(
+                "module top; genvar i;\n",
+                "  generate\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "    end\n",
+                "  endgenerate\n",
+                "endmodule\n",
+            ),
+            "t.sv:3:10",
+            "t.sv:4:12",
+        ),
+    ] {
+        reports(
+            &resolve(program),
+            &[&format!("{open}{OPEN}"), &format!("{at}: error: {SAME}")],
+        );
+    }
+    // Each loop nested in the block is reported, and so is one in a branch
+    // no condition selects, which elaboration does not read.
+    reports(
+        &resolve(concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "    for (i = 0; i < 2; i = i + 1) begin : k reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        )),
+        &[
+            &format!("t.sv:2:8{OPEN}"),
+            &format!("t.sv:3:10: error: {SAME}"),
+            &format!("t.sv:4:10: error: {SAME}"),
+        ],
+    );
+    one_error_at(
+        concat!(
+            "module top; genvar i;\n",
+            "  if (0) begin : dead\n",
+            "    for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "    end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        4,
+        "i = 0; i < 2; i = i + 1) begin : h",
+        &[SAME.to_owned()],
+    );
+    for program in [
+        // The header of the nested loop declares a genvar of its own.
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        // Two loops side by side over one genvar are not nested.
+        concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+            "  for (i = 2; i < 4; i = i + 1) begin : h reg q; end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "endmodule\n",
+        ),
+        // Nested loops over two genvars.
+        concat!(
+            "module top; genvar i, j;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (j = 0; j < 2; j = j + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar j = 0; j < 2; j = j + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    ] {
+        let design = resolve(program);
+        clean(&design);
+    }
+}
+
 #[test]
 fn an_unknown_module_type_is_reported() {
     let design = resolve("module top; child c(); endmodule");
@@ -2773,7 +4190,7 @@ fn a_defparam_names_a_parameter_through_the_hierarchy() {
 #[test]
 fn a_member_of_a_value_is_read_through_the_type_its_declaration_names() {
     let design = resolve(
-        "module top; struct packed { logic a; logic b; } st; typedef enum { RED, GREEN } color_t; color_t c; initial $display(st.a, c.RED, color_t::GREEN); endmodule",
+        "module top; struct packed { logic a; logic b; } st; typedef enum { RED, GREEN } color_t; color_t c; initial $display(st.a, c == RED, color_t::GREEN); endmodule",
     );
     clean(&design);
     assert!(matches!(target(&design, "st.a"), Target::Member(_)));
@@ -2781,6 +4198,459 @@ fn a_member_of_a_value_is_read_through_the_type_its_declaration_names() {
         target(&design, "color_t::GREEN"),
         Target::Member(_)
     ));
+}
+
+/// A typedef names a type and no object (IEEE 1800 §6.18): the member of a
+/// struct or of a union is read through a value of the type (§7.2, §7.3),
+/// and the name of an enum where the enum is declared, or through the
+/// type after `::` (§6.19). `.` after the name of the type, at `$unit`,
+/// through an import, in a method of a class, after a typedef chain and
+/// after a scope qualifier, reaches no member. A covergroup type names no
+/// instance either (§19.3).
+#[test]
+fn a_member_is_not_read_after_the_name_of_a_type() {
+    let not_read = |prefix: &str, member: &str, path: &str| {
+        format!(
+            "`{member}` is not read after `{prefix}`, which names a type and no object: a member is read through a value of the type ({path})"
+        )
+    };
+    for (program, line, at, path) in [
+        // A struct.
+        (
+            "module top; typedef struct packed {int a;} T; int r = T.a; endmodule\n",
+            1,
+            "a; endmodule",
+            "T.a",
+        ),
+        // A union.
+        (
+            "module top; typedef union packed {int a; bit [7:0] b;} U; int r = U.b; endmodule\n",
+            1,
+            "b; endmodule",
+            "U.b",
+        ),
+        // Through `$unit::`.
+        (
+            concat!(
+                "typedef struct packed {int a;} T;\n",
+                "module top; int r = $unit::T.a; endmodule\n",
+            ),
+            2,
+            "a; endmodule",
+            "$unit::T.a",
+        ),
+        // Through an import, named and wildcard.
+        (
+            concat!(
+                "package p; typedef struct packed {int a;} T; endpackage\n",
+                "module top; import p::T; int r = T.a; endmodule\n",
+            ),
+            2,
+            "a; endmodule",
+            "T.a",
+        ),
+        (
+            concat!(
+                "package p; typedef struct packed {int a;} T; endpackage\n",
+                "module top; import p::*; T t; int r = T.a; endmodule\n",
+            ),
+            2,
+            "a; endmodule",
+            "T.a",
+        ),
+        // Through a chain of typedefs.
+        (
+            concat!(
+                "module top;\n",
+                "  typedef struct packed {int a;} T;\n",
+                "  typedef T T2;\n",
+                "  int q = T2.a;\n",
+                "endmodule\n",
+            ),
+            4,
+            "a;",
+            "T2.a",
+        ),
+        // In a method of a class.
+        (
+            concat!(
+                "typedef struct packed {int a;} T;\n",
+                "class D; static function int f(); return T.a; endfunction endclass\n",
+                "module top; initial $display(D::f()); endmodule\n",
+            ),
+            2,
+            "a; endfunction",
+            "T.a",
+        ),
+        // After a scope qualifier that names the type.
+        (
+            concat!(
+                "class C; typedef struct packed {int a;} S; typedef enum {RED} E; endclass\n",
+                "module top; int r = C::S.a; endmodule\n",
+            ),
+            2,
+            "a; endmodule",
+            "C::S.a",
+        ),
+        (
+            "class C; typedef struct packed {int a;} T; endclass\nmodule top; C h; int r = h.T.a; endmodule\n",
+            2,
+            "a; endmodule",
+            "h.T.a",
+        ),
+    ] {
+        let (prefix, member) = path.rsplit_once('.').unwrap();
+        let prefix = prefix.rsplit('.').next().unwrap();
+        let prefix = prefix.rsplit("::").next().unwrap();
+        error_at(program, line, at, &[&not_read(prefix, member, path)]);
+    }
+    error_at(
+        concat!(
+            "typedef struct packed {int x;} S;\n",
+            "class C #(type T=S); function int f(); return T.x; endfunction endclass\n",
+        ),
+        2,
+        "x; endfunction",
+        &["`x` is not read after `T`, which names a type parameter and no object"],
+    );
+    error_at(
+        concat!(
+            "covergroup cg; cp: coverpoint 1; endgroup\n",
+            "module top; int r = cg.cp; endmodule\n",
+        ),
+        2,
+        "cp; endmodule",
+        &[
+            "`cp` is not read after `cg`, which names a covergroup type and no object: a member is read through an instance of the covergroup (cg.cp)",
+        ],
+    );
+    // A value of the type reads its members, as an instance of a
+    // covergroup reads its coverage items.
+    clean(&resolve(concat!(
+        "module top;\n",
+        "  typedef struct packed {int a;} T;\n",
+        "  typedef T T2;\n",
+        "  T t;\n",
+        "  T2 t2;\n",
+        "  typedef union packed {int a; bit [7:0] b;} U;\n",
+        "  U u;\n",
+        "  typedef enum {RED, GREEN} E;\n",
+        "  initial $display(t.a, t2.a, u.b, u.a, E::RED, RED);\n",
+        "endmodule\n",
+    )));
+    assert!(matches!(
+        target(
+            &resolve("module top; typedef struct packed {int a;} T; T t; initial $display(t.a); endmodule"),
+            "t.a"
+        ),
+        Target::Member(_)
+    ));
+    clean(&resolve(concat!(
+        "covergroup cg; cp: coverpoint 1; endgroup\n",
+        "module top; initial begin cg c = new; $display(c.cp); end endmodule\n",
+    )));
+}
+
+/// The name of a class names no object either: a member is read through an
+/// object of the class or, for one that is static, after `::` (IEEE 1800
+/// §8.7). `.` after the name of the class reaches no member, a property
+/// that is static included and a method called included, after a package
+/// and after the class that declares it as a nested class; `this`, `super`
+/// and an object read the members as before.
+#[test]
+fn a_member_is_not_read_after_the_name_of_a_class() {
+    let property = |member: &str, path: &str| {
+        format!(
+            "`{member}` is not read after `{}`, which names a class and no object: a member is read through an object of the class, or after `::` for a member that is static ({path})",
+            path
+                .split('.')
+                .next()
+                .unwrap()
+                .rsplit("::")
+                .next()
+                .unwrap()
+        )
+    };
+    error_at(
+        concat!(
+            "class C; int x; endclass\n",
+            "module top; int r = C.x; endmodule\n",
+        ),
+        2,
+        "x; endmodule",
+        &[&property("x", "C.x")],
+    );
+    error_at(
+        concat!(
+            "class C; static int s; endclass\n",
+            "module top; int r = C.s; endmodule\n",
+        ),
+        2,
+        "s; endmodule",
+        &[&property("s", "C.s")],
+    );
+    error_at(
+        concat!(
+            "class C; static function int f(); return 1; endfunction endclass\n",
+            "module top; int r = C.f(); endmodule\n",
+        ),
+        2,
+        "f(); endmodule",
+        &[&property("f", "C.f")],
+    );
+    error_at(
+        concat!(
+            "class C; function int t(); return 1; endfunction endclass\n",
+            "module top; int r = C.t(); endmodule\n",
+        ),
+        2,
+        "t(); endmodule",
+        &[&property("t", "C.t")],
+    );
+    // In a method of another class.
+    error_at(
+        concat!(
+            "class C; static int s; endclass\n",
+            "class D; static function int f(); return C.s; endfunction endclass\n",
+            "module top; initial $display(D::f()); endmodule\n",
+        ),
+        2,
+        "s; endfunction",
+        &[&property("s", "C.s")],
+    );
+    // After a package and after the class that declares it as a nested
+    // class.
+    error_at(
+        concat!(
+            "package p; class C; static int s; endclass endpackage\n",
+            "module top; int r = p::C.s; endmodule\n",
+        ),
+        2,
+        "s; endmodule",
+        &[&property("s", "p::C.s")],
+    );
+    error_at(
+        concat!(
+            "class C; class D; static int s; endclass endclass\n",
+            "module top; int r = C::D.s; endmodule\n",
+        ),
+        2,
+        "s; endmodule",
+        &[&property("s", "C::D.s")],
+    );
+    error_at(
+        "class C; class D; static int x; endclass endclass\nmodule top; C h; int r = h.D.x; endmodule\n",
+        2, "x; endmodule",
+        &["`x` is not read after `D`, which names a class and no object", "(h.D.x)"],
+    );
+    // Through an object, after `::`, after `this` and `super`, the members
+    // are read; an object of a class qualifies the names of an enum the
+    // class declares (§8.5).
+    clean(&resolve(concat!(
+        "class B; int y; endclass\n",
+        "class C extends B;\n",
+        "  int x;\n",
+        "  static int s;\n",
+        "  typedef enum {RED, GREEN} color_t;\n",
+        "  function int t(); return 1; endfunction\n",
+        "  static function int f(); return 1; endfunction\n",
+        "  function int own(); return this.x + this.s + this.t() + super.y; endfunction\n",
+        "endclass\n",
+        "module top; initial begin C c = new; $display(c.x, c.s, c.t(), c.f(), C::s, C::f(), c.RED); end endmodule\n",
+    )));
+}
+
+/// The names of an enum are declared in the scope of the enum, not in a
+/// value of its type (IEEE 1800 §6.19): a member read through a value of
+/// an enum type declared outside a class is reported at the member, by
+/// name, through a member of a struct, an element of an array, a port, a
+/// package import and an interface instance. The names are read by name
+/// in that scope, through the type after `::`, and the built-in methods
+/// of an enum are called on the value. A class lets an instance of it
+/// qualify the names of an enum the class declares (§8.5), which is read.
+#[test]
+fn a_value_of_an_enum_type_declared_outside_a_class_has_no_member() {
+    let no_member = |value: &str, member: &str, path: &str| {
+        format!(
+            "`{value}` is a value of the enum type `E` and has no member `{member}`: use `{member}` from its declaring scope ({path})"
+        )
+    };
+    error_at(
+        concat!(
+            "module top;\n",
+            "  typedef enum {RED, GREEN} E;\n",
+            "  E e;\n",
+            "  int r = e.RED;\n",
+            "endmodule\n",
+        ),
+        4,
+        "RED;",
+        &[&no_member("e", "RED", "e.RED")],
+    );
+    error_at(
+        concat!(
+            "module top;\n",
+            "  typedef enum {RED, GREEN} E;\n",
+            "  struct {E e;} s;\n",
+            "  int r = s.e.GREEN;\n",
+            "endmodule\n",
+        ),
+        4,
+        "GREEN;",
+        &[&no_member("e", "GREEN", "s.e.GREEN")],
+    );
+    error_at(
+        concat!(
+            "module top;\n",
+            "  typedef enum {RED, GREEN} E;\n",
+            "  E arr[2];\n",
+            "  int r = arr[0].RED;\n",
+            "endmodule\n",
+        ),
+        4,
+        "RED;",
+        &[&no_member("arr", "RED", "arr[0].RED")],
+    );
+    error_at(
+        concat!(
+            "typedef enum {RED, GREEN} E;\n",
+            "module m(E e); int r = e.RED; endmodule\n",
+            "module top; m u(.e(E'(0))); endmodule\n",
+        ),
+        2,
+        "RED;",
+        &[&no_member("e", "RED", "e.RED")],
+    );
+    error_at(
+        concat!(
+            "package p; typedef enum {RED, GREEN} E; endpackage\n",
+            "module top; import p::*; E e; int r = e.RED; endmodule\n",
+        ),
+        2,
+        "RED;",
+        &[&no_member("e", "RED", "e.RED")],
+    );
+    error_at(
+        concat!(
+            "interface bus; typedef enum {RED, GREEN} E; E e; endinterface\n",
+            "module top; bus b(); int r = b.e.RED; endmodule\n",
+        ),
+        2,
+        "RED;",
+        &["read the enum literal in its declaring interface `bus` (b.e.RED)"],
+    );
+    // An enum written without a name.
+    error_at(
+        concat!(
+            "module top;\n",
+            "  function automatic int f();\n",
+            "    enum {RED, GREEN} e;\n",
+            "    return e.RED;\n",
+            "  endfunction\n",
+            "  initial $display(f());\n",
+            "endmodule\n",
+        ),
+        4,
+        "RED;",
+        &[
+            "`e` is a value of an enum type and has no member `RED`: use `RED` from its declaring scope (e.RED)",
+        ],
+    );
+    // The names by name and through the type, the built-in methods on the
+    // value, and an enum a class declares.
+    clean(&resolve(concat!(
+        "module top;\n",
+        "  typedef enum {RED, GREEN} E;\n",
+        "  E e;\n",
+        "  initial $display(e == RED, e == E::GREEN, e.name(), e.next(), e.first(), e.last(), e.num());\n",
+        "endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "class C; typedef enum {RED, GREEN} color_t; color_t c; int r = c.RED; endclass\n",
+        "module top; initial begin C k = new; $display(k.c.RED, k.RED, C::RED); end endmodule\n",
+    )));
+}
+
+#[test]
+fn enum_diagnostics_only_suggest_visible_literals() {
+    for (declarations, path, guidance) in [
+        (
+            "typedef enum {RED} E;",
+            "E.RED",
+            "use `RED` from its declaring scope",
+        ),
+        (
+            "typedef enum {RED} E; typedef E Alias;",
+            "Alias.RED",
+            "use `RED` from its declaring scope",
+        ),
+        (
+            "class C; typedef enum {RED} E; endclass",
+            "C::E.RED",
+            "read the enum literal in its declaring class `C`",
+        ),
+        (
+            "typedef enum {RED} E; class C #(type T=int); endclass C #(E) c;",
+            "c.T.RED",
+            "use `RED` from its declaring scope",
+        ),
+        (
+            "package p; typedef enum {RED} E; endpackage",
+            "p::E.RED",
+            "read the enum literal in its declaring package `p`",
+        ),
+        (
+            "typedef enum {RED} E; E e; int BLUE;",
+            "e.BLUE",
+            "the enum declares no literal `BLUE`",
+        ),
+        (
+            "typedef enum {RED} E;",
+            "E.BLUE",
+            "the enum declares no literal `BLUE`",
+        ),
+        (
+            "package p; typedef enum {RED} E; endpackage p::E e; int RED;",
+            "e.RED",
+            "read the enum literal in its declaring package `p`",
+        ),
+    ] {
+        let program = format!("{declarations}\nmodule top; int r = {path}; endmodule");
+        let member = path.rsplit_once('.').unwrap().1;
+        error_at(
+            &program,
+            2,
+            &format!("{member};"),
+            &[&format!(": {guidance} ({path})")],
+        );
+    }
+}
+
+#[test]
+fn enum_methods_with_and_without_parentheses_resolve_to_builtins() {
+    for method in ["first", "last", "next", "prev", "num", "name"] {
+        for suffix in ["", "()"] {
+            let program = format!(
+                "typedef enum {{idle, {method}}} E;
+                 class C #(type T=E); T val; typedef enum {{other, {method}}} F; F f; endclass
+                 module top; E e; C h; initial $display(e.{method}{suffix}, h.val.{method}{suffix},
+                     h.f.{method}{suffix}, h.{method}, {method}); endmodule"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(target(&design, &format!("e.{method}")), Target::Builtin);
+            assert_eq!(target(&design, &format!("h.val.{method}")), Target::Builtin);
+            assert_eq!(target(&design, &format!("h.f.{method}")), Target::Builtin);
+            assert!(matches!(
+                target(&design, &format!("h.{method}")),
+                Target::Member(_)
+            ));
+            let Target::Symbol(literal) = target(&design, method) else {
+                panic!("expected enum literal {method}");
+            };
+            assert_eq!(design.symbol(literal).kind, SymbolKind::EnumLiteral);
+        }
+    }
 }
 
 #[test]
@@ -2826,6 +4696,2010 @@ fn a_call_of_a_builtin_method_is_not_a_name() {
     );
     clean(&design);
     assert_eq!(target(&design, "a.size"), Target::Builtin);
+}
+
+/// A method built into a string or into an enum value is a member of
+/// neither a class nor an aggregate (IEEE 1800 §6.16, §6.19.5): called on a
+/// class object, on a class whose base classes lack it too, on a packed
+/// struct or on an enum value, it is reported at the method, as a member
+/// the value does not have is. A string has no `strlen` or `puts` method.
+#[test]
+fn builtin_methods_are_reported_on_a_value_whose_members_lack_them() {
+    // The diagnostic is at the method name, and quotes the path.
+    let reported = |program: &str, line: usize, receiver: char, call: &str| {
+        let name = call.split('(').next().unwrap();
+        one_error_at(
+            program,
+            line,
+            call,
+            &[
+                format!("has no member `{name}`"),
+                format!("({receiver}.{name})"),
+            ],
+        );
+    };
+    // A class object, and a class whose base classes lack the method too.
+    let class = "class C; int x; endclass\n";
+    let derived = "class B; int y; endclass\nclass C extends B; int x; endclass\n";
+    for head in [class, derived] {
+        let line = head.lines().count() + 1;
+        for call in [
+            "compare(c)",
+            "len()",
+            "name()",
+            "next()",
+            "size()",
+            "push_back(1)",
+        ] {
+            let program =
+                format!("{head}module top; C c = new; int n; initial n = c.{call}; endmodule\n");
+            reported(&program, line, 'c', call);
+        }
+    }
+    let struct_head = "module top;\n  typedef struct packed { int a; int b; } s_t;\n";
+    for call in ["compare(\"x\")", "len()"] {
+        let program = format!("{struct_head}  s_t v; int n; initial n = v.{call}; endmodule\n");
+        reported(&program, 3, 'v', call);
+    }
+    let enum_head = "module top;\n  typedef enum { red, green } color_t;\n";
+    for call in ["len()", "compare(\"x\")", "size()"] {
+        let program = format!("{enum_head}  color_t c; int n; initial n = c.{call}; endmodule\n");
+        reported(&program, 3, 'c', call);
+    }
+    for call in ["strlen()", "puts(\"x\")"] {
+        let program = format!("module top;\n  string s; initial $display(s.{call}); endmodule\n");
+        reported(&program, 2, 's', call);
+    }
+}
+
+/// The built-ins a receiver does have still resolve: `srandom` on a class
+/// object (§18.13.3), the six enum methods on an enum value with or without
+/// parentheses (§6.19.5), the methods of a string, one that takes an
+/// argument when it is called and one that takes none with or without
+/// parentheses (§6.16), and a string method called on a class whose base
+/// is a type parameter, which lookup does not follow (§8.25).
+#[test]
+fn builtin_methods_a_receiver_does_have_still_resolve() {
+    let design = resolve(
+        "class C; int x; endclass\nmodule top; C c = new; initial c.srandom(1); endmodule\n",
+    );
+    clean(&design);
+    assert_eq!(target(&design, "c.srandom"), Target::Builtin);
+
+    for method in ["first", "last", "next", "prev", "num", "name"] {
+        for suffix in ["", "()"] {
+            let read = format!("c.{method}{suffix}");
+            let program = format!(
+                "module top; typedef enum {{ red, green }} color_t; color_t c; int n; initial n = {read}; endmodule\n"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(
+                target(&design, &format!("c.{method}")),
+                Target::Builtin,
+                "{program}"
+            );
+        }
+    }
+
+    // A method of a string that takes an argument is read as one only when
+    // it is called; one that takes none is read without an argument list.
+    let string = "module top; string s, t; initial $display(READ); endmodule\n";
+    for read in [
+        "s.getc(0)",
+        "s.substr(0, 1)",
+        "s.compare(t)",
+        "s.icompare(t)",
+        "s.len",
+        "s.len()",
+    ] {
+        let program = string.replace("READ", read);
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            target(&design, read.split('(').next().unwrap()),
+            Target::Builtin,
+            "{program}"
+        );
+    }
+    for bare in ["s.getc", "s.substr", "s.compare"] {
+        let program = string.replace("READ", bare);
+        let name = &bare[2..];
+        one_error_at(
+            &program,
+            1,
+            name,
+            &[format!("has no member `{name}`"), format!("({bare})")],
+        );
+    }
+
+    let head = concat!(
+        "class A; int y; function int compare(A other); return 0; endfunction endclass\n",
+        "class D #(type T = A) extends T; endclass\n",
+    );
+    for (derived, class) in [("", "D"), ("class E extends D; endclass\n", "E")] {
+        let program = format!(
+            "{head}{derived}module top; {class} d = new; A a; initial $display(d.compare(a)); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, "d.compare"), Target::Builtin, "{program}");
+    }
+}
+
+/// The methods built into every object, each as it is called and by name.
+const BUILTIN_OBJECT_METHODS: [(&str, &str); 6] = [
+    ("randomize()", "randomize"),
+    ("srandom(1)", "srandom"),
+    ("get_randstate()", "get_randstate"),
+    ("set_randstate(s)", "set_randstate"),
+    ("rand_mode(0)", "rand_mode"),
+    ("constraint_mode(0)", "constraint_mode"),
+];
+
+/// The methods built into every object are read in a method of a class
+/// that is not static as they are on a handle (§18.8, §18.9, §18.13.3):
+/// after `this`, after `super` and by name, where the object is the one of
+/// the class. A derived class, a nested class, a method declared outside
+/// its class and `randomize()` with an inline constraint (§18.7) read them
+/// the same way.
+#[test]
+fn builtin_object_methods_resolve_in_a_method_of_the_class() {
+    let builtin = |program: &str, name: &str| {
+        let design = resolve(program);
+        clean(&design);
+        assert_eq!(target(&design, name), Target::Builtin, "{program}");
+    };
+    for (call, method) in BUILTIN_OBJECT_METHODS {
+        for prefix in ["this.", "super.", ""] {
+            let written = format!("{prefix}{call}");
+            builtin(
+                &format!(
+                    concat!(
+                        "class B; endclass\n",
+                        "class C extends B;\n",
+                        "  rand int x;\n",
+                        "  constraint k {{ x > 0; }}\n",
+                        "  string s;\n",
+                        "  function void f();\n",
+                        "    {written};\n",
+                        "  endfunction\n",
+                        "endclass\n",
+                        "module top; C c = new; initial c.f(); endmodule\n",
+                    ),
+                    written = written
+                ),
+                &format!("{prefix}{method}"),
+            );
+        }
+        for prefix in ["this.", ""] {
+            let written = format!("{prefix}{call}");
+            builtin(
+                &format!(
+                    concat!(
+                        "class Outer;\n",
+                        "  class Inner;\n",
+                        "    rand int x;\n",
+                        "    constraint k {{ x > 0; }}\n",
+                        "    string s;\n",
+                        "    function void f();\n",
+                        "      {written};\n",
+                        "    endfunction\n",
+                        "  endclass\n",
+                        "endclass\n",
+                        "module top; Outer o = new; endmodule\n",
+                    ),
+                    written = written
+                ),
+                &format!("{prefix}{method}"),
+            );
+            builtin(
+                &format!(
+                    concat!(
+                        "class C;\n",
+                        "  rand int x;\n",
+                        "  constraint k {{ x > 0; }}\n",
+                        "  string s;\n",
+                        "  extern function void f();\n",
+                        "endclass\n",
+                        "function void C::f();\n",
+                        "  {written};\n",
+                        "endfunction\n",
+                        "module top; C c = new; initial c.f(); endmodule\n",
+                    ),
+                    written = written
+                ),
+                &format!("{prefix}{method}"),
+            );
+        }
+    }
+    // An inline constraint is part of the call, and its names are read in
+    // the class.
+    let program = concat!(
+        "class C;\n",
+        "  rand int x;\n",
+        "  function void f();\n",
+        "    if (randomize() with { x > 3; }) x = 1;\n",
+        "    if (this.randomize() with { x > 3; }) x = 2;\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; C c = new; initial c.f(); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for name in ["randomize", "this.randomize"] {
+        assert_eq!(target(&design, name), Target::Builtin, "{name}");
+    }
+    one_error(
+        &resolve(&program.replace("x > 3; }) x = 2", "y > 3; }) x = 2")),
+        &["`y` is not declared"],
+    );
+    // `this` in parentheses names the same object.
+    let program = concat!(
+        "class C;\n",
+        "  function void f();\n",
+        "    void'( (this).randomize() ); (this).srandom(1);\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; C c = new; initial c.f(); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for chain in ["(this).randomize", "(this).srandom"] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Builtin),
+            "{chain}"
+        );
+    }
+}
+
+/// A class `D` with the property `d`, a handle `q` of it in `top`, and the
+/// variable `lim` of `top`: the object of the inline constraints below.
+const INLINE_HEAD: &str = concat!(
+    "class D;\n",
+    "  rand int d;\n",
+    "endclass\n",
+    "class A;\n",
+    "  D b = new;\n",
+    "endclass\n",
+    "module top;\n",
+    "  D q = new;\n",
+    "  D arr[2];\n",
+    "  A a = new;\n",
+    "  int lim = 3;\n",
+    "  function D make();\n",
+    "    D r = new;\n",
+    "    return r;\n",
+    "  endfunction\n",
+    "  initial begin\n",
+);
+
+const INLINE_TAIL: &str = concat!("  end\n", "endmodule\n");
+
+/// What the name `name` resolved to in the first occurrence of `context`
+/// in the program, at the first place it is written whole in that.
+fn bound_in(program: &str, design: &Design, context: &str, name: &str) -> Target {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let context_at = program
+        .find(context)
+        .unwrap_or_else(|| panic!("no {context:?} in the program"));
+    let start = program[context_at..]
+        .match_indices(name)
+        .map(|(at, _)| context_at + at)
+        .find(|&at| {
+            !program[..at].chars().next_back().is_some_and(word)
+                && !program[at + name.len()..].chars().next().is_some_and(word)
+        })
+        .unwrap_or_else(|| panic!("no {name:?} in {context:?}"));
+    // A dotted name is one reference, whose node starts before the name.
+    let within = |reference: &iapyx::names::Reference| {
+        let (from, to) = reference.node.text_range().as_usize();
+        from <= start && start < to
+    };
+    design
+        .references()
+        .iter()
+        .find(|reference| within(reference))
+        .and_then(|reference| reference.target)
+        .unwrap_or_else(|| {
+            panic!(
+                "{name:?} in {context:?} did not resolve:\n{}",
+                design.render()
+            )
+        })
+}
+
+/// The scope of the body of the function or the task `name`.
+fn function_scope(design: &Design, name: &str) -> usize {
+    design
+        .scopes()
+        .iter()
+        .position(|scope| {
+            matches!(scope.kind, ScopeKind::Function | ScopeKind::Task)
+                && scope.name.as_deref() == Some(name)
+        })
+        .unwrap_or_else(|| panic!("no function {name:?}"))
+}
+
+/// The names of an inline constraint are searched in the class of the
+/// object being randomized first, then where the call is written (IEEE
+/// 1800 §18.7): `q.randomize() with { d > lim; }` binds `d` to the property
+/// of `D` and `lim` to the variable of `top`. The same on an element of an
+/// array, in parentheses, after a call, as a statement and on a handle that
+/// is a member. A property of a base class, an enum literal, a method and
+/// a member read through a property are read in the class, each as it is
+/// after `this`, and an array method inside the constraint finds its own
+/// iterator. A name neither declares is reported once.
+#[test]
+fn an_inline_constraint_searches_the_class_of_the_object_being_randomized() {
+    let check = |program: &str, constraint: &str| {
+        let design = resolve(program);
+        clean(&design);
+        assert_eq!(
+            bound_in(program, &design, constraint, "d"),
+            Target::Member(symbol_of(&design, "D", "d")),
+            "{constraint}"
+        );
+        assert_eq!(
+            bound_in(program, &design, constraint, "lim"),
+            Target::Symbol(symbol_of(&design, "top", "lim")),
+            "{constraint}"
+        );
+    };
+    for call in [
+        "q.randomize()",
+        "arr[0].randomize()",
+        "(q).randomize()",
+        "make().randomize()",
+        "a.b.randomize()",
+    ] {
+        let constraint = format!("void'({call} with {{ d > lim; }});");
+        check(
+            &format!("{INLINE_HEAD}    {constraint}\n{INLINE_TAIL}"),
+            &constraint,
+        );
+    }
+    let constraint = "q.randomize() with { d > lim; };";
+    check(
+        &format!("{INLINE_HEAD}    {constraint}\n{INLINE_TAIL}"),
+        constraint,
+    );
+    one_error(
+        &resolve(&format!(
+            "{INLINE_HEAD}    void'(q.randomize() with {{ nosuch > lim; }});\n{INLINE_TAIL}"
+        )),
+        &["`nosuch` is not declared"],
+    );
+    // What the class declares.
+    let program = concat!(
+        "class B; int b; endclass\n",
+        "class H; int e; endclass\n",
+        "class D extends B;\n",
+        "  typedef enum { RED, BLUE } color_t;\n",
+        "  rand int d;\n",
+        "  int v[3];\n",
+        "  H h = new;\n",
+        "  function int f(int a); return a; endfunction\n",
+        "endclass\n",
+        "module top;\n",
+        "  D q = new;\n",
+        "  int lim = 3;\n",
+        "  initial void'(q.randomize() with { b + RED + f(1) + h.e + v[0] + v.sum() with (item) > lim; });\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for (name, owner, member) in [
+        ("b", "B", "b"),
+        ("RED", "D", "RED"),
+        ("f", "D", "f"),
+        ("h.e", "H", "e"),
+        ("v[0]", "D", "v"),
+    ] {
+        assert_eq!(
+            bound_in(program, &design, "with { b + RED", name),
+            Target::Member(symbol_of(&design, owner, member)),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        bound_in(program, &design, "with { b + RED", "lim"),
+        Target::Symbol(symbol_of(&design, "top", "lim"))
+    );
+    assert_eq!(
+        bound_in(program, &design, "with (item)", "item"),
+        Target::Builtin
+    );
+    // A property a base class declares with the type of its type parameter,
+    // read in the specialization the derived class extends.
+    let program = concat!(
+        "class txn; rand int addr; endclass\n",
+        "class seq #(type T = txn);\n",
+        "  T req;\n",
+        "endclass\n",
+        "class driver extends seq #(txn);\n",
+        "  int lim;\n",
+        "  function void run();\n",
+        "    void'(req.randomize() with { addr > lim; });\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; driver d = new; initial d.run(); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        bound_in(program, &design, "with { addr > lim; }", "addr"),
+        Target::Member(symbol_of(&design, "txn", "addr"))
+    );
+    assert_eq!(
+        bound_in(program, &design, "with { addr > lim; }", "lim"),
+        Target::Symbol(symbol_of(&design, "driver", "lim"))
+    );
+}
+
+/// A name the class of the object and the scope of the call both declare
+/// binds to the member, and `local::` to the declaration of the call (IEEE
+/// 1800 §18.7, §18.7.1): the examples of both clauses, a call after `this`
+/// and by name in a method whose argument has the name of a property, and
+/// `local::` in an enclosing scope, through a wildcard import and as
+/// `local::this`.
+#[test]
+fn a_name_the_class_and_the_caller_declare_binds_to_the_member_and_local_to_the_caller() {
+    // §18.7: `x` is the property, not the argument of `doit`; `z` is local.
+    let program = concat!(
+        "class B;\n",
+        "  rand int x;\n",
+        "  rand int y;\n",
+        "endclass\n",
+        "function int doit(B f, int x);\n",
+        "  int z = 1;\n",
+        "  int result;\n",
+        "  result = f.randomize() with { x < y + z; };\n",
+        "  return result + x;\n",
+        "endfunction\n",
+        "module top; B f = new; initial doit(f, 2); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let local =
+        |name: &str| Target::Symbol(design.symbols_of(function_scope(&design, "doit"))[name]);
+    assert_eq!(
+        bound_in(program, &design, "with { x < y + z; }", "x"),
+        Target::Member(symbol_of(&design, "B", "x"))
+    );
+    assert_eq!(
+        bound_in(program, &design, "with { x < y + z; }", "y"),
+        Target::Member(symbol_of(&design, "B", "y"))
+    );
+    assert_eq!(
+        bound_in(program, &design, "with { x < y + z; }", "z"),
+        local("z")
+    );
+    assert_eq!(
+        bound_in(program, &design, "return result + x", "x"),
+        local("x")
+    );
+    // §18.7.1: `x` is the property and `local::x` the argument of `F`.
+    let program = concat!(
+        "class C;\n",
+        "  rand int x;\n",
+        "endclass\n",
+        "function int F(C f, int x);\n",
+        "  int result;\n",
+        "  result = f.randomize() with { x < local::x; };\n",
+        "  return result;\n",
+        "endfunction\n",
+        "module top; C c = new; initial F(c, 2); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        bound_in(program, &design, "{ x < local::x; }", "x"),
+        Target::Member(symbol_of(&design, "C", "x"))
+    );
+    assert_eq!(
+        bound_in(program, &design, "local::x", "x"),
+        Target::Symbol(design.symbols_of(function_scope(&design, "F"))["x"])
+    );
+    // In a method whose argument has the name of a property, after `this`
+    // and by name; `local::` names the argument, which Verilator refuses.
+    for call in ["this.randomize()", "randomize()"] {
+        let program = format!(
+            "class C;\n  rand int x;\n  function void f(int x);\n    if ({call} with {{ x > local::x; }}) x = 1;\n  endfunction\nendclass\nmodule top; C c = new; initial c.f(1); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        let argument = || Target::Symbol(design.symbols_of(function_scope(&design, "f"))["x"]);
+        assert_eq!(
+            bound_in(&program, &design, "with { x > local::x; }", "x"),
+            Target::Member(symbol_of(&design, "C", "x")),
+            "{call}"
+        );
+        assert_eq!(
+            bound_in(&program, &design, "local::x", "x"),
+            argument(),
+            "{call}"
+        );
+        assert_eq!(
+            bound_in(&program, &design, "}) x = 1;", "x"),
+            argument(),
+            "{call}"
+        );
+    }
+    // `local::` finds the enclosing scope of the call, a name a wildcard
+    // import supplies, and the object of the scope of the call after
+    // `local::this`.
+    let program = concat!(
+        "package p;\n",
+        "  int imported = 5;\n",
+        "endpackage\n",
+        "class D; rand int d; endclass\n",
+        "class C;\n",
+        "  int lim = 7;\n",
+        "  D f = new;\n",
+        "  function void g(int d);\n",
+        "    void'(f.randomize() with { d > local::this.lim + local::d; });\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top;\n",
+        "  import p::*;\n",
+        "  D q = new;\n",
+        "  int lim = 3;\n",
+        "  initial begin\n",
+        "    void'(q.randomize() with { d > local::lim + local::imported; });\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        bound_in(program, &design, "local::this.lim", "lim"),
+        Target::Symbol(symbol_of(&design, "C", "lim"))
+    );
+    assert_eq!(
+        bound_in(program, &design, "local::d", "d"),
+        Target::Symbol(design.symbols_of(function_scope(&design, "g"))["d"])
+    );
+    assert_eq!(
+        bound_in(program, &design, "local::lim", "lim"),
+        Target::Symbol(symbol_of(&design, "top", "lim"))
+    );
+    assert_eq!(
+        bound_in(program, &design, "local::imported", "imported"),
+        Target::Symbol(
+            design.symbols_of(design.element_by_id(element(&design, "p")).scope)["imported"]
+        )
+    );
+}
+
+/// An identifier list limits the names searched in the class to those it
+/// lists (IEEE 1800 §18.7.1): a name of the class that is not listed is
+/// read where the call is written, and reported when nothing declares it
+/// there; the list does not apply to `this`; a listed name that is no
+/// member of the class is reported in the list.
+#[test]
+fn an_identifier_list_limits_the_names_searched_in_the_class() {
+    let head = concat!(
+        "class D;\n",
+        "  rand int d;\n",
+        "  int both;\n",
+        "endclass\n",
+        "module top;\n",
+        "  D q = new;\n",
+        "  int lim = 3;\n",
+        "  int both = 4;\n",
+        "  initial begin\n",
+    );
+    let tail = concat!("  end\n", "endmodule\n");
+    // Only a listed name is searched in the class.
+    let program = format!("{head}    void'(q.randomize() with (d) {{ d > lim + both; }});\n{tail}");
+    let design = resolve(&program);
+    clean(&design);
+    assert_eq!(
+        bound_in(&program, &design, "{ d > lim + both; }", "d"),
+        Target::Member(symbol_of(&design, "D", "d"))
+    );
+    assert_eq!(
+        bound_in(&program, &design, "{ d > lim + both; }", "lim"),
+        Target::Symbol(symbol_of(&design, "top", "lim"))
+    );
+    assert_eq!(
+        bound_in(&program, &design, "{ d > lim + both; }", "both"),
+        Target::Symbol(symbol_of(&design, "top", "both"))
+    );
+    // A name of the class that is not listed is not searched there.
+    for list in ["(both)", "()"] {
+        let program = format!("{head}    void'(q.randomize() with {list} {{ d > lim; }});\n{tail}");
+        error_at(
+            &program,
+            10,
+            "d >",
+            &["`d` is not declared: no declaration in this scope"],
+        );
+    }
+    // The list does not apply to `this`.
+    let program =
+        format!("{head}    void'(q.randomize() with (both) {{ this.d > lim + both; }});\n{tail}");
+    let design = resolve(&program);
+    clean(&design);
+    assert_eq!(
+        bound_in(&program, &design, "this.d", "d"),
+        Target::Member(symbol_of(&design, "D", "d"))
+    );
+    assert_eq!(
+        bound_in(&program, &design, "lim + both", "both"),
+        Target::Member(symbol_of(&design, "D", "both"))
+    );
+    // A listed name that is no member of the class is reported in the list.
+    let program =
+        format!("{head}    void'(q.randomize() with (nosuch, d) {{ d > lim; }});\n{tail}");
+    error_at(
+        &program,
+        10,
+        "nosuch",
+        &["`nosuch` is not declared in class `D`"],
+    );
+}
+
+/// `local::` is allowed in an inline constraint only (IEEE 1800 Annex A,
+/// footnote 43) and skips the class of the object there (§18.7): a name
+/// only the class declares is reported at `local::`, once, and `local::`
+/// written anywhere else is reported whatever the scope declares.
+#[test]
+fn local_is_allowed_in_an_inline_constraint_only_and_skips_the_class() {
+    let program = concat!(
+        "class D; rand int d; endclass\n",
+        "module top;\n",
+        "  D q = new;\n",
+        "  int lim = 3;\n",
+        "  initial void'(q.randomize() with { d > local::d; });\n",
+        "endmodule\n",
+    );
+    error_at(program, 5, "local::d", &["`d` is not declared"]);
+    for (program, line) in [
+        (
+            concat!(
+                "module top;\n",
+                "  int x;\n",
+                "  int r;\n",
+                "  initial r = local::x;\n",
+                "endmodule\n",
+            ),
+            4,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  int x;\n",
+                "  int r;\n",
+                "  initial begin r = local::x; end\n",
+                "endmodule\n",
+            ),
+            4,
+        ),
+    ] {
+        error_at(
+            program,
+            line,
+            "local::x",
+            &[
+                "`local::` is used outside an inline constraint of `randomize()`",
+                "(local::x)",
+            ],
+        );
+    }
+}
+
+/// `this` and `super` in an inline constraint name the object being
+/// randomized and its base class (IEEE 1800 §18.7), not the object of the
+/// scope the call is written in: a member the class of the object lacks is
+/// reported after `this`, and `super` reads the base class alone, which
+/// Verilator refuses on a handle.
+#[test]
+fn this_and_super_in_an_inline_constraint_name_the_object_being_randomized() {
+    let program = concat!(
+        "class D; rand int d; endclass\n",
+        "class C;\n",
+        "  int lim;\n",
+        "  D f = new;\n",
+        "  function void g();\n",
+        "    void'(f.randomize() with { 1 > this.lim; });\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; C c = new; initial c.g(); endmodule\n",
+    );
+    error_at(
+        program,
+        6,
+        "lim",
+        &["`lim` is not declared in class `D`", "(this.lim)"],
+    );
+    let program = concat!(
+        "class B; int b; endclass\n",
+        "class D extends B;\n",
+        "  rand int d;\n",
+        "  int b;\n",
+        "endclass\n",
+        "module top;\n",
+        "  D q = new;\n",
+        "  initial void'(q.randomize() with { super.b > 1; });\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        bound_in(program, &design, "super.b", "b"),
+        Target::Member(symbol_of(&design, "B", "b"))
+    );
+    let program = program.replace("class B; int b; endclass", "class B; endclass");
+    error_at(
+        &program,
+        8,
+        "b",
+        &["`b` is not declared in class `B`", "(super.b)"],
+    );
+}
+
+/// `super` in an inline constraint of an object whose class has no base
+/// class is reported once, at `super` (IEEE 1800 §8.15): the member after it
+/// is not reported again as one the class of the object does not declare.
+#[test]
+fn super_in_an_inline_constraint_of_a_class_with_no_base_is_reported_once() {
+    let program = concat!(
+        "class D; rand int d; endclass\n",
+        "module top;\n",
+        "  D q = new;\n",
+        "  initial void'(q.randomize() with { super.d > 1; });\n",
+        "endmodule\n",
+    );
+    error_at(
+        program,
+        4,
+        "super",
+        &[
+            "`super` is used in class `D`, which has no base class",
+            "(super.d)",
+        ],
+    );
+}
+
+/// A function in a constraint does not change the constraints (§18.5.12),
+/// so `rand_mode()` and `constraint_mode()` are reported in an inline
+/// constraint on a handle too, where the class of the object supplies them:
+/// by name, after `this` and on a handle. A function the class declares
+/// under the name is called.
+#[test]
+fn a_mode_method_is_not_called_in_an_inline_constraint_on_a_handle() {
+    for method in ["rand_mode", "constraint_mode"] {
+        for prefix in ["", "this.", "q."] {
+            let call = format!("{prefix}{method}(0)");
+            let program = format!(
+                "class D; rand int d; endclass\nmodule top;\n  D q = new;\n  int lim = 3;\n  initial void'(q.randomize() with {{ d > {call}; }});\nendmodule\n"
+            );
+            one_error(
+                &resolve(&program),
+                &[&format!(
+                    "`{method}` changes how an object is randomized, so a constraint does not call it ({prefix}{method})"
+                )],
+            );
+        }
+        clean(&resolve(&format!(
+            "class D; rand int d; function int {method}(int a); return a; endfunction endclass\nmodule top;\n  D q = new;\n  int lim = 3;\n  initial void'(q.randomize() with {{ d > {method}(0) + this.{method}(1); }});\nendmodule\n"
+        )));
+    }
+}
+
+/// A member the class hides is reported when an inline constraint written
+/// outside the class reads it (IEEE 1800 §8.18), and is read without a
+/// report in a constraint the class writes on its own object.
+#[test]
+fn a_member_hidden_in_the_class_is_reported_from_an_inline_constraint_outside_it() {
+    for qualifier in ["local", "protected"] {
+        let program = format!(
+            "class D;\n  {qualifier} rand int d;\nendclass\nmodule top;\n  D q = new;\n  int lim = 3;\n  initial void'(q.randomize() with {{ d > lim; }});\nendmodule\n"
+        );
+        one_error(
+            &resolve(&program),
+            &[&format!("`d` is `{qualifier}` in the class `D`"), "(d)"],
+        );
+        let program = format!(
+            "class D;\n  {qualifier} rand int d;\n  function void f();\n    if (randomize() with {{ d > 0; }}) d = 1;\n  endfunction\nendclass\nmodule top; D q = new; initial q.f(); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            bound_in(&program, &design, "{ d > 0; }", "d"),
+            Target::Member(symbol_of(&design, "D", "d"))
+        );
+    }
+}
+
+/// A name of an inline constraint whose object has the type a type
+/// parameter gives is read in each specialization of the generic class that
+/// the design uses (IEEE 1800 §8.25, §18.7): in the class of the object
+/// where the type of the specialization has it, and where the call is
+/// written where it has not. The default decides nothing it is not used
+/// for, and a class no specialization of which is used is not read.
+#[test]
+fn an_inline_constraint_through_a_type_parameter_is_read_in_each_specialization() {
+    let classes =
+        "class Hidden; int only_hidden; endclass\nclass Public; int only_public; endclass\n";
+    let class = |default: &str, top: &str| {
+        format!("{classes}class Box #(type T={default});\n  T u;\n  int only_public;\n  function void g(); void'(u.randomize() with {{ only_public > 0; }}); endfunction\nendclass\nmodule top; {top} endmodule\n")
+    };
+    // The default lacks the member; the specialization used has it, and the
+    // name is its member rather than the property of `Box`.
+    let design = resolve(&class("Hidden", "Box#(Public) b = new; initial b.g();"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "only_public"),
+        Target::Member(design.symbols_of(body(&design, "Public"))["only_public"])
+    );
+    // A public default; the specialization used lacks the member, so the
+    // name is the property of `Box`, read where the call is written.
+    let design = resolve(&class("Public", "Box#(Hidden) b = new; initial b.g();"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "only_public"),
+        Target::Symbol(design.symbols_of(body(&design, "Box"))["only_public"])
+    );
+    // The default specialization, used by the name of the class, is read.
+    let design = resolve(&class("Hidden", "Box b = new; initial b.g();"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "only_public"),
+        Target::Symbol(design.symbols_of(body(&design, "Box"))["only_public"])
+    );
+    // Where nothing declares the name, each specialization that lacks the
+    // member reports it once, where the call is written.
+    let bare = |default: &str, top: &str| {
+        format!("{classes}class Box #(type T={default});\n  T u;\n  function void g(); void'(u.randomize() with {{ only_public > 0; }}); endfunction\nendclass\nmodule top; {top} endmodule\n")
+    };
+    error_at(
+        &bare("Public", "Box#(Hidden) b = new; initial b.g();"),
+        5,
+        "only_public",
+        &["`only_public` is not declared"],
+    );
+    error_at(
+        &bare("Hidden", "Box#(Hidden) b = new; initial b.g();"),
+        5,
+        "only_public",
+        &["`only_public` is not declared"],
+    );
+    // Several specializations, each with the member, are all read.
+    let others = format!("{classes}class Other; int only_public; endclass\n");
+    let read = |top: &str| {
+        format!("{others}class Box #(type T=Hidden);\n  T u;\n  function void g(); void'(u.randomize() with {{ only_public > 0; }}); endfunction\nendclass\nmodule top; {top} endmodule\n")
+    };
+    clean(&resolve(&read(
+        "Box#(Public) a = new; Box#(Other) b = new; initial begin a.g(); b.g(); end",
+    )));
+    error_at(
+        &read("Box#(Public) a = new; Box#(Other) b = new; Box#(Hidden) c = new; initial begin a.g(); b.g(); c.g(); end"),
+        6,
+        "only_public",
+        &["`only_public` is not declared"],
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&class("Hidden", "initial $display(1);")));
+    // A dotted name whose first name has the type of the parameter is read
+    // on in each specialization, and as a whole where the call is written
+    // where that type has no member of the name.
+    let dotted = |top: &str| {
+        format!(
+            "{classes}class Box #(type T=Hidden);\n  T u;\n  T h;\n  function void g(); void'(u.randomize() with {{ h.only_public > 0; }}); endfunction\nendclass\nmodule top; {top} endmodule\n"
+        )
+    };
+    let design = resolve(&dotted("Box#(Public) b = new; initial b.g();"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "h.only_public"),
+        Target::Member(design.symbols_of(body(&design, "Public"))["only_public"])
+    );
+    error_at(
+        &dotted("Box#(Hidden) b = new; initial b.g();"),
+        6,
+        "only_public",
+        &["`h` is a variable and has no member `only_public`"],
+    );
+    // An array method on a handle of the type of the parameter inside the
+    // constraint is read in each specialization, with its iterator.
+    let program = concat!(
+        "class Z; int v[3]; endclass\n",
+        "class Box #(type T = Z);\n",
+        "  T u;\n",
+        "  T h;\n",
+        "  function void g();\n",
+        "    void'(u.randomize() with { 1 > h.v.sum() with (item > 0); });\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; Box#(Z) b = new; initial b.g(); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(target(&design, "h.v.sum"), Target::Builtin);
+    assert_eq!(target(&design, "item"), Target::Builtin);
+}
+
+/// A static method has no object of its class (§8.10), so the methods built
+/// into every object are reported when a static method calls them after
+/// `this`, after `super` or by name; on a handle they resolve there.
+#[test]
+fn a_static_method_does_not_call_a_builtin_object_method_without_an_object() {
+    let head = concat!(
+        "class B; endclass\n",
+        "class C extends B;\n",
+        "  rand int x;\n",
+        "  constraint k { x > 0; }\n",
+        "  static function void f(C c);\n",
+        "    string s;\n",
+    );
+    let tail = "  endfunction\nendclass\nmodule top; C c = new; initial c.f(c); endmodule\n";
+    for (call, method) in BUILTIN_OBJECT_METHODS {
+        for (prefix, owner) in [("this.", "C"), ("super.", "B"), ("", "C")] {
+            let written = format!("{prefix}{call}");
+            let program = format!("{head}    {written};\n{tail}");
+            one_error(
+                &resolve(&program),
+                &[&format!(
+                    "`{method}` is a method of an object of the class `{owner}`, so the static method `f` does not call it without an object ({prefix}{method})"
+                )],
+            );
+        }
+        clean(&resolve(&format!("{head}    c.{call};\n{tail}")));
+    }
+}
+
+/// A class `C` derived from `B`, with `item` as an item of its body.
+fn class_with(item: &str) -> String {
+    format!(
+        concat!(
+            "class B; rand int b; endclass\n",
+            "class C extends B;\n",
+            "  rand int x;\n",
+            "  constraint k {{ x > 0; }}\n",
+            "  string s;\n",
+            "  {item}\n",
+            "endclass\n",
+            "module top; C c = new; endmodule\n",
+        ),
+        item = item
+    )
+}
+
+/// The initializer of a property, a constraint and a covergroup of a class
+/// have the object they are part of (IEEE 1800 §8.7, §8.11), so the methods
+/// built into every object are read there after `this`, after `super` and
+/// by name. So are the arguments the header gives the base class, which its
+/// constructor passes on (§8.17).
+#[test]
+fn builtin_object_methods_resolve_where_a_class_has_an_object() {
+    for item in [
+        "int y = CALL;",
+        "int z = 1, y = CALL;",
+        "const int y = CALL;",
+        "int y[2] = '{0, CALL};",
+        "constraint c { x > CALL; }",
+        "constraint c { if (x > 1) { x > CALL; } else { x < 9; } }",
+        "static constraint c { soft x > CALL; }",
+        "covergroup g; coverpoint CALL; endgroup function new(); g = new; endfunction",
+        "covergroup g; coverpoint x iff (CALL); endgroup function new(); g = new; endfunction",
+    ] {
+        for (call, method) in [
+            ("randomize()", "randomize"),
+            ("randomize", "randomize"),
+            ("get_randstate()", "get_randstate"),
+            ("get_randstate", "get_randstate"),
+        ] {
+            for prefix in ["this.", "super.", ""] {
+                let program = class_with(&item.replace("CALL", &format!("{prefix}{call}")));
+                let design = resolve(&program);
+                clean(&design);
+                assert_eq!(
+                    target(&design, &format!("{prefix}{method}")),
+                    Target::Builtin,
+                    "{program}"
+                );
+            }
+        }
+    }
+    for call in ["randomize()", "this.randomize()", "randomize"] {
+        clean(&resolve(&format!(
+            "class B; function new(int a); endfunction endclass\nclass C extends B({call}); endclass\nmodule top; C c = new; endmodule\n"
+        )));
+    }
+}
+
+/// A static property is part of no object (§8.9), and neither is a constant
+/// expression in the body of a class, so the methods built into every
+/// object are reported there (§8.11), after `this`, after `super` and by
+/// name, once and at the name. The diagnostic of an initializer names the
+/// property.
+#[test]
+fn a_static_initializer_and_a_constant_of_a_class_have_no_object() {
+    let refused = |program: &str, written: &str, method: &str, owner: &str, place: &str| {
+        one_error(
+            &resolve(program),
+            &[&format!(
+                "`{method}` is a method of an object of the class `{owner}`, so {place} does not call it without an object ({written})"
+            )],
+        );
+    };
+    let property = "the initializer of the static property `y`";
+    for (call, method) in BUILTIN_OBJECT_METHODS {
+        for (prefix, owner) in [("this.", "C"), ("super.", "B"), ("", "C")] {
+            let written = format!("{prefix}{method}");
+            for item in [
+                "static int y = CALL;",
+                "static int z = 1, y = CALL;",
+                "local static const int y = CALL;",
+            ] {
+                let program = class_with(&item.replace("CALL", &format!("{prefix}{call}")));
+                refused(&program, &written, method, owner, property);
+            }
+        }
+    }
+    for (prefix, owner) in [("this.", "C"), ("super.", "B"), ("", "C")] {
+        let written = format!("{prefix}randomize");
+        for call in ["randomize()", "randomize"] {
+            let nested = format!(
+                "class Outer;\n  class B; endclass\n  class C extends B; static int y = {prefix}{call}; endclass\nendclass\nmodule top; Outer o = new; endmodule\n"
+            );
+            refused(&nested, &written, "randomize", owner, property);
+        }
+        for item in [
+            "int a[CALL];",
+            "static int a[CALL];",
+            "localparam int L = CALL;",
+            "typedef bit [CALL:0] t;",
+            "enum { A1 = CALL } e;",
+            "struct { int a = CALL; } t;",
+        ] {
+            let program = class_with(&item.replace("CALL", &format!("{prefix}randomize()")));
+            refused(
+                &program,
+                &written,
+                "randomize",
+                owner,
+                "a constant expression",
+            );
+        }
+    }
+    // A handle in the initializer names an object, and the inline constraint
+    // of its call has that object (§18.7.1).
+    clean(&resolve(concat!(
+        "class D; rand int d; endclass\n",
+        "class C;\n",
+        "  static D h = new;\n",
+        "  static int y = h.randomize();\n",
+        "  static int z = h.randomize() with { 1 > this.randomize(); };\n",
+        "endclass\n",
+        "module top; C c = new; endmodule\n",
+    )));
+}
+
+/// A function in a constraint does not change the constraints, as
+/// `rand_mode()` and `constraint_mode()` do (§18.5.12), so a constraint and
+/// an inline constraint report both, after `this`, after `super` and by
+/// name. A function the class declares under the name is called.
+#[test]
+fn a_constraint_does_not_call_rand_mode_or_constraint_mode() {
+    for method in ["rand_mode", "constraint_mode"] {
+        for prefix in ["this.", "super.", ""] {
+            let call = format!("{prefix}{method}(0)");
+            for item in [
+                "constraint c { CALL > 0; }",
+                "constraint c { x > CALL; }",
+                "constraint c { if (x > 1) { x > CALL; } }",
+                "static constraint c { x > CALL; }",
+                "function void f(); void'(randomize() with { x > CALL; }); endfunction",
+            ] {
+                one_error(
+                    &resolve(&class_with(&item.replace("CALL", &call))),
+                    &[&format!(
+                        "`{method}` changes how an object is randomized, so a constraint does not call it ({prefix}{method})"
+                    )],
+                );
+            }
+        }
+        clean(&resolve(&format!(
+            "class C; rand int x; function int {method}(int a); return a; endfunction\n  constraint c {{ x > {method}(0); x > this.{method}(0); }} endclass\nmodule top; C c = new; endmodule\n"
+        )));
+    }
+}
+
+/// `randomize` and `get_randstate` take no argument, so a method of a class
+/// calls them without parentheses too (§13.5.5): as a statement, as a value
+/// and with a member of the result after them. The others need an argument.
+/// A name that is written to, triggered or iterated over is not a call.
+#[test]
+fn builtin_object_methods_are_called_by_name_without_parentheses() {
+    let method = |statement: &str| class_with(&format!("task f(); {statement}; endtask"));
+    for (statement, name) in [
+        ("randomize", "randomize"),
+        ("void'(randomize)", "randomize"),
+        ("x = randomize", "randomize"),
+        ("x = randomize + 1", "randomize"),
+        ("if (!randomize) x = 1", "randomize"),
+        ("s = get_randstate", "get_randstate"),
+        ("s = {get_randstate, s}", "get_randstate"),
+        ("x = get_randstate.len()", "get_randstate.len"),
+        (
+            "begin : b x = get_randstate.len(); end",
+            "get_randstate.len",
+        ),
+        ("s[randomize] = 1", "randomize"),
+    ] {
+        let program = method(statement);
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, name), Target::Builtin, "{program}");
+    }
+    // The body of a method declared outside the class, and each instance of
+    // the module that declares the class.
+    clean(&resolve(concat!(
+        "class C;\n",
+        "  int x; string s;\n",
+        "  extern function void f();\n",
+        "endclass\n",
+        "function void C::f(); s = get_randstate; x = get_randstate.len(); endfunction\n",
+        "module sub;\n",
+        "  class D; int x; function void f(); x = get_randstate.len(); endfunction endclass\n",
+        "  D d = new;\n",
+        "endmodule\n",
+        "module top; C c = new; sub a(); sub b(); endmodule\n",
+    )));
+    for (statement, name) in [
+        ("randomize = 1", "randomize"),
+        ("randomize += 1", "randomize"),
+        ("randomize++", "randomize"),
+        ("x = ++randomize", "randomize"),
+        ("{randomize, x} = 1", "randomize"),
+        ("-> randomize", "randomize"),
+        ("disable randomize", "randomize"),
+        ("foreach (get_randstate[i]) x = i", "get_randstate"),
+        ("x = '{randomize: 1}", "randomize"),
+        ("x = srandom", "srandom"),
+        ("set_randstate", "set_randstate"),
+        ("x = rand_mode", "rand_mode"),
+        ("x = constraint_mode", "constraint_mode"),
+    ] {
+        one_error(
+            &resolve(&method(statement)),
+            &[&format!("`{name}` is not declared")],
+        );
+    }
+    for (value, name) in [
+        ("get_randstate", "get_randstate"),
+        ("get_randstate.len()", "get_randstate.len"),
+        ("randomize", "randomize"),
+    ] {
+        one_error(
+            &resolve(&class_with(&format!(
+                "static function void f(); $display({value}); endfunction"
+            ))),
+            &[&format!(
+                "is a method of an object of the class `C`, so the static method `f` does not call it without an object ({name})"
+            )],
+        );
+        one_error(
+            &resolve(&format!(
+                "module top; initial $display({value}); endmodule\n"
+            )),
+            &[" is not declared"],
+        );
+    }
+    // A declaration of the name is read before the built-in.
+    for program in [
+        "module top; class C; string s; int x; string get_randstate;\n  function void f(); s = get_randstate; x = get_randstate.len(); endfunction endclass C c = new; endmodule\n",
+        "module top; string get_randstate; class C; string s; int x;\n  function void f(); s = get_randstate; x = get_randstate.len(); endfunction endclass C c = new; endmodule\n",
+    ] {
+        let design = resolve(program);
+        clean(&design);
+        assert!(
+            matches!(target(&design, "get_randstate"), Target::Symbol(_)),
+            "{program}"
+        );
+        assert_eq!(target(&design, "get_randstate.len"), Target::Builtin);
+    }
+    // So is a top-level instance of the name (§23.8): one that lacks the
+    // rest of the path does not leave the name to the built-in.
+    let top_level = |member: &str, path: &str| {
+        resolve(&format!(
+            "module get_randstate; {member} endmodule\nmodule top; class C; int x;\n  function void f(); x = {path}; endfunction endclass C c = new; endmodule\n"
+        ))
+    };
+    clean(&top_level("int y;", "get_randstate.y"));
+    one_error(
+        &top_level("", "get_randstate.len()"),
+        &["`len` is not declared in `get_randstate` (get_randstate.len)"],
+    );
+}
+
+/// The methods built into every object are members of an object only: after
+/// `this` a name the class does not declare is reported, the methods of
+/// other types included, and after `::` the built-ins are reported as names
+/// nothing declares, as the others are outside a class.
+#[test]
+fn a_builtin_object_method_is_not_read_without_an_object() {
+    let class = concat!(
+        "class C;\n",
+        "  rand int x;\n",
+        "  constraint k { x > 0; }\n",
+        "  string s;\n",
+        "  function void f();\n",
+        "    CALL;\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; C c = new; initial c.f(); endmodule\n",
+    );
+    for (call, path) in [
+        ("this.bogus()", "this.bogus"),
+        ("this.len()", "this.len"),
+        ("this.strlen()", "this.strlen"),
+    ] {
+        let name = &path[5..];
+        one_error(
+            &resolve(&class.replace("CALL", call)),
+            &[&format!("`{name}` is not declared in class `C` ({path})")],
+        );
+    }
+    let outside = concat!(
+        "class C; endclass\n",
+        "module top;\n",
+        "  C c = new;\n",
+        "  string s;\n",
+        "  initial begin\n",
+        "    CALL;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    for (call, method) in BUILTIN_OBJECT_METHODS {
+        one_error(
+            &resolve(&outside.replace("CALL", &format!("C::{call}"))),
+            &[&format!(
+                "`{method}` is not declared in class `C` (C::{method})"
+            )],
+        );
+        // Outside a class, `randomize` is the scope randomize function
+        // (§18.12), not a method of an object.
+        if method != "randomize" {
+            let outside_class = "module top; string s; initial CALL; endmodule\n";
+            one_error(
+                &resolve(&outside_class.replace("CALL", call)),
+                &[&format!("`{method}` is not declared")],
+            );
+        }
+    }
+    let design = resolve("module top; string s; initial randomize(); endmodule\n");
+    clean(&design);
+    assert_eq!(target(&design, "randomize"), Target::Builtin);
+}
+
+/// A method the class declares under the name of one of the methods built
+/// into every object is the declaration that is called, after `this`, after
+/// `super` and by name, a method of its base included.
+#[test]
+fn a_method_declared_under_the_name_of_a_builtin_object_method_resolves_to_it() {
+    let design = resolve(concat!(
+        "class B;\n",
+        "  function int randomize(); return 1; endfunction\n",
+        "  function void srandom(int seed); endfunction\n",
+        "endclass\n",
+        "class C extends B;\n",
+        "  function string get_randstate(); return \"a\"; endfunction\n",
+        "  string s;\n",
+        "  function void f();\n",
+        "    void'(this.randomize()); void'(randomize());\n",
+        "    this.srandom(1); srandom(2); void'(super.randomize());\n",
+        "    s = this.get_randstate(); s = get_randstate();\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; C c = new; initial c.f(); endmodule\n",
+    ));
+    clean(&design);
+    for (written, owner, name) in [
+        ("this.randomize", "B", "randomize"),
+        ("randomize", "B", "randomize"),
+        ("super.randomize", "B", "randomize"),
+        ("this.srandom", "B", "srandom"),
+        ("srandom", "B", "srandom"),
+        ("this.get_randstate", "C", "get_randstate"),
+        ("get_randstate", "C", "get_randstate"),
+    ] {
+        assert_eq!(
+            target(&design, written),
+            Target::Symbol(symbol_of(&design, owner, name)),
+            "{written}"
+        );
+    }
+}
+
+/// The `foreach` of a constraint declares its loop variables for its body
+/// (IEEE 1800 §18.5.8.1), as the statement does, in a constraint block and
+/// in an inline constraint: for two dimensions, for an empty one, in
+/// nested loops, for an inherited array, for the array of a handle and of a
+/// package, and in each form of a constraint expression. A loop variable
+/// hides a property of the same name and is not visible after the loop. One
+/// written twice is reported as declared twice, once, also where a wildcard
+/// import has the names read a second time.
+#[test]
+fn a_foreach_in_a_constraint_declares_its_loop_variables() {
+    let class = |properties: &str, constraint: &str| {
+        format!(
+            "class D;\n  {properties}\n  constraint k {{ {constraint} }}\nendclass\nmodule top; D q = new; endmodule\n"
+        )
+    };
+    let arrays = "rand int v[2][3]; rand int w; int y;";
+    for constraint in [
+        "foreach (v[i,j]) v[i][j] == 0;",
+        "foreach (v[,j]) v[0][j] == 0;",
+        "foreach (v[i]) foreach (v[j]) v[i][j] == 0;",
+        "foreach (v[j]) { if (j) v[0][j] == 0; soft v[1][j] == j; }",
+        "foreach (v[j]) v[0][j] inside {j, [1:3]};",
+        "foreach (v[j]) v[0][j] dist { j := 1, [2:y] :/ 1 };",
+        "foreach (v[j]) unique {v[0][j], w};",
+        "foreach (v[j]) v[0].sum() with (item + j) == 0;",
+        "foreach (v[j]) w -> v[0][j] + y == j;",
+    ] {
+        clean(&resolve(&class(arrays, constraint)));
+    }
+    // An inherited array, the array of a handle and of a package.
+    clean(&resolve(concat!(
+        "package p; int t[4]; endpackage\n",
+        "class H; rand int v[4]; endclass\n",
+        "class B; rand int v[4]; endclass\n",
+        "class D extends B;\n",
+        "  H h = new;\n",
+        "  constraint k {\n",
+        "    foreach (h.v[j]) h.v[j] == 0;\n",
+        "    foreach (p::t[j]) p::t[j] == 0;\n",
+        "    foreach (v[j]) v[j] == 0;\n",
+        "  }\n",
+        "endclass\n",
+        "module top; D q = new; endmodule\n",
+    )));
+    // An array whose element type is a parameter: a member of the element is
+    // read in each specialization, and one the type lacks is reported.
+    clean(&resolve(concat!(
+        "class Item; int x; endclass\n",
+        "class Box #(type T = Item); rand T v[2]; constraint k { foreach (v[j]) v[j].x == 0; } endclass\n",
+        "module top; Box b = new; endmodule\n",
+    )));
+    one_error(
+        &resolve(concat!(
+            "class Item; int x; endclass\n",
+            "class Box #(type T = Item); rand T v[2]; constraint k { foreach (v[j]) v[j].y == 0; } endclass\n",
+            "module top; Box b = new; endmodule\n",
+        )),
+        &["`v` is a variable and has no member `y`"],
+    );
+    // The loop variable hides a property of the same name, and binds each
+    // of its uses.
+    let design = resolve(&class("rand int v[4]; int j;", "foreach (v[j]) v[j] == j;"));
+    clean(&design);
+    let Target::Symbol(symbol) = target(&design, "j") else {
+        panic!("`j` does not name a declaration");
+    };
+    assert_eq!(
+        design.scope(design.symbol(symbol).scope).kind,
+        ScopeKind::Block
+    );
+    // In an inline constraint too, where the members of the object are
+    // otherwise searched first (§18.7).
+    let design = resolve(concat!(
+        "class D; rand int v[4]; int j; endclass\n",
+        "module top; D q = new;\n",
+        "  initial void'(q.randomize() with { foreach (v[j]) v[j] == j; });\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let Target::Symbol(symbol) = target(&design, "j") else {
+        panic!("`j` does not name a declaration");
+    };
+    assert_eq!(
+        design.scope(design.symbol(symbol).scope).kind,
+        ScopeKind::Block
+    );
+    // After the loop it is not visible.
+    one_error(
+        &resolve(&class(
+            "rand int v[4]; rand int w;",
+            "foreach (v[j]) v[j] == 0; w == j;",
+        )),
+        &["`j` is not declared"],
+    );
+    // Written twice, it is reported as the statement reports it, once,
+    // with a wildcard import too.
+    for import in ["", "package p; int x; endpackage\nimport p::*;\n"] {
+        one_error(
+            &resolve(&format!(
+                "{import}{}",
+                class("rand int v[4];", "foreach (v[j,j]) v[j] == 0;")
+            )),
+            &["`j` is already declared in this scope as a variable"],
+        );
+    }
+    // In a constraint block declared outside the class (§8.24).
+    let design = resolve(concat!(
+        "class D; rand int v[4]; int j; constraint k; endclass\n",
+        "constraint D::k { foreach (v[j]) v[j] == j; }\n",
+        "module top; D q = new; endmodule\n",
+    ));
+    clean(&design);
+    let Target::Symbol(symbol) = target(&design, "j") else {
+        panic!("`j` does not name a declaration");
+    };
+    assert_eq!(
+        design.scope(design.symbol(symbol).scope).kind,
+        ScopeKind::Block
+    );
+    // An inline constraint, in a method of the class and in an initializer.
+    clean(&resolve(concat!(
+        "class D;\n",
+        "  rand int v[4];\n",
+        "  function void f(); int ok; ok = randomize() with { foreach (v[j]) v[j] == j; }; endfunction\n",
+        "endclass\n",
+        "module top; D q = new; int v[4]; int ok;\n",
+        "  initial ok = std::randomize(v) with { foreach (v[j]) v[j] == j; };\n",
+        "endmodule\n",
+    )));
+    // In the inline constraint of a call on a handle.
+    let design = resolve(concat!(
+        "class D; rand int v[4]; endclass\n",
+        "module top; int v[4]; D q = new; int ok;\n",
+        "  initial ok = q.randomize() with { foreach (v[j]) v[j] == j; };\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let Target::Symbol(symbol) = target(&design, "j") else {
+        panic!("`j` does not name a declaration");
+    };
+    assert_eq!(
+        design.scope(design.symbol(symbol).scope).kind,
+        ScopeKind::Block
+    );
+}
+
+/// The arguments of the `randomize` built into every object name variables
+/// of the object, so they are read in the class of the object and not where
+/// the call is written (IEEE 1800 §18.11): a property the class inherits,
+/// several of them, a handle in parentheses, an element of an array of
+/// handles, a member, a member through an interface instance, the result of
+/// a function, and the object a type parameter gives in each specialization
+/// the design uses. A property of the class is bound, not a variable of the
+/// caller or an argument of the method. A name the class declares no
+/// variable as, a member that is not a variable, and an argument that is no
+/// name are reported once; a `local` or `protected` property is reported as
+/// hidden; `null` and a member after `this` are read as they were.
+#[test]
+fn the_arguments_of_randomize_name_variables_of_the_object() {
+    let binds = |program: &str, argument: &str, owner: &str, property: &str| {
+        let design = resolve(program);
+        clean(&design);
+        assert_eq!(
+            target(&design, argument),
+            Target::Member(symbol_of(&design, owner, property)),
+            "{program}"
+        );
+    };
+    binds(
+        "class B; rand int b; endclass\nclass D extends B; function void f(); void'(randomize(b)); endfunction endclass\nmodule top; D q = new; initial q.f(); endmodule\n",
+        "b",
+        "B",
+        "b",
+    );
+    binds(
+        "class D; rand int d; rand int v[2]; endclass\nmodule top; D q = new;\n  initial begin void'(q.randomize(d, v)); q.randomize(d); end\nendmodule\n",
+        "v",
+        "D",
+        "v",
+    );
+    binds(
+        "class D; rand int d; int lim; endclass\nmodule top; D q = new; int ok;\n  initial ok = (q).randomize(d);\nendmodule\n",
+        "d",
+        "D",
+        "d",
+    );
+    binds(
+        "class D; rand int d; endclass\nmodule top; D q[2]; int ok;\n  initial ok = q[0].randomize(d);\nendmodule\n",
+        "d",
+        "D",
+        "d",
+    );
+    binds(
+        "class D; rand int d; endclass\nclass H; D q; endclass\nmodule top; H h = new;\n  initial void'(h.q.randomize(d));\nendmodule\n",
+        "d",
+        "D",
+        "d",
+    );
+    binds(
+        "class D; rand int d; endclass\ninterface ifc; D q = new; endinterface\nmodule top; ifc b(); int ok;\n  initial ok = b.q.randomize(d);\nendmodule\n",
+        "d",
+        "D",
+        "d",
+    );
+    // The result of a method and of a static method.
+    let maker = "class D; rand int d; function D make(); return new; endfunction\n  static function D build(); return new; endfunction endclass\nmodule top; D q = new; int ok;\n  initial ok = CALL;\nendmodule\n";
+    for call in ["q.make().randomize(d)", "D::build().randomize(d)"] {
+        binds(&maker.replace("CALL", call), "d", "D", "d");
+    }
+    // Each specialization the design uses reads the arguments in the class
+    // its type parameter gives.
+    for (given, name) in [("Item", "z"), ("Other", "w")] {
+        binds(
+            &format!(
+                concat!(
+                    "class Item; rand int z; endclass\n",
+                    "class Other; rand int w; endclass\n",
+                    "class Box #(type T = Item); T u; function void f(); void'(u.randomize({name})); endfunction endclass\n",
+                    "module top; Box #({given}) b = new; initial b.f(); endmodule\n",
+                ),
+                given = given,
+                name = name,
+            ),
+            name,
+            given,
+            name,
+        );
+    }
+    binds(
+        concat!(
+            "class txn; rand int addr; endclass\n",
+            "class seq #(type T = txn); T req; endclass\n",
+            "module top; seq s = new;\n  initial void'(s.req.randomize(addr));\nendmodule\n",
+        ),
+        "addr",
+        "txn",
+        "addr",
+    );
+    // A variable of the caller and an argument of the method bind to the
+    // property of the class.
+    binds(
+        "class D; rand int d; endclass\nmodule top; D q = new; int d;\n  initial void'(q.randomize(d));\nendmodule\n",
+        "d",
+        "D",
+        "d",
+    );
+    binds(
+        "class D; rand int d; function void f(int d); void'(randomize(d)); endfunction endclass\nmodule top; D q = new; initial q.f(1); endmodule\n",
+        "d",
+        "D",
+        "d",
+    );
+
+    let refused = |program: &str, expected: &[&str]| one_error(&resolve(program), expected);
+    refused(
+        "class D; rand int d; endclass\nmodule top; D q = new; int lim;\n  initial void'(q.randomize(lim));\nendmodule\n",
+        &[
+            "`lim` is not a variable of the class `D`: the arguments of `randomize` name variables of the object (q.randomize(lim), §18.11)",
+        ],
+    );
+    refused(
+        "class D; rand int d; function void m(); endfunction endclass\nmodule top; D q = new;\n  initial void'(q.randomize(m));\nendmodule\n",
+        &["`m` is a function of the class `D`, not a variable: "],
+    );
+    for (call, argument) in [
+        ("q.randomize(v[0])", "`v[0]`"),
+        ("q.randomize(d + 1)", "`d+1`"),
+        ("q.randomize(.d(1))", "`.d(1)`"),
+    ] {
+        refused(
+            &format!(
+                "class D; rand int d; rand int v[2]; endclass\nmodule top; D q = new;\n  initial void'({call});\nendmodule\n"
+            ),
+            &[&format!("{argument} is no name of a variable of the object")],
+        );
+    }
+    for (call, argument) in [("randomize(v[0])", "`v[0]`"), ("randomize(d + 1)", "`d+1`")] {
+        refused(
+            &format!(
+                "class D; rand int d; rand int v[2];\n  function void f(); void'({call}); endfunction\nendclass\nmodule top; D q = new; initial q.f(); endmodule\n"
+            ),
+            &[&format!("{argument} is no name of a variable of the object")],
+        );
+    }
+    refused(
+        "class H; rand int e; endclass\nclass D; rand int d; H h = new; endclass\nmodule top; D q = new;\n  initial void'(q.randomize(h.e));\nendmodule\n",
+        &["`h.e` is no name of a variable of the object"],
+    );
+    refused(
+        "class D; local rand int d; endclass\nmodule top; D q = new;\n  initial void'(q.randomize(d));\nendmodule\n",
+        &["`d` is `local` in the class `D`, so it is read in that class alone"],
+    );
+    refused(
+        "class D; protected rand int d; endclass\nmodule top; D q = new;\n  initial void'(q.randomize(d));\nendmodule\n",
+        &["`d` is `protected` in the class `D`"],
+    );
+    // `null` names no variable, and a member after `this` is read where it
+    // is written.
+    clean(&resolve(concat!(
+        "class D; rand int d; endclass\n",
+        "module top; D q = new;\n",
+        "  initial void'(q.randomize(null));\n",
+        "endmodule\n",
+    )));
+    let design = resolve(
+        "class D; rand int d; function void f(); void'(randomize(this.d)); endfunction endclass\nmodule top; D q = new; initial q.f(); endmodule\n",
+    );
+    clean(&design);
+    let property = symbol_of(&design, "D", "d");
+    assert!(
+        matches!(
+            target(&design, "this.d"),
+            Target::Symbol(symbol) | Target::Member(symbol) if symbol == property
+        ),
+        "{}",
+        design.render()
+    );
+}
+
+/// The scope randomize function (IEEE 1800 §18.12) is read where it is
+/// called, after `std::` and, outside a class, without it (§26.7): in a
+/// module, a package, a method, a generate block and an initializer, as a
+/// statement and in an expression, with an inline constraint and with no
+/// argument. A name it lists is read as any other is; one the scope does not
+/// declare is reported once. A user declaration of the name comes first, a
+/// package `std` of the user too. `null` and an expression are reported, as
+/// is a list of variables after `with` (Syntax 18-11).
+#[test]
+fn the_scope_randomize_function_is_read_where_it_is_called() {
+    for program in [
+        "module top; int a; initial void'(std::randomize(a)); endmodule\n",
+        "module top; int a; initial void'(randomize(a)); endmodule\n",
+        "module top; int a; int ok; initial ok = randomize(a) with { a > 1; }; endmodule\n",
+        "module top; int a; int ok; initial ok = std::randomize(a) with { a > 1; }; endmodule\n",
+        "package p; int a; int ok = std::randomize(a); endpackage\n",
+        "module top; int a; function void f(); void'(std::randomize(a)); endfunction endmodule\n",
+        "module top; int a; initial if (1) begin : g int b; void'(std::randomize(a, b)); end endmodule\n",
+        "module top; int a; int ok = std::randomize(a); endmodule\n",
+        "module top; int a; initial void'(std::randomize()); endmodule\n",
+        "module top; typedef struct { int f; } s_t; s_t s; int v[2]; int ok;\n  initial ok = std::randomize(s.f, v[1]);\nendmodule\n",
+    ] {
+        clean(&resolve(program));
+    }
+    let design = resolve("module top; int a; initial void'(std::randomize(a)); endmodule\n");
+    clean(&design);
+    assert_eq!(
+        target(&design, "a"),
+        Target::Symbol(symbol_of(&design, "top", "a"))
+    );
+    assert_eq!(target(&design, "std::randomize"), Target::Builtin);
+    // A declaration of the user comes first, and a package of the user
+    // named `std` is what `std::` reads.
+    let design = resolve(
+        "module top; int a; function int randomize(int x); return 1; endfunction int ok;\n  initial ok = randomize(a);\nendmodule\n",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "randomize"), Target::Symbol(_)));
+    clean(&resolve(concat!(
+        "package std;\n",
+        "  function int randomize(int x); return 1; endfunction\n",
+        "endpackage\n",
+        "module top; int a; int ok; initial ok = std::randomize(a); endmodule\n",
+    )));
+    let refused = |program: &str, expected: &[&str]| one_error(&resolve(program), expected);
+    for call in ["std::randomize(nope)", "randomize(nope)"] {
+        refused(
+            &format!("module top; initial void'({call}); endmodule\n"),
+            &["`nope` is not declared"],
+        );
+    }
+    refused(
+        "module top; int a; initial void'(std::nosuch(a)); endmodule\n",
+        &["`nosuch` is not exported by package `std`"],
+    );
+    refused(
+        "module top; int a; initial void'(std::randomize(a + 1)); endmodule\n",
+        &["`a+1` is not a variable; the arguments of the scope randomize function name variables of the scope"],
+    );
+    refused(
+        "module top; int a; initial void'(std::randomize(null)); endmodule\n",
+        &["`null` is not a variable"],
+    );
+    refused(
+        "module top; int a; int ok; initial ok = std::randomize(a) with (a) { a > 1; }; endmodule\n",
+        &["takes no list of variables after `with`"],
+    );
+    // A call of `randomize` outside a class that is not a call of the
+    // function names nothing.
+    one_error(
+        &resolve("module top; int x; initial x = randomize; endmodule\n"),
+        &["`randomize` is not declared"],
+    );
+}
+
+#[test]
+fn unread_base_keeps_inherited_strlen_and_puts_calls() {
+    let design = resolve(concat!(
+        "class A;\n",
+        "  function int strlen(); return 1; endfunction\n",
+        "  function void puts(string s); endfunction\n",
+        "endclass\n",
+        "class D #(type T = A) extends T; endclass\n",
+        "module top; D d = new; initial begin $display(d.strlen()); d.puts(\"x\"); end endmodule\n",
+    ));
+    clean(&design);
+}
+
+/// No built-in type has a `strlen` or a `puts` method, but a class can
+/// declare one, so a call of either is reported only on a value known to be
+/// of a built-in type. The type is not known when `type(v)` writes it (IEEE
+/// 1800 §6.23), when it is a type parameter another specialization can give
+/// a class, and when none is written (§11.12, §16.8, §17.2).
+#[test]
+fn strlen_and_puts_calls_resolve_on_a_value_whose_type_is_not_known() {
+    let class = "class C; function int strlen(); return 1; endfunction function int puts(); return 1; endfunction endclass\n";
+    for program in [
+        "module top; C v; type(v) x; initial $display(x.CALL); endmodule\n",
+        "module top; C v; typedef type(v) T; T x; initial $display(x.CALL); endmodule\n",
+        "module top; C v; localparam type T = type(v); T x; initial $display(x.CALL); endmodule\n",
+        "module top; C v; type(v) x[2]; initial $display(x[0].CALL); endmodule\n",
+        "module top; C v; typedef struct { type(v) x; } s_t; s_t s; initial $display(s.x.CALL); endmodule\n",
+        "module top; C v; function type(v) f(); return v; endfunction initial $display(f().CALL); endmodule\n",
+        "module top; C v; typedef type(v) T; initial $display(T'(v).CALL); endmodule\n",
+        // An argument that writes no type has the type of the one before it.
+        "module top; C v; function int f(type(v) a, b); return b.CALL; endfunction endmodule\n",
+        "class W #(type T = int); T x; endclass\nmodule top; C v; W#(type(v)) w; initial $display(w.x.CALL); endmodule\n",
+        "module m #(type T = int) (); T x; initial $display(x.CALL); endmodule\nmodule top; C v; m #(type(v)) u(); endmodule\n",
+        "interface I #(type T = string) (); T x; endinterface\nmodule top; I #(C) i(); virtual I #(C) v; initial $display(v.x.CALL); endmodule\n",
+        "module top; C v; let f(a) = a.CALL; initial $display(f(v)); endmodule\n",
+        "module top; C v; property p(a); a.CALL == 1; endproperty endmodule\n",
+        "checker k(a); initial $display(a.CALL); endchecker\nmodule top; C v; k u(v); endmodule\n",
+        // The index variable has the type of the key.
+        "module top; int m[C]; initial foreach (m[k]) $display(k.CALL); endmodule\n",
+        "module top; C v; int m[type(v)]; int r[$]; initial r = m.find_index(x) with (x.index.CALL == 1); endmodule\n",
+    ] {
+        for call in ["strlen()", "puts()"] {
+            let program = format!("{class}{}", program.replace("CALL", call));
+            let design = resolve(&program);
+            assert!(!design.has_errors(), "{program}{}", design.render());
+        }
+    }
+}
+
+/// `strlen` and `puts` are reported on a string however its type is
+/// written: by the keyword, by a name of the type, or by the entry before it
+/// in a list (IEEE 1800 §6.18, §6.20.4, §13.3).
+#[test]
+fn strlen_and_puts_calls_are_reported_on_a_string_however_it_is_declared() {
+    for program in [
+        "module top; string a, x; initial $display(x.CALL); endmodule\n",
+        "module top; typedef string S; typedef S T; T x; initial $display(x.CALL); endmodule\n",
+        "module top; localparam type T = string; T x; initial $display(x.CALL); endmodule\n",
+        "module top; string x[2]; initial $display(x[0].CALL); endmodule\n",
+        "module top; typedef struct { string x; } s_t; s_t s; initial $display(s.x.CALL); endmodule\n",
+        "module top; function string f(); return \"\"; endfunction initial $display(f().CALL); endmodule\n",
+        "module top; initial $display(string'(\"a\").CALL); endmodule\n",
+        "module top; function int f(string a, x); return x.CALL; endfunction endmodule\n",
+        "module top(input string a, x); initial $display(x.CALL); endmodule\n",
+        "module top #(parameter string a = \"a\", x = \"b\"); initial $display(x.CALL); endmodule\n",
+        "class W #(type T = int); T x; endclass module top; W#(string) w; initial $display(w.x.CALL); endmodule\n",
+        "module top; string q[$]; int r[$]; initial r = q.find_index with (item.CALL == 1); endmodule\n",
+    ] {
+        for call in ["strlen()", "puts()"] {
+            let program = program.replace("CALL", call);
+            let name = &call[..call.len() - 2];
+            one_error_at(&program, 1, call, &[format!("has no member `{name}`")]);
+        }
+    }
+}
+
+/// A class whose base is bound to no class has members lookup does not
+/// know, so a call of a built-in method name on it, or on a class derived
+/// from it, adds no diagnostic to the one the `extends` clause has (IEEE
+/// 1800 §8.25). The base names a type parameter of a scope around the class,
+/// directly or through a typedef or a package, a type a type parameter of
+/// the header holds, or nothing.
+#[test]
+fn a_base_bound_to_no_class_adds_no_error_for_a_builtin_method_call() {
+    let methods = ["len", "strlen", "puts", "compare", "next", "size", "find"];
+    let declared: String = methods
+        .iter()
+        .map(|name| format!("function int {name}(); return 1; endfunction "))
+        .collect();
+    for (program, expected) in [
+        (
+            "module top #(parameter type T = C); class D extends T; endclass D d; initial $display(d.CALL()); endmodule\n",
+            "`T` is not a class and cannot be extended",
+        ),
+        (
+            "module top #(parameter type T = C); class D extends T; endclass class E extends D; endclass E d; initial $display(d.CALL()); endmodule\n",
+            "`T` is not a class and cannot be extended",
+        ),
+        (
+            "package p; parameter type T = C; endpackage module top; class D extends p::T; endclass D d; initial $display(d.CALL()); endmodule\n",
+            "`p::T` is not a class and cannot be extended",
+        ),
+        (
+            "class G #(type T = C); class D extends T; endclass D d; function int f(); return d.CALL(); endfunction endclass\n",
+            "`T` is not a class and cannot be extended",
+        ),
+        (
+            "class G #(type T = C); typedef T U; class D extends U; endclass D d; function int f(); return d.CALL(); endfunction endclass\n",
+            "`U` is not a class and cannot be extended",
+        ),
+        (
+            "class D extends Missing; endclass module top; D d; initial $display(d.CALL()); endmodule\n",
+            "`Missing`",
+        ),
+        (
+            "class G; typedef C U; endclass class D #(type T = G) extends T::U; endclass module top; D d; initial $display(d.CALL()); endmodule\n",
+            "",
+        ),
+    ] {
+        for method in methods {
+            let program = format!(
+                "class C; {declared}endclass\n{}",
+                program.replace("CALL", method)
+            );
+            let design = resolve(&program);
+            if expected.is_empty() {
+                clean(&design);
+            } else {
+                one_error(&design, &[expected]);
+            }
+        }
+    }
+    // The bases of this class are all read, so the call is reported.
+    one_error_at(
+        "class B; endclass class D extends B; endclass module top; D d; initial $display(d.len()); endmodule\n",
+        1,
+        "len()",
+        &["has no member `len`".to_owned()],
+    );
+}
+
+#[test]
+fn unread_base_reports_bare_method_names() {
+    for name in ["len", "size", "sum"] {
+        let program = format!(
+            "class A; int x; endclass\nclass D #(type T = A) extends T; endclass\n\
+             module top; D d = new; initial $display(d.{name}); endmodule\n"
+        );
+        one_error_at(&program, 3, name, &[format!("has no member `{name}`")]);
+    }
+}
+
+#[test]
+fn array_methods_without_parentheses_resolve_on_variables_of_aggregate_arrays() {
+    // An array variable whose element type has members reads a parameterless
+    // array method with or without parentheses (A.8.2) on each kind of
+    // unpacked array: the unpacked dimensions of the declaration are read
+    // before a member of an element, so the method is the array's.
+    for (head, element) in [
+        ("class C; int x; endclass\n", "C"),
+        ("typedef struct packed { int x; } S;\n", "S"),
+    ] {
+        for (shape, method) in [
+            ("[$]", "size"),
+            ("[]", "size"),
+            ("[int]", "num"),
+            ("[2]", "reverse"),
+        ] {
+            // `reverse` returns void (§7.12.2), so it is a statement; the
+            // others return a value and are read in an expression.
+            let used = |uses: &str| {
+                if method == "reverse" {
+                    format!("initial begin {uses} end")
+                } else {
+                    format!("initial $display({uses});")
+                }
+            };
+            let call = |suffix: &str| format!("v.{method}{suffix}");
+            for suffix in ["", "()"] {
+                let body = used(&if method == "reverse" {
+                    format!("{};", call(suffix))
+                } else {
+                    call(suffix)
+                });
+                let program = format!("{head}module top; {element} v{shape}; {body} endmodule\n");
+                let design = resolve(&program);
+                clean(&design);
+                assert_eq!(
+                    target(&design, &format!("v.{method}")),
+                    Target::Builtin,
+                    "{program}"
+                );
+            }
+            // Both spellings of one method, written together, resolve alike.
+            let both = if method == "reverse" {
+                format!("v.{method}; v.{method}();")
+            } else {
+                format!("v.{method}, v.{method}()")
+            };
+            let body = used(&both);
+            let program = format!("{head}module top; {element} v{shape}; {body} endmodule\n");
+            let design = resolve(&program);
+            clean(&design);
+            for index in 0..2 {
+                assert_eq!(
+                    nth_reference(&design, &format!("v.{method}"), index),
+                    Some(Target::Builtin),
+                    "{program}"
+                );
+            }
+            // A member neither the array nor its element has is reported at
+            // the member, whichever way it is written.
+            for suffix in ["", "()"] {
+                let misspelled = format!("{method}m");
+                let program = format!(
+                    "{head}module top; {element} v{shape}; initial $display(v.{misspelled}{suffix}); endmodule\n"
+                );
+                one_error_at(
+                    &program,
+                    2,
+                    &misspelled,
+                    &[format!("has no member `{misspelled}`")],
+                );
+            }
+        }
+    }
+    // The unpacked dimensions a typedef writes count as well.
+    for (head, typedef, name, method) in [
+        (
+            "class C; int x; endclass\n",
+            "typedef C Q[$];\n",
+            "Q",
+            "size",
+        ),
+        (
+            "typedef struct packed { int x; } S;\n",
+            "typedef S A[2];\n",
+            "A",
+            "sum",
+        ),
+    ] {
+        for suffix in ["", "()"] {
+            let program = format!(
+                "{head}{typedef}module top; {name} v; initial $display(v.{method}{suffix}); endmodule\n"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(
+                target(&design, &format!("v.{method}")),
+                Target::Builtin,
+                "{program}"
+            );
+        }
+    }
+}
+
+#[test]
+fn array_methods_of_a_variable_take_precedence_over_element_members() {
+    // A queue answers `size` as its own method before a member of its
+    // element named `size` (§7.10), with or without parentheses; read
+    // through an index, the element has the member.
+    let head = concat!(
+        "class Item; int size; endclass\n",
+        "typedef struct packed { int size; } S;\n",
+        "typedef Item Q[$];\n",
+    );
+    for (declaration, name) in [("Item q[$]", "q"), ("Q t", "t"), ("S s[$]", "s")] {
+        let program = format!(
+            "{head}module top; {declaration}; initial $display({name}.size, {name}.size()); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        for index in 0..2 {
+            assert_eq!(
+                nth_reference(&design, &format!("{name}.size"), index),
+                Some(Target::Builtin),
+                "{program}"
+            );
+        }
+        let program = format!(
+            "{head}module top; {declaration}; initial $display({name}[0].size); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        let Target::Member(member) = target(&design, &format!("{name}[0].size")) else {
+            panic!("{program}: the element declares `size`");
+        };
+        assert_eq!(design.symbol(member).name, "size", "{program}");
+    }
 }
 
 // ---- interfaces and modports (§25.8, clause 15)
@@ -3972,6 +7846,37 @@ fn positional_and_named_port_connections_are_not_mixed_in_one_instantiation() {
 }
 
 #[test]
+fn a_mixed_ordered_connection_does_not_displace_a_wildcard_interface_actual() {
+    let design = resolve(concat!(
+        "interface bus; endinterface\n",
+        "module leaf(bus p); endmodule\n",
+        "module top; bus p(); wire x;\n",
+        "  leaf u(.*, x);\n",
+        "endmodule",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:4:14: error: positional and named port connections shall not be mixed in one instantiation of `leaf`",
+            "t.sv:4:14: error: `leaf` declares one port; ordered connection 2 (`x`) has no port",
+        ]
+    );
+
+    // Even when position two exists, the accepted wildcard supplies its interface.
+    let design = resolve(concat!(
+        "interface bus; endinterface\n",
+        "module leaf(bus p, bus q); endmodule\n",
+        "module top; bus p(), q(); wire x;\n",
+        "  leaf u(.*, x);\n",
+        "endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:4:14:", "positional and named port connections"],
+    );
+}
+
+#[test]
 fn an_ordered_connection_with_no_port_at_its_position_is_reported() {
     // "The port expressions listed for the module instance shall be in the
     // same order as the ports listed in the module declaration" (§23.3.2.1):
@@ -4889,9 +8794,6 @@ fn each_dimension_of_an_array_port_has_the_size_of_the_actual() {
         ("interface p[2]", "[4]", ".p(a[0:1])"),
         ("interface p[2]", "[4]", ".p(a[2:3])"),
         ("interface p[3]", "[4]", ".p(a[1+:3])"),
-        // The sizes agree; that the range is past the dimension is for the
-        // index checks of clause 27.
-        ("interface p[3]", "[2]", ".p(a[0:2])"),
         ("interface p[2][2]", "[2][2]", ".p(a)"),
         ("interface p[2]", "[2][2]", ".p(a[0])"),
         ("interface p[2]", "[2][2]", ".p(a[0:1][0])"),
@@ -5150,6 +9052,524 @@ fn the_size_of_an_array_port_dimension_is_compared_in_each_instance() {
     );
 }
 
+// A range select on the actual of an interface port names every element of
+// the dimension from its lowest to its highest index, and "the expression
+// shall evaluate to one of the legal index values of the array" (IEEE 1800
+// §23.6): an index that is none selects no instance of the interface, and
+// what the port takes shall be one (§25.3).
+
+/// The diagnostic of a range select on an interface actual that reaches
+/// past the dimension it selects (IEEE 1800 §23.6): the index `index`, which
+/// is no legal index of `what`, whose legal index values are `values`, in
+/// the range select `range` of the path `text`.
+fn reaches_past(index: &str, range: &str, what: &str, values: &str, text: &str) -> String {
+    format!(
+        "index {index} of the range select `{range}` of {what} is out of range: {values} ({text})"
+    )
+}
+
+#[test]
+fn a_range_select_on_an_interface_actual_is_compared_with_its_dimension() {
+    // `@` marks the range select the report is at.
+    let connect = |formal: &str, instance: &str, connection: &str| {
+        let member = if formal.contains("][") {
+            "p[0][0].x"
+        } else {
+            "p[0].x"
+        };
+        let line = format!("module top; bus a{instance}(); leaf u({connection}); endmodule");
+        let column = line.find('@').map_or(0, |at| at + 1);
+        let design = resolve(&format!(
+            "interface bus; wire x; endinterface\nmodule leaf({formal}); wire w = {member}; endmodule\n{}",
+            line.replace('@', "")
+        ));
+        (column, design)
+    };
+    let past = |index: &str, range: &str, values: &str, written: &str| {
+        format!(
+            "error: {}",
+            reaches_past(
+                index,
+                range,
+                "instance array `a`",
+                &format!("its elements are indexed {values}"),
+                written
+            )
+        )
+    };
+    // By name and by position, at a port that declares its interface and at
+    // a generic one; a dimension counts from zero or from either bound; the
+    // index reported is the first bound of the range that is no legal index.
+    for (formal, instance, connection, index, range, values, written) in [
+        (
+            "bus p[4]",
+            "[4]",
+            ".p(a@[5:2])",
+            "5",
+            "[5:2]",
+            "from 0 to 3",
+            "a[5:2]",
+        ),
+        (
+            "bus p[4]",
+            "[4]",
+            "a@[5:2]",
+            "5",
+            "[5:2]",
+            "from 0 to 3",
+            "a[5:2]",
+        ),
+        (
+            "interface p[4]",
+            "[4]",
+            ".p(a@[5:2])",
+            "5",
+            "[5:2]",
+            "from 0 to 3",
+            "a[5:2]",
+        ),
+        (
+            "bus p[4]",
+            "[4:1]",
+            ".p(a@[5:2])",
+            "5",
+            "[5:2]",
+            "from 1 to 4",
+            "a[5:2]",
+        ),
+        (
+            "bus p[4]",
+            "[4]",
+            ".p(a@[0:4])",
+            "4",
+            "[0:4]",
+            "from 0 to 3",
+            "a[0:4]",
+        ),
+        // Both bounds past the dimension: the lower one is reported.
+        (
+            "bus p[4]",
+            "[4]",
+            ".p(a@[5:6])",
+            "5",
+            "[5:6]",
+            "from 0 to 3",
+            "a[5:6]",
+        ),
+        // An indexed range names the index its width reaches, upward or
+        // downward of its base, whichever way the dimension runs.
+        (
+            "bus p[4]",
+            "[8]",
+            ".p(a@[6+:4])",
+            "9",
+            "[6+:4]",
+            "from 0 to 7",
+            "a[6+:4]",
+        ),
+        (
+            "bus p[4]",
+            "[8]",
+            ".p(a@[2-:4])",
+            "-1",
+            "[2-:4]",
+            "from 0 to 7",
+            "a[2-:4]",
+        ),
+        (
+            "bus p[4]",
+            "[4:1]",
+            ".p(a@[4+:4])",
+            "7",
+            "[4+:4]",
+            "from 1 to 4",
+            "a[4+:4]",
+        ),
+        // The range selects the second dimension.
+        (
+            "bus p[2][4]",
+            "[2][4]",
+            ".p(a[1]@[5:2])",
+            "5",
+            "[5:2]",
+            "from 0 to 3",
+            "a[1][5:2]",
+        ),
+        // The sizes agree and the range still reaches past the dimension.
+        (
+            "interface p[3]",
+            "[2]",
+            ".p(a@[0:2])",
+            "2",
+            "[0:2]",
+            "from 0 to 1",
+            "a[0:2]",
+        ),
+    ] {
+        let (column, design) = connect(formal, instance, connection);
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:3:{column}: {}",
+                past(index, range, values, written)
+            )],
+        );
+        assert_eq!(reference(&design, written).target, None, "{written}");
+    }
+    // A range within the dimension is read, and the member through the port
+    // resolves to the interface: one that covers the whole array, written
+    // in either order, one within it, an indexed one and one on the second
+    // dimension.
+    for (formal, instance, connection) in [
+        ("bus p[4]", "[8]", ".p(a[3:6])"),
+        ("bus p[4]", "[4]", "a[3:0]"),
+        ("bus p[4]", "[4]", "a[0:3]"),
+        ("bus p[4]", "[4:1]", ".p(a[4:1])"),
+        ("bus p[4]", "[8]", ".p(a[4+:4])"),
+        ("bus p[4]", "[8]", ".p(a[3-:4])"),
+        ("bus p[2]", "[4]", ".p(a[1:0])"),
+        ("interface p[4]", "[4]", ".p(a[3:0])"),
+        ("bus p[2]", "[2][4]", ".p(a[1][0:1])"),
+    ] {
+        let (_, design) = connect(formal, instance, connection);
+        clean(&design);
+        let member = if formal.contains("][") {
+            "p[0][0].x"
+        } else {
+            "p[0].x"
+        };
+        assert_eq!(
+            target(&design, member),
+            Target::Symbol(design.symbols_of(body(&design, "bus"))["x"])
+        );
+    }
+}
+
+#[test]
+fn an_indexed_range_on_an_interface_actual_checks_indices_at_integer_limits() {
+    for (limit, literal, operator) in [
+        (i128::MAX, "7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff", "+:"),
+        (i128::MIN, "8000_0000_0000_0000_0000_0000_0000_0000", "-:"),
+    ] {
+        let connect = |dimension: &str, select: &str| {
+            format!(
+                "interface bus; endinterface\n\
+                 module leaf(bus p[1]); endmodule\n\
+                 module top;\n\
+                 localparam B = 128'sh{literal};\n\
+                 bus a{dimension}();\n\
+                 leaf u(.p(a{select}));\n\
+                 endmodule"
+            )
+        };
+        let single = format!("[B{operator}1]");
+        let program = connect("[4]", &single);
+        one_error_at(
+            &program,
+            6,
+            &single,
+            &[reaches_past(
+                &limit.to_string(),
+                &single,
+                "instance array `a`",
+                "its elements are indexed from 0 to 3",
+                &format!("a{single}"),
+            )],
+        );
+        clean(&resolve(&connect("[B:B]", &single)));
+
+        // The base is legal but the other endpoint is beyond the limit.
+        let pair = format!("[B{operator}2]");
+        let program = connect("[B:B]", &pair);
+        one_error_at(
+            &program,
+            6,
+            &pair,
+            &[format!(
+                "an endpoint of the range select `{pair}` of instance array `a` is out of range: its elements are indexed {limit}"
+            )],
+        );
+    }
+}
+
+#[test]
+fn an_indexed_range_on_an_interface_actual_requires_a_positive_width() {
+    for (base, operator) in [(0, "+:"), (3, "-:")] {
+        for width in [0, -1] {
+            let program = format!(
+                "interface bus; endinterface\n\
+                 module leaf(bus p[1]); endmodule\n\
+                 module top; localparam W = {width};\n\
+                 bus a[4](); leaf u(.p(a[{base}{operator}W])); endmodule"
+            );
+            one_error_at(
+                &program,
+                4,
+                "W]",
+                &[format!("must have a positive width, found {width}")],
+            );
+        }
+    }
+}
+
+#[test]
+fn an_indexed_range_on_an_interface_actual_checks_width_without_known_bounds() {
+    // The plan cannot read cfg::N or cfg::B. The literal width alone proves
+    // an indexed range invalid, including in a later dimension or a port
+    // forwarded through another port.
+    for (declaration, actual, tail, what) in [
+        (
+            "module top; bus a[cfg::N]();",
+            "a",
+            "endmodule",
+            "instance array",
+        ),
+        (
+            "module top; bus a[2][cfg::N]();",
+            "a[1]",
+            "endmodule",
+            "instance array",
+        ),
+        (
+            "module mid(bus a[cfg::N]);",
+            "a",
+            "endmodule\nmodule top; bus b[4](); mid m(.a(b)); endmodule",
+            "interface port array",
+        ),
+    ] {
+        for operator in ["+:", "-:"] {
+            let connect = |base: &str, width: &str| {
+                format!(
+                    "package cfg; parameter int N = 4; parameter int B = 1; endpackage\n\
+                     interface bus; endinterface\n\
+                     module leaf(bus p[1]); endmodule\n\
+                     {declaration}\n\
+                     leaf u(.p({actual}[{base}{operator}{width}]));\n\
+                     {tail}"
+                )
+            };
+            for base in ["cfg::B", "1"] {
+                for width in ["0", "-1"] {
+                    one_error_at(
+                        &connect(base, width),
+                        5,
+                        &format!("{width}]"),
+                        &[
+                            format!("of {what} `a`"),
+                            format!("must have a positive width, found {width}"),
+                        ],
+                    );
+                }
+                clean(&resolve(&connect(base, "1")));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_range_select_with_an_unevaluated_operand_still_checks_its_known_endpoint() {
+    // `cfg::LO` is 2 and `cfg::ONE` is 1, but the plan gives neither a value
+    // here; the literal alone proves the first four connections invalid.
+    let connect = |dimension: &str, port: &str, select: &str| {
+        format!(
+            "package cfg; parameter int LO = 2; parameter int ONE = 1; endpackage\n\
+             interface bus; endinterface\n\
+             module leaf(bus p{port}); endmodule\n\
+             module top;\n\
+             bus a{dimension}();\n\
+             leaf u(.p(a{select}));\n\
+             endmodule"
+        )
+    };
+    for (dimension, port, select) in [
+        ("[3:0]", "[4]", "[5:cfg::LO]"),
+        ("[0:3]", "[4]", "[cfg::LO:5]"),
+        ("[0:3]", "[1]", "[5+:cfg::ONE]"),
+        ("[0:3]", "[1]", "[5-:cfg::ONE]"),
+    ] {
+        one_error_at(
+            &connect(dimension, port, select),
+            6,
+            select,
+            &[format!(
+                "the range select `{select}` of instance array `a` is out of range"
+            )],
+        );
+    }
+    // The known endpoint is legal, so nothing proves the connection invalid.
+    clean(&resolve(&connect("[3:0]", "[2]", "[3:cfg::LO]")));
+}
+
+#[test]
+fn a_range_select_on_an_interface_actual_is_compared_in_each_instance_and_iteration() {
+    // `@` marks the range select the report is at.
+    let program = |lines: &[&str]| {
+        let columns: Vec<usize> = lines
+            .iter()
+            .map(|line| line.find('@').map_or(0, |at| at + 1))
+            .collect();
+        (columns, resolve(&lines.join("\n").replace('@', "")))
+    };
+    // A parameter overridden in one instance of the element gives the
+    // actual another extent there; the instance is named unless all are so.
+    let (columns, design) = program(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(bus p[3]); wire w = p[0].x; endmodule",
+        "module mid; parameter N = 4; bus a[N](); leaf u(.p(a@[0:2])); endmodule",
+        "module top; mid m1(); mid #(.N(2)) m2(); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: {}",
+            columns[2],
+            reaches_past(
+                "2",
+                "[0:2]",
+                "instance array `a`",
+                "its elements are indexed from 0 to 1",
+                "a[0:2] in the instance `top.m2`"
+            )
+        )],
+    );
+    // The bound is a parameter of the connection's scope, read in each
+    // instance: the range and the port's dimension take it there.
+    let (_, design) = program(&[
+        "interface bus; wire x; endinterface",
+        "module leaf #(parameter W)(bus p[W]); wire w = p[0].x; endmodule",
+        "module mid; parameter N = 4; bus a[4](); leaf #(.W(N)) u(.p(a[0:N-1])); endmodule",
+        "module top; mid m1(); mid #(.N(2)) m2(); endmodule",
+    ]);
+    clean(&design);
+    // Each iteration of a loop that repeats the instantiation is compared
+    // with the extent of that iteration: the first that fails is named.
+    let (columns, design) = program(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+        "module top;",
+        "  for (genvar i = 1; i <= 3; i++) begin : g",
+        "    bus a[i*2]();",
+        "    leaf u(.p(a@[0:i+1]));",
+        "  end",
+        "endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:6:{}: error: {}",
+            columns[5],
+            reaches_past(
+                "2",
+                "[0:i+1]",
+                "instance array `a`",
+                "its elements are indexed from 0 to 1",
+                "a[0:i+1] in the generate block `top.g[1]`"
+            )
+        )],
+    );
+    // An interface port array forwarded through a port, an array of
+    // instances each taking the actual, and a hierarchical actual.
+    for (lines, line, index, range, what, values, written) in [
+        (
+            vec![
+                "interface bus; wire x; endinterface",
+                "module leaf(bus p[4]); wire w = p[0].x; endmodule",
+                "module mid(bus q[4]); leaf u(.p(q@[5:2])); endmodule",
+                "module top; bus a[4](); mid m(.q(a)); endmodule",
+            ],
+            3,
+            "5",
+            "[5:2]",
+            "interface port array `q`",
+            "its elements are indexed from 0 to 3",
+            "q[5:2]",
+        ),
+        (
+            vec![
+                "interface bus; wire x; endinterface",
+                "module leaf(bus p); wire w = p.x; endmodule",
+                "module top; bus a[4](); leaf u[4](.p(a@[5:2])); endmodule",
+            ],
+            3,
+            "5",
+            "[5:2]",
+            "instance array `a`",
+            "its elements are indexed from 0 to 3",
+            "a[5:2]",
+        ),
+        (
+            vec![
+                "interface bus; wire x; endinterface",
+                "module leaf(bus p[4]); wire w = p[0].x; endmodule",
+                "module sub; bus a[4](); endmodule",
+                "module top; sub s(); leaf u(.p(s.a@[5:2])); endmodule",
+            ],
+            4,
+            "5",
+            "[5:2]",
+            "instance array `a`",
+            "its elements are indexed from 0 to 3",
+            "s.a[5:2]",
+        ),
+    ] {
+        let (columns, design) = program(&lines);
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:{line}:{}: error: {}",
+                columns[line - 1],
+                reaches_past(index, range, what, values, written)
+            )],
+        );
+    }
+    // A hierarchical actual within the extent of the instance it is
+    // declared in is read.
+    clean(&resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+        "module sub; bus a[4](); endmodule\n",
+        "module top; sub s(); leaf u(.p(s.a[3:0])); endmodule\n",
+    )));
+    // A bound whose value the elaboration plan cannot read is not compared:
+    // one naming a parameter of a package and one that is not constant.
+    for (prefix, connection) in [
+        (
+            "package pk; parameter N = 3; endpackage\nimport pk::*;\n",
+            ".p(a[pk::N:0])",
+        ),
+        ("int r;\n", ".p(a[0:r])"),
+    ] {
+        clean(&resolve(&format!(
+            "{prefix}interface bus; wire x; endinterface\nmodule leaf(bus p[2]); wire w = p[0].x; endmodule\nmodule top; bus a[2](); leaf u({connection}); endmodule\n"
+        )));
+    }
+    // A range past the dimension is reported before the size it selects is
+    // compared with the port, and a range on a scalar instance keeps its
+    // diagnostic.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module leaf(bus p[6]); wire w = p[0].x; endmodule\n",
+            "module top; bus a[2](); leaf u(.p(a[0:5])); endmodule\n",
+        )),
+        &[&reaches_past(
+            "5",
+            "[0:5]",
+            "instance array `a`",
+            "its elements are indexed from 0 to 1",
+            "a[0:5]",
+        )],
+    );
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module leaf(bus p); wire w = p.x; endmodule\n",
+            "module top; bus a(); leaf u(.p(a[0:1])); endmodule\n",
+        )),
+        &["`a` is not an array and cannot be indexed (a[0:1])"],
+    );
+}
+
 #[test]
 fn a_dimension_the_elaboration_plan_cannot_read_is_not_compared() {
     // The value of a dimension comes from the elaboration plan, which reads
@@ -5233,7 +9653,7 @@ fn a_generic_port_connected_to_a_typed_port_is_checked_against_its_interface() {
 #[test]
 fn a_modport_of_an_interface_is_a_name_of_its_scope() {
     let design = resolve(
-        "interface bus; logic a; modport m (input a); endinterface module top(virtual bus.m v); endmodule",
+        "interface bus; logic a; modport m (input a); endinterface module top; virtual bus.m v; initial $display(v.a); endmodule",
     );
     clean(&design);
     let bus = element(&design, "bus");
@@ -8431,6 +12851,32 @@ fn positional_and_named_checker_connections_are_not_mixed() {
 }
 
 #[test]
+fn checker_and_bind_connections_report_independent_errors() {
+    let design = resolve(concat!(
+        "checker ck(input logic x); endchecker\n",
+        "module monitor(input logic v); endmodule\n",
+        "module leaf; logic x; endmodule\n",
+        "module top; logic x; leaf l();\n",
+        "  ck u(.x(x), x);\n",
+        "  ck w(.missing(x), .missing(x));\n",
+        "endmodule\n",
+        "bind leaf monitor m(.v(x), x);\n",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:5:15: error: positional and named port connections shall not be mixed in one instantiation of `ck`",
+            "t.sv:5:15: error: `ck` declares one port; ordered connection 2 (`x`) has no port",
+            "t.sv:6:9: error: port `missing` is not declared by `ck`",
+            "t.sv:6:22: error: port `missing` is not declared by `ck`",
+            "t.sv:6:22: error: port `missing` is connected more than once",
+            "t.sv:8:28: error: positional and named port connections shall not be mixed in one instantiation of `monitor`",
+            "t.sv:8:28: error: `monitor` declares one port; ordered connection 2 (`x`) has no port",
+        ]
+    );
+}
+
+#[test]
 fn a_checker_formal_connected_more_than_once_is_reported() {
     let design = resolve(concat!(
         "checker c(logic a, b); endchecker\n",
@@ -8656,6 +13102,168 @@ fn a_sequence_a_property_and_a_let_are_scopes_their_bodies_are_read_in() {
         .map(|reference| reference.scope)
         .collect();
     assert_eq!(reads, vec![scope_of("s"); 2]);
+}
+
+/// A formal argument of a `let`, a property or a sequence that writes no
+/// type, and one declared `untyped`, has the type of the actual at each
+/// use (IEEE 1800 §11.12, §16.8, §16.12): a member of it, a call included,
+/// is read there and not in the declaration, so nothing is reported. Before,
+/// each read was reported as one no variable has.
+#[test]
+fn a_member_of_an_untyped_formal_of_a_let_a_property_or_a_sequence_is_not_reported() {
+    let t = "typedef struct packed { logic [7:0] x; } T;\n";
+    for program in [
+        "module top; let f(a) = a.x; initial $display(f(1)); endmodule\n",
+        "module top; let f(a) = a.x[3:0] + a.x.y + a.m(); endmodule\n",
+        "module top; let f(untyped a) = a.x; endmodule\n",
+        "module top; let f(untyped a, b) = a.x + b.x; endmodule\n",
+        "module top; let f(a, untyped b) = a.x + b.x; endmodule\n",
+        "module top; T u; let f(a, T c, untyped d) = a.x + c.x + d.x; initial $display(f(u, u, u)); endmodule\n",
+        "module top; let f(a) = a.x; task t; let g(b) = b.x; endtask endmodule\n",
+        "module top; logic clk; property p(b); @(posedge clk) b.x |-> b.x; endproperty endmodule\n",
+        "module top; logic clk; property p(b, T a); @(posedge clk) b.x |-> a.x; endproperty endmodule\n",
+        "module top; logic clk; property p(T a, untyped b); @(posedge clk) a.x |-> b.x; endproperty endmodule\n",
+        "module top; logic clk; sequence s(b); b.x ##1 b.x; endsequence endmodule\n",
+        "module top; logic clk; sequence s(b, T a); b.x ##1 a.x; endsequence endmodule\n",
+        "module top; logic clk; sequence s(T a, untyped b); a.x ##1 b.x; endsequence endmodule\n",
+    ] {
+        let design = resolve(&format!("{t}{program}"));
+        clean(&design);
+    }
+}
+
+/// A formal of a checker that writes no type is untyped (IEEE 1800 §17.2,
+/// §16.8): the direction alone writes none, as do `untyped`, a first bare
+/// formal and a formal after an untyped one. It has the type of the actual
+/// at each instance, so a member of it is not read in the checker.
+#[test]
+fn a_member_of_an_untyped_formal_of_a_checker_is_not_reported() {
+    let t = "typedef struct packed { logic [7:0] x; } T;\n";
+    for (formals, read, actuals) in [
+        ("a", "a.x |-> a.x", "clk"),
+        ("untyped a", "a.x |-> a.x", "clk"),
+        ("input a", "a.x |-> a.x", "clk"),
+        ("(* keep *) a", "a.x |-> a.x", "clk"),
+        ("untyped a, b", "b.x |-> b.x", "clk, clk"),
+        ("a, b", "b.x |-> b.x", "clk, clk"),
+        ("T a, untyped b", "b.x |-> b.x", "clk, clk"),
+    ] {
+        let program = format!(
+            "{t}module top; logic clk; checker c({formals}); \
+             assert property (@(posedge clk) {read}); endchecker c ck({actuals}); endmodule\n"
+        );
+        clean(&resolve(&program));
+    }
+}
+
+/// A type written in the port list of a property, a sequence or a checker
+/// applies to each formal after it up to the next type, an attributed one
+/// included (IEEE 1800 §16.8): `property p(T a, b)` gives `b` the type `T`,
+/// so a member of `b` is read and one `T` lacks is reported. After a
+/// built-in type, `T a, bit c, b`, the formal is of that type and a member
+/// is reported.
+#[test]
+fn a_bare_formal_after_a_typed_one_in_a_property_a_sequence_or_a_checker_takes_its_type() {
+    let t = "typedef struct packed { logic [7:0] x; } T;\n";
+    let assertion =
+        |declaration: &str| format!("{t}module top; logic clk; {declaration}endmodule\n");
+    for declaration in [
+        "property p(T a, b); @(posedge clk) a.x |-> b.x; endproperty\n",
+        "property p(T a, (* keep *) b); @(posedge clk) a.x |-> b.x; endproperty\n",
+        "sequence s(T a, b); a.x ##1 b.x; endsequence\n",
+        "sequence s(T a, (* keep *) b); a.x ##1 b.x; endsequence\n",
+    ] {
+        let design = resolve(&assertion(declaration));
+        clean(&design);
+        assert!(
+            matches!(target(&design, "b.x"), Target::Member(_)),
+            "{declaration}"
+        );
+    }
+    let checker = |formals: &str, read: &str, actuals: &str| {
+        format!(
+            "{t}module top; logic clk; checker c({formals}); \
+             assert property (@(posedge clk) {read}); endchecker c ck({actuals}); endmodule\n"
+        )
+    };
+    for program in [
+        checker("T a, b", "b.x |-> b.x", "clk, clk"),
+        checker("T a, (* keep *) b", "b.x |-> b.x", "clk, clk"),
+    ] {
+        let design = resolve(&program);
+        clean(&design);
+        assert!(
+            matches!(target(&design, "b.x"), Target::Member(_)),
+            "{program}"
+        );
+    }
+    for (program, said) in [
+        (
+            assertion("property p(T a, b); @(posedge clk) b.nope; endproperty\n"),
+            "`b` is a variable and has no member `nope` (b.nope)",
+        ),
+        (
+            assertion("sequence s(T a, b); b.nope; endsequence\n"),
+            "`b` is a variable and has no member `nope` (b.nope)",
+        ),
+        (
+            checker("T a, b", "b.nope |-> clk", "clk, clk"),
+            "`b` is an input port and has no member `nope` (b.nope)",
+        ),
+        (
+            assertion("property p(T a, bit c, b); @(posedge clk) b.x; endproperty\n"),
+            "`b` is a variable and has no member `x` (b.x)",
+        ),
+        (
+            assertion("sequence s(T a, bit c, b); b.x; endsequence\n"),
+            "`b` is a variable and has no member `x` (b.x)",
+        ),
+        (
+            checker("T a, bit c, b", "b.x |-> clk", "clk, clk, clk"),
+            "`b` is an input port and has no member `x` (b.x)",
+        ),
+    ] {
+        one_error(&resolve(&program), &[said]);
+    }
+}
+
+/// A formal argument of a task or a function that writes no type is `logic`
+/// (IEEE 1800 §13.3), and a formal of a `let`, a property, a sequence or a
+/// checker that writes a type has it: a member no such type has is reported.
+#[test]
+fn a_member_of_a_formal_that_has_a_type_is_still_reported() {
+    let t = "typedef struct packed { logic [7:0] x; } T;\n";
+    for (program, said) in [
+        (
+            "module top; function f(a, b); return b.x; endfunction endmodule\n".to_owned(),
+            "`b` is a variable and has no member `x` (b.x)",
+        ),
+        (
+            "module top; task t; input a; $display(a.x); endtask endmodule\n".to_owned(),
+            "`a` is a variable and has no member `x` (a.x)",
+        ),
+        (
+            "module top; let f(bit a) = a.x; endmodule\n".to_owned(),
+            "`a` is a variable and has no member `x` (a.x)",
+        ),
+        (
+            format!("{t}module top; let f(T a) = a.nope; endmodule\n"),
+            "`a` is a variable and has no member `nope` (a.nope)",
+        ),
+        (
+            "module top; logic clk; property p(sequence s); s.x; endproperty endmodule\n"
+                .to_owned(),
+            "`s` is a variable and has no member `x` (s.x)",
+        ),
+        (
+            "module top; logic clk; checker c(event e); \
+             assert property (@(posedge clk) e.x |-> clk); endchecker c ck(clk); endmodule\n"
+                .to_owned(),
+            "`e` is an input port and has no member `x` (e.x)",
+        ),
+    ] {
+        one_error(&resolve(&program), &[said]);
+    }
 }
 
 // ---- the other language
@@ -8932,6 +13540,607 @@ fn dotted_package_paths_cannot_expose_private_imports() {
         target(&design, "q::W"),
         Target::Symbol(design.symbols_of(body(&design, "q"))["W"]),
     );
+}
+
+// ---- the package name space (§3.13, §23.7.1)
+
+/// The package every program of the package name space follows.
+const PACKAGE_P: &str = "package p; parameter int N = 3; endpackage\n";
+
+/// The diagnostic of a simple name that only a package has.
+fn names_a_package(name: &str) -> String {
+    format!(
+        "`{name}` is a package, which a simple name does not refer to: its names are read with `::` or through an import (§3.13, §26.3)"
+    )
+}
+
+/// The diagnostic of `::` after a name the scope rules resolve to
+/// `what`, where a package has that name too.
+fn hides_a_package(name: &str, what: &str, path: &str) -> String {
+    format!(
+        "`{name}` is {what}; `::` needs a package, a type or a class, and this declaration hides package `{name}`: a prefix the scope rules resolve is not looked up among the packages (§23.7.1) ({path})"
+    )
+}
+
+/// The package name space is apart from the name spaces the search of a
+/// simple name reads (IEEE 1800 §3.13): a package is not a value, and the
+/// name is reported where it is read.
+#[test]
+fn a_simple_name_does_not_find_a_package() {
+    let program = format!("{PACKAGE_P}module top; int x = p; endmodule\n");
+    one_error_at(&program, 2, "p; endmodule", &[names_a_package("p")]);
+    assert_eq!(reference(&resolve(&program), "p").target, None);
+    // Each read in a procedural block is reported.
+    let design = resolve(&format!(
+        "{PACKAGE_P}module top; int x; initial begin x = p; $display(p); end endmodule\n"
+    ));
+    assert_eq!(
+        rendered(&design),
+        vec![
+            format!("t.sv:2:38: error: {}", names_a_package("p")),
+            format!("t.sv:2:50: error: {}", names_a_package("p")),
+        ]
+    );
+    // A name nothing declares, a package included, is reported as before.
+    one_error(
+        &resolve("module top; int x = q; endmodule\n"),
+        &["`q` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import"],
+    );
+}
+
+/// A package is none of the declarations of `$unit` (IEEE 1800 §3.13), so
+/// the bind that does not see them (§23.11) reports a package name for
+/// what it is.
+#[test]
+fn a_bind_reports_a_package_name_as_a_package() {
+    let program = format!(
+        concat!(
+            "{}module child #(int W = 1); endmodule\n",
+            "module m; endmodule\n",
+            "module top; m a(); endmodule\n",
+            "bind m child #(.W(p)) u();\n",
+        ),
+        PACKAGE_P
+    );
+    one_error_at(&program, 5, "p))", &[names_a_package("p")]);
+    assert!(!resolve(&program)
+        .render()
+        .contains("declared in the compilation unit"));
+    // A variable of `$unit` with the name of a package is a declaration of
+    // the compilation unit, and is reported as one.
+    let design = resolve(&format!(
+        concat!(
+            "{}int p;\n",
+            "module child #(int W = 1); endmodule\n",
+            "module m; endmodule\n",
+            "module top; m a(); endmodule\n",
+            "bind m child #(.W(p)) u();\n",
+        ),
+        PACKAGE_P
+    ));
+    one_error(
+        &design,
+        &["t.sv:6:19: error: `p` is declared in the compilation unit: a `bind` directive reads its names in its target scope, which does not see the declarations of `$unit` (§23.11)"],
+    );
+}
+
+/// A declaration of the compilation unit is in another name space than a
+/// package (IEEE 1800 §3.13), so one that shares the name of a package is
+/// no redeclaration, and a simple name is that declaration.
+#[test]
+fn a_declaration_of_the_unit_can_share_the_name_of_a_package() {
+    let design = resolve(&format!(
+        "{PACKAGE_P}int p;\nmodule top; int x = p; initial $display(x); endmodule\n"
+    ));
+    clean(&design);
+    let variable = design.symbols_of(design.unit())["p"];
+    assert_eq!(design.symbol(variable).kind, SymbolKind::Var);
+    assert_eq!(
+        read_in_scope(&design, body(&design, "top"), "p"),
+        vec![Some(Target::Symbol(variable))]
+    );
+    // Before the package as after it.
+    let design = resolve(&format!(
+        "int p;\n{PACKAGE_P}module top; int x = p; initial $display(x); endmodule\n"
+    ));
+    clean(&design);
+    // A class of the compilation unit: the scope rules resolve the name
+    // before `::`, which is then the class (§23.7.1).
+    let design = resolve(&format!(
+        "{PACKAGE_P}class p; static int M = 7; endclass\nmodule top; int x = p::M; endmodule\n"
+    ));
+    clean(&design);
+    let class = design
+        .elements()
+        .iter()
+        .find(|element| element.kind == ElementKind::Class && element.name == "p")
+        .expect("the class `p`");
+    assert_eq!(
+        target(&design, "p::M"),
+        Target::Symbol(design.symbols_of(class.scope)["M"])
+    );
+    // The package name space holds one package of a name.
+    one_error(
+        &resolve("package p; endpackage\npackage p; endpackage\nmodule top; endmodule\n"),
+        &["t.sv:2:1: error: `p` is already declared in this scope as a design element; the first declaration is at 1:1"],
+    );
+}
+
+/// "If the prefix name can be resolved using the normal scope resolution
+/// rules, the `::` shall denote the class scope resolution operator.
+/// Otherwise the `::` shall denote the package scope resolution operator"
+/// (IEEE 1800 §23.7.1): a variable or a parameter a nearer scope declares
+/// is what the name before `::` is, and it is no class (§8.23), though a
+/// package has the name.
+#[test]
+fn a_name_the_scope_rules_resolve_is_not_a_package_before_the_scope_operator() {
+    for (declaration, what) in [
+        ("int p;", "a variable"),
+        ("parameter int p = 5;", "a parameter"),
+    ] {
+        let program = format!(
+            "{PACKAGE_P}module top; {declaration} int x = p::N; initial $display(x); endmodule\n"
+        );
+        one_error_at(&program, 2, "p::N", &[hides_a_package("p", what, "p::N")]);
+        assert_eq!(reference(&resolve(&program), "p::N").target, None);
+    }
+    // A variable of the compilation unit is found by the same rules.
+    let program = format!("{PACKAGE_P}int p;\nmodule top; int x = p::N; endmodule\n");
+    one_error_at(
+        &program,
+        3,
+        "p::N",
+        &[hides_a_package("p", "a variable", "p::N")],
+    );
+    // A declaration that follows the name is not visible to it (§6.5), so
+    // the scope rules do not resolve the name and it is the package.
+    let design = resolve(&format!(
+        "{PACKAGE_P}module top; int x = p::N; int p; endmodule\n"
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "p::N"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["N"])
+    );
+    // With no package of the name, the report says nothing of one.
+    one_error(
+        &resolve("module top; int p; int x = p::N; endmodule\n"),
+        &["`p` is a variable; `::` needs a package, a type or a class (p::N)"],
+    );
+}
+
+/// What held before the package name space was set apart: a package is
+/// named before `::` where nothing else has its name, an import names a
+/// package whatever the scope declares (A.2.1.3), a class a nearer scope
+/// declares is what `::` reads, and `.` does not read a package.
+#[test]
+fn a_package_is_named_before_the_scope_operator_and_in_an_import() {
+    let design = resolve(&format!(
+        "{PACKAGE_P}module top; int x = p::N; initial $display(x); endmodule\n"
+    ));
+    clean(&design);
+    let parameter = design.symbols_of(body(&design, "p"))["N"];
+    assert_eq!(target(&design, "p::N"), Target::Symbol(parameter));
+    let design = resolve(&format!(
+        "{PACKAGE_P}module top; int p; int x = p; import p::*; int y = N; initial $display(x, y); endmodule\n"
+    ));
+    clean(&design);
+    let top = body(&design, "top");
+    assert_eq!(
+        read_in_scope(&design, top, "p"),
+        vec![Some(Target::Symbol(design.symbols_of(top)["p"]))]
+    );
+    assert_eq!(
+        read_in_scope(&design, top, "N"),
+        vec![Some(Target::Symbol(parameter))]
+    );
+    let design = resolve(&format!(
+        "{PACKAGE_P}module top; class p; static int M = 7; endclass int x = p::M; initial $display(x); endmodule\n"
+    ));
+    clean(&design);
+    let class = design
+        .elements()
+        .iter()
+        .find(|element| element.kind == ElementKind::Class && element.name == "p")
+        .expect("the class `p`");
+    assert_eq!(
+        target(&design, "p::M"),
+        Target::Symbol(design.symbols_of(class.scope)["M"])
+    );
+    let program = format!("{PACKAGE_P}module top; int x = p.N; initial $display(x); endmodule\n");
+    one_error(
+        &resolve(&program),
+        &[
+            "t.sv:2:",
+            "`p` is a package; its names are read with `::` (p.N)",
+        ],
+    );
+    assert_eq!(reference(&resolve(&program), "p.N").target, None);
+    // An import of a header names its package as one of the body does, and
+    // a package it does not find is reported once.
+    let design = resolve(&format!(
+        "{PACKAGE_P}module top import p::*; (); int y = N; endmodule\n"
+    ));
+    clean(&design);
+    assert_eq!(
+        read_in_scope(&design, body(&design, "top"), "N"),
+        vec![Some(Target::Symbol(parameter))]
+    );
+    one_error(
+        &resolve("module top import nosuch::*; (); endmodule\n"),
+        &["t.sv:1:19: error: `nosuch` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import"],
+    );
+}
+
+/// The package that declares the class the first name written as `text`
+/// denotes; `None` for a class no package declares.
+fn package_of_class(design: &Design, text: &str) -> Option<String> {
+    let (Target::Symbol(id) | Target::Member(id)) = target(design, text) else {
+        panic!("{text:?} names no declaration");
+    };
+    let symbol = design.symbol(id);
+    assert!(
+        matches!(symbol.kind, SymbolKind::Element(class)
+            if design.element_by_id(class).kind == ElementKind::Class),
+        "{text:?} is {}",
+        symbol.kind.as_str()
+    );
+    let scope = design.scope(symbol.scope);
+    (scope.kind == ScopeKind::Package).then(|| scope.name.clone().unwrap())
+}
+
+/// The built-in package `std` is imported into every compilation unit (IEEE
+/// 1800-2017 §26.7), so its classes are types and names before `::` with no
+/// declaration of the user, and `std` is a package an import names.
+#[test]
+fn the_classes_of_std_are_found_without_a_declaration() {
+    for program in [
+        "module top; process p; mailbox #(int) m; semaphore s; endmodule",
+        "module top; std::mailbox #(int) m = new; std::semaphore s = new(1); endmodule",
+        "module top; initial begin process p; p = process::self(); end endmodule",
+        "module top; import std::*; endmodule",
+        "module top; import std::process; process p; endmodule",
+        "module top; $unit::mailbox #(int) m; initial $unit::process::self().kill(); endmodule",
+        // With no type argument a mailbox takes a message of any type (§15.4.9).
+        "module top; mailbox m = new; initial begin int i; string s; m.put(i); m.get(s); end endmodule",
+        // A type wherever the grammar has one.
+        "module top; typedef mailbox #(string) box; box b = new; initial b.put(\"\"); endmodule",
+        "module top; process p = process'(null); int a[process]; initial $display($bits(process)); endmodule",
+        "class C #(type T = process); T t; endclass module top; C c; C #(semaphore) d; C #(.T(mailbox #(int))) e; initial c.t.kill(); endmodule",
+        "module sub #(type T = int); T t; endmodule module top; sub #(process) a(); sub #(.T(std::semaphore)) b(); endmodule",
+        "module sub #(type T = int); mailbox #(T) m = new; T t; initial m.get(t); endmodule module top; sub #(byte) a(); endmodule",
+        "class C; extern function process get(); endclass function process C::get(); return process::self(); endfunction module top; C c; initial c.get().kill(); endmodule",
+        // A class of `std` is a base class (§15.2).
+        "class S extends semaphore; function new(); super.new(1); endfunction endclass class M extends std::mailbox #(int); endclass module top; S s = new; M m = new; initial begin s.get(); m.put(1); end endmodule",
+        // A package reads and exports the names as those of any package.
+        "package p; import std::*; export std::*; semaphore s; endpackage module top; import p::*; semaphore s; endmodule",
+        "package p; class J; process p; mailbox #(J) all = new; endclass endpackage module top; p::J j; initial begin j.p.kill(); j.all.put(j); end endmodule",
+        // The module of the name is in another name space (§3.13).
+        "module process; endmodule module top; process u(); process p; initial p = process::self(); endmodule",
+    ] {
+        clean(&resolve(program));
+    }
+    let design = resolve("module top; process p; std::process q; endmodule");
+    assert_eq!(package_of_class(&design, "process").as_deref(), Some("std"));
+    assert_eq!(target(&design, "process"), target(&design, "std::process"));
+}
+
+/// The methods §15.3, §15.4 and §9.7 give the classes of `std`, with the
+/// three of `process` that Annex G leaves out, and the states of a process.
+/// Another name is reported once, where it is written.
+#[test]
+fn the_members_of_the_classes_of_std_are_read_and_no_other_name_is() {
+    let program = "\
+module top;
+  semaphore s = new(1);
+  mailbox #(int) m = new(4);
+  process p;
+  process::state q;
+  int i;
+  string r;
+  initial begin
+    s.put(); s.put(2); s.get(); s.get(2); i = s.try_get(); i = s.try_get(2);
+    m.put(1); i = m.try_put(1); m.get(i); i = m.try_get(i); m.peek(i); i = m.try_peek(i); i = m.num();
+    p = process::self(); q = p.status(); p.kill(); p.await(); p.suspend(); p.resume();
+    p.srandom(1); r = p.get_randstate(); p.set_randstate(r);
+    if (q == process::FINISHED || q == process::RUNNING || q == process::WAITING) $display(q.name());
+    if (p.status() inside {process::SUSPENDED, process::KILLED}) q = process::state'(0);
+  end
+endmodule
+";
+    clean(&resolve(program));
+    for (body, at, message) in [
+        (
+            "semaphore s; initial s.peek(1);",
+            "peek",
+            "has no member `peek` (s.peek)",
+        ),
+        (
+            "mailbox #(int) m; initial m.size();",
+            "size",
+            "has no member `size` (m.size)",
+        ),
+        (
+            "mailbox m; initial m.size();",
+            "size",
+            "has no member `size` (m.size)",
+        ),
+        (
+            "process p; initial p.stop();",
+            "stop",
+            "has no member `stop` (p.stop)",
+        ),
+        (
+            "initial process::stop();",
+            "stop",
+            "`stop` is not declared in class `process` (process::stop)",
+        ),
+        (
+            "int i = process::STOPPED;",
+            "STOPPED",
+            "`STOPPED` is not declared in class `process`",
+        ),
+        (
+            "int a; initial std::nosuch(a);",
+            "nosuch",
+            "`nosuch` is not exported by package `std` (std::nosuch)",
+        ),
+        (
+            "std::nosuch a;",
+            "nosuch",
+            "`nosuch` is not exported by package `std` (std::nosuch)",
+        ),
+        (
+            "import std::nosuch;",
+            "std::nosuch",
+            "`nosuch` is not exported by package `std`",
+        ),
+        (
+            "int a = std;",
+            "std",
+            "`std` is a package, which a simple name does not refer to",
+        ),
+    ] {
+        let program = format!("module top; {body} endmodule");
+        one_error_at(&program, 1, at, &[message.to_owned()]);
+    }
+}
+
+/// The names of `std` are available "unless they are redefined by user code"
+/// (IEEE 1800-2017 §26.7): a declaration of the scope, of `$unit` or of a
+/// user package, imported by name or by wildcard, comes first, and `std::`
+/// still names the built-in class.
+#[test]
+fn a_user_declaration_comes_before_the_class_of_std() {
+    const P: &str = "package p; class mailbox; int k; endclass endpackage ";
+    let body = "mailbox m = new; std::mailbox #(int) b = new; initial begin m.k = 1; b.put(1); end";
+    for (program, package) in [
+        (format!("module top; class mailbox; int k; endclass {body} endmodule"), None),
+        (format!("module top; {body} class mailbox; int k; endclass endmodule"), None),
+        (format!("class mailbox; int k; endclass module top; {body} endmodule"), None),
+        (format!("typedef class mailbox; module top; {body} endmodule class mailbox; int k; endclass"), None),
+        (format!("{P}module top; import p::*; {body} endmodule"), Some("p")),
+        (format!("{P}module top; import p::mailbox; {body} endmodule"), Some("p")),
+        (format!("{P}import p::*; module top; {body} endmodule"), Some("p")),
+        (format!("{P}import p::mailbox; module top; {body} endmodule"), Some("p")),
+        // An import of `std` in an outer scope is no nearer than it was.
+        (format!("{P}import std::*; module top; import p::*; {body} endmodule"), Some("p")),
+    ] {
+        let design = resolve(&program);
+        clean(&design);
+        let read = package_of_class(&design, "mailbox");
+        assert_eq!(read.as_deref(), package, "{program}");
+        let built_in = package_of_class(&design, "std::mailbox");
+        assert_eq!(built_in.as_deref(), Some("std"), "{program}");
+    }
+    for program in [
+        "module top; int process; initial process = 1; std::process p; endmodule",
+        "module top; typedef int semaphore; semaphore a; initial a = 1; endmodule",
+        "module top; event process; initial -> process; endmodule",
+        "module process(input a); endmodule module top; wire a; process process(a); endmodule",
+        "module sub; initial process.k = 1; endmodule module process; int k; sub s(); endmodule",
+        "interface mailbox; logic d; endinterface module sub(mailbox m); initial m.d = 1; endmodule module top; mailbox m(); sub s(m); endmodule",
+        "package process; int k; endpackage module top; initial process::k = 1; endmodule",
+        "package std; int k; endpackage module top; initial std::k = 1; semaphore s; endmodule",
+        // The name of `std` is read before the later declaration of the
+        // module, which is of another scope than the import (§26.3, §26.7).
+        "module top; mailbox #(int) m; int mailbox; initial begin mailbox = 1; m.put(mailbox); end endmodule",
+    ] {
+        clean(&resolve(program));
+    }
+}
+
+/// `std` is no wildcard import that makes a name of a user package
+/// ambiguous, and it is not listed where two user packages do (§26.3).
+#[test]
+fn std_is_not_among_the_packages_of_an_ambiguous_name() {
+    one_error(
+        &resolve(
+            "package p; class mailbox; endclass endpackage package q; class mailbox; endclass endpackage import p::*; import q::*; module top; mailbox m; endmodule",
+        ),
+        &["`mailbox` is ambiguous: it is exported by `p` and `q`"],
+    );
+}
+
+/// A declaration or an import of the compilation unit that follows a use is
+/// illegal where the use read the name of `std` there (IEEE 1800-2017
+/// §26.3), so the use is reported and no class of `std` is read in silence.
+#[test]
+fn a_class_of_the_unit_declared_after_its_use_is_not_read_as_that_of_std() {
+    for (program, message) in [
+        (
+            "module top; mailbox m; endmodule class mailbox; endclass",
+            "`mailbox` is used before its declaration",
+        ),
+        (
+            "package p; class mailbox; endclass endpackage mailbox m; import p::mailbox; module top; endmodule",
+            "`mailbox` is not declared",
+        ),
+    ] {
+        one_error(&resolve(program), &[message]);
+    }
+}
+
+/// A class of `std` is read where the grammar has a type or a name before
+/// `::`. A variable, a net or a subroutine left undeclared, or declared
+/// after its use, is reported though `std` has a class of its name.
+#[test]
+fn an_undeclared_variable_is_not_taken_for_a_class_of_std() {
+    for (program, message) in [
+        (
+            "module top; int x; initial x = process; endmodule",
+            "`process` is not declared",
+        ),
+        (
+            "module top; initial process = 1; endmodule",
+            "`process` is not declared",
+        ),
+        (
+            "module top; initial process(1); endmodule",
+            "`process` is not declared",
+        ),
+        (
+            "module top; initial disable process; endmodule",
+            "`process` is not declared",
+        ),
+        (
+            "module top; initial mailbox.put(1); endmodule",
+            "`mailbox` is not declared",
+        ),
+        (
+            "module top; wire a; assign process = a; endmodule",
+            "`process` is not declared",
+        ),
+        (
+            "module top; initial process = 1; int process; endmodule",
+            "`process` is used before its declaration",
+        ),
+        (
+            "module sub(input process); endmodule module top; sub s(.*); endmodule",
+            "`.*` finds no `process` in scope",
+        ),
+        (
+            "module sub(input process); endmodule module top; sub s(.process); endmodule",
+            "`process` is not declared",
+        ),
+        (
+            "module top; mailbox m(); endmodule",
+            "unknown module type `mailbox`",
+        ),
+    ] {
+        one_error(&resolve(program), &[message]);
+    }
+}
+
+/// IEEE 1364 has no packages, so a file read as Verilog-2005 has no `std`,
+/// and `process` is a name like another there, also beside a file read as
+/// IEEE 1800 that uses the package.
+#[test]
+fn a_verilog_2005_file_has_no_package_std() {
+    let verilog = "module v; process p; initial $display(std, $bits(process)); endmodule";
+    let system = "module top; v u(); process p; initial p = process::self(); endmodule";
+    let expected = [
+        "v.v:1:11: error: `process` is not declared: no declaration in this scope",
+        "v.v:1:39: error: `std` is not declared: no declaration in this scope",
+        "v.v:1:50: error: `process` is not declared: no declaration in this scope",
+    ];
+    let alone = Design::resolve(vec![SourceFile::verilog2005("v.v", verilog)]);
+    let mixed = Design::resolve(vec![
+        SourceFile::systemverilog("top.sv", system),
+        SourceFile::verilog2005("v.v", verilog),
+    ]);
+    for design in [&alone, &mixed] {
+        let found = rendered(design);
+        assert_eq!(found.len(), expected.len(), "{}", found.join("\n"));
+        for (found, expected) in found.iter().zip(expected) {
+            assert!(found.starts_with(expected), "{found}");
+        }
+    }
+    assert_eq!(mixed.lookup(body(&mixed, "v"), "process"), None);
+    assert!(mixed.lookup(body(&mixed, "top"), "process").is_some());
+}
+
+/// An object of `process` is created with its process: a call of `new` is
+/// an error, and so is a class that extends it (IEEE 1800-2017 §9.7).
+#[test]
+fn a_process_is_neither_constructed_nor_extended() {
+    one_error_at(
+        "module top; process p = new; endmodule",
+        1,
+        "new",
+        &["`new` is `local` in the class `process`".to_owned()],
+    );
+    for (declared, base) in [
+        ("", "process"),
+        ("", "std::process"),
+        ("typedef process pt; ", "pt"),
+    ] {
+        one_error(
+            &resolve(&format!(
+                "{declared}class C extends {base}; endclass module top; C c; endmodule"
+            )),
+            &[&format!(
+                "`{base}` is the built-in class `process`, which cannot be extended (§9.7)"
+            )],
+        );
+    }
+    clean(&resolve(
+        "class process; endclass class C extends process; endclass module top; C c = new; endmodule",
+    ));
+}
+
+/// "Declarations present or imported into $unit are not visible in the bind
+/// statement" (IEEE 1800-2017 §23.11), and `std` is imported there (§26.7);
+/// a name after `std::` is searched in no scope.
+#[test]
+fn a_bind_directive_sees_a_class_of_std_after_its_package_alone() {
+    let program = |actual: &str| {
+        format!("module sub #(type T = int); endmodule module m; endmodule module top; m a(); bind m sub #(.T({actual})) s(); endmodule")
+    };
+    clean(&resolve(&program("std::process")));
+    one_error(
+        &resolve(&program("process")),
+        &["`process` is not declared: a `bind` directive reads its names in its target scope"],
+    );
+}
+
+/// The declaration of a method outside its class is in the scope of the
+/// class (IEEE 1800 §8.24), which for a class of `std` no file is.
+#[test]
+fn a_method_of_a_class_of_std_is_not_declared_by_the_design() {
+    for name in ["semaphore::put", "std::semaphore::put", "mailbox::nosuch"] {
+        one_error(
+            &resolve(&format!(
+                "function void {name}(int k); endfunction module top; endmodule"
+            )),
+            &[&format!(
+                "`{name}` is declared in another scope than the class"
+            )],
+        );
+    }
+}
+
+/// `Design::lookup` finds a class of `std` last, and what a design says of
+/// its files has none of the names of the package.
+#[test]
+fn a_design_lists_the_names_of_its_files_and_not_those_of_std() {
+    let design = resolve("module top; process p; endmodule");
+    let class = design.lookup(body(&design, "top"), "process").unwrap();
+    assert_eq!(target(&design, "process"), Target::Symbol(class));
+    assert_eq!(design.lookup(design.unit(), "process"), Some(class));
+    let names: Vec<_> = design
+        .references()
+        .iter()
+        .map(|name| name.node.text())
+        .collect();
+    assert_eq!(names, ["process"]);
+    assert!(design.to_string().starts_with("1 files, "), "{design}");
+    // A design that names nothing of the package does not hold it.
+    let design = resolve("module top; int x; endmodule");
+    assert_eq!(design.element("std").map(|package| &package.name), None);
+    let design = resolve("class process; endclass module top; process p; endmodule");
+    let class = design.symbols_of(design.unit())["process"];
+    assert_eq!(design.lookup(body(&design, "top"), "process"), Some(class));
 }
 
 #[test]
@@ -9500,6 +14709,577 @@ fn a_method_of_a_nested_class_is_not_declared_outside_the_class_that_declares_it
     }
 }
 
+// A class is named through a scope in a declaration outside the class (IEEE
+// 1800 §8.24, §26.2, A.1.4, A.2.2.2): through the class that declares it,
+// `function int C::D::m()` inside `C`, or through its package, `function int
+// pk::G::f()`. The name is read where the declaration is, and the
+// declaration is in the scope of the class that declares the method.
+#[test]
+fn a_method_declared_outside_its_class_is_named_through_its_package() {
+    let design = resolve(concat!(
+        "package pk;\n",
+        "  localparam int k = 3;\n",
+        "  class G;\n",
+        "    int p = 1;\n",
+        "    extern function int f(int i, int j = 2);\n",
+        "  endclass\n",
+        "  function int pk::G::f(int i, int j = 2);\n",
+        "    int l = 1;\n",
+        "    return i + j + l + p + k;\n",
+        "  endfunction\n",
+        "  class Outer;\n",
+        "    class Inner;\n",
+        "      extern function int m();\n",
+        "    endclass\n",
+        "    function int pk::Outer::Inner::m();\n",
+        "      begin : b end\n",
+        "      return 7;\n",
+        "    endfunction\n",
+        "  endclass\n",
+        "endpackage\n",
+        "module top; initial begin automatic pk::G h = new; $display(h.f(1)); end endmodule",
+    ));
+    clean(&design);
+    let names = design.symbols_of(design.element_by_id(element(&design, "pk")).scope);
+    let SymbolKind::Element(g) = design.symbol(names["G"]).kind else {
+        panic!("`G` is not a class");
+    };
+    let g = design.element_by_id(g);
+    let g_names = design.symbols_of(g.scope);
+    let f = design.symbol(g_names["f"]).members.unwrap();
+    let locals = design.symbols_of(f);
+    for (name, declared) in [
+        ("p", g_names["p"]),
+        ("k", names["k"]),
+        ("l", locals["l"]),
+        ("i", locals["i"]),
+        ("j", locals["j"]),
+    ] {
+        assert_eq!(target(&design, name), Target::Symbol(declared), "{name}");
+    }
+    // The name of the class through its package is a reference to the class.
+    assert_eq!(
+        reference(&design, "pk::G::f").target,
+        Some(Target::Symbol(names["G"]))
+    );
+    // A nested class is named through its package and the class that
+    // declares it, in the scope of that class; its body is the prototype's.
+    let SymbolKind::Element(outer) = design.symbol(names["Outer"]).kind else {
+        panic!("`Outer` is not a class");
+    };
+    let outer = design.element_by_id(outer);
+    let outer_names = design.symbols_of(outer.scope);
+    assert_eq!(
+        reference(&design, "pk::Outer::Inner::m").target,
+        Some(Target::Symbol(outer_names["Inner"]))
+    );
+    let SymbolKind::Element(inner) = design.symbol(outer_names["Inner"]).kind else {
+        panic!("`Inner` is not a class");
+    };
+    let inner = design.element_by_id(inner);
+    let m = design
+        .symbol(design.symbols_of(inner.scope)["m"])
+        .members
+        .unwrap();
+    let block = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.name.as_deref() == Some("b"))
+        .unwrap();
+    assert_eq!(design.scopes()[block].parent, Some(m));
+    assert_eq!(inner.scopes, [inner.scope, m, block]);
+    // The same through the class that declares the nested class, with no
+    // package: the body is the prototype's, and its names are read in the
+    // nested class.
+    let design = resolve(concat!(
+        "class C;\n",
+        "  static int q = 1;\n",
+        "  class D;\n",
+        "    int r = 2;\n",
+        "    extern function int m();\n",
+        "  endclass\n",
+        "  function int C::D::m(); return q + r; endfunction\n",
+        "endclass\n",
+        "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule",
+    ));
+    clean(&design);
+    let c = design.symbols_of(body(&design, "C"));
+    let SymbolKind::Element(d) = design.symbol(c["D"]).kind else {
+        panic!("`D` is not a class");
+    };
+    let d_names = design.symbols_of(design.element_by_id(d).scope);
+    assert_eq!(
+        reference(&design, "C::D::m").target,
+        Some(Target::Symbol(c["D"]))
+    );
+    assert_eq!(target(&design, "r"), Target::Symbol(d_names["r"]));
+    assert_eq!(target(&design, "q"), Target::Symbol(c["q"]));
+    // Inside the outer class, the declaration follows the nested class.
+    one_error_at(
+        concat!(
+            "class C;\n",
+            "  function int C::D::m(); return 1; endfunction\n",
+            "  class D; extern function int m(); endclass\n",
+            "endclass\n",
+        ),
+        2,
+        "C::D::m",
+        &["`C::D::m` is declared before the class `D`: \
+             a declaration outside the class shall follow the class declaration (C::D::m)"
+            .to_owned()],
+    );
+    // Outside the package, in a module or in another package, the
+    // declaration is in another scope than the class.
+    let class = "package pk; class G; extern function int f(); endclass endpackage\n";
+    for where_ in [
+        "function int pk::G::f(); return 1; endfunction\n",
+        "module m; function int pk::G::f(); return 1; endfunction endmodule\n",
+        "package q; function int pk::G::f(); return 1; endfunction endpackage\n",
+    ] {
+        one_error_at(
+            &format!("{class}{where_}"),
+            2,
+            "pk::G::f",
+            &[
+                "`pk::G::f` is declared in another scope than the class `G`: \
+                 a declaration outside the class shall be in the scope of the class \
+                 (pk::G::f)"
+                    .to_owned(),
+            ],
+        );
+    }
+    // A nested class named through its package, at the level of the package.
+    one_error_at(
+        concat!(
+            "package pk; class Outer; class Inner; extern function int m(); endclass endclass\n",
+            "function int pk::Outer::Inner::m(); return 1; endfunction endpackage\n",
+        ),
+        2,
+        "pk::Outer::Inner::m",
+        &[
+            "`pk::Outer::Inner::m` is declared in another scope than the class `Inner`: \
+             a declaration outside the class shall be in the scope of the class \
+             (pk::Outer::Inner::m)"
+                .to_owned(),
+        ],
+    );
+    // The package declares no class of that name: a name it does not
+    // declare, a typedef and a function.
+    for (members, name) in [
+        ("", "Nope"),
+        ("typedef int T;", "T"),
+        ("function int h(); return 1; endfunction", "h"),
+    ] {
+        let program = format!(
+            "package pk;\n{members}\nendpackage\nfunction int pk::{name}::f(); return 1; endfunction\n"
+        );
+        one_error_at(
+            &program,
+            4,
+            "pk::",
+            &[format!(
+                "`pk::{name}::f` names `{name}`, which the package `pk` does not declare as a class: \
+                 a declaration outside the class names the class that declares the method \
+                 (pk::{name}::f)"
+            )],
+        );
+    }
+    // A class missing from the outer class is reported in that class.
+    one_error_at(
+        concat!(
+            "package pk; class Outer; endclass\n",
+            "function int pk::Outer::Nope::f(); return 1; endfunction endpackage\n",
+        ),
+        2,
+        "pk::Outer::Nope::f",
+        &[
+            "`pk::Outer::Nope::f` names `Nope`, which the class `Outer` does not declare as a class: \
+             a declaration outside the class names the class that declares the method \
+             (pk::Outer::Nope::f)"
+                .to_owned(),
+        ],
+    );
+    // A package alone names no class, and a name that is no package names
+    // none either.
+    one_error_at(
+        "package pk; endpackage\nfunction int pk::f(); return 1; endfunction\n",
+        2,
+        "pk::f",
+        &["`pk::f` names `pk`, which is a package, not a class: \
+             a declaration outside the class names the class that declares the method (pk::f)"
+            .to_owned()],
+    );
+    one_error_at(
+        "class G; extern function int f(); endclass\nfunction int nope::G::f(); return 1; endfunction\n",
+        2,
+        "nope::G::f",
+        &[
+            "`nope::G::f` names `nope`, which the scope does not declare as a class: \
+             a declaration outside the class names the class that declares the method \
+             (nope::G::f)"
+                .to_owned(),
+        ],
+    );
+    // The declaration is checked as one that names the class by its name:
+    // against the prototype, its position and its duplicates.
+    for (class_member, outside, message) in [
+        (
+            "extern function int f();",
+            "task pk::G::f(); endtask",
+            "the prototype of `f` in `pk::G` is a function and `pk::G::f` a task; the declaration outside the class shall match the prototype (pk::G::f)",
+        ),
+        (
+            "extern function int f();",
+            "function int G::f(); return 1; endfunction function int pk::G::f(); return 2; endfunction",
+            "`pk::G::f` is declared outside the class again: the first declaration is at 2:1 (pk::G::f)",
+        ),
+    ] {
+        let program = format!("package pk; class G; {class_member} endclass\n{outside} endpackage\n");
+        one_error(
+            &resolve(&program),
+            &[&format!(
+                "t.sv:2:{}: error: {message}",
+                outside.rfind("pk::").unwrap() + 1
+            )],
+        );
+    }
+    reports(
+        &resolve(concat!(
+            "package pk; class G; extern function int f(); endclass\n",
+            "function int pk::G::none(); return 1; endfunction endpackage\n",
+        )),
+        &[
+            "t.sv:1:42: error: the method `f` of `G` is declared `extern`",
+            "t.sv:2:14: error: `pk::G` declares no method `none` for the declaration outside the class to give a body (pk::G::none)",
+        ],
+    );
+    one_error_at(
+        concat!(
+            "package pk;\n",
+            "function int pk::G::f(); return 1; endfunction\n",
+            "class G; extern function int f(); endclass endpackage\n",
+        ),
+        2,
+        "pk::G::f",
+        &["`pk::G::f` is declared before the class `G`: \
+             a declaration outside the class shall follow the class declaration (pk::G::f)"
+            .to_owned()],
+    );
+}
+
+// A class is named through `$unit::` in a declaration outside the class
+// (IEEE 1800 §8.24, §3.12.1, A.1.4, A.2.2.2): `function int $unit::G::f()`
+// in the compilation unit, as `function int pk::G::f()` names it through its
+// package. The declaration is in the scope of the class only in the
+// compilation unit; in a module, before the class, through `$unit` alone and
+// through a name the unit does not declare as a class, it is reported at the
+// declaration.
+#[test]
+fn a_method_declared_outside_its_class_is_named_through_the_unit() {
+    let design = resolve(concat!(
+        "localparam int k = 3;\n",
+        "class G;\n",
+        "  int p = 1;\n",
+        "  extern function int f(int i, int j = 2);\n",
+        "  extern task t();\n",
+        "endclass\n",
+        "function int $unit::G::f(int i, int j = 2);\n",
+        "  int l = 1;\n",
+        "  return i + j + l + p + k;\n",
+        "endfunction\n",
+        "task $unit::G::t();\n",
+        "  begin : b end\n",
+        "endtask\n",
+        "module top; initial begin automatic G h = new; $display(h.f(1)); h.t(); end endmodule",
+    ));
+    clean(&design);
+    let names = design.symbols_of(design.unit());
+    let SymbolKind::Element(g) = design.symbol(names["G"]).kind else {
+        panic!("`G` is not a class");
+    };
+    let g = design.element_by_id(g);
+    let g_names = design.symbols_of(g.scope);
+    let f = design.symbol(g_names["f"]).members.unwrap();
+    let locals = design.symbols_of(f);
+    for (name, declared) in [
+        ("p", g_names["p"]),
+        ("k", names["k"]),
+        ("l", locals["l"]),
+        ("i", locals["i"]),
+        ("j", locals["j"]),
+    ] {
+        assert_eq!(target(&design, name), Target::Symbol(declared), "{name}");
+    }
+    // The name of the class through `$unit` is a reference to the class,
+    // for the function and the task alike.
+    for written in ["$unit::G::f", "$unit::G::t"] {
+        assert_eq!(
+            reference(&design, written).target,
+            Some(Target::Symbol(names["G"])),
+            "{written}"
+        );
+    }
+    let t = design.symbol(g_names["t"]).members.unwrap();
+    let block = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.name.as_deref() == Some("b"))
+        .unwrap();
+    assert_eq!(design.scopes()[block].parent, Some(t));
+    // A nested class is named through `$unit` and the class that declares
+    // it, in the scope of that class; its body is the prototype's.
+    let design = resolve(concat!(
+        "class Outer;\n",
+        "  class Inner;\n",
+        "    extern function int m();\n",
+        "  endclass\n",
+        "  function int $unit::Outer::Inner::m();\n",
+        "    begin : b end\n",
+        "    return 7;\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; initial begin automatic Outer::Inner h = new; $display(h.m()); end endmodule",
+    ));
+    clean(&design);
+    let outer = body(&design, "Outer");
+    let outer_names = design.symbols_of(outer);
+    assert_eq!(
+        reference(&design, "$unit::Outer::Inner::m").target,
+        Some(Target::Symbol(outer_names["Inner"]))
+    );
+    let SymbolKind::Element(inner) = design.symbol(outer_names["Inner"]).kind else {
+        panic!("`Inner` is not a class");
+    };
+    let inner = design.element_by_id(inner);
+    let m = design
+        .symbol(design.symbols_of(inner.scope)["m"])
+        .members
+        .unwrap();
+    let block = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.name.as_deref() == Some("b"))
+        .unwrap();
+    assert_eq!(design.scopes()[block].parent, Some(m));
+    assert_eq!(inner.scopes, [inner.scope, m, block]);
+    // After both classes the declaration is outside the scope of the class
+    // that declares the nested class, and inside it the declaration
+    // follows the nested class.
+    let class = concat!(
+        "class Outer;\n",
+        "  class Inner; extern function int m(); endclass\n",
+        "  static int q = 1;\n",
+        "endclass\n",
+    );
+    one_error_at(
+        &format!("{class}function int $unit::Outer::Inner::m(); return 1; endfunction\n"),
+        5,
+        "$unit::Outer::Inner::m",
+        &[
+            "`$unit::Outer::Inner::m` is declared in another scope than the class `Inner`: \
+             a declaration outside the class shall be in the scope of the class \
+             ($unit::Outer::Inner::m)"
+                .to_owned(),
+        ],
+    );
+    one_error_at(
+        concat!(
+            "class Outer;\n",
+            "  function int $unit::Outer::Inner::m(); return 1; endfunction\n",
+            "  class Inner; extern function int m(); endclass\n",
+            "endclass\n",
+        ),
+        2,
+        "$unit::Outer::Inner::m",
+        &[
+            "`$unit::Outer::Inner::m` is declared before the class `Inner`: \
+             a declaration outside the class shall follow the class declaration \
+             ($unit::Outer::Inner::m)"
+                .to_owned(),
+        ],
+    );
+    // In a module the declaration is in another scope than the class.
+    one_error_at(
+        concat!(
+            "class G; extern function int f(); endclass\n",
+            "module m; function int $unit::G::f(); return 1; endfunction endmodule\n",
+        ),
+        2,
+        "$unit::G::f",
+        &[
+            "`$unit::G::f` is declared in another scope than the class `G`: \
+             a declaration outside the class shall be in the scope of the class \
+             ($unit::G::f)"
+                .to_owned(),
+        ],
+    );
+    // Before the class.
+    one_error_at(
+        concat!(
+            "function int $unit::G::f(); return 1; endfunction\n",
+            "class G; extern function int f(); endclass\n",
+        ),
+        1,
+        "$unit::G::f",
+        &["`$unit::G::f` is declared before the class `G`: \
+             a declaration outside the class shall follow the class declaration \
+             ($unit::G::f)"
+            .to_owned()],
+    );
+    // `$unit` alone names no class, so `f` is left without its body.
+    let no_body = "t.sv:1:30: error: the method `f` of `G` is declared `extern`";
+    reports(
+        &resolve(concat!(
+            "class G; extern function int f(); endclass\n",
+            "function int $unit::f(); return 1; endfunction\n",
+        )),
+        &[
+            no_body,
+            "t.sv:2:14: error: `$unit::f` names `$unit`, which is the compilation-unit scope, not a class: \
+             a declaration outside the class names the class that declares the method \
+             ($unit::f)",
+        ],
+    );
+    // A name the compilation unit does not declare as a class: a name it
+    // does not declare, a typedef and a function.
+    for (members, name) in [
+        ("", "Nope"),
+        ("typedef int T;", "T"),
+        ("function int h(); return 1; endfunction", "h"),
+    ] {
+        let program =
+            format!("{members}\nfunction int $unit::{name}::f(); return 1; endfunction\n");
+        one_error_at(
+            &program,
+            2,
+            "$unit::",
+            &[format!(
+                "`$unit::{name}::f` names `{name}`, which `$unit` does not declare as a class: \
+                 a declaration outside the class names the class that declares the method \
+                 ($unit::{name}::f)"
+            )],
+        );
+    }
+    // A class of a module is not declared in the compilation unit.
+    one_error_at(
+        concat!(
+            "module m; class G; extern function int f(); endclass endmodule\n",
+            "function int $unit::G::f(); return 1; endfunction\n",
+        ),
+        2,
+        "$unit::G::f",
+        &[
+            "`$unit::G::f` names `G`, which `$unit` does not declare as a class: \
+             a declaration outside the class names the class that declares the method \
+             ($unit::G::f)"
+                .to_owned(),
+        ],
+    );
+    // A class missing from the outer class is reported in that class.
+    one_error_at(
+        concat!(
+            "class Outer; endclass\n",
+            "function int $unit::Outer::Nope::f(); return 1; endfunction\n",
+        ),
+        2,
+        "$unit::Outer::Nope::f",
+        &["`$unit::Outer::Nope::f` names `Nope`, which the class `Outer` does not declare as a class: \
+             a declaration outside the class names the class that declares the method \
+             ($unit::Outer::Nope::f)"
+            .to_owned()],
+    );
+    // The declaration is checked as one that names the class by its name:
+    // against the prototype, its kind and its duplicates.
+    for (class_member, outside, message) in [
+        (
+            "extern function int f();",
+            "task $unit::G::f(); endtask",
+            "the prototype of `f` in `$unit::G` is a function and `$unit::G::f` a task; the declaration outside the class shall match the prototype ($unit::G::f)",
+        ),
+        (
+            "extern function int f();",
+            "function int G::f(); return 1; endfunction function int $unit::G::f(); return 2; endfunction",
+            "`$unit::G::f` is declared outside the class again: the first declaration is at 2:1 ($unit::G::f)",
+        ),
+    ] {
+        let program = format!("class G; {class_member} endclass\n{outside}\n");
+        one_error(
+            &resolve(&program),
+            &[&format!(
+                "t.sv:2:{}: error: {message}",
+                outside.rfind("$unit::").unwrap() + 1
+            )],
+        );
+    }
+    reports(
+        &resolve(concat!(
+            "class G; extern function int f(); endclass\n",
+            "function int $unit::G::none(); return 1; endfunction\n",
+        )),
+        &[
+            no_body,
+            "t.sv:2:14: error: `$unit::G` declares no method `none` for the declaration outside the class to give a body ($unit::G::none)",
+        ],
+    );
+}
+
+// `$unit ::` names the compilation-unit scope before a type and as the
+// base of an `extends` clause (IEEE 1800 §3.12.1, §8.13, A.1.9, A.2.1.1):
+// each name is read in the compilation unit, where a package's name is
+// read in the package, and the base of the `extends` clause is the class
+// the unit declares.
+#[test]
+fn a_type_and_a_base_class_are_named_through_the_unit() {
+    let design = resolve(concat!(
+        "parameter W = 4;\n",
+        "typedef logic [W-1:0] T;\n",
+        "class G; int p = W; endclass\n",
+        "class D extends $unit::G;\n",
+        "  $unit::T q = '0;\n",
+        "  function int f(); return p; endfunction\n",
+        "endclass\n",
+        "$unit::T y;\n",
+        "module top($unit::T a, input $unit::T b);\n",
+        "  $unit::T x = '1;\n",
+        "  wire $unit::T w = '0;\n",
+        "  input $unit::T r;\n",
+        "  function $unit::T f($unit::T c); return c; endfunction\n",
+        "  D d = new;\n",
+        "  initial $display(x, w, a, b, r, f(y), d.p, d.q);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let names = design.symbols_of(design.unit());
+    assert!(
+        matches!(design.symbol(names["T"]).kind, SymbolKind::Typedef { .. }),
+        "`T` is not a typedef"
+    );
+    let types: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "$unit::T")
+        .collect();
+    assert_eq!(types.len(), 9, "every `$unit::T` is a reference");
+    for reference in types {
+        assert_eq!(reference.target, Some(Target::Symbol(names["T"])));
+    }
+    // The base of the `extends` clause is the class the unit declares, so
+    // a member of it is read in the derived class.
+    let g = named_element(&design, "G");
+    assert_eq!(
+        reference(&design, "$unit::G").target,
+        Some(Target::Scope(design.element_by_id(g).scope))
+    );
+    assert_eq!(
+        design.element_by_id(named_element(&design, "D")).base,
+        Some(g)
+    );
+    assert_eq!(
+        target(&design, "p"),
+        Target::Symbol(design.symbols_of(body(&design, "G"))["p"])
+    );
+}
+
 // A nested class has no handle to an instance of its outer class: a bare
 // name of a non-static property of the outer class is an error, and a
 // static property or a property through a handle is not (IEEE 1800 §8.23).
@@ -9712,7 +15492,7 @@ fn a_method_of_a_class_cannot_have_a_static_lifetime() {
             "C",
         ),
         (
-            "class C; extern function static int g(); endclass\n",
+            "class C; extern function static int g(); endclass function int C::g(); return 1; endfunction\n",
             "static",
             "g",
             "C",
@@ -9756,11 +15536,6 @@ fn an_escaped_nested_class_name_is_named_through_its_outer_class() {
 fn a_method_declared_outside_a_nested_class_is_checked_against_its_prototype() {
     for (prototype, outside, message) in [
         (
-            "extern function int m();",
-            "function int D::none(); return 1; endfunction",
-            "`D` declares no method `none` for the declaration outside the class to give a body (D::none)",
-        ),
-        (
             "function int m(); return 1; endfunction",
             "function int D::m(); return 2; endfunction",
             "the method `m` of `D` has its body in the class, and `D::m` declares it again (D::m)",
@@ -9792,20 +15567,30 @@ fn a_method_declared_outside_a_nested_class_is_checked_against_its_prototype() {
             )],
         );
     }
+    // A declaration that names no prototype leaves `m` without its body.
+    let no_body = "t.sv:1:39: error: the method `m` of `D` is declared `extern`";
+    reports(
+        &resolve(concat!(
+            "class C; class D; extern function int m(); endclass\n",
+            "function int D::none(); return 1; endfunction endclass",
+        )),
+        &[
+            no_body,
+            "t.sv:2:14: error: `D` declares no method `none` for the declaration outside the class to give a body (D::none)",
+        ],
+    );
     // Each name before the method is a class declared in the class before it.
     for members in ["", "int E;"] {
-        one_error_at(
-            &format!(
+        reports(
+            &resolve(&format!(
                 "class C; class D; extern function int m(); endclass {members} endclass\n\
                  function int C::E::m(); return 1; endfunction"
-            ),
-            2,
-            "C::E::m",
+            )),
             &[
-                "`C::E::m` names `E`, which the class `C` does not declare as a class: \
+                no_body,
+                "t.sv:2:14: error: `C::E::m` names `E`, which the class `C` does not declare as a class: \
                  a declaration outside the class names the class that declares the method \
-                 (C::E::m)"
-                    .to_owned(),
+                 (C::E::m)",
             ],
         );
     }
@@ -10045,11 +15830,6 @@ fn repeated_external_method_defaults_resolve_to_the_same_declarations() {
 fn a_method_declared_outside_its_class_is_checked_against_its_prototype() {
     for (prototype, outside, message) in [
         (
-            "extern function int m();",
-            "function int C::none(); return 1; endfunction",
-            "`C` declares no method `none` for the declaration outside the class to give a body (C::none)",
-        ),
-        (
             "function int m(); return 1; endfunction",
             "function int C::m(); return 2; endfunction",
             "the method `m` of `C` has its body in the class, and `C::m` declares it again (C::m)",
@@ -10080,6 +15860,17 @@ fn a_method_declared_outside_its_class_is_checked_against_its_prototype() {
             &[&format!("t.sv:2:{}: error: {message}", outside.rfind("C::").unwrap() + 1)],
         );
     }
+    // A declaration that names no prototype leaves `m` without its body.
+    reports(
+        &resolve(concat!(
+            "class C; extern function int m(); endclass\n",
+            "function int C::none(); return 1; endfunction",
+        )),
+        &[
+            "t.sv:1:30: error: the method `m` of `C` is declared `extern`",
+            "t.sv:2:14: error: `C` declares no method `none` for the declaration outside the class to give a body (C::none)",
+        ],
+    );
     // The declaration follows the class, in the scope of the class.
     one_error(
         &resolve(concat!(
@@ -10103,6 +15894,481 @@ fn a_method_declared_outside_its_class_is_checked_against_its_prototype() {
         SourceFile::systemverilog("c.sv", "function int C::m(); return 2; endfunction\n"),
     ]);
     one_error(&design, &["c.sv:1:14: error: `C::m` is declared outside the class again: the first declaration is at b.sv:1:1 (C::m)"]);
+}
+
+// A constraint declared outside its class, `constraint D::k { ... }`,
+// completes a prototype of the class, `extern constraint k;` or `constraint
+// k;`, in the scope of the class and after it (IEEE 1800 §18.5.1). Its names
+// are those of the class.
+
+/// A class `D` with the property `d` and the prototype of `k`.
+const CONSTRAINED: &str = "class D; rand int d; extern constraint k; endclass\n";
+
+#[test]
+fn a_constraint_declared_outside_its_class_is_read_in_the_class() {
+    // The scope of the compilation unit declares a `d` too: the block binds
+    // to the property, as a constraint written in the class does.
+    let design = resolve(&format!(
+        "int d;\n{CONSTRAINED}constraint D::k {{ d > 3; }}\n\
+         module top; D q = new; initial q.k.constraint_mode(0); endmodule\n"
+    ));
+    clean(&design);
+    let class = design.symbols_of(body(&design, "D"));
+    let unit = design.symbols_of(design.unit());
+    assert_ne!(class["d"], unit["d"]);
+    assert_eq!(target(&design, "d"), Target::Symbol(class["d"]));
+    // The names of the block are read once, and the block declares nothing in
+    // the scope it is written in: its name is the constraint of the class.
+    let named = |text: &str| {
+        design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == text)
+            .count()
+    };
+    assert_eq!((named("d"), named("D::k")), (1, 1));
+    assert_eq!(target(&design, "D::k"), Target::Symbol(class["k"]));
+    assert_eq!(target(&design, "q.k.constraint_mode"), Target::Builtin);
+    assert!(!unit.contains_key("k"));
+    // An inherited property, hidden names of the unit included.
+    let design = resolve(concat!(
+        "int e;\n",
+        "class B; rand int e; endclass\n",
+        "class D extends B; rand int d; extern constraint k; endclass\n",
+        "constraint D::k { d > e; this.d > super.e; }\n",
+    ));
+    clean(&design);
+    let base = design.symbols_of(body(&design, "B"));
+    assert_eq!(target(&design, "e"), Target::Symbol(base["e"]));
+}
+
+#[test]
+fn a_constraint_declared_outside_its_class_reads_every_name_the_class_does() {
+    for (class, block) in [
+        ("class D; local rand int d; extern constraint k; endclass", "d > 3;"),
+        ("class D; rand int d; constraint k; endclass", "d > 3;"),
+        (
+            "class D; typedef enum {A, B} e_t; rand e_t d; extern constraint k; endclass",
+            "d == A;",
+        ),
+        (
+            "class D; rand int d; function int f(); return 3; endfunction extern constraint k; endclass",
+            "d > f();",
+        ),
+        (
+            "class H; rand int e; endclass class D; rand int d; rand H h; extern constraint k; endclass",
+            "d > h.e;",
+        ),
+        (
+            "class D; rand int d, e; rand bit b; extern constraint k; endclass",
+            "solve b before d; b -> d > 3; if (b) e > 1; else e < 1; d inside {1, [4:e]}; soft d > 2;",
+        ),
+        // The bare name of a parameterized class, as in `function int D::m()`.
+        (
+            "class D #(int N = 4); rand int d; extern constraint k; endclass",
+            "d > N;",
+        ),
+        // A parameter declared between the class and the block.
+        (
+            "class D; rand int d; extern constraint k; endclass parameter P = 3;",
+            "d > P;",
+        ),
+        (
+            "class \\D ; rand int d; extern constraint \\k ; endclass",
+            "d > 3;",
+        ),
+    ] {
+        clean(&resolve(&format!("{class}\nconstraint D::k {{ {block} }}\n")));
+    }
+    clean(&resolve(concat!(
+        "class D; rand int d; extern static constraint k; endclass\n",
+        "static constraint D::k { d > 3; }\n",
+    )));
+}
+
+#[test]
+fn a_constraint_declared_outside_its_class_is_in_the_scope_of_the_class() {
+    let block = "constraint D::k { d > 3; }";
+    for program in [
+        format!("package pk; {CONSTRAINED}{block} endpackage"),
+        format!("module top; {CONSTRAINED}{block} endmodule"),
+        format!("module top; if (1) begin : g {CONSTRAINED}{block} end endmodule"),
+        // A nested class, in the class that declares it.
+        format!("class C; {CONSTRAINED}{block} endclass"),
+        // The class named through its package and through `$unit`.
+        format!("package pk; {CONSTRAINED}constraint pk::D::k {{ d > 3; }} endpackage"),
+        format!("{CONSTRAINED}constraint $unit::D::k {{ d > 3; }}"),
+    ] {
+        clean(&resolve(&program));
+    }
+    // The class and its block in two files of the compilation unit.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", CONSTRAINED),
+        SourceFile::systemverilog("b.sv", "constraint D::k { d > nosuch; }\n"),
+    ]);
+    one_error(&design, &["b.sv:1:23: error: `nosuch` is not declared"]);
+    let class = design.symbols_of(body(&design, "D"));
+    assert_eq!(target(&design, "d"), Target::Symbol(class["d"]));
+}
+
+#[test]
+fn a_constraint_declared_outside_its_class_declares_no_name_in_its_scope() {
+    // Two classes that each complete a constraint `k`, one class that
+    // completes two constraints, and a variable `k` of the scope.
+    let design = resolve(concat!(
+        "class D; rand int d, x; extern constraint k; extern constraint j; endclass\n",
+        "constraint D::k { d > 3; }\n",
+        "class E; rand int d; extern constraint k; endclass\n",
+        "constraint E::k { d > 4; }\n",
+        "constraint D::j { x > 5; }\n",
+        "int k;\n",
+        "module top; initial k = 1; endmodule\n",
+    ));
+    clean(&design);
+    let [first, second] = ["D", "E"].map(|class| design.symbols_of(body(&design, class)));
+    for (index, class) in [first, second].into_iter().enumerate() {
+        assert_eq!(
+            nth_reference(&design, "d", index),
+            Some(Target::Symbol(class["d"]))
+        );
+    }
+    assert_eq!(
+        target(&design, "k"),
+        Target::Symbol(design.symbols_of(design.unit())["k"])
+    );
+}
+
+// The names of the block are read in source order with the others, so one
+// a wildcard import supplies is locally visible from there on (§26.3), and
+// a base class a wildcard import supplies is read before the block.
+#[test]
+fn a_constraint_declared_outside_its_class_makes_a_wildcard_name_visible() {
+    let package = "package pk; parameter P = 3; class B; rand int e; endclass endpackage\n";
+    let class = "import pk::*;\nclass D extends B; rand int d; extern constraint k; endclass\n";
+    let design = resolve(&format!(
+        "{package}{class}constraint D::k {{ d > P; e > d; }}\n"
+    ));
+    clean(&design);
+    let base = design
+        .elements()
+        .iter()
+        .find(|element| element.name == "B")
+        .unwrap();
+    assert_eq!(
+        target(&design, "e"),
+        Target::Symbol(design.symbols_of(base.scope)["e"])
+    );
+    one_error(
+        &resolve(&format!(
+            "{package}{class}constraint D::k {{ d > P; }}\nparameter P = 4;\n"
+        )),
+        &[
+            "t.sv:5:11: error: `P` is declared after a reference made it locally visible from package `pk`",
+            "the reference is at 4:23",
+        ],
+    );
+}
+
+#[test]
+fn a_constraint_declared_outside_its_class_is_checked_against_its_prototype() {
+    let block = "constraint D::k { d > 3; }";
+    // The block, on the last line of each program, is reported once, at its
+    // name, and the names in it are not read.
+    for (before, block, message) in [
+        (
+            "class D; rand int d; endclass",
+            block,
+            "`D` declares no constraint `k` for the declaration outside the class to give a block (D::k)",
+        ),
+        (
+            "class D; rand int d; int k; endclass",
+            block,
+            "`D` declares no constraint `k` for the declaration outside the class to give a block (D::k)",
+        ),
+        // The class itself declares the prototype, not its base class.
+        (
+            "class B; rand int d; constraint k { d > 1; } endclass class D extends B; endclass",
+            block,
+            "`D` declares no constraint `k` for the declaration outside the class to give a block (D::k)",
+        ),
+        (
+            "class D; rand int d; constraint k { d > 1; } endclass",
+            block,
+            "the constraint `k` of `D` has its block in the class, and `D::k` declares it again (D::k)",
+        ),
+        (
+            "virtual class D; rand int d; pure constraint k; endclass",
+            block,
+            "the constraint `k` of `D` is pure, so `D::k` gives it no block: a class derived from `D` declares it (D::k)",
+        ),
+        (
+            "class D; rand int d; extern constraint k; endclass constraint D::k { d > 1; }",
+            block,
+            "`D::k` is declared outside the class again: the first declaration is at 1:52 (D::k)",
+        ),
+        (
+            "int D;",
+            block,
+            "`D::k` names `D`, which the scope does not declare as a class: a declaration outside the class names the class that declares the constraint (D::k)",
+        ),
+        (
+            "",
+            block,
+            "`D::k` names `D`, which the scope does not declare as a class: a declaration outside the class names the class that declares the constraint (D::k)",
+        ),
+        (
+            "class C; int E; endclass",
+            "constraint C::E::k { d > 3; }",
+            "`C::E::k` names `E`, which the class `C` does not declare as a class: a declaration outside the class names the class that declares the constraint (C::E::k)",
+        ),
+        // The block is in the scope of the class.
+        (
+            "module mod; class D; rand int d; extern constraint k; endclass endmodule",
+            block,
+            "`D::k` is declared in another scope than the class `D`: a declaration outside the class shall be in the scope of the class (D::k)",
+        ),
+        (
+            "package pk; class D; rand int d; extern constraint k; endclass endpackage",
+            "constraint pk::D::k { d > 3; }",
+            "`pk::D::k` is declared in another scope than the class `D`: a declaration outside the class shall be in the scope of the class (pk::D::k)",
+        ),
+        (
+            "class C; class D; rand int d; extern constraint k; endclass endclass",
+            "constraint C::D::k { d > 3; }",
+            "`C::D::k` is declared in another scope than the class `D`: a declaration outside the class shall be in the scope of the class (C::D::k)",
+        ),
+    ] {
+        one_error(
+            &resolve(&format!("{before}\n{block}\n")),
+            &[&format!("t.sv:2:12: error: {message}")],
+        );
+    }
+    one_error(
+        &resolve(&format!("{CONSTRAINED}module top; {block} endmodule\n")),
+        &["t.sv:2:24: error: `D::k` is declared in another scope than the class `D`: a declaration outside the class shall be in the scope of the class (D::k)"],
+    );
+    // The block follows the class.
+    one_error(
+        &resolve(&format!("{block}\n{CONSTRAINED}")),
+        &["t.sv:1:12: error: `D::k` is declared before the class `D`: a declaration outside the class shall follow the class declaration (D::k)"],
+    );
+    // A name that neither the class nor a scope around it declares is
+    // reported once, and the names beside it are read.
+    one_error_at(
+        &format!("{CONSTRAINED}constraint D::k {{ d > nosuch; }}\n"),
+        2,
+        "nosuch",
+        &["`nosuch` is not declared".to_owned()],
+    );
+}
+
+// `extern` promises a declaration outside the class: a body for a method
+// (IEEE 1800 §8.24), and a block for a constraint, which §18.5.1 makes an
+// error to leave out. The implicit form of a constraint, `constraint k;`, is
+// then an empty constraint.
+
+/// The report of a prototype no declaration outside its class completes.
+fn incomplete(member: &str, class: &str) -> String {
+    let (noun, part) = match member {
+        "k" => ("constraint", "block"),
+        _ => ("method", "body"),
+    };
+    format!(
+        "the {noun} `{member}` of `{class}` is declared `extern`, and no declaration outside the class gives it a {part} ({member})"
+    )
+}
+
+#[test]
+fn an_extern_prototype_nothing_completes_is_reported_at_its_name() {
+    for (prototype, member) in [
+        ("extern function int m();", "m"),
+        ("extern task m(int i);", "m"),
+        ("extern function new();", "new"),
+        ("extern static function int m();", "m"),
+        ("extern virtual function int m();", "m"),
+        ("extern protected function int m();", "m"),
+        ("extern local task m();", "m"),
+        ("extern constraint k;", "k"),
+        ("extern static constraint k;", "k"),
+    ] {
+        // The class is used or not, nested, parameterized, or in any scope
+        // that declares a class.
+        for (before, after) in [
+            ("class D;", "endclass"),
+            ("class D;", "endclass module top; D q; endmodule"),
+            ("class D #(int N = 1);", "endclass"),
+            ("class C; class D;", "endclass endclass"),
+            ("package pk; class D;", "endclass endpackage"),
+            ("module top; class D;", "endclass endmodule"),
+            ("interface bus; class D;", "endclass endinterface"),
+        ] {
+            let at = format!("{member}{}", if member == "k" { ";" } else { "(" });
+            one_error_at(
+                &format!("{before}\n{prototype}\n{after}\n"),
+                2,
+                &at,
+                &[incomplete(member, "D")],
+            );
+        }
+    }
+    // A member of a derived class completes no prototype of its base class.
+    reports(
+        &resolve(concat!(
+            "class D; rand int d; extern function int m(); extern constraint k; endclass\n",
+            "class E extends D; function int m(); return 1; endfunction constraint k { d > 1; } endclass\n",
+        )),
+        &[&incomplete("m", "D"), &incomplete("k", "D")],
+    );
+    // Each prototype of a class has its own report.
+    reports(
+        &resolve("class D; extern function int m(); extern task t(); endclass\n"),
+        &[&incomplete("m", "D"), &incomplete("t", "D")],
+    );
+    // One of two classes with a member of the name is completed.
+    reports(
+        &resolve(concat!(
+            "class C; extern function int m(); endclass function int C::m(); return 1; endfunction\n",
+            "class D; extern function int m(); endclass\n",
+        )),
+        &[&format!("t.sv:2:30: error: {}", incomplete("m", "D"))],
+    );
+    // A later file of the compilation unit completes it, or none does.
+    let class = "class D; rand int d; extern function int m(); extern constraint k; endclass\n";
+    let outside = "function int D::m(); return 1; endfunction constraint D::k { d > 1; }\n";
+    clean(&Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", class),
+        SourceFile::systemverilog("b.sv", outside),
+    ]));
+    reports(
+        &Design::resolve(vec![SourceFile::systemverilog("a.sv", class)]),
+        &[
+            &format!("a.sv:1:42: error: {}", incomplete("m", "D")),
+            &format!("a.sv:1:65: error: {}", incomplete("k", "D")),
+        ],
+    );
+}
+
+#[test]
+fn a_prototype_that_promises_nothing_outside_its_class_is_accepted() {
+    for program in [
+        "class D; rand int d; constraint k; endclass\n",
+        "class D; rand int d; static constraint k; endclass\n",
+        "virtual class D; pure virtual function int m(); pure constraint k; endclass\n",
+        "interface class D; pure virtual function int m(); endclass\n",
+    ] {
+        clean(&resolve(program));
+    }
+    // An interface class takes no `extern` item, which is the one report.
+    for (prototype, message) in [
+        (
+            "extern function int m();",
+            "`m` is a method of interface class `D` that is not pure virtual",
+        ),
+        (
+            "extern constraint k;",
+            "`k` is a constraint block of interface class `D`",
+        ),
+    ] {
+        one_error(
+            &resolve(&format!("interface class D; {prototype} endclass\n")),
+            &[message],
+        );
+    }
+}
+
+// A declaration outside the class that names the prototype and is refused
+// is one mistake, reported at the declaration. One that names another member
+// or another class is a second mistake: the prototype has no body either.
+#[test]
+fn a_prototype_whose_declaration_outside_the_class_is_refused_is_reported_once() {
+    let method = "class D; extern function int m(); endclass";
+    let constraint = "class D; rand int d; extern constraint k; endclass";
+    for program in [
+        format!("{method}\ntask D::m(); endtask\n"),
+        format!("{method}\nfunction int D::m(int i); return i; endfunction\n"),
+        format!("function int D::m(); return 1; endfunction\n{method}\n"),
+        format!("{method}\nmodule top; function int D::m(); return 1; endfunction endmodule\n"),
+        format!("{method}\nfunction int nope::D::m(); return 1; endfunction\n"),
+        format!("class C; {method} endclass\nfunction int C::D::m(); return 1; endfunction\n"),
+        "class D; extern function new(); endclass\nfunction D::new(int i); endfunction\n"
+            .to_owned(),
+        "class \\D ; extern function int \\m (); endclass\ntask D::m(); endtask\n".to_owned(),
+        format!("constraint D::k {{ d > 3; }}\n{constraint}\n"),
+        format!("{constraint}\nmodule top; constraint D::k {{ d > 3; }} endmodule\n"),
+        format!("{constraint}\nconstraint nope::D::k {{ d > 3; }}\n"),
+        format!("class C; {constraint} endclass\nconstraint C::D::k {{ d > 3; }}\n"),
+    ] {
+        let rendered = rendered(&resolve(&program));
+        assert_eq!(rendered.len(), 1, "{program}{}", rendered.join("\n"));
+        assert!(
+            !rendered[0].contains("is declared `extern`"),
+            "{}",
+            rendered[0]
+        );
+    }
+    for (class, outside, member, message) in [
+        (
+            method,
+            "function int D::n(); return 1; endfunction",
+            "m",
+            "`D` declares no method `n`",
+        ),
+        (
+            method,
+            "class E extends D; endclass function int E::m(); return 1; endfunction",
+            "m",
+            "`E` declares no method `m`",
+        ),
+        (
+            constraint,
+            "constraint D::n { d > 3; }",
+            "k",
+            "`D` declares no constraint `n`",
+        ),
+        (
+            constraint,
+            "class E extends D; endclass constraint E::k { d > 3; }",
+            "k",
+            "`E` declares no constraint `k`",
+        ),
+    ] {
+        reports(
+            &resolve(&format!("{class}\n{outside}\n")),
+            &[&incomplete(member, "D"), message],
+        );
+    }
+}
+
+// `static` is written on the prototype of a constraint and on its external
+// block, or on neither (IEEE 1800 §18.5.11). A block that differs is
+// refused: its names are not read, and the prototype has no second report.
+#[test]
+fn a_constraint_is_static_in_both_of_its_declarations_or_in_neither() {
+    for prototype in ["extern", ""] {
+        let class = |qualifier: &str| {
+            format!("class D; rand int d; {prototype} {qualifier} constraint k; endclass\n")
+        };
+        for qualifier in ["", "static"] {
+            clean(&resolve(&format!(
+                "{}{qualifier} constraint D::k {{ d > 3; }}\n",
+                class(qualifier)
+            )));
+        }
+        for block in ["d > 3;", "d > nosuch;"] {
+            error_at(
+                &format!("{}constraint D::k {{ {block} }}\n", class("static")),
+                2,
+                "D::k",
+                &["the prototype of `k` in `D` is `static` and `D::k` is not; both declarations of a constraint shall be `static`, or neither (D::k)"],
+            );
+            error_at(
+                &format!("{}static constraint D::k {{ {block} }}\n", class("")),
+                2,
+                "D::k",
+                &["`D::k` is `static` and its prototype in `D` is not; both declarations of a constraint shall be `static`, or neither (D::k)"],
+            );
+        }
+    }
 }
 
 #[test]
@@ -10261,6 +16527,57 @@ fn a_wildcard_port_connection_binds_each_port_to_the_same_name_in_scope() {
         "{child}module top; logic x; child u(.*, .y()); endmodule"
     ));
     clean(&design);
+}
+
+/// A `.*` connection is an implicit `.name` connection for every port the
+/// instantiation does not name, with one exception (IEEE 1800 §23.3.2.4):
+/// where the name does not exist in the instantiating scope, an input with
+/// a default takes the default and nothing is reported. Without the default
+/// the name is reported, and an explicit `.name` reports it with the default.
+#[test]
+fn a_wildcard_leaves_a_defaulted_input_to_its_default_where_the_scope_has_no_name() {
+    let child = "module child(input logic x, input logic y = 1'b0); endmodule ";
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.*); endmodule"
+    ));
+    clean(&design);
+    let bound = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == ".*")
+        .filter(|reference| matches!(reference.target, Some(Target::Symbol(_))))
+        .count();
+    assert_eq!(bound, 1, "{}", design.render());
+    let x = design.symbols_of(body(&design, "top"))["x"];
+    assert!(design.references().iter().any(|reference| {
+        reference.node.text() == ".*" && reference.target == Some(Target::Symbol(x))
+    }));
+    let design = resolve(&format!(
+        "{child}module top; logic x, y; child u(.*); endmodule"
+    ));
+    clean(&design);
+    let design = resolve(
+        "module child(input logic x, input logic y); endmodule module top; logic x; child u(.*); endmodule",
+    );
+    one_error(&design, &["`.*` finds no `y` in scope"]);
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.x, .y); endmodule"
+    ));
+    one_error(&design, &["`y` is not declared"]);
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.*); logic y; endmodule"
+    ));
+    one_error(&design, &["`y` is used before its declaration"]);
+    // A non-ANSI port declaration takes no initializer (A.2.1.2), so one
+    // written in the body is no default and the missing name is reported,
+    // with a data type on the declaration and without one.
+    for declaration in ["input logic y = 1'b0", "input y = 1'b0"] {
+        let design = resolve(&format!(
+            "module child(x, y); input logic x; {declaration}; endmodule \
+             module top; logic x; child u(.*); endmodule"
+        ));
+        one_error(&design, &["`.*` finds no `y` in scope"]);
+    }
 }
 
 #[test]
@@ -10422,6 +16739,97 @@ fn a_repeated_port_connection_is_reported_at_the_second_name_in_each_instance() 
         &design,
         &["t.sv:2:39:", "port `x` is connected more than once"],
     );
+}
+
+#[test]
+fn a_wildcard_port_connection_is_written_at_most_once_in_each_instance() {
+    // "The .* token shall appear at most once in a list of port
+    // connections" (IEEE 1800-2017 Annex A, footnote 29, on
+    // `list_of_port_connections`, A.4.1.1, and on
+    // `list_of_checker_port_connections`, A.4.1.4), and "The .* token can
+    // only appear at most once in the port list" (§23.3.2.4). Each `.*`
+    // after the first is reported where it is written, and the first binds
+    // the ports as it does alone.
+    let again = |at: &str, element: &str| {
+        format!(
+            "t.sv:{at}: error: `.*` shall appear at most once in the port connections of an instance of `{element}`"
+        )
+    };
+    let leaf = "module leaf(input logic a, input logic b); endmodule\n";
+    let top =
+        |written: &str| format!("{leaf}module top;\n  logic a, b;\n  leaf {written};\nendmodule");
+    let design = resolve(&top("u(.*, .*)"));
+    assert_eq!(rendered(&design), [again("4:14", "leaf")]);
+    // The first `.*` is the one that binds: each port once, where it is
+    // written.
+    let bound: Vec<usize> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == ".*")
+        .filter(|reference| matches!(reference.target, Some(Target::Symbol(_))))
+        .map(|reference| reference.node.text_range().start.as_usize())
+        .collect();
+    let first = top("u(.*, .*)").find(".*").unwrap();
+    assert_eq!(bound, [first, first], "{}", design.render());
+
+    for (written, expected) in [
+        ("u(.*, .a(a), .*)", vec![again("4:21", "leaf")]),
+        ("u(.b, .*, .a, .*)", vec![again("4:22", "leaf")]),
+        (
+            "u(.*, .*, .*)",
+            vec![again("4:14", "leaf"), again("4:18", "leaf")],
+        ),
+        // Each instance of an instantiation has a list of its own.
+        ("u(.*), v(.*)", vec![]),
+        ("u(.*), v(.*, .*)", vec![again("4:21", "leaf")]),
+        // A list that mixes its forms as well is reported for both.
+        (
+            "u(a, .*, .*)",
+            vec![
+                "t.sv:4:13: error: positional and named port connections shall not be mixed in one instantiation of `leaf`".to_owned(),
+                again("4:17", "leaf"),
+            ],
+        ),
+    ] {
+        assert_eq!(rendered(&resolve(&top(written))), expected, "{written}");
+    }
+
+    // An interface, a program and a checker are instantiated with the same
+    // list, and a `bind` instantiates with it too.
+    for (declared, instance, element) in [
+        (
+            "interface bus(input logic a, input logic b); endinterface\n",
+            "bus u(.*, .*);",
+            "bus",
+        ),
+        (
+            "program prog(input logic a, input logic b); endprogram\n",
+            "prog u(.*, .*);",
+            "prog",
+        ),
+        (
+            "checker chk(logic a, logic b); endchecker\n",
+            "chk u(.*, .*);",
+            "chk",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "{declared}module top;\n  logic a, b;\n  {instance}\nendmodule"
+        ));
+        let column = 2 + instance.rfind(".*").unwrap() + 1;
+        assert_eq!(
+            rendered(&design),
+            [again(&format!("4:{column}"), element)],
+            "{instance}"
+        );
+    }
+    let design = resolve(concat!(
+        "module leaf(input logic a, input logic b); endmodule\n",
+        "module target; logic a, b; endmodule\n",
+        "module top; target t(); endmodule\n",
+        "bind target leaf u(.*, .*);\n",
+    ));
+    assert_eq!(rendered(&design), [again("4:24", "leaf")]);
 }
 
 #[test]
@@ -10745,6 +17153,140 @@ fn an_inactive_reference_and_an_uninstantiated_module_have_no_lookup_sites() {
 }
 
 #[test]
+fn a_name_through_a_local_instance_in_an_inactive_block_is_read_in_no_instance() {
+    for source in [
+        "module leaf; int y = 5; endmodule
+         module top; leaf foo(); if (0) begin : g int w = foo.y; end endmodule",
+        "module leaf; int y = 5; endmodule
+         module top; if (0) begin : g leaf foo(); int w = foo.y; end endmodule",
+        "module leaf; int y = 5; endmodule
+         module top; for (genvar i = 0; i < 0; i++) begin : g leaf foo(); int w = foo.y; end endmodule",
+        "module leaf; int y = 5; endmodule
+         module mid #(int P = 0); if (P) begin : g leaf foo(); assign foo.y = 1; end endmodule
+         module top; mid m(); endmodule",
+    ] {
+        let design = resolve(source);
+        clean(&design);
+        let found = reference(&design, "foo.y");
+        assert!(found.sites.is_empty(), "foo.y");
+        assert_eq!(found.instance, None, "foo.y");
+        assert_eq!(found.target, None, "foo.y");
+    }
+}
+
+#[test]
+fn the_same_name_is_read_in_each_instance_whose_block_is_elaborated() {
+    let design = resolve(
+        "module leaf; int y = 5; endmodule
+         module top; if (1) begin : g leaf foo(); int w = foo.y; end endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "foo.y"), Target::Symbol(_)));
+    assert_eq!(
+        reference(&design, "foo.y").instance,
+        Some(instance_at(&design, "top.foo"))
+    );
+    assert_eq!(
+        design
+            .scope(design.instance(instance_at(&design, "top.foo")).scope)
+            .name
+            .as_deref(),
+        Some("g")
+    );
+    let design = resolve(
+        "module leaf; int y = 5; endmodule
+         module mid #(int P = 0); if (P) begin : g leaf foo(); int w = foo.y; end endmodule
+         module top; mid #(1) a(); mid #(0) b(); endmodule",
+    );
+    clean(&design);
+    let found = reference(&design, "foo.y");
+    assert!(found.sites.is_empty());
+    assert_eq!(found.instance, Some(instance_at(&design, "top.a.foo")));
+    assert!(found.target.is_some());
+}
+
+#[test]
+fn an_element_instantiated_only_in_an_inactive_block_reads_its_names_in_no_instance() {
+    for (source, path) in [
+        (
+            "module leaf; int y = 5; endmodule
+             module child; leaf foo(); int w = foo.y; endmodule
+             module top; if (0) begin : g child c(); end endmodule",
+            "foo.y",
+        ),
+        (
+            "module leaf; int y = 5; endmodule
+             module top; leaf foo[2](); if (0) begin : g int w = foo[0].y; end endmodule",
+            "foo[0].y",
+        ),
+        (
+            "interface bus; int y = 5; endinterface
+             module top; bus b(); if (0) begin : g int w = b.y; end endmodule",
+            "b.y",
+        ),
+    ] {
+        let design = resolve(source);
+        clean(&design);
+        let found = reference(&design, path);
+        assert!(found.sites.is_empty(), "{path}");
+        assert_eq!(found.instance, None, "{path}");
+        assert_eq!(found.target, None, "{path}");
+    }
+    // The same child under a block that is elaborated is read there.
+    let design = resolve(
+        "module leaf; int y = 5; endmodule
+         module child; leaf foo(); int w = foo.y; endmodule
+         module top; if (0) begin : g child c(); end else begin : h child d(); end endmodule",
+    );
+    clean(&design);
+    let found = reference(&design, "foo.y");
+    assert_eq!(found.instance, Some(instance_at(&design, "top.d.foo")));
+    assert!(found.target.is_some());
+}
+
+#[test]
+fn a_member_through_an_instance_in_an_inactive_block_is_not_checked() {
+    for source in [
+        "module leaf; int y = 5; endmodule
+         module top; if (0) begin : g leaf foo(); int w = foo.nosuch; end endmodule",
+        "module leaf; int y = 5; endmodule
+         module top; leaf foo(); if (0) begin : g int w = foo.nosuch; end endmodule",
+        "module leaf; int y = 5; endmodule
+         module mid; int w = foo.nosuch; endmodule
+         module top; leaf foo(); if (0) begin : g mid m(); end endmodule",
+    ] {
+        let design = resolve(source);
+        clean(&design);
+        assert_eq!(reference(&design, "foo.nosuch").target, None);
+    }
+    one_error(
+        &resolve(
+            "module leaf; int y = 5; endmodule
+             module top; if (1) begin : g leaf foo(); int w = foo.nosuch; end endmodule",
+        ),
+        &["`nosuch` is not declared in `foo` (foo.nosuch)"],
+    );
+    // The member of a named block is read where the block is declared.
+    one_error(
+        &resolve(
+            "module top; if (0) begin : g begin : h int y; end int w = h.nosuch; end endmodule",
+        ),
+        &["`nosuch` is not declared in generate block `h` (h.nosuch)"],
+    );
+}
+
+#[test]
+fn a_select_of_a_name_through_an_instance_in_an_inactive_block_is_read_where_it_is_written() {
+    one_error(
+        &resolve(
+            "module leaf; int y = 5; endmodule
+             module top; leaf foo[2](); if (0) begin : g int w = foo[nope].y; end endmodule",
+        ),
+        &["`nope` is not declared"],
+    );
+}
+
+#[test]
 fn a_declared_interface_instance_uses_its_active_generate_scopes() {
     let design = resolve(concat!(
         "interface bus; localparam OFF=0; if (OFF) begin : dead wire z=missing.q; end endinterface ",
@@ -11065,6 +17607,211 @@ fn a_declaration_of_the_compilation_unit_is_not_seen_by_a_bind() {
         &design,
         &["`q` is declared in the compilation unit: a `bind` directive reads its names in its target scope, which does not see the declarations of `$unit`"],
     );
+    // A typedef of `$unit`, a class of it named before `::` and a name it
+    // imports are declarations of the compilation unit as the variable is.
+    for (unit, child, actual, name) in [
+        (
+            "typedef struct packed {int c; int d;} t_t;\n",
+            "module sub #(type U = int); U v; endmodule\n",
+            "#(.U(t_t)) s()",
+            "t_t",
+        ),
+        (
+            "class C; static int x = 4; endclass\n",
+            "module sub(input int x); endmodule\n",
+            "s(C::x)",
+            "C",
+        ),
+        (
+            "package p; parameter int N = 3; endpackage\nimport p::N;\n",
+            "module sub #(int W = 1); endmodule\n",
+            "#(.W(N)) s()",
+            "N",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "{unit}{child}module cpu; endmodule\nmodule top; cpu c(); endmodule\nbind cpu sub {actual};\n"
+        ));
+        one_error(
+            &design,
+            &[&format!(
+                "`{name}` is declared in the compilation unit: a `bind` directive reads its names in its target scope, which does not see the declarations of `$unit`"
+            )],
+        );
+    }
+}
+
+/// A package is not a declaration of `$unit`: the package name space is
+/// apart from the name space of the compilation unit (IEEE 1800 §3.13), so
+/// the bind that does not see `$unit` names a package before `::` and
+/// reads the name in it (§26.3).
+#[test]
+fn a_name_read_through_a_package_is_seen_by_a_bind() {
+    // A value that overrides a parameter.
+    let design = resolve(concat!(
+        "package p; parameter int N = 3; endpackage\n",
+        "module child #(int W = 1); logic [W-1:0] v; endmodule\n",
+        "module m; endmodule\n",
+        "module top; m a(); endmodule\n",
+        "bind m child #(.W(p::N)) u();\n",
+    ));
+    clean(&design);
+    let parameter = *design.symbols_of(body(&design, "p")).get("N").unwrap();
+    assert_eq!(
+        read_in_scope(&design, body(&design, "m"), "p::N"),
+        vec![Some(Target::Symbol(parameter))]
+    );
+    // A type that overrides a type parameter: the variable of the bound
+    // instance has the members of the type the package declares.
+    let design = resolve(concat!(
+        "package p; typedef struct packed {int c; int d;} t_t; endpackage\n",
+        "module child #(type U = int); U v; endmodule\n",
+        "module m; endmodule\n",
+        "module top; m a(); initial $display(a.u.v.c); endmodule\n",
+        "bind m child #(.U(p::t_t)) u();\n",
+    ));
+    clean(&design);
+    let typedef = *design.symbols_of(body(&design, "p")).get("t_t").unwrap();
+    assert_eq!(
+        read_in_scope(&design, body(&design, "m"), "p::t_t"),
+        vec![Some(Target::Symbol(typedef))]
+    );
+    let Target::Member(member) = target(&design, "a.u.v.c") else {
+        panic!("`a.u.v.c` is not a member:\n{}", design.render());
+    };
+    assert_eq!(
+        design.symbol(member).scope,
+        design.symbol(typedef).members.unwrap()
+    );
+    // A port connection.
+    let design = resolve(concat!(
+        "package p; logic sig; endpackage\n",
+        "module child(input logic i); endmodule\n",
+        "module m; endmodule\n",
+        "module top; m a(); endmodule\n",
+        "bind m child u(.i(p::sig));\n",
+    ));
+    clean(&design);
+    let variable = *design.symbols_of(body(&design, "p")).get("sig").unwrap();
+    assert_eq!(
+        read_in_scope(&design, body(&design, "m"), "p::sig"),
+        vec![Some(Target::Symbol(variable))]
+    );
+    // A directive that names target instances reads its names in them, and
+    // sees the package from there as well.
+    for directive in ["bind a", "bind m: a, b"] {
+        let design = resolve(&format!(
+            concat!(
+                "package p; parameter int N = 3; logic sig; endpackage\n",
+                "module child #(int W = 1)(input logic i); endmodule\n",
+                "module m; endmodule\n",
+                "module top; m a(), b(); {} child #(.W(p::N)) u(.i(p::sig)); endmodule\n",
+            ),
+            directive
+        ));
+        clean(&design);
+    }
+    // The name after `::` is read in the package as it is anywhere else.
+    let design = resolve(concat!(
+        "package p; parameter int N = 3; endpackage\n",
+        "module child #(int W = 1); endmodule\n",
+        "module m; endmodule\n",
+        "module top; m a(); endmodule\n",
+        "bind m child #(.W(p::M)) u();\n",
+    ));
+    one_error(&design, &["`M` is not exported by package `p` (p::M)"]);
+}
+
+/// Resolves a design whose module `top` holds `items`, which instantiate
+/// the bind target `m`, declared with `target_header`, as `a`. The design
+/// reports nothing and `a.u.v.c` names a member `c`: returns the design
+/// and the scope that declares that member.
+fn member_read_through_a_bound_instance(target_header: &str, items: &str) -> (Design, usize) {
+    let design = resolve(&format!(
+        concat!(
+            "package p; typedef struct packed {{int c; int d;}} t_t; endpackage\n",
+            "module child #(type U = int); U v; endmodule\n",
+            "module m{}; endmodule\n",
+            "module top; {} endmodule\n",
+        ),
+        target_header, items
+    ));
+    assert!(
+        design.diagnostics().is_empty(),
+        "unexpected diagnostics for `{items}`:\n{}",
+        design.render()
+    );
+    let Target::Member(member) = target(&design, "a.u.v.c") else {
+        panic!(
+            "`a.u.v.c` is not a member for `{items}`:\n{}",
+            design.render()
+        );
+    };
+    assert_eq!(design.symbol(member).name, "c", "{items}");
+    let members = design.symbol(member).scope;
+    (design, members)
+}
+
+#[test]
+fn a_bound_instance_is_read_before_and_after_its_bind() {
+    // The instance a directive binds is in its target whatever the place of
+    // the directive in the module that writes it (IEEE 1800 §23.11), and a
+    // hierarchical name is read in the instance tree, not in source order
+    // (§23.6): a name written before the directive reads the type the
+    // directive gives a type parameter as one written after it does, when
+    // the directive names a target instance and when it names a target scope.
+    let read = "initial $display(a.u.v.c);";
+    for directive in ["bind a", "bind m"] {
+        let bind = format!("{directive} child #(.U(p::t_t)) u();");
+        for items in [
+            format!("m a(); {read} {bind}"),
+            format!("m a(); {bind} {read}"),
+        ] {
+            let (design, members) = member_read_through_a_bound_instance("", &items);
+            let typedef = *design.symbols_of(body(&design, "p")).get("t_t").unwrap();
+            assert_eq!(members, design.symbol(typedef).members.unwrap(), "{items}");
+        }
+    }
+    // So does a name read before a directive that another module writes.
+    let design = resolve(concat!(
+        "package p; typedef struct packed {int c; int d;} t_t; endpackage\n",
+        "module child #(type U = int); U v; endmodule\n",
+        "module m; endmodule\n",
+        "module top; m a(); initial $display(a.u.v.c); endmodule\n",
+        "module binder; bind m child #(.U(p::t_t)) u(); endmodule\n",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "a.u.v.c"), Target::Member(_)));
+    // A type the directive names through a type parameter of its target is
+    // the one the instantiation of the target gives that parameter.
+    for items in [
+        format!("m #(.T(p::t_t)) a(); {read} bind m child #(.U(T)) u();"),
+        format!("m #(.T(p::t_t)) a(); bind m child #(.U(T)) u(); {read}"),
+    ] {
+        let (design, members) = member_read_through_a_bound_instance(" #(type T = int)", &items);
+        let typedef = *design.symbols_of(body(&design, "p")).get("t_t").unwrap();
+        assert_eq!(members, design.symbol(typedef).members.unwrap(), "{items}");
+    }
+    // A type the directive writes in place declares the member.
+    let inline = "bind m child #(.U(struct packed {int c; int d;})) u();";
+    for items in [
+        format!("m a(); {read} {inline}"),
+        format!("m a(); {inline} {read}"),
+    ] {
+        let (design, members) = member_read_through_a_bound_instance("", &items);
+        assert_eq!(design.scopes()[members].kind, ScopeKind::Struct, "{items}");
+    }
+    // What the overrides of a directive report is reported once, and the
+    // name before the directive still reads the override that is declared.
+    let design = resolve(concat!(
+        "package p; typedef struct packed {int c; int d;} t_t; endpackage\n",
+        "module child #(type U = int); U v; endmodule\n",
+        "module m; endmodule\n",
+        "module top; m a(), b(); initial $display(a.u.v.c);\n",
+        "bind m: a, b child #(.U(p::t_t), .X(1)) u(); endmodule\n",
+    ));
+    one_error(&design, &["parameter `X` is not declared by `child`"]);
+    assert!(matches!(target(&design, "a.u.v.c"), Target::Member(_)));
 }
 
 #[test]
@@ -12495,6 +19242,352 @@ fn scoped_constructor_creates_its_receiver() {
     assert_eq!(target(&design, "D::new"), Target::Builtin);
 }
 
+// A class that declares no constructor has an implicit one (§8.7), which
+// `super.new()` names in the base class of the constructor it is written
+// in, as `C::new()` names it after `::`: the implicit constructor of the
+// base, a parameterized one included, not a constructor a further
+// ancestor declares.
+#[test]
+fn super_new_names_the_implicit_constructor_of_a_base_that_declares_none() {
+    let design = resolve(concat!(
+        "class Base; int id; endclass\n",
+        "class Derived extends Base;\n",
+        "  function new(); super.new(); endfunction\n",
+        "endclass\n",
+        "class Box #(type T = int); T item; endclass\n",
+        "class Packed extends Box#(byte);\n",
+        "  function new(); super.new(); endfunction\n",
+        "endclass\n",
+        "class A; int n; function new(); n = 1; endfunction endclass\n",
+        "class Middle extends A; endclass\n",
+        "class Leaf extends Middle;\n",
+        "  function new(); super.new(); endfunction\n",
+        "endclass\n",
+        "module top; Derived d = new; Packed p = new; Leaf l = new; endmodule\n",
+    ));
+    clean(&design);
+    for index in 0..3 {
+        assert_eq!(
+            nth_reference(&design, "super.new", index),
+            Some(Target::Builtin),
+            "super.new #{index}"
+        );
+    }
+    assert_eq!(nth_reference(&design, "super.new", 3), None);
+}
+
+#[test]
+fn super_new_resolves_to_the_constructor_the_base_declares() {
+    let design = resolve(concat!(
+        "class Base; int id; function new(int n); id = n; endfunction endclass\n",
+        "class Derived extends Base;\n",
+        "  function new(); super.new(3); endfunction\n",
+        "endclass\n",
+        "module top; Derived d = new; initial $display(d.id); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "super.new"),
+        Target::Symbol(design.symbols_of(body(&design, "Base"))["new"])
+    );
+}
+
+#[test]
+fn a_member_the_base_lacks_is_reported_after_super() {
+    error_at(
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base;\n",
+            "  function new(); super.new(); endfunction\n",
+            "  function int f(); return super.missing; endfunction\n",
+            "endclass\n",
+            "module top; endmodule\n",
+        ),
+        4,
+        "missing",
+        &["`missing` is not declared in class `Base` (super.missing)"],
+    );
+}
+
+// A `super.new()` call is the first statement executed in a constructor
+// (§8.15), after its declarations. A call a statement precedes is reported
+// at the call, in the body of the constructor as in a block of it; a
+// statement that is neither the call nor a sequential block is executed
+// first, so a call within it is reported as well.
+#[test]
+fn a_super_new_after_a_statement_is_reported_at_the_call() {
+    let constructor = |statements: &str| {
+        format!(
+            concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base;\n",
+                "  int x;\n",
+                "  function new();\n",
+                "    int y;\n",
+                "{statements}",
+                "  endfunction\n",
+                "endclass\n",
+                "module top; D d = new; endmodule\n",
+            ),
+            statements = statements,
+        )
+    };
+    let reported = [
+        "`super.new()` shall be the first statement executed in the constructor of the class `D`, after its declarations, and a statement is executed before this one (§8.15)",
+    ];
+    error_at(
+        &constructor(concat!("    x = 1;\n", "    super.new();\n",)),
+        7,
+        "super.new",
+        &reported,
+    );
+    error_at(
+        &constructor(concat!(
+            "    begin\n",
+            "      x = 1;\n",
+            "      super.new();\n",
+            "    end\n",
+        )),
+        8,
+        "super.new",
+        &reported,
+    );
+    error_at(
+        &constructor("    if (x) super.new();\n"),
+        6,
+        "super.new",
+        &reported,
+    );
+    error_at(
+        &constructor(concat!("    x = 1;\n", "    super.new;\n",)),
+        7,
+        "super.new",
+        &reported,
+    );
+    clean(&resolve(&constructor(concat!(
+        "    super.new;\n",
+        "    x = y;\n",
+    ))));
+}
+
+// The first statement of a constructor is the call after its
+// declarations, and the first statement of a sequential block that is the
+// first statement: each is read, and the call names the constructor of the
+// base, an implicit one included.
+#[test]
+fn a_super_new_after_the_declarations_of_a_constructor_is_read() {
+    let design = resolve(concat!(
+        "class Base; int id; endclass\n",
+        "class D extends Base;\n",
+        "  int x;\n",
+        "  function new();\n",
+        "    int y = 0;\n",
+        "    super.new();\n",
+        "    x = y;\n",
+        "  endfunction\n",
+        "endclass\n",
+        "class E extends Base;\n",
+        "  int x;\n",
+        "  function new();\n",
+        "    begin\n",
+        "      super.new();\n",
+        "      x = 1;\n",
+        "    end\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; D d = new; E e = new; endmodule\n",
+    ));
+    clean(&design);
+    for index in 0..2 {
+        assert_eq!(
+            nth_reference(&design, "super.new", index),
+            Some(Target::Builtin),
+            "super.new #{index}"
+        );
+    }
+    assert_eq!(nth_reference(&design, "super.new", 2), None);
+}
+
+// A constructor whose body is declared outside its class (§8.24) is read
+// the same way: a call a statement precedes is reported at the call, and
+// one after the declarations is not.
+#[test]
+fn a_super_new_after_a_statement_in_a_constructor_outside_its_class_is_reported() {
+    let outside = |statements: &str| {
+        format!(
+            concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base;\n",
+                "  int x;\n",
+                "  extern function new();\n",
+                "endclass\n",
+                "function D::new();\n",
+                "{statements}",
+                "endfunction\n",
+                "module top; D d = new; endmodule\n",
+            ),
+            statements = statements,
+        )
+    };
+    error_at(
+        &outside(concat!("  x = 1;\n", "  super.new();\n",)),
+        8,
+        "super.new",
+        &[
+            "`super.new()` shall be the first statement executed in the constructor of the class `D`, after its declarations, and a statement is executed before this one (§8.15)",
+        ],
+    );
+    clean(&resolve(&outside(concat!(
+        "  int y;\n",
+        "  super.new();\n",
+        "  x = y;\n",
+    ))));
+}
+
+// A `super.new()` call is the call of the constructor of the base class,
+// which is the first statement executed in a constructor (§8.15). A method
+// that is not a constructor has no first statement of a constructor for the
+// call to be, so every call in it is reported at the call: with an
+// argument list and without one, first in the method as after a statement,
+// within a block and under a condition, in a function as in a task. The
+// constructor of the same class is read as before.
+#[test]
+fn a_super_new_in_a_method_that_is_not_a_constructor_is_reported_at_the_call() {
+    const IN_F: &str = "`super.new()` shall be the first statement executed in a constructor of the class `D`, and `f` is not a constructor (§8.15)";
+    const IN_T: &str = "`super.new()` shall be the first statement executed in a constructor of the class `D`, and `t` is not a constructor (§8.15)";
+    let method = |header: &str, footer: &str, statements: &str| {
+        format!(
+            concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base;\n",
+                "  int x;\n",
+                "  {header};\n",
+                "{statements}",
+                "  {footer}\n",
+                "endclass\n",
+                "module top; D d = new; endmodule\n",
+            ),
+            header = header,
+            footer = footer,
+            statements = statements,
+        )
+    };
+    let f = |statements: &str| method("function void f()", "endfunction", statements);
+    let t = |statements: &str| method("task t()", "endtask", statements);
+    error_at(
+        &f(concat!("    x = 1;\n", "    super.new();\n")),
+        6,
+        "super.new",
+        &[IN_F],
+    );
+    error_at(
+        &f(concat!("    x = 1;\n", "    super.new;\n")),
+        6,
+        "super.new",
+        &[IN_F],
+    );
+    error_at(&f("    super.new();\n"), 5, "super.new", &[IN_F]);
+    error_at(&f("    super.new;\n"), 5, "super.new", &[IN_F]);
+    error_at(
+        &f(concat!(
+            "    begin\n",
+            "      x = 1;\n",
+            "      super.new();\n",
+            "    end\n",
+        )),
+        7,
+        "super.new",
+        &[IN_F],
+    );
+    error_at(&f("    if (x) super.new();\n"), 5, "super.new", &[IN_F]);
+    error_at(
+        &t(concat!("    x = 1;\n", "    super.new();\n")),
+        6,
+        "super.new",
+        &[IN_T],
+    );
+    error_at(&t("    super.new();\n"), 5, "super.new", &[IN_T]);
+}
+
+// A method whose body is declared outside its class (§8.24) is read the
+// same way: a `super.new()` call in it is reported at the call, in the
+// body outside the class, in a function as in a task.
+#[test]
+fn a_super_new_in_a_method_outside_its_class_that_is_not_a_constructor_is_reported() {
+    let outside = |prototype: &str, body: &str, footer: &str, statements: &str| {
+        format!(
+            concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base;\n",
+                "  int x;\n",
+                "  {prototype};\n",
+                "endclass\n",
+                "{body};\n",
+                "{statements}",
+                "{footer}\n",
+                "module top; D d = new; endmodule\n",
+            ),
+            prototype = prototype,
+            body = body,
+            footer = footer,
+            statements = statements,
+        )
+    };
+    let f = |statements: &str| {
+        outside(
+            "extern function void f()",
+            "function void D::f()",
+            "endfunction",
+            statements,
+        )
+    };
+    let t = |statements: &str| outside("extern task t()", "task D::t()", "endtask", statements);
+    error_at(
+        &f(concat!("  x = 1;\n", "  super.new();\n")),
+        8,
+        "super.new",
+        &["`super.new()` shall be the first statement executed in a constructor of the class `D`, and `f` is not a constructor (§8.15)"],
+    );
+    error_at(
+        &f(concat!("  x = 1;\n", "  super.new;\n")),
+        8,
+        "super.new",
+        &["`super.new()` shall be the first statement executed in a constructor of the class `D`, and `f` is not a constructor (§8.15)"],
+    );
+    error_at(
+        &t(concat!("  x = 1;\n", "  super.new();\n")),
+        8,
+        "super.new",
+        &["`super.new()` shall be the first statement executed in a constructor of the class `D`, and `t` is not a constructor (§8.15)"],
+    );
+}
+
+// A constructor and a method of the same class: the call first in the
+// constructor is read, and the call first in the method is reported at
+// that call alone.
+#[test]
+fn a_super_new_in_a_method_is_reported_and_one_in_the_constructor_is_not() {
+    error_at(
+        concat!(
+            "class Base; int id; endclass\n",
+            "class D extends Base;\n",
+            "  int x;\n",
+            "  function new();\n",
+            "    super.new();\n",
+            "    x = 1;\n",
+            "  endfunction\n",
+            "  function void f();\n",
+            "    super.new();\n",
+            "  endfunction\n",
+            "endclass\n",
+            "module top; D d = new; endmodule\n",
+        ),
+        9,
+        "super.new",
+        &["`super.new()` shall be the first statement executed in a constructor of the class `D`, and `f` is not a constructor (§8.15)"],
+    );
+}
+
 #[test]
 fn scoped_outer_method_needs_an_outer_object() {
     let program = |qualifier: &str| {
@@ -13188,6 +20281,758 @@ fn a_local_member_is_read_in_its_class_alone_and_a_protected_member_also_in_a_de
 }
 
 #[test]
+fn a_constructor_declared_local_or_protected_is_called_only_where_its_class_reads_it() {
+    let hidden = |qualifier: &str, owner: &str, written: &str, text: &str| {
+        let allowed = if qualifier == "local" {
+            "in that class alone"
+        } else {
+            "in that class and in a class derived from it"
+        };
+        format!(
+            "`new` is `{qualifier}` in the class `{owner}`, so it is called {allowed}, and this `new` is written in {written} ({text})"
+        )
+    };
+    let local = "class C; local function new(); endfunction endclass\n";
+    let protected = "class C; protected function new(int a); endfunction endclass\n";
+    for (program, line, at, message) in [
+        // The declaration a `new` initializes names the class (§8.7).
+        (
+            format!("{local}module top; C c = new; endmodule\n"),
+            2,
+            "new;",
+            hidden("local", "C", "module `top`", "c = new"),
+        ),
+        (
+            format!("{protected}module top; initial begin C c; c = new(1); end endmodule\n"),
+            2,
+            "new(1);",
+            hidden("protected", "C", "module `top`", "c = new(1)"),
+        ),
+        // Through a typedef, a handle's member and an element of an array.
+        (
+            format!("{local}typedef C T;\nmodule top; T t = new; endmodule\n"),
+            3,
+            "new;",
+            hidden("local", "C", "module `top`", "t = new"),
+        ),
+        (
+            concat!(
+                "class C; local function new(); endfunction endclass\n",
+                "class H; C h; endclass\n",
+                "module top; initial begin H hh = new; hh.h = new; end endmodule\n",
+            )
+            .to_owned(),
+            3,
+            "new; end endmodule",
+            hidden("local", "C", "module `top`", "hh.h = new"),
+        ),
+        (
+            format!("{local}module top; C c[2]; initial c[0] = new; endmodule\n"),
+            2,
+            "new;",
+            hidden("local", "C", "module `top`", "c[0] = new"),
+        ),
+        // Where the `new` is written: another class, a task, the compilation unit.
+        (
+            concat!(
+                "class C; local function new(); endfunction endclass\n",
+                "class D; C c; function void f(); c = new; endfunction endclass\n",
+                "module top; endmodule\n",
+            )
+            .to_owned(),
+            2,
+            "new;",
+            hidden("local", "C", "the class `D`", "c = new"),
+        ),
+        (
+            format!("{local}module top; task t(C c); c = new; endtask endmodule\n"),
+            2,
+            "new;",
+            hidden("local", "C", "module `top`", "c = new"),
+        ),
+        (
+            format!("{local}typedef C T;\nC g = new;\n"),
+            3,
+            "new;",
+            hidden("local", "C", "the compilation unit", "g = new"),
+        ),
+        // A constructor declared outside its class keeps its qualifier (§8.24).
+        (
+            concat!(
+                "class C; extern local function new(); endclass\n",
+                "function C::new(); endfunction\n",
+                "module top; C c = new; endmodule\n",
+            )
+            .to_owned(),
+            3,
+            "new;",
+            hidden("local", "C", "module `top`", "c = new"),
+        ),
+        // A `protected` constructor is called in the class alone when no
+        // class derived from it is where the `new` is written.
+        (
+            format!("{protected}module top; C c = new(1); endmodule\n"),
+            2,
+            "new(1);",
+            hidden("protected", "C", "module `top`", "c = new(1)"),
+        ),
+    ] {
+        error_at(&program, line, at, &[&message]);
+    }
+    // The class that declares the constructor, and a class derived from a
+    // `protected` one, call it.
+    clean(&resolve(concat!(
+        "class C; local function new(); endfunction\n",
+        "  static function C make(); C c = new; return c; endfunction\n",
+        "endclass\nmodule top; C c = C::make(); endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "class C; protected function new(); endfunction endclass\n",
+        "class D extends C; function D make(); D d = new; return d; endfunction endclass\n",
+        "module top; endmodule\n",
+    )));
+    // A constructor anyone can call, and a class that declares none.
+    clean(&resolve(
+        "class C; function new(); endfunction endclass\nmodule top; C c = new; endmodule\n",
+    ));
+    clean(&resolve(
+        "class C; endclass\nmodule top; C c = new; endmodule\n",
+    ));
+    // A derived class whose own constructor is implicit is not the base's.
+    clean(&resolve(concat!(
+        "class C; protected function new(); endfunction endclass\n",
+        "class D extends C; endclass\n",
+        "module top; initial begin D d = new; end endmodule\n",
+    )));
+    // `new[3]` allocates an array; no constructor is called.
+    clean(&resolve(
+        "module top; initial begin int a[] = new[3]; int b[] = new[3](7); end endmodule\n",
+    ));
+    // A shallow copy calls no constructor (§8.12), in either context.
+    for class in [local, protected] {
+        clean(&resolve(&format!(
+            "{class}module top; C a; C b = new a; endmodule\n"
+        )));
+        clean(&resolve(&format!(
+            "{class}module top; C a, b; initial b = new a; endmodule\n"
+        )));
+    }
+    // A factory can return the handle of an object it constructed in its class.
+    clean(&resolve(concat!(
+        "class C; local function new(); endfunction\n",
+        "  static function C gen(); C c = new; return c; endfunction endclass\n",
+        "module top; initial begin C c; c = C::gen(); end endmodule\n",
+    )));
+}
+
+#[test]
+fn a_constructor_is_read_in_the_specialization_a_handle_gives_its_member() {
+    let box_ = "class Hidden; local function new(); endfunction endclass\nclass Public; endclass\n";
+    // The member's type is what the handle's specialization gives `T`.
+    clean(&resolve(&format!(
+        "{box_}class Box #(type T=Hidden); T item; endclass\nmodule top;\n  Box#(Public) box = new;\n  initial box.item = new;\nendmodule\n"
+    )));
+    error_at(
+        &format!(
+            "{box_}class Box #(type T=int); T item; endclass\nmodule top;\n  Box#(Hidden) box = new;\n  initial box.item = new;\nendmodule\n"
+        ),
+        6,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    // A protected constructor is held for the specialization its reader
+    // extends and no other (§8.18, §8.25).
+    let derived = |arg| {
+        format!(
+            "class B #(int P=0);\n  protected function new(); endfunction\nendclass\nclass D extends B#(1);\n  static function void f();\n    B#({arg}) b = new;\n  endfunction\nendclass\nmodule top; initial D::f(); endmodule\n"
+        )
+    };
+    clean(&resolve(&derived(1)));
+    error_at(
+        &derived(2),
+        6,
+        "new;",
+        &[
+            "`new` is `protected` in the class `B`",
+            "different specialization",
+        ],
+    );
+}
+
+/// A `new` written in a generic class constructs the class each
+/// specialization of it that the design uses gives the type parameter
+/// (IEEE 1800 §8.7, §8.18, §8.25). The default decides nothing it is not
+/// used for, a specialization whose class may be constructed does not hide
+/// one whose may not, and a class no specialization of which is used is not
+/// read.
+#[test]
+fn a_new_in_a_generic_class_is_read_in_each_specialization_the_design_uses() {
+    let classes =
+        "class Hidden; local function new(); endfunction endclass\nclass Public; endclass\n";
+    let class = |default: &str, top: &str| {
+        format!("{classes}class Box #(type T={default});\n  T item = new;\nendclass\nmodule top; {top} endmodule\n")
+    };
+    // The default cannot be constructed; the specialization used can.
+    clean(&resolve(&class(
+        "Hidden",
+        "Box#(Public) b = new; initial $display(b.item);",
+    )));
+    // A public default; the specialization used cannot.
+    error_at(
+        &class("Public", "Box#(Hidden) b = new; initial $display(b.item);"),
+        4,
+        "new;",
+        &[
+            "`new` is `local` in the class `Hidden`, so it is called in that class alone",
+            "this `new` is written in the class `Box` (item = new)",
+        ],
+    );
+    // A `protected` constructor is called in a class that does not derive
+    // from its class nowhere else.
+    let protected = classes.replace("local function new", "protected function new");
+    error_at(
+        &format!("{protected}class Box #(type T=Public);\n  T item = new;\nendclass\nmodule top; Box#(Hidden) b = new; endmodule\n"),
+        4,
+        "new;",
+        &["`new` is `protected` in the class `Hidden`, so it is called in that class and in a class derived from it"],
+    );
+    // The default specialization, used by the name of the class, is read.
+    error_at(
+        &class("Hidden", "Box b = new;"),
+        4,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    // Several specializations, each legal.
+    let others = format!("{classes}class Other; function new(); endfunction endclass\n");
+    clean(&resolve(&format!(
+        "{others}class Box #(type T=Hidden);\n  T item = new;\nendclass\nmodule top; Box#(Public) a = new; Box#(Other) b = new; endmodule\n"
+    )));
+    // A specialization whose class may be constructed does not hide one
+    // whose may not.
+    error_at(
+        &class("Public", "Box#(Public) a = new; Box#(Hidden) b = new;"),
+        4,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    // Each class that may not be constructed from there is named.
+    let two = "class A; local function new(); endfunction endclass\nclass B; protected function new(); endfunction endclass\nclass Box #(type T=A);\n  T item = new;\nendclass\nmodule top; Box#(B) b = new; Box#(A) c = new; endmodule\n";
+    let design = resolve(two);
+    let reported = rendered(&design);
+    assert_eq!(reported.len(), 2, "{}", design.render());
+    for fragment in [
+        "t.sv:4:12: error: `new` is `local` in the class `A`",
+        "t.sv:4:12: error: `new` is `protected` in the class `B`",
+    ] {
+        assert!(
+            reported.iter().any(|line| line.starts_with(fragment)),
+            "{reported:?}"
+        );
+    }
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&class("Hidden", "initial $display(1);")));
+    // Assigned by name in a method of the class.
+    let method = |default: &str, top: &str| {
+        format!("{classes}class Box #(type T={default});\n  T item;\n  function void f(); item = new; endfunction\nendclass\nmodule top; {top} endmodule\n")
+    };
+    clean(&resolve(&method(
+        "Hidden",
+        "Box#(Public) b = new; initial b.f();",
+    )));
+    error_at(
+        &method("Public", "Box#(Hidden) b = new; initial b.f();"),
+        5,
+        "new;",
+        &[
+            "`new` is `local` in the class `Hidden`",
+            "this `new` is written in the class `Box` (item = new)",
+        ],
+    );
+}
+
+/// A member read through a value whose type a type parameter of the
+/// enclosing generic class gives is read in each specialization of the
+/// class that the design uses (IEEE 1800 §8.25, §8.18): it is reported at
+/// the member where a specialization's type lacks it or hides it, and the
+/// default decides nothing it is not used for.
+#[test]
+fn a_member_read_through_a_type_parameter_is_read_in_each_specialization_the_design_uses() {
+    let classes =
+        "class Hidden; int only_hidden; endclass\nclass Public; int only_public; endclass\n";
+    let class = |default: &str, read: &str, top: &str| {
+        format!("{classes}class Box #(type T={default});\n  T item;\n  function void g(); {read} endfunction\nendclass\nmodule top; {top} endmodule\n")
+    };
+    let missing = "`item` is a variable and has no member `only_public` where `T` is `Hidden` (item.only_public)";
+    // The default lacks the member; the specialization used has it.
+    let design = resolve(&class(
+        "Hidden",
+        "item.only_public = 1;",
+        "Box#(Public) b = new; initial b.g();",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "item.only_public"),
+        Target::Member(design.symbols_of(body(&design, "Public"))["only_public"])
+    );
+    // A public default; the specialization used lacks it.
+    error_at(
+        &class(
+            "Public",
+            "item.only_public = 1;",
+            "Box#(Hidden) b = new; initial b.g();",
+        ),
+        5,
+        "only_public",
+        &[missing],
+    );
+    // The default specialization, used by the name of the class, is read.
+    error_at(
+        &class(
+            "Hidden",
+            "item.only_public = 1;",
+            "Box b = new; initial b.g();",
+        ),
+        5,
+        "only_public",
+        &[missing],
+    );
+    // Several specializations, each legal; then one that is not among them.
+    let others = format!("{classes}class Other; int only_public; endclass\n");
+    let read = |top: &str| {
+        format!("{others}class Box #(type T=Hidden);\n  T item;\n  function void g(); item.only_public = 1; endfunction\nendclass\nmodule top; {top} endmodule\n")
+    };
+    clean(&resolve(&read(
+        "Box#(Public) a = new; Box#(Other) b = new; initial begin a.g(); b.g(); end",
+    )));
+    error_at(
+        &read("Box#(Public) a = new; Box#(Other) b = new; Box#(Hidden) c = new; initial begin a.g(); b.g(); c.g(); end"),
+        6,
+        "only_public",
+        &[missing],
+    );
+    // After `this`, and through a typedef of the parameter.
+    clean(&resolve(&class(
+        "Hidden",
+        "this.item.only_public = 1;",
+        "Box#(Public) b = new; initial b.g();",
+    )));
+    let typedef = |default: &str, top: &str| {
+        format!("{classes}class Box #(type T={default});\n  typedef T Alias;\n  Alias item;\n  function void g(); item.only_public = 1; endfunction\nendclass\nmodule top; {top} endmodule\n")
+    };
+    clean(&resolve(&typedef(
+        "Hidden",
+        "Box#(Public) b = new; initial b.g();",
+    )));
+    error_at(
+        &typedef("Public", "Box#(Hidden) b = new; initial b.g();"),
+        6,
+        "only_public",
+        &[missing],
+    );
+    // A class nested in the generic one reads the specialization of it.
+    let nested = |default: &str, top: &str| {
+        format!("{classes}class Outer #(type T={default});\n  class Inner;\n    T item;\n    function void g(); item.only_public = 1; endfunction\n  endclass\nendclass\nmodule top; {top} endmodule\n")
+    };
+    clean(&resolve(&nested(
+        "Hidden",
+        "Outer#(Public) o = new; initial $display(o);",
+    )));
+    error_at(
+        &nested("Public", "Outer#(Hidden) o = new; initial $display(o);"),
+        6,
+        "only_public",
+        &[missing],
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&class(
+        "Hidden",
+        "item.only_public = 1;",
+        "initial $display(1);",
+    )));
+    // A value of a built-in type has no member.
+    error_at(
+        "class C #(type T = int); T x; function int g(); return x.a; endfunction endclass\nmodule top; C#(bit [7:0]) a = new; initial $display(a.g()); endmodule\n",
+        1,
+        "a; endfunction",
+        &["`x` is a variable and has no member `a` where `T` is `bit [7:0]` (x.a)"],
+    );
+    // A member the default's class hides is read where the used
+    // specialization's class declares it for anyone, and one that class
+    // hides is reported.
+    let hidden = "class Hidden; local int x; endclass\nclass Public; int x; endclass\n";
+    clean(&resolve(&format!(
+        "{hidden}class Box #(type T=Hidden);\n  T item;\n  function void f(); item.x = 1; endfunction\nendclass\nmodule top; Box#(Public) b = new; initial b.f(); endmodule\n"
+    )));
+    let closed = "class Open; int x; endclass\nclass Closed; local int x; endclass\n";
+    error_at(
+        &format!("{closed}class Box #(type T=Open);\n  T item;\n  function void f(); item.x = 1; endfunction\nendclass\nmodule top; Box#(Closed) b = new; initial b.f(); endmodule\n"),
+        5,
+        "x = 1",
+        &[
+            "`x` is `local` in the class `Closed`, so it is read in that class alone, and this name is written in the class `Box` (item.x)",
+        ],
+    );
+}
+
+/// Return types, nested actuals and concrete extends clauses also select
+/// specializations, even with no handle directly declared of that type.
+#[test]
+fn dependent_class_uses_are_checked_for_every_concrete_type_use() {
+    let constructor = "class Hidden; local function new(); endfunction endclass\nclass Box #(type T=Hidden); T item=new; endclass\n";
+    for use_of_box in [
+        "module top; function automatic Box#(Hidden) f(); return null; endfunction initial $display(f()); endmodule",
+        "class Outer #(type U=int); endclass\nmodule top; Outer#(Box#(Hidden)) o = new; endmodule",
+        "class Derived extends Box#(Hidden); endclass\nmodule top; endmodule",
+        "module leaf #(type U=int); endmodule\nmodule top; leaf#(Box#(Hidden)) u(); endmodule",
+    ] {
+        error_at(
+            &format!("{constructor}{use_of_box}"),
+            2,
+            "new;",
+            &["`new` is `local` in the class `Hidden`"],
+        );
+    }
+    clean(&resolve(&format!(
+        "{constructor}module leaf #(type U=Box#(Hidden)); endmodule\nmodule top; leaf#(int) u(); endmodule"
+    )));
+    error_at(
+        &format!("{constructor}module leaf #(type U=Box#(Hidden)); endmodule\nmodule top; leaf u(); endmodule"),
+        2, "new;", &["`new` is `local` in the class `Hidden`"],
+    );
+    let member = "class Hidden; endclass\nclass Public; int x; endclass\nclass Box #(type T=Public); T item; function void f(); item.x = 1; endfunction endclass\n";
+    for use_of_box in [
+        "module top; function automatic Box#(Hidden) f(); return null; endfunction initial $display(f()); endmodule",
+        "class Outer #(type U=int); endclass\nmodule top; Outer#(Box#(Hidden)) o = new; endmodule",
+        "class Derived extends Box#(Hidden); endclass\nmodule top; endmodule",
+        "module leaf #(type U=int); endmodule\nmodule top; leaf#(Box#(Hidden)) u(); endmodule",
+    ] {
+        error_at(
+            &format!("{member}{use_of_box}"),
+            3,
+            "x = 1",
+            &["has no member `x` where `T` is `Hidden`"],
+        );
+    }
+}
+
+#[test]
+fn type_queries_select_class_specializations() {
+    let program = |default: &str, body: &str, query: &str| {
+        format!(
+            "class Hidden; local function new(); endfunction endclass\n\
+             class Public; int x; endclass\n\
+             class Box #(type T={default}); {body} endclass\n\
+             module top; initial $display({query}); endmodule"
+        )
+    };
+    for (body, at, message) in [
+        (
+            "T item = new;",
+            "new;",
+            "`new` is `local` in the class `Hidden`",
+        ),
+        (
+            "T item; function void g(); item.x = 1; endfunction",
+            "x = 1",
+            "has no member `x` where `T` is `Hidden`",
+        ),
+    ] {
+        for query in ["$typename", "$bits"] {
+            let legal = program("Hidden", body, &format!("{query}(Box#(Public))"));
+            assert!(iapyx_syntax::parse_systemverilog(&legal).is_ok());
+            clean(&resolve(&legal));
+            error_at(
+                &program("Public", body, &format!("{query}(Box#(Hidden))")),
+                3,
+                at,
+                &[message],
+            );
+            error_at(
+                &program("Hidden", body, &format!("{query}(Box)")),
+                3,
+                at,
+                &[message],
+            );
+        }
+        clean(&resolve(&program("Hidden", body, "1")));
+    }
+    // A query in an unused generic class does not instantiate its operand.
+    // Once the caller is used, its argument is forwarded to the queried type.
+    let query_in_caller = |uses: &str| {
+        format!(
+            "class Hidden; local function new(); endfunction endclass\n\
+             class Public; endclass\n\
+             class Box #(type T=Public); T item = new; endclass\n\
+             class Caller #(type U=Hidden); function string f(); return $typename(Box#(U)); endfunction endclass\n\
+             module top; {uses} endmodule"
+        )
+    };
+    clean(&resolve(&query_in_caller("")));
+    clean(&resolve(&query_in_caller("Caller#(Public) c;")));
+    error_at(
+        &query_in_caller("Caller#(Hidden) c;"),
+        3,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    // Both the qualifier and the final type are uses, even though they
+    // start at the same offset.
+    let nested = "class Hidden; local function new(); endfunction endclass\n\
+     class Outer #(type T=int); T item = new; class Inner #(type U=int); endclass endclass\n\
+     module top; initial $display($typename(Outer#(Hidden)::Inner#(int))); endmodule";
+    error_at(
+        nested,
+        2,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+}
+
+#[test]
+fn inherited_type_parameters_follow_the_used_derived_specialization() {
+    for (base_item, derived_body, at, message) in [
+        (
+            "",
+            "T item = new;",
+            "new;",
+            "`new` is `local` in the class `Hidden`",
+        ),
+        (
+            "T item;",
+            "function void g(); item = new; endfunction",
+            "new;",
+            "`new` is `local` in the class `Hidden`",
+        ),
+        (
+            "",
+            "T item; function void g(); item.x = 1; endfunction",
+            "x = 1",
+            "has no member `x` where `T` is `Hidden`",
+        ),
+        (
+            "T item;",
+            "function void g(); item.x = 1; endfunction",
+            "x = 1",
+            "has no member `x` where `T` is `Hidden`",
+        ),
+    ] {
+        let program = |default: &str, uses: &str| {
+            format!(
+                "class Hidden; local function new(); endfunction endclass\n\
+                 class Public; int x; endclass\n\
+                 class Base #(type T={default}); {base_item} endclass\n\
+                 class Box #(type U={default}) extends Base#(U);\n  {derived_body}\n\
+                 endclass\n\
+                 module top; {uses} endmodule"
+            )
+        };
+        let design = resolve(&program("Hidden", "Box#(Public) b = new;"));
+        clean(&design);
+        if at == "x = 1" {
+            assert_eq!(
+                target(&design, "item.x"),
+                Target::Member(design.symbols_of(body(&design, "Public"))["x"])
+            );
+        }
+        error_at(
+            &program("Public", "Box#(Hidden) b = new;"),
+            5,
+            at,
+            &[message],
+        );
+        error_at(
+            &program("Public", "Box#(Public) a; Box#(Hidden) b;"),
+            5,
+            at,
+            &[message],
+        );
+        clean(&resolve(&program("Hidden", "")));
+    }
+    // A non-generic derived class already selects its inherited type,
+    // even with no handle, including through an intermediate base.
+    let concrete = |actual: &str| {
+        format!(
+            "class Hidden; local function new(); endfunction endclass\n\
+             class Public; endclass\n\
+             class Base #(type T=Public); T item; endclass\n\
+             class Middle #(type U=Public) extends Base#(U); endclass\n\
+             class Derived extends Middle#({actual}); function void g(); item = new; endfunction endclass\n\
+             module top; endmodule"
+        )
+    };
+    clean(&resolve(&concrete("Public")));
+    error_at(
+        &concrete("Hidden"),
+        5,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    // A concrete base can itself be qualified by a specialized outer class.
+    let nested_base = "class Hidden; local function new(); endfunction endclass\n\
+     class Public; endclass\n\
+     class Outer #(type T=Hidden); class Base; T item = new; endclass endclass\n\
+     class D extends Outer#(Public)::Base; endclass\n\
+     module top; endmodule";
+    clean(&resolve(nested_base));
+    // A nested derived class reads its extends argument in the used outer class.
+    let nested_derived = |default: &str, actual: &str| {
+        format!(
+            "class Hidden; local function new(); endfunction endclass\n\
+             class Public; endclass\n\
+             class Base #(type T={default}); endclass\n\
+             class Outer #(type U={default}); class Inner extends Base#(U); T item = new; endclass endclass\n\
+             module top; Outer#({actual}) o; endmodule"
+        )
+    };
+    clean(&resolve(&nested_derived("Hidden", "Public")));
+    error_at(
+        &nested_derived("Public", "Hidden"),
+        4,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    // An enum method selected through the inherited type needs no parentheses.
+    let enum_method = concat!(
+        "class Plain; int name; endclass\n",
+        "typedef enum {IDLE} E;\n",
+        "class Base #(type T=Plain); T item; endclass\n",
+        "class D #(type U=Plain) extends Base#(U); function string g(); return item.name; endfunction endclass\n",
+        "module top; D#(E) d; endmodule"
+    );
+    let design = resolve(enum_method);
+    clean(&design);
+    assert_eq!(target(&design, "item.name"), Target::Builtin);
+}
+
+#[test]
+fn named_arguments_of_dependent_members_use_the_selected_method() {
+    let program = |default: &str, uses: &str| {
+        format!(
+            "class Hidden; function void f(int other); endfunction endclass\nclass Public; function void f(int x); endfunction endclass\nclass Box #(type T={default}); T item; function void g(); item.f(.x(1)); endfunction endclass\nmodule top; {uses} endmodule"
+        )
+    };
+    let design = resolve(&program("Hidden", "Box#(Public) b = new; initial b.g();"));
+    clean(&design);
+    let method = design.symbols_of(body(&design, "Public"))["f"];
+    assert_eq!(target(&design, "item.f"), Target::Member(method));
+    let formals = design.symbol(method).members.unwrap();
+    assert_eq!(
+        target(&design, "x"),
+        Target::Symbol(design.symbols_of(formals)["x"])
+    );
+    for uses in [
+        "Box#(Hidden) b = new; initial b.g();",
+        "Box#(Public) a = new; Box#(Hidden) b = new; initial begin a.g(); b.g(); end",
+    ] {
+        error_at(
+            &program("Public", uses),
+            3,
+            "x(1)",
+            &["argument `x` is not declared by `f`"],
+        );
+    }
+}
+
+#[test]
+fn dependent_protected_access_compares_omitted_and_explicit_defaults() {
+    for (declaration, read, at, diagnostic) in [
+        (
+            "protected function new(); endfunction",
+            "T item=new;",
+            "new;",
+            "`new` is `protected`",
+        ),
+        (
+            "protected int x;",
+            "T item; function void f(); item.x = 1; endfunction",
+            "x = 1",
+            "`x` is `protected`",
+        ),
+    ] {
+        let program = |actual: &str| {
+            format!(
+                "class B #(int P=0); {declaration} endclass\nclass D #(type T=B#(1)) extends B#(1); {read} endclass\nmodule top; D#({actual}) d = new; endmodule"
+            )
+        };
+        clean(&resolve(&program("B#(1)")));
+        for actual in ["B", "B#()", "B#(0)"] {
+            error_at(
+                &program(actual),
+                2,
+                at,
+                &[diagnostic, "different specialization"],
+            );
+        }
+    }
+}
+
+#[test]
+fn dependent_class_uses_read_class_types_forwarded_by_module_instances() {
+    let member = |default: &str, actual: &str, instantiation: &str| {
+        let middle = if instantiation == "middle" {
+            format!("module middle #(type V={default}); leaf#(.U(V)) l(); endmodule\n")
+        } else {
+            String::new()
+        };
+        format!(
+            "class Hidden; endclass\nclass Public; int x; endclass\nclass Box #(type T={default}); T item; function void f(); item.x = 1; endfunction endclass\nmodule leaf #(type U={default}); Box#(U) b = new; initial b.f(); endmodule\n{middle}module top; {instantiation}#({actual}) u(); endmodule"
+        )
+    };
+    for instantiation in ["leaf", "middle"] {
+        clean(&resolve(&member("Hidden", "Public", instantiation)));
+        error_at(
+            &member("Public", "Hidden", instantiation),
+            3,
+            "x = 1",
+            &["has no member `x` where `T` is `Hidden`"],
+        );
+    }
+    let constructor = |default: &str, actual: &str| {
+        format!(
+            "class Hidden; local function new(); endfunction endclass\nclass Public; endclass\nclass Box #(type T={default}); T item=new; endclass\nmodule leaf #(type U={default}); Box#(U) b = new; endmodule\nmodule top; leaf#(.U({actual})) u(); endmodule"
+        )
+    };
+    clean(&resolve(&constructor("Hidden", "Public")));
+    error_at(
+        &constructor("Public", "Hidden"),
+        3,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    let defaults = member("Public", "Public", "leaf").replace("leaf#(Public) u()", "leaf u()");
+    clean(&resolve(&defaults));
+    let mixed = member("Public", "Public", "leaf")
+        .replace("leaf#(Public) u()", "leaf#(Public) u(); leaf#(Hidden) v()");
+    error_at(
+        &mixed,
+        3,
+        "x = 1",
+        &["has no member `x` where `T` is `Hidden`"],
+    );
+
+    // The type argument retains its declaration even when another package
+    // declares a class with the same simple name.
+    let package_types = concat!(
+        "package a; class C; int x; endclass endpackage\n",
+        "package b; class C; endclass endpackage\n",
+        "class Box #(type T=b::C); T item; function void f(); item.x = 1; endfunction endclass\n",
+        "module leaf #(type U=b::C); Box#(U) box = new; initial box.f(); endmodule\n",
+        "module top; leaf#(.U(a::C)) u(); endmodule"
+    );
+    let design = resolve(package_types);
+    clean(&design);
+    let Target::Member(field) = target(&design, "item.x") else {
+        panic!("expected a class member");
+    };
+    let class = design.scopes()[design.symbol(field).scope].element.unwrap();
+    let package = design.scopes()[design.element_by_id(class).scope]
+        .parent
+        .unwrap();
+    assert_eq!(package, body(&design, "a"));
+}
+
+#[test]
 fn hidden_members_require_the_declaring_specialization() {
     for visibility in ["local", "protected"] {
         let hidden = format!("`s` is `{visibility}` in the class `C`");
@@ -13683,7 +21528,8 @@ fn a_parameterized_class_names_its_types_in_external_method_return_types() {
     // The exception belongs to C's methods. The leading type of a method
     // of another class still requires a specialization of C.
     let unrelated = format!(
-        "{class}class E; extern function int f(); endclass\nfunction C::T E::f(); return 1; endfunction\n"
+        "{class}class E; extern function int f(); endclass\nfunction C::T E::f(); return 1; endfunction\n\
+         function C::T C::f(); return 1; endfunction\nfunction C::D C::g(); return null; endfunction\n"
     );
     error_at(
         &unrelated,
@@ -13725,6 +21571,522 @@ fn class_type_arguments_preserve_qualified_types_and_explicit_builtin_overrides(
         )),
         &["`x` is a variable and has no member `other`"],
     );
+}
+
+// ---- aggregate types given to type parameters (§8.25, §7.2, §7.3, §6.19)
+
+// Any type can be supplied as a type parameter (§8.25), an aggregate
+// written in place included. Its members are read as a declaration's are
+// (§7.2, §7.3): by name, by position, in the default of the parameter,
+// through a typedef of one, and through a field of a named type.
+#[test]
+fn a_member_of_a_value_whose_type_parameter_is_given_an_aggregate_in_place_is_read() {
+    let design = resolve(concat!(
+        "class D; int m; endclass\n",
+        "typedef struct packed {bit [7:0] b;} N;\n",
+        "class C #(type T = int); T x; T y; endclass\n",
+        "class F #(type V = struct packed {int a; N n;}); V z; endclass\n",
+        "module top;\n",
+        "  parameter W = 8;\n",
+        "  C #(.T(struct packed {int a; bit [W-1:0] b;})) s;\n",
+        "  C #(union packed {bit [7:0] a; bit [7:0] c;}) u;\n",
+        "  typedef struct {int q; D d;} S;\n",
+        "  C #(S) t;\n",
+        "  F f;\n",
+        "  initial $display(s.x.a, s.x.b, s.y.b, u.x.c, t.x.q, t.x.d.m, f.z.a, f.z.n.b);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    for (path, member) in [
+        ("s.x.a", "a"),
+        ("s.x.b", "b"),
+        ("s.y.b", "b"),
+        ("u.x.c", "c"),
+        ("t.x.q", "q"),
+        ("t.x.d.m", "m"),
+        ("f.z.a", "a"),
+        ("f.z.n.b", "b"),
+    ] {
+        let Target::Member(symbol) = target(&design, path) else {
+            panic!("{path} must resolve to a member: {}", design.render());
+        };
+        assert_eq!(design.symbol(symbol).name, member, "{path}");
+    }
+    // The aggregate declares its members once: `x` and `y` have one type.
+    assert_eq!(target(&design, "s.x.b"), target(&design, "s.y.b"));
+    // A member of a class is declared in the class, and a member of a
+    // typedef in the typedef.
+    let Target::Member(member) = target(&design, "t.x.d.m") else {
+        panic!("`t.x.d.m` must resolve to a member");
+    };
+    assert_eq!(design.symbol(member).scope, body(&design, "D"));
+    let Target::Member(member) = target(&design, "f.z.n.b") else {
+        panic!("`f.z.n.b` must resolve to a member");
+    };
+    let inner = design.symbols_of(design.unit())["N"];
+    assert_eq!(
+        design.symbol(member).scope,
+        design.symbol(inner).members.unwrap()
+    );
+}
+
+#[test]
+fn a_member_an_aggregate_given_to_a_type_parameter_does_not_declare_is_reported_at_the_member() {
+    let classes = concat!(
+        "class D; int m; endclass\n",
+        "typedef struct packed {bit [7:0] b;} N;\n",
+        "typedef struct packed {int a;} S;\n",
+        "class C #(type T = int); T x; endclass\n",
+        "class F #(type V = struct packed {int a;}); V z; endclass\n",
+    );
+    for (declaration, read, owner, member) in [
+        ("C #(struct packed {int a;}) s; ", "s.x.q", "x", "q"),
+        (
+            "C #(union packed {bit [7:0] a; bit [7:0] c;}) u; ",
+            "u.x.q",
+            "x",
+            "q",
+        ),
+        ("C #(S) t; ", "t.x.q", "x", "q"),
+        ("C #(struct packed {N n;}) n; ", "n.x.n.q", "n", "q"),
+        ("C #(struct {D d;}) d; ", "d.x.d.q", "d", "q"),
+        ("F f; ", "f.z.q", "z", "q"),
+    ] {
+        let program =
+            format!("{classes}module top; {declaration}initial $display({read}); endmodule\n");
+        error_at(
+            &program,
+            6,
+            &format!("{member});"),
+            &[&format!(
+                "`{owner}` is a variable and has no member `{member}` ({read})"
+            )],
+        );
+    }
+}
+
+// The aggregate is read where it is written: the type of a field is a type
+// there, and a field is declared once in it.
+#[test]
+fn the_names_inside_an_aggregate_given_to_a_type_parameter_are_read_where_it_is_written() {
+    let classes = "class C #(type T = int); T x; endclass\n";
+    let program = format!("{classes}module top; C #(struct packed {{Q q; int a;}}) s; endmodule\n");
+    error_at(&program, 2, "Q q", &["`Q` is not declared"]);
+    let program =
+        format!("{classes}module top; wire w; C #(struct packed {{w a; int b;}}) s; endmodule\n");
+    error_at(&program, 2, "w a", &["`w` is a net, not a type"]);
+    let program =
+        format!("{classes}module top; C #(struct packed {{int a; int a;}}) s; endmodule\n");
+    error_at(
+        &program,
+        2,
+        "a;})",
+        &[
+            "`a` is already declared in this scope as a variable",
+            "the first declaration is at 2:",
+        ],
+    );
+    // A field of a named type keeps the type's members.
+    let design = resolve(concat!(
+        "class C #(type T = int); T x; endclass\n",
+        "typedef struct packed {bit [7:0] b;} N;\n",
+        "module top; C #(struct packed {N n; int a;}) s; initial $display(s.x.a, s.x.n.b); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn inline_aggregate_fields_use_the_enclosing_type_override() {
+    let declarations = concat!(
+        "typedef struct packed {int a;} S;\n",
+        "class C #(type T = int); T x; endclass\n",
+    );
+    let program = |default, actual| {
+        format!(
+            "{declarations}class Outer #(type U = {default}); C #(struct packed {{U field;}}) value; endclass\n\
+             module top; Outer #({actual}) v; initial $display(v.value.x.field.a); endmodule\n"
+        )
+    };
+    let design = resolve(&program("int", "S"));
+    clean(&design);
+    let s = design.symbols_of(design.unit())["S"];
+    let member = design.symbols_of(design.symbol(s).members.unwrap())["a"];
+    assert_eq!(target(&design, "v.value.x.field.a"), Target::Member(member));
+    error_at(
+        &program("S", "int"),
+        4,
+        "a);",
+        &["`field` is a variable and has no member `a` (v.value.x.field.a)"],
+    );
+}
+
+#[test]
+fn inline_aggregate_defaults_and_nested_fields_keep_the_enclosing_specialization() {
+    let design = resolve(concat!(
+        "typedef struct packed {int a;} S;\n",
+        "class C #(type U = int, type T = struct packed {struct packed {U field;} nested;});\n",
+        "  T x; endclass\n",
+        "module top; C #(S) v; initial $display(v.x.nested.field.a); endmodule\n",
+    ));
+    clean(&design);
+    let s = design.symbols_of(design.unit())["S"];
+    let member = design.symbols_of(design.symbol(s).members.unwrap())["a"];
+    assert_eq!(
+        target(&design, "v.x.nested.field.a"),
+        Target::Member(member)
+    );
+}
+
+#[test]
+fn inline_aggregate_fields_keep_the_specialization_for_local_member_access() {
+    let program = |actual| {
+        format!(
+            "class Box #(type T = int); T x; endclass\n\
+             class C #(type P = int); local int s;\n\
+             function int f(); Box #(struct {{C #({actual}) obj;}}) b; return b.x.obj.s; endfunction\n\
+             endclass\n\
+             module top; C #(bit) c; initial $display(c.f()); endmodule\n"
+        )
+    };
+    clean(&resolve(&program("P")));
+    error_at(
+        &program("int"),
+        3,
+        "s;",
+        &["`s` is `local`", "different specialization"],
+    );
+}
+
+#[test]
+fn nested_inline_aggregate_type_arguments_resolve_their_field_types() {
+    let classes = concat!(
+        "class Inner #(type T = int); T x; endclass\n",
+        "class Outer #(type T = int); T x; endclass\n",
+    );
+    let bad = format!(
+        "{classes}module top; wire w; Outer #(struct {{Inner #(struct {{w d;}}) inner;}}) outer; endmodule\n"
+    );
+    error_at(&bad, 3, "w d;", &["`w` is a net, not a type"]);
+    let design = resolve(&format!(
+        "{classes}class D; int a; endclass\n\
+         module top; Outer #(struct {{Inner #(struct {{D d;}}) inner;}}) outer;\n\
+         initial $display(outer.x.inner.x.d.a); endmodule\n"
+    ));
+    clean(&design);
+    let member = design.symbols_of(body(&design, "D"))["a"];
+    assert_eq!(
+        target(&design, "outer.x.inner.x.d.a"),
+        Target::Member(member)
+    );
+}
+
+// A built-in type has no member, and the names of an enum are declared in
+// the scope the enum is written in (§6.19), not in a value of its type.
+#[test]
+fn a_value_of_a_built_in_or_an_enum_type_given_to_a_type_parameter_has_no_member() {
+    let classes = concat!(
+        "class C #(type T = int); T x; endclass\n",
+        "typedef enum {RED, GREEN} E;\n",
+    );
+    for (argument, member, expected) in [
+        ("int", "m", "`x` is a variable and has no member `m`"),
+        ("bit [7:0]", "m", "`x` is a variable and has no member `m`"),
+        (
+            "enum {RED, GREEN}",
+            "RED",
+            "use `RED` from its declaring scope",
+        ),
+        ("E", "GREEN", "use `GREEN` from its declaring scope"),
+    ] {
+        let program = format!(
+            "{classes}module top; C #({argument}) a; initial $display(a.x.{member}); endmodule\n"
+        );
+        error_at(
+            &program,
+            3,
+            &format!("{member})"),
+            &[&format!("{expected} (a.x.{member})")],
+        );
+    }
+    error_at(
+        concat!(
+            "class C #(type T = int); T x; endclass\n",
+            "typedef C #(enum {RED, GREEN}) TD;\n",
+            "class X extends TD; endclass\n",
+            "module top; TD e; initial $display(RED, e.x.RED); endmodule\n",
+        ),
+        4,
+        "RED);",
+        &["use `RED` from its declaring scope (e.x.RED)"],
+    );
+    clean(&resolve(concat!(
+        "class C #(type T = int); T x; endclass\n",
+        "module top; C #(enum {RED, GREEN}) e; initial $display(e.x == RED, e.x == GREEN, e.x.next(), e.x.name()); endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "class G #(type T = enum {ON, OFF}); T x; function void f(); x = ON; endfunction endclass\n",
+        "module top; G g; initial $display(g.x.name()); endmodule\n",
+    )));
+    error_at(
+        "class G #(type T = enum {ON, OFF}); T x; endclass\nmodule top; G g; initial $display(ON); endmodule\n",
+        2,
+        "ON",
+        &["`ON` is not declared"],
+    );
+}
+
+// A method of the generic class reads the member in the aggregate that is
+// the default of the parameter.
+#[test]
+fn a_member_of_a_value_of_a_type_parameter_is_read_in_the_aggregate_that_is_its_default() {
+    let classes = concat!(
+        "typedef struct packed {bit [7:0] b;} N;\n",
+        "class C #(type T = struct packed {int a; N n;});\n",
+        "  T x;\n",
+        "  function int f(); return x.a + x.n.b; endfunction\n",
+        "endclass\n",
+    );
+    let design = resolve(&format!(
+        "{classes}module top; C c; initial $display(c.x.a, c.f()); endmodule\n"
+    ));
+    clean(&design);
+    for (path, member) in [("x.a", "a"), ("x.n.b", "b"), ("c.x.a", "a")] {
+        let Target::Member(symbol) = target(&design, path) else {
+            panic!("{path} must resolve to a member: {}", design.render());
+        };
+        assert_eq!(design.symbol(symbol).name, member, "{path}");
+    }
+    let design = resolve(concat!(
+        "class C #(type T = struct packed {int a;}); T x;\n",
+        "  function int f(); return x.q; endfunction\n",
+        "endclass\n",
+        "module top; C c; initial $display(c.f()); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &[
+            "`x` is a variable and has no member `q`",
+            "where `T` is `struct packed {int a;}` (x.q)",
+        ],
+    );
+}
+
+// A type is read again where it is first met: an `extends` clause binds
+// the base a typedef names before the typedef's own type is read. The
+// aggregate it gives the parameter declares its members once, and the names
+// inside it are read once.
+#[test]
+fn an_aggregate_given_to_a_type_parameter_declares_its_members_once() {
+    let classes = concat!(
+        "class C #(type T = int); T x; endclass\n",
+        "typedef C #(struct packed {int a;}) CD_t;\n",
+        "class X extends CD_t; endclass\n",
+    );
+    let design = resolve(&format!(
+        "{classes}module top; CD_t e; X v; initial $display(e.x.a, v.x.a); endmodule\n"
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "e.x.a"), target(&design, "v.x.a"));
+    let declared: Vec<_> = design
+        .symbols()
+        .iter()
+        .filter(|symbol| symbol.name == "a")
+        .collect();
+    assert_eq!(declared.len(), 1, "the field is declared once");
+    let scopes = design
+        .scopes()
+        .iter()
+        .filter(|scope| scope.kind == ScopeKind::Struct)
+        .count();
+    assert_eq!(scopes, 1, "the aggregate has one scope of members");
+    let design = resolve(concat!(
+        "class C #(type T = int); T x; endclass\n",
+        "typedef C #(struct packed {Q q;}) CD_t;\n",
+        "class X extends CD_t; endclass\n",
+        "module top; X v; initial $display(v.x.q); endmodule\n",
+    ));
+    one_error(&design, &["`Q` is not declared"]);
+}
+
+// The clause that binds the base makes the first reading of an aggregate
+// the typedef gives a type parameter, the reading that declares its members
+// (§7.2, §6.19). What declaring them reports is reported once, where it is
+// declared, as when no class extends the typedef, however many do.
+#[test]
+fn an_aggregate_a_base_typedef_gives_a_type_parameter_reports_its_declarations_once() {
+    let program = |argument: &str, read: &str, derived: &[&str]| {
+        let mut program =
+            format!("class C #(type X = int); X f; endclass\ntypedef C#({argument}) td_t;\n");
+        for class in derived {
+            program.push_str(&format!("class {class} extends td_t; endclass\n"));
+        }
+        let handle = derived.first().copied().unwrap_or("td_t");
+        program.push_str(&format!(
+            "module top; {handle} d; int y; initial y = {read}; endmodule\n"
+        ));
+        program
+    };
+    // No class extends the typedef, one does, and two do.
+    let readers: [&[&str]; 3] = [&[], &["D"], &["D", "E"]];
+    for (argument, read, expected) in [
+        (
+            "struct packed {int z; int z;}",
+            "d.f.z",
+            "t.sv:2:38: error: `z` is already declared in this scope as a variable; the first declaration is at 2:31",
+        ),
+        (
+            "union packed {int z; int z;}",
+            "d.f.z",
+            "t.sv:2:37: error: `z` is already declared in this scope as a variable; the first declaration is at 2:30",
+        ),
+        (
+            "enum {Z, Z}",
+            "d.f",
+            "t.sv:2:21: error: `Z` is already declared in this scope as an enum literal; the first declaration is at 2:18",
+        ),
+        // The range of an enum name is not expanded, which is reported once.
+        (
+            "enum {Z[2]}",
+            "d.f",
+            "t.sv:2:19: error: expanding the range of enum literal `Z` requires constant evaluation",
+        ),
+        // A struct written as the type of a field declares its own members.
+        (
+            "struct packed {struct packed {int z; int z;} n;}",
+            "d.f.n.z",
+            "t.sv:2:53: error: `z` is already declared in this scope as a variable; the first declaration is at 2:46",
+        ),
+    ] {
+        for derived in readers {
+            let program = program(argument, read, derived);
+            assert_eq!(rendered(&resolve(&program)), [expected], "{program}");
+        }
+    }
+    for derived in readers {
+        let design = resolve(&program("struct packed {int z; int w;}", "d.f.z", derived));
+        clean(&design);
+        let Target::Member(member) = target(&design, "d.f.z") else {
+            panic!("d.f.z must resolve to a member: {}", design.render());
+        };
+        assert_eq!(design.symbol(member).name, "z");
+    }
+    // The base is the class the last typedef of a chain names, an interface
+    // class is implemented through a typedef, and the typedef and the class
+    // extending it are declared in a module or in a class.
+    let duplicate = "`z` is already declared in this scope as a variable";
+    for (program, line, at) in [
+        (
+            concat!(
+                "class C #(type X = int); X f; endclass\n",
+                "typedef C#(struct packed {int z; int z;}) a_t;\n",
+                "typedef a_t b_t;\n",
+                "class D extends b_t; endclass\n",
+                "module top; D d; int y; initial y = d.f.z; endmodule\n",
+            ),
+            2,
+            "z;})",
+        ),
+        (
+            concat!(
+                "interface class I #(type X = int); pure virtual function X g(); endclass\n",
+                "typedef I#(struct packed {int z; int z;}) i_t;\n",
+                "class D implements i_t; virtual function int g(); endfunction endclass\n",
+                "module top; D d; endmodule\n",
+            ),
+            2,
+            "z;})",
+        ),
+        (
+            concat!(
+                "class C #(type X = int); X f; endclass\n",
+                "module top; typedef C#(struct packed {int z; int z;}) td_t;\n",
+                "  class D extends td_t; endclass\n",
+                "  D d; int y; initial y = d.f.z; endmodule\n",
+            ),
+            2,
+            "z;})",
+        ),
+        (
+            concat!(
+                "class C #(type X = int); X f; endclass\n",
+                "class O; typedef C#(struct packed {int z; int z;}) td_t;\n",
+                "  class D extends td_t; endclass\n",
+                "endclass\n",
+                "module top; O::D d; int y; initial y = d.f.z; endmodule\n",
+            ),
+            2,
+            "z;})",
+        ),
+    ] {
+        error_at(program, line, at, &[duplicate]);
+    }
+    // A base named through the specialization itself is read by the clause,
+    // which reports what the aggregate declares once as well.
+    let qualified = |fields: &str| {
+        format!(
+            "class Outer #(type X = int); class Base; X f; endclass endclass\n\
+             class D extends Outer#(struct packed {{{fields}}})::Base; endclass\n\
+             module top; D d; int y; initial y = d.f.z; endmodule\n"
+        )
+    };
+    assert_eq!(
+        rendered(&resolve(&qualified("int z; int z;"))),
+        ["t.sv:2:50: error: `z` is already declared in this scope as a variable; the first declaration is at 2:43"],
+    );
+    let design = resolve(&qualified("int z;"));
+    clean(&design);
+    let Target::Member(member) = target(&design, "d.f.z") else {
+        panic!("d.f.z must resolve to a member: {}", design.render());
+    };
+    assert_eq!(design.symbol(member).name, "z");
+}
+
+// A type argument of a module instantiation is read with the names of the
+// instantiation, once the instance tree stands: the names inside the
+// aggregate are read where it is written, once. A member of a value of that
+// type is read in each instance of the module, in the type the
+// instantiation gives the parameter there.
+#[test]
+fn an_aggregate_given_to_a_type_parameter_of_a_module_is_read_once() {
+    let program =
+        "module leaf #(type T = int); endmodule\nmodule top; leaf #(.T(struct packed {Q q; int a;})) u(); endmodule\n";
+    error_at(program, 2, "Q q", &["`Q` is not declared"]);
+    let program =
+        "module leaf #(type T = int); endmodule\nmodule top; leaf #(.T(struct packed {int a; int a;})) u(); endmodule\n";
+    error_at(
+        program,
+        2,
+        "a;}))",
+        &["`a` is already declared in this scope as a variable"],
+    );
+    let program = concat!(
+        "class C #(type T = int); T x; endclass\n",
+        "module leaf #(type T = int); C #(T) c; initial $display(c.x.a); endmodule\n",
+        "typedef struct packed {int a;} S;\n",
+        "module top; leaf #(S) u(); leaf #(.T(struct packed {int a;})) v(); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let member = reference(&design, "c.x.a");
+    assert_eq!(member.sites.len(), 2, "one reading for each instance");
+    let named = members_of(&design, "S")["a"];
+    let inline = design
+        .symbols()
+        .iter()
+        .position(|symbol| symbol.name == "a" && symbol.scope != design.symbol(named).scope)
+        .expect("the field of the aggregate written in place");
+    for (instance, field) in [
+        ("top.u", Some(Target::Member(named))),
+        ("top.v", Some(Target::Member(inline))),
+    ] {
+        assert!(
+            member
+                .sites
+                .iter()
+                .any(|site| site.instance == instance_at(&design, instance) && site.target == field),
+            "{instance}"
+        );
+    }
 }
 
 // A default referring to another type parameter is evaluated in the
@@ -13851,6 +22213,28 @@ fn a_type_named_through_a_specialization_is_read_in_that_specialization() {
         assert_eq!(errors.len(), 1, "{member}: {errors:?}");
         assert!(errors[0].contains("no member `n`"), "{member}: {errors:?}");
     }
+}
+
+#[test]
+fn a_type_a_class_is_specialized_with_in_an_override_is_not_given_to_the_instance() {
+    // `t_t` and `s_t` in `.U(C#(t_t, s_t)::TD)` are the values of `X` and
+    // `Y` of the class (§8.25) and no override of `child` (§23.10): `W`
+    // takes the override written for it, or its default.
+    let declared = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "typedef struct packed {int c; int d;} t_t;\n",
+        "class C #(type X = int, type Y = int); typedef X TD; endclass\n",
+        "module child #(type U = int, type W = int); U v; W w; endmodule\n",
+    );
+    clean(&resolve(&format!(
+        "{declared}module top; child #(.U(C#(t_t, s_t)::TD), .W(s_t)) u(); int y; initial y = u.v.c + u.w.a; endmodule\n"
+    )));
+    one_error(
+        &resolve(&format!(
+            "{declared}module top; child #(.U(C#(t_t, s_t)::TD)) u(); int y; initial y = u.w.c; endmodule\n"
+        )),
+        &["`w` is a variable and has no member `c`"],
+    );
 }
 
 #[test]
@@ -14836,6 +23220,139 @@ fn a_typedef_of_a_type_that_is_not_a_class_cannot_be_extended() {
     }
 }
 
+#[test]
+fn a_typedef_of_an_array_of_a_class_cannot_be_extended_or_implemented() {
+    use array_base::{DIMENSIONS, FORMS};
+
+    // `extends` and `implements` take a class type (§8.13, §8.26.2, A.1.2).
+    // A typedef that declares a dimension names an array of class handles
+    // (§6.18, §7.4), and so does a typedef of that typedef: the clause
+    // names no class, which is reported at the name it writes, and it
+    // gives the class no base, so a member of the class of an element is
+    // not a member of the class that writes the clause.
+    for form in &FORMS {
+        for dimension in DIMENSIONS {
+            for program in [form.typedef(dimension), form.second_typedef(dimension)] {
+                let design = resolve(&program);
+                assert_eq!(
+                    rendered(&design),
+                    form.reported("t.sv", &program),
+                    "{}: {program}",
+                    form.name
+                );
+                if let Some(derived) = form.derived {
+                    assert_eq!(
+                        design.element_by_id(named_element(&design, derived)).base,
+                        None,
+                        "{program}"
+                    );
+                }
+            }
+        }
+        // The scalar typedef names the class, and so does a typedef of it.
+        for program in [form.typedef(""), form.second_typedef("")] {
+            let design = resolve(&program);
+            clean(&design);
+            let class = named_element(&design, form.class);
+            if let Some(derived) = form.derived {
+                assert_eq!(
+                    design.element_by_id(named_element(&design, derived)).base,
+                    Some(class),
+                    "{program}"
+                );
+            }
+            if form.reads_member {
+                assert_eq!(
+                    target(&design, "d.k"),
+                    Target::Member(design.symbols_of(design.element_by_id(class).scope)["k"]),
+                    "{program}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_typedef_of_an_array_names_no_base_wherever_its_dimension_is_declared() {
+    let not_a_class =
+        |name: &str, verb: &str| format!("`{name}` is not a class and cannot be {verb}");
+    let class = "class K; int k; endclass\n";
+    // More than one dimension, a packed dimension, and a dimension that a
+    // typedef in the middle of a chain of typedefs declares.
+    for typedefs in [
+        "typedef K Via[2][3];",
+        "typedef K [1:0] Via;",
+        "typedef K A1; typedef A1 A2[2]; typedef A2 A3; typedef A3 Via;",
+    ] {
+        error_at(
+            &format!("{class}{typedefs}\nclass D extends Via; endclass\nmodule top; endmodule\n"),
+            3,
+            "Via",
+            &[&not_a_class("Via", "extended")],
+        );
+    }
+    // The typedef follows a forward typedef of the class it is an array of.
+    error_at(
+        "typedef class K;\ntypedef K Via[2];\nclass D extends Via; endclass\nclass K; int k; endclass\nmodule top; endmodule\n",
+        3,
+        "Via",
+        &[&not_a_class("Via", "extended")],
+    );
+    // A forward typedef of the name is completed by the array typedef, and
+    // one the scalar typedef completes names the class.
+    let forward = |dimension: &str| {
+        format!("typedef Via;\n{class}typedef K Via{dimension};\nclass D extends Via; endclass\nmodule top; endmodule\n")
+    };
+    error_at(
+        &forward("[2]"),
+        4,
+        "Via",
+        &[&not_a_class("Via", "extended")],
+    );
+    clean(&resolve(&forward("")));
+    // A nested class names a typedef of its outer class, and a class one
+    // that a module declares.
+    error_at(
+        &format!("{class}class Outer; typedef K B[2]; class Inner extends B; endclass endclass\nmodule top; endmodule\n"),
+        2,
+        "B;",
+        &[&not_a_class("B", "extended")],
+    );
+    error_at(
+        &format!(
+            "module top;\n{class}typedef K Via[2];\nclass D extends Via; endclass\nendmodule\n"
+        ),
+        4,
+        "Via",
+        &[&not_a_class("Via", "extended")],
+    );
+    // The typedef is named through a specialization of the class that
+    // declares it.
+    error_at(
+        &format!("{class}class C #(type T = int); typedef K Via[2]; endclass\nclass D extends C#(byte)::Via; endclass\nmodule top; endmodule\n"),
+        3,
+        "C#(byte)::Via",
+        &[&not_a_class("C::Via", "extended")],
+    );
+    // An `implements` name is read through the types the base inherits.
+    error_at(
+        "interface class IC; endclass\nclass Base; typedef IC Iface[2]; endclass\nclass D extends Base implements Iface; endclass\nmodule top; endmodule\n",
+        3,
+        "Iface",
+        &[&not_a_class("Iface", "implemented")],
+    );
+    // The array typedef is the type of a declaration as before, and an
+    // element of a value of that type has the members of its class.
+    let design = resolve(&format!(
+        "{class}typedef K Via[2];\nmodule top; Via arr; int v; initial v = arr[0].k; endmodule\n"
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "arr[0].k"),
+        Target::Member(symbol_of(&design, "K", "k"))
+    );
+}
+
 const SPECIALIZED_BASE: &str = "class D; int m; endclass\nclass E; int n; endclass\n";
 
 // ---- a class that extends itself or a class derived from it (§8.13)
@@ -14987,25 +23504,28 @@ fn an_interface_class_checks_every_extends_target_for_cycles() {
         "A#(int)",
         &["`A` extends itself: a class cannot be its own base class"],
     );
-    error_at(
-        concat!(
-            "module top;\n",
-            "  interface class Root; endclass\n",
-            "  interface class A extends Root, B; endclass\n",
-            "  interface class B extends A; endclass\n",
-            "endmodule\n",
-        ),
-        3,
-        "B;",
-        &["`A` extends `B`, which extends `A`: a class cannot extend a class derived from it"],
+    let design = resolve(concat!(
+        "module top;\n",
+        "  interface class Root; endclass\n",
+        "  interface class A extends Root, B; endclass\n",
+        "  interface class B extends A; endclass\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        cycles_only(&design),
+        ["t.sv:3:35: error: `A` extends `B`, which extends `A`: a class cannot extend a class derived from it"],
+        "{design}"
     );
 }
 
 #[test]
 fn a_base_named_by_a_class_header_type_parameter_depends_on_the_specialization() {
-    // T is the formal of I (§8.25, §8.26), including when a class named
-    // T in the enclosing scope would close a cycle. Its default can be
-    // overridden, so it supplies no fixed base of the generic declaration.
+    // T is the formal of I (§8.25), including when a class named T in the
+    // enclosing scope would close a cycle. Its default can be overridden, so
+    // it supplies no fixed base of the generic declaration. An interface
+    // class shall not extend a type parameter, even if it resolves to an
+    // interface class (§8.26.4), which is reported at the name; Verilator
+    // 5.054 accepts the program.
     for outer in ["interface class T extends I#(Extra); endclass", ""] {
         for (bases, first_base) in [("Root, T", Some("Root")), ("T, Root", None)] {
             let design = resolve(&format!(
@@ -15017,7 +23537,15 @@ fn a_base_named_by_a_class_header_type_parameter_depends_on_the_specialization()
                  I#(Extra) h;\n\
                  endmodule\n"
             ));
-            clean(&design);
+            let header = format!("interface class I #(type T = Extra) extends {bases}; endclass");
+            let column = header.find("extends ").unwrap() + 8 + bases.find('T').unwrap() + 1;
+            one_error(
+                &design,
+                &[
+                    &format!("t.sv:4:{column}: error:"),
+                    "`T` is a type parameter; a class shall not implement a type parameter, nor shall an interface class extend one, even if it resolves to an interface class (§8.26.4)",
+                ],
+            );
             let class = design.element_by_id(named_element(&design, "I"));
             assert_eq!(
                 target(&design, "T"),
@@ -15029,6 +23557,188 @@ fn a_base_named_by_a_class_header_type_parameter_depends_on_the_specialization()
             );
         }
     }
+}
+
+#[test]
+fn a_base_named_by_a_class_header_type_parameter_is_reported_where_given_no_class() {
+    use array_base::PARAMETER_FORMS;
+
+    // The base a header type parameter names is read in each specialization
+    // the design uses (§8.25). One that gives the parameter a type that is
+    // no class, an array of class handles (§6.18, §7.4) or a built-in type,
+    // is reported at the name of the parameter in the clause: the clause
+    // takes a class type (§8.13, §8.26.2, A.1.2). It gives the class no base
+    // there, so a member of the class of an element is not read. A use
+    // that gives a class is not reported, and what two uses give alike is
+    // said once. Verilator 5.054 refuses the same programs at the argument
+    // that gives the type.
+    for form in &PARAMETER_FORMS {
+        let program = form.no_class();
+        assert_eq!(
+            rendered(&resolve(&program)),
+            form.reported("t.sv", &program),
+            "{}: {program}",
+            form.name
+        );
+        let program = form.a_class();
+        assert_eq!(
+            rendered(&resolve(&program)),
+            form.scalar_reported("t.sv", &program),
+            "{}: {program}",
+            form.name
+        );
+    }
+}
+
+#[test]
+fn a_header_type_parameter_given_an_interface_class_cannot_be_extended() {
+    for case in array_base::interface_base_cases() {
+        assert_eq!(
+            rendered(&resolve(&case.interface)),
+            [format!("t.sv:{}: error: `T` is given interface class `IC`, which a class or virtual class cannot extend (§8.26.2)", case.at)],
+            "{}: {}", case.name, case.interface
+        );
+        clean(&resolve(&case.ordinary));
+    }
+
+    for declaration in ["interface class", "class"] {
+        clean(&resolve(&format!(
+            "{declaration} IC; endclass\nclass D #(type T = IC) extends T; endclass\nmodule top; endmodule\n"
+        )));
+    }
+}
+
+#[test]
+fn a_base_named_by_a_class_header_type_parameter_is_read_where_the_specialization_is_used() {
+    let given =
+        |what: &str| format!("`T` is given {what}, which is not a class and cannot be extended");
+    let array = given("an array type");
+    let base = |typedefs: &str, default: &str, uses: &str| {
+        format!(
+            "class K; int k; endclass\n\
+             {typedefs}\
+             class D #(type T = {default}) extends T; endclass\n\
+             {uses}"
+        )
+    };
+    // A generic class no specialization of which is used is not read, as a
+    // member read in it is not.
+    clean(&resolve(&base(
+        "typedef K Via[2];\n",
+        "Via",
+        "module top; endmodule\n",
+    )));
+    // Each kind of array, and more than one dimension.
+    for dimension in ["[$]", "[]", "[int]", "[2][3]"] {
+        error_at(
+            &base(
+                &format!("typedef K Via{dimension};\n"),
+                "Via",
+                "module top; D d = new; endmodule\n",
+            ),
+            3,
+            "T;",
+            &[&array],
+        );
+    }
+    // Another type that is no class: a packed vector, an aggregate written
+    // in place, and a typedef of a built-in type, of a struct and of an enum.
+    for (typedefs, default, what) in [
+        ("", "bit [3:0]", "an array type"),
+        ("", "struct { int q; }", "`struct { int q; }`"),
+        ("typedef int TI;\n", "TI", "`TI`"),
+        ("typedef struct { int q; } S;\n", "S", "`S`"),
+        ("typedef enum { A, B } E;\n", "E", "`E`"),
+    ] {
+        error_at(
+            &base(typedefs, default, "module top; D d = new; endmodule\n"),
+            2 + typedefs.lines().count(),
+            "T;",
+            &[&given(what)],
+        );
+    }
+    // What two uses give, each is said.
+    let said = rendered(&resolve(&base(
+        "typedef K Via[2];\n",
+        "int",
+        "module top; D a = new; D #(Via) b = new; endmodule\n",
+    )));
+    assert_eq!(said.len(), 2, "{said:?}");
+    for expected in [given("`int`"), array.clone()] {
+        let expected = format!("t.sv:3:33: error: {expected}");
+        assert!(said.contains(&expected), "{said:?} lacks {expected:?}");
+    }
+    // The specialization is read where the class is used: through another
+    // generic class that forwards its own parameter, by the clause of a
+    // derived class, through a package, through a typedef, as a type
+    // argument and in a module instantiated more than once.
+    let forwarded = format!(
+        "{}\
+         class E #(type U = K) extends D #(U); endclass\n",
+        base("typedef K Via[2];\n", "K", "")
+    );
+    error_at(
+        &format!("{forwarded}module top; E #(Via) e = new; endmodule\n"),
+        3,
+        "T;",
+        &[&array],
+    );
+    for uses in [
+        "module top; E e = new; endmodule\n",
+        "module top; E #(K) e = new; endmodule\n",
+        "module top; endmodule\n",
+    ] {
+        clean(&resolve(&format!("{forwarded}{uses}")));
+    }
+    error_at(
+        &format!(
+            "{}class F extends D #(Via); endclass\nmodule top; endmodule\n",
+            base("typedef K Via[2];\n", "K", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
+    error_at(
+        "class K; int k; endclass\n\
+         package p; typedef K Via[2]; class D #(type T = Via) extends T; endclass; endpackage\n\
+         module top; p::D d = new; endmodule\n",
+        2,
+        "T;",
+        &[&array],
+    );
+    clean(&resolve(
+        "class K; int k; endclass\n\
+         package p; typedef K Via; class D #(type T = Via) extends T; endclass; endpackage\n\
+         module top; p::D d = new; endmodule\n",
+    ));
+    error_at(
+        &format!(
+            "{}typedef D TD;\nmodule top; TD d = new; endmodule\n",
+            base("typedef K Via[2];\n", "Via", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
+    error_at(
+        &format!(
+            "{}class Box #(type X); endclass\nmodule top; Box #(D #(Via)) b; endmodule\n",
+            base("typedef K Via[2];\n", "Via", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
+    error_at(
+        &format!(
+            "{}module m; D d = new; endmodule\nmodule top; m u1(); m u2(); endmodule\n",
+            base("typedef K Via[2];\n", "Via", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
 }
 
 #[test]
@@ -15063,6 +23773,16 @@ fn a_diamond_of_specialized_interface_bases_is_legal() {
     );
 }
 
+/// The diagnostics of the design but those of an interface class extended
+/// before its declaration (§8.26.4): a cycle of interface classes has one,
+/// and it is reported beside the cycle, which is what these tests count.
+fn cycles_only(design: &Design) -> Vec<String> {
+    rendered(design)
+        .into_iter()
+        .filter(|error| !error.contains("§8.26.4"))
+        .collect()
+}
+
 #[test]
 fn overlapping_interface_extends_cycles_are_reported_once() {
     // The two paths from A to D close different cycles through one set of
@@ -15078,7 +23798,7 @@ fn overlapping_interface_extends_cycles_are_reported_once() {
         "endmodule\n",
     ));
     assert_eq!(
-        rendered(&design),
+        cycles_only(&design),
         ["t.sv:2:29: error: `A` extends `B`, which extends `D`, which extends `A`: a class cannot extend a class derived from it; `C` is in the same cycle"],
     );
     // The cycle named is the shortest, not the first a walk of the bases
@@ -15092,7 +23812,7 @@ fn overlapping_interface_extends_cycles_are_reported_once() {
         "endmodule\n"
     ));
     assert_eq!(
-        rendered(&design),
+        cycles_only(&design),
         ["t.sv:2:32: error: `A` extends `C`, which extends `A`: a class cannot extend a class derived from it; `B` and `D` are in the same cycle"],
     );
 }
@@ -15141,7 +23861,7 @@ fn a_cluster_of_classes_that_extend_each_other_is_reported_once() {
     // whose count follows its classes and never its cycles: the shortest
     // cycle through the class declared first, then each other class.
     for k in 2..=12 {
-        let errors = rendered(&resolved(&cluster(k)));
+        let errors = cycles_only(&resolved(&cluster(k)));
         assert_eq!(errors.len(), 1, "k = {k}: {errors:#?}");
         let others = (2..k)
             .map(|index| format!("`C{index}`"))
@@ -15181,8 +23901,9 @@ fn each_set_of_classes_that_extend_one_another_is_reported_once() {
         "package q; class C extends p::C; endclass endpackage\n",
     ));
     assert_eq!(
-        rendered(&design),
+        cycles_only(&design),
         [
+            "t.sv:3:22: error: `A` is a second base class of `A`; a class or a virtual class extends at most one other class (§8.26.2)",
             "t.sv:3:22: error: `A` extends itself: a class cannot be its own base class; `B` is in the same cycle",
             "t.sv:6:29: error: `E` extends `F`, which extends `E`: a class cannot extend a class derived from it",
             "t.sv:9:31: error: `p::C` extends `q::C`, which extends `p::C`: a class cannot extend a class derived from it",
@@ -15267,4 +23988,10388 @@ fn every_walk_of_the_base_classes_terminates_on_a_cycle() {
             .collect();
         assert_eq!(reported.len(), 1, "{program}: {errors:?}");
     }
+}
+
+// ---- a long expression
+
+/// Resolves `source` on a thread with a `stack`-byte stack, returns what
+/// `check` makes of the design, and drops the design on that thread: a walk
+/// that recursed once per level of nesting overflowed the stack there.
+fn resolve_on_stack<T: Send + 'static>(
+    source: String,
+    stack: usize,
+    check: impl FnOnce(&Design) -> T + Send + 'static,
+) -> T {
+    thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            let design = resolve(&source);
+            let checked = check(&design);
+            drop(design);
+            checked
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// `a op a op … op a` with `n` operators, so `n` + 1 operands. Operators of
+/// one precedence are left-associative (§5.1), so the chain is one
+/// `BINARY_EXPR` per operator, each nested in the next: valid input whose
+/// tree is as deep as the chain is long, which the parser reads iteratively
+/// and its depth limit never sees.
+fn binary_chain(operator: &str, n: usize) -> String {
+    format!("a{}", format!("{operator}a").repeat(n))
+}
+
+/// Fails unless every use of the name `text` resolved.
+fn all_resolved(design: &Design, text: &str) {
+    let uses: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == text)
+        .collect();
+    assert!(!uses.is_empty(), "no name {text:?} in the design");
+    for reference in uses {
+        assert!(
+            reference.target.is_some(),
+            "{text:?} at {:?} did not resolve:\n{}",
+            reference.node.text_range(),
+            design.render()
+        );
+    }
+}
+
+#[test]
+fn a_long_binary_chain_resolves_on_a_small_stack() {
+    // The resolver read the chain by recursion, one frame of the stack per
+    // operator, and the 1 MiB thread overflowed its stack on a chain a
+    // fraction of this length.
+    let n = 50_000;
+    let source = format!(
+        "module m; int w, a; assign w = {}; endmodule\nmodule n; int q; assign r = 1; endmodule\n",
+        binary_chain(" + ", n)
+    );
+    resolve_on_stack(source, 1 << 20, move |design| {
+        // The name after the chain is read as the names of the chain are:
+        // `r` is reported, and nothing else is.
+        one_error(design, &["t.sv:2:", "`r` is not declared"]);
+        all_resolved(design, "w");
+        let operands = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "a")
+            .count();
+        assert_eq!(operands, n + 1, "one use per operand");
+        all_resolved(design, "a");
+    });
+}
+
+#[test]
+fn a_long_binary_chain_resolves_wherever_it_is_written() {
+    // One walk reads a name wherever it is written, so a chain is as long
+    // in each of these places as it is in a continuous assignment.
+    let n = 10_000;
+    let chain = binary_chain(" + ", n);
+    for source in [
+        format!("module m; int w, a; initial w = {chain}; endmodule\n"),
+        format!("module m; int w, b, a = {chain}; endmodule\n"),
+        format!("module m; int w, a; parameter P = {chain}; endmodule\n"),
+        format!("module m; int w, a; int q[{chain}]; endmodule\n"),
+        format!(
+            "module m; int w, a; function int f(int x); f = x; endfunction\ninitial w = f({chain}); endmodule\n"
+        ),
+        format!("module m; int w, a, q[$];\ninitial w = q[{chain}]; endmodule\n"),
+        format!(
+            "module top; int a; m u(); defparam u.p = {chain}; endmodule\nmodule m; parameter p = 1; endmodule\n"
+        ),
+    ] {
+        resolve_on_stack(source, 1 << 20, move |design| {
+            clean(design);
+            let operands = design
+                .references()
+                .iter()
+                .filter(|reference| reference.node.text() == "a")
+                .count();
+            assert!(operands > n, "{operands} uses of `a`");
+            all_resolved(design, "a");
+        });
+    }
+}
+
+#[test]
+fn a_long_chain_of_members_after_a_call_resolves_on_a_small_stack() {
+    // A member of the result of a call nests to the left as a binary chain
+    // does, `f(1).a.a` being `f(1).a` selected by `.a`, so `f(1).a.a…` is a
+    // tree as deep as it is long.
+    let n = 50_000;
+    let source = format!(
+        "module m; int w; function int f(int x); f = x; endfunction assign w = f(1){}; endmodule\n",
+        ".a".repeat(n)
+    );
+    resolve_on_stack(source, 1 << 20, |design| {
+        all_resolved(design, "f");
+        let nested: Vec<_> = design
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.message.contains("nested"))
+            .collect();
+        assert!(nested.is_empty(), "{}", design.render());
+    });
+}
+
+#[test]
+fn a_long_binary_chain_in_the_value_of_an_override_resolves_on_a_small_stack() {
+    // The value of an override names a parameter of the parent of the
+    // instance (§33.4.3), so its names are read there, one walk of the
+    // value for each.
+    let n = 20_000;
+    let chain = format!("{}1", " + 1".repeat(n));
+    let source = format!(
+        concat!(
+            "parameter WIDTH = 13;\n",
+            "config cfg;\n",
+            "  design top;\n",
+            "  instance top.a use .W(WIDTH + {chain});\n",
+            "endconfig\n",
+            "module top #(parameter type PT = int); parameter WIDTH = 8; leaf a(); sib s(); endmodule\n",
+            "module leaf #(parameter W = 1, parameter type T = int) (); endmodule\n",
+            "module sib #(parameter SIZE = 2) (); endmodule\n",
+        ),
+        chain = chain,
+    );
+    resolve_on_stack(source, 1 << 20, |design| {
+        clean(design);
+        assert_eq!(
+            target(design, "WIDTH"),
+            Target::Symbol(symbol_of(design, "top", "WIDTH"))
+        );
+    });
+}
+
+// The first name of a declaration outside the class is read where the
+// declaration is (IEEE 1800 §8.24, §26.3): an import or a declaration that
+// follows it does not hide the package it names.
+#[test]
+fn the_package_of_a_declaration_outside_its_class_is_read_where_it_is_written() {
+    for trailing in ["import other::*;\n", "import other::pk;\n", "int pk;\n"] {
+        clean(&resolve(&format!(
+            "package other; int pk; endpackage\n\
+             package pk;\n\
+             class G; extern function int f(); endclass\n\
+             function int pk::G::f(); return 1; endfunction\n\
+             {trailing}\
+             endpackage\n"
+        )));
+    }
+}
+
+// A declaration before the classes of its name is reported naming the first
+// class it precedes, not the last (IEEE 1800 §8.24).
+#[test]
+fn a_declaration_before_a_nested_path_names_the_first_class_it_precedes() {
+    one_error_at(
+        concat!(
+            "class C;\n",
+            "  function int C::Middle::D::f(); return 1; endfunction\n",
+            "  class Middle; class D; extern function int f(); endclass endclass\n",
+            "endclass\n",
+        ),
+        2,
+        "C::Middle::D::f",
+        &["`C::Middle::D::f` is declared before the class `Middle`: \
+             a declaration outside the class shall follow the class declaration \
+             (C::Middle::D::f)"
+            .to_owned()],
+    );
+}
+
+// A later explicit import does not bypass a wildcard candidate already in
+// scope at the external definition (§26.3, §8.24).
+#[test]
+fn an_external_definition_reads_the_earlier_wildcard_import() {
+    for trailing in ["", "import other::pk;\n"] {
+        one_error_at(
+            &format!(
+                "package other; class pk; endclass endpackage\n\
+                 package pk;\n\
+                 import other::*;\n\
+                 class G; extern function int f(); endclass\n\
+                 function int pk::G::f(); return 1; endfunction\n\
+                 {trailing}endpackage\n"
+            ),
+            5,
+            "pk::G::f",
+            &["which the class `pk` does not declare as a class".to_owned()],
+        );
+    }
+}
+
+// Two wildcard imports that supply the first name leave it ambiguous at the
+// definition, as at a type use, naming both packages (§26.3, §8.24).
+#[test]
+fn an_external_definition_reports_an_ambiguous_first_name() {
+    one_error_at(
+        "package a; class pk; endclass endpackage\n\
+         package b; class pk; endclass endpackage\n\
+         package pk;\n\
+         import a::*;\n\
+         import b::*;\n\
+         class G; extern function int f(); endclass\n\
+         function int pk::G::f(); return 1; endfunction\n\
+         endpackage\n",
+        7,
+        "pk::G::f",
+        &["`pk` is ambiguous: it is exported by `a` and `b`"].map(str::to_owned),
+    );
+}
+
+#[test]
+fn an_external_definition_reads_reexports_and_inherited_class_names() {
+    one_error_at(
+        "package other; class pk; endclass endpackage\n\
+         package via; import other::pk; export other::pk; endpackage\n\
+         package pk;\n\
+         import via::*;\n\
+         class G; extern function int f(); endclass\n\
+         function int pk::G::f(); return 1; endfunction\n\
+         endpackage\n",
+        6,
+        "pk::G::f",
+        &["which the class `pk` does not declare as a class".to_owned()],
+    );
+    one_error_at(
+        "package pk;\n\
+         class B; class pk; endclass endclass\n\
+         class C extends B;\n\
+         class D; extern function int f(); endclass\n\
+         function int pk::C::D::f(); return 1; endfunction\n\
+         endclass endpackage\n",
+        5,
+        "pk::C::D::f",
+        &["which the class `pk` does not declare as a class".to_owned()],
+    );
+}
+
+// Attaching a definition during resolution also introduces its block scopes,
+// local types, and the names actually imported by its body (§26.6).
+#[test]
+fn an_external_method_body_can_activate_a_wildcard_reexport() {
+    clean(&resolve(
+        "package types; typedef int T; endpackage\n\
+         package pk;\n\
+         import types::*;\n\
+         class G; extern function int f(); endclass\n\
+         function int pk::G::f();\n\
+         begin T x = 1; return x; end\n\
+         endfunction\n\
+         export *::*;\n\
+         endpackage\n\
+         module top; pk::T t; endmodule\n",
+    ));
+}
+
+// ---- a member read after a call (A.8.1, §13.4.1)
+
+/// What the member that ends `chain` resolved to, the chain being written
+/// once in `program`: `x` of `make().x`, or `q` of `make().d.q`.
+fn after_call(program: &str, design: &Design, chain: &str) -> Option<Target> {
+    let end = program.find(chain).expect("the chain is written") + chain.len();
+    let name = chain.rsplit('.').next().unwrap().split('(').next().unwrap();
+    let start = end - name.len();
+    design
+        .references()
+        .iter()
+        .find(|reference| reference.node.text_range().as_usize().0 == start)
+        .map(|reference| reference.target)
+        .unwrap_or_else(|| panic!("no name {name:?} written {chain:?}"))
+}
+
+#[test]
+fn a_member_of_the_result_of_a_call_is_read_in_the_type_it_returns() {
+    // A select may follow a function call (IEEE 1800 A.8.1), and the result
+    // has the type the header of the function declares (§13.4.1): the
+    // member is read in it as the member of a value is. A property, a
+    // method called on the result, a method called on the result of a
+    // method, the field of a struct, a type named through a typedef, a
+    // function of a package, a static method after `::`, a method declared
+    // outside its class, a struct written in place as the return type, a
+    // select of a result and the member of a member.
+    let program = concat!(
+        "class D; int q; endclass\n",
+        "class C;\n",
+        "  int x;\n",
+        "  D d;\n",
+        "  function int m(int a); return x; endfunction\n",
+        "  static function C again(); again = new; endfunction\n",
+        "  extern function C once();\n",
+        "endclass\n",
+        "function C C::once(); once = new; endfunction\n",
+        "package p; class P; int y; endclass function P make(); make = new; endfunction endpackage\n",
+        "module top;\n",
+        "  typedef C H;\n",
+        "  typedef struct packed {int a; int b;} S;\n",
+        "  typedef struct packed {int y;} T;\n",
+        "  typedef struct packed {T x[2];} U;\n",
+        "  function H make(); make = new; endfunction\n",
+        "  function S pack(); pack = 0; endfunction\n",
+        "  typedef S SA[2]; function SA packs(); endfunction\n",
+        "  function U bundle(); endfunction\n",
+        "  function struct packed {int c; int e;} inline(); endfunction\n",
+        "  C c;\n",
+        "  int i;\n",
+        "  initial $display(make().x, make().m(1), c.once().d.q, C::again().x, p::make().y);\n",
+        "  initial $display(pack().a, packs()[i].b, bundle().x[i].y, inline().e);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let fields = |typedef: &str| match design.symbol(symbol_of(&design, "top", typedef)).kind {
+        SymbolKind::Typedef { members } => members.expect("an aggregate typedef"),
+        _ => panic!("`{typedef}` is a typedef"),
+    };
+    for (chain, member) in [
+        ("make().x", symbol_of(&design, "C", "x")),
+        ("make().m", symbol_of(&design, "C", "m")),
+        ("c.once().d", symbol_of(&design, "C", "d")),
+        ("c.once().d.q", symbol_of(&design, "D", "q")),
+        ("C::again().x", symbol_of(&design, "C", "x")),
+        (
+            "p::make().y",
+            design.symbols_of(design.element_by_id(named_element(&design, "P")).scope)["y"],
+        ),
+        ("pack().a", design.symbols_of(fields("S"))["a"]),
+        ("packs()[i].b", design.symbols_of(fields("S"))["b"]),
+        ("bundle().x[i].y", design.symbols_of(fields("T"))["y"]),
+    ] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(member)),
+            "{chain}"
+        );
+    }
+    // The members of a struct written in place belong to the type of the
+    // result, and to no other name of the function: a hierarchical name
+    // still reads what the function declares.
+    assert!(after_call(program, &design, "inline().e").is_some());
+    let design = resolve(concat!(
+        "function struct packed {int a; int b;} make(); int c; make.c = 1; endfunction\n",
+        "module top; initial $display(make.c, make().a); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_member_the_result_of_a_call_does_not_have_is_reported_at_the_name() {
+    // What the call returns names the type in the diagnostic: the type the
+    // header names, a built-in type as the header writes it, or that none
+    // is written, which is a one-bit value (IEEE 1364-2005 §10.3.1).
+    let class = concat!(
+        "class C; int x; endclass\n",
+        "function C make(); make = new; endfunction\n",
+    );
+    one_error_at(
+        &format!("{class}module top; initial $display(make().y); endmodule\n"),
+        3,
+        "y)",
+        &["`make()` returns `C`, which has no member `y` (make().y)"].map(str::to_owned),
+    );
+    // A member after a member is read in the type of that member, and
+    // reported as the member of a value is when it lacks it.
+    one_error_at(
+        &format!("{class}module top; initial $display(make().x.y); endmodule\n"),
+        3,
+        "y)",
+        &["`x` is a variable and has no member `y` (make().x.y)"].map(str::to_owned),
+    );
+    for (header, called, written) in [
+        (
+            "function int make(); make = 1; endfunction\n",
+            "make()",
+            "`int`",
+        ),
+        (
+            "function [7:0] make(); make = 1; endfunction\n",
+            "make()",
+            "`[7:0]`",
+        ),
+        (
+            "function signed [7:0] make(); make = 1; endfunction\n",
+            "make()",
+            "`signed [7:0]`",
+        ),
+        (
+            "function string make(); make = \"a\"; endfunction\n",
+            "make()",
+            "`string`",
+        ),
+        (
+            "function make(); make = 1; endfunction\n",
+            "make()",
+            "a one-bit value",
+        ),
+        // A lifetime keyword (IEEE 1800 §13.4.1) is the lifetime of the
+        // function's variables, not part of the type of its result: it is
+        // left out of the type the diagnostic names, and written alone it
+        // still leaves the return type implicit.
+        (
+            "function automatic int make(); make = 1; endfunction\n",
+            "make()",
+            "`int`",
+        ),
+        (
+            "function static int make(); make = 1; endfunction\n",
+            "make()",
+            "`int`",
+        ),
+        (
+            "function automatic signed [7:0] make(); make = 1; endfunction\n",
+            "make()",
+            "`signed [7:0]`",
+        ),
+        (
+            "function automatic bit [7:0] make(); make = 1; endfunction\n",
+            "make()",
+            "`bit [7:0]`",
+        ),
+        (
+            "function automatic string make(); make = \"a\"; endfunction\n",
+            "make()",
+            "`string`",
+        ),
+        (
+            "function automatic make(); make = 1; endfunction\n",
+            "make()",
+            "a one-bit value",
+        ),
+        (
+            "function static make(); make = 1; endfunction\n",
+            "make()",
+            "a one-bit value",
+        ),
+    ] {
+        one_error_at(
+            &format!("{header}module top; initial $display(make().x); endmodule\n"),
+            2,
+            "x)",
+            &[format!(
+                "`{called}` returns {written}, which has no member `x` (make().x)"
+            )],
+        );
+    }
+    // A lifetime keyword before a type the header names leaves the name of
+    // that type as the diagnostic writes it.
+    one_error_at(
+        concat!(
+            "class C; int x; endclass\n",
+            "function static C make(); make = new; endfunction\n",
+            "module top; initial $display(make().y); endmodule\n",
+        ),
+        3,
+        "y)",
+        &["`make()` returns `C`, which has no member `y` (make().y)".to_owned()],
+    );
+    one_error_at(
+        concat!(
+            "module top;\n",
+            "  typedef struct packed {int a; int b;} S;\n",
+            "  function S make(); make = 0; endfunction\n",
+            "  initial $display(make().c);\n",
+            "endmodule\n",
+        ),
+        4,
+        "c)",
+        &["`make()` returns `S`, which has no member `c` (make().c)".to_owned()],
+    );
+    for (aggregate, kind) in [("struct", "a struct"), ("union", "a union")] {
+        one_error_at(
+            &format!(
+                "module top;\n  function {aggregate} packed {{int a; int b;}} make(); make = 0; endfunction\n  initial $display(make().c);\nendmodule\n"
+            ),
+            3,
+            "c)",
+            &[format!("`make()` returns {kind} written in place, which has no member `c` (make().c)")],
+        );
+    }
+    // A member of the result of a method is read in the type that method
+    // returns.
+    one_error_at(
+        concat!(
+            "class D; function int g(); return 1; endfunction endclass\n",
+            "class C; D d; function D f(int a); return d; endfunction endclass\n",
+            "module top; C u; initial $display(u.f(1).h()); endmodule\n",
+        ),
+        3,
+        "h()",
+        &["`f()` returns `D`, which has no member `h` (u.f(1).h())".to_owned()],
+    );
+    // A type the header names that resolved to none is reported at its
+    // name alone, and the member of the result is not read.
+    one_error_at(
+        "module top; int v; function v f(); endfunction initial $display(f().x); endmodule\n",
+        1,
+        "v f",
+        &["`v` is a variable, not a type".to_owned()],
+    );
+}
+
+#[test]
+fn a_member_of_the_result_of_a_task_or_of_a_void_function_is_reported() {
+    // A task returns no value (IEEE 1800 §13.3), and neither does a function
+    // declared `void` (§13.4.1), so a name read after the call is no member.
+    one_error_at(
+        "task t(); $display(\"t\"); endtask\nmodule top; initial $display(t().x); endmodule\n",
+        2,
+        "x)",
+        &["`t()` is a call of a task, which returns no value, so it has no member `x` (t().x)"]
+            .map(str::to_owned),
+    );
+    one_error_at(
+        "function void f(); $display(\"f\"); endfunction\nmodule top; initial $display(f().x); endmodule\n",
+        2,
+        "x)",
+        &["`f()` is declared `void`, which returns no value, so it has no member `x` (f().x)"]
+            .map(str::to_owned),
+    );
+    // A lifetime before `void` does not hide it.
+    one_error_at(
+        "function automatic void f(); $display(\"f\"); endfunction\nmodule top; initial $display(f().x); endmodule\n",
+        2,
+        "x)",
+        &["`f()` is declared `void`, which returns no value, so it has no member `x` (f().x)"]
+            .map(str::to_owned),
+    );
+}
+
+#[test]
+fn a_member_of_the_result_follows_the_access_rules_of_its_class() {
+    // The result is an object of the class the function returns, so a
+    // member declared `local` or `protected` is read in the classes that
+    // may read it alone (§8.18).
+    for (qualifier, readers) in [
+        ("local", "that class alone"),
+        ("protected", "that class and in a class derived from it"),
+    ] {
+        one_error_at(
+            &format!(
+                "class B; {qualifier} int p; endclass\nfunction B make(); make = new; endfunction\nmodule top; initial $display(make().p); endmodule\n"
+            ),
+            3,
+            "p)",
+            &[format!(
+                "`p` is `{qualifier}` in the class `B`, so it is read in {readers}, and this name is written in module `top` (make().p)"
+            )],
+        );
+    }
+    let program = concat!(
+        "class C;\n",
+        "  local int s;\n",
+        "  function C make(); make = new; endfunction\n",
+        "  function void f(); make().s = 1; endfunction\n",
+        "endclass\n",
+        "module top; initial $display(1); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        after_call(program, &design, "make().s"),
+        Some(Target::Member(symbol_of(&design, "C", "s")))
+    );
+}
+
+#[test]
+fn a_named_argument_of_a_method_called_on_a_result_names_its_formal() {
+    // A method called on the result of a call is a call like another: a
+    // named argument names a formal of that method (§13.5.2.1).
+    let head = concat!(
+        "class C; function int m(int a); return a; endfunction endclass\n",
+        "function C make(); make = new; endfunction\n",
+        "module top; int q;\n",
+    );
+    let design = resolve(&format!(
+        "{head}  initial $display(make().m(.a(q)));\nendmodule\n"
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "q"),
+        Target::Symbol(symbol_of(&design, "top", "q"))
+    );
+    one_error_at(
+        &format!("{head}  initial $display(make().m(.b(q)));\nendmodule\n"),
+        4,
+        "b(",
+        &["argument `b` is not declared by `m`".to_owned()],
+    );
+}
+
+#[test]
+fn a_member_of_a_result_whose_type_a_type_parameter_gives_is_read_in_each_specialization() {
+    // What members the result has depends on what a type parameter of the
+    // generic class enclosing the function is given (§8.25): the member is
+    // read in each specialization the design uses, and one a specialization
+    // lacks is reported for it alone.
+    let class = concat!(
+        "class G #(type T = int);\n",
+        "  T x;\n",
+        "  function T make();\n",
+        "  endfunction\n",
+        "  function void f(); make().a = 1; endfunction\n",
+        "endclass\n",
+    );
+    let design = resolve(&format!(
+        "{class}module top; G #(struct packed {{int a;}}) s; initial $display(1); endmodule\n"
+    ));
+    clean(&design);
+    assert!(after_call(class, &design, "make().a").is_some());
+    for instances in ["G g;", "G g; G #(struct packed {int a;}) s;"] {
+        one_error_at(
+            &format!("{class}module top; {instances} initial $display(1); endmodule\n"),
+            5,
+            "a = 1",
+            &["`make()` is the result of a function call and has no member `a` where `T` is `int` (make().a)"]
+                .map(str::to_owned),
+        );
+    }
+}
+
+#[test]
+fn the_coverage_members_of_a_result_of_a_covergroup_type_are_read() {
+    // The result of a function of a covergroup type has the built-in
+    // structures of a covergroup (§19.7), as a variable of the type has.
+    let design = resolve(concat!(
+        "covergroup cg; endgroup\n",
+        "function cg make(); make = new; endfunction\n",
+        "module top; initial make().sample(); initial $display(make().get_coverage()); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "get_coverage"), Target::Builtin);
+    one_error_at(
+        concat!(
+            "covergroup cg; endgroup\n",
+            "function cg make(); make = new; endfunction\n",
+            "module top; initial $display(make().nosuch()); endmodule\n",
+        ),
+        3,
+        "nosuch",
+        &["`make()` returns `cg`, which has no member `nosuch` (make().nosuch())".to_owned()],
+    );
+}
+
+#[test]
+fn a_member_after_a_call_of_no_function_is_not_read() {
+    // Nothing is known of the result of a call that names no function of
+    // the design, so the member after it is not read: the callee that did
+    // not resolve is reported, and an instance called is left to the type
+    // system.
+    one_error_at(
+        "module top; initial $display(nosuch().x); endmodule\n",
+        1,
+        "nosuch",
+        &["`nosuch` is not declared".to_owned()],
+    );
+    let program =
+        "module leaf(); endmodule\nmodule top; leaf u(); initial $display(u().x); endmodule\n";
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(after_call(program, &design, "u().x"), None);
+}
+
+#[test]
+fn a_long_chain_of_members_after_a_call_is_read_to_its_end_on_a_small_stack() {
+    // Each member of the chain is read in the type of the one before it.
+    // The chain is collected before it is read, from the call outward, so
+    // no link costs a frame of the stack, and the diagnostic of each quotes
+    // a text built link by link.
+    let n = 20_000;
+    let source = format!(
+        "class C; C c; int x; endclass\nfunction C make(); make = new; endfunction\nmodule top; initial $display(make(){}.x); endmodule\n",
+        ".c".repeat(n),
+    );
+    resolve_on_stack(source, 1 << 20, move |design| {
+        clean(design);
+        let members: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.kind() == iapyx_syntax::SyntaxKind::PATH_NAME)
+            .collect();
+        assert_eq!(members.len(), n + 1, "one name per link and the last");
+        assert!(
+            members.iter().all(|reference| reference.target.is_some()),
+            "{}",
+            design.render()
+        );
+    });
+}
+
+#[test]
+fn call_result_uses_the_receivers_type_arguments() {
+    let program = concat!(
+        "class Item; int x; endclass\n",
+        "class G #(type T = int); function T get(); endfunction endclass\n",
+        "class Reader #(type U = int); G#(U) h; function void f(); $display(h.get().x); endfunction endclass\n",
+        "module top; G#(Item) g; Reader#(Item) r; function G#(Item) make(); endfunction\n",
+        "  initial $display(g.get().x, make().get().x); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for chain in ["g.get().x", "make().get().x", "h.get().x"] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(symbol_of(&design, "Item", "x"))),
+            "{chain}"
+        );
+    }
+    let unused = concat!(
+        "class Item; endclass\n",
+        "class G #(type T = int); function T get(); endfunction endclass\n",
+        "class Reader #(type U = int); G#(Item) g; function int f(); return g.get().missing; endfunction endclass\n",
+        "module top; endmodule\n",
+    );
+    one_error_at(unused, 3, "missing", &["has no member `missing`".into()]);
+}
+
+#[test]
+fn call_result_uses_the_module_instances_type_argument() {
+    for params in [
+        "parameter type T = int",
+        "parameter int N = 1, parameter type T = int",
+        "parameter type T = int, parameter int N = 1",
+    ] {
+        let program = format!(
+            "typedef struct packed {{ int x; }} Item;\n\
+             module box #({params}) (); T v;\n\
+               function automatic T get(); return v; endfunction\n\
+               initial $display(get().x); endmodule\n\
+             module middle #(type U = int); box#(.T(U)) b(); endmodule\n\
+             module top; middle#(Item) m(); initial $display(m.b.get().x); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        let item = design.symbols_of(design.unit())["Item"];
+        let fields = design.symbol(item).members.unwrap();
+        let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+        assert_eq!(after_call(&program, &design, "get().x"), field);
+        assert_eq!(after_call(&program, &design, "m.b.get().x"), field);
+    }
+}
+
+#[test]
+fn call_result_reports_only_the_module_instance_missing_the_field() {
+    for params in [
+        "parameter type T = Item",
+        "parameter int N = 1, parameter type T = Item",
+        "parameter type T = Item, parameter int N = 1",
+    ] {
+        let source = format!(
+            "typedef struct packed {{ int x; }} Item;\n\
+             typedef struct packed {{ int y; }} Other;\n\
+             module box #({params}) (); T v;\n\
+               function automatic T get(); return v; endfunction\n\
+               initial $display(get().x); endmodule\n"
+        );
+        for instances in [
+            "box good(); box#(.T(Other)) bad();",
+            "box#(.T(Other)) bad(); box good();",
+        ] {
+            let program = format!("{source}module top; {instances} endmodule");
+            let design = resolve(&program);
+            one_error(&design, &["has no member `x`", "in the instance `top.bad`"]);
+            let member = reference(&design, "x");
+            assert_eq!(design.diagnostics()[0].range, member.node.text_range());
+            let item = design.symbols_of(design.unit())["Item"];
+            let fields = design.symbol(item).members.unwrap();
+            let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+            assert_eq!(member.sites.len(), 2);
+            for (path, target) in [("top.good", field), ("top.bad", None)] {
+                assert!(member.sites.iter().any(|site| {
+                    site.instance == instance_at(&design, path) && site.target == target
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+fn call_result_in_a_class_method_uses_the_enclosing_module_instances() {
+    let source = concat!(
+        "typedef struct packed { int x; } Item;\n",
+        "typedef struct packed { int y; } Other;\n",
+        "module box #(parameter type T = int) (); T v;\n",
+        "  function automatic T get(); return v; endfunction\n",
+        "  class Reader; function int read(); return get().x; endfunction endclass\n",
+        "  Reader reader;\n",
+        "  initial begin reader = new; $display(reader.read()); end\n",
+        "endmodule\n",
+    );
+    let program = format!("{source}module top; box#(Item) b(); endmodule");
+    let design = resolve(&program);
+    clean(&design);
+    let item = design.symbols_of(design.unit())["Item"];
+    let fields = design.symbol(item).members.unwrap();
+    assert_eq!(
+        after_call(&program, &design, "get().x"),
+        Some(Target::Member(design.symbols_of(fields)["x"]))
+    );
+
+    let source = source.replace("type T = int", "type T = Item");
+    for instances in [
+        "box good(); box#(Other) bad();",
+        "box#(Other) bad(); box good();",
+    ] {
+        let program = format!("{source}module top; {instances} endmodule");
+        let design = resolve(&program);
+        one_error(&design, &["has no member `x`", "in the instance `top.bad`"]);
+        let member = reference(&design, "x");
+        assert_eq!(design.diagnostics()[0].range, member.node.text_range());
+        let item = design.symbols_of(design.unit())["Item"];
+        let fields = design.symbol(item).members.unwrap();
+        let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+        assert_eq!(member.sites.len(), 2);
+        for (path, target) in [("top.good", field), ("top.bad", None)] {
+            assert!(member.sites.iter().any(|site| {
+                site.instance == instance_at(&design, path) && site.target == target
+            }));
+        }
+    }
+}
+
+#[test]
+fn call_result_of_a_class_method_uses_the_enclosing_module_instances() {
+    let source = concat!(
+        "typedef struct packed { int x; } Item;\n",
+        "typedef struct packed { int y; } Other;\n",
+        "module box #(parameter type T = int) ();\n",
+        "  class Reader;\n",
+        "    T v;\n",
+        "    function T get(); return v; endfunction\n",
+        "    function int read(); return get().x; endfunction\n",
+        "  endclass\n",
+        "  Reader r;\n",
+        "  initial begin r = new; $display(r.get().x, r.read()); end\n",
+        "endmodule\n",
+    );
+    let program = format!("{source}module top; box#(Item) b(); endmodule");
+    let design = resolve(&program);
+    clean(&design);
+    let item = design.symbols_of(design.unit())["Item"];
+    let fields = design.symbol(item).members.unwrap();
+    let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+    for call in ["return get().x", "r.get().x"] {
+        assert_eq!(after_call(&program, &design, call), field, "{call}");
+    }
+
+    let source = source.replace("type T = int", "type T = Item");
+    for instances in [
+        "box good(); box#(Other) bad();",
+        "box#(Other) bad(); box good();",
+    ] {
+        let design = resolve(&format!("{source}module top; {instances} endmodule"));
+        assert_eq!(design.diagnostics().len(), 2, "{}", design.render());
+        let item = design.symbols_of(design.unit())["Item"];
+        let fields = design.symbol(item).members.unwrap();
+        let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+        let good = instance_at(&design, "top.good");
+        let bad = instance_at(&design, "top.bad");
+        let members: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "x")
+            .collect();
+        assert_eq!(members.len(), 2);
+        for member in members {
+            assert_eq!(member.sites.len(), 2);
+            assert!(member
+                .sites
+                .iter()
+                .any(|site| site.instance == good && site.target == field));
+            assert!(member
+                .sites
+                .iter()
+                .any(|site| site.instance == bad && site.target.is_none()));
+            let problem = design
+                .diagnostics()
+                .iter()
+                .find(|problem| problem.range == member.node.text_range())
+                .expect("the missing field is diagnosed at the selection");
+            assert!(problem.message.contains("has no member `x`"));
+            assert!(problem.message.contains("in the instance `top.bad`"));
+        }
+    }
+}
+
+#[test]
+fn call_result_chain_uses_the_enclosing_module_instances_type_argument() {
+    let source = concat!(
+        "typedef struct packed { int x; } Item;\n",
+        "typedef struct packed { int y; } Other;\n",
+        "class Wrapper #(type R = int); R r; function R get(); return r; endfunction endclass\n",
+        "module box #(parameter type T = int) ();\n",
+        "  class Reader;\n",
+        "    T v;\n",
+        "    function T get(); return v; endfunction\n",
+        "  endclass\n",
+        "  Reader r;\n",
+        "  Wrapper#(Reader) w;\n",
+        "  function automatic Reader make(); return r; endfunction\n",
+        "  function automatic Wrapper#(Reader) wrap(); return w; endfunction\n",
+        "  initial begin r = new; $display(make().get().x, make().get.x, make().v.x); end\n",
+        "  initial $display(wrap().get().v.x);\n",
+        "endmodule\n",
+    );
+    let program = format!(
+        "{source}module top; box#(Item) b(); initial $display(b.make().get().x); endmodule"
+    );
+    let design = resolve(&program);
+    clean(&design);
+    let item = design.symbols_of(design.unit())["Item"];
+    let fields = design.symbol(item).members.unwrap();
+    let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+    for chain in [
+        "make().get().x",
+        "make().get.x",
+        "make().v.x",
+        "b.make().get().x",
+        "wrap().get().v.x",
+    ] {
+        assert_eq!(after_call(&program, &design, chain), field, "{chain}");
+    }
+
+    let source = source.replace("type T = int", "type T = Item");
+    for instances in [
+        "box good(); box#(Other) bad();",
+        "box#(Other) bad(); box good();",
+    ] {
+        let design = resolve(&format!("{source}module top; {instances} endmodule"));
+        assert_eq!(design.diagnostics().len(), 4, "{}", design.render());
+        let item = design.symbols_of(design.unit())["Item"];
+        let fields = design.symbol(item).members.unwrap();
+        let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+        let good = instance_at(&design, "top.good");
+        let bad = instance_at(&design, "top.bad");
+        let members: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "x")
+            .collect();
+        assert_eq!(members.len(), 4);
+        for member in members {
+            assert_eq!(member.sites.len(), 2);
+            assert!(member
+                .sites
+                .iter()
+                .any(|site| site.instance == good && site.target == field));
+            assert!(member
+                .sites
+                .iter()
+                .any(|site| site.instance == bad && site.target.is_none()));
+            let problem = design
+                .diagnostics()
+                .iter()
+                .find(|problem| problem.range == member.node.text_range())
+                .expect("the missing field is diagnosed at the selection");
+            assert!(problem.message.contains("has no member `x`"));
+            assert!(problem.message.contains("in the instance `top.bad`"));
+        }
+    }
+}
+
+#[test]
+fn call_result_chain_continues_in_each_used_specialization() {
+    let program = concat!(
+        "class Leaf; int last; endclass\n",
+        "class Item; Leaf x; endclass\n",
+        "class Other; int x; endclass\n",
+        "class G #(type T = int); function T get(); endfunction\n",
+        "  function void f(); $display(get().x.last); endfunction endclass\n",
+        "module top; G#(Item) good; G#(Other) bad; endmodule\n",
+    );
+    one_error_at(program, 5, "last", &["has no member `last`".into()]);
+    let design = resolve(program);
+    assert_eq!(
+        after_call(program, &design, "get().x.last"),
+        Some(Target::Member(symbol_of(&design, "Leaf", "last")))
+    );
+}
+
+#[test]
+fn call_result_of_a_chained_method_uses_its_return_type() {
+    for (method, problem) in [
+        (
+            "function int value(int argument); return argument; endfunction",
+            "returns `int`",
+        ),
+        (
+            "function void value(int argument); endfunction",
+            "declared `void`",
+        ),
+        ("task value(int argument); endtask", "call of a task"),
+    ] {
+        let program = format!("class C; {method} endclass\nfunction C make(); endfunction\nmodule top; initial $display(make().value(3).argument); endmodule\n");
+        one_error_at(
+            &program,
+            3,
+            "argument",
+            &[problem.into(), "has no member `argument`".into()],
+        );
+    }
+}
+
+#[test]
+fn call_result_parameterless_methods_use_their_return_type() {
+    for child in ["child", "child()"] {
+        // A parameterless method may omit its argument list (A.8.1). Its
+        // result's members come from the declared return type (§13.4.1).
+        let program = format!(
+            concat!(
+                "class D; int x; endclass\n",
+                "class C; function D child(); int x; endfunction endclass\n",
+                "function C make(); endfunction\n",
+                "module top; initial $display(make().{}.x); endmodule\n",
+            ),
+            child
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            after_call(&program, &design, &format!("make().{child}.x")),
+            Some(Target::Member(symbol_of(&design, "D", "x")))
+        );
+        let missing = program.replace(&format!("{child}.x"), &format!("{child}.missing"));
+        one_error_at(
+            &missing,
+            4,
+            "missing",
+            &["`child()` returns `D`, which has no member `missing`".into()],
+        );
+    }
+    // The same selection is replayed when the receiver's type is deferred
+    // until a generic class is specialized.
+    let program = concat!(
+        "class D; int x; endclass\n",
+        "class C; function D child(); endfunction endclass\n",
+        "class G #(type T = int); function T make(); endfunction\n",
+        "  function int f(); return make().child.x; endfunction endclass\n",
+        "module top; G#(C) g; endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        after_call(program, &design, "make().child.x"),
+        Some(Target::Member(symbol_of(&design, "D", "x")))
+    );
+}
+
+#[test]
+fn call_result_string_methods_resolve_to_builtins() {
+    // The string methods taking no arguments may omit parentheses (§6.16).
+    for method in [
+        "len", "toupper", "tolower", "atoi", "atohex", "atooct", "atobin", "atoreal",
+    ] {
+        for suffix in ["", "()"] {
+            for header in [
+                "function string word(); endfunction",
+                "typedef string S; function S word(); endfunction",
+            ] {
+                let program = format!(
+                    "{header}\nmodule top; initial $display(word().{method}{suffix}); endmodule\n"
+                );
+                let design = resolve(&program);
+                clean(&design);
+                assert_eq!(target(&design, method), Target::Builtin, "{program}");
+            }
+        }
+    }
+    for suffix in ["", "()"] {
+        let program = format!("function string word(); endfunction\nmodule top; initial $display(word().missing{suffix}); endmodule\n");
+        one_error_at(
+            &program,
+            2,
+            "missing",
+            &["`word()` returns `string`, which has no member `missing`".into()],
+        );
+    }
+}
+
+#[test]
+fn call_result_typedef_names_no_object() {
+    // A typedef of the returned class names no object, as after any other
+    // dotted name; the field is read through a value of the type (§7.2).
+    let head = concat!(
+        "class C; typedef struct packed {int x;} T; T value; endclass\n",
+        "function C make(); endfunction\n",
+    );
+    let program = format!("{head}module top; initial $display(make().value.x); endmodule\n");
+    let design = resolve(&program);
+    clean(&design);
+    assert!(matches!(
+        after_call(&program, &design, "make().value.x"),
+        Some(Target::Member(_))
+    ));
+    one_error_at(
+        &format!("{head}module top; initial $display(make().T.x); endmodule\n"),
+        3,
+        "x)",
+        &["`x` is not read after `T`, which names a type and no object".into()],
+    );
+    // The same check applies when the chain is replayed for each
+    // specialization of a generic class.
+    one_error_at(
+        &format!(
+            concat!(
+                "{}class G #(type U = int); function U get(); endfunction\n",
+                "  function int f(); return get().T.x; endfunction endclass\n",
+                "module top; G#(C) g; endmodule\n",
+            ),
+            head
+        ),
+        4,
+        "x;",
+        &["`x` is not read after `T`, which names a type and no object".into()],
+    );
+}
+
+#[test]
+fn call_result_parameterless_builtin_methods_may_omit_parentheses() {
+    // The array and coverage methods that take no argument may omit their
+    // parentheses (A.8.2), as the string methods do.
+    let cover = "covergroup cg; cp: coverpoint 1; endgroup\nfunction cg make(); endfunction\n";
+    let queue = "typedef int Q[$];\nfunction Q make(); return {1, 2}; endfunction\n";
+    let fixed = "typedef int A[3];\nfunction A make(); endfunction\n";
+    for (head, method) in [
+        (queue, "size"),
+        (queue, "pop_front"),
+        (queue, "reverse"),
+        (fixed, "sum"),
+        (fixed, "product"),
+        (cover, "get_inst_coverage"),
+        (cover, "get_coverage"),
+    ] {
+        for suffix in ["", "()"] {
+            let program =
+                format!("{head}module top; initial $display(make().{method}{suffix}); endmodule\n");
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(target(&design, method), Target::Builtin, "{program}");
+        }
+    }
+    for (head, method) in [
+        (queue, "sizee"),
+        (fixed, "summ"),
+        (cover, "get_inst_coverag"),
+    ] {
+        for suffix in ["", "()"] {
+            let program =
+                format!("{head}module top; initial $display(make().{method}{suffix}); endmodule\n");
+            one_error_at(&program, 3, method, &[format!("has no member `{method}`")]);
+        }
+    }
+}
+
+#[test]
+fn call_result_array_methods_keep_unpacked_dimensions_of_aggregate_elements() {
+    let class_queue = concat!(
+        "class C; int x; endclass\n",
+        "typedef C CQ[$];\n",
+        "function CQ make(); endfunction\n",
+    );
+    let struct_array = concat!(
+        "typedef struct packed { int x; } S;\n",
+        "typedef S SA[4];\n",
+        "typedef SA Alias;\n",
+        "function Alias make(); endfunction\n",
+    );
+    let member_queue = concat!(
+        "class D; int x; endclass\n",
+        "class C; D d[$]; endclass\n",
+        "function C make(); endfunction\n",
+    );
+    for (head, receiver, method, misspelled) in [
+        (class_queue, "make()", "size", "sizee"),
+        (struct_array, "make()", "sum", "summ"),
+        (member_queue, "make().d", "size", "sizee"),
+    ] {
+        for suffix in ["", "()"] {
+            let program = format!(
+                "{head}module top; initial $display({receiver}.{method}{suffix}); endmodule\n"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(target(&design, method), Target::Builtin, "{program}");
+
+            let program = format!(
+                "{head}module top; initial $display({receiver}.{misspelled}{suffix}); endmodule\n"
+            );
+            one_error_at(
+                &program,
+                head.lines().count() + 1,
+                misspelled,
+                &[format!("has no member `{misspelled}`")],
+            );
+        }
+    }
+
+    // A scalar class still needs a declaration for a name that merely
+    // resembles an array method.
+    one_error_at(
+        concat!(
+            "class C; int x; endclass\n",
+            "function C make(); endfunction\n",
+            "module top; initial $display(make().size); endmodule\n",
+        ),
+        3,
+        "size",
+        &["has no member `size`".into()],
+    );
+}
+
+#[test]
+fn call_result_array_fields_require_a_fully_indexed_element() {
+    let head = concat!(
+        "class Item; int x; endclass\n",
+        "typedef Item Q[$]; function automatic Q makeq(Q q); return q; endfunction\n",
+        "class Holder; Q q; endclass function automatic Holder makeh(Holder h); return h; endfunction\n",
+        "typedef Item Grid[2][2]; function automatic Grid makeg(Grid g); return g; endfunction\n",
+        "module top; Q q; Holder h; Grid g;\n",
+    );
+    for (array, element) in [
+        ("makeq(q)", "makeq(q)[0]"),
+        ("makeh(h).q", "makeh(h).q[0]"),
+        ("makeg(g)[0]", "makeg(g)[0][0]"),
+    ] {
+        let program = format!("{head}  initial $display({array}.x); endmodule\n");
+        one_error_at(&program, 6, "x)", &["has no member `x`".into()]);
+
+        let program = format!("{head}  initial $display({element}.x); endmodule\n");
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            target(&design, "x"),
+            Target::Member(symbol_of(&design, "Item", "x"))
+        );
+    }
+}
+
+#[test]
+fn call_result_packed_array_fields_require_an_element_index() {
+    let head = concat!(
+        "typedef struct packed { int x; } S; typedef S [1:0] Pair;\n",
+        "function Pair make(); endfunction\n",
+        "class Holder; Pair pair; S [1:0] direct; endclass function Holder makeh(); endfunction\n",
+        "typedef Pair Grid[2]; function Grid makeg(); endfunction\n",
+    );
+    for array in ["make()", "makeh().pair", "makeh().direct", "makeg()[0]"] {
+        let program = format!("{head}module top; initial $display({array}.x); endmodule\n");
+        one_error_at(&program, 5, "x)", &["has no member `x`".into()]);
+        let program = format!("{head}module top; initial $display({array}[0].x); endmodule\n");
+        let design = resolve(&program);
+        clean(&design);
+        let structure = design.symbols_of(design.unit())["S"];
+        let members = design.symbol(structure).members.unwrap();
+        assert_eq!(
+            target(&design, "x"),
+            Target::Member(design.symbols_of(members)["x"])
+        );
+
+        let bit = program.replace("[0].x", "[0][0].x");
+        one_error_at(&bit, 5, "x)", &["has no member `x`".into()]);
+    }
+}
+
+#[test]
+fn call_result_packed_struct_bit_select_has_no_fields() {
+    let head = concat!(
+        "typedef struct packed { logic [7:0] x; } S;\n",
+        "function S make(); endfunction\n",
+        "class Holder; S s; endclass function Holder makeh(); endfunction\n",
+        "function struct packed { logic [7:0] x; } inline_make(); endfunction\n",
+    );
+    for receiver in ["make()", "makeh().s", "inline_make()"] {
+        let program = format!("{head}module top; initial $display({receiver}.x); endmodule\n");
+        let design = resolve(&program);
+        clean(&design);
+        assert!(matches!(target(&design, "x"), Target::Member(_)));
+
+        let bit = program.replace(".x)", "[0].x)");
+        one_error_at(&bit, 5, "x)", &["has no member `x`".into()]);
+    }
+}
+
+#[test]
+fn call_result_array_of_enums_exposes_enum_methods_only_on_an_element() {
+    let head = concat!(
+        "typedef enum {RED, BLUE} Color; typedef Color Colors[$];\n",
+        "function automatic Colors palette(Colors q); return q; endfunction\n",
+        "module top; Colors q;\n",
+    );
+    let program = format!("{head}  initial $display(palette(q).name()); endmodule\n");
+    one_error_at(
+        &program,
+        4,
+        "name",
+        &["returns `Colors`, which has no member `name`".into()],
+    );
+    let program = format!("{head}  initial $display(palette(q)[0].name()); endmodule\n");
+    let design = resolve(&program);
+    clean(&design);
+    assert_eq!(target(&design, "name"), Target::Builtin);
+}
+
+#[test]
+fn call_result_queue_methods_take_precedence_over_element_members() {
+    let head = concat!(
+        "class Item; local int size; endclass\n",
+        "typedef Item Q[$]; function Q makeq(); endfunction\n",
+        "class Holder; Q q; endclass function Holder makeh(); endfunction\n",
+    );
+    for receiver in ["makeq()", "makeh().q"] {
+        let program = format!(
+            "{head}module top; initial $display({receiver}.size, {receiver}.size()); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        for index in 0..2 {
+            assert_eq!(nth_reference(&design, "size", index), Some(Target::Builtin));
+        }
+        let program =
+            format!("{head}module top; initial $display({receiver}[0].size); endmodule\n");
+        let design = resolve(&program);
+        one_error_at(&program, 4, "size", &["local".into()]);
+        assert_eq!(
+            target(&design, "size"),
+            Target::Member(symbol_of(&design, "Item", "size"))
+        );
+    }
+}
+
+#[test]
+fn call_result_associative_traversal_methods_take_precedence_over_element_members() {
+    // `first`, `last`, `next` and `prev` are methods of the array (§7.9),
+    // answered before a same-named element field.
+    let head = concat!(
+        "class Item; local int first, last, next, prev; endclass\n",
+        "typedef Item A[int]; function A makea(A a); return a; endfunction\n",
+    );
+    let program = format!(
+        "{head}module top; A a; int i; initial begin\n  {}\nend endmodule\n",
+        ["first", "last", "next", "prev"]
+            .map(|method| format!("void'(makea(a).{method}(i));"))
+            .join(" ")
+    );
+    let design = resolve(&program);
+    clean(&design);
+    for method in ["first", "last", "next", "prev"] {
+        assert_eq!(nth_reference(&design, method, 0), Some(Target::Builtin));
+    }
+    let program =
+        format!("{head}module top; A a; initial $display(makea(a)[0].first); endmodule\n");
+    one_error_at(&program, 3, "first", &["local".into()]);
+}
+
+#[test]
+fn call_result_of_a_typedef_of_a_covergroup_has_its_coverage_members() {
+    // A typedef of a covergroup type carries the covergroup's scope to the
+    // result of a call (§19.3, §19.7), as the direct type does.
+    for (alias, name) in [("", "cg"), ("typedef cg Alias;\n", "Alias")] {
+        let program = format!(
+            "covergroup cg; cp: coverpoint 1; endgroup\n{alias}function {name} make({name} value); return value; endfunction\nmodule top; {name} c; initial begin make(c).sample(); $display(make(c).option.weight); end endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, "sample"), Target::Builtin);
+        assert_eq!(target(&design, "weight"), Target::Builtin);
+    }
+}
+
+#[test]
+fn generic_call_result_array_shape_survives_specialization() {
+    let head = concat!(
+        "class Item; int x; endclass\n",
+        "typedef Item Q[$]; typedef Q Alias;\n",
+    );
+    let external = format!(
+        "{head}class G #(type T = int); function T get(); endfunction endclass\nmodule top; G#(Alias) g; initial $display(g.get().size, g.get().size(), g.get()[0].x); endmodule\n"
+    );
+    let deferred = format!(
+        "{head}class G #(type T = int); function T get(); endfunction\nfunction int f(); return get().size + get().size() + get()[0].x; endfunction endclass\nmodule top; G#(Alias) g; endmodule\n"
+    );
+    for program in [external, deferred] {
+        let design = resolve(&program);
+        clean(&design);
+        for index in 0..2 {
+            assert_eq!(nth_reference(&design, "size", index), Some(Target::Builtin));
+        }
+        assert_eq!(
+            target(&design, "x"),
+            Target::Member(symbol_of(&design, "Item", "x"))
+        );
+        let unindexed = program.replace("get()[0].x", "get().x");
+        one_error_at(&unindexed, 4, "x", &["has no member `x`".into()]);
+    }
+}
+
+#[test]
+fn call_result_associative_num_filter_and_covergroup_sample_are_implicit_calls() {
+    let program = concat!(
+        "class Item; int x; endclass\n",
+        "typedef Item A[int]; function A makea(); endfunction\n",
+        "typedef int Q[$]; function Q makeq(); endfunction\n",
+        "covergroup cg; cp: coverpoint 1; endgroup\n",
+        "function cg makec(); endfunction\n",
+        "module top; Q filtered; initial begin\n",
+        "  $display(makea().num, makea().num());\n",
+        "  filtered = makeq().find with (1);\n",
+        "  filtered = makeq().find() with (1);\n",
+        "  makec().sample; makec().sample();\n",
+        "end endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for method in ["num", "find", "sample"] {
+        for index in 0..2 {
+            assert_eq!(nth_reference(&design, method, index), Some(Target::Builtin));
+        }
+    }
+}
+
+#[test]
+fn inline_enum_return_literals_belong_to_the_enclosing_scope() {
+    let head = concat!(
+        "module top;\n",
+        "  function enum {RED, BLUE} f(); return RED; endfunction\n",
+    );
+    let program = format!("{head}  initial $display(RED, BLUE, f().name());\nendmodule\n");
+    let design = resolve(&program);
+    clean(&design);
+    let red = symbol_of(&design, "top", "RED");
+    assert_eq!(design.symbol(red).kind, SymbolKind::EnumLiteral);
+    assert_eq!(
+        design.symbol(symbol_of(&design, "top", "BLUE")).kind,
+        SymbolKind::EnumLiteral
+    );
+    assert_eq!(nth_reference(&design, "RED", 0), Some(Target::Symbol(red)));
+    assert_eq!(nth_reference(&design, "RED", 1), Some(Target::Symbol(red)));
+    assert_eq!(target(&design, "name"), Target::Builtin);
+
+    one_error_at(
+        &format!("{head}  initial $display(f.RED);\nendmodule\n"),
+        3,
+        "RED",
+        &["`RED` is not declared in `f`".into()],
+    );
+    one_error_at(
+        &format!("{head}  initial $display(f().RED);\nendmodule\n"),
+        3,
+        "RED",
+        &[
+            "`f()` returns a value of an enum type and has no member `RED`".into(),
+            "use `RED` from its declaring scope".into(),
+        ],
+    );
+}
+
+#[test]
+fn call_result_visibility_compares_the_returned_specialization() {
+    for value in [1, 2] {
+        let program = format!("class C #(int N = 1); local int s;\n  function C#({value}) other(); endfunction\n  function int f(); return other().s; endfunction endclass\nmodule top; C#(1) c; endmodule\n");
+        if value == 1 {
+            clean(&resolve(&program));
+        } else {
+            one_error_at(&program, 3, "s;", &["different specialization".into()]);
+        }
+    }
+}
+
+#[test]
+fn call_result_local_access_compares_array_type_arguments() {
+    for (caller, returned, allowed) in [
+        ("Item", "Item", true),
+        ("Q", "Q", true),
+        ("Q", "Alias", true),
+        ("Fixed", "Same", true),
+        ("Item", "Q", false),
+        ("Q", "Fixed", false),
+        ("Fixed", "Longer", false),
+    ] {
+        let program = format!(
+            concat!(
+                "class Item; endclass\n",
+                "typedef Item Q[$]; typedef Q Alias; typedef Item Fixed[2];\n",
+                "typedef Item Same[0:1]; typedef Item Longer[3];\n",
+                "class G #(type T = Item); local int hidden; function G#({}) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#({}) g; endmodule\n",
+            ),
+            returned, caller
+        );
+        if allowed {
+            clean(&resolve(&program));
+        } else {
+            one_error_at(&program, 5, "hidden", &["different specialization".into()]);
+        }
+    }
+}
+
+#[test]
+fn call_result_local_access_compares_packed_type_arguments() {
+    for (caller, returned, allowed) in [
+        ("Nibble", "Nibble", true),
+        ("Nibble", "Alias", true),
+        ("Nibble", "Direct", true),
+        ("Direct", "Nibble", true),
+        ("Nibble", "ByteT", false),
+        ("Nibble", "Grid", false),
+        ("Nibble", "Ascending", false),
+        ("Nibble", "Widths#(4)::Word", true),
+        ("Nibble", "Widths#(8)::Word", false),
+    ] {
+        let program = format!(
+            concat!(
+                "typedef logic E; typedef E [3:0] Nibble; typedef E [7:0] ByteT;\n",
+                "typedef E [1:0][1:0] Grid; typedef Nibble Alias; typedef logic [3:0] Direct;\n",
+                "typedef E [0:3] Ascending; class Widths #(int W=4); typedef E [W-1:0] Word; endclass\n",
+                "class G #(type T = E); local int hidden; function G#({}) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#({}) g; endmodule\n",
+            ),
+            returned, caller
+        );
+        if allowed {
+            clean(&resolve(&program));
+        } else {
+            one_error_at(&program, 5, "hidden", &["different specialization".into()]);
+        }
+    }
+}
+
+#[test]
+fn call_result_locator_predicate_binds_its_iterator() {
+    let head = "typedef int Q[$]; function Q makeq(Q q); return q; endfunction\nmodule top; Q q; int limit;\n";
+    for (method, iterator) in [("find", "item"), ("find()", "item"), ("find(n)", "n")] {
+        let program =
+            format!("{head}  initial q = makeq(q).{method} with ({iterator} > limit); endmodule\n");
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, iterator), Target::Builtin);
+        assert_eq!(
+            target(&design, "limit"),
+            Target::Symbol(symbol_of(&design, "top", "limit"))
+        );
+        let missing = program.replace("> limit", "> missing");
+        one_error_at(
+            &missing,
+            3,
+            "missing",
+            &["`missing` is not declared".into()],
+        );
+    }
+    let out_of_scope = format!("{head}  initial begin q = makeq(q).find(n) with (n > 0);\n    $display(n); end endmodule\n");
+    one_error_at(&out_of_scope, 4, "n)", &["`n` is not declared".into()]);
+}
+
+#[test]
+fn call_result_locator_predicate_resolves_element_members() {
+    let head = concat!(
+        "typedef struct { int x; } S; typedef S Q[$];\n",
+        "function automatic Q makeq(Q q); return q; endfunction\n",
+        "class Holder; Q q; endclass function Holder makeh(Holder h); return h; endfunction\n",
+        "module top; Q q; Holder h;\n",
+    );
+    for receiver in ["makeq(q)", "makeh(h).q"] {
+        for (method, iterator) in [("find", "item"), ("find()", "item"), ("find(n)", "n")] {
+            let program = format!(
+                "{head}  initial q = {receiver}.{method} with ({iterator}.x > 0); endmodule\n"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            let structure = design.symbols_of(design.unit())["S"];
+            let members = design.symbol(structure).members.unwrap();
+            assert_eq!(
+                target(&design, &format!("{iterator}.x")),
+                Target::Member(design.symbols_of(members)["x"])
+            );
+
+            let missing = program.replace(".x >", ".missing >");
+            one_error_at(&missing, 5, "missing", &["has no member `missing`".into()]);
+        }
+    }
+}
+
+#[test]
+fn call_result_locator_predicate_uses_each_element_specialization() {
+    let head = concat!(
+        "typedef struct { int x; } Inner; typedef struct { Inner child; } S; typedef S Q[$];\n",
+        "class G #(type T = int); function T get(); endfunction\n",
+        "  function void f(); T q; q = get().find(n) with (n.child.x > 0); endfunction endclass\n",
+        "module top; G#(Q) g; endmodule\n",
+    );
+    let design = resolve(head);
+    clean(&design);
+    let structure = design.symbols_of(design.unit())["Inner"];
+    let members = design.symbol(structure).members.unwrap();
+    assert_eq!(
+        target(&design, "n.child.x"),
+        Target::Member(design.symbols_of(members)["x"])
+    );
+    let missing = head.replace(".x >", ".missing >");
+    one_error_at(&missing, 3, "missing", &["has no member `missing`".into()]);
+}
+
+#[test]
+fn call_result_coverage_options_check_names_and_levels() {
+    let head = "covergroup cg; cp: coverpoint 1; endgroup\nfunction cg make(); endfunction\n";
+    for field in ["option.goal", "type_option.strobe", "cp.option.weight"] {
+        clean(&resolve(&format!(
+            "{head}module top; initial $display(make().{field}); endmodule"
+        )));
+    }
+    for (field, at, problem) in [
+        (
+            "option.no_such_field",
+            "no_such_field",
+            "names no coverage option",
+        ),
+        (
+            "type_option.no_such_field",
+            "no_such_field",
+            "names no coverage option",
+        ),
+        (
+            "cp.type_option.strobe",
+            "strobe",
+            "not an option of a coverpoint",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; initial $display(make().{field}); endmodule"),
+            3,
+            at,
+            &[problem.into()],
+        );
+    }
+}
+
+#[test]
+fn call_result_of_a_parameterized_static_call_keeps_the_callee() {
+    let program = concat!(
+        "class C; int x; endclass\n",
+        "class G #(int P = 1); static function C make(); endfunction endclass\n",
+        "module top; localparam N = 2; initial $display(G#(N)::make().missing); endmodule\n",
+    );
+    one_error_at(
+        program,
+        3,
+        "missing",
+        &["`make()` returns `C`, which has no member `missing`".into()],
+    );
+}
+
+#[test]
+fn call_result_keeps_each_upward_callees_members() {
+    let source = concat!(
+        "module leaf1; function struct packed {int x;} f(); endfunction endmodule\n",
+        "module leaf2; function struct packed {int y;} f(); endfunction endmodule\n",
+        "module p1; leaf1 l(); child c(); endmodule\n",
+        "module p2; leaf2 l(); child c(); endmodule\n",
+        "module child; int z; initial z = l.f().x; endmodule\n",
+    );
+    for instances in ["p1 a(); p2 b();", "p2 b(); p1 a();"] {
+        let program = format!("{source}module top; {instances} endmodule");
+        one_error_at(
+            &program,
+            5,
+            "x;",
+            &["has no member `x`".into(), "top.b.c".into()],
+        );
+        let design = resolve(&program);
+        let sites = &reference(&design, "x").sites;
+        assert_eq!(sites.len(), 2);
+        assert_eq!(sites.iter().filter(|site| site.target.is_some()).count(), 1);
+    }
+}
+
+#[test]
+fn call_result_locator_predicate_reads_the_iterator_index() {
+    for (element, method, iterator) in [
+        ("int", "find", "item"),
+        ("struct { int x; }", "find(n)", "n"),
+    ] {
+        let program = format!(
+            "typedef {element} E; typedef E Q[$];\nfunction automatic Q make(Q q); return q; endfunction\nmodule top; Q q; initial q = make(q).{method} with ({iterator}.index > 0); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            target(&design, &format!("{iterator}.index")),
+            Target::Builtin
+        );
+        one_error_at(
+            &program.replace(".index", ".missing"),
+            3,
+            "missing",
+            &["has no member `missing`".into()],
+        );
+    }
+}
+
+#[test]
+fn call_result_locator_predicate_distinguishes_scopes_from_the_iterator() {
+    for owner in [
+        "package n; parameter int x = 0; endpackage",
+        "class n; static int x; endclass",
+    ] {
+        let program = format!(
+            "{owner}\ntypedef struct {{ int x; }} S; typedef S Q[$];\nfunction automatic Q make(Q q); return q; endfunction\nmodule top; Q q; initial q = make(q).find(n) with (n.x > n::x); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        let structure = design.symbols_of(design.unit())["S"];
+        let fields = design.symbol(structure).members.unwrap();
+        assert_eq!(
+            target(&design, "n.x"),
+            Target::Member(design.symbols_of(fields)["x"])
+        );
+        assert_eq!(
+            target(&design, "n::x"),
+            Target::Symbol(symbol_of(&design, "n", "x"))
+        );
+    }
+}
+
+#[test]
+fn call_result_local_access_compares_associative_key_types() {
+    for (first, second, allow) in [
+        ("int", "string", false),
+        ("int", "I", true),
+        ("int", "int", true),
+        ("enum { P }", "enum { R }", false),
+        ("enum { P }", "I", true),
+        (
+            "struct packed { int x; }",
+            "struct packed { int x; }",
+            false,
+        ),
+        ("struct packed { int x; }", "I", true),
+        (
+            "struct packed { Field x; }",
+            "struct packed { Field x; }",
+            false,
+        ),
+        ("struct packed { Field x; }", "I", true),
+    ] {
+        let program = format!(
+            "typedef int Field; typedef {first} I; typedef {second} J;\ntypedef int A[I]; typedef int B[J];\nclass G #(type T = int); local int hidden;\n  function G#(A) other(); endfunction\n  function int f(); return other().hidden; endfunction endclass\nmodule top; G#(B) g; endmodule\n"
+        );
+        if allow {
+            clean(&resolve(&program));
+        } else {
+            one_error_at(&program, 5, "hidden", &["different specialization".into()]);
+        }
+    }
+}
+
+#[test]
+fn call_result_locator_iterator_shadows_wildcard_candidates() {
+    for (method, iterator) in [("find(n)", "n"), ("find", "item")] {
+        let program = format!(
+            "package p; parameter int {iterator} = 1, limit = 1; endpackage\n\
+             typedef int Q[$]; function automatic Q make(Q q); return q; endfunction\n\
+             module top; import p::*; Q q;\n\
+               initial q = make(q).{method} with ({iterator} > limit);\n\
+               int {iterator}; endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, iterator), Target::Builtin);
+        assert_eq!(
+            target(&design, "limit"),
+            Target::Symbol(symbol_of(&design, "p", "limit"))
+        );
+
+        // A genuine wildcard use inside the same predicate still imports its name.
+        let conflicting = program.replace(
+            &format!("int {iterator}; endmodule"),
+            "int limit; endmodule",
+        );
+        one_error_at(&conflicting, 5, "limit", &["limit".into(), "import".into()]);
+    }
+}
+
+#[test]
+fn call_result_locator_index_members_use_the_associative_key() {
+    for (method, iterator) in [("find", "item"), ("find(n)", "n")] {
+        for receiver in ["make(m)", "holder(h).map", "g.get()", "make_rows(r)[0]"] {
+            let program = format!(
+                "typedef struct packed {{ int x; }} Key; typedef int Map[Key];\n\
+                 function automatic Map make(Map m); return m; endfunction\n\
+                 class H; int map[Key]; endclass function H holder(H h); return h; endfunction\n\
+                 typedef Map Rows[2]; function automatic Rows make_rows(Rows r); return r; endfunction\n\
+                 class G #(type T = int); function T get(); endfunction endclass\n\
+                 module top; Map m; H h; G#(Map) g; Rows r; int q[$];\n\
+                   initial q = {receiver}.{method} with ({iterator}.index.x > 0); endmodule\n"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            let key = design.symbols_of(design.unit())["Key"];
+            let fields = design.symbol(key).members.unwrap();
+            assert_eq!(
+                target(&design, &format!("{iterator}.index.x")),
+                Target::Member(design.symbols_of(fields)["x"])
+            );
+            one_error_at(
+                &program.replace(".index.x", ".index.missing"),
+                7,
+                "missing",
+                &["has no member `missing`".into()],
+            );
+        }
+    }
+}
+
+#[test]
+fn call_result_locator_index_uses_the_specialized_key() {
+    let program = concat!(
+        "typedef struct packed { int x; } Key;\n",
+        "class G #(type K = int); typedef int Map[K]; function Map get(); endfunction\n",
+        "  function void f(); int q[$]; q = get().find with (item.index.x > 0); endfunction endclass\n",
+        "module top; G#(Key) g; endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let key = design.symbols_of(design.unit())["Key"];
+    let fields = design.symbol(key).members.unwrap();
+    assert_eq!(
+        target(&design, "item.index.x"),
+        Target::Member(design.symbols_of(fields)["x"])
+    );
+    one_error_at(
+        &program.replace("G#(Key)", "G#(int)"),
+        3,
+        "x >",
+        &["has no member `x`".into()],
+    );
+    let expression = "item.index[7:4].x";
+    one_error_at(
+        &program.replace("item.index.x", expression),
+        3,
+        "x >",
+        &[
+            "the iterator index has no member `x` where `K` is".into(),
+            format!("({expression})"),
+        ],
+    );
+}
+
+#[test]
+fn call_result_class_random_state_methods_resolve_to_builtins() {
+    let program = concat!(
+        "class C; endclass function automatic C make(C c); return c; endfunction\n",
+        "module top; C c; string s; initial begin\n",
+        "  s = make(c).get_randstate(); make(c).set_randstate(s); make(c).srandom(1);\n",
+        "end endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for name in ["get_randstate", "set_randstate", "srandom"] {
+        assert_eq!(target(&design, name), Target::Builtin);
+    }
+    one_error_at(
+        &program.replace("get_randstate", "no_such_method"),
+        3,
+        "no_such_method",
+        &["has no member `no_such_method`".into()],
+    );
+}
+
+#[test]
+fn nested_array_predicates_bind_each_receivers_element() {
+    let declarations = concat!(
+        "typedef struct packed { int x; } A; typedef A As[$];\n",
+        "typedef struct packed { int y; } B; typedef B Bs[$];\n",
+        "function automatic As make(As a); return a; endfunction\n",
+        "module top; As a, q; Bs b;\n",
+    );
+    for (outer, u, inner, v) in [
+        ("find", "item", "sum", "item"),
+        ("find(u)", "u", "sum(v)", "v"),
+    ] {
+        let program = format!("{declarations}  initial q = make(a).{outer} with ((b.{inner} with ({v}.y) + {u}.x) > 0); endmodule\n");
+        let design = resolve(&program);
+        clean(&design);
+        for (ty, iterator, field) in [("A", u, "x"), ("B", v, "y")] {
+            let ty = design.symbols_of(design.unit())[ty];
+            let fields = design.symbol(ty).members.unwrap();
+            assert_eq!(
+                target(&design, &format!("{iterator}.{field}")),
+                Target::Member(design.symbols_of(fields)[field])
+            );
+        }
+        one_error_at(
+            &program.replace(&format!("{v}.y"), &format!("{v}.x")),
+            5,
+            "x)",
+            &["has no member `x`".into()],
+        );
+    }
+    // A named outer iterator remains visible inside the inner predicate,
+    // including when it supplies the inner array.
+    let nested = concat!(
+        "typedef struct packed { int y; } B; typedef B Bs[$];\n",
+        "class A; int x; Bs values; endclass typedef A As[$];\n",
+        "function automatic As make(As a); return a; endfunction\n",
+        "module top; As a, q; initial q = make(a).find(u) with (u.values.sum(v) with (v.y + u.x) > 0); endmodule\n",
+    );
+    let design = resolve(nested);
+    clean(&design);
+    assert_eq!(
+        target(&design, "u.x"),
+        Target::Member(symbol_of(&design, "A", "x"))
+    );
+    let b = design.symbols_of(design.unit())["B"];
+    let fields = design.symbol(b).members.unwrap();
+    assert_eq!(
+        target(&design, "v.y"),
+        Target::Member(design.symbols_of(fields)["y"])
+    );
+}
+
+#[test]
+fn inline_associative_index_fields_bind_to_their_declaration() {
+    for kind in ["struct", "union"] {
+        let key = format!("{kind} packed {{ int x; }}");
+        for (declaration, receiver) in [
+            (format!("typedef int M[{key}];"), "make(m)"),
+            (format!("class M; int a[{key}]; endclass"), "make(m).a"),
+        ] {
+            for (method, name) in [("find", "item"), ("find(k)", "k")] {
+                let program = format!(
+                    "{declaration}\n\
+                     function automatic M make(M m); return m; endfunction\n\
+                     module top; M m; int q[$];\n  initial q = {receiver}.{method} with ({name}.index.x > 0); endmodule\n"
+                );
+                let design = resolve(&program);
+                clean(&design);
+                let Target::Member(field) = target(&design, &format!("{name}.index.x")) else {
+                    panic!("expected a declared key field");
+                };
+                let field = design.symbol(field);
+                assert_eq!(field.name, "x");
+                assert_eq!(
+                    field.node.text_range().start.as_usize(),
+                    program.find("x;").unwrap()
+                );
+                one_error_at(
+                    &program.replace(".index.x", ".index.missing"),
+                    4,
+                    "missing",
+                    &["has no member `missing`".into()],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn returned_class_randomization_methods_check_the_receiver() {
+    let header = concat!(
+        "class C; rand int x, arr[2]; randc bit y; int plain; constraint con { x > 0; } endclass\n",
+        "function automatic C make(C c); return c; endfunction\n",
+        "module top; C c; int r; initial begin\n",
+    );
+    for (statement, method) in [
+        ("if (make(c).randomize) r = 1;", "randomize"),
+        ("r = make(c).randomize();", "randomize"),
+        ("make(c).constraint_mode(0);", "constraint_mode"),
+        ("make(c).con.constraint_mode(0);", "constraint_mode"),
+        ("r = make(c).con.constraint_mode();", "constraint_mode"),
+        ("make(c).rand_mode(0);", "rand_mode"),
+        ("make(c).x.rand_mode(0);", "rand_mode"),
+        ("r = make(c).y.rand_mode();", "rand_mode"),
+        ("make(c).arr.rand_mode(0);", "rand_mode"),
+    ] {
+        let design = resolve(&format!("{header}  {statement} end endmodule"));
+        clean(&design);
+        assert_eq!(target(&design, method), Target::Builtin);
+    }
+    for (receiver, method) in [
+        ("make(c)", "no_such_method"),
+        ("make(c).plain", "rand_mode"),
+        ("make(c).x", "constraint_mode"),
+        ("make(c).con", "rand_mode"),
+    ] {
+        one_error_at(
+            &format!("{header}  r = {receiver}.{method}(); end endmodule"),
+            4,
+            method,
+            &[format!("has no member `{method}`")],
+        );
+    }
+}
+
+// ---- a member read after parentheses or a cast (A.8.1, §6.24)
+
+/// The members of the typedef `name` of the compilation unit, through its
+/// declaration in the design.
+fn members_of(design: &Design, name: &str) -> std::collections::BTreeMap<String, SymbolId> {
+    match design.symbol(design.symbols_of(design.unit())[name]).kind {
+        SymbolKind::Typedef { members } => design
+            .symbols_of(members.expect("an aggregate typedef"))
+            .clone(),
+        _ => panic!("`{name}` is a typedef"),
+    }
+}
+
+#[test]
+fn a_member_after_parentheses_is_read_in_the_type_of_what_they_enclose() {
+    // A parenthesized expression is the expression it encloses, so a member
+    // after it is read as the member of the value that expression denotes
+    // is: of a variable of a struct type, through nested parentheses, of an
+    // indexed element of an array of structs, of a class handle a method is
+    // called on, and of the result of a call (§13.4.1). A variable of the
+    // module that has the name of the member does not supply it.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "class D; int x; endclass\n",
+        "class C; D d; function D f(); f = new; endfunction endclass\n",
+        "function C make(); make = new; endfunction\n",
+        "module top;\n",
+        "  s_t v;\n",
+        "  s_t arr[4];\n",
+        "  C c;\n",
+        "  int a, x;\n",
+        "  initial $display((v).a, ((v)).b, (arr[0]).a, (c).f().x, (c).d, (make()).d.x);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let s_t = members_of(&design, "s_t");
+    for (chain, member) in [
+        ("(v).a", s_t["a"]),
+        ("((v)).b", s_t["b"]),
+        ("(arr[0]).a", s_t["a"]),
+        ("(c).f", symbol_of(&design, "C", "f")),
+        ("(c).f().x", symbol_of(&design, "D", "x")),
+        ("(c).d", symbol_of(&design, "C", "d")),
+        ("(make()).d", symbol_of(&design, "C", "d")),
+        ("(make()).d.x", symbol_of(&design, "D", "x")),
+    ] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(member)),
+            "{chain}"
+        );
+    }
+    // The names in parentheses are read where they are written, as the
+    // same names without parentheses are.
+    for (name, symbol) in [("v", "v"), ("arr[0]", "arr"), ("c", "c")] {
+        let Target::Symbol(found) = target(&design, name) else {
+            panic!("{name} names its declaration");
+        };
+        assert_eq!(found, symbol_of(&design, "top", symbol), "{name}");
+    }
+}
+
+#[test]
+fn parentheses_preserve_the_specialization_of_a_dotted_name() {
+    let program = concat!(
+        "class D; int x; endclass\n",
+        "class Box #(type T=int); T value; endclass\n",
+        "module top; Box#(D) b; int x;\n",
+        "  initial $display(b.value.x, (b).value.x, (b.value).x); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let field = Target::Member(symbol_of(&design, "D", "x"));
+    assert_eq!(target(&design, "b.value.x"), field);
+    for chain in ["(b).value.x", "(b.value).x"] {
+        assert_eq!(after_call(program, &design, chain), Some(field), "{chain}");
+    }
+}
+
+#[test]
+fn parentheses_preserve_module_instance_bindings_of_a_dotted_name() {
+    let source = concat!(
+        "typedef struct packed { int x; } DefaultT;\n",
+        "typedef struct packed { int x; } ActualT;\n",
+        "class Box #(type E=int); E value; endclass\n",
+        "module leaf #(parameter type T=DefaultT); Box#(T) b;\n",
+        "  initial $display((b).value.x, (b.value).x); endmodule\n",
+        "module top; leaf#(ActualT) u(); initial $display((u.b.value).x); endmodule\n",
+    );
+    for default in ["DefaultT", "int"] {
+        let program = source.replace("T=DefaultT", &format!("T={default}"));
+        let design = resolve(&program);
+        clean(&design);
+        let field = Some(Target::Member(members_of(&design, "ActualT")["x"]));
+        for chain in ["(b).value.x", "(b.value).x", "(u.b.value).x"] {
+            assert_eq!(after_call(&program, &design, chain), field, "{chain}");
+        }
+    }
+    let program = source.replace("leaf#(ActualT) u();", "leaf#(ActualT) u(); leaf v();");
+    for default in ["DefaultT", "int"] {
+        let program = program.replace("T=DefaultT", &format!("T={default}"));
+        let design = resolve(&program);
+        if default == "DefaultT" {
+            clean(&design);
+        } else {
+            assert_eq!(design.diagnostics().len(), 2, "{}", design.render());
+        }
+        for chain in ["(b).value.x", "(b.value).x"] {
+            let start = program.find(chain).unwrap() + chain.len() - 1;
+            let member = design
+                .references()
+                .iter()
+                .find(|reference| reference.node.text_range().as_usize().0 == start)
+                .unwrap();
+            assert_eq!(member.sites.len(), 2);
+            for (instance, ty) in [("top.u", "ActualT"), ("top.v", default)] {
+                let field = (ty != "int").then(|| Target::Member(members_of(&design, ty)["x"]));
+                assert!(
+                    member.sites.iter().any(|site| {
+                        site.instance == instance_at(&design, instance) && site.target == field
+                    }),
+                    "{chain} in {instance}"
+                );
+            }
+            if default == "int" {
+                assert!(design.diagnostics().iter().any(|diagnostic| {
+                    diagnostic.range == member.node.text_range()
+                        && diagnostic.message.contains("has no member `x`")
+                        && diagnostic.message.contains("in the instance `top.v`")
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dotted_name_is_read_in_each_module_instance_as_its_parenthesized_spelling_is() {
+    // A member a plain dotted path reaches through a type parameter of a
+    // module is read in each instance of the module, with the type arguments
+    // of that instance (§6.20.3, §23.6): a member the type lacks is reported
+    // in the instances whose type lacks it alone, and the spelling of the
+    // receiver, dotted or parenthesized, changes only the text of the
+    // diagnostic. The first argument of a system call may name a type
+    // (§20.6), and a path there is read in each instance as a value is.
+    let source = concat!(
+        "typedef struct packed { int x; } ActualT;\n",
+        "class Box #(type E=int); E value; endclass\n",
+        "module leaf #(parameter type T=int);\n",
+        "  Box#(T) b;\n",
+        "  initial $display(b.value.x, (b).value.x, (b.value).x);\n",
+        "endmodule\n",
+    );
+    for (instances, good, bad) in [
+        ("leaf#(ActualT) u1(); leaf u2();", "top.u1", "top.u2"),
+        ("leaf u2(); leaf#(ActualT) u1();", "top.u1", "top.u2"),
+    ] {
+        let program = format!("{source}module top; {instances} endmodule\n");
+        let design = resolve(&program);
+        let field = Some(Target::Member(members_of(&design, "ActualT")["x"]));
+        assert_eq!(design.diagnostics().len(), 3, "{}", design.render());
+        for chain in ["b.value.x", "(b).value.x", "(b.value).x"] {
+            // The member `x` each spelling ends with: the reference of a
+            // dotted name is the whole path and the one of a chain is the
+            // member, so both are found by the name they end with.
+            let display = program.lines().nth(4).unwrap();
+            let at = display.find(chain).unwrap();
+            let name = program.find(display).unwrap() + at + chain.len() - 1;
+            let column = at + chain.len();
+            let member = design
+                .references()
+                .iter()
+                .find(|reference| {
+                    let (start, end) = reference.node.text_range().as_usize();
+                    start <= name && name < end
+                })
+                .unwrap();
+            assert_eq!(member.sites.len(), 2, "{chain}");
+            for (instance, target) in [(good, field), (bad, None)] {
+                assert!(
+                    member.sites.iter().any(|site| {
+                        site.instance == instance_at(&design, instance) && site.target == target
+                    }),
+                    "{chain} in {instance}"
+                );
+            }
+            let reported: Vec<String> = design
+                .diagnostics()
+                .iter()
+                .filter(|diagnostic| {
+                    let (start, end) = diagnostic.range.as_usize();
+                    start <= name && name < end
+                })
+                .map(|diagnostic| design.render_diagnostic(diagnostic))
+                .collect();
+            // Each spelling reports the member once, in the instance whose
+            // type lacks it alone. A hierarchical name names the instance
+            // within the parentheses quoting the name, a chain of members
+            // after them.
+            let expected = if chain.starts_with('(') {
+                format!(
+                    "t.sv:5:{column}: error: `value` is a variable and has no member `x` ({chain}) in the instance `{bad}`"
+                )
+            } else {
+                format!(
+                    "t.sv:5:{column}: error: `value` is a variable and has no member `x` ({chain} in the instance `{bad}`)"
+                )
+            };
+            assert_eq!(reported, vec![expected], "{chain}");
+        }
+    }
+}
+
+#[test]
+fn class_qualified_fields_use_the_enclosing_module_instance() {
+    for (class, receiver) in [
+        ("class C; T v;", "this.v"),
+        ("class B; T v; endclass class C extends B;", "super.v"),
+    ] {
+        let plain = format!("{receiver}.x");
+        let parenthesized = format!("({receiver}).x");
+        for instances in [
+            "leaf#(S) good(); leaf bad();",
+            "leaf bad(); leaf#(S) good();",
+        ] {
+            let program = format!(
+                "typedef struct packed {{ int x; }} S;\n\
+                 module leaf #(type T=int); {class}\n\
+                   function int f(); return {plain} + {parenthesized}; endfunction\n\
+                 endclass C c; initial begin c = new; $display(c.f()); end endmodule\n\
+                 module top; {instances} endmodule\n"
+            );
+            let design = resolve(&program);
+            let field = Some(Target::Member(members_of(&design, "S")["x"]));
+            assert_eq!(design.diagnostics().len(), 2, "{}", design.render());
+            // The dotted reference spans the whole path. The reference after
+            // the closing parenthesis spans only the final field name.
+            for (spelling, member) in [
+                (&plain, reference(&design, &plain)),
+                (&parenthesized, reference(&design, "x")),
+            ] {
+                assert_eq!(member.sites.len(), 2, "{spelling}");
+                for (instance, target) in [("top.good", field), ("top.bad", None)] {
+                    assert!(
+                        member.sites.iter().any(|site| {
+                            site.instance == instance_at(&design, instance) && site.target == target
+                        }),
+                        "{spelling} in {instance}"
+                    );
+                }
+                let end = program.find(spelling).unwrap() + spelling.len();
+                assert!(
+                    design.diagnostics().iter().any(|diagnostic| {
+                        diagnostic.range.as_usize() == (end - 1, end)
+                            && diagnostic.message.contains("has no member `x`")
+                            && diagnostic.message.contains("in the instance `top.bad`")
+                    }),
+                    "{}",
+                    design.render()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn parentheses_preserve_iterator_key_types_of_index_calls_and_cast_arrays() {
+    let head = concat!(
+        "typedef struct packed { int k; } K; typedef int Map[K];\n",
+        "module top; Map map; int q[$]; int k;\n",
+    );
+    for receiver in ["map", "Map'(map)", "(Map'(map))"] {
+        for suffix in [
+            "(item.index).k",
+            "(item.index()).k",
+            "(item).index().k",
+            "((item).index()).k",
+        ] {
+            let program =
+                format!("{head}  initial q = {receiver}.find() with ({suffix} > 0); endmodule\n");
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(
+                after_call(&program, &design, suffix),
+                Some(Target::Member(members_of(&design, "K")["k"])),
+                "{receiver}: {suffix}"
+            );
+            one_error_at(
+                &program.replace(".k >", ".missing >"),
+                3,
+                "missing",
+                &["the iterator index has no member `missing`".into()],
+            );
+        }
+    }
+}
+
+#[test]
+fn casts_preserve_specialized_iterator_key_types() {
+    let head = concat!(
+        "typedef struct packed { int k; } K;\n",
+        "class G #(type T=int); typedef int Map[T];\n",
+        "  Map map; int q[$]; function void f();\n",
+        "    q = Map'(map).find() with ((item.index()).k > 0);\n",
+        "  endfunction endclass\n",
+        "module top; G#(K) g; endmodule\n",
+    );
+    let design = resolve(head);
+    clean(&design);
+    assert_eq!(
+        after_call(head, &design, "(item.index()).k"),
+        Some(Target::Member(members_of(&design, "K")["k"]))
+    );
+    one_error_at(
+        &head.replace("G#(K)", "G#(int)"),
+        4,
+        "k >",
+        &["the iterator index has no member `k`".into()],
+    );
+}
+
+#[test]
+fn parentheses_preserve_array_iterator_element_and_key_types() {
+    let head = concat!(
+        "typedef struct packed { int x; } S; typedef S Queue[$];\n",
+        "typedef S [1:0] Keys; typedef int Map[S];\n",
+        "function automatic Queue make(Queue q); return q; endfunction\n",
+        "function automatic Map make_map(Map m); return m; endfunction\n",
+        "module top; Queue rows, good; Map map; int maps[Keys], keys[$]; int item, n, x;\n",
+    );
+    for (method, iterator) in [("find()", "item"), ("find(n)", "n")] {
+        for (receiver, result, suffix) in [
+            ("rows", "good", ""),
+            ("make(rows)", "good", ""),
+            ("map", "keys", ".index"),
+            ("make_map(map)", "keys", ".index"),
+            ("maps", "keys", ".index[0]"),
+        ] {
+            let mut expressions = vec![
+                format!("({iterator}{suffix}).x"),
+                format!("(({iterator}{suffix})).x"),
+            ];
+            if !suffix.is_empty() {
+                expressions.extend([
+                    format!("({iterator}){suffix}.x"),
+                    format!("(({iterator}){suffix}).x"),
+                ]);
+            }
+            for expression in expressions {
+                let program = format!(
+                    "{head}  initial {result} = {receiver}.{method} with ({expression} > 0); endmodule\n"
+                );
+                let design = resolve(&program);
+                clean(&design);
+                assert_eq!(
+                    after_call(&program, &design, &expression),
+                    Some(Target::Member(members_of(&design, "S")["x"])),
+                    "{expression}"
+                );
+                if expression.contains(&format!("({iterator})")) {
+                    assert_eq!(target(&design, iterator), Target::Builtin);
+                    if !suffix.is_empty() {
+                        assert_eq!(
+                            after_call(&program, &design, &format!("({iterator}).index")),
+                            Some(Target::Builtin)
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        target(&design, &format!("{iterator}{suffix}")),
+                        Target::Builtin
+                    );
+                }
+                one_error_at(
+                    &program.replace(".x >", ".missing >"),
+                    6,
+                    "missing",
+                    &["has no member `missing`".into()],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn parenthesized_array_iterators_keep_class_specializations() {
+    let head = concat!(
+        "typedef struct packed { int x; } S; typedef S Queue[$];\n",
+        "class G #(type T=int, type K=int);\n",
+        "  typedef int Map[K]; function T rows(); endfunction function Map map(); endfunction\n",
+        "  function void f(); T q; int keys[$];\n",
+        "    q = rows().find(n) with ((n).x > 0);\n",
+        "    keys = map().find() with ((item.index).x > 0);\n",
+        "  endfunction endclass\n",
+        "module top; G#(Queue, S) g; endmodule\n",
+    );
+    for key in ["(item.index).x", "(item).index.x", "((item).index).x"] {
+        let program = head.replace("(item.index).x", key);
+        let design = resolve(&program);
+        clean(&design);
+        let field = Some(Target::Member(members_of(&design, "S")["x"]));
+        for expression in ["(n).x", key] {
+            assert_eq!(after_call(&program, &design, expression), field);
+        }
+        one_error_at(
+            &program.replace("G#(Queue, S)", "G#(Queue, int)"),
+            6,
+            "x >",
+            &["the iterator index has no member `x`".into()],
+        );
+    }
+}
+
+#[test]
+fn parentheses_preserve_array_iterator_selects() {
+    let head = concat!(
+        "typedef struct packed { int x, index; } S; typedef S [1:0] Pair;\n",
+        "module top; Pair rows[$], good[$]; int map[Pair]; int keys[$];\n",
+    );
+    for (receiver, result, iterator) in [("rows", "good", "item"), ("map", "keys", "item.index")] {
+        let expression = format!("({iterator}[0]).x");
+        let program = format!(
+            "{head}  initial {result} = {receiver}.find() with ({expression} > 0); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            after_call(&program, &design, &expression),
+            Some(Target::Member(members_of(&design, "S")["x"]))
+        );
+        let field = format!("({iterator}[0]).index");
+        let program_with_field = program.replace(&expression, &field);
+        let design = resolve(&program_with_field);
+        clean(&design);
+        assert_eq!(
+            after_call(&program_with_field, &design, &field),
+            Some(Target::Member(members_of(&design, "S")["index"]))
+        );
+        let range = format!("({iterator}[0][7:4]).x");
+        one_error_at(
+            &program.replace(&expression, &range),
+            3,
+            "x >",
+            &["has no member `x`".into(), range],
+        );
+    }
+}
+
+#[test]
+fn a_parenthesized_type_name_still_names_no_object() {
+    let types = "typedef struct packed {int x;} S; class C; int x; endclass";
+    for (name, kind) in [("S", "a type"), ("C", "a class")] {
+        one_error_at(
+            &format!("{types}\nmodule top; initial $display(({name}).x); endmodule\n"),
+            2,
+            "x)",
+            &[format!(
+                "is not read after `{name}`, which names {kind} and no object"
+            )],
+        );
+    }
+}
+
+#[test]
+fn parentheses_continue_a_member_or_select_of_a_call_result() {
+    let program = concat!(
+        "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+        "class C; S p; endclass\n",
+        "function C make(); endfunction function rows_t rows(); endfunction\n",
+        "module top; initial $display((make().p).x, ((make()).p).x, (rows()[0]).x); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for chain in ["(make().p).x", "((make()).p).x", "(rows()[0]).x"] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(members_of(&design, "S")["x"])),
+            "{chain}"
+        );
+    }
+}
+
+#[test]
+fn a_member_the_value_in_parentheses_does_not_have_is_reported_at_the_name() {
+    // What the parentheses enclose names the value in the diagnostic, as it
+    // does without the parentheses.
+    let head = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "class C; int x; endclass\n",
+        "function C make(); make = new; endfunction\n",
+    );
+    for (body, member, expected) in [
+        (
+            "s_t v; initial $display((v).nope);",
+            "nope)",
+            "`v` is a variable and has no member `nope` ((v).nope)",
+        ),
+        (
+            "int y; initial $display(((y)).a);",
+            "a)",
+            "`y` is a variable and has no member `a` (((y)).a)",
+        ),
+        (
+            "C c; initial $display((c).nope);",
+            "nope)",
+            "`c` is a variable and has no member `nope` ((c).nope)",
+        ),
+        (
+            "s_t arr[4]; initial $display((arr).a);",
+            "a)",
+            "`arr` is a variable and has no member `a` ((arr).a)",
+        ),
+        (
+            "initial $display((make().x).bad);",
+            "bad)",
+            "`x` is a variable and has no member `bad` ((make().x).bad)",
+        ),
+        (
+            "initial $display((make()).y);",
+            "y)",
+            "`make()` returns `C`, which has no member `y` ((make()).y)",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; {body} endmodule\n"),
+            4,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+}
+
+#[test]
+fn a_member_after_a_cast_is_read_in_the_type_the_cast_names() {
+    // A cast has the type written before its apostrophe (§6.24), so a
+    // member after it is read in that type as the member of a value of the
+    // type is: a field of the struct, a field of a field's type, a method
+    // of a class the typedef names, and the built-in methods of an enum
+    // type. The cast in parentheses reads the same, and a variable of the
+    // module named like the member does not supply it.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} inner_t;\n",
+        "typedef struct packed {int a; inner_t n;} s_t;\n",
+        "typedef enum { RED, GREEN } color_t;\n",
+        "class C; int x; function int m(); return x; endfunction endclass\n",
+        "typedef C handle_t;\n",
+        "module top #(parameter type T=s_t);\n",
+        "  int y; C c; T v;\n",
+        "  int a;\n",
+        "  initial $display(s_t'(y).a, (s_t'(y)).n.b, s_t'((y)).n.a, color_t'(y).next(), handle_t'(y).m());\n",
+        "  initial $display(C'(c).x, T'(v).a);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let s_t = members_of(&design, "s_t");
+    let inner = members_of(&design, "inner_t");
+    for (chain, member) in [
+        ("s_t'(y).a", s_t["a"]),
+        ("(s_t'(y)).n", s_t["n"]),
+        ("C'(c).x", symbol_of(&design, "C", "x")),
+        ("T'(v).a", s_t["a"]),
+        ("(s_t'(y)).n.b", inner["b"]),
+        ("s_t'((y)).n", s_t["n"]),
+        ("s_t'((y)).n.a", inner["a"]),
+        ("handle_t'(y).m", symbol_of(&design, "C", "m")),
+    ] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(member)),
+            "{chain}"
+        );
+    }
+    assert_eq!(
+        after_call(program, &design, "color_t'(y).next"),
+        Some(Target::Builtin)
+    );
+    // The name of the type is read where it is written.
+    assert!(matches!(
+        reference(&design, "s_t").target,
+        Some(Target::Symbol(symbol)) if symbol == design.symbols_of(design.unit())["s_t"]
+    ));
+}
+
+#[test]
+fn a_cast_to_a_type_parameter_uses_the_selected_specialization() {
+    let program = concat!(
+        "typedef struct packed {int x;} S;\n",
+        "class Box #(type T=int); T value; endclass\n",
+        "class G #(type T=int); function int f(T y); return T'(y).value.x; endfunction endclass\n",
+        "module leaf #(parameter type U=int); U v; initial $display(U'(v).x); endmodule\n",
+        "module top; G#(Box#(S)) g; leaf#(S) u(); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let field = Some(Target::Member(members_of(&design, "S")["x"]));
+    assert_eq!(after_call(program, &design, "T'(y).value.x"), field);
+    assert_eq!(after_call(program, &design, "U'(v).x"), field);
+}
+
+#[test]
+fn a_member_the_type_of_a_cast_does_not_have_is_reported_at_the_name() {
+    // The diagnostic names the cast and its type, and points at the member.
+    let head = "typedef struct packed {int a; int b;} s_t;\n";
+    for (body, member, expected) in [
+        (
+            "int y; initial $display(s_t'(y).nope);",
+            "nope)",
+            "`s_t'(y)` casts to `s_t`, which has no member `nope` (s_t'(y).nope)",
+        ),
+        (
+            "int y; initial $display((s_t'(y)).nope);",
+            "nope)",
+            "`s_t'(y)` casts to `s_t`, which has no member `nope` ((s_t'(y)).nope)",
+        ),
+        (
+            "int y; initial $display(s_t'(y).a.nope);",
+            "nope)",
+            "`a` is a variable and has no member `nope` (s_t'(y).a.nope)",
+        ),
+        (
+            "int y; initial $display(int'(y).a);",
+            "a)",
+            "`int'(y)` casts to `int`, which has no member `a` (int'(y).a)",
+        ),
+        (
+            "class C; int x; endclass C c; initial $display(C'(c).missing);",
+            "missing)",
+            "`C'(c)` casts to `C`, which has no member `missing` (C'(c).missing)",
+        ),
+        (
+            "parameter N=32; int i; initial $display(N'(i).bogus);",
+            "bogus)",
+            "`N'(i)` casts to a vector of `N` bits, which has no member `bogus` (N'(i).bogus)",
+        ),
+        (
+            "int y; initial $display(32'(y).a);",
+            "a)",
+            "`32'(y)` casts to a vector of `32` bits, which has no member `a` (32'(y).a)",
+        ),
+        (
+            "s_t v; initial $display(unsigned'(v).a);",
+            "a)",
+            "`unsigned'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (unsigned'(v).a)",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; {body} endmodule\n"),
+            2,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+    // A type the cast names that is not declared is reported at its name,
+    // and the member after the cast is not read.
+    one_error_at(
+        "module top; int y; initial $display(nosuch'(y).a); endmodule\n",
+        1,
+        "nosuch",
+        &["`nosuch` is not declared".to_owned()],
+    );
+}
+
+#[test]
+fn a_member_after_a_signing_cast_is_reported_as_a_member_of_a_vector() {
+    // A signing cast gives the value of its operand the signedness written
+    // and keeps its size; IEEE 1800 §6.24.1 says no more of the result than
+    // that, so it is read as a cast to a vector of the bits of the operand,
+    // which has no member. A member after it is reported at the member as one
+    // after a cast to a size is, whether the type of the operand declares
+    // the member or the scope declares a name like it: by either signing,
+    // in parentheses, within a constant cast and around one, after an
+    // element of an array, as a call and with white space about the
+    // apostrophe. A member of a chain after the first is not read.
+    let head = "typedef struct packed {int a; int b;} s_t;\n";
+    for (body, member, expected) in [
+        (
+            "s_t v; int a; initial $display(signed'(v).a);",
+            "a)",
+            "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (signed'(v).a)",
+        ),
+        (
+            "s_t v; int b; initial $display(unsigned'(v).b);",
+            "b)",
+            "`unsigned'(v)` casts to a vector of `$bits(v)` bits, which has no member `b` (unsigned'(v).b)",
+        ),
+        (
+            "s_t v; initial $display((signed'(v)).a);",
+            "a)",
+            "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ((signed'(v)).a)",
+        ),
+        (
+            "s_t v; initial $display(const'(signed'(v)).a);",
+            "a)",
+            "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (const'(signed'(v)).a)",
+        ),
+        (
+            "s_t v; initial $display(signed'(const'(v)).a);",
+            "a)",
+            "`signed'(const'(v))` casts to a vector of `$bits(const'(v))` bits, which has no member `a` (signed'(const'(v)).a)",
+        ),
+        (
+            "s_t v; initial $display((const'(unsigned'(v))).b);",
+            "b)",
+            "`unsigned'(v)` casts to a vector of `$bits(v)` bits, which has no member `b` ((const'(unsigned'(v))).b)",
+        ),
+        (
+            "s_t arr[2]; initial $display(signed'(arr[1]).b);",
+            "b)",
+            "`signed'(arr[1])` casts to a vector of `$bits(arr[1])` bits, which has no member `b` (signed'(arr[1]).b)",
+        ),
+        (
+            "s_t v; initial $display(signed'(v).a());",
+            "a()",
+            "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (signed'(v).a())",
+        ),
+        (
+            "s_t v; initial $display( unsigned ' ( v ) . b );",
+            "b )",
+            "`unsigned'(v)` casts to a vector of `$bits(v)` bits, which has no member `b` (unsigned'(v).b)",
+        ),
+        (
+            "typedef enum { X, Y } e_t; e_t e; initial $display(signed'(e).nope);",
+            "nope)",
+            "`signed'(e)` casts to a vector of `$bits(e)` bits, which has no member `nope` (signed'(e).nope)",
+        ),
+        (
+            "s_t v; initial $display(signed'(v).a.b);",
+            "a.",
+            "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (signed'(v).a)",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; {body} endmodule\n"),
+            2,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+    // The operand is read where it is written, whether a member follows the
+    // cast or none does.
+    for body in [
+        "s_t w; int a; initial $display(signed'(w).a);",
+        "s_t w; int r; initial begin r = signed'(w); r = unsigned'(w); end",
+    ] {
+        let program = format!("{head}module top; {body} endmodule\n");
+        let design = resolve(&program);
+        let w = symbol_of(&design, "top", "w");
+        let reads: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "w")
+            .map(|reference| reference.target)
+            .collect();
+        assert!(!reads.is_empty(), "{body}");
+        assert!(
+            reads
+                .iter()
+                .all(|target| *target == Some(Target::Symbol(w))),
+            "{body}: {reads:?}"
+        );
+    }
+}
+
+#[test]
+fn a_member_after_an_expression_whose_type_is_not_computed_is_not_read() {
+    // The type of a parenthesized expression that is neither a name nor a
+    // call, and of a constant cast of an operand that is neither a name nor
+    // a call, is unknown. A cast that gives the operand its own type by a
+    // signing is `a_member_after_a_signing_cast_is_reported_as_a_member_of_a_vector`.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "module top;\n",
+        "  s_t v;\n",
+        "  initial $display((v + v).a, (const'(v + v)).a);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for chain in ["(v + v).a", "(const'(v + v)).a"] {
+        assert_eq!(after_call(program, &design, chain), None, "{chain}");
+    }
+}
+
+#[test]
+fn a_member_after_a_constant_cast_is_read_in_the_type_of_its_operand() {
+    // The constant cast gives the operand its own type (IEEE 1800 §6.24.2),
+    // so a member after it is read as one after the operand in parentheses
+    // is (A.8.1): in the value a variable denotes, through nested
+    // parentheses, an indexed element of an array, a parameter, a name read
+    // through an instance, the result of a call (§13.4.1) and the type
+    // another cast names. A variable of the module that has the name of the
+    // member does not supply it.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "class D; int x; endclass\n",
+        "class C; D d; function D f(); f = new; endfunction endclass\n",
+        "function C make(); make = new; endfunction\n",
+        "module leaf; s_t v; endmodule\n",
+        "module top;\n",
+        "  s_t v;\n",
+        "  s_t arr[4];\n",
+        "  localparam s_t P = s_t'(3);\n",
+        "  int y;\n",
+        "  C c;\n",
+        "  int a, x;\n",
+        "  leaf u1();\n",
+        "  initial $display(const'(v).a, const'((v)).b, const'(arr[0]).a, const'(P).b, const'(u1.v).a);\n",
+        "  initial $display(const'(c).f().x, const'(c).d, const'(make()).d.x, (const'(s_t'(y))).a);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let s_t = members_of(&design, "s_t");
+    for (chain, member) in [
+        ("const'(v).a", s_t["a"]),
+        ("const'((v)).b", s_t["b"]),
+        ("const'(arr[0]).a", s_t["a"]),
+        ("const'(P).b", s_t["b"]),
+        ("const'(u1.v).a", s_t["a"]),
+        ("const'(c).f", symbol_of(&design, "C", "f")),
+        ("const'(c).f().x", symbol_of(&design, "D", "x")),
+        ("const'(c).d", symbol_of(&design, "C", "d")),
+        ("const'(make()).d", symbol_of(&design, "C", "d")),
+        ("const'(make()).d.x", symbol_of(&design, "D", "x")),
+        ("(const'(s_t'(y))).a", s_t["a"]),
+    ] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(member)),
+            "{chain}"
+        );
+    }
+    // The names in the cast are read where they are written, once each, as
+    // the same names in parentheses are.
+    for (name, symbol) in [("v", "v"), ("arr[0]", "arr"), ("c", "c")] {
+        let Target::Symbol(found) = target(&design, name) else {
+            panic!("{name} names its declaration");
+        };
+        assert_eq!(found, symbol_of(&design, "top", symbol), "{name}");
+    }
+    // The operand is read once: the cast adds no reference of its own.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "module top; s_t arr[2]; initial $display(const'(arr[0]).a, const'(arr[1]).b); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text().starts_with("arr["))
+            .count(),
+        2,
+        "each operand `arr` is read once"
+    );
+    // The built-in methods of an enum resolve on the cast of a value of it.
+    let program = concat!(
+        "typedef enum { RED, GREEN } color_t;\n",
+        "module top; color_t e; initial $display(const'(e).next(), const'(e).num()); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for chain in ["const'(e).next", "const'(e).num"] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Builtin),
+            "{chain}"
+        );
+    }
+    // A chain in the constant cast is read as the chain in parentheses is:
+    // a member of a member of the result of a call, and of a select of it.
+    let program = concat!(
+        "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+        "class C; S p; endclass\n",
+        "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
+        "module top; initial $display(const'(make().p).x, const'(rows()[0]).x,\n",
+        "  const'(const'(make().p)).x, const'(const'(rows()[0])).x, const'((const'(make().p))).x); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let field = Some(Target::Member(members_of(&design, "S")["x"]));
+    for chain in [
+        "const'(make().p).x",
+        "const'(rows()[0]).x",
+        "const'(const'(make().p)).x",
+        "const'(const'(rows()[0])).x",
+        "const'((const'(make().p))).x",
+    ] {
+        assert_eq!(after_call(program, &design, chain), field, "{chain}");
+    }
+}
+
+#[test]
+fn a_member_the_operand_of_a_constant_cast_does_not_have_is_reported_at_the_name() {
+    // What the constant cast encloses names the value in the diagnostic, as
+    // it does in parentheses, and a cast it encloses names the type.
+    let head = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "typedef s_t alias_t;\n",
+        "class C; int x; endclass\n",
+        "function C make(); make = new; endfunction\n",
+    );
+    for (body, member, expected) in [
+        (
+            "s_t v; initial $display(const'(v).nope);",
+            "nope)",
+            "`v` is a variable and has no member `nope` (const'(v).nope)",
+        ),
+        (
+            "int y; initial $display(const'((y)).a);",
+            "a)",
+            "`y` is a variable and has no member `a` (const'((y)).a)",
+        ),
+        (
+            "C c; initial $display(const'(c).nope);",
+            "nope)",
+            "`c` is a variable and has no member `nope` (const'(c).nope)",
+        ),
+        (
+            "s_t arr[4]; initial $display(const'(arr).a);",
+            "a)",
+            "`arr` is a variable and has no member `a` (const'(arr).a)",
+        ),
+        (
+            "initial $display(const'(make()).y);",
+            "y)",
+            "`make()` returns `C`, which has no member `y` (const'(make()).y)",
+        ),
+        (
+            "initial $display(const'(make().x).bad);",
+            "bad)",
+            "`x` is a variable and has no member `bad` (const'(make().x).bad)",
+        ),
+        (
+            "int y; initial $display(const'(s_t'(y)).nope);",
+            "nope)",
+            "`s_t'(y)` casts to `s_t`, which has no member `nope` (const'(s_t'(y)).nope)",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; {body} endmodule\n"),
+            5,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+    // A second constant cast keeps the type of the chain it encloses, so a
+    // member the type lacks is reported there too.
+    for (body, member, expected) in [
+        (
+            "initial $display(const'(const'(make().p)).missing);",
+            "missing)",
+            "`p` is a variable and has no member `missing` (const'(const'(make().p)).missing)",
+        ),
+        (
+            "initial $display((rows()[0]).missing);",
+            "missing)",
+            "`rows()` returns `rows_t`, which has no member `missing` ((rows()[0]).missing)",
+        ),
+        (
+            "initial $display(const'(const'(rows()[0])).missing);",
+            "missing)",
+            "`rows()` returns `rows_t`, which has no member `missing` (const'(const'(rows()[0])).missing)",
+        ),
+    ] {
+        one_error_at(
+            &format!(
+                "typedef struct packed {{int a;}} S; typedef S rows_t[2];\nclass C; S p; endclass\nfunction C make(); make = new; endfunction function rows_t rows(); endfunction\nmodule top; {body} endmodule\n"
+            ),
+            4,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+    // A range select of the bits of the operand leaves a vector, which has
+    // no member (§11.5.1); the diagnostic names the cast as it is written.
+    member_reported(
+        &format!("{head}module top; s_t v; initial $display(const'(v[7:4]).a); endmodule\n"),
+        5,
+        "const'(v[7:4]).a",
+        "a",
+        range_select("const'(v[7:4])", "`s_t`", "a", "const'(v[7:4]).a"),
+    );
+    // An enum name is not a member of a value of the enum type, through the
+    // cast as in parentheses: it is reported at the name.
+    for cast in ["const'(e)", "(e)"] {
+        one_error_at(
+            &format!(
+                "typedef enum {{ E0, E1 }} color_t;\nmodule top; color_t e; initial $display({cast}.E0); endmodule\n"
+            ),
+            2,
+            "E0)",
+            &[format!(
+                "`e` is a value of the enum type `color_t` and has no member `E0`: use `E0` from its declaring scope ({cast}.E0)"
+            )],
+        );
+    }
+    // A name that denotes no value names no members: the name of a type
+    // after the cast is reported as it is in parentheses.
+    let reported =
+        "`a` is not read after `alias_t`, which names a type and no object: a member is read through a value of the type";
+    for (cast, text) in [
+        ("(alias_t)", "(alias_t).a"),
+        ("const'(alias_t)", "const'(alias_t).a"),
+    ] {
+        let program = format!("{head}module top; initial $display({cast}.a); endmodule\n");
+        one_error_at(&program, 5, "a)", &[format!("{reported} ({text})")]);
+    }
+}
+
+#[test]
+fn a_member_after_a_constant_cast_of_a_chain_in_parentheses_is_read() {
+    // Parentheses and constant casts around a chain change only its
+    // spelling (IEEE 1800 §6.24.2, A.8.1), in either order and any number:
+    // `(const'(make().p)).x` starts from `make().p`, as `const'(make().p).x`
+    // and `(make().p).x` do. Before, the member after the parentheses was
+    // not read. It is read in the type the chain gives: after a member of
+    // the result of a call, a select of a result, an element of an array, a
+    // member of a class handle, the result of a method and a value read
+    // through an instance in the type its instantiation gives.
+    let head = concat!(
+        "typedef struct packed {int x; int y;} S; typedef S rows_t[2]; typedef S grid_t[2][2];\n",
+        "class C; S p; function S f(); return S'(0); endfunction endclass\n",
+        "class Box #(type T = int); T value; endclass\n",
+        "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
+        "function grid_t grid(); endfunction\n",
+        "module leaf #(type T = int); Box #(T) b; endmodule\n",
+        "module top;\n",
+        "  S arr[2]; C c; leaf #(S) l(); int x, y;\n",
+    );
+    for chain in [
+        "make().p",
+        "rows()[0]",
+        "grid()[1][0]",
+        "arr[0]",
+        "c.p",
+        "c.f()",
+        "l.b.value",
+    ] {
+        for written in [
+            format!("({chain})"),
+            format!("const'({chain})"),
+            format!("(const'({chain}))"),
+            format!("const'(({chain}))"),
+            format!("(const'(({chain})))"),
+            format!("((const'({chain})))"),
+            format!("(const'(const'({chain})))"),
+        ] {
+            let program = format!("{head}  initial $display({written}.x);\nendmodule\n");
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(
+                after_call(&program, &design, &format!("{written}.x")),
+                Some(Target::Member(members_of(&design, "S")["x"])),
+                "{written}.x"
+            );
+        }
+    }
+    // The names of the chain are read once each: the parentheses and the
+    // cast add no reference of their own.
+    let statement = "  initial $display((const'(make().p)).x, (const'((rows()[0]))).x);\n";
+    let program = format!("{head}{statement}endmodule\n");
+    let design = resolve(&program);
+    clean(&design);
+    let statement_at = program.find(statement).unwrap();
+    for (name, count) in [("make", 1), ("rows", 1)] {
+        assert_eq!(
+            design
+                .references()
+                .iter()
+                .filter(|reference| {
+                    reference.node.text_range().as_usize().0 >= statement_at
+                        && reference.node.text().starts_with(name)
+                })
+                .count(),
+            count,
+            "`{name}` is read once per use"
+        );
+    }
+    // A specialization is kept through the parentheses and the cast: the
+    // member is read in each specialization the design uses (§8.25).
+    let program = concat!(
+        "class D; int x; endclass\n",
+        "class E; int x; endclass\n",
+        "class Box #(type T=int); T value; endclass\n",
+        "module top; Box#(D) b; Box#(E) e; int x;\n",
+        "  initial $display((const'(b.value)).x, const'((e.value)).x); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        after_call(program, &design, "(const'(b.value)).x"),
+        Some(Target::Member(symbol_of(&design, "D", "x")))
+    );
+    assert_eq!(
+        after_call(program, &design, "const'((e.value)).x"),
+        Some(Target::Member(symbol_of(&design, "E", "x")))
+    );
+    // The built-in methods of an enum resolve on the cast in parentheses of
+    // a member of a value of the enum type.
+    let program = concat!(
+        "typedef enum { RED, GREEN } color_t;\n",
+        "class C; color_t e; endclass\n",
+        "module top; C c; initial $display((const'(c.e)).next(), (const'(c.e)).num()); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for chain in ["(const'(c.e)).next", "(const'(c.e)).num"] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Builtin),
+            "{chain}"
+        );
+    }
+}
+
+#[test]
+fn a_member_a_chain_in_parentheses_within_a_constant_cast_lacks_is_reported_at_the_name() {
+    // A member the chain does not have is reported at the member, naming
+    // the expression as it is written, parentheses and casts included; a
+    // member inside the parentheses is reported as the chain names it.
+    let head = concat!(
+        "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+        "class C; S p; int x; endclass\n",
+        "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
+    );
+    for (body, member, expected) in [
+        (
+            "initial $display((const'(make().p)).missing);",
+            "missing)",
+            "`p` is a variable and has no member `missing` ((const'(make().p)).missing)",
+        ),
+        (
+            "initial $display((const'(make().p)).x.missing);",
+            "missing)",
+            "`x` is a variable and has no member `missing` ((const'(make().p)).x.missing)",
+        ),
+        (
+            "initial $display(const'((make().p)).missing);",
+            "missing)",
+            "`p` is a variable and has no member `missing` (const'((make().p)).missing)",
+        ),
+        (
+            "initial $display(((const'(make().p))).missing);",
+            "missing)",
+            "`p` is a variable and has no member `missing` (((const'(make().p))).missing)",
+        ),
+        (
+            "initial $display((const'((make().p))).missing);",
+            "missing)",
+            "`p` is a variable and has no member `missing` ((const'((make().p))).missing)",
+        ),
+        (
+            "initial $display((const'(const'(make().p))).missing);",
+            "missing)",
+            "`p` is a variable and has no member `missing` ((const'(const'(make().p))).missing)",
+        ),
+        (
+            "initial $display((const'(rows()[0])).missing);",
+            "missing)",
+            "`rows()` returns `rows_t`, which has no member `missing` ((const'(rows()[0])).missing)",
+        ),
+        (
+            "initial $display((const'(make().missing)).x);",
+            "missing)",
+            "`make()` returns `C`, which has no member `missing` (make().missing)",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; {body} endmodule\n"),
+            4,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+    // The access rules of the class apply to a member of the chain as they
+    // do without the parentheses and the cast (§8.18).
+    one_error_at(
+        concat!(
+            "typedef struct packed {int x;} S;\n",
+            "class C; local S l; endclass\n",
+            "module top; C c; initial $display((const'(c.l)).x); endmodule\n",
+        ),
+        3,
+        "l)).x",
+        &["`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in module `top` (c.l)".to_owned()],
+    );
+    // A range select of the bits of the chain leaves a vector, which has no
+    // member (§11.5.1); the diagnostic names the cast as it is written.
+    for (expression, receiver) in [
+        ("(const'(v[7:4])).a", "(const'(v[7:4]))"),
+        ("(const'((v[7:4]))).a", "(const'((v[7:4])))"),
+    ] {
+        let program = format!(
+            "typedef struct packed {{int a; int b;}} s_t;\nmodule top; s_t v; initial $display({expression}); endmodule\n"
+        );
+        member_reported(
+            &program,
+            2,
+            expression,
+            "a",
+            range_select(receiver, "`s_t`", "a", expression),
+        );
+    }
+}
+
+#[test]
+fn a_member_after_parentheses_names_what_the_name_in_them_denotes() {
+    // A hierarchical name in parentheses is read through the instance as
+    // the name alone is, and `this` and `super` in parentheses name the
+    // object of the class the name is written in and the object of its
+    // base (§8.11, §8.15); outside a class, `this` in parentheses is
+    // reported as `this` is.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "module leaf; s_t v; s_t arr[2]; endmodule\n",
+        "class A; int p; endclass\n",
+        "class B extends A;\n",
+        "  int q;\n",
+        "  function int f(); return (this).q + (super).p; endfunction\n",
+        "endclass\n",
+        "module top;\n",
+        "  leaf u1();\n",
+        "  B b;\n",
+        "  int p, q;\n",
+        "  initial $display((u1.v).a, (u1.arr[1]).b, (b).q);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let s_t = members_of(&design, "s_t");
+    for (chain, member) in [
+        ("(u1.v).a", s_t["a"]),
+        ("(u1.arr[1]).b", s_t["b"]),
+        ("(b).q", symbol_of(&design, "B", "q")),
+        ("(this).q", symbol_of(&design, "B", "q")),
+        ("(super).p", symbol_of(&design, "A", "p")),
+    ] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(member)),
+            "{chain}"
+        );
+    }
+    one_error_at(
+        "module top; initial $display((this).x); endmodule\n",
+        1,
+        "this)",
+        &["`this` is used outside a class ((this).x)".to_owned()],
+    );
+}
+
+// ---- a member read after a range select (§11.5.1)
+
+/// The diagnostic of the member `member` read after the range select
+/// `receiver` of a value whose type is written `typed`, in the expression
+/// `text`.
+fn range_select(receiver: &str, typed: &str, member: &str, text: &str) -> String {
+    format!(
+        "`{receiver}` is a range select of {typed} and has no member `{member}`: a range select selects bits, not members ({text})"
+    )
+}
+
+/// Fails unless the only diagnostic of `program` is at the member `member`
+/// written after a dot in `expression` on line `line`, and it is
+/// `expected`.
+fn member_reported(program: &str, line: usize, expression: &str, member: &str, expected: String) {
+    let text = program.lines().nth(line - 1).expect("the line");
+    let at = text.find(expression).expect("the expression");
+    let column = at + expression.rfind(&format!(".{member}")).expect("the member") + 2;
+    one_error(
+        &resolve(program),
+        &[&format!("t.sv:{line}:{column}: error:"), &expected],
+    );
+}
+
+/// A packed struct with the fields `a` and `b`, a struct holding one, an
+/// enum, a class, functions returning them and a module reading them.
+const PACKED: &str = concat!(
+    "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+    "typedef struct packed {s_t s; logic [3:0] c;} t_t;\n",
+    "typedef enum logic [3:0] {E0, E1} e_t;\n",
+    "class C; int x; function int m(); return 1; endfunction endclass\n",
+    "function s_t f(); return s_t'(0); endfunction\n",
+    "function t_t g(); return t_t'(0); endfunction\n",
+    "function C make(); make = new; endfunction\n",
+    "module top;\n",
+);
+
+#[test]
+fn a_member_after_a_range_select_of_a_value_is_reported_at_the_member() {
+    // A range select of a packed value selects bits of it (IEEE 1800
+    // §11.5.1): what it gives is a vector, and a member is read in a value
+    // of a struct type, not in bits of one. The member is reported at its
+    // name, naming the receiver as it is written, and resolves to nothing.
+    // A constant range, an indexed range, an element of an array and an
+    // assignment to the member are alike.
+    let head = format!("{PACKED}  s_t v;\n  s_t arr[2];\n  int i;\n  initial begin\n");
+    for (statement, receiver, member) in [
+        ("$display(v[7:4].a);", "v[7:4]", "a"),
+        ("$display(v[7:0].b);", "v[7:0]", "b"),
+        ("$display(v[i+:4].a);", "v[i+:4]", "a"),
+        ("$display(v[i-:4].a);", "v[i-:4]", "a"),
+        ("$display(arr[0][7:4].a);", "arr[0][7:4]", "a"),
+        ("v[3:0].b = 1;", "v[3:0]", "b"),
+    ] {
+        let expression = format!("{receiver}.{member}");
+        member_reported(
+            &format!("{head}    {statement}\n  end\nendmodule\n"),
+            13,
+            &expression,
+            member,
+            range_select(receiver, "`s_t`", member, &expression),
+        );
+    }
+    let design = resolve(&format!(
+        "{head}    $display(v[7:4].a);\n  end\nendmodule\n"
+    ));
+    assert_eq!(reference(&design, "v[7:4].a").target, None);
+}
+
+#[test]
+fn the_type_a_range_select_takes_bits_of_is_named_in_the_diagnostic() {
+    // The diagnostic names the type the receiver has: a named type, a class,
+    // an enum whose method is asked of bits of it (§6.19.5), a struct
+    // written in place or a built-in type.
+    for (declarations, expression, text, receiver, typed, member) in [
+        ("s_t v;", "v[7:4].a", "v[7:4].a", "v[7:4]", "`s_t`", "a"),
+        (
+            "e_t e;",
+            "e[3:0].name()",
+            "e[3:0].name",
+            "e[3:0]",
+            "the enum type `e_t`",
+            "name",
+        ),
+        ("C h;", "h[7:0].m()", "h[7:0].m", "h[7:0]", "`C`", "m"),
+        (
+            "struct packed {int a; int b;} w;",
+            "w[7:4].a",
+            "w[7:4].a",
+            "w[7:4]",
+            "a struct written in place",
+            "a",
+        ),
+        (
+            "logic [7:0] w;",
+            "w[3:0].x",
+            "w[3:0].x",
+            "w[3:0]",
+            "a built-in type",
+            "x",
+        ),
+    ] {
+        member_reported(
+            &format!("{PACKED}  {declarations}\n  initial $display({expression});\nendmodule\n"),
+            10,
+            expression,
+            member,
+            range_select(receiver, typed, member, text),
+        );
+    }
+}
+
+#[test]
+fn a_member_after_a_range_select_of_the_result_of_a_call_is_reported() {
+    // A select may follow the argument list of a call (IEEE 1800 A.8.1),
+    // and a range select of the result selects bits of it as of any value:
+    // a member, a method called on it and a member of a member read after
+    // it are reported. The range select alone is read.
+    for (expression, receiver, typed, member) in [
+        ("f()[7:4].a", "f()[7:4]", "`s_t`", "a"),
+        ("make()[7:0].m()", "make()[7:0]", "`C`", "m"),
+        ("g().s[7:0].a", "g().s[7:0]", "`s_t`", "a"),
+    ] {
+        member_reported(
+            &format!("{PACKED}  initial $display({expression});\nendmodule\n"),
+            9,
+            expression,
+            member,
+            range_select(receiver, typed, member, expression),
+        );
+    }
+    clean(&resolve(&format!(
+        "{PACKED}  wire [3:0] w = f()[7:4];\n  initial $display(g().s[7:0], f()[1+:4]);\nendmodule\n"
+    )));
+}
+
+#[test]
+fn a_range_select_alone_is_read_and_a_range_of_a_packed_dimension_keeps_it() {
+    // A range select with no member after it names the value it selects
+    // from. A range select of a packed dimension selects a subarray and
+    // keeps the dimension, as Verilator 5.054 reads `pa[3:2][1]` for `logic
+    // [3:0][7:0] pa`, an element of 8 bits, so an index after it selects an
+    // element of it and a member of that element is read; without the
+    // index, the member of an array is reported as it is without the range
+    // select.
+    let design = resolve(concat!(
+        "module top;\n",
+        "  typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+        "  s_t v;\n",
+        "  s_t [1:0] arr;\n",
+        "  int i;\n",
+        "  wire [3:0] w = v[7:4];\n",
+        "  wire [3:0] x = arr[1:0][i].a;\n",
+        "  initial $display(v[7:4], v[i+:4], arr[1:0][0].b);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let SymbolKind::Typedef {
+        members: Some(fields),
+    } = design.symbol(symbol_of(&design, "top", "s_t")).kind
+    else {
+        panic!("`s_t` is a typedef of a struct");
+    };
+    assert_eq!(
+        target(&design, "arr[1:0][i].a"),
+        Target::Member(design.symbols_of(fields)["a"])
+    );
+    assert_eq!(
+        target(&design, "arr[1:0][0].b"),
+        Target::Member(design.symbols_of(fields)["b"])
+    );
+    assert_eq!(
+        target(&design, "v[7:4]"),
+        Target::Symbol(symbol_of(&design, "top", "v"))
+    );
+    member_reported(
+        concat!(
+            "module top;\n",
+            "  typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+            "  s_t [1:0] arr;\n",
+            "  initial $display(arr[1:0].a);\n",
+            "endmodule\n",
+        ),
+        4,
+        "arr[1:0].a",
+        "a",
+        "`arr` is a variable and has no member `a` (arr[1:0].a)".to_owned(),
+    );
+}
+
+#[test]
+fn a_member_after_a_range_select_is_reported_through_each_instance() {
+    // A hierarchical name reads a member of a value in another instance
+    // (IEEE 1800 §23.6) after a range select of it as any other: reported
+    // where the name is written, once for each instance it fails in.
+    let head = concat!(
+        "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+        "module child; s_t v; endmodule\n",
+        "module top;\n",
+        "  child u1(), u2();\n",
+    );
+    let design = resolve(&format!(
+        "{head}  initial $display(u1.v[7:4].a, u2.v[7:0].b);\nendmodule\n"
+    ));
+    let found = rendered(&design);
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert!(
+        found[0].contains(&range_select("v[7:4]", "`s_t`", "a", "u1.v[7:4].a")),
+        "{found:#?}"
+    );
+    assert!(
+        found[1].contains(&range_select("v[7:0]", "`s_t`", "b", "u2.v[7:0].b")),
+        "{found:#?}"
+    );
+    member_reported(
+        &format!("{head}  initial $display(u1.v[7:4].a, u2.v.a);\nendmodule\n"),
+        5,
+        "u1.v[7:4].a",
+        "a",
+        range_select("v[7:4]", "`s_t`", "a", "u1.v[7:4].a"),
+    );
+}
+
+#[test]
+fn a_member_after_a_range_select_is_reported_once_in_a_generic_class() {
+    // What members a value of a type parameter of a generic class has is
+    // read in each specialization the design uses (§8.25). A range select
+    // of its bits leaves a vector whatever the parameter is given, so the
+    // member is reported once; a class no specialization of which is used
+    // is not read, as for any member of its values.
+    let head = concat!(
+        "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+        "typedef struct packed {logic [3:0] y; logic [3:0] z;} r_t;\n",
+        "class G #(type T = s_t);\n",
+        "  T v;\n",
+        "  function int f(); return v[7:4].b; endfunction\n",
+        "endclass\n",
+    );
+    member_reported(
+        &format!(
+            "{head}module top; G#(s_t) g; G#(r_t) h; G#(int) i; initial $display(g.f(), h.f(), i.f()); endmodule\n"
+        ),
+        5,
+        "v[7:4].b",
+        "b",
+        range_select("v[7:4]", "`T`", "b", "v[7:4].b"),
+    );
+    clean(&resolve(&format!(
+        "{head}module top; initial $display(1); endmodule\n"
+    )));
+}
+
+#[test]
+fn a_member_after_a_range_select_of_an_iterator_is_reported() {
+    // The iterator of an array method's `with` clause denotes an element of
+    // the array (§7.12.2), and a range select of it leaves bits as well.
+    member_reported(
+        concat!(
+            "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+            "typedef s_t A[2];\n",
+            "module top;\n",
+            "  A arr;\n",
+            "  initial $display(arr.find with (item[7:4].a > 0));\n",
+            "endmodule\n",
+        ),
+        5,
+        "item[7:4].a",
+        "a",
+        range_select("item[7:4]", "`A`", "a", "item[7:4].a"),
+    );
+}
+
+#[test]
+fn a_range_select_of_a_nested_iterator_field_names_its_receiver() {
+    member_reported(
+        concat!(
+            "typedef struct packed { int x; } Field;\n",
+            "typedef struct packed { Field field; } Element;\n",
+            "module top; Element arr[2]; int q[$];\n",
+            "  initial q = arr.find_index with (item.field[7:4].x > 0);\n",
+            "endmodule\n",
+        ),
+        4,
+        "item.field[7:4].x",
+        "x",
+        range_select("item.field[7:4]", "`Field`", "x", "item.field[7:4].x"),
+    );
+}
+
+#[test]
+fn iterator_index_selects_apply_to_the_associative_key() {
+    let program = |key: &str, expression: &str| {
+        format!(
+            "typedef struct packed {{ int x; }} Key;\n\
+             typedef Key [1:0] Keys;\n\
+             module top; int m[{key}]; int q[$];\n\
+               initial q = m.find with ({expression} > 0);\n\
+             endmodule\n"
+        )
+    };
+    for (key, expression) in [
+        ("Key", "item.index[0].x"),
+        ("Key", "item.index[7:4].x"),
+        ("Keys", "item.index[0][7:4].x"),
+    ] {
+        member_reported(
+            &program(key, expression),
+            4,
+            expression,
+            "x",
+            format!("the iterator index has no member `x` ({expression})"),
+        );
+    }
+
+    let expression = "item.index[0].x";
+    let design = resolve(&program("Keys", expression));
+    clean(&design);
+    let key = design.symbols_of(design.unit())["Key"];
+    let fields = design.symbol(key).members.unwrap();
+    assert_eq!(
+        target(&design, expression),
+        Target::Member(design.symbols_of(fields)["x"])
+    );
+}
+
+#[test]
+fn range_selects_preserve_their_effect_after_parentheses_or_a_cast() {
+    // Parentheses preserve both element indices and bit ranges of a name.
+    // A select in a result chain applies to the member it follows, including
+    // when that chain starts with a parenthesized call or a cast.
+    let head = format!("{PACKED}  s_t v, arr[2]; s_t [1:0] pa;\n");
+    for (expression, receiver, member) in [
+        ("(v[7:4]).a", "(v[7:4])", "a"),
+        ("((arr[0][7:4])).b", "((arr[0][7:4]))", "b"),
+        ("(g()).s[7:0].a", "(g()).s[7:0]", "a"),
+        ("t_t'(0).s[7:0].b", "t_t'(0).s[7:0]", "b"),
+    ] {
+        let program = format!("{head}  initial $display({expression});\nendmodule\n");
+        member_reported(
+            &program,
+            10,
+            expression,
+            member,
+            range_select(receiver, "`s_t`", member, expression),
+        );
+        assert_eq!(after_call(&program, &resolve(&program), expression), None);
+    }
+
+    let expression = "(pa[1:0][0]).a";
+    let program = format!("{head}  initial $display({expression});\nendmodule\n");
+    let design = resolve(&program);
+    clean(&design);
+    assert_eq!(
+        after_call(&program, &design, expression),
+        Some(Target::Member(members_of(&design, "s_t")["a"]))
+    );
+}
+
+// ---- a member read through an instance with type arguments (§6.20.3, §23.6, §8.25)
+
+/// A packed struct with the fields `a` and `b`, and an element with the
+/// parameters `params` in its header, the type parameter `T` among them,
+/// whose value `v` has that type.
+fn typed_leaf(params: &str) -> String {
+    format!(
+        "typedef struct packed {{int a; int b;}} s_t;\nmodule leaf #({params}); T v; endmodule\n"
+    )
+}
+
+/// The member `name` of `s_t` declared at the compilation unit.
+fn field(design: &Design, name: &str) -> Target {
+    struct_field(design, "s_t", name)
+}
+
+fn struct_field(design: &Design, ty: &str, name: &str) -> Target {
+    let item = design.symbols_of(design.unit())[ty];
+    let fields = design.symbol(item).members.unwrap();
+    Target::Member(design.symbols_of(fields)[name])
+}
+
+#[test]
+fn a_member_of_a_value_of_an_instance_is_read_in_the_type_the_instantiation_gives() {
+    // A value of a module is declared against the parameters of the module
+    // (IEEE 1800 §6.20.3), and each instance reads the declaration with the
+    // arguments its own instantiation gives (§23.3.2.1): a hierarchical name
+    // that enters the instance (§23.6) reads a member of the value in the
+    // type the instance gives the type parameter, by position as by name,
+    // through a typedef, through an import, from `$root` and as the left
+    // side of an assignment. Before, the member was read in the default of
+    // the parameter, whatever the instantiation gave.
+    for (params, declaration, read) in [
+        ("type T = int", "leaf #(s_t) u()", "u.v.a"),
+        ("type T = int", "leaf #(.T(s_t)) u()", "u.v.a"),
+        ("type T = int", "leaf #(s_t) u[2]()", "u[1].v.a"),
+        (
+            "type T = int, parameter W = 3",
+            "leaf #(.T(s_t)) u()",
+            "u.v.a",
+        ),
+        (
+            "parameter W = 3, type T = int",
+            "leaf #(2, s_t) u()",
+            "u.v.a",
+        ),
+        ("parameter type T = int", "leaf #(.T(s_t)) u()", "u.v.a"),
+    ] {
+        let program = format!(
+            "{}module top; {declaration}; int y = {read}; endmodule\n",
+            typed_leaf(params)
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, read), field(&design, "a"), "{declaration}");
+    }
+    for declarations in [
+        "typedef struct packed {int a; int b;} s_t; typedef s_t alias_t;\nmodule top; leaf #(alias_t) u(); int y = u.v.a;",
+        "package pk; typedef struct packed {int a; int b;} s_t; endpackage\nimport pk::*;\nmodule top; leaf #(s_t) u(); int y = u.v.a;",
+    ] {
+        let program = format!(
+            "module leaf #(type T = int); T v; endmodule\n{declarations} endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        let Target::Member(member) = target(&design, "u.v.a") else {
+            panic!("expected the member `a`");
+        };
+        assert_eq!(design.symbol(member).name, "a");
+    }
+    let program = format!(
+        "{}module top; leaf #(s_t) u(); int y = $root.top.u.v.a;\n  initial begin u.v.a = 1; $display(u.v.b); end endmodule\n",
+        typed_leaf("type T = int")
+    );
+    let design = resolve(&program);
+    clean(&design);
+    assert_eq!(target(&design, "$root.top.u.v.a"), field(&design, "a"));
+    assert_eq!(target(&design, "u.v.a"), field(&design, "a"));
+    assert_eq!(target(&design, "u.v.b"), field(&design, "b"));
+}
+
+#[test]
+fn each_instance_is_read_with_the_type_arguments_of_its_own_instantiation() {
+    // The type the instantiation gives is read in that instance alone: an
+    // instance given the struct reads its member, and one given `int`, or
+    // one given nothing, reports the member at its name, naming that
+    // instance.
+    let program = format!(
+        "{}module top;\n  leaf #(s_t) u();\n  leaf #(int) w();\n  leaf d();\n  int x = u.v.a;\n  int y = w.v.a;\n  int z = d.v.a;\nendmodule\n",
+        typed_leaf("type T = int")
+    );
+    let design = resolve(&program);
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:8:15: error: `v` is a variable and has no member `a` (w.v.a)",
+            "t.sv:9:15: error: `v` is a variable and has no member `a` (d.v.a)",
+        ]
+    );
+    assert_eq!(target(&design, "u.v.a"), field(&design, "a"));
+    assert_eq!(reference(&design, "w.v.a").target, None);
+    assert_eq!(reference(&design, "d.v.a").target, None);
+}
+
+#[test]
+fn a_type_parameter_is_read_through_the_instance_that_forwards_it() {
+    // A type parameter of the instance may be given a type parameter of the
+    // element that instantiates it: the member is read in the type the
+    // outer instantiation gives that one, in each outer instance, and in its
+    // default where the outer instantiation gives none.
+    let program = |instantiations: &str, read: &str| {
+        format!(
+            "{}module middle #(type U = int); leaf #(U) u(); endmodule\nmodule top; {instantiations} int y = {read}; endmodule\n",
+            typed_leaf("type T = int")
+        )
+    };
+    for (instantiations, read) in [
+        ("middle #(s_t) m();", "m.u.v.a"),
+        ("middle #(s_t) m(); middle n();", "m.u.v.a"),
+        ("middle n(); middle #(.U(s_t)) m();", "m.u.v.a"),
+    ] {
+        let design = resolve(&program(instantiations, read));
+        clean(&design);
+        assert_eq!(
+            target(&design, read),
+            field(&design, "a"),
+            "{instantiations}"
+        );
+    }
+    for (instantiations, read) in [
+        ("middle m();", "m.u.v.a"),
+        ("middle #(s_t) m(); middle n();", "n.u.v.a"),
+        ("middle #(int) m();", "m.u.v.a"),
+    ] {
+        let program = program(instantiations, read);
+        member_reported(
+            &program,
+            4,
+            read,
+            "a",
+            format!("`v` is a variable and has no member `a` ({read})"),
+        );
+    }
+}
+
+#[test]
+fn a_member_the_type_the_instance_gives_lacks_is_reported_at_the_member() {
+    // A member the type of the instance lacks is reported as it is for a
+    // value of that type written directly: naming the value, the member and
+    // the hierarchical name. An enum given to the parameter keeps its
+    // methods (§6.19.5) and its names are read by name (§6.19).
+    let program = format!(
+        "{}module top; leaf #(s_t) u(); int y = u.v.c; endmodule\n",
+        typed_leaf("type T = int")
+    );
+    member_reported(
+        &program,
+        3,
+        "u.v.c",
+        "c",
+        "`v` is a variable and has no member `c` (u.v.c)".to_owned(),
+    );
+
+    let enumeration = |member: &str| {
+        format!(
+            "typedef enum {{RED, BLUE}} e_t;\nmodule leaf #(type T = int); T v; endmodule\nmodule top; leaf #(e_t) u(); initial $display(u.v.{member}); endmodule\n"
+        )
+    };
+    member_reported(
+        &enumeration("RED"),
+        3,
+        "u.v.RED",
+        "RED",
+        "`v` is a value of the enum type `e_t` and has no member `RED`: use `RED` from its declaring scope (u.v.RED)".to_owned(),
+    );
+    member_reported(
+        &enumeration("nope()"),
+        3,
+        "u.v.nope()",
+        "nope()",
+        "`v` is a value of the enum type `e_t` and has no member `nope`: the enum declares no literal `nope` (u.v.nope)".to_owned(),
+    );
+    for method in ["name()", "next()", "prev()", "first()", "last()", "num()"] {
+        let design = resolve(&enumeration(method));
+        clean(&design);
+        assert!(
+            matches!(
+                target(&design, &format!("u.v.{}", method.trim_end_matches("()"))),
+                Target::Builtin
+            ),
+            "{method}"
+        );
+    }
+}
+
+#[test]
+fn a_member_read_through_a_class_handle_of_an_instance_is_read_in_the_specialization_of_that_instance(
+) {
+    // A class handle of the instance is a value of the specialization its
+    // declared type names with the arguments of the instance (§8.25): its
+    // members are read there, its methods are called with their named
+    // arguments checked against their formals (§13.5.2.1), a member that is
+    // `local` is reported as read outside the class (§8.18), and a member
+    // the type lacks is reported naming the value.
+    let source = concat!(
+        "class C #(type T = int); T x; local int secret = 1;\n",
+        "  function int f(int i = 0); return i; endfunction endclass\n",
+        "module leaf #(type T = int); C #(T) c; endmodule\n",
+        "module top; leaf #(s_t) u(); initial $display(u.c.x.a, u.c.f(.i(1))); endmodule\n",
+    );
+    let program = format!("typedef struct packed {{int a; int b;}} s_t;\n{source}");
+    let design = resolve(&program);
+    clean(&design);
+    assert_eq!(target(&design, "u.c.x.a"), field(&design, "a"));
+    let Target::Member(method) = target(&design, "u.c.f") else {
+        panic!("expected the method `f` of `C`");
+    };
+    assert_eq!(design.symbol(method).name, "f");
+    error_at(
+        &program.replace("u.c.f(.i(1))", "u.c.f(.nope(1))"),
+        5,
+        "nope",
+        &["argument `nope` is not declared by `f`"],
+    );
+    for (replacement, member, expected) in [
+        (
+            "u.c.x.a, u.c.secret,",
+            "secret",
+            "`secret` is `local` in the class `C`, so it is read in that class alone, and this name is written in module `top` (u.c.secret)",
+        ),
+        (
+            "u.c.x.c,",
+            "c",
+            "`x` is a variable and has no member `c` (u.c.x.c)",
+        ),
+    ] {
+        let program = program.replace("u.c.x.a,", replacement);
+        member_reported(&program, 5, &replacement[..replacement.len() - 1], member, expected.to_owned());
+    }
+    member_reported(
+        &program.replace("leaf #(s_t) u()", "leaf u()"),
+        5,
+        "u.c.x.a",
+        "a",
+        "`x` is a variable and has no member `a` (u.c.x.a)".to_owned(),
+    );
+}
+
+#[test]
+fn a_class_declared_in_the_element_is_read_through_its_instance() {
+    // A class declared in the element captures the parameters of the element
+    // (§8.25): a handle of that class in the instance is read with the
+    // arguments of the instance, its properties and the result of its
+    // methods alike, and in their default where the instantiation gives
+    // none.
+    let source = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "module leaf #(type T = int);\n",
+        "  class C; T v; function T f(); return v; endfunction endclass\n",
+        "  C c;\n",
+        "endmodule\n",
+        "module top; INSTANCES initial $display(READ); endmodule\n",
+    );
+    let program =
+        |instances: &str, read: &str| source.replace("INSTANCES", instances).replace("READ", read);
+    let typed = |read: &str| program("leaf #(s_t) u();", read);
+    for read in ["u.c.v.a", "u.c.v.b"] {
+        let design = resolve(&typed(read));
+        clean(&design);
+        assert_eq!(
+            target(&design, read),
+            field(&design, read.rsplit('.').next().unwrap()),
+            "{read}"
+        );
+    }
+    let call = "u.c.f().a";
+    let design = resolve(&typed(call));
+    clean(&design);
+    assert_eq!(
+        after_call(&typed(call), &design, call),
+        Some(field(&design, "a"))
+    );
+    member_reported(
+        &program("leaf #(s_t) u(); leaf w();", "w.c.v.a"),
+        6,
+        "w.c.v.a",
+        "a",
+        "`v` is a variable and has no member `a` (w.c.v.a)".to_owned(),
+    );
+}
+
+#[test]
+fn a_class_given_to_a_type_parameter_is_read_through_the_instance() {
+    // A class the instantiation gives the type parameter is the class of the
+    // value in that instance: its members are read, one that is `local` is
+    // reported (§8.18), and a `new` assigning the value through the instance
+    // calls that class's constructor, which shall be one the place it is
+    // written in may call (§8.7, §8.18).
+    let classes = concat!(
+        "class Open; int x = 1; function new(); endfunction endclass\n",
+        "class Hidden; local int x = 1; local function new(); endfunction endclass\n",
+        "module leaf #(type T = int); T d; endmodule\n",
+    );
+    let program = |argument: &str, statement: &str| {
+        format!("{classes}module top; leaf #({argument}) u(); initial {statement} endmodule\n")
+    };
+    for statement in ["$display(u.d.x);", "u.d = new;"] {
+        let design = resolve(&program("Open", statement));
+        clean(&design);
+    }
+    error_at(
+        &program("Hidden", "u.d = new;"),
+        4,
+        "new",
+        &[
+            "`new` is `local` in the class `Hidden`, so it is called in that class alone, and this `new` is written in module `top` (u.d = new)",
+        ],
+    );
+    member_reported(
+        &program("Hidden", "$display(u.d.x);"),
+        4,
+        "u.d.x",
+        "x",
+        "`x` is `local` in the class `Hidden`, so it is read in that class alone, and this name is written in module `top` (u.d.x)".to_owned(),
+    );
+    let design = resolve(&program("Open", "u.d = new;"));
+    let Target::Symbol(handle) = target(&design, "u.d") else {
+        panic!("expected the handle `d`");
+    };
+    assert_eq!(design.symbol(handle).name, "d");
+}
+
+#[test]
+fn an_aggregate_written_in_place_at_the_instantiation_is_read_through_the_instance() {
+    // An aggregate given to the type parameter at the instantiation declares
+    // its members where it is written (§7.2), and a member of the value is
+    // read in it through the instance; an instance given nothing reads the
+    // default.
+    let program = concat!(
+        "module leaf #(type T = int); T v; endmodule\n",
+        "module top; leaf #(struct packed {int a; int b;}) u(); int y = u.v.a;\n",
+        "  leaf w(); int z = w.v.a; endmodule\n",
+    );
+    let design = resolve(program);
+    one_error(
+        &design,
+        &["t.sv:3:25: error: `v` is a variable and has no member `a` (w.v.a)"],
+    );
+    let Target::Member(member) = target(&design, "u.v.a") else {
+        panic!("expected the member `a`");
+    };
+    assert_eq!(design.symbol(member).name, "a");
+}
+
+#[test]
+fn a_type_parameter_given_packed_dimensions_keeps_them_through_the_instance() {
+    // A type parameter may be given any data type (IEEE 1800 §6.20.3), and a
+    // named type with packed dimensions after it is one (§7.4.1, A.2.2.1):
+    // an element of the value is a value of the named type, and a member is
+    // read in it, as it is where the value is declared with the type in
+    // place. The grammar reads such an override as an expression, the
+    // dimensions being its selects. Before, they were not kept, so the
+    // element was read as a bit of the struct and the whole value as the
+    // struct.
+    let program = |declarations: &str, body: &str| {
+        format!(
+            "{}{declarations}module top; {body} endmodule\n",
+            typed_leaf("type T = int")
+        )
+    };
+    let through = "module m; leaf #(.T(s_t [1:0])) u(); endmodule\n";
+    let scoped = "class C; typedef s_t TD; endclass\n";
+    let scoped_through =
+        "class C; typedef s_t TD; endclass\nmodule m; leaf #(.T(C::TD [1:0])) u(); endmodule\n";
+    for (declarations, body, read, name) in [
+        (through, "m a(); int x = a.u.v[0].a;", "a.u.v[0].a", "a"),
+        (
+            "",
+            "leaf #(s_t [1:0]) u(); int x = u.v[1].b;",
+            "u.v[1].b",
+            "b",
+        ),
+        (
+            scoped_through,
+            "m a(); int x = a.u.v[0].a;",
+            "a.u.v[0].a",
+            "a",
+        ),
+        (
+            scoped,
+            "leaf #(C::TD [1:0]) u(); int x = u.v[1].b;",
+            "u.v[1].b",
+            "b",
+        ),
+        (
+            "",
+            "leaf #(s_t [1:0][2:0]) u(); int x = u.v[0][1].a;",
+            "u.v[0][1].a",
+            "a",
+        ),
+        (
+            "",
+            "parameter N = 2; leaf #(.T(s_t [N-1:0])) u(); int x = u.v[1].a;",
+            "u.v[1].a",
+            "a",
+        ),
+        (
+            "module middle #(type U = int); leaf #(U) u(); endmodule\n",
+            "middle #(s_t [1:0]) m(); int x = m.u.v[0].a;",
+            "m.u.v[0].a",
+            "a",
+        ),
+        (
+            "module middle #(type U = int); leaf #(U [1:0]) u(); endmodule\n",
+            "middle #(s_t) m(); int x = m.u.v[0].a;",
+            "m.u.v[0].a",
+            "a",
+        ),
+    ] {
+        let program = program(declarations, body);
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, read), field(&design, name), "{body}");
+    }
+
+    // A member the struct lacks is reported at the member, and so is one
+    // read before each dimension is indexed: a packed array of structs is
+    // not a struct.
+    for (declarations, body, read, member) in [
+        (
+            through,
+            "m a(); int x = a.u.v[0].missing;",
+            "a.u.v[0].missing",
+            "missing",
+        ),
+        (
+            scoped_through,
+            "m a(); int x = a.u.v[0].missing;",
+            "a.u.v[0].missing",
+            "missing",
+        ),
+        ("", "leaf #(s_t [1:0]) u(); int x = u.v.a;", "u.v.a", "a"),
+        (
+            "",
+            "leaf #(s_t [1:0][2:0]) u(); int x = u.v[0].a;",
+            "u.v[0].a",
+            "a",
+        ),
+    ] {
+        let program = program(declarations, body);
+        let line = program.lines().count();
+        member_reported(
+            &program,
+            line,
+            read,
+            member,
+            format!("`v` is a variable and has no member `{member}` ({read})"),
+        );
+        assert_eq!(reference(&resolve(&program), read).target, None, "{read}");
+    }
+
+    // Each instance keeps the dimensions its own instantiation writes.
+    let program = program(
+        "",
+        "leaf #(s_t [1:0]) u(); leaf #(s_t) w(); int x = u.v[0].a; int y = w.v.b; int z = w.v[0].a;",
+    );
+    let design = resolve(&program);
+    one_error(
+        &design,
+        &["error: `v` is a variable and has no member `a` (w.v[0].a)"],
+    );
+    assert_eq!(target(&design, "u.v[0].a"), field(&design, "a"));
+    assert_eq!(target(&design, "w.v.b"), field(&design, "b"));
+}
+
+#[test]
+fn a_type_parameter_requires_a_packed_range_after_a_type_name() {
+    let leaf = format!(
+        "typedef struct packed {{int intended;}} rec;\n{}",
+        typed_leaf("type T = s_t [1:0]")
+    );
+    for (ty, invalid) in [
+        ("rec [0+:2]", "[0+:2]"),
+        ("rec [1-:2]", "[1-:2]"),
+        ("rec [1]", "[1]"),
+        ("rec [1:0][1]", "[1]"),
+    ] {
+        let instance = format!("module top; leaf #(.T({ty})) u();");
+        let program = format!("{leaf}{instance} endmodule");
+        error_at(&program, 4, invalid, &["packed dimension", invalid]);
+        let design = resolve(&format!(
+            "{leaf}{instance} leaf d();
+             int x = u.v[0].a; int y = u.v[0].intended; int z = d.v[0].a; endmodule"
+        ));
+        assert_eq!(reference(&design, "u.v[0].a").target, None, "{ty}");
+        assert_eq!(reference(&design, "u.v[0].intended").target, None, "{ty}");
+        assert_eq!(target(&design, "d.v[0].a"), field(&design, "a"), "{ty}");
+    }
+}
+
+#[test]
+fn an_invalid_type_override_leaves_the_default_field_unresolved() {
+    let requires_type = "a type parameter override requires a type";
+    let missing_specialization = "`K` has no default specialization: parameter `A` has no default";
+    for (assignment, diagnostic) in [
+        (".T(q[1])", "`q[1]` is a variable, not a type"),
+        (".T(q)", "`q` is a variable, not a type"),
+        ("q", "`q` is a variable, not a type"),
+        (".T(w)", "`w` is a net, not a type"),
+        (".T(W)", "`W` is a parameter, not a type"),
+        (".T(f)", "`f` is a function, not a type"),
+        (".T(nope)", "`nope` is not declared"),
+        (".T(3)", requires_type),
+        (".T(q + 1)", requires_type),
+        (".T(K)", missing_specialization),
+        ("K", missing_specialization),
+        (".T(K#())", missing_specialization),
+    ] {
+        let design = resolve(&format!(
+            "class K #(type A); endclass\n\
+             typedef struct packed {{int fallback;}} other;\n\
+             module leaf #(type T = other [1:0]); T v; endmodule\n\
+             module top; int q; wire w; parameter W = 3;\n\
+             function int f(); return 0; endfunction\n\
+             leaf #({assignment}) u(); leaf d();\n\
+             int bad = u.v[0].fallback; int good = d.v[0].fallback; endmodule"
+        ));
+        assert!(
+            rendered(&design)
+                .iter()
+                .any(|line| line.starts_with("t.sv:6:") && line.contains(diagnostic)),
+            "{assignment}: {}",
+            design.render()
+        );
+        assert_eq!(
+            reference(&design, "u.v[0].fallback").target,
+            None,
+            "{assignment}"
+        );
+        assert_eq!(
+            target(&design, "d.v[0].fallback"),
+            struct_field(&design, "other", "fallback")
+        );
+    }
+}
+
+#[test]
+fn an_invalid_type_override_is_used_inside_the_element_and_through_its_instance() {
+    for element in ["module", "interface", "program"] {
+        let design = resolve(&format!(
+            "typedef struct packed {{int fallback;}} other;\n\
+             {element} leaf #(type T = other [1:0]); T v;\n\
+             function int f(); return v[0].fallback; endfunction end{element}\n\
+             module top; int q; leaf #(.T(q)) u(); int bad = u.v[0].fallback; endmodule"
+        ));
+        assert!(
+            rendered(&design)
+                .iter()
+                .any(|line| line.contains("`q` is a variable, not a type")),
+            "{element}"
+        );
+        for read in ["v[0].fallback", "u.v[0].fallback"] {
+            assert_eq!(reference(&design, read).target, None, "{element}: {read}");
+        }
+    }
+}
+
+#[test]
+fn a_bound_instance_with_an_invalid_type_override_has_no_default_fields() {
+    let design = resolve(concat!(
+        "typedef struct packed {int fallback;} other;\n",
+        "typedef struct packed {int intended;} rec;\n",
+        "module leaf #(type T = other [1:0]); T v; endmodule\n",
+        "module m; int q; endmodule\n",
+        "module top; m a(); bind a leaf #(.T(q)) u();\n",
+        "leaf #(.T()) d(); leaf #(.T(rec [1:0])) r();\n",
+        "int bad = a.u.v[0].fallback; int good = d.v[0].fallback; int chosen = r.v[0].intended; endmodule",
+    ));
+    assert!(rendered(&design)
+        .iter()
+        .any(|line| line.contains("`q` is a variable, not a type")));
+    assert_eq!(reference(&design, "a.u.v[0].fallback").target, None);
+    assert_eq!(
+        target(&design, "d.v[0].fallback"),
+        struct_field(&design, "other", "fallback")
+    );
+    assert_eq!(
+        target(&design, "r.v[0].intended"),
+        struct_field(&design, "rec", "intended")
+    );
+}
+
+#[test]
+fn a_type_parameter_given_packed_dimensions_through_a_deferred_type_name() {
+    let program = |dim: &str| {
+        format!(
+            "{}class C; typedef s_t TD; endclass\n\
+             module m #(type U = C); leaf #(.T(U::TD {dim})) u(); endmodule\n\
+             module top; m a(); int x = a.u.v[0].a; endmodule",
+            typed_leaf("type T = int")
+        )
+    };
+    let design = resolve(&program("[1:0]"));
+    clean(&design);
+    assert_eq!(target(&design, "a.u.v[0].a"), field(&design, "a"));
+
+    let design = resolve(&program("[0+:2]"));
+    assert!(rendered(&design)
+        .iter()
+        .any(|d| d.contains("packed dimension")));
+    assert_eq!(reference(&design, "a.u.v[0].a").target, None);
+}
+
+#[test]
+fn a_type_parameter_given_packed_dimensions_keeps_them_in_the_body_and_in_a_class() {
+    // The dimensions written after the type an override names belong to
+    // the type the parameter denotes wherever a value of it is read: in the
+    // body of the element, read in each instantiation (§6.20.3, §23.3.2.1),
+    // and in a class given the type (§8.25).
+    let body = |read: &str| {
+        format!(
+            "typedef struct packed {{int a; int b;}} s_t;\nmodule leaf #(type T = int); T v; int y = {read}; endmodule\nmodule top; leaf #(s_t [1:0]) u(); endmodule\n"
+        )
+    };
+    let design = resolve(&body("v[0].a"));
+    clean(&design);
+    assert_eq!(target(&design, "v[0].a"), field(&design, "a"));
+    member_reported(
+        &body("v[0].c"),
+        2,
+        "v[0].c",
+        "c",
+        "`v` is a variable and has no member `c` where `T` is `s_t` (v[0].c)".to_owned(),
+    );
+
+    let class = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "class K #(type U = int); U v; function int f(); return v[0].a; endfunction endclass\n",
+        "module top; K #(s_t [1:0]) k = new; int x = k.v[1].b; endmodule\n",
+    );
+    let design = resolve(class);
+    clean(&design);
+    assert_eq!(target(&design, "v[0].a"), field(&design, "a"));
+    assert_eq!(target(&design, "k.v[1].b"), field(&design, "b"));
+}
+
+#[test]
+fn an_instance_array_and_the_generate_blocks_of_an_instance_are_read_the_same_way() {
+    // An element of an instance array, an instance a loop generate block
+    // repeats and a generate block of the instance are each entered with
+    // the arguments of the instantiation (§23.6, §27.4). The index of a loop
+    // gives a value parameter another value in each iteration, which does
+    // not change what the type parameter denotes.
+    let program = format!(
+        "{}module top;\n  leaf #(s_t) u[2]();\n  for (genvar i = 0; i < 2; i++) begin : g leaf #(s_t) w(); end\n  int a = u[1].v.a;\n  int b = g[0].w.v.a;\n  int c = g[1].w.v.b;\nendmodule\n",
+        typed_leaf("type T = int")
+    );
+    let design = resolve(&program);
+    clean(&design);
+    for (read, name) in [("u[1].v.a", "a"), ("g[0].w.v.a", "a"), ("g[1].w.v.b", "b")] {
+        assert_eq!(target(&design, read), field(&design, name), "{read}");
+    }
+
+    let inside = |declarations: &str| {
+        format!(
+            "typedef struct packed {{int a; int b;}} s_t;\nmodule leaf #(type T = int);\n  {declarations}\nendmodule\nmodule top; leaf #(s_t) u();\n  READS\nendmodule\n"
+        )
+    };
+    for (declarations, reads) in [
+        (
+            "if (1) begin : g if (1) begin : h T v; end end",
+            vec![("u.g.h.v.a", "a")],
+        ),
+        (
+            "for (genvar i = 0; i < 2; i++) begin : g T v; end",
+            vec![("u.g[0].v.a", "a"), ("u.g[1].v.b", "b")],
+        ),
+        (
+            "case (1) 1: begin : g T v; end endcase",
+            vec![("u.g.v.a", "a")],
+        ),
+    ] {
+        let reads_text = reads
+            .iter()
+            .enumerate()
+            .map(|(index, (read, _))| format!("int x{index} = {read};"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let program = inside(declarations).replace("READS", &reads_text);
+        let design = resolve(&program);
+        clean(&design);
+        for (read, name) in reads {
+            assert_eq!(target(&design, read), field(&design, name), "{read}");
+        }
+    }
+    let program = inside("for (genvar i = 0; i < 2; i++) begin : g T v; end")
+        .replace("READS", "int y = u.g[1].v.c;");
+    member_reported(
+        &program,
+        6,
+        "u.g[1].v.c",
+        "c",
+        "`v` is a variable and has no member `c` (u.g[1].v.c)".to_owned(),
+    );
+}
+
+#[test]
+fn an_interface_and_a_program_are_read_through_their_instances_the_same_way() {
+    // An interface and a program are instantiated elements as a module is:
+    // a member of a value of one is read with the type arguments of the
+    // instance.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "interface ib #(type T = int); T v; endinterface\n",
+        "program pg #(type T = int); T v; endprogram\n",
+        "module top; ib #(s_t) i(); pg #(s_t) p(); ib j();\n",
+        "  int x = i.v.a; int y = p.v.a; int z = j.v.a; endmodule\n",
+    );
+    let design = resolve(program);
+    one_error(
+        &design,
+        &["t.sv:5:45: error: `v` is a variable and has no member `a` (j.v.a)"],
+    );
+    for read in ["i.v.a", "p.v.a"] {
+        assert!(matches!(target(&design, read), Target::Member(_)), "{read}");
+    }
+}
+
+#[test]
+fn an_interface_port_is_read_in_the_interface_its_connection_gives_it_in_that_instance() {
+    // A generic interface port has, in each instance of the element that
+    // declares it, the interface its connection gives it there (§25.3.3):
+    // a member of a value of that interface is read with the type arguments
+    // of the interface instance connected in that instance, for a port that
+    // names a modport as for one that does not, and for one forwarded
+    // through a port of the instantiating element; it is reported in the
+    // instance whose connection gives a type that lacks it.
+    let source = |connections: &str| {
+        format!(
+            concat!(
+                "typedef struct packed {{int a; int b;}} s_t;\n",
+                "interface ib #(type T = int); T v; modport m(output v); endinterface\n",
+                "module leaf(ib p); int y = p.v.a; endmodule\n",
+                "module typed(ib.m p); int y = p.v.a; endmodule\n",
+                "module mid(ib q); leaf u(.p(q)); endmodule\n",
+                "module top; {connections}\n",
+                "  typed c(.p(i)); mid m(.q(i)); endmodule\n",
+            ),
+            connections = connections,
+        )
+    };
+    let program = source("ib #(s_t) i(); ib j(); leaf a(.p(i)); leaf b(.p(j));");
+    let design = resolve(&program);
+    one_error(
+        &design,
+        &["`v` is a variable and has no member `a` (p.v.a in the instance `top.b`)"],
+    );
+    let reads: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "p.v.a")
+        .collect();
+    assert_eq!(reads.len(), 2);
+    for read in reads {
+        assert!(read.target.is_some(), "{}", design.render());
+    }
+    let design = resolve(&source("ib i(); leaf a(.p(i)); leaf b(.p(i));"));
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 2, "{}", rendered.join("\n"));
+    assert_eq!(
+        rendered,
+        [
+            "t.sv:3:32: error: `v` is a variable and has no member `a` (p.v.a)",
+            "t.sv:4:35: error: `v` is a variable and has no member `a` (p.v.a)",
+        ]
+    );
+}
+
+#[test]
+fn a_member_is_read_through_an_instance_from_the_instances_that_enclose_the_name() {
+    // An upward name reaches the instance through the instances that enclose
+    // the name (§23.8): a sibling module reading the instance reads the
+    // member with the arguments of its instantiation there.
+    let program = format!(
+        "{}module peek; int y = u.v.a; endmodule\nmodule top; leaf #(s_t) u(); peek p(); endmodule\n",
+        typed_leaf("type T = int")
+    );
+    let design = resolve(&program);
+    clean(&design);
+    assert_eq!(target(&design, "u.v.a"), field(&design, "a"));
+    let program = program.replace("leaf #(s_t) u();", "leaf u();");
+    member_reported(
+        &program,
+        3,
+        "u.v.a",
+        "a",
+        "`v` is a variable and has no member `a` (u.v.a)".to_owned(),
+    );
+}
+
+#[test]
+fn a_new_assigned_through_an_interface_port_is_checked_for_each_instance_that_runs_it() {
+    // One `new` is executed in every instance of its module (§23.3), and
+    // each gives the type parameter of the interface another class: the
+    // constructor is checked in each (§8.18, §8.25), in either order of the
+    // connections, and by a module instance as by an interface port.
+    let classes = "class Open; function new(); endfunction endclass\nclass Hidden; local function new(); endfunction endclass\n";
+    for tops in [
+        "ib #(Hidden) i(); ib #(Open) j(); leaf a(i); leaf b(j);",
+        "ib #(Open) j(); ib #(Hidden) i(); leaf a(j); leaf b(i);",
+    ] {
+        let program = format!(
+            "{classes}interface ib #(type T = Open); T d; endinterface\nmodule leaf(ib p); initial p.d = new; endmodule\nmodule top; {tops} endmodule\n"
+        );
+        one_error(
+            &resolve(&program),
+            &["`new` is `local` in the class `Hidden`"],
+        );
+    }
+    for tops in [
+        "parent #(Hidden) a(); parent #(Open) b();",
+        "parent #(Open) b(); parent #(Hidden) a();",
+    ] {
+        let program = format!(
+            "{classes}module leaf #(type T = Open); T d; endmodule\nmodule parent #(type U = Open); leaf #(U) u(); initial u.d = new; endmodule\nmodule top; {tops} endmodule\n"
+        );
+        one_error(
+            &resolve(&program),
+            &["`new` is `local` in the class `Hidden`"],
+        );
+    }
+    // Every instance may construct the class.
+    let program = format!(
+        "{classes}interface ib #(type T = Open); T d; endinterface\nmodule leaf(ib p); initial p.d = new; endmodule\nmodule top; ib #(Open) i(); ib #(Open) j(); leaf a(i); leaf b(j); endmodule\n"
+    );
+    clean(&resolve(&program));
+}
+
+#[test]
+fn a_new_checks_the_field_declaration_selected_in_each_instance() {
+    let classes = "class Open; function new(); endfunction endclass\nclass Hidden; local function new(); endfunction endclass\n";
+    for (declarations, open, hidden, connections, assignment) in [
+        (
+            concat!(
+                "class A; Open d; endclass\nclass B; Hidden d; endclass\n",
+                "module leaf #(type T = A); T v; endmodule\n",
+                "module parent #(type U = A); leaf #(U) u(); initial u.v.d = new; endmodule\n",
+            ),
+            "parent #(A)",
+            "parent #(B)",
+            "",
+            "u.v.d = new",
+        ),
+        (
+            concat!(
+                "interface ia; Open d; endinterface\ninterface ib; Hidden d; endinterface\n",
+                "module leaf(interface p); initial p.d = new; endmodule\n",
+            ),
+            "ia",
+            "ib",
+            "leaf l(a); leaf r(b);",
+            "p.d = new",
+        ),
+    ] {
+        for (first, second) in [(open, hidden), (hidden, open), (open, open)] {
+            let program = format!(
+                "{classes}{declarations}module top; {first} a(); {second} b(); {connections} endmodule\n"
+            );
+            if first == hidden || second == hidden {
+                let line = program
+                    .lines()
+                    .position(|line| line.contains(assignment))
+                    .unwrap()
+                    + 1;
+                one_error_at(
+                    &program,
+                    line,
+                    "new;",
+                    &[
+                        "`new` is `local` in the class `Hidden`".into(),
+                        assignment.into(),
+                    ],
+                );
+            } else {
+                clean(&resolve(&program));
+            }
+        }
+    }
+    // Both fields use a different formal. Only their own override makes
+    // the constructor public; mixing either field with the other bindings
+    // would spuriously check the hidden default.
+    clean(&resolve(&format!(
+        "{classes}class A #(type X=Hidden); X d; endclass\n\
+         class B #(type Y=Hidden); Y d; endclass\n\
+         module leaf #(type T=A); T v; endmodule\n\
+         module parent #(type U=A); leaf #(U) u(); initial u.v.d = new; endmodule\n\
+         module top; parent #(A#(Open)) a(); parent #(B#(Open)) b(); endmodule"
+    )));
+}
+
+#[test]
+fn a_member_through_a_generate_iteration_reads_the_type_that_iteration_gives() {
+    // An index written in D reads D's IDX even when the module declares
+    // the opposite value. Only the selected C specialization grants D
+    // access to its protected member (§8.18, §8.25, §23.6, §27.4).
+    for base in [0, 1] {
+        for index in [0, 1] {
+            for select in [index.to_string(), "IDX".into(), "IDX + 0".into()] {
+                let outer = 1 - index;
+                let program = format!(
+                    "module leaf #(type T = int); T v; endmodule\nmodule top; localparam int IDX = {outer};\n  class C #(int P); protected int x; endclass\n  class D extends C#({base});\n    localparam int IDX = {index};\n    function int f(); return $root.top.g[{select}].u.v.x; endfunction\n  endclass\n  for (genvar i=0; i<2; i++) begin : g\n    leaf #(C#(i)) u();\n  end\n  D d; initial $display(d.f());\nendmodule\n"
+                );
+                if base == index {
+                    clean(&resolve(&program));
+                } else {
+                    one_error_at(
+                        &program,
+                        6,
+                        "x;",
+                        &["this access selects a different specialization".into()],
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// An element with the type parameter `T` whose value `v` has that type,
+/// which reads a member of the value in its own body.
+fn body_leaf(kind: &str, params: &str, body: &str) -> String {
+    format!(
+        "typedef struct packed {{int a; int b;}} s_t;\n{kind} leaf #({params});\n  T v;\n  {body}\nend{kind}\n"
+    )
+}
+
+/// A function of the body returning a member of `v`.
+const BODY_READ: &str = "function int f; return v.a; endfunction";
+
+#[test]
+fn a_member_read_in_the_body_of_an_element_with_a_type_parameter_is_read_in_each_instantiation() {
+    // A value of an element is declared against the parameters of the
+    // element (IEEE 1800 §6.20.3), and each instance elaborates the body
+    // with the arguments its own instantiation gives (§23.3.2.1): a member
+    // of the value read in the body is read in the type each instance gives
+    // the type parameter, by position as by name, through a typedef, beside
+    // a value parameter, in a function, in a task and in a procedure of the
+    // body, in a module, in an interface and in a program, for an instance
+    // array and for an instance a loop generate block repeats. Before, the
+    // body was read once, in the default of the parameter, whatever the
+    // instantiations gave.
+    let for_top = |program: &str| {
+        let design = resolve(program);
+        clean(&design);
+        assert_eq!(target(&design, "v.a"), field(&design, "a"), "{program}");
+    };
+    for (params, declaration) in [
+        ("type T = int", "leaf #(s_t) u();"),
+        ("type T = int", "leaf #(.T(s_t)) u();"),
+        ("type T = int", "leaf #(s_t) u[2]();"),
+        ("W = 3, type T = int", "leaf #(.T(s_t)) u();"),
+        ("W = 3, type T = int", "leaf #(2, s_t) u();"),
+        ("type T = int", "typedef s_t alias_t; leaf #(alias_t) u();"),
+        (
+            "type T = int",
+            "for (genvar i = 0; i < 2; i++) begin : g leaf #(s_t) u(); end",
+        ),
+    ] {
+        for_top(&format!(
+            "{}module top; {declaration} endmodule\n",
+            body_leaf("module", params, BODY_READ)
+        ));
+    }
+    for_top(&format!(
+        "{}module top; leaf #(s_t) u(); leaf #(s_t) w(); endmodule\n",
+        body_leaf("module", "type T = int", BODY_READ)
+    ));
+    // In a procedure of the body and in a task, as the left side of an
+    // assignment and as an argument.
+    for_top(&format!(
+        "{}module top; leaf #(s_t) u(); endmodule\n",
+        body_leaf(
+            "module",
+            "type T = int",
+            "task automatic t; int y; y = v.b; endtask\n  initial begin t(); v.a = 1; $display(v.b, v.a); end",
+        )
+    ));
+    // An interface and a program are instantiated elements as a module is.
+    for kind in ["interface", "program"] {
+        for_top(&format!(
+            "{}module top; leaf #(s_t) u(); endmodule\n",
+            body_leaf(kind, "type T = int", BODY_READ)
+        ));
+    }
+    // A method of a class declared in the element reads the value in each
+    // instance of the element.
+    for_top(&format!(
+        "{}module top; leaf #(s_t) u(); endmodule\n",
+        body_leaf(
+            "module",
+            "type T = int",
+            "class C; function int f(); return v.a; endfunction endclass\n  C c = new;"
+        )
+    ));
+    // The top of the design is an instance: the default of its parameter
+    // decides nothing it is not given.
+    for_top(
+        "typedef struct packed {int a; int b;} s_t;\nmodule top #(type T = s_t); T v; initial $display(v.a); endmodule\n",
+    );
+}
+
+#[test]
+fn a_member_in_the_body_keeps_each_instances_declaration() {
+    let design = resolve(&format!(
+        "{}typedef struct packed {{int a;}} r_t;\nmodule top; leaf #(s_t) a(); leaf #(r_t) b(); leaf #(s_t) c(); endmodule",
+        body_leaf("module", "type T = int", BODY_READ),
+    ));
+    clean(&design);
+    let a = field(&design, "a");
+    let r = design.symbols_of(design.unit())["r_t"];
+    let b = Target::Member(design.symbols_of(design.symbol(r).members.unwrap())["a"]);
+    assert_ne!(a, b);
+    assert_eq!(target(&design, "v.a"), a);
+    assert_eq!(
+        resolved_in(&design, "v.a"),
+        [
+            ("top.a".into(), Some(a)),
+            ("top.b".into(), Some(b)),
+            ("top.c".into(), Some(a))
+        ]
+    );
+}
+
+#[test]
+fn a_member_in_the_body_distinguishes_scoped_typedefs() {
+    let program = format!(
+        "package p; typedef struct packed {{int x;}} item_t; endpackage\n\
+         package q; typedef struct packed {{int y; int z;}} item_t; endpackage\n\
+         {}module top; leaf #(p::item_t) a(); leaf #(q::item_t) b(); leaf #(p::item_t) c(); endmodule",
+        body_leaf("module", "type T = int", BODY_READ),
+    );
+    let design = resolve(&program);
+    let diagnostics = rendered(&design);
+    assert_eq!(diagnostics.len(), 2, "{}", design.render());
+    for name in ["p::item_t", "q::item_t"] {
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains(&format!("where `T` is `{name}` (v.a)"))),
+            "{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn a_member_in_the_body_of_a_bound_instance_uses_its_target_scope() {
+    let leaf = body_leaf("module", "type T = int", BODY_READ);
+    let holder = "module holder #(type U = int); endmodule";
+    let program = format!(
+        "{leaf}{holder}\nmodule top; holder #(s_t) h(); endmodule\nbind holder leaf probe();"
+    );
+    one_error(
+        &resolve(&program),
+        &["has no member `a` where `T` is `int`"],
+    );
+    let program = format!("{leaf}{holder}\nmodule top; holder bad(); holder #(s_t) good(); endmodule\nbind holder leaf #(.T(U)) probe();");
+    let design = resolve(&program);
+    one_error(&design, &["has no member `a` where `T` is `int`"]);
+    assert_eq!(reference(&design, "v.a").target, None);
+    assert_eq!(
+        resolved_in(&design, "v.a"),
+        [
+            ("top.bad.probe".into(), None),
+            ("top.good.probe".into(), Some(field(&design, "a"))),
+        ]
+    );
+}
+
+#[test]
+fn a_new_in_the_body_of_a_bound_instance_checks_defaults_and_overrides() {
+    for (default, actual, hidden) in [
+        ("Hidden", "", true),
+        ("Public", "#(U)", true),
+        ("Hidden", "#(V)", false),
+    ] {
+        let program = format!(
+            "class Hidden; local function new(); endfunction endclass\nclass Public; endclass\n\
+             module leaf #(type T = {default}); T v = new; endmodule\n\
+             module holder #(type U = Hidden, type V = Public); endmodule\n\
+             module top; leaf #(Public) good(); holder h(); endmodule\nbind holder leaf {actual} probe();"
+        );
+        let design = resolve(&program);
+        if hidden {
+            one_error(&design, &["`new` is `local` in the class `Hidden`"]);
+        } else {
+            clean(&design);
+        }
+    }
+}
+
+#[test]
+fn a_member_read_in_the_body_is_reported_in_the_instantiations_whose_type_lacks_it() {
+    // The type the instantiation gives is read in that instance alone: a
+    // member the type lacks is reported once at its name, naming what the
+    // parameter is given there, and a read that resolves in one instance
+    // resolves to that member.
+    let program = format!(
+        "{}module top;\n  leaf #(s_t) u();\n  leaf #(int) w();\nendmodule\n",
+        body_leaf("module", "type T = int", BODY_READ)
+    );
+    let design = resolve(&program);
+    member_reported(
+        &program,
+        4,
+        "v.a",
+        "a",
+        "`v` is a variable and has no member `a` where `T` is `int` (v.a)".to_owned(),
+    );
+    assert_eq!(target(&design, "v.a"), field(&design, "a"));
+    // The default of the parameter, given by an instantiation that names
+    // nothing.
+    member_reported(
+        &format!(
+            "{}module top; leaf u(); endmodule\n",
+            body_leaf("module", "type T = int", BODY_READ)
+        ),
+        4,
+        "v.a",
+        "a",
+        "`v` is a variable and has no member `a` where `T` is `int` (v.a)".to_owned(),
+    );
+    // A member one of two aggregates lacks is reported in the instance given
+    // that aggregate alone.
+    let two = |read: &str, member: &str, given: &str| {
+        let program = format!(
+            "typedef struct packed {{int a; int b;}} s_t;\ntypedef struct packed {{int a; int c;}} r_t;\nmodule leaf #(type T = int);\n  T v;\n  function int f; return {read}; endfunction\nendmodule\nmodule top; leaf #(s_t) u(); leaf #(r_t) w(); endmodule\n"
+        );
+        member_reported(
+            &program,
+            5,
+            read,
+            member,
+            format!(
+                "`v` is a variable and has no member `{member}` where `T` is `{given}` ({read})"
+            ),
+        );
+    };
+    two("v.c", "c", "s_t");
+    two("v.b", "b", "r_t");
+    // An aggregate written in place at the instantiation is named as it is
+    // written.
+    member_reported(
+        &format!(
+            "{}module top; leaf #(struct packed {{int a; int c;}}) u(); endmodule\n",
+            body_leaf("module", "type T = int", "function int f; return v.b; endfunction")
+        ),
+        4,
+        "v.b",
+        "b",
+        "`v` is a variable and has no member `b` where `T` is `struct packed {int a; int c;}` (v.b)".to_owned(),
+    );
+    // A member every type given lacks is reported once per type.
+    let program = format!(
+        "{}module top; leaf #(s_t) u(); leaf #(.T(r_t)) w(); endmodule\n",
+        body_leaf(
+            "module",
+            "type T = int",
+            "function int f; return v.d; endfunction"
+        )
+    )
+    .replace(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "typedef struct packed {int a; int b;} s_t;\ntypedef struct packed {int a; int c;} r_t;\n",
+    );
+    let design = resolve(&program);
+    let reported = rendered(&design);
+    assert_eq!(reported.len(), 2, "{}", design.render());
+    for given in ["s_t", "r_t"] {
+        assert!(
+            reported.iter().any(|line| line.contains(&format!(
+                "error: `v` is a variable and has no member `d` where `T` is `{given}` (v.d)"
+            ))),
+            "{reported:?}"
+        );
+    }
+}
+
+#[test]
+fn a_new_in_the_body_of_an_element_with_a_type_parameter_constructs_the_class_of_each_instantiation(
+) {
+    // A `new` initializing a value whose type a type parameter of the
+    // element gives constructs the class each instantiation gives it, and
+    // calls its constructor under §8.18 as it is called from the body: one
+    // that is `local` in that class is reported at the `new`.
+    let classes =
+        "class Hidden; local function new(); endfunction endclass\nclass Public; endclass\n";
+    let leaf = |default: &str, body: &str, top: &str| {
+        format!(
+            "{classes}module leaf #(type T = {default});\n  T v;\n  {body}\nendmodule\nmodule top; {top} endmodule\n"
+        )
+    };
+    let initializer = "T v2 = new;";
+    for (default, top) in [
+        ("Public", "leaf #(Public) u();"),
+        ("Hidden", "leaf #(Public) u();"),
+        ("Hidden", "leaf #(Public) a(); leaf #(Public) b();"),
+    ] {
+        clean(&resolve(&leaf(default, initializer, top)));
+    }
+    // A constructor that is `local` in the class of one instantiation.
+    error_at(
+        &leaf("Public", initializer, "leaf #(Hidden) w();"),
+        5,
+        "new;",
+        &[
+            "`new` is `local` in the class `Hidden`, so it is called in that class alone",
+            "(v2 = new)",
+        ],
+    );
+    // The default decides where an instantiation gives nothing.
+    error_at(
+        &leaf("Hidden", initializer, "leaf w();"),
+        5,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    // A specialization whose class may be constructed does not hide one
+    // whose may not.
+    error_at(
+        &leaf(
+            "Public",
+            initializer,
+            "leaf #(Public) a(); leaf #(Hidden) b();",
+        ),
+        5,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    // Assigned in a function of the body.
+    let assigned = "function void f(); v = new; endfunction";
+    clean(&resolve(&leaf("Hidden", assigned, "leaf #(Public) u();")));
+    error_at(
+        &leaf("Public", assigned, "leaf #(Hidden) w();"),
+        5,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+}
+
+#[test]
+fn a_member_read_through_a_member_a_type_parameter_gives_is_read_in_each_specialization() {
+    // A member of a value whose type a type parameter of the generic class
+    // gives is read in each specialization the design uses (§8.25), and so
+    // is a member read through one of its members: `item.inner.y` reads `y`
+    // after `inner`, in the type `inner` has in each specialization. Before,
+    // the names after `inner` were read once, in the type the default gives:
+    // a member the default's type declares hid one the used type lacks, and
+    // one the default's type lacks was reported where the used type
+    // declares it. The path stays one reference, to what its last name
+    // denotes in the first specialization that resolves.
+    let classes = |read: &str| {
+        format!(
+            "class I1; int x; int z; endclass\nclass I2; int x; int y; endclass\nclass D; I1 inner; endclass\nclass C; I2 inner; endclass\nclass G #(type T = D);\n  T item;\n  function void f(); $display({read}); endfunction\nendclass\n"
+        )
+    };
+    let top = |uses: &str| format!("module top; {uses} initial g.f(); endmodule\n");
+    let design = resolve(&format!("{}{}", classes("item.inner.y"), top("G #(C) g;")));
+    clean(&design);
+    assert_eq!(
+        target(&design, "item.inner.y"),
+        Target::Member(symbol_of(&design, "I2", "y"))
+    );
+    // A member the used type lacks is reported at the member, once for each
+    // distinct report, whether the default's type declares it or not.
+    member_reported(
+        &format!("{}{}", classes("item.inner.z"), top("G #(C) g;")),
+        7,
+        "item.inner.z",
+        "z",
+        "`inner` is a variable and has no member `z` (item.inner.z)".to_owned(),
+    );
+    member_reported(
+        &format!(
+            "{}{}",
+            classes("item.inner.x, item.inner.z"),
+            top("G g; G #(C) c;")
+        ),
+        7,
+        "item.inner.z",
+        "z",
+        "`inner` is a variable and has no member `z` (item.inner.z)".to_owned(),
+    );
+    // A member every type lacks is reported once.
+    member_reported(
+        &format!(
+            "{}{}",
+            classes("item.inner.x, item.inner.x.w"),
+            top("G g; G #(C) c;")
+        ),
+        7,
+        "item.inner.x.w",
+        "w",
+        "`x` is a variable and has no member `w` (item.inner.x.w)".to_owned(),
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&format!(
+        "{}module top; initial $display(1); endmodule\n",
+        classes("item.inner.nosuch")
+    )));
+    // Through a typedef of the type parameter, and an element of an array
+    // the type declares.
+    let typedef = concat!(
+        "class X; int a; endclass\n",
+        "typedef X arr_t[2];\n",
+        "class D; int inner; endclass\n",
+        "class C; arr_t inner; endclass\n",
+        "class G #(type T = D);\n",
+        "  typedef T TT;\n",
+        "  TT item;\n",
+        "  function void f(); $display(item.inner[0].a); endfunction\n",
+        "endclass\n",
+        "module top; G #(C) g; initial g.f(); endmodule\n"
+    );
+    let design = resolve(typedef);
+    clean(&design);
+    assert_eq!(
+        target(&design, "item.inner[0].a"),
+        Target::Member(symbol_of(&design, "X", "a"))
+    );
+    member_reported(
+        &typedef.replace("item.inner[0].a", "item.inner[0].nosuch"),
+        8,
+        "item.inner[0].nosuch",
+        "nosuch",
+        "`inner` is a variable and has no member `nosuch` (item.inner[0].nosuch)".to_owned(),
+    );
+    // A class derived from the generic one reads the member in the
+    // specialization its `extends` clause supplies, as it reads a member of
+    // the value itself.
+    let derived = concat!(
+        "class I1; int z; endclass\n",
+        "class I2; int y; endclass\n",
+        "class D; I1 inner; endclass\n",
+        "class C; I2 inner; endclass\n",
+        "class G #(type T = D); T item; endclass\n",
+        "class H extends G #(C);\n",
+        "  function void f(); $display(item.inner.y, item.inner.z); endfunction\n",
+        "endclass\n",
+        "module top; H h; initial h.f(); endmodule\n"
+    );
+    let design = resolve(derived);
+    assert_eq!(
+        target(&design, "item.inner.y"),
+        Target::Member(symbol_of(&design, "I2", "y"))
+    );
+    member_reported(
+        derived,
+        7,
+        "item.inner.y, item.inner.z",
+        "z",
+        "`inner` is a variable and has no member `z` (item.inner.z)".to_owned(),
+    );
+}
+
+#[test]
+fn a_member_read_through_a_handle_written_with_a_type_parameter_is_read_in_each_specialization() {
+    // A handle declared with a specialization written with a type parameter
+    // of the generic class, `Box #(T) b`, has that specialization in each
+    // one of the class (§8.25): a member of a member of the handle,
+    // `b.item.x`, is read after `item` in the type it has there. Before, it
+    // was read once, in the default's type. A module reads it in each
+    // instance, as it reads any member of a value of the instance.
+    let classes = |read: &str| {
+        format!(
+            "class C; int x; endclass\nclass Box #(type U = int); U item; endclass\nclass G #(type T = int);\n  Box #(T) b;\n  function void f(); $display({read}); endfunction\nendclass\n"
+        )
+    };
+    let top = |uses: &str| format!("module top; {uses} initial g.f(); endmodule\n");
+    let design = resolve(&format!("{}{}", classes("b.item.x"), top("G #(C) g;")));
+    clean(&design);
+    assert_eq!(
+        target(&design, "b.item.x"),
+        Target::Member(symbol_of(&design, "C", "x"))
+    );
+    for uses in ["G g;", "G #(C) c; G g;"] {
+        member_reported(
+            &format!("{}{}", classes("b.item.x"), top(uses)),
+            5,
+            "b.item.x",
+            "x",
+            "`item` is a variable and has no member `x` where `U` is `int` (b.item.x)".to_owned(),
+        );
+    }
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&format!(
+        "{}module top; initial $display(1); endmodule\n",
+        classes("b.item.x")
+    )));
+    // The default of the type parameter is a class: the default
+    // specialization reads the member there.
+    let default = concat!(
+        "class C; int x; endclass\n",
+        "class Box #(type U = int); U item; endclass\n",
+        "class G #(type T = C);\n",
+        "  Box #(T) b;\n",
+        "  function void f(); $display(b.item.x, b.item.nosuch); endfunction\n",
+        "endclass\n",
+        "module top; G g; initial g.f(); endmodule\n"
+    );
+    let design = resolve(&default.replace(", b.item.nosuch", ""));
+    clean(&design);
+    assert_eq!(
+        target(&design, "b.item.x"),
+        Target::Member(symbol_of(&design, "C", "x"))
+    );
+    member_reported(
+        default,
+        5,
+        "b.item.nosuch",
+        "nosuch",
+        "`item` is a variable and has no member `nosuch` where `U` is `C` (b.item.nosuch)"
+            .to_owned(),
+    );
+    // A longer path: a member of a member of the member.
+    let longer = concat!(
+        "class X; int q; endclass\n",
+        "class I2; int y; endclass\n",
+        "class C; X inner; endclass\n",
+        "class D; I2 inner; endclass\n",
+        "class Box #(type U = int); U item; endclass\n",
+        "class G #(type T = int);\n",
+        "  Box #(T) b;\n",
+        "  function void f(); $display(b.item.inner.q, b.item.inner.nosuch); endfunction\n",
+        "endclass\n",
+        "module top; G #(C) g; initial g.f(); endmodule\n"
+    );
+    let design = resolve(&longer.replace(", b.item.inner.nosuch", ""));
+    clean(&design);
+    assert_eq!(
+        target(&design, "b.item.inner.q"),
+        Target::Member(symbol_of(&design, "X", "q"))
+    );
+    member_reported(
+        longer,
+        8,
+        "b.item.inner.q, b.item.inner.nosuch",
+        "nosuch",
+        "`inner` is a variable and has no member `nosuch` (b.item.inner.nosuch)".to_owned(),
+    );
+}
+
+#[test]
+fn a_call_through_a_held_member_of_a_dotted_path_is_read_in_each_specialization() {
+    // A method called through a member a dotted path holds for the
+    // specializations of a generic class is found in each of them, its named
+    // arguments name its formals there (§13.5.2.1), and a member or a method
+    // after the call is read in the type it returns there (§13.4.1).
+    let classes = |calls: &str| {
+        format!(
+            "class K; function void g(); endfunction endclass\nclass I1; int x; endclass\nclass I2; function K f(int a); endfunction endclass\nclass D; I1 inner; endclass\nclass C; I2 inner; endclass\nclass G #(type T = D);\n  T item;\n  function void h(); {calls} endfunction\nendclass\nmodule top; G #(C) g; initial g.h(); endmodule\n"
+        )
+    };
+    let program = classes("item.inner.f(1).g();");
+    let design = resolve(&program);
+    clean(&design);
+    // The path names the method called, and the member after the call is a
+    // reference of its own, to the method it names in the type returned.
+    assert_eq!(
+        target(&design, "item.inner.f"),
+        Target::Member(symbol_of(&design, "I2", "f"))
+    );
+    assert_eq!(
+        after_call(&program, &design, "item.inner.f(1).g"),
+        Some(Target::Member(symbol_of(&design, "K", "g")))
+    );
+    error_at(
+        &classes("item.inner.f(1).nosuch();"),
+        8,
+        "nosuch",
+        &["`f()` returns `K`, which has no member `nosuch` (item.inner.f(1).nosuch())"],
+    );
+    error_at(
+        &classes("item.inner.f(.a(1), .b(2));"),
+        8,
+        "b(2)",
+        &["argument `b` is not declared by `f`"],
+    );
+    error_at(
+        &classes("item.inner.f(1).g(.p(1));"),
+        8,
+        "p(1)",
+        &["argument `p` is not declared by `g`"],
+    );
+}
+
+#[test]
+fn a_new_assigned_through_a_held_member_of_a_dotted_path_constructs_the_class_of_each_specialization(
+) {
+    // A `new` assigned through the path constructs, in each specialization,
+    // the class the type of its last name names there, and calls its
+    // constructor under §8.18 as the specialization's class allows (§8.7).
+    let classes = |handle: &str| {
+        format!(
+            "class Public; function new(); endfunction endclass\nclass Hidden; local function new(); endfunction endclass\nclass I1; Public handle; endclass\nclass I2; {handle} handle; endclass\nclass D; I1 inner; endclass\nclass C; I2 inner; endclass\nclass G #(type T = D);\n  T item;\n  function void g(); item.inner.handle = new; endfunction\nendclass\nmodule top; G #(C) g; initial g.g(); endmodule\n"
+        )
+    };
+    clean(&resolve(&classes("Public")));
+    error_at(
+        &classes("Hidden"),
+        9,
+        "new;",
+        &[
+            "`new` is `local` in the class `Hidden`, so it is called in that class alone",
+            "(item.inner.handle = new)",
+        ],
+    );
+}
+
+#[test]
+fn a_locator_predicate_through_a_held_member_of_a_dotted_path_is_read_in_each_specialization() {
+    // The iterator of a locator called through a member a dotted path holds
+    // for the specializations of a generic class denotes an element of the
+    // array in each of them: its fields are read in that element type
+    // (§7.12.1).
+    let program = concat!(
+        "class E; int b; endclass\n",
+        "class D; E inner[]; endclass\n",
+        "class G #(type T = int);\n",
+        "  T item;\n",
+        "  function void g(); item.inner = item.inner.find(x) with (x.b > 0); endfunction\n",
+        "endclass\n",
+        "module top; G #(D) g; initial g.g(); endmodule\n"
+    );
+    clean(&resolve(program));
+    error_at(
+        &program.replace("x.b > 0", "x.a > 0"),
+        5,
+        "a > 0",
+        &["`inner` is a variable and has no member `a` (x.a)"],
+    );
+}
+
+// ---- virtual interfaces (§25.9, §25.5)
+
+/// An interface `bus` with the signals `x`, `y` and `z`, a function `f` and
+/// a task `t` its modport imports, a function `g` it does not, a clocking
+/// block `cb` it names, a parameter `W`, and a modport `m` that reaches `x`,
+/// `f`, `t` and `cb` alone.
+const VIRTUAL_BUS: &str = concat!(
+    "interface bus #(parameter W = 2);\n",
+    "  logic x, y, z;\n",
+    "  function void f(); endfunction\n",
+    "  function void g(); endfunction\n",
+    "  task t(); endtask\n",
+    "  clocking cb @(posedge x); input y; endclocking\n",
+    "  modport m(input x, import task t, import f, clocking cb);\n",
+    "endinterface\n",
+);
+
+/// `module top; {body}` on the line after `VIRTUAL_BUS`, which ends with a
+/// line break.
+fn virtual_top(body: &str) -> String {
+    format!("{VIRTUAL_BUS}module top; {body}\n")
+}
+
+/// The diagnostic of the only error of `program`, which writes its module
+/// on its last line, at the first character of `at` in that line.
+fn on_last_line(program: &str, at: &str) -> String {
+    let line = program.lines().count();
+    let column = program.lines().nth(line - 1).unwrap().find(at).unwrap() + 1;
+    format!("t.sv:{line}:{column}: error:")
+}
+
+/// Fails unless the only diagnostic of `program` is at the first character
+/// of `at` on its last line and contains `expected`.
+fn last_line_error(program: &str, at: &str, expected: &str) {
+    one_error(&resolve(program), &[&on_last_line(program, at), expected]);
+}
+
+/// [`member_reported`] on the last line of `program`.
+fn last_line_member(program: &str, path: &str, member: &str, expected: &str) {
+    member_reported(
+        program,
+        program.lines().count(),
+        path,
+        member,
+        expected.to_owned(),
+    );
+}
+
+#[test]
+fn a_virtual_interface_is_a_variable_with_the_components_of_its_interface() {
+    // A virtual interface is a variable that represents an interface
+    // instance (§25.9): its declaration declares no instance, and the
+    // components of the interface are reached through it by name, a
+    // parameter included. The `interface` keyword may be written or not.
+    // One the interface does not declare is reported at the member.
+    for written in ["virtual bus vif;", "virtual interface bus vif;"] {
+        let program = virtual_top(&format!("{written} initial $display(vif.x, vif.y, vif.W);"));
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            declared(&design, element(&design, "top"), "vif"),
+            SymbolKind::Var
+        );
+        let members = design.symbols_of(body(&design, "bus"));
+        for member in ["x", "y", "W"] {
+            let read = format!("vif.{member}");
+            assert_eq!(
+                target(&design, &read),
+                Target::Symbol(members[member]),
+                "{read}"
+            );
+        }
+        let top = design
+            .children(ROOT)
+            .find(|&id| design.instance(id).name == "top")
+            .unwrap();
+        assert!(
+            design.children(top).next().is_none(),
+            "a virtual interface declares no instance"
+        );
+    }
+    last_line_member(
+        &virtual_top("virtual bus vif; initial $display(vif.zz);"),
+        "vif.zz",
+        "zz",
+        "`zz` is not declared in interface `bus`, of which `vif` is a virtual interface (vif.zz)",
+    );
+}
+
+#[test]
+fn a_modport_a_virtual_interface_selects_is_part_of_its_type() {
+    // The modport a virtual interface declaration selects is part of its
+    // type (§25.9), so the components reached through it are those the
+    // modport reaches (§25.5): a signal it lists, a task or a function it
+    // imports and a clocking block it names; a parameter is reached as
+    // through an interface port. A signal, a function or a clocking block
+    // outside it is reported at the member, naming the modport.
+    clean(&resolve(&virtual_top(
+        "virtual bus.m vif; initial begin $display(vif.x, vif.W, vif.cb); vif.t(); vif.f(); end",
+    )));
+    for (read, expected) in [
+        (
+            "vif.y",
+            "`y` is not declared in modport `m` of interface `bus`, the type of `vif` names (vif.y)",
+        ),
+        (
+            "vif.z",
+            "`z` is not declared in modport `m` of interface `bus`, the type of `vif` names (vif.z)",
+        ),
+        (
+            "vif.g",
+            "`g` is not declared in modport `m` of interface `bus`, the type of `vif` names (vif.g)",
+        ),
+    ] {
+        let program = virtual_top(&format!(
+            "virtual bus.m vif; initial begin $display(vif.x, {read}); end"
+        ));
+        last_line_member(&program, read, read.trim_start_matches("vif."), expected);
+    }
+    // A clocking block the modport does not name is outside it too.
+    let program = format!(
+        "{VIRTUAL_BUS}interface bus2; logic x; clocking cb @(posedge x); input x; endclocking modport n(); endinterface\nmodule top; virtual bus2.n v; initial $display(v.cb);\n"
+    );
+    member_reported(
+        &program,
+        program.lines().count(),
+        "v.cb",
+        "cb",
+        "`cb` is not declared in modport `n` of interface `bus2`, the type of `v` names (v.cb)"
+            .to_owned(),
+    );
+}
+
+#[test]
+fn a_modport_the_interface_does_not_declare_is_reported_at_its_name() {
+    // A virtual interface type names a modport of its interface; one the
+    // interface does not declare is reported at the modport, and the
+    // components of the interface are reached as without a modport.
+    last_line_error(
+        &virtual_top("virtual bus.nobody vif; initial $display(vif.x);"),
+        "nobody",
+        "interface `bus` has no modport `nobody`",
+    );
+}
+
+#[test]
+fn a_virtual_interface_is_read_through_a_typedef() {
+    // A typedef of a virtual interface names the same type (§6.18), the
+    // modport its declaration selects included, through a chain of typedefs.
+    let head = format!(
+        "{VIRTUAL_BUS}typedef virtual bus.m v1_t;\ntypedef v1_t v2_t;\ntypedef virtual bus plain_t;\n"
+    );
+    let module = |uses: &str| {
+        format!("{head}module top; v2_t v; plain_t w; initial $display({uses}); endmodule\n")
+    };
+    clean(&resolve(&module("v.x, w.x, w.y")));
+    last_line_member(
+        &module("v.x, v.y"),
+        "v.y",
+        "y",
+        "`y` is not declared in modport `m` of interface `bus`, the type of `v` names (v.y)",
+    );
+    last_line_member(
+        &module("w.x, w.zz"),
+        "w.zz",
+        "zz",
+        "`zz` is not declared in interface `bus`, of which `w` is a virtual interface (w.zz)",
+    );
+}
+
+#[test]
+fn a_virtual_interface_is_read_as_a_class_property_and_a_subprogram_argument() {
+    // A class property, a subprogram argument, an element of an array and
+    // the result of a function of a virtual interface type are read as a
+    // variable of it is (§25.9): through the modport the type selects.
+    let program = format!(
+        "{VIRTUAL_BUS}class C;\n  virtual bus.m h;\n  function void run(); $display(h.x); endfunction\nendclass\n\
+         module top;\n  bus b();\n  C c;\n  virtual bus.m arr[2];\n\
+         task automatic t(virtual bus.m v); $display(v.x); endtask\n\
+         function virtual bus.m pick(); return b; endfunction\n\
+         initial begin\n    c = new(); c.run(); c.h.x; t(b); arr[0] = b; $display(arr[1].x, pick().x);\n  end\n\
+         endmodule\n"
+    );
+    let design = resolve(&program);
+    clean(&design);
+    assert!(matches!(target(&design, "c.h.x"), Target::Symbol(_)));
+    assert!(matches!(target(&design, "arr[1].x"), Target::Symbol(_)));
+    for (read, broken, line, path, expected) in [
+        (
+            "$display(h.x); endfunction",
+            "$display(h.y); endfunction",
+            11,
+            "h.y",
+            "`y` is not declared in modport `m` of interface `bus`, the type of `h` names (h.y)",
+        ),
+        (
+            "$display(v.x); endtask",
+            "$display(v.y); endtask",
+            17,
+            "v.y",
+            "`y` is not declared in modport `m` of interface `bus`, the type of `v` names (v.y)",
+        ),
+        (
+            "$display(arr[1].x, pick().x);",
+            "$display(arr[1].y, pick().x);",
+            20,
+            "arr[1].y",
+            "`y` is not declared in modport `m` of interface `bus`, the type of `arr` names (arr[1].y)",
+        ),
+        (
+            "$display(arr[1].x, pick().x);",
+            "$display(arr[1].x, pick().y);",
+            20,
+            "pick().y",
+            "`y` is not declared in modport `m` of interface `bus`, the type of `pick()` names (pick().y)",
+        ),
+    ] {
+        assert!(program.contains(read), "{read}");
+        member_reported(
+            &program.replace(read, broken),
+            line,
+            path,
+            "y",
+            expected.to_owned(),
+        );
+    }
+}
+
+#[test]
+fn a_virtual_interface_is_not_a_port_an_interface_item_or_a_union_member() {
+    // A virtual interface shall not be used as a port, as an interface
+    // item or as a member of a union (§25.9), which is reported at the
+    // declaration; a member of a struct is allowed.
+    for header in [
+        "module top(virtual bus vif); endmodule",
+        "module top(virtual bus.m vif); endmodule",
+        "module top(input virtual bus vif); endmodule",
+    ] {
+        let program = format!("{VIRTUAL_BUS}{header}\n");
+        last_line_error(
+            &program,
+            "vif",
+            "`vif` is a virtual interface of `bus`; a virtual interface shall not be used as a port (§25.9)",
+        );
+    }
+    last_line_error(
+        &format!("{VIRTUAL_BUS}interface other; virtual bus vif; endinterface\n"),
+        "vif",
+        "`vif` is a virtual interface of `bus`; a virtual interface shall not be used as an item of an interface (§25.9)",
+    );
+    for union in ["union packed", "union"] {
+        let program = virtual_top(&format!("typedef {union} {{ virtual bus v; int i; }} u_t;"));
+        last_line_error(
+            &program,
+            "v;",
+            "`v` is a virtual interface of `bus`; a virtual interface shall not be used as a member of a union (§25.9)",
+        );
+    }
+    clean(&resolve(&virtual_top(
+        "typedef struct { virtual bus v; int i; } s_t; s_t s; initial $display(s.v.x);",
+    )));
+}
+
+#[test]
+fn a_virtual_interface_names_an_interface() {
+    // The name a virtual interface type writes shall be an interface's
+    // (A.2.2.1, §25.9): a module, a program, a class, a typedef or a type
+    // parameter is reported at the name.
+    for (program, line, at, expected) in [
+        (
+            "module m; endmodule\nmodule top; virtual m vm; endmodule\n",
+            2,
+            "m vm",
+            "`m` is a module, not an interface; a virtual interface names an interface (§25.9)",
+        ),
+        (
+            "program p; endprogram\nmodule top; virtual interface p vp; endmodule\n",
+            2,
+            "p vp",
+            "`p` is a program, not an interface; a virtual interface names an interface (§25.9)",
+        ),
+        (
+            "class C; endclass\nmodule top; virtual interface C vd; endmodule\n",
+            2,
+            "C vd",
+            "`C` is a class, not an interface; a virtual interface names an interface (§25.9)",
+        ),
+        (
+            "typedef int T;\nmodule top; virtual T v; endmodule\n",
+            2,
+            "T v",
+            "`T` is a typedef, not an interface; a virtual interface names an interface (§25.9)",
+        ),
+        (
+            "module leaf #(type T = int); virtual T v; endmodule\nmodule top; leaf #(int) u(); endmodule\n",
+            1,
+            "T v",
+            "`T` is a type parameter, not an interface; a virtual interface names an interface (§25.9)",
+        ),
+    ] {
+        error_at(program, line, at, &[expected]);
+    }
+}
+
+#[test]
+fn an_instance_the_interface_declares_is_read_through_a_virtual_interface() {
+    // The components of the interface instance are reached through a
+    // virtual interface by the dot notation (§25.9), an instance it
+    // declares included: its members are read by its definition, as the
+    // virtual interface denotes no one instance of it. An instance array
+    // has no instance to index, which is reported at the member.
+    let program = concat!(
+        "interface inner; logic x; endinterface\n",
+        "module leaf; int q; endmodule\n",
+        "interface outer; logic y; inner sub(); leaf u(); inner arr[2](); endinterface\n",
+        "module top; virtual outer vo; initial $display(vo.y, vo.sub.x, vo.u.q); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let inner = design.symbols_of(body(&design, "inner"));
+    assert_eq!(target(&design, "vo.sub.x"), Target::Symbol(inner["x"]));
+    member_reported(
+        &program.replace("vo.sub.x", "vo.sub.zz"),
+        4,
+        "vo.sub.zz",
+        "zz",
+        "`zz` is not declared in interface `inner` (vo.sub.zz)".to_owned(),
+    );
+    member_reported(
+        &program.replace("vo.u.q", "vo.u.r"),
+        4,
+        "vo.u.r",
+        "r",
+        "`r` is not declared in module `leaf` (vo.u.r)".to_owned(),
+    );
+    member_reported(
+        &program.replace("vo.u.q", "vo.arr[0].x"),
+        4,
+        "vo.arr[0].x",
+        "x",
+        "`arr` is an instance unavailable in the static instance tree and has no accessible member `x` (vo.arr[0].x)".to_owned(),
+    );
+}
+
+#[test]
+fn a_virtual_interface_is_not_connected_to_an_interface_port() {
+    // The actual of an interface port is an interface instance, a modport
+    // of one or an interface port (§25.3); a virtual interface is a variable.
+    let program = "interface bus; logic x; endinterface\nmodule leaf(bus p); wire w = p.x; endmodule\nmodule top; virtual bus vif; leaf u(.p(vif)); endmodule\n";
+    let column = program.lines().nth(2).unwrap().find("(vif)").unwrap() + 2;
+    one_error(
+        &resolve(program),
+        &[
+            &format!("t.sv:3:{column}: error:"),
+            "`vif` is a variable; the port `p` of `leaf` is an interface port (vif)",
+        ],
+    );
+}
+
+// ---- interface classes (§8.26)
+
+#[test]
+fn an_interface_class_contains_only_pure_virtual_methods_types_and_parameters() {
+    // An interface class shall only contain pure virtual methods, type
+    // declarations and parameter declarations (§8.26, Syntax 8-3): a
+    // typedef, a local parameter, a parameter, a pure virtual function and
+    // task and an empty item are read. A property, a method that is not pure
+    // virtual, a constraint block, a covergroup, a nested class and a package
+    // import are each reported at the item. Verilator 5.054 reports a
+    // property, a method that is not pure virtual, a constraint block and a
+    // covergroup, and reads a nested class. An event is a data type (§6.17),
+    // so a declaration of one is a property, and an item of no class, a net
+    // or a process, is reported as the item it is. A method is `pure virtual
+    // method_prototype ;`: `pure` alone, a constructor, another qualifier
+    // and the keywords in another order are each reported at the name.
+    // Verilator 5.054 refuses each of them but a `local` or `protected`
+    // method.
+    let legal = concat!(
+        "interface class A;\n",
+        "  typedef int U;\n",
+        "  localparam int L = 2;\n",
+        "  parameter P = 3;\n",
+        "  pure virtual function int get();\n",
+        "  pure virtual task set(U v);\n",
+        "  ;\n",
+        "endclass\n",
+        "module top; A a; initial begin A::U u; int y; y = A::L + A::P; u = y; end endmodule\n",
+    );
+    let design = resolve(legal);
+    clean(&design);
+    let members = design.symbols_of(body(&design, "A"));
+    for (written, name) in [("A::L", "L"), ("A::P", "P"), ("A::U", "U")] {
+        assert_eq!(target(&design, written), Target::Symbol(members[name]));
+    }
+    let only = "an interface class shall only contain pure virtual methods, type declarations and parameter declarations (§8.26)";
+    let method =
+        "a method of an interface class is `pure virtual method_prototype ;` (§8.26, Syntax 8-3)";
+    let no_item =
+        format!("an item of interface class `A` that an interface class may not contain; {only}");
+    for (item, at, expected) in [
+        (
+            "int prop;",
+            "int prop;",
+            format!("a property of interface class `A`; {only}"),
+        ),
+        (
+            "event ev;",
+            "event ev;",
+            format!("a property of interface class `A`; {only}"),
+        ),
+        ("wire w;", "wire w;", no_item.clone()),
+        ("initial ;", "initial ;", no_item.clone()),
+        ("export p::*;", "export", no_item.clone()),
+        (
+            "pure function int f();",
+            "f()",
+            format!("`f` is a method of interface class `A` that is not pure virtual; {only}"),
+        ),
+        (
+            "pure task t();",
+            "t()",
+            format!("`t` is a method of interface class `A` that is not pure virtual; {only}"),
+        ),
+        (
+            "extern function int x();",
+            "x()",
+            format!("`x` is a method of interface class `A` that is not pure virtual; {only}"),
+        ),
+        (
+            "pure virtual function new();",
+            "new()",
+            format!("`new` is a constructor of interface class `A`; a constructor is not the prototype of a function or a task, and {method}"),
+        ),
+        (
+            "pure virtual static function int s();",
+            "s()",
+            format!("`s` is a method of interface class `A` written `pure virtual static`; {method}"),
+        ),
+        (
+            "pure virtual local function int l();",
+            "l()",
+            format!("`l` is a method of interface class `A` written `pure virtual local`; {method}"),
+        ),
+        (
+            "pure virtual protected task k();",
+            "k()",
+            format!("`k` is a method of interface class `A` written `pure virtual protected`; {method}"),
+        ),
+        (
+            "virtual pure function int o();",
+            "o()",
+            format!("`o` is a method of interface class `A` written `virtual pure`; {method}"),
+        ),
+        (
+            "function int f(); return 1; endfunction",
+            "f()",
+            format!("`f` is a method of interface class `A` that is not pure virtual; {only}"),
+        ),
+        (
+            "virtual function int g(); return 2; endfunction",
+            "g()",
+            format!("`g` is a method of interface class `A` that is not pure virtual; {only}"),
+        ),
+        (
+            "function new(); endfunction",
+            "new()",
+            format!("`new` is a method of interface class `A` that is not pure virtual; {only}"),
+        ),
+        (
+            "class Inner; int z; endclass",
+            "Inner",
+            "`Inner` is a class nested in interface class `A`; a nested class shall not be declared in an interface class (§8.26)".to_owned(),
+        ),
+        (
+            "constraint c { 1; }",
+            "c {",
+            "`c` is a constraint block of interface class `A`; a constraint block shall not be declared in an interface class (§8.26)".to_owned(),
+        ),
+        (
+            "covergroup cg; endgroup",
+            "cg;",
+            "`cg` is a covergroup of interface class `A`; a covergroup shall not be declared in an interface class (§8.26)".to_owned(),
+        ),
+        (
+            "import p::*;",
+            "import",
+            format!("an import declaration in interface class `A`; {only}"),
+        ),
+    ] {
+        let program = format!(
+            "package p; int q; endpackage\ninterface class A;\n  typedef int U;\n  {item}\nendclass\nmodule top; A a; endmodule\n"
+        );
+        error_at(&program, 4, at, &[&expected]);
+    }
+}
+
+#[test]
+fn an_interface_class_is_not_nested_within_another_class() {
+    // An interface class shall not be nested within another class (§8.26).
+    // Verilator 5.054 accepts the program.
+    error_at(
+        concat!(
+            "class Outer;\n",
+            "  interface class Inner; endclass\n",
+            "endclass\n",
+            "module top; Outer o; endmodule\n",
+        ),
+        2,
+        "Inner",
+        &[
+            "interface class `Inner` is nested in class `Outer`; an interface class shall not be nested within another class (§8.26)",
+        ],
+    );
+}
+
+#[test]
+fn an_implements_name_is_read_through_the_inherited_types_of_the_base() {
+    // The `implements` clause is read after `extends` has bound the base, so
+    // a typedef the base inherits is found before the enclosing scopes
+    // (§8.26.2, §8.13). Verilator 5.054 reads the same declaration.
+    let design = resolve(concat!(
+        "interface class I; endclass\n",
+        "class Base; typedef I Iface; endclass\n",
+        "class Derived extends Base implements Iface; endclass\n",
+        "module top; Derived d; endmodule\n",
+    ));
+    assert_eq!(rendered(&design), Vec::<String>::new(), "{design}");
+    // The inherited typedef shadows an outer interface class, and names an
+    // ordinary class here: that is the class the clause binds.
+    error_at(
+        concat!(
+            "interface class Iface; endclass\n",
+            "class Plain; endclass\n",
+            "class Base; typedef Plain Iface; endclass\n",
+            "class Derived extends Base implements Iface; endclass\n",
+            "module top; Derived d; endmodule\n",
+        ),
+        4,
+        "Iface;",
+        &[
+            "`Iface` is a class, not an interface class; a class or a virtual class implements interface classes only (§8.26.2)",
+        ],
+    );
+}
+
+#[test]
+fn an_interface_class_extends_interface_classes_and_a_class_implements_them() {
+    // An interface class may extend zero or more interface classes and may
+    // not implement one; a class or a virtual class may implement zero or
+    // more interface classes, may not extend one, and extends at most one
+    // other class (§8.26.2). Verilator 5.054 refuses a class that extends an
+    // interface class and one that implements a class, and reads an
+    // interface class that extends a class and one that implements another.
+    let design = resolve(concat!(
+        "class D; int d; endclass\n",
+        "interface class A; pure virtual function int a(); endclass\n",
+        "interface class E extends D; endclass\n",
+        "class F extends A; endclass\n",
+        "class G extends D, A; endclass\n",
+        "class H implements D; endclass\n",
+        "interface class I implements A; endclass\n",
+        "class J implements A; virtual function int a(); return 1; endfunction endclass\n",
+        "virtual class V implements A; endclass\n",
+        "module top; E e; F f; G g; H h; I i; J j; V v; endmodule\n",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:3:27: error: `D` is a class, not an interface class; an interface class may extend interface classes only (§8.26.2)",
+            "t.sv:4:17: error: `A` is an interface class; a class or a virtual class may not extend an interface class, and implements it (§8.26.2)",
+            "t.sv:5:20: error: `A` is a second base class of `G`; a class or a virtual class extends at most one other class (§8.26.2)",
+            "t.sv:5:20: error: `A` is an interface class; a class or a virtual class may not extend an interface class, and implements it (§8.26.2)",
+            "t.sv:6:20: error: `D` is a class, not an interface class; a class or a virtual class implements interface classes only (§8.26.2)",
+            "t.sv:7:30: error: interface class `I` implements `A`; an interface class may extend interface classes but may not implement one (§8.26.2)",
+        ],
+        "{design}"
+    );
+    // A class shall not implement a type parameter, nor shall an interface
+    // class extend one, even if it resolves to an interface class
+    // (§8.26.4). Verilator 5.054 reads both.
+    let parameter = "`T` is a type parameter; a class shall not implement a type parameter, nor shall an interface class extend one, even if it resolves to an interface class (§8.26.4)";
+    error_at(
+        "interface class A; endclass\nclass D #(type T = A) implements T; endclass\nmodule top; D d; endmodule\n",
+        2,
+        "T;",
+        &[parameter],
+    );
+    error_at(
+        "interface class A; endclass\ninterface class E #(type T = A) extends T; endclass\nmodule top; E e; endmodule\n",
+        2,
+        "T;",
+        &[parameter],
+    );
+}
+
+#[test]
+fn an_interface_class_inherits_what_every_interface_class_it_extends_declares() {
+    // An interface class inherits all the member types, pure virtual methods
+    // and parameters of the interface classes it extends (§8.26, §8.26.3):
+    // after the first, through a base of a base, and as they are named
+    // unqualified in its body. A name none of them declares is reported at
+    // the member. Verilator 5.054 reads the types and the parameters of a
+    // later base and reports its methods.
+    let program = concat!(
+        "interface class A #(parameter P = 1); typedef int TA; pure virtual function int a(); endclass\n",
+        "interface class B #(type U = logic); parameter Q = 2; typedef logic TB; pure virtual function int b(); endclass\n",
+        "interface class M extends A; pure virtual function int m(); endclass\n",
+        "interface class C extends A #(3), B #(bit), M; pure virtual function int c(int x = b() + m()); endclass\n",
+        "module top; C c; int y; initial begin y = c.a() + c.b() + c.m() + c.c(); end C::TB tb; C::TA ta; int p = C::P; int q = C::Q; endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    // A method read through a handle is a member of its value; the same
+    // method read unqualified, or through its class, is its declaration.
+    for (written, owner, name, handle) in [
+        ("c.a", "A", "a", true),
+        ("c.b", "B", "b", true),
+        ("c.m", "M", "m", true),
+        ("c.c", "C", "c", true),
+        ("b", "B", "b", false),
+        ("m", "M", "m", false),
+    ] {
+        let members = design.symbols_of(body(&design, owner));
+        let declared = members[name];
+        let expected = if handle {
+            Target::Member(declared)
+        } else {
+            Target::Symbol(declared)
+        };
+        assert_eq!(target(&design, written), expected, "{written}");
+    }
+    for (written, owner, name) in [
+        ("C::TB", "B", "TB"),
+        ("C::TA", "A", "TA"),
+        ("C::P", "A", "P"),
+        ("C::Q", "B", "Q"),
+    ] {
+        let members = design.symbols_of(body(&design, owner));
+        assert_eq!(
+            target(&design, written),
+            Target::Symbol(members[name]),
+            "{written}"
+        );
+    }
+    member_reported(
+        &program.replace("c.c()", "c.zz()"),
+        5,
+        "c.zz",
+        "zz",
+        "`c` is a variable and has no member `zz` (c.zz)".to_owned(),
+    );
+}
+
+#[test]
+fn an_interface_class_inherits_through_later_bases_at_each_level() {
+    // B2 is reachable only through the second base of C and the second
+    // base of M (§8.26, §8.26.3).
+    let design = resolve(concat!(
+        "interface class B1; pure virtual function int b1(); endclass\n",
+        "interface class B2; typedef int T; parameter P = 2; pure virtual function int b2(); endclass\n",
+        "interface class M extends B1, B2; endclass\n",
+        "interface class A0; pure virtual function int a0(); endclass\n",
+        "interface class C extends A0, M; pure virtual function T c(int x = b2() + P); endclass\n",
+        "module top; C c; C::T value; int y = C::P; initial y = c.b2(); endmodule\n",
+    ));
+    clean(&design);
+    let members = design.symbols_of(body(&design, "B2"));
+    for (written, member) in [
+        ("T", "T"),
+        ("P", "P"),
+        ("b2", "b2"),
+        ("C::T", "T"),
+        ("C::P", "P"),
+    ] {
+        assert_eq!(
+            target(&design, written),
+            Target::Symbol(members[member]),
+            "{written}"
+        );
+    }
+    assert_eq!(target(&design, "c.b2"), Target::Member(members["b2"]));
+}
+
+// ---- forward typedefs (§6.18, §8.27) and where an interface class is declared (§8.26.4)
+
+/// The line and column of the first `at` of line `line` of `program`.
+fn position_of(program: &str, line: usize, at: &str) -> String {
+    let column = program.lines().nth(line - 1).unwrap().find(at).unwrap() + 1;
+    format!("{line}:{column}")
+}
+
+/// The diagnostic of a definition of the type `name` that does not conform
+/// to the basic data type its forward declaration names (IEEE 1800 §6.18):
+/// the later declaration is at the diagnostic, and the earlier one is at
+/// `position`.
+fn forward_mismatch(name: &str, later: &str, earlier: &str, position: &str) -> String {
+    format!(
+        "`{name}` is {later}, but it is {earlier} at {position}; the actual type definition of a forward typedef shall conform to the basic data type its forward declaration names (§6.18)"
+    )
+}
+
+/// A forward typedef of a name nothing defines in its scope (IEEE 1800
+/// §6.18): the diagnostic is at the forward declaration.
+const UNDEFINED_FORWARD: &str =
+    "is declared forward as a typedef, and no definition of the type is declared in the scope; the actual data type definition of a forward typedef shall be resolved within the same local scope (§6.18)";
+
+/// The diagnostic of the interface class `name` that the class `derived`
+/// implements or extends before its declaration (IEEE 1800 §8.26.4).
+fn declared_after(name: &str, derived: &str, verb: &str) -> String {
+    format!(
+        "`{name}` is declared after `{derived}`, which {verb} it; an interface class shall be declared before it is implemented or extended (§8.26.4)"
+    )
+}
+
+/// The diagnostic of the forward typedef `name` of an interface class that
+/// the class `derived` implements or extends (IEEE 1800 §8.26.4).
+fn forward_interface(name: &str, derived: &str, verb: &str) -> String {
+    format!(
+        "`{name}` is a forward typedef of an interface class, which `{derived}` {verb}; a class shall not implement a forward typedef for an interface class, nor shall an interface class extend one (§8.26.4)"
+    )
+}
+
+#[test]
+fn a_forward_typedef_is_completed_by_the_definition_of_its_type() {
+    // "It shall be legal to have a forward type declaration in the same
+    // scope, either before or after the final type definition. It shall be
+    // legal to have multiple forward type declarations for the same type
+    // identifier in the same scope" (§6.18). A class is the definition of a
+    // forward class declaration, and `typedef class C;` is `typedef C;`
+    // (§8.27), so a name is declared from its forward declaration on: a
+    // reference between the two resolves. Before, the resolver reported
+    // every definition as a second declaration of the name and a reference
+    // between the two as used before its declaration. Verilator 5.054
+    // accepts each program, and Icarus Verilog 13.0 the ones without a class.
+    let design = resolve(concat!(
+        "typedef S;\n",
+        "typedef struct S;\n",
+        "typedef S;\n",
+        "module top; S s; initial $display(s.a); endmodule\n",
+        "typedef struct { int a; } S;\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "s.a"),
+        Target::Member(members_of(&design, "S")["a"])
+    );
+    clean(&resolve(concat!(
+        "typedef enum { ONE, TWO } E;\n",
+        "typedef E;\n",
+        "typedef enum E;\n",
+        "module top; E e = ONE; initial $display(e); endmodule\n",
+    )));
+    // The example of §8.27: two classes that each hold a handle to the
+    // other.
+    let design = resolve(concat!(
+        "typedef class C2;\n",
+        "class C1; C2 c; endclass\n",
+        "class C2; C1 c; endclass\n",
+        "module top; initial $display(1); endmodule\n",
+    ));
+    clean(&design);
+    let c2 = element(&design, "C2");
+    let c1 = element(&design, "C1");
+    assert!(matches!(
+        design.symbol(design.lookup(body(&design, "C1"), "C2").unwrap()).kind,
+        SymbolKind::Element(found) if found == c2
+    ));
+    assert!(matches!(
+        design.symbol(design.lookup(body(&design, "C2"), "C1").unwrap()).kind,
+        SymbolKind::Element(found) if found == c1
+    ));
+    // A name is declared from its forward declaration on, at the
+    // compilation unit too.
+    clean(&resolve(concat!(
+        "typedef class C;\n",
+        "C h;\n",
+        "class C; int x; endclass\n",
+        "module top; initial $display(h.x); endmodule\n",
+    )));
+    // In a scope read in order: a package, a module and a class.
+    clean(&resolve(concat!(
+        "package p;\n",
+        "  typedef class H;\n",
+        "  class K; H h; endclass\n",
+        "  class H; K k; int y; endclass\n",
+        "endpackage\n",
+        "module top; p::H h; initial $display(h.y, h.k); endmodule\n",
+    )));
+    // A forward typedef to a class may refer to a class with a parameter
+    // port list (§8.27).
+    clean(&resolve(concat!(
+        "module top;\n",
+        "  typedef class C;\n",
+        "  C#(1, real) v2;\n",
+        "  C#(.p(2), .T(real)) v3;\n",
+        "  class C #(parameter p = 2, type T = int);\n",
+        "  endclass\n",
+        "endmodule\n",
+    )));
+    // A forward declaration after the definition declares nothing new, and
+    // a forward declaration of an interface class after its declaration
+    // leaves it declared before the class that implements it (§8.26.4).
+    clean(&resolve(concat!(
+        "interface class D; pure virtual function bit f(); endclass\n",
+        "typedef interface class D;\n",
+        "class B implements D; virtual function bit f(); return 0; endfunction endclass\n",
+        "module top; endmodule\n",
+    )));
+}
+
+#[test]
+fn a_forward_typedef_no_definition_completes_is_reported_at_its_declaration() {
+    // "The actual data type definition of a forward typedef declaration
+    // shall be resolved within the same local scope or generate block. It
+    // shall be an error if the type_identifier does not resolve to a data
+    // type" (§6.18). Verilator 5.054 accepts a forward declaration nothing
+    // completes and refuses a use of it; the resolver reports the
+    // declaration.
+    error_at(
+        "typedef S;\nmodule top; initial $display(1); endmodule\n",
+        1,
+        "S;",
+        &[&format!("`S` {UNDEFINED_FORWARD}")],
+    );
+    // The definition is read in the scope of the forward declaration, not
+    // in one that encloses it.
+    error_at(
+        "class C; endclass\nmodule top; typedef class C; C c; endmodule\n",
+        2,
+        "C;",
+        &[&format!("`C` {UNDEFINED_FORWARD}")],
+    );
+}
+
+#[test]
+fn a_forward_typedef_and_a_definition_of_another_basic_data_type_are_reported() {
+    // "It shall be an error if a basic data type was specified by the
+    // forward type declaration and the actual type definition does not
+    // conform to the specified basic data type" (§6.18). The later of the
+    // two declarations is reported, wherever it stands. Icarus Verilog 13.0
+    // refuses the class defined after a forward declaration as a struct.
+    let program = concat!(
+        "typedef class S;\n",
+        "typedef struct { int a; } S;\n",
+        "typedef enum { A, B } E;\n",
+        "typedef class E;\n",
+        "typedef struct S2;\n",
+        "class S2; int a; endclass\n",
+        "typedef union S3;\n",
+        "typedef class S3;\n",
+        "typedef union { bit a; } S3;\n",
+        "module top; endmodule\n",
+    );
+    let design = resolve(program);
+    let at = |line: usize, text: &str| position_of(program, line, text);
+    assert_eq!(
+        rendered(&design),
+        [
+            format!(
+                "t.sv:{}: error: {}",
+                at(2, "S;"),
+                forward_mismatch(
+                    "S",
+                    "defined as a struct",
+                    "declared forward as a class",
+                    &at(1, "S;")
+                )
+            ),
+            format!(
+                "t.sv:{}: error: {}",
+                at(4, "E;"),
+                forward_mismatch(
+                    "E",
+                    "declared forward as a class",
+                    "defined as an enum",
+                    &at(3, "E;")
+                )
+            ),
+            format!(
+                "t.sv:{}: error: {}",
+                at(6, "S2;"),
+                forward_mismatch(
+                    "S2",
+                    "defined as a class",
+                    "declared forward as a struct",
+                    &at(5, "S2;")
+                )
+            ),
+            format!(
+                "t.sv:{}: error: {}",
+                at(8, "S3;"),
+                forward_mismatch(
+                    "S3",
+                    "declared forward as a class",
+                    "declared forward as a union",
+                    &at(7, "S3;")
+                )
+            ),
+        ],
+        "{design}"
+    );
+    // A name a variable declares is not a type: a forward typedef of it
+    // is a second declaration, as any typedef would be, and nothing
+    // completes it.
+    let program = "typedef S;\nint S;\nmodule top; endmodule\n";
+    assert_eq!(
+        rendered(&resolve(program)),
+        [
+            format!("t.sv:1:9: error: `S` {UNDEFINED_FORWARD}"),
+            "t.sv:2:5: error: `S` is already declared in this scope as a type; the first declaration is at 1:1".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn a_completed_forward_typedef_is_the_definition_of_its_type() {
+    // The definition of the type completes a forward typedef (§6.18): the
+    // name stays declared from its first forward declaration, and what the
+    // type is, is read from the definition. Before, the name kept the
+    // syntax of the forward declaration, which writes no dimension, so an
+    // element of an array type was read as the array: `s[0].a` was
+    // reported as a member of a variable that has none, where the same
+    // program without `typedef S;` resolved. Verilator 5.054 accepts each
+    // program.
+    let program = concat!(
+        "typedef S;\n",
+        "typedef struct { int a; } S[2];\n",
+        "module top; S s; initial $display(s[0].a); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        target(&design, "s[0].a"),
+        Target::Member(members_of(&design, "S")["a"])
+    );
+    // The symbol of the name is the definition, declared from the forward
+    // declaration on.
+    let symbol = design.symbol(design.symbols_of(design.unit())["S"]);
+    assert_eq!(
+        symbol.node.text().to_string(),
+        "typedef struct { int a; } S[2];"
+    );
+    let (_, from) = symbol.declared_from();
+    assert_eq!(from.text().to_string().trim(), "typedef S;");
+    // Without a forward declaration before it, a name is declared from its
+    // definition.
+    let design = resolve(concat!(
+        "typedef struct { int a; } S[2];\n",
+        "typedef S;\n",
+        "module top; S s; initial $display(s[0].a); endmodule\n",
+    ));
+    clean(&design);
+    let symbol = design.symbol(design.symbols_of(design.unit())["S"]);
+    assert!(symbol.forward.is_none());
+    assert_eq!(symbol.declared_from().1, &symbol.node);
+    // The dimension of a typedef of a named type, in the scope of a module,
+    // of a generate block and of a class, and the element of each array is
+    // the struct.
+    for program in [
+        concat!(
+            "typedef struct { int a; } T;\n",
+            "typedef S;\n",
+            "typedef T S[2];\n",
+            "module top; S s; initial $display(s[0].a); endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  typedef S;\n",
+            "  typedef struct { int a; } S[2];\n",
+            "  S s;\n",
+            "  initial $display(s[0].a);\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  if (1) begin : g\n",
+            "    typedef S;\n",
+            "    typedef struct { int a; } S[2];\n",
+            "    S s;\n",
+            "    initial $display(s[1].a);\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "class K;\n",
+            "  typedef T;\n",
+            "  T x;\n",
+            "  typedef struct { int a; } T[2];\n",
+            "  function int f(); return x[0].a; endfunction\n",
+            "endclass\n",
+            "module top; endmodule\n",
+        ),
+    ] {
+        clean(&resolve(program));
+    }
+    // The index type of an associative array type is read from the
+    // definition too, written in place or named: the iterator of a locator
+    // method has the members of the index (§7.12.1).
+    for key in ["struct packed { int k; }", "K"] {
+        let program = format!(
+            "typedef struct packed {{ int k; }} K;\ntypedef Map;\ntypedef int Map[{key}];\nmodule top; Map map; int q[$]; initial q = map.find() with (item.index.k > 0); endmodule\n"
+        );
+        clean(&resolve(&program));
+        one_error_at(
+            &program.replace(".index.k", ".index.missing"),
+            4,
+            "missing",
+            &["the iterator index has no member `missing`".into()],
+        );
+    }
+    // The array is not the struct: a member of it, without an index, is
+    // reported as it is without the forward declaration.
+    for forward in ["typedef S;\n", ""] {
+        let program = format!(
+            "{forward}typedef struct {{ int a; }} S[2];\nmodule top; S s; initial $display(s.a); endmodule\n"
+        );
+        let design = resolve(&program);
+        assert_eq!(rendered(&design).len(), 1, "{design}");
+    }
+    // A use before the first forward declaration is before the declaration
+    // of the name, which the diagnostic gives.
+    one_error(
+        &resolve(concat!(
+            "S s;\n",
+            "typedef S;\n",
+            "typedef struct { int a; } S;\n",
+            "module top; endmodule\n",
+        )),
+        &["t.sv:1:1: error: `S` is used before its declaration: the type is declared at 2:1"],
+    );
+    // A second definition is a second declaration of the name, and so is a
+    // variable; each names the first declaration.
+    for (second, at) in [("typedef int S;", "3:1"), ("int S;", "3:5")] {
+        let program = format!("typedef S;\ntypedef int S;\n{second}\nmodule top; endmodule\n");
+        one_error(
+            &resolve(&program),
+            &[&format!(
+                "t.sv:{at}: error: `S` is already declared in this scope as a type; the first declaration is at 1:1"
+            )],
+        );
+    }
+}
+
+#[test]
+fn a_forward_typedef_is_completed_by_a_definition_in_a_later_file() {
+    // The files of a compilation unit are one scope (§3.12.1), so a
+    // definition in a later file completes a forward typedef (§6.18), and
+    // the names the definition writes are read where it is written. Before,
+    // they were read in the file of the forward declaration: `T`, declared
+    // and used in `b.sv`, was reported in `a.sv` as used before its
+    // declaration.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "typedef S;\n"),
+        SourceFile::systemverilog(
+            "b.sv",
+            "typedef int T; typedef T S; module top; S s; endmodule\n",
+        ),
+    ]);
+    clean(&design);
+    let symbol = design.symbol(design.symbols_of(design.unit())["S"]);
+    assert_eq!(design.file_name(symbol.file), "b.sv");
+    let (from, _) = symbol.declared_from();
+    assert_eq!(design.file_name(from), "a.sv");
+    // The members of a struct and of a class defined in the later file, read
+    // through a variable the first file declares after the forward
+    // declaration.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "typedef S;\ntypedef class C;\nS s;\nC h;\n"),
+        SourceFile::systemverilog(
+            "b.sv",
+            concat!(
+                "typedef struct { int a; } S;\n",
+                "class C; int x; endclass\n",
+                "module top; initial $display(s.a, h.x); endmodule\n",
+            ),
+        ),
+    ]);
+    clean(&design);
+    // A use in a file before the one of the forward declaration is before
+    // the declaration of the name, and the diagnostic names that file.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "S s;\n"),
+        SourceFile::systemverilog("b.sv", "typedef S;\n"),
+        SourceFile::systemverilog("c.sv", "typedef int S;\nmodule top; endmodule\n"),
+    ]);
+    one_error(
+        &design,
+        &["a.sv:1:1: error: `S` is used before its declaration: the type is declared at b.sv:1:1"],
+    );
+    // A definition of another basic data type in a later file names the
+    // file of the forward declaration.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "typedef struct S;\n"),
+        SourceFile::systemverilog(
+            "b.sv",
+            "typedef enum { A } S;\nmodule top; S s; endmodule\n",
+        ),
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "b.sv:1:20: error: {}",
+            forward_mismatch(
+                "S",
+                "defined as an enum",
+                "declared forward as a struct",
+                "a.sv:1:16"
+            )
+        )],
+    );
+}
+
+#[test]
+fn a_forward_typedef_of_an_escaped_identifier_is_the_identifier() {
+    // An escaped identifier is the identifier it escapes (§5.6.1), so a
+    // forward typedef and the definition of its type are one name however
+    // each writes it. Before, the definition written `\S ` was reported as
+    // a second declaration of `S`, and the forward declaration as one
+    // nothing completes. Both pinned references accept each program.
+    for program in [
+        "typedef S;\ntypedef int \\S ;\nmodule top; S s; endmodule\n",
+        "typedef \\S ;\ntypedef int S;\nmodule top; S s; endmodule\n",
+        "typedef int \\S ;\ntypedef S;\nmodule top; S s; endmodule\n",
+        "typedef class \\C ;\nclass C; int x; endclass\nmodule top; C c; endmodule\n",
+        "typedef class C;\nclass \\C ; int x; endclass\nmodule top; C c; endmodule\n",
+        concat!(
+            "package p;\n",
+            "  typedef class \\H ;\n",
+            "  class K; H h; endclass\n",
+            "  class \\H ; K k; endclass\n",
+            "endpackage\n",
+            "module top; endmodule\n",
+        ),
+    ] {
+        clean(&resolve(program));
+    }
+    // Only the first backslash introduces the escape. A second one is
+    // part of the name and distinguishes the type from plain S.
+    for forward in ["", r"typedef \\S ;"] {
+        clean(&resolve(&format!(
+            r"typedef int S; {forward} typedef int \\S ; module top; S a; \\S b; endmodule"
+        )));
+    }
+    // The rules of a forward typedef name the identifier.
+    error_at(
+        "typedef \\S ;\nmodule top; endmodule\n",
+        1,
+        "\\S ;",
+        &[&format!("`S` {UNDEFINED_FORWARD}")],
+    );
+    error_at(
+        "typedef struct \\S ;\ntypedef enum { A } S;\nmodule top; endmodule\n",
+        2,
+        "S;",
+        &[&forward_mismatch(
+            "S",
+            "defined as an enum",
+            "declared forward as a struct",
+            "1:16",
+        )],
+    );
+}
+
+#[test]
+fn a_definition_conforms_to_the_basic_data_type_a_forward_typedef_names() {
+    // "It shall be an error if a basic data type was specified by the
+    // forward type declaration and the actual type definition does not
+    // conform to the specified basic data type" (§6.18). The definition is
+    // read for what it defines: a built-in type is none of the basic data
+    // types, a typedef of a named type defines what that type is, through
+    // each typedef in turn, and a definition with a dimension defines an
+    // array. Before, only a struct, a union, an enum and a class written in
+    // the definition were compared, so each of these was accepted. Icarus
+    // Verilog 13.0 refuses each one it reads, and Verilator 5.054 accepts
+    // them all.
+    for (name, program, line, at, later, earlier, position) in [
+        // A built-in type, after the forward declaration and before it.
+        (
+            "S",
+            "typedef struct S;\ntypedef int S;\nmodule top; endmodule\n",
+            2,
+            "S;",
+            "defined as a type that is not a struct",
+            "declared forward as a struct",
+            "1:16",
+        ),
+        (
+            "S",
+            "typedef int S;\ntypedef struct S;\nmodule top; endmodule\n",
+            2,
+            "S;",
+            "declared forward as a struct",
+            "defined as a type that is not a struct",
+            "1:13",
+        ),
+        (
+            "E",
+            "typedef enum E;\ntypedef logic [3:0] E;\nmodule top; endmodule\n",
+            2,
+            "E;",
+            "defined as a type that is not an enum",
+            "declared forward as an enum",
+            "1:14",
+        ),
+        (
+            "C",
+            "typedef class C;\ntypedef string C;\nmodule top; endmodule\n",
+            2,
+            "C;",
+            "defined as a type that is not a class",
+            "declared forward as a class",
+            "1:15",
+        ),
+        // A typedef of a named type: of a built-in type, of a struct where
+        // an enum is named, of a struct through two typedefs, and of a
+        // class where a struct is named.
+        (
+            "E",
+            "typedef int T;\ntypedef enum E;\ntypedef T E;\nmodule top; endmodule\n",
+            3,
+            "E;",
+            "defined as a type that is not an enum",
+            "declared forward as an enum",
+            "2:14",
+        ),
+        (
+            "S",
+            "typedef struct { int a; } T;\ntypedef T S;\ntypedef enum S;\nmodule top; endmodule\n",
+            3,
+            "S;",
+            "declared forward as an enum",
+            "defined as a struct",
+            "2:11",
+        ),
+        (
+            "U",
+            "typedef struct { int a; } A;\ntypedef A B;\ntypedef union U;\ntypedef B U;\nmodule top; endmodule\n",
+            4,
+            "U;",
+            "defined as a struct",
+            "declared forward as a union",
+            "3:15",
+        ),
+        (
+            "S",
+            "class C; endclass\ntypedef struct S;\ntypedef C S;\nmodule top; endmodule\n",
+            3,
+            "S;",
+            "defined as a class",
+            "declared forward as a struct",
+            "2:16",
+        ),
+        (
+            "I",
+            "class C #(type T = int); endclass\ntypedef interface class I;\ntypedef C#(real) I;\nmodule top; endmodule\n",
+            3,
+            "I;",
+            "defined as a class",
+            "declared forward as an interface class",
+            "2:25",
+        ),
+        // An array of the basic data type named: an unpacked and a packed
+        // dimension of the definition, and a typedef of an array type.
+        (
+            "S",
+            "typedef struct S;\ntypedef struct { int a; } S[2];\nmodule top; endmodule\n",
+            2,
+            "S[2];",
+            "defined as an array",
+            "declared forward as a struct",
+            "1:16",
+        ),
+        (
+            "S",
+            "typedef struct S;\ntypedef struct packed { int a; } [1:0] S;\nmodule top; endmodule\n",
+            2,
+            "S;",
+            "defined as an array",
+            "declared forward as a struct",
+            "1:16",
+        ),
+        (
+            "E",
+            "typedef enum { A, B } T[2];\ntypedef enum E;\ntypedef T E;\nmodule top; endmodule\n",
+            3,
+            "E;",
+            "defined as an array",
+            "declared forward as an enum",
+            "2:14",
+        ),
+        // A virtual interface is no class.
+        (
+            "V",
+            "interface bus; endinterface\ntypedef class V;\ntypedef virtual bus V;\nmodule top; endmodule\n",
+            3,
+            "V;",
+            "defined as a type that is not a class",
+            "declared forward as a class",
+            "2:15",
+        ),
+    ] {
+        error_at(
+            program,
+            line,
+            at,
+            &[&forward_mismatch(name, later, earlier, position)],
+        );
+    }
+    // A definition that conforms: the basic data type itself, with a base
+    // type and with members of any type, a typedef of a named type that is
+    // one, through two typedefs, and a typedef of a class.
+    for program in [
+        "typedef enum E;\ntypedef enum logic [1:0] { A, B } E;\nmodule top; E e; endmodule\n",
+        "typedef struct S;\ntypedef struct packed { logic [3:0] a; } S;\nmodule top; S s; endmodule\n",
+        "typedef union U;\ntypedef union packed { logic [3:0] a; } U;\nmodule top; U u; endmodule\n",
+        "typedef struct { int a; } T;\ntypedef struct S;\ntypedef T S;\nmodule top; S s; initial $display(s.a); endmodule\n",
+        "typedef enum { A, B } T;\ntypedef T U;\ntypedef U E;\ntypedef enum E;\nmodule top; E e; endmodule\n",
+        "class C; int x; endclass\ntypedef class S;\ntypedef C S;\nmodule top; S s; initial $display(s.x); endmodule\n",
+        "class C #(type T = int); T x; endclass\ntypedef class S;\ntypedef C#(real) S;\nmodule top; S s; endmodule\n",
+    ] {
+        clean(&resolve(program));
+    }
+    // A forward declaration by name alone names no basic data type, and
+    // any definition completes it.
+    for definition in [
+        "typedef int S;",
+        "typedef logic [3:0] S;",
+        "typedef struct { int a; } S[2];",
+        "typedef T S;",
+        "typedef T S[2];",
+        "typedef C S;",
+        "typedef virtual bus S;",
+    ] {
+        let program = format!(
+            "typedef int T;\nclass C; endclass\ninterface bus; endinterface\ntypedef S;\n{definition}\nmodule top; endmodule\n"
+        );
+        clean(&resolve(&program));
+    }
+    // What a definition defines is not known here when its type is a type
+    // parameter or the type of an expression, so neither is reported.
+    clean(&resolve(concat!(
+        "module top #(type T = int);\n",
+        "  int x;\n",
+        "  typedef struct S;\n",
+        "  typedef T S;\n",
+        "  typedef enum E;\n",
+        "  typedef type(x) E;\n",
+        "endmodule\n",
+    )));
+}
+
+#[test]
+fn a_forward_typedef_checks_the_terminal_type_of_a_long_alias_chain() {
+    let mut program = String::from("typedef enum E;\ntypedef int A0;\n");
+    for i in 1..=40 {
+        program.push_str(&format!("typedef A{} A{i};\n", i - 1));
+    }
+    program.push_str("typedef A40 E;\nmodule top; endmodule\n");
+    error_at(
+        &program,
+        43,
+        "E;",
+        &[&forward_mismatch(
+            "E",
+            "defined as a type that is not an enum",
+            "declared forward as an enum",
+            "1:14",
+        )],
+    );
+
+    // A cycle has no terminal type. The walk must still finish.
+    let _ = resolved("typedef enum E; typedef E A; typedef A E; module top; endmodule");
+}
+
+#[test]
+fn a_forward_typedef_mismatch_names_the_declaration_that_says_the_other_type() {
+    // Each declaration of a type is held to the basic data type the
+    // declarations written before it name (§6.18), and the diagnostic gives
+    // where that one is written. Before, it gave the first declaration of
+    // the name, whatever that one said: here `typedef S;`, at 1:9, which
+    // names no basic data type.
+    let program = concat!(
+        "typedef S;\n",
+        "typedef struct S;\n",
+        "typedef enum { A } S;\n",
+        "module top; endmodule\n",
+    );
+    error_at(
+        program,
+        3,
+        "S;",
+        &[&forward_mismatch(
+            "S",
+            "defined as an enum",
+            "declared forward as a struct",
+            &position_of(program, 2, "S;"),
+        )],
+    );
+    // The definition is what the type is: a forward declaration after it is
+    // held to the definition, where it is written.
+    let program = concat!(
+        "typedef S;\n",
+        "typedef enum { A } S;\n",
+        "typedef struct S;\n",
+        "module top; endmodule\n",
+    );
+    error_at(
+        program,
+        3,
+        "S;",
+        &[&forward_mismatch(
+            "S",
+            "declared forward as a struct",
+            "defined as an enum",
+            &position_of(program, 2, "S;"),
+        )],
+    );
+    // Until the definition, the first forward declaration that names a
+    // basic data type holds the others, and after it the definition does.
+    let program = concat!(
+        "typedef S;\n",
+        "typedef S;\n",
+        "typedef struct S;\n",
+        "typedef union S;\n",
+        "typedef enum { A } S;\n",
+        "typedef struct S;\n",
+        "module top; endmodule\n",
+    );
+    let at = |line: usize| position_of(program, line, "S;");
+    assert_eq!(
+        rendered(&resolve(program)),
+        [
+            format!(
+                "t.sv:{}: error: {}",
+                at(4),
+                forward_mismatch(
+                    "S",
+                    "declared forward as a union",
+                    "declared forward as a struct",
+                    &at(3)
+                )
+            ),
+            format!(
+                "t.sv:{}: error: {}",
+                at(5),
+                forward_mismatch(
+                    "S",
+                    "defined as an enum",
+                    "declared forward as a struct",
+                    &at(3)
+                )
+            ),
+            format!(
+                "t.sv:{}: error: {}",
+                at(6),
+                forward_mismatch(
+                    "S",
+                    "declared forward as a struct",
+                    "defined as an enum",
+                    &at(5)
+                )
+            ),
+        ]
+    );
+    // A class of the compilation unit, which is read before its typedefs,
+    // and one of a package, which is read in order: the later of the two
+    // declarations is reported, and the earlier one is where it is written.
+    let program = concat!(
+        "typedef S;\n",
+        "typedef class S;\n",
+        "interface class S; endclass\n",
+        "package p;\n",
+        "  typedef T;\n",
+        "  typedef struct T;\n",
+        "  class T; endclass\n",
+        "endpackage\n",
+        "module top; endmodule\n",
+    );
+    assert_eq!(
+        rendered(&resolve(program)),
+        [
+            format!(
+                "t.sv:{}: error: {}",
+                position_of(program, 3, "S;"),
+                forward_mismatch(
+                    "S",
+                    "defined as an interface class",
+                    "declared forward as a class",
+                    &position_of(program, 2, "S;")
+                )
+            ),
+            format!(
+                "t.sv:{}: error: {}",
+                position_of(program, 7, "T;"),
+                forward_mismatch(
+                    "T",
+                    "defined as a class",
+                    "declared forward as a struct",
+                    &position_of(program, 6, "T;")
+                )
+            ),
+        ]
+    );
+    // Forward declarations of two basic data types that nothing completes:
+    // the second is held to the first, and the name is reported as one
+    // nothing defines, at its first declaration.
+    let program = "typedef struct S;\ntypedef enum S;\nmodule top; endmodule\n";
+    assert_eq!(
+        rendered(&resolve(program)),
+        [
+            format!("t.sv:1:16: error: `S` {UNDEFINED_FORWARD}"),
+            format!(
+                "t.sv:2:14: error: {}",
+                forward_mismatch(
+                    "S",
+                    "declared forward as an enum",
+                    "declared forward as a struct",
+                    "1:16"
+                )
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_interface_class_is_declared_before_it_is_implemented_or_extended() {
+    // "A class shall not implement a forward typedef for an interface class.
+    // An interface class shall not extend from a forward typedef of an
+    // interface class. An interface class shall be declared before it is
+    // implemented or extended" (§8.26.4). A scope read in order binds the
+    // name to a class declared later; the clause is reported at the name.
+    // Verilator 5.054 reads each of these programs.
+    let program = concat!(
+        "package p;\n",
+        "  class B implements A; virtual function bit f(); return 0; endfunction endclass\n",
+        "  interface class C extends A; endclass\n",
+        "  interface class A; pure virtual function bit f(); endclass\n",
+        "endpackage\n",
+        "module top;\n",
+        "  class D implements E; virtual function bit g(); return 0; endfunction endclass\n",
+        "  interface class E; pure virtual function bit g(); endclass\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    let error_at =
+        |line: usize, text: &str| format!("t.sv:{}: error: ", position_of(program, line, text));
+    assert_eq!(
+        rendered(&design),
+        [
+            format!(
+                "{}{}",
+                error_at(2, "A;"),
+                declared_after("A", "B", "implements")
+            ),
+            format!(
+                "{}{}",
+                error_at(3, "A;"),
+                declared_after("A", "C", "extends")
+            ),
+            format!(
+                "{}{}",
+                error_at(7, "E;"),
+                declared_after("E", "D", "implements")
+            ),
+        ],
+        "{design}"
+    );
+    // A forward typedef of an interface class names a class declared
+    // later, at the compilation unit and in a package alike.
+    let program = concat!(
+        "typedef interface class D;\n",
+        "class B implements D; virtual function bit f(); return 0; endfunction endclass\n",
+        "interface class E extends D; endclass\n",
+        "interface class D; pure virtual function bit f(); endclass\n",
+        "package p;\n",
+        "  typedef interface class F;\n",
+        "  class G implements F; virtual function bit g(); return 0; endfunction endclass\n",
+        "  interface class F; pure virtual function bit g(); endclass\n",
+        "endpackage\n",
+        "module top; endmodule\n",
+    );
+    let design = resolve(program);
+    assert_eq!(
+        rendered(&design),
+        [
+            format!(
+                "t.sv:2:20: error: {}",
+                forward_interface("D", "B", "implements")
+            ),
+            format!(
+                "t.sv:3:27: error: {}",
+                forward_interface("D", "E", "extends")
+            ),
+            format!(
+                "t.sv:7:22: error: {}",
+                forward_interface("F", "G", "implements")
+            ),
+        ],
+        "{design}"
+    );
+}
+
+#[test]
+fn an_interface_class_alias_must_be_complete_at_the_clause() {
+    let declarations = "interface class I; endclass\ntypedef interface class Alias;";
+    let definition = "typedef I Alias;";
+    for (header, verb) in [("class C", "implements"), ("interface class C", "extends")] {
+        for alias in ["Alias", "$unit::Alias"] {
+            let clause = format!("{header} {verb} {alias}; endclass");
+            error_at(
+                &format!("{declarations}\n{clause}\n{definition}\nmodule top; endmodule"),
+                3,
+                "Alias;",
+                &[&forward_interface("Alias", "C", verb)],
+            );
+            clean(&resolve(&format!(
+                "{declarations}\n{definition}\n{clause}\nmodule top; endmodule"
+            )));
+        }
+    }
+}
+
+// ---- abstract classes and interface classes constructed (§8.21, §8.26.5, §8.8)
+
+/// The diagnostic of the `written` that constructs an object of the
+/// `virtual` class `class` in `text`: an object of an abstract class shall
+/// not be constructed directly (IEEE 1800 §8.21).
+fn abstract_construction(written: &str, class: &str, text: &str, clauses: &str) -> String {
+    format!(
+        "`{written}` constructs an object of the virtual class `{class}`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual ({clauses}) ({text})"
+    )
+}
+
+/// The diagnostic of the `written` that constructs an object of the
+/// `interface class` `class` in `text`: an object of an interface class
+/// shall not be constructed (IEEE 1800 §8.26.5).
+fn interface_construction(written: &str, class: &str, text: &str, clauses: &str) -> String {
+    format!(
+        "`{written}` constructs an object of the interface class `{class}`; an object of an interface class shall not be constructed ({clauses}) ({text})"
+    )
+}
+
+#[test]
+fn an_object_of_a_virtual_class_or_of_an_interface_class_is_not_constructed() {
+    // An object of an abstract class shall not be constructed directly, and
+    // its constructor is called only through the constructor of a class
+    // derived from it (§8.21); an object of an interface class shall not be
+    // constructed (§8.26.5). A `new` and a `new(...)` without a class name
+    // construct an object of the class their context names (§8.7), and a
+    // typed constructor call `C::new` an object of the class its scope
+    // names (§8.8): each is reported at `new`, wherever the class is named
+    // and wherever the `new` is written. A constructor declared `local` is
+    // not also reported. Verilator 5.054 refuses the same forms written
+    // outside the abstract class and a class derived from it, which it
+    // reads, and reports a `local` constructor beside.
+    let virtual_class = "virtual class V; endclass\n";
+    let interface_class = "interface class I; endclass\n";
+    for (program, line, at, expected) in [
+        // In a declaration and in an assignment.
+        (
+            format!("{virtual_class}module top; V v = new; endmodule\n"),
+            2,
+            "new;",
+            abstract_construction("new", "V", "v = new", "§8.21"),
+        ),
+        (
+            format!("{interface_class}module top; I i = new; endmodule\n"),
+            2,
+            "new;",
+            interface_construction("new", "I", "i = new", "§8.26.5"),
+        ),
+        (
+            format!("{virtual_class}module top; V v; initial v = new (); endmodule\n"),
+            2,
+            "new ();",
+            abstract_construction("new", "V", "v = new ()", "§8.21"),
+        ),
+        (
+            format!("{interface_class}module top; I i; initial i = new(); endmodule\n"),
+            2,
+            "new();",
+            interface_construction("new", "I", "i = new()", "§8.26.5"),
+        ),
+        // Through a typedef, a member of a handle, an element of an array,
+        // a package and a parameterized class.
+        (
+            format!("{virtual_class}typedef V T;\nmodule top; T t = new; endmodule\n"),
+            3,
+            "new;",
+            abstract_construction("new", "V", "t = new", "§8.21"),
+        ),
+        (
+            format!("{virtual_class}class H; V v; endclass\nmodule top; H h; initial h.v = new; endmodule\n"),
+            3,
+            "new;",
+            abstract_construction("new", "V", "h.v = new", "§8.21"),
+        ),
+        (
+            format!("{interface_class}module top; I i[2]; initial i[1] = new; endmodule\n"),
+            2,
+            "new;",
+            interface_construction("new", "I", "i[1] = new", "§8.26.5"),
+        ),
+        (
+            "package pk; virtual class V; endclass endpackage\nmodule top; pk::V v = new; endmodule\n".to_string(),
+            2,
+            "new;",
+            abstract_construction("new", "V", "v = new", "§8.21"),
+        ),
+        (
+            "virtual class V #(int P = 1); endclass\nmodule top; V#(2) v = new; endmodule\n".to_string(),
+            2,
+            "new;",
+            abstract_construction("new", "V", "v = new", "§8.21"),
+        ),
+        // Where the `new` is written makes no difference: in the abstract
+        // class itself and in a class derived from it.
+        (
+            "virtual class V; function V make(); V v = new; return v; endfunction endclass\nmodule top; endmodule\n".to_string(),
+            1,
+            "new;",
+            abstract_construction("new", "V", "v = new", "§8.21"),
+        ),
+        (
+            format!("{virtual_class}class D extends V; function void f(); V v; v = new; endfunction endclass\nmodule top; endmodule\n"),
+            2,
+            "new;",
+            abstract_construction("new", "V", "v = new", "§8.21"),
+        ),
+        // A virtual class extending a virtual class is abstract.
+        (
+            "virtual class A; endclass\nvirtual class B extends A; endclass\nmodule top; B b = new; endmodule\n".to_string(),
+            3,
+            "new;",
+            abstract_construction("new", "B", "b = new", "§8.21"),
+        ),
+        // A nested virtual class, named through the class that declares it.
+        (
+            "class Outer; virtual class Inner; endclass endclass\nmodule top; Outer::Inner i = new; endmodule\n".to_string(),
+            2,
+            "new;",
+            abstract_construction("new", "Inner", "i = new", "§8.21"),
+        ),
+        // A constructor declared `local` is not reported beside.
+        (
+            "virtual class V; local function new(); endfunction endclass\nmodule top; V v = new; endmodule\n".to_string(),
+            2,
+            "new;",
+            abstract_construction("new", "V", "v = new", "§8.21"),
+        ),
+        // A typed constructor call names the class it constructs (§8.8).
+        (
+            format!("{virtual_class}module top; V v; initial v = V::new; endmodule\n"),
+            2,
+            "new;",
+            abstract_construction("V::new", "V", "V::new", "§8.21, §8.8"),
+        ),
+        (
+            format!("{interface_class}module top; I i; initial i = I::new(); endmodule\n"),
+            2,
+            "new();",
+            interface_construction("I::new", "I", "I::new", "§8.26.5, §8.8"),
+        ),
+        (
+            format!("{interface_class}typedef I T;\nmodule top; T t; initial t = T::new(); endmodule\n"),
+            3,
+            "new();",
+            interface_construction("T::new", "I", "T::new", "§8.26.5, §8.8"),
+        ),
+        (
+            "package pk; virtual class V; endclass endpackage\nmodule top; pk::V v; initial v = pk::V::new(); endmodule\n".to_string(),
+            2,
+            "new();",
+            abstract_construction("pk::V::new", "V", "pk::V::new", "§8.21, §8.8"),
+        ),
+        (
+            "virtual class V #(int P = 1); endclass\nmodule top; V#(2) v; initial v = V#(2)::new(); endmodule\n".to_string(),
+            2,
+            "new();",
+            abstract_construction("V#(2)::new", "V", "V#(2)::new", "§8.21, §8.8"),
+        ),
+        (
+            format!("{virtual_class}module top; V v; initial v = $unit::V::new; endmodule\n"),
+            2,
+            "new;",
+            abstract_construction("$unit::V::new", "V", "$unit::V::new", "§8.21, §8.8"),
+        ),
+        // A typed call in a class derived from the abstract class.
+        (
+            format!("{virtual_class}class D extends V; function void f(); V v; v = V::new(); endfunction endclass\nmodule top; endmodule\n"),
+            2,
+            "new();",
+            abstract_construction("V::new", "V", "V::new", "§8.21, §8.8"),
+        ),
+    ] {
+        error_at(&program, line, at, &[&expected]);
+    }
+    // A class derived from an abstract class is constructed, and its
+    // constructor calls that of the base (§8.21).
+    clean(&resolve(concat!(
+        "virtual class V; function new(); endfunction endclass\n",
+        "class D extends V; function new(); super.new(); endfunction endclass\n",
+        "module top; D d = new; V v; initial begin v = d; d = D::new(); end endmodule\n",
+    )));
+    // With implicit constructors.
+    clean(&resolve(concat!(
+        "virtual class V; endclass\n",
+        "class D extends V; endclass\n",
+        "module top; D d = new; initial $display(d); endmodule\n",
+    )));
+    // An abstract handle holds a derived object.
+    clean(&resolve(concat!(
+        "virtual class A; endclass\n",
+        "class D extends A; endclass\n",
+        "module top; D d = new; A a; initial a = d; endmodule\n",
+    )));
+    // `new[3]` allocates an array of handles and a shallow copy calls no
+    // constructor (§8.12).
+    clean(&resolve(concat!(
+        "virtual class V; endclass\ninterface class I; endclass\n",
+        "module top; V v[]; V a; V b = new a; I i[]; initial begin v = new[3]; a = new b; i = new[2]; end endmodule\n",
+    )));
+    // A typed constructor call of a class that is not abstract.
+    clean(&resolve(concat!(
+        "class C; function new(); endfunction endclass\n",
+        "module top; C c = C::new; initial c = C::new(); endmodule\n",
+    )));
+}
+
+/// A `new` written in a generic class constructs the class each
+/// specialization of it that the design uses gives the type parameter
+/// (IEEE 1800 §8.21, §8.25, §8.26.5): an abstract class is reported where
+/// a specialization gives one, and a class no specialization of which is
+/// used is not read.
+#[test]
+fn a_new_in_a_generic_class_constructs_an_abstract_class_in_each_specialization_that_gives_one() {
+    let classes = "virtual class V; endclass\ninterface class I; endclass\nclass C; endclass\n";
+    let class = |default: &str, top: &str| {
+        format!("{classes}class Box #(type T={default});\n  T item = new;\nendclass\nmodule top; {top} endmodule\n")
+    };
+    // The default is abstract; the specialization used is not.
+    clean(&resolve(&class("V", "Box#(C) b = new;")));
+    // A specialization that gives a virtual class.
+    error_at(
+        &class("C", "Box#(V) b = new;"),
+        5,
+        "new;",
+        &[&abstract_construction("new", "V", "item = new", "§8.21")],
+    );
+    // The default specialization, used by the name of the class, gives an
+    // interface class.
+    error_at(
+        &class("I", "Box b = new;"),
+        5,
+        "new;",
+        &[&interface_construction("new", "I", "item = new", "§8.26.5")],
+    );
+    // Two specializations give an abstract class each: each is named.
+    let two = format!("{classes}class Box #(type T=C);\n  T item = new;\nendclass\nmodule top; Box#(V) a = new; Box#(I) b = new; endmodule\n");
+    let design = resolve(&two);
+    let reported = rendered(&design);
+    assert_eq!(reported.len(), 2, "{}", design.render());
+    for expected in [
+        format!(
+            "t.sv:5:12: error: {}",
+            abstract_construction("new", "V", "item = new", "§8.21")
+        ),
+        format!(
+            "t.sv:5:12: error: {}",
+            interface_construction("new", "I", "item = new", "§8.26.5")
+        ),
+    ] {
+        assert!(
+            reported.iter().any(|line| line.starts_with(&expected)),
+            "{reported:?}"
+        );
+    }
+    // A specialization that gives a class that may be constructed does not
+    // hide one that gives an abstract class.
+    error_at(
+        &class("C", "Box#(C) a = new; Box#(V) b = new;"),
+        5,
+        "new;",
+        &[&abstract_construction("new", "V", "item = new", "§8.21")],
+    );
+    // Assigned in a method of the class.
+    error_at(
+        &format!("{classes}class Box #(type T=C);\n  T item;\n  function void f(); item = new; endfunction\nendclass\nmodule top; Box#(V) b = new; endmodule\n"),
+        6,
+        "new;",
+        &[&abstract_construction("new", "V", "item = new", "§8.21")],
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&class("V", "initial $display(1);")));
+}
+
+/// The diagnostic of the typed constructor call `written`, in `text`, that
+/// constructs an object of the abstract `class` (IEEE 1800 §8.21, §8.26.5,
+/// §8.8).
+fn typed_construction(written: &str, class: &str, text: &str, interface: bool) -> String {
+    if interface {
+        format!(
+            "`{written}` constructs an object of the interface class `{class}`; an object of an interface class shall not be constructed (§8.26.5, §8.8) ({text})"
+        )
+    } else {
+        format!(
+            "`{written}` constructs an object of the virtual class `{class}`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({text})"
+        )
+    }
+}
+
+/// A generic class whose method reads `T::...`, and the module that uses
+/// one specialization of it: `body` replaces the statement of the method,
+/// at line 7.
+fn through_type_parameter(default: &str, body: &str, top: &str) -> String {
+    format!(
+        "virtual class V; endclass\ninterface class I; endclass\nclass C; endclass\nclass Box #(type T={default});\n  T item;\n  function void make();\n    {body}\n  endfunction\nendclass\nmodule top; {top} endmodule\n"
+    )
+}
+
+#[test]
+fn a_typed_constructor_call_through_a_type_parameter_is_read_in_each_specialization() {
+    // A typed constructor call `C::new` constructs an object of the class
+    // its scope names (§8.8). Where the scope is a type parameter of a
+    // generic class, the class is the one each specialization the design
+    // uses gives the parameter (§8.25), so an abstract class is reported
+    // where a specialization gives one (§8.21, §8.26.5) and nowhere else.
+    // Before, the parameter was reported as no scope.
+    let make = |default: &str, body: &str, top: &str| through_type_parameter(default, body, top);
+    // A class that may be constructed, with and without an argument list.
+    clean(&resolve(&make(
+        "C",
+        "item = T::new();",
+        "Box#(C) b = new; initial b.make();",
+    )));
+    clean(&resolve(&make(
+        "C",
+        "item = T::new;",
+        "Box#(C) b = new; initial b.make();",
+    )));
+    // The default specialization.
+    clean(&resolve(&make(
+        "C",
+        "item = T::new();",
+        "Box b = new; initial b.make();",
+    )));
+    // A specialization that gives a virtual class.
+    error_at(
+        &make(
+            "C",
+            "item = T::new();",
+            "Box#(V) b = new; initial b.make();",
+        ),
+        7,
+        "new()",
+        &[&typed_construction("T::new", "V", "T::new", false)],
+    );
+    // The default specialization gives an interface class.
+    error_at(
+        &make("I", "item = T::new();", "Box b = new; initial b.make();"),
+        7,
+        "new()",
+        &[&typed_construction("T::new", "I", "T::new", true)],
+    );
+    // Two specializations give an abstract class each: each is named.
+    let two = make(
+        "C",
+        "item = T::new();",
+        "Box#(V) a = new; Box#(I) b = new; initial begin a.make(); b.make(); end",
+    );
+    let design = resolve(&two);
+    let reported = rendered(&design);
+    assert_eq!(reported.len(), 2, "{}", design.render());
+    let column = two.lines().nth(6).unwrap().find("new").unwrap() + 1;
+    for expected in [
+        format!(
+            "t.sv:7:{column}: error: {}",
+            typed_construction("T::new", "V", "T::new", false)
+        ),
+        format!(
+            "t.sv:7:{column}: error: {}",
+            typed_construction("T::new", "I", "T::new", true)
+        ),
+    ] {
+        assert!(
+            reported.iter().any(|line| line.starts_with(&expected)),
+            "{reported:?}"
+        );
+    }
+    // A specialization that gives a class that may be constructed does not
+    // hide one that gives an abstract class.
+    error_at(
+        &make(
+            "C",
+            "item = T::new();",
+            "Box#(C) a = new; Box#(V) b = new; initial begin a.make(); b.make(); end",
+        ),
+        7,
+        "new()",
+        &[&typed_construction("T::new", "V", "T::new", false)],
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&make(
+        "V",
+        "item = T::new();",
+        "initial $display(1);",
+    )));
+    // In the initializer of a property of the class.
+    error_at(
+        "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C);\n  T item = T::new;\n  function void make(); endfunction\nendclass\nmodule top; Box#(V) b = new; endmodule\n",
+        4,
+        "new;",
+        &[&typed_construction("T::new", "V", "T::new", false)],
+    );
+    // The name of the call is the path, written without white space.
+    error_at(
+        &make("V", "item = T::new ();", "Box b = new; initial b.make();"),
+        7,
+        "new ()",
+        &[&typed_construction("T::new", "V", "T::new", false)],
+    );
+    // Through a typedef of the abstract class.
+    error_at(
+        "virtual class V; endclass\ntypedef V W;\nclass Box #(type T = W);\n  function void make(); T item; item = T::new(); endfunction\nendclass\nmodule top; Box b = new; endmodule\n",
+        4,
+        "new()",
+        &[&typed_construction("T::new", "V", "T::new", false)],
+    );
+    // A constructor declared `local` or `protected` in the class the
+    // parameter gives is called under §8.18: written outside that class,
+    // it is reported at the `new`.
+    for (qualifier, readers) in [
+        ("local", "in that class alone"),
+        ("protected", "in that class and in a class derived from it"),
+    ] {
+        error_at(
+            &format!(
+                "class C; {qualifier} function new(); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::new(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n"
+            ),
+            3,
+            "new()",
+            &[&format!(
+                "`new` is `{qualifier}` in the class `C`, so it is read {readers}, and this name is written in the class `Box` (T::new)"
+            )],
+        );
+    }
+    // A type that is no class is reported at the parameter.
+    error_at(
+        "class Box #(type T = int);\n  function void make(); T item; item = T::new(); endfunction\nendclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+        2,
+        "T::new",
+        &["`T` is `int`, which is not a scope; `::` needs a package, a type or a class (T::new)"],
+    );
+    // A named argument the constructor does not declare.
+    error_at(
+        "class C; function new(int y); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::new(.zzz(2)); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+        3,
+        "zzz",
+        &["argument `zzz` is not declared by `new`"],
+    );
+}
+
+#[test]
+fn a_member_is_reached_after_a_type_parameter_in_each_specialization() {
+    // After the name of a class, `::` reaches a class parameter, a typedef,
+    // a nested class and a static member; a member that is not static is
+    // reported outside the class (§8.10), and one that is `local` too
+    // (§8.18). Where the name is a type parameter of a generic class, the
+    // class is the one each specialization used gives the parameter
+    // (§8.25.1), so a member is read in each and one a class lacks is
+    // reported naming that class. Before, the parameter was reported as no
+    // scope.
+    let classes = concat!(
+        "class Base; static int s = 1; endclass\n",
+        "class C extends Base;\n",
+        "  parameter P = 3; static int S = 1; local static int l = 1;\n",
+        "  typedef int TD; class N; static int q = 2; endclass\n",
+        "  static function int f(int y); return y; endfunction\n",
+        "  int x; function int g(); return 5; endfunction\n",
+        "endclass\n",
+        "class D; endclass\n",
+    );
+    let make = |prefix: &str, body: &str, top: &str| {
+        format!(
+            "{classes}{prefix}class Box #(type T = C);\n  function void make();\n    {body}\n  endfunction\nendclass\nmodule top; {top} endmodule\n"
+        )
+    };
+    let plain = |body: &str, top: &str| make("", body, top);
+    let used = "Box#(C) b = new; initial b.make();";
+    // A class parameter, a static property, a static method, a nested
+    // class and its static property, a typedef used as a type, and a static
+    // member inherited from a base class.
+    clean(&resolve(&plain(
+        "T::TD d; int a; a = T::P; a = T::S; a = T::f(1); a = T::N::q; a = T::s; d = 1;",
+        used,
+    )));
+    // The default specialization, a typedef of the class and an enum, whose
+    // names are read after `::` as the type's are (§6.19).
+    clean(&resolve(&plain(
+        "int a; a = T::P;",
+        "Box b = new; initial b.make();",
+    )));
+    clean(&resolve(&make(
+        "typedef C CD;\n",
+        "int a; a = T::S;",
+        "Box#(CD) b = new; initial b.make();",
+    )));
+    clean(&resolve(&make(
+        "typedef enum { RED, BLUE } E;\n",
+        "int a; a = T::RED;",
+        "Box#(E) b = new; initial b.make();",
+    )));
+    // A parameterized class given as a specialization and as the default:
+    // what the parameter gives is the specialization, so its name needs
+    // none (§8.25.1).
+    for (given, top) in [
+        ("PC", "Box#(PC#(2)) b = new; initial b.make();"),
+        ("PC", "Box b = new; initial b.make();"),
+    ] {
+        clean(&resolve(&format!(
+            "class PC #(int P = 1); static int s; endclass\nclass Box #(type T = {given});\n  function void make(); int a; a = T::P; a = T::s; endfunction\nendclass\nmodule top; {top} endmodule\n"
+        )));
+    }
+    // A property and a method that are not static are read through an
+    // object, not after `::` outside the class (§8.10).
+    error_at(
+        &plain("int a; a = T::x;", used),
+        11,
+        "x;",
+        &["`x` is a property of the class `C` that is not static, so it is read through an object, not after `::` outside the class (T::x)"],
+    );
+    error_at(
+        &plain("int a; a = T::g();", used),
+        11,
+        "g()",
+        &["`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (T::g)"],
+    );
+    // A member the class does not declare.
+    error_at(
+        &plain("int a; a = T::zzz;", used),
+        11,
+        "zzz",
+        &["`zzz` is not declared in class `C` (T::zzz)"],
+    );
+    // A static member declared `local` is not read outside the class (§8.18).
+    error_at(
+        &plain("int a; a = T::l;", used),
+        11,
+        "l;",
+        &["`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (T::l)"],
+    );
+    // A named argument the static method does not declare.
+    error_at(
+        &plain("int a; a = T::f(.zzz(1));", used),
+        11,
+        "zzz",
+        &["argument `zzz` is not declared by `f`"],
+    );
+    // Two specializations: the member is read in each, and the class that
+    // lacks it is named.
+    let two = plain(
+        "int a; a = T::P;",
+        "Box#(C) a = new; Box#(D) b = new; initial begin a.make(); b.make(); end",
+    );
+    let design = resolve(&two);
+    let reported = rendered(&design);
+    assert_eq!(reported.len(), 1, "{}", design.render());
+    assert!(
+        reported[0].contains("`P` is not declared in class `D` (T::P)"),
+        "{reported:?}"
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&plain(
+        "int a; a = T::zzz;",
+        "initial $display(1);",
+    )));
+}
+
+#[test]
+fn a_type_parameter_of_a_module_qualifies_the_names_after_it_in_each_instance() {
+    // The body of a module with a type parameter is elaborated in each of
+    // its instantiations, with the arguments its own instantiation gives
+    // (§6.20.3): what `T::` reaches is read in each instance the name is
+    // read in, as a member of the body is.
+    clean(&resolve(concat!(
+        "class C; parameter P = 3; endclass\n",
+        "module m #(type T = C); int a; initial a = T::P; endmodule\n",
+        "module top; m#(C) u(); endmodule\n",
+    )));
+    // The specialization written at the instantiation.
+    clean(&resolve(concat!(
+        "class C #(int P = 1); endclass\n",
+        "module m #(type T = C#(1)); int a; initial a = T::P; endmodule\n",
+        "module top; m#(C#(2)) u(); endmodule\n",
+    )));
+    // A member the class given in one instance lacks is reported there.
+    error_at(
+        concat!(
+            "class C; endclass\n",
+            "module m #(type T = C); int a; initial a = T::P; endmodule\n",
+            "module top; m#(C) u(); endmodule\n",
+        ),
+        2,
+        "P;",
+        &["`P` is not declared in class `C` (T::P)"],
+    );
+    // A typed constructor call in each instance: the instance that gives
+    // an abstract class is reported, and the one that does not is read.
+    error_at(
+        concat!(
+            "virtual class V; endclass\nclass C; endclass\n",
+            "module m #(type T = C); T item; initial item = T::new(); endmodule\n",
+            "module top; m#(C) a(); m#(V) b(); endmodule\n",
+        ),
+        3,
+        "new()",
+        &[&typed_construction("T::new", "V", "T::new", false)],
+    );
+    // A typedef of a built-in type is no scope, as before.
+    error_at(
+        "module top; typedef int T; int a; initial a = T::new(); endmodule\n",
+        1,
+        "T::new",
+        &["`T` is a type; `::` needs a package, a type or a class (T::new)"],
+    );
+}
+
+#[test]
+fn a_deferred_scope_updates_the_path_in_its_own_file() {
+    let qualified = concat!(
+        "class C; static int P; endclass\n",
+        "module m #(type T = C); int value; initial value = T::P; endmodule\n",
+        "module top; m#(C) u(); endmodule\n",
+    );
+    let prefix = "module other; int x, value; initial value = ";
+    let offset = qualified.find("T::P").unwrap();
+    let bare = format!(
+        "{prefix}{}x; endmodule\n",
+        " ".repeat(offset - prefix.len())
+    );
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", &bare),
+        SourceFile::systemverilog("b.sv", qualified),
+    ]);
+    clean(&design);
+    let x = reference(&design, "x");
+    let qualified = reference(&design, "T::P");
+    assert_eq!(x.node.text_range().start, qualified.node.text_range().start);
+    assert_eq!(design.file_name(x.file), "a.sv");
+    assert_eq!(design.file_name(qualified.file), "b.sv");
+    assert_eq!(
+        x.target,
+        Some(Target::Symbol(
+            design.lookup(body(&design, "other"), "x").unwrap()
+        ))
+    );
+    assert_eq!(
+        qualified.target,
+        Some(Target::Symbol(
+            design.lookup(body(&design, "C"), "P").unwrap()
+        ))
+    );
+}
+
+#[test]
+fn a_deferred_scope_carries_class_arguments_through_a_static_property() {
+    let program = concat!(
+        "class A; int a; endclass\n",
+        "class B; int b; endclass\n",
+        "class C #(type U = A); static U obj; endclass\n",
+        "class Box #(type T = C#(B));\n",
+        "  function int read(); return T::obj.b; endfunction\n",
+        "endclass\n",
+        "module top; Box#(C#(B)) box = new; initial $display(box.read()); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let b = design.lookup(body(&design, "B"), "b").unwrap();
+    assert_eq!(target(&design, "T::obj.b"), Target::Member(b));
+
+    let design = resolve(&program.replace("T::obj.b", "T::obj.a"));
+    one_error(&design, &["has no member `a`", "(T::obj.a)"]);
+    assert_eq!(reference(&design, "T::obj.a").target, None);
+}
+
+#[test]
+fn a_deferred_scope_rejects_an_array_of_class_handles() {
+    let program = concat!(
+        "class C; endclass\n",
+        "typedef C A[2];\n",
+        "class Box #(type T = C);\n",
+        "  function void make(); C x; x = T::new(); endfunction\n",
+        "endclass\n",
+        "module top; Box#(A) box = new; initial box.make(); endmodule\n",
+    );
+    error_at(
+        program,
+        4,
+        "T::new",
+        &["`T` is an array type, which is not a scope"],
+    );
+    assert_eq!(reference(&resolve(program), "T::new").target, None);
+}
+
+#[test]
+fn a_deferred_scope_keeps_the_targets_of_module_instances_in_order() {
+    let classes = "class C; static int P; endclass\nclass D; static int P; endclass\n";
+    let module = "module m #(type T = C); int value; initial value = T::P; endmodule\n";
+    for (first, second) in [("D", "C"), ("C", "C")] {
+        let design = resolve(&format!(
+            "{classes}{module}module top; m#({first}) u(); m#({second}) v(); endmodule"
+        ));
+        clean(&design);
+        let class_target = |class| {
+            Some(Target::Symbol(
+                design.lookup(body(&design, class), "P").unwrap(),
+            ))
+        };
+        let qualified = reference(&design, "T::P");
+        assert_eq!(qualified.target, class_target(first));
+        assert_eq!(qualified.instance, None);
+        if first == second {
+            assert!(qualified.sites.is_empty());
+        } else {
+            assert_eq!(
+                qualified.sites,
+                [
+                    Site {
+                        instance: instance_at(&design, "top.u"),
+                        target: class_target(first),
+                        descended: None,
+                    },
+                    Site {
+                        instance: instance_at(&design, "top.v"),
+                        target: class_target(second),
+                        descended: None,
+                    },
+                ]
+            );
+        }
+    }
+
+    let design = resolve(&format!(
+        "{classes}class Missing; endclass\n{module}module top; m#(Missing) u(); m#(D) v(); endmodule"
+    ));
+    one_error(&design, &["`P` is not declared in class `Missing`"]);
+    let qualified = reference(&design, "T::P");
+    assert_eq!(qualified.target, None);
+    assert_eq!(qualified.sites.len(), 2);
+    assert_eq!(qualified.sites[0].instance, instance_at(&design, "top.u"));
+    assert_eq!(qualified.sites[0].target, None);
+    assert_eq!(qualified.sites[1].instance, instance_at(&design, "top.v"));
+    assert_eq!(
+        qualified.sites[1].target,
+        Some(Target::Symbol(
+            design.lookup(body(&design, "D"), "P").unwrap()
+        ))
+    );
+}
+
+#[test]
+fn a_deferred_scope_uses_the_first_successful_class_specialization() {
+    let design = resolve(concat!(
+        "class C; endclass\n",
+        "class D; static int P; endclass\n",
+        "class Box #(type T = C); function int read(); return T::P; endfunction endclass\n",
+        "module top; Box#(C) c = new; Box#(D) d = new; endmodule\n",
+    ));
+    one_error(&design, &["`P` is not declared in class `C`"]);
+    let qualified = reference(&design, "T::P");
+    assert_eq!(
+        qualified.target,
+        Some(Target::Symbol(
+            design.lookup(body(&design, "D"), "P").unwrap()
+        ))
+    );
+    assert!(qualified.sites.is_empty());
+}
+
+#[test]
+fn a_member_selected_through_a_type_parameter_is_checked_against_the_specialization() {
+    let program = |given: &str| {
+        resolve(&format!(
+            "class B #(int N=0);\n\
+             protected function new(); endfunction\n\
+             int field;\n\
+             endclass\n\
+             class D #(type T=B#(2)) extends B#(1);\n\
+             function B#(2) make(); return T::new(); endfunction\n\
+             function int get(); return T::field; endfunction\n\
+             endclass\n\
+             module top; D#({given}) d; endmodule\n"
+        ))
+    };
+    let messages = rendered(&program("B#(2)"));
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages[0].contains("`new` is `protected` in the class `B`"));
+    assert!(messages[1].contains("the implicit object belongs to a different specialization"));
+    clean(&program("B#(1)"));
+}
+
+#[test]
+fn a_package_type_parameter_qualifies_a_path() {
+    let program = |member: &str| {
+        resolve(&format!(
+            "class C; static int P; endclass\n\
+             package p; parameter type T=C;\n\
+             function int f(); return T::{member}; endfunction\n\
+             endpackage\n\
+             module top; initial $display(p::f()); endmodule\n"
+        ))
+    };
+    let design = program("P");
+    clean(&design);
+    assert_eq!(
+        target(&design, "T::P"),
+        Target::Symbol(design.lookup(body(&design, "C"), "P").unwrap())
+    );
+    one_error(
+        &program("missing"),
+        &["`missing` is not declared in class `C`"],
+    );
+}
+
+#[test]
+fn a_type_read_through_a_type_parameter_is_given_to_an_instance_in_each_instantiation() {
+    // A type parameter of an element may be given a type named through a
+    // type parameter of the element that instantiates it, `child #(.U(T::TD))`
+    // in `m #(type T)` (IEEE 1800 §6.20.3): `U` is the type `TD` names in the
+    // class each instantiation of `m` gives `T`, so a member of a value of
+    // that type is read in each instance of `child` with the arguments its
+    // own instantiation gives (§23.3.2.1), as a type written through a
+    // typedef is. By name as by position, in the default of `m` and within
+    // a generate block of it. Before, the override was reported as
+    // unsupported.
+    let member = |design: &Design, typedef: &str, name: &str| {
+        let item = design.symbols_of(design.unit())[typedef];
+        let fields = design.symbol(item).members.unwrap();
+        Target::Member(design.symbols_of(fields)[name])
+    };
+    let program = |body: &str, instantiations: &str, read: &str| {
+        format!(
+            "typedef struct packed {{int a; int b;}} s_t;\n\
+             typedef struct packed {{int c; int d;}} t_t;\n\
+             class C; typedef s_t TD; endclass\n\
+             class D; typedef t_t TD; endclass\n\
+             module child #(type U = int); U v; endmodule\n\
+             module m #(type T = C); {body} endmodule\n\
+             module top; {instantiations} int y = {read}; endmodule\n"
+        )
+    };
+    let named = "child #(.U(T::TD)) u();";
+    for (body, instantiations, read, typedef, name) in [
+        (named, "m a();", "a.u.v.a", "s_t", "a"),
+        (named, "m a();", "a.u.v.b", "s_t", "b"),
+        (named, "m #(D) b();", "b.u.v.c", "t_t", "c"),
+        (named, "m #(D) b(); m a();", "a.u.v.a", "s_t", "a"),
+        (named, "m #(D) b(); m a();", "b.u.v.d", "t_t", "d"),
+        ("child #(T::TD) u();", "m #(D) b();", "b.u.v.c", "t_t", "c"),
+        (
+            "if (1) begin : g child #(.U(T::TD)) u(); end",
+            "m a();",
+            "a.g.u.v.b",
+            "s_t",
+            "b",
+        ),
+    ] {
+        let design = resolve(&program(body, instantiations, read));
+        clean(&design);
+        assert_eq!(
+            target(&design, read),
+            member(&design, typedef, name),
+            "{instantiations} {read}"
+        );
+    }
+    for (instantiations, read, lacking) in [
+        ("m a();", "a.u.v.c", "c"),
+        ("m #(D) b(); m a();", "b.u.v.a", "a"),
+    ] {
+        let program = program(named, instantiations, read);
+        member_reported(
+            &program,
+            7,
+            read,
+            lacking,
+            format!("`v` is a variable and has no member `{lacking}` ({read})"),
+        );
+    }
+}
+
+#[test]
+fn a_dependent_type_override_uses_the_specialization_named_by_an_alias() {
+    use nested_type_actual::{specialized_parameter, specialized_typedef, TWO_TYPEDEF_INSTANCES};
+
+    for program in [
+        specialized_typedef("T::Via::TD", TWO_TYPEDEF_INSTANCES),
+        specialized_parameter(),
+    ] {
+        let design = resolve(&program);
+        clean(&design);
+        for (path, class, field) in [("a.u.v.b", "B", "b"), ("d.u.v.b2", "B2", "b2")] {
+            assert_eq!(
+                target(&design, path),
+                Target::Member(symbol_of(&design, class, field))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_dependent_type_override_uses_the_default_specialization_named_by_a_typedef() {
+    use nested_type_actual::default_specialization;
+
+    clean(&resolve(&default_specialization("")));
+    one_error(
+        &resolve(&default_specialization("int value = U::p;")),
+        &["`U` is `int`, which is not a scope"],
+    );
+}
+
+#[test]
+fn a_dependent_type_override_requires_a_specialization_on_a_bare_class_qualifier() {
+    let program = nested_type_actual::bare_class();
+    one_error_at(&program, 6, "Inner::TD", &[
+        "`Inner` is a parameterized class; outside the class, `::` needs a specialization, `Inner#()` or `Inner#(...)`".to_owned(),
+    ]);
+}
+
+#[test]
+fn a_dependent_type_override_needs_a_specialization_only_before_the_scope_operator() {
+    // A bare parameterized class before `::` names no specialization outside
+    // the class (IEEE 1800 §8.25.1): the override gives the child no type, so
+    // `v` has no member of the class's default. As the last name of the path
+    // the class is the type the override names, with its defaults when it
+    // writes no assignment and with what its assignment gives when it does.
+    let program = |actual: &str, read: &str| {
+        format!(
+            "class B; int b; endclass\n\
+             class B2; int b2; endclass\n\
+             class C; class Inner #(type X = B); typedef X TD; X f; endclass endclass\n\
+             module child #(type U = byte); U v; endmodule\n\
+             module m #(type T = C); child #(.U({actual})) u(); endmodule\n\
+             module top; m a(); int value = {read}; endmodule\n"
+        )
+    };
+    let refused = program("T::Inner::TD", "a.u.v.b");
+    let column =
+        |line: usize, at: &str| refused.lines().nth(line - 1).unwrap().find(at).unwrap() + 1;
+    assert_eq!(
+        rendered(&resolve(&refused)),
+        [
+            format!(
+                "t.sv:5:{}: error: `Inner` is a parameterized class; outside the class, `::` needs a specialization, `Inner#()` or `Inner#(...)` (T::Inner::TD)",
+                column(5, "Inner::TD")
+            ),
+            format!(
+                "t.sv:6:{}: error: `v` is a variable and has no member `b` (a.u.v.b)",
+                column(6, "b;")
+            ),
+        ]
+    );
+    for (actual, read, class, field) in [
+        ("T::Inner", "a.u.v.f.b", "B", "b"),
+        ("T::Inner#(B2)", "a.u.v.f.b2", "B2", "b2"),
+        ("T::Inner#()::TD", "a.u.v.b", "B", "b"),
+        ("T::Inner#(B2)::TD", "a.u.v.b2", "B2", "b2"),
+    ] {
+        let design = resolve(&program(actual, read));
+        clean(&design);
+        assert_eq!(
+            target(&design, read),
+            Target::Member(symbol_of(&design, class, field)),
+            "{actual}"
+        );
+    }
+}
+
+#[test]
+fn a_dependent_type_override_refuses_an_array_alias_before_the_scope_operator() {
+    use nested_type_actual::{array_parameter, array_typedef};
+
+    // The scope of an array's element qualifies no path (IEEE 1800 §8.23):
+    // the alias is reported where it is written, and the override gives the
+    // child no type, so `v` has no member of the element's class.
+    for (program, qualifier) in [
+        (array_typedef("typedef Box#(B) Via[2];"), "Via"),
+        (array_typedef("typedef Box#(B) Via[$];"), "Via"),
+        (
+            array_typedef("typedef Box#(B) Arr[2]; typedef Arr Via;"),
+            "Via",
+        ),
+        (array_parameter(), "Y"),
+    ] {
+        let column =
+            |line: usize, at: &str| program.lines().nth(line - 1).unwrap().find(at).unwrap() + 1;
+        let path = format!("T::{qualifier}::TD");
+        assert_eq!(
+            rendered(&resolve(&program)),
+            [
+                format!(
+                    "t.sv:6:{}: error: `{qualifier}` is an array type, which is not a scope; `::` needs a package, a type or a class ({path})",
+                    column(6, &format!("{qualifier}::TD"))
+                ),
+                format!(
+                    "t.sv:7:{}: error: `v` is a variable and has no member `b` (a.u.v.b)",
+                    column(7, "b;")
+                ),
+            ],
+            "{program}"
+        );
+    }
+}
+
+#[test]
+fn a_value_read_through_a_type_parameter_is_not_a_type_actual() {
+    // An override gives a type parameter a type (IEEE 1800 §6.20.3): a static
+    // variable or a class parameter named through a type parameter of the
+    // instantiating element is refused, naming the path and what its last
+    // name is, as the name through its class is; a member the class lacks is
+    // reported in the instantiations whose class lacks it, and a type that
+    // is no scope at the parameter. Each is reported once, however many
+    // instantiations read it.
+    let program = |class: &str, member: &str, given: &str| {
+        format!(
+            "class C; {class} endclass\n\
+             module child #(type U = int); endmodule\n\
+             module m #(type T = C); child #(.U(T::{member})) u(); endmodule\n\
+             module top; {given} endmodule\n"
+        )
+    };
+    let members = "static int P; parameter Q = 1;";
+    for (member, what) in [("P", "a variable"), ("Q", "a parameter")] {
+        one_error_at(
+            &program(members, member, "m a(), a2();"),
+            3,
+            &format!("{member}))"),
+            &[format!("`T::{member}` is {what}, not a type")],
+        );
+    }
+    error_at(
+        &program(members, "TD", "m #(C) a(), a2();"),
+        3,
+        "TD",
+        &["`TD` is not declared in class `C` (T::TD)"],
+    );
+    one_error(
+        &resolve(concat!(
+            "module child #(type U = int); endmodule\n",
+            "module m #(type T = int); child #(.U(T::TD)) u(); endmodule\n",
+            "module top; m a(); endmodule\n",
+        )),
+        &["`T` is `int`, which is not a scope; `::` needs a package, a type or a class (T::TD)"],
+    );
+}
+
+#[test]
+fn a_type_read_through_a_type_parameter_is_reported_where_no_instantiation_gives_it() {
+    // A class parameter assignment and a type parameter default are not read
+    // in an instantiation that gives the parameter its type: a type named
+    // through a type parameter there is reported as unsupported.
+    one_error(
+        &resolve(concat!(
+            "class R; endclass\n",
+            "class C; typedef R TD; endclass\n",
+            "class Box #(type U = R); endclass\n",
+            "class D #(type T = C); Box #(T::TD) b; endclass\n",
+            "module top; initial $display(1); endmodule\n",
+        )),
+        &["a type read through a type parameter is not supported yet (T::TD)"],
+    );
+    one_error(
+        &resolve(concat!(
+            "class R; endclass\n",
+            "class C; typedef R TD; endclass\n",
+            "class D #(type T = C, type V = T::TD); V v; endclass\n",
+            "module top; D d = new; endmodule\n",
+        )),
+        &["a type read through a type parameter is not supported yet (T::TD)"],
+    );
+}
+
+#[test]
+fn a_class_named_through_a_type_parameter_is_given_to_an_instance_in_each_instantiation() {
+    // The type named through the type parameter may be a class (IEEE 1800
+    // §6.20.3): a handle of the type given through it has the members of
+    // that class, in each instantiation of the element it is given to, and
+    // lacks the others.
+    let design = resolve(concat!(
+        "class R; static int P; endclass\n",
+        "class S; static int Q; endclass\n",
+        "class C; typedef R TD; endclass\n",
+        "class D; typedef S TD; endclass\n",
+        "module child #(type U = R); U h; endmodule\n",
+        "module m #(type T = C); child #(.U(T::TD)) u(); endmodule\n",
+        "module top; m a(); m #(D) b(); int y; initial y = a.u.h.P + b.u.h.Q; endmodule\n",
+    ));
+    clean(&design);
+    let property =
+        |class: &str, name: &str| Target::Member(design.symbols_of(body(&design, class))[name]);
+    assert_eq!(target(&design, "a.u.h.P"), property("R", "P"));
+    assert_eq!(target(&design, "b.u.h.Q"), property("S", "Q"));
+    one_error(
+        &resolve(concat!(
+            "class R; static int P; endclass\n",
+            "class S; static int Q; endclass\n",
+            "class C; typedef R TD; endclass\n",
+            "class D; typedef S TD; endclass\n",
+            "module child #(type U = R); U h; endmodule\n",
+            "module m #(type T = C); child #(.U(T::TD)) u(); endmodule\n",
+            "module top; m #(D) b(); int y; initial y = b.u.h.P; endmodule\n",
+        )),
+        &["`h` is a variable and has no member `P` (b.u.h.P)"],
+    );
+}
+
+/// A program whose module `m` gives `child` a type through its type
+/// parameter `T`, which names the class `Outer` and so its nested class
+/// `Inner #(inner)`: `header` continues the parameters of `m`, `body` is
+/// what `m` instantiates, and `top` reads `read` beside `instantiations`.
+fn through_a_specialized_class(
+    inner: &str,
+    header: &str,
+    body: &str,
+    instantiations: &str,
+    read: &str,
+) -> String {
+    format!(
+        "typedef struct packed {{int a; int b;}} s_t;\n\
+         typedef struct packed {{int c; int d;}} t_t;\n\
+         class Outer;\n\
+         class Inner #({inner}); typedef X TD; static int V; endclass\n\
+         endclass\n\
+         class Other;\n\
+         class Inner #(type Z = int, type X = s_t); typedef X TD; endclass\n\
+         endclass\n\
+         module child #(type U = int); U v; endmodule\n\
+         module m #(type T = Outer{header}); {body} endmodule\n\
+         module top; {instantiations} int y = {read}; endmodule\n"
+    )
+}
+
+#[test]
+fn a_type_read_through_a_specialized_class_of_a_type_parameter_is_given_to_an_instance() {
+    // A name of the path an override names its type through may write a
+    // parameter assignment, `child #(.U(T::Inner#(X)::TD))` in `m #(type T)`
+    // (IEEE 1800 §6.20.3, §8.25.1): `U` is the type `TD` names in that
+    // specialization of the class `Inner` of the class each instantiation
+    // of `m` gives `T`, so a member of a value of that type is read in the
+    // instance of `child`. Two specializations give two instances their own
+    // types; an argument that forwards a type parameter of `m` gives what
+    // each instance of `m` gives that parameter; the empty assignment gives
+    // the default; an argument goes to the parameter it names or the one at
+    // its position in the class the instantiation selects, a value
+    // parameter beside it. Before, each was reported as unsupported.
+    let member = |design: &Design, typedef: &str, name: &str| {
+        let item = design.symbols_of(design.unit())[typedef];
+        let fields = design.symbol(item).members.unwrap();
+        Target::Member(design.symbols_of(fields)[name])
+    };
+    let default = "type X = int";
+    let two = "child #(.U(T::Inner#(s_t)::TD)) u1(); child #(.U(T::Inner#(t_t)::TD)) u2();";
+    let forwarded = "child #(.U(T::Inner#(A)::TD)) u();";
+    let given = "child #(.U(T::Inner#(t_t)::TD)) u();";
+    let valued = "int N = 1, type X = int";
+    for (inner, header, body, instantiations, read, typedef, name) in [
+        (default, "", two, "m a();", "a.u1.v.b", "s_t", "b"),
+        (default, "", two, "m a();", "a.u2.v.d", "t_t", "d"),
+        (
+            default,
+            ", type A = s_t",
+            forwarded,
+            "m a(); m #(.A(t_t)) b();",
+            "a.u.v.a",
+            "s_t",
+            "a",
+        ),
+        (
+            default,
+            ", type A = s_t",
+            forwarded,
+            "m a(); m #(.A(t_t)) b();",
+            "b.u.v.c",
+            "t_t",
+            "c",
+        ),
+        (
+            "type X = s_t",
+            "",
+            "child #(.U(T::Inner#()::TD)) u();",
+            "m a();",
+            "a.u.v.a",
+            "s_t",
+            "a",
+        ),
+        (
+            valued,
+            "",
+            "child #(.U(T::Inner#(.X(t_t), .N(2))::TD)) u();",
+            "m a();",
+            "a.u.v.c",
+            "t_t",
+            "c",
+        ),
+        (
+            valued,
+            "",
+            "child #(.U(T::Inner#(3, s_t)::TD)) u();",
+            "m a();",
+            "a.u.v.a",
+            "s_t",
+            "a",
+        ),
+        (
+            default,
+            "",
+            "child #(T::Inner#(t_t)::TD) u();",
+            "m a();",
+            "a.u.v.d",
+            "t_t",
+            "d",
+        ),
+        (
+            default,
+            "",
+            "if (1) begin : g child #(.U(T::Inner#(t_t)::TD)) u(); end",
+            "m a();",
+            "a.g.u.v.c",
+            "t_t",
+            "c",
+        ),
+        // The argument at the first position is given to `X` in the class
+        // `Outer` gives, and to `Z` in the one `Other` gives, whose `X`
+        // keeps its default.
+        (
+            default,
+            "",
+            given,
+            "m a(); m #(Other) b();",
+            "a.u.v.c",
+            "t_t",
+            "c",
+        ),
+        (
+            default,
+            "",
+            given,
+            "m a(); m #(Other) b();",
+            "b.u.v.a",
+            "s_t",
+            "a",
+        ),
+    ] {
+        let program = through_a_specialized_class(inner, header, body, instantiations, read);
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            target(&design, read),
+            member(&design, typedef, name),
+            "{body} {instantiations} {read}"
+        );
+    }
+    for (inner, header, body, instantiations, read, lacking) in [
+        (default, "", two, "m a();", "a.u1.v.c", "c"),
+        (default, "", two, "m a();", "a.u2.v.a", "a"),
+        (
+            default,
+            ", type A = s_t",
+            forwarded,
+            "m a(); m #(.A(t_t)) b();",
+            "b.u.v.a",
+            "a",
+        ),
+        (
+            "type X = s_t",
+            "",
+            "child #(.U(T::Inner#()::TD)) u();",
+            "m a();",
+            "a.u.v.c",
+            "c",
+        ),
+        (default, "", given, "m a(); m #(Other) b();", "b.u.v.c", "c"),
+    ] {
+        let program = through_a_specialized_class(inner, header, body, instantiations, read);
+        member_reported(
+            &program,
+            11,
+            read,
+            lacking,
+            format!("`v` is a variable and has no member `{lacking}` ({read})"),
+        );
+    }
+}
+
+#[test]
+fn a_dependent_class_override_binds_the_final_class_in_each_instance() {
+    let program = nested_type_actual::class_override(
+        "type X = s_t",
+        "child #(.U(T::Inner#(.X(A)))) u(); child #(.U(T::Inner#())) v();",
+        "m a(); m #(Outer, d_t) b();",
+        "a.u.h.f.c + b.u.h.f.d + a.v.h.f.a",
+    );
+    let design = resolve(&program);
+    clean(&design);
+    for (read, ty, field) in [
+        ("a.u.h.f.c", "t_t", "c"),
+        ("b.u.h.f.d", "d_t", "d"),
+        ("a.v.h.f.a", "s_t", "a"),
+    ] {
+        let symbol = design.symbols_of(design.unit())[ty];
+        let fields = design.symbol(symbol).members.unwrap();
+        assert_eq!(
+            target(&design, read),
+            Target::Member(design.symbols_of(fields)[field])
+        );
+    }
+    assert_eq!(
+        design
+            .references()
+            .iter()
+            .filter(|r| r.node.text() == "A")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_dependent_class_override_checks_the_final_class_arguments() {
+    let program = |actual: &str, read: &str| {
+        nested_type_actual::class_override(
+            "type X",
+            &format!("child #(.U(T::Inner#({actual}))) u();"),
+            "m a();",
+            read,
+        )
+    };
+    clean(&resolve(&program("t_t", "a.u.h.f.c")));
+    one_error(
+        &resolve(&program("Missing", "0")),
+        &["`Missing` is not declared"],
+    );
+    one_error(
+        &resolve(&program("", "0")),
+        &["`Inner` has no default specialization", "(Inner#())"],
+    );
+    one_error(
+        &resolve(&program("t_t, byte", "0")),
+        &["`Inner` has 1 overridable parameter and its assignment gives more"],
+    );
+}
+
+#[test]
+fn a_dependent_class_override_reports_what_an_inline_argument_declares_once() {
+    // A struct, a union or an enum written in place as the argument of the
+    // final class declares its members where it is written (IEEE 1800 §7.2,
+    // §7.3, §6.19). What declaring them reports is said once, at the
+    // declaration, however many instances read the override, as when the
+    // class is named without the type parameter.
+    let variable = "`z` is already declared in this scope as a variable";
+    let literal = "`Z` is already declared in this scope as an enum literal";
+    let range = "expanding the range of enum literal `Z` requires constant evaluation";
+    let program = |qualifier: &str, actual: &str, read: &str| {
+        nested_type_actual::class_override(
+            "type X",
+            &format!("child #(.U({qualifier}::Inner#({actual}))) u();"),
+            "m a(), b();",
+            read,
+        )
+    };
+    for (actual, read, at, expected) in [
+        (
+            "struct packed {int z; int z;}",
+            "a.u.h.f.z",
+            "z;}",
+            variable,
+        ),
+        ("union packed {int z; int z;}", "a.u.h.f.z", "z;}", variable),
+        ("enum {Z, Z}", "a.u.h.f", "Z}", literal),
+        ("enum {Z[2]}", "a.u.h.f", "[2]", range),
+        (
+            ".X(struct packed {int z; int z;})",
+            "a.u.h.f.z",
+            "z;}",
+            variable,
+        ),
+        // The argument of a class the argument names declares its own.
+        (
+            "Outer::Inner#(struct packed {int z; int z;})",
+            "a.u.h.f.f.z",
+            "z;}",
+            variable,
+        ),
+    ] {
+        for qualifier in ["T", "Outer"] {
+            one_error_at(
+                &program(qualifier, actual, read),
+                6,
+                at,
+                &[expected.to_owned()],
+            );
+        }
+    }
+    // A member declared once is the one a name read through the child names.
+    for qualifier in ["T", "Outer"] {
+        let design = resolve(&program(
+            qualifier,
+            "struct packed {int z; int w;}",
+            "a.u.h.f.w + b.u.h.f.z",
+        ));
+        clean(&design);
+        for (read, field) in [("a.u.h.f.w", "w"), ("b.u.h.f.z", "z")] {
+            let Target::Member(member) = target(&design, read) else {
+                panic!("{read} names a member");
+            };
+            assert_eq!(design.symbol(member).name, field, "{qualifier} {read}");
+        }
+    }
+    // A class named before the last name of the path is given its argument
+    // the same way, `T::Inner#(X)::TD`.
+    one_error_at(
+        &through_a_specialized_class(
+            "type X = s_t",
+            "",
+            "child #(.U(T::Inner#(struct packed {int z; int z;})::TD)) u();",
+            "m a(), b();",
+            "a.u.v.z",
+        ),
+        10,
+        "z;}",
+        &[variable.to_owned()],
+    );
+}
+
+#[test]
+fn an_override_through_a_specialized_class_of_a_type_parameter_names_a_type() {
+    // The example of the form (IEEE 1800 §6.20.3, §8.25.1): the override
+    // resolves to the typedef of the nested class, as one written without a
+    // parameter assignment does, and nothing is reported; the empty
+    // assignment, which names the default specialization, is read alike. A
+    // member that names a value is still refused as not a type, naming the
+    // path and what its last name is, once however many instantiations
+    // read it.
+    let program = |members: &str, assignment: &str, member: &str, instantiations: &str| {
+        format!(
+            "class Outer;\n\
+             class Inner #(type X = int);\n\
+             typedef X TD;{members}\n\
+             endclass\n\
+             endclass\n\
+             module child #(type U = int); U v; endmodule\n\
+             module m #(type T = Outer); child #(.U(T::Inner{assignment}::{member})) u(); endmodule\n\
+             module top; {instantiations} endmodule\n"
+        )
+    };
+    for assignment in ["#(byte)", "#()", "#(.X(byte))"] {
+        let design = resolve(&program("", assignment, "TD", "m a();"));
+        clean(&design);
+        let Target::Symbol(outer) = target(&design, "Outer") else {
+            panic!("`Outer` names a class");
+        };
+        let SymbolKind::Element(outer) = design.symbol(outer).kind else {
+            panic!("`Outer` names a class");
+        };
+        let inner = design.symbols_of(design.element_by_id(outer).scope)["Inner"];
+        let SymbolKind::Element(inner) = design.symbol(inner).kind else {
+            panic!("`Inner` names a class");
+        };
+        assert_eq!(
+            target(&design, &format!("T::Inner{assignment}::TD")),
+            Target::Symbol(design.symbols_of(design.element_by_id(inner).scope)["TD"]),
+            "{assignment}"
+        );
+    }
+    for (members, member, what) in [
+        (" static int V;", "V", "a variable"),
+        (" parameter Q = 1;", "Q", "a parameter"),
+    ] {
+        one_error_at(
+            &program(members, "#(byte)", member, "m a(), a2();"),
+            7,
+            &format!("{member}))"),
+            &[format!("`T::Inner::{member}` is {what}, not a type")],
+        );
+    }
+}
+
+#[test]
+fn a_type_read_through_a_specialized_class_of_a_type_parameter_is_given_to_a_bound_instance() {
+    // The instantiation of a `bind` directive is read in its target scope
+    // (IEEE 1800 §23.11), so its override names a specialization of the
+    // nested class of the class each instance of the target gives the type
+    // parameter, with the argument that instance gives (§6.20.3, §8.25.1).
+    let program = |read: &str| {
+        format!(
+            "typedef struct packed {{int a; int b;}} s_t;\n\
+             typedef struct packed {{int c; int d;}} t_t;\n\
+             class Outer;\n\
+             class Inner #(type X = int); typedef X TD; endclass\n\
+             endclass\n\
+             module child #(type U = int); U v; endmodule\n\
+             module m #(type T = Outer, type A = t_t); endmodule\n\
+             module top; m a(); m #(.A(s_t)) b(); int y = {read}; endmodule\n\
+             bind m child #(.U(T::Inner#(A)::TD)) u();\n"
+        )
+    };
+    clean(&resolve(&program("a.u.v.c + b.u.v.a")));
+    for (read, lacking) in [("a.u.v.a", "a"), ("b.u.v.c", "c")] {
+        member_reported(
+            &program(read),
+            8,
+            read,
+            lacking,
+            format!("`v` is a variable and has no member `{lacking}` ({read})"),
+        );
+    }
+}
+
+#[test]
+fn a_parameter_assignment_in_a_held_override_is_checked_against_its_class() {
+    // What a parameter assignment written on a name of the path gives is
+    // checked against the class the name selects in the instantiation, as
+    // one written on the name of the class is (IEEE 1800 §8.25): an
+    // argument past the last parameter, a parameter the class does not
+    // declare and a parameter left without a value are reported there, once
+    // however many instantiations read the path, and nothing reports the
+    // override as unsupported. A parameter assignment written on a typedef
+    // in the path is not read: that override keeps its report.
+    let program = |inner: &str, alias: &str, written: &str| {
+        format!(
+            "class Outer;\n\
+             class Inner #({inner}); typedef X TD; endclass\n\
+             {alias}\n\
+             endclass\n\
+             module child #(type U = int); U v; endmodule\n\
+             module m #(type T = Outer); child #(.U(T::{written}::TD)) u(); endmodule\n\
+             module top; m a(), a2(); endmodule\n"
+        )
+    };
+    for (inner, alias, written, at, expected) in [
+        (
+            "type X = int",
+            "",
+            "Inner#(byte, int)",
+            "int)",
+            "`Inner` has 1 overridable parameter and its assignment gives more",
+        ),
+        (
+            "type X = int",
+            "",
+            "Inner#(.Q(byte))",
+            "Q(",
+            "parameter `Q` is not declared by `Inner`",
+        ),
+        (
+            "type X",
+            "",
+            "Inner#()",
+            "Inner#()",
+            "`Inner` has no default specialization: parameter `X` has no default value, so the name alone is not a type (Inner#())",
+        ),
+        (
+            "type X = int",
+            "typedef Inner Alias;",
+            "Alias#(byte)",
+            "TD))",
+            "a type read through a type parameter is not supported yet (T::Alias::TD)",
+        ),
+    ] {
+        error_at(&program(inner, alias, written), 6, at, &[expected]);
+    }
+}
+
+#[test]
+fn a_type_read_through_a_type_parameter_is_given_to_a_bound_instance() {
+    // A bound instance is read in its target scope (IEEE 1800 §23.11), so
+    // `bind m child #(.U(T::TD)) u();` gives `U` the type `TD` names in the
+    // class each instantiation of `m` gives `T` (§6.20.3), not the default
+    // of `U`.
+    let program = |class: &str, default: &str, instantiations: &str, read: &str| {
+        format!(
+            "typedef struct packed {{int a;}} rec;\n\
+             class C; typedef {class} TD; endclass\n\
+             module child #(type U = {default}); U v; int x; initial x = v.a; endmodule\n\
+             module m #(type T = C); endmodule\n\
+             module top; {instantiations} int y = {read}; endmodule\n\
+             bind m child #(.U(T::TD)) u();\n"
+        )
+    };
+    clean(&resolve(&program("rec", "int", "m a();", "a.u.v.a")));
+    clean(&resolve(&program("rec", "int", "m a(), a2();", "a2.u.v.a")));
+    one_error_at(
+        &program("int", "rec", "m a();", "0"),
+        3,
+        "a; endmodule",
+        &["`v` is a variable and has no member `a` where `U` is `C::TD` (v.a)".to_owned()],
+    );
+}
+
+#[test]
+fn an_override_read_through_a_type_parameter_names_what_each_instantiation_selects() {
+    // The override is one name in the source (IEEE 1800 §6.20.3): it
+    // resolves to the typedef of the class each instantiation gives the
+    // parameter, and records each instance when they select different ones.
+    let program = |instantiations: &str| {
+        format!(
+            "class C; typedef int TD; endclass\n\
+             class D; typedef byte TD; endclass\n\
+             module child #(type U = int); U v; endmodule\n\
+             module m #(type T = C); child #(.U(T::TD)) u(); endmodule\n\
+             module top; {instantiations} endmodule\n"
+        )
+    };
+    let typedef =
+        |design: &Design, class: &str| Target::Symbol(design.symbols_of(body(design, class))["TD"]);
+    let design = resolve(&program("m a();"));
+    clean(&design);
+    assert_eq!(target(&design, "T::TD"), typedef(&design, "C"));
+    assert!(reference(&design, "T::TD").sites.is_empty());
+    let design = resolve(&program("m a(); m #(D) b();"));
+    clean(&design);
+    let sites: Vec<_> = reference(&design, "T::TD")
+        .sites
+        .iter()
+        .map(|site| (site.instance, site.target))
+        .collect();
+    assert_eq!(
+        sites,
+        [
+            (instance_at(&design, "top.a"), Some(typedef(&design, "C"))),
+            (instance_at(&design, "top.b"), Some(typedef(&design, "D"))),
+        ]
+    );
+}
+
+#[test]
+fn a_type_read_through_a_type_parameter_is_read_in_the_instances_a_bind_names() {
+    // A directive that names target instances binds into those alone (IEEE
+    // 1800 §23.11), so the type its override names through a type parameter
+    // of the target is the one `TD` names in the class those instances give
+    // the parameter (§6.20.3). An instance the directive does not name has
+    // no such override: what `TD` is in the class it gives the parameter is
+    // not read, is no error and is no site of the name. In each form that
+    // names an instance. Before, every instance of the target was read, so a
+    // value in the class of another instance refused a valid override.
+    let program = |d: &str, in_top: &str, at_unit: &str| {
+        format!(
+            "typedef struct packed {{int a;}} rec;\n\
+             class C; typedef rec TD; endclass\n\
+             class D; {d} TD; endclass\n\
+             class E; static int TD; endclass\n\
+             module child #(type U = int); U v; endmodule\n\
+             module m #(type T = C); endmodule\n\
+             module top; m a(); m #(D) b(); m #(E) c(); {in_top} endmodule\n\
+             {at_unit}\n"
+        )
+    };
+    let typedef =
+        |design: &Design, class: &str| Target::Symbol(design.symbols_of(body(design, class))["TD"]);
+    let sites = |design: &Design| -> Vec<_> {
+        reference(design, "T::TD")
+            .sites
+            .iter()
+            .map(|site| (site.instance, site.target))
+            .collect()
+    };
+    let directive = |target: &str| format!("bind {target} child #(.U(T::TD)) u();");
+    // The instance named gives a class whose `TD` is a type; `TD` is a
+    // variable in the classes of the two others.
+    for (in_top, at_unit) in [
+        (directive("a") + " int y = a.u.v.a;", String::new()),
+        ("int y = a.u.v.a;".to_owned(), directive("top.a")),
+        ("int y = a.u.v.a;".to_owned(), directive("m: top.a")),
+    ] {
+        let design = resolve(&program("static int", &in_top, &at_unit));
+        clean(&design);
+        assert!(has_instance(&design, "top.a.u"), "{in_top} {at_unit}");
+        assert!(!has_instance(&design, "top.b.u"), "{in_top} {at_unit}");
+        assert_eq!(target(&design, "T::TD"), typedef(&design, "C"));
+        assert!(sites(&design).is_empty(), "{in_top} {at_unit}");
+        // The bound instance has the type its target names.
+        let fields = design
+            .symbol(design.symbols_of(design.unit())["rec"])
+            .members
+            .unwrap();
+        assert_eq!(
+            target(&design, "a.u.v.a"),
+            Target::Member(design.symbols_of(fields)["a"])
+        );
+    }
+    // The converse: the instance named gives a class whose `TD` is a
+    // variable, and the override is refused there whatever the others give.
+    for (in_top, at_unit) in [
+        (directive("c"), String::new()),
+        (String::new(), directive("top.c")),
+        (String::new(), directive("m: top.c")),
+    ] {
+        let design = resolve(&program("typedef int", &in_top, &at_unit));
+        one_error(&design, &["`T::TD` is a variable, not a type"]);
+        assert_eq!(reference(&design, "T::TD").target, None);
+        assert!(sites(&design).is_empty(), "{in_top} {at_unit}");
+    }
+    error_at(
+        &program("typedef int", &directive("c"), ""),
+        7,
+        "TD))",
+        &["`T::TD` is a variable, not a type"],
+    );
+    // The sites of the name are the instances the directive lists: the two
+    // whose classes name different types, and not the third.
+    let design = resolve(&program("typedef int", "", &directive("m: top.a, top.b")));
+    clean(&design);
+    assert_eq!(
+        sites(&design),
+        [
+            (instance_at(&design, "top.a"), Some(typedef(&design, "C"))),
+            (instance_at(&design, "top.b"), Some(typedef(&design, "D"))),
+        ]
+    );
+    // A listed instance whose class names a variable is refused beside one
+    // whose class names a type, and has no target there.
+    let design = resolve(&program("typedef int", "", &directive("m: top.a, top.c")));
+    one_error(&design, &["`T::TD` is a variable, not a type"]);
+    assert_eq!(
+        sites(&design),
+        [
+            (instance_at(&design, "top.a"), Some(typedef(&design, "C"))),
+            (instance_at(&design, "top.c"), None),
+        ]
+    );
+}
+
+#[test]
+fn a_name_held_at_a_type_parameter_is_read_in_the_instances_a_bind_names() {
+    // Any name the instantiation of such a directive reads through a type
+    // parameter of the target is read in the instances it names alone
+    // (IEEE 1800 §23.11): a port connected to a static property the class
+    // of another instance lacks.
+    let program = |target: &str| {
+        format!(
+            "class C; static int P; endclass\n\
+             class D; endclass\n\
+             module child(input int p); endmodule\n\
+             module m #(type T = C); endmodule\n\
+             module top; m a(); m #(D) b(); bind {target} child u(.p(T::P)); endmodule\n"
+        )
+    };
+    let design = resolve(&program("a"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "T::P"),
+        Target::Symbol(design.symbols_of(body(&design, "C"))["P"])
+    );
+    assert!(reference(&design, "T::P").sites.is_empty());
+    error_at(
+        &program("b"),
+        5,
+        "P));",
+        &["`P` is not declared in class `D` (T::P)"],
+    );
+}
+
+/// The reference to the name `text` read in the body of the element
+/// `element`: the instantiation of a `bind` directive is one reference in
+/// the scope of each definition it is bound into.
+fn reference_in<'a>(design: &'a Design, text: &str, element: &str) -> &'a iapyx::names::Reference {
+    let scope = body(design, element);
+    design
+        .references()
+        .iter()
+        .find(|reference| reference.scope == scope && reference.node.text() == text)
+        .unwrap_or_else(|| panic!("no name {text:?} in {element}:\n{design}"))
+}
+
+#[test]
+fn a_type_read_through_a_type_parameter_is_read_in_each_definition_a_bind_reaches() {
+    // One directive that names a target instance binds into every instance
+    // its name denotes (IEEE 1800 §23.11): written in `leaf`, `c` is the
+    // sibling of each instance of `leaf`, an instance of `m` under `h1` and
+    // of `n` under `h2`. `T` in the override is the type parameter of the
+    // definition each of them instantiates, so `TD` is read in the class
+    // that definition gives its own `T` (§6.20.3), whichever of the two is
+    // declared first. Before, the path was held once for where it is
+    // written, against the definition read first: the other was not read,
+    // and its child had the type the first one names.
+    let program = |c: &str, d: &str, m_first: bool, read: &str| {
+        let m = "module m #(type T = C); endmodule";
+        let n = "module n #(type T = D); endmodule";
+        let (first, second) = if m_first { (m, n) } else { (n, m) };
+        format!(
+            "typedef struct packed {{int a;}} rec;\n\
+             typedef struct packed {{int b;}} other;\n\
+             class C; {c} TD; endclass\n\
+             class D; {d} TD; endclass\n\
+             module child #(type U = int); U v; endmodule\n\
+             {first}\n\
+             {second}\n\
+             module leaf; bind c child #(.U(T::TD)) u(); endmodule\n\
+             module h1; m c(); leaf l(); endmodule\n\
+             module h2; n c(); leaf l(); endmodule\n\
+             module top; h1 a(); h2 b(); {read} endmodule\n"
+        )
+    };
+    let typedef =
+        |design: &Design, class: &str| Target::Symbol(design.symbols_of(body(design, class))["TD"]);
+    let field = |design: &Design, record: &str, name: &str| {
+        let fields = design
+            .symbol(design.symbols_of(design.unit())[record])
+            .members
+            .unwrap();
+        Target::Member(design.symbols_of(fields)[name])
+    };
+    for m_first in [true, false] {
+        // Both classes name a type: each child has the type its own target
+        // names, and reads the field of that struct.
+        let design = resolve(&program(
+            "typedef rec",
+            "typedef other",
+            m_first,
+            "int x = a.c.u.v.a; int y = b.c.u.v.b;",
+        ));
+        clean(&design);
+        assert!(has_instance(&design, "top.a.c.u"), "{m_first}");
+        assert!(has_instance(&design, "top.b.c.u"), "{m_first}");
+        assert_eq!(
+            reference_in(&design, "T::TD", "m").target,
+            Some(typedef(&design, "C")),
+            "{m_first}"
+        );
+        assert_eq!(
+            reference_in(&design, "T::TD", "n").target,
+            Some(typedef(&design, "D")),
+            "{m_first}"
+        );
+        assert_eq!(target(&design, "a.c.u.v.a"), field(&design, "rec", "a"));
+        assert_eq!(target(&design, "b.c.u.v.b"), field(&design, "other", "b"));
+        // The field of the struct the other target names is not a member.
+        let design = resolve(&program(
+            "typedef rec",
+            "typedef other",
+            m_first,
+            "int y = b.c.u.v.a;",
+        ));
+        one_error(&design, &["`a`", "b.c.u.v.a"]);
+        // `TD` is a variable in the class `n` gives: the override is
+        // refused there and has no target, and is the type in `m`.
+        for (c, d, valid, refused) in [
+            ("typedef rec", "static int", "m", "n"),
+            ("static int", "typedef other", "n", "m"),
+        ] {
+            let text = program(c, d, m_first, "");
+            error_at(&text, 8, "TD))", &["`T::TD` is a variable, not a type"]);
+            let design = resolve(&text);
+            let class = if valid == "m" { "C" } else { "D" };
+            assert_eq!(
+                reference_in(&design, "T::TD", valid).target,
+                Some(typedef(&design, class)),
+                "{m_first} {valid}"
+            );
+            assert_eq!(
+                reference_in(&design, "T::TD", refused).target,
+                None,
+                "{m_first} {refused}"
+            );
+        }
+        // The child of the valid target keeps its type beside the refused one.
+        let design = resolve(&program(
+            "typedef rec",
+            "static int",
+            m_first,
+            "int x = a.c.u.v.a;",
+        ));
+        one_error(&design, &["`T::TD` is a variable, not a type"]);
+        assert_eq!(target(&design, "a.c.u.v.a"), field(&design, "rec", "a"));
+        // A variable in both: the directive says so once, where it is written.
+        let text = program("static int", "static int", m_first, "");
+        error_at(&text, 8, "TD))", &["`T::TD` is a variable, not a type"]);
+        let design = resolve(&text);
+        assert_eq!(reference_in(&design, "T::TD", "m").target, None);
+        assert_eq!(reference_in(&design, "T::TD", "n").target, None);
+    }
+}
+
+#[test]
+fn an_inline_aggregate_field_type_is_read_in_each_definition_a_bind_reaches() {
+    let m = "module m #(type T = C); endmodule";
+    let n = "module n #(type T = D); endmodule";
+    for (first, second) in [(m, n), (n, m)] {
+        for d in ["static int", "typedef int"] {
+            let program = format!(
+                "class C; typedef int TD; endclass\n\
+                 class D; {d} TD; endclass\n\
+                 module child #(type U = int); U v; endmodule\n\
+                 {first}\n{second}\n\
+                 module leaf; bind c child #(.U(struct packed {{T::TD f;}})) u(); endmodule\n\
+                 module h1; m c(); leaf l(); endmodule\n\
+                 module h2; n c(); leaf l(); endmodule\n\
+                 module top; h1 a(); h2 b(); endmodule\n"
+            );
+            let design = resolve(&program);
+            let typedef = |class| Target::Symbol(design.symbols_of(body(&design, class))["TD"]);
+            let target_in = |scope| reference_in(&design, "T::TD", scope).target;
+            if d == "static int" {
+                error_at(&program, 6, "TD f", &["`T::TD` is a variable, not a type"]);
+                assert_eq!(target_in("n"), None);
+            } else {
+                clean(&design);
+                assert_eq!(target_in("n"), Some(typedef("D")));
+            }
+            assert_eq!(target_in("m"), Some(typedef("C")));
+            assert_eq!(
+                design
+                    .references()
+                    .iter()
+                    .filter(|r| r.node.text() == "T::TD")
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
+#[test]
+fn a_name_held_at_a_type_parameter_is_read_in_each_definition_a_bind_reaches() {
+    // Any name the instantiation of such a directive reads through a type
+    // parameter is read in each definition it is bound into (IEEE 1800
+    // §23.11), against the class that definition gives its own parameter:
+    // a port connected to a static property one of the classes lacks.
+    let program = |d: &str, m_first: bool| {
+        let m = "module m #(type T = C); endmodule";
+        let n = "module n #(type T = D); endmodule";
+        let (first, second) = if m_first { (m, n) } else { (n, m) };
+        format!(
+            "class C; static int P; endclass\n\
+             class D; {d} endclass\n\
+             module child(input int p); endmodule\n\
+             {first}\n\
+             {second}\n\
+             module leaf; bind c child u(.p(T::P)); endmodule\n\
+             module h1; m c(); leaf l(); endmodule\n\
+             module h2; n c(); leaf l(); endmodule\n\
+             module top; h1 a(); h2 b(); endmodule\n"
+        )
+    };
+    let property =
+        |design: &Design, class: &str| Target::Symbol(design.symbols_of(body(design, class))["P"]);
+    for m_first in [true, false] {
+        let design = resolve(&program("static int P;", m_first));
+        clean(&design);
+        assert_eq!(
+            reference_in(&design, "T::P", "m").target,
+            Some(property(&design, "C")),
+            "{m_first}"
+        );
+        assert_eq!(
+            reference_in(&design, "T::P", "n").target,
+            Some(property(&design, "D")),
+            "{m_first}"
+        );
+        let text = program("", m_first);
+        error_at(
+            &text,
+            6,
+            "P));",
+            &["`P` is not declared in class `D` (T::P)"],
+        );
+        let design = resolve(&text);
+        assert_eq!(
+            reference_in(&design, "T::P", "m").target,
+            Some(property(&design, "C")),
+            "{m_first}"
+        );
+        assert_eq!(reference_in(&design, "T::P", "n").target, None, "{m_first}");
+    }
+}
+
+#[test]
+fn a_value_named_through_a_type_parameter_is_no_target_of_the_override() {
+    // An override that names a value is refused (IEEE 1800 §6.20.3) and
+    // keeps no target, as one written through the class is, `.U(C::P)`. A
+    // name through a type parameter is refused in the instantiations whose
+    // class gives a value and names the type in the others: each site
+    // records what the name is there. Before, the variable was published
+    // as the target of the refused override.
+    let program = |actual: &str, instantiations: &str| {
+        format!(
+            "class C; static int P; endclass\n\
+             class D; typedef int P; endclass\n\
+             module child #(type U = int); endmodule\n\
+             module m #(type T = C); child #(.U({actual})) u(); endmodule\n\
+             module top; {instantiations} endmodule\n"
+        )
+    };
+    for actual in ["C::P", "T::P"] {
+        let design = resolve(&program(actual, "m a(), a2();"));
+        one_error(&design, &[&format!("`{actual}` is a variable, not a type")]);
+        let written = reference(&design, actual);
+        assert_eq!(written.target, None, "{actual}");
+        assert!(written.sites.is_empty(), "{actual}");
+    }
+    let typedef = |design: &Design| Target::Symbol(design.symbols_of(body(design, "D"))["P"]);
+    // The first instance is the valid one, then the invalid one: the name
+    // has the target of its first site.
+    for (instantiations, valid) in [("m #(D) a(); m b();", 0), ("m a(); m #(D) b();", 1)] {
+        let design = resolve(&program("T::P", instantiations));
+        one_error(&design, &["`T::P` is a variable, not a type"]);
+        let written = reference(&design, "T::P");
+        let mut expected = [
+            (instance_at(&design, "top.a"), None),
+            (instance_at(&design, "top.b"), None),
+        ];
+        expected[valid].1 = Some(typedef(&design));
+        let sites: Vec<_> = written
+            .sites
+            .iter()
+            .map(|site| (site.instance, site.target))
+            .collect();
+        assert_eq!(sites, expected, "{instantiations}");
+        assert_eq!(written.target, expected[0].1, "{instantiations}");
+    }
+}
+
+#[test]
+fn a_nested_type_actual_checks_the_class_given_to_the_child() {
+    one_error_at(
+        &nested_type_actual::program("Ty", "Value"),
+        5,
+        "P))",
+        &["`U::P` is a variable, not a type".to_owned()],
+    );
+    clean(&resolve(&nested_type_actual::program("Value", "Ty")));
+}
+
+#[test]
+fn a_nested_value_reference_reads_the_class_given_to_the_child() {
+    let design = resolve(concat!(
+        "class Empty; endclass\n",
+        "class N; static int P; endclass\n",
+        "class C; typedef N TD; endclass\n",
+        "module child #(type U = Empty); int x; initial x = U::P; endmodule\n",
+        "module m #(type T = C); child #(.U(T::TD)) u(); endmodule\n",
+        "module top; m a(); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "U::P"),
+        Target::Symbol(design.symbols_of(body(&design, "N"))["P"])
+    );
+}
+
+#[test]
+fn a_type_named_through_a_type_parameter_given_through_one_is_read_in_each_instantiation() {
+    // A type named through a type parameter that is itself given through a
+    // type parameter, `U::TD2` in `child` where `U` is given as `T::TD`
+    // (IEEE 1800 §6.20.3): each is read in the instantiation of the element
+    // that writes it, the inner one in the type the outer one gives there.
+    let member = |design: &Design, typedef: &str, name: &str| {
+        let item = design.symbols_of(design.unit())[typedef];
+        let fields = design.symbol(item).members.unwrap();
+        Target::Member(design.symbols_of(fields)[name])
+    };
+    let design = resolve(concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "typedef struct packed {int c; int d;} t_t;\n",
+        "class N; typedef s_t TD2; endclass\n",
+        "class M; typedef t_t TD2; endclass\n",
+        "class C; typedef N TD; endclass\n",
+        "class D; typedef M TD; endclass\n",
+        "module grandchild #(type V = s_t); V w; endmodule\n",
+        "module child #(type U = N); grandchild #(.V(U::TD2)) g(); endmodule\n",
+        "module m #(type T = C); child #(.U(T::TD)) u(); endmodule\n",
+        "module top; m a(); m #(D) b(); int y; initial y = a.u.g.w.a + b.u.g.w.c; endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "a.u.g.w.a"), member(&design, "s_t", "a"));
+    assert_eq!(target(&design, "b.u.g.w.c"), member(&design, "t_t", "c"));
+}
+
+#[test]
+fn a_member_after_a_call_held_at_a_type_parameter_is_read() {
+    let program = |member: &str| {
+        resolve(&format!(
+            "class R; int good; endclass\n\
+             class C; static function R make(); return null; endfunction endclass\n\
+             module m #(type T=C); function int f(); return T::make().{member}; endfunction endmodule\n\
+             module top; m a(); m b(); endmodule\n"
+        ))
+    };
+    let design = program("good");
+    clean(&design);
+    reference(&design, "good");
+    one_error(&program("missing"), &["has no member `missing`"]);
+}
+
+#[test]
+fn a_named_argument_held_at_a_type_parameter_is_one_reference() {
+    let design = resolve(concat!(
+        "class C; static function int f(int y); return y; endfunction endclass\n",
+        "class D; static function int f(int y); return y; endfunction endclass\n",
+        "module m #(type T=C); initial $display(T::f(.y(1))); endmodule\n",
+        "module top; m#(C) u(); m#(D) v(); endmodule\n",
+    ));
+    clean(&design);
+    let formals: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "y" && !reference.sites.is_empty())
+        .collect();
+    assert_eq!(formals.len(), 1, "{formals:?}");
+    assert_eq!(formals[0].sites.len(), 2);
+    assert_ne!(formals[0].sites[0].target, formals[0].sites[1].target);
+}
+
+#[test]
+fn a_named_argument_held_at_a_type_parameter_never_binds_to_a_local() {
+    let source = concat!(
+        "class C; static function int f(int y); return 1; endfunction endclass\n",
+        "class D; static function int f(int q); int y; return q; endfunction endclass\n",
+        "module m #(type T=C); initial $display(T::f(.y(1))); endmodule\n",
+    );
+    for (first, second) in [("C", "D"), ("D", "C"), ("D", "D")] {
+        let design = resolve(&format!(
+            "{source}module top; m#({first}) u(); m#({second}) v(); endmodule"
+        ));
+        one_error(&design, &["argument `y` is not declared by `f`"]);
+        let method = design.symbols_of(body(&design, "C"))["f"];
+        let formals = design.symbol(method).members.unwrap();
+        let formal = Some(Target::Symbol(design.symbols_of(formals)["y"]));
+        let expected = |class| if class == "C" { formal } else { None };
+        let arguments: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "y")
+            .collect();
+        assert_eq!(arguments.len(), 1, "{arguments:?}");
+        let argument = arguments[0];
+        assert_eq!(argument.target, expected(first));
+        if first == second {
+            assert!(argument.sites.is_empty());
+        } else {
+            assert_eq!(
+                argument.sites,
+                [
+                    Site {
+                        instance: instance_at(&design, "top.u"),
+                        target: expected(first),
+                        descended: None,
+                    },
+                    Site {
+                        instance: instance_at(&design, "top.v"),
+                        target: expected(second),
+                        descended: None,
+                    },
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_type_parameter_is_reached_after_a_specialization_of_its_class() {
+    // A type parameter reached after the name of its class, `Box#(C)::T`,
+    // is the type the specialization written gives it (IEEE 1800 §8.25,
+    // §8.25.1), whichever specialization the design uses: `Box#(C)::T::new`
+    // constructs an object of `C` (§8.8), which shall not be abstract
+    // (§8.21, §8.26.5) and whose constructor is called under §8.18. Before,
+    // the parameter was reported as no scope.
+    let make = |body: &str, top: &str| through_type_parameter("C", body, top);
+    clean(&resolve(&make(
+        "item = Box#(C)::T::new();",
+        "Box#(V) b = new; initial b.make();",
+    )));
+    clean(&resolve(&make(
+        "item = Box#(C)::T::new;",
+        "Box#(V) b = new; initial b.make();",
+    )));
+    error_at(
+        &make(
+            "item = Box#(V)::T::new();",
+            "Box#(C) b = new; initial b.make();",
+        ),
+        7,
+        "new()",
+        &[&typed_construction(
+            "Box#(V)::T::new",
+            "V",
+            "Box#(V)::T::new",
+            false,
+        )],
+    );
+    // `Box#()` is the default specialization.
+    error_at(
+        &through_type_parameter(
+            "V",
+            "item = Box#()::T::new();",
+            "Box#(C) b = new; initial b.make();",
+        ),
+        7,
+        "new()",
+        &[&typed_construction(
+            "Box#()::T::new",
+            "V",
+            "Box#()::T::new",
+            false,
+        )],
+    );
+    // Outside the class.
+    let outside = |given: &str| {
+        format!(
+            "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); endclass\nmodule top; Box#(V) b = new; V v; initial v = Box#({given})::T::new(); endmodule\n"
+        )
+    };
+    clean(&resolve(&outside("C")));
+    error_at(
+        &outside("V"),
+        4,
+        "new()",
+        &[&typed_construction(
+            "Box#(V)::T::new",
+            "V",
+            "Box#(V)::T::new",
+            false,
+        )],
+    );
+    // A type written through the specialization is the class it gives, and a
+    // member of a value so declared is read in it.
+    let declared = |member: &str| {
+        format!(
+            "class C; int x; endclass\nclass D; int y; endclass\nclass Box #(type T = C);\n  function void f(); Box#(D)::T v; v.{member} = 1; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.f(); endmodule\n"
+        )
+    };
+    clean(&resolve(&declared("y")));
+    one_error(&resolve(&declared("x")), &["has no member `x`", "(v.x)"]);
+    // A constructor declared `local` or `protected` in the class the
+    // specialization gives is called under §8.18: written outside that
+    // class, it is reported at the `new`.
+    for (qualifier, readers) in [
+        ("local", "in that class alone"),
+        ("protected", "in that class and in a class derived from it"),
+    ] {
+        error_at(
+            &format!(
+                "class C; {qualifier} function new(); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = Box#(C)::T::new(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n"
+            ),
+            3,
+            "new()",
+            &[&format!(
+                "`new` is `{qualifier}` in the class `C`, so it is read {readers}, and this name is written in the class `Box` (Box#(C)::T::new)"
+            )],
+        );
+    }
+    // A named argument the constructor does not declare.
+    error_at(
+        "class C; function new(int y); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = Box#(C)::T::new(.zzz(2)); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+        3,
+        "zzz",
+        &["argument `zzz` is not declared by `new`"],
+    );
+    // A class parameter, a static property and a static method are reached
+    // in the class the specialization gives, not in another the design uses.
+    let members = |body: &str| {
+        format!(
+            "class C; parameter P = 3; static int S = 1; local static int l = 2;\n  static function int f(int y); return y; endfunction\n  function int g(); return 5; endfunction\nendclass\nclass D; endclass\nclass Box #(type T = C);\n  function void make();\n    {body}\n  endfunction\nendclass\nmodule top; Box#(D) b = new; initial b.make(); endmodule\n"
+        )
+    };
+    let design = resolve(&members(
+        "int a; a = Box#(C)::T::P; a = Box#(C)::T::S; a = Box#(C)::T::f(1);",
+    ));
+    clean(&design);
+    let c = design.symbols_of(body(&design, "C"));
+    assert_eq!(target(&design, "Box#(C)::T::P"), Target::Symbol(c["P"]));
+    assert_eq!(target(&design, "Box#(C)::T::S"), Target::Symbol(c["S"]));
+    // A member the class the specialization gives lacks, and one no class
+    // declares.
+    error_at(
+        &members("int a; a = Box#(D)::T::P;"),
+        8,
+        "P;",
+        &["`P` is not declared in class `D` (Box#(D)::T::P)"],
+    );
+    error_at(
+        &members("int a; a = Box#(C)::T::zzz;"),
+        8,
+        "zzz;",
+        &["`zzz` is not declared in class `C` (Box#(C)::T::zzz)"],
+    );
+    // A method that is not static, a member declared `local` and a named
+    // argument the static method does not declare (§8.10, §8.18).
+    error_at(
+        &members("int a; a = Box#(C)::T::g();"),
+        8,
+        "g()",
+        &["`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (Box#(C)::T::g)"],
+    );
+    error_at(
+        &members("int a; a = Box#(C)::T::l;"),
+        8,
+        "l;",
+        &["`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (Box#(C)::T::l)"],
+    );
+    error_at(
+        &members("int a; a = Box#(C)::T::f(.zzz(1));"),
+        8,
+        "zzz",
+        &["argument `zzz` is not declared by `f`"],
+    );
+}
+
+#[test]
+fn a_type_parameter_reached_after_the_receiver_class_is_read_in_each_specialization() {
+    // Inside the class, a bare qualifier naming the receiver class denotes
+    // the current specialization (IEEE 1800 §8.25.1): which class `Box::T`
+    // is depends on the specialization, so the names after it are read in
+    // each specialization the design uses, as they are after `T` alone
+    // (§8.25).
+    let make = |body: &str, top: &str| through_type_parameter("C", body, top);
+    clean(&resolve(&make(
+        "item = Box::T::new();",
+        "Box#(C) b = new; initial b.make();",
+    )));
+    clean(&resolve(&make(
+        "item = Box::T::new;",
+        "Box b = new; initial b.make();",
+    )));
+    error_at(
+        &make(
+            "item = Box::T::new();",
+            "Box#(V) b = new; initial b.make();",
+        ),
+        7,
+        "new()",
+        &[&typed_construction(
+            "Box::T::new",
+            "V",
+            "Box::T::new",
+            false,
+        )],
+    );
+    // The default specialization gives an abstract class.
+    error_at(
+        &through_type_parameter(
+            "V",
+            "item = Box::T::new();",
+            "Box b = new; initial b.make();",
+        ),
+        7,
+        "new()",
+        &[&typed_construction(
+            "Box::T::new",
+            "V",
+            "Box::T::new",
+            false,
+        )],
+    );
+    // Two specializations give an abstract class each: each is named.
+    let two = make(
+        "item = Box::T::new();",
+        "Box#(V) a = new; Box#(I) b = new; initial begin a.make(); b.make(); end",
+    );
+    let design = resolve(&two);
+    let reported = rendered(&design);
+    assert_eq!(reported.len(), 2, "{}", design.render());
+    let column = two.lines().nth(6).unwrap().find("new").unwrap() + 1;
+    for expected in [
+        format!(
+            "t.sv:7:{column}: error: {}",
+            typed_construction("Box::T::new", "V", "Box::T::new", false)
+        ),
+        format!(
+            "t.sv:7:{column}: error: {}",
+            typed_construction("Box::T::new", "I", "Box::T::new", true)
+        ),
+    ] {
+        assert!(
+            reported.iter().any(|line| line.starts_with(&expected)),
+            "{reported:?}"
+        );
+    }
+    // A specialization that gives a class that may be constructed does not
+    // hide one that gives an abstract class.
+    error_at(
+        &make(
+            "item = Box::T::new();",
+            "Box#(C) a = new; Box#(V) b = new; initial begin a.make(); b.make(); end",
+        ),
+        7,
+        "new()",
+        &[&typed_construction(
+            "Box::T::new",
+            "V",
+            "Box::T::new",
+            false,
+        )],
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&make(
+        "item = Box::T::zzz();",
+        "initial $display(1);",
+    )));
+    // In the initializer of a property of the class.
+    error_at(
+        "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C);\n  T item = Box::T::new;\n  function void make(); endfunction\nendclass\nmodule top; Box#(V) b = new; endmodule\n",
+        4,
+        "new;",
+        &[&typed_construction("Box::T::new", "V", "Box::T::new", false)],
+    );
+    // The name of the call is the path, written without white space.
+    error_at(
+        &make(
+            "item = Box::T::new ();",
+            "Box#(V) b = new; initial b.make();",
+        ),
+        7,
+        "new ()",
+        &[&typed_construction(
+            "Box::T::new",
+            "V",
+            "Box::T::new",
+            false,
+        )],
+    );
+    // A member the class of one specialization lacks is reported naming
+    // that class, and the reference keeps the first successful target.
+    let program = |uses: &str| {
+        format!(
+            "class C; endclass\nclass D; static int P; endclass\nclass Box #(type T = C);\n  function int read(); return Box::T::P; endfunction endclass\nmodule top; {uses} endmodule\n"
+        )
+    };
+    let design = resolve(&program("Box#(C) c = new; Box#(D) d = new;"));
+    one_error(&design, &["`P` is not declared in class `C` (Box::T::P)"]);
+    assert_eq!(
+        reference(&design, "Box::T::P").target,
+        Some(Target::Symbol(design.symbols_of(body(&design, "D"))["P"]))
+    );
+    clean(&resolve(&program("Box#(D) d = new;")));
+    error_at(
+        &program("Box#(C) c = new;"),
+        4,
+        "P;",
+        &["`P` is not declared in class `C` (Box::T::P)"],
+    );
+    // A named argument of a static method, and a member after a call.
+    error_at(
+        "class C; static function int f(int y); return y; endfunction endclass\nclass Box #(type T = C);\n  function void make(); int a; a = Box::T::f(.zzz(1)); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+        3,
+        "zzz",
+        &["argument `zzz` is not declared by `f`"],
+    );
+    let call = |member: &str| {
+        resolve(&format!(
+            "class C; int x; static function C make(); return null; endfunction endclass\nclass Box #(type T = C);\n  function void make(); $display(Box::T::make().{member}); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n"
+        ))
+    };
+    clean(&call("x"));
+    one_error(
+        &call("zzz"),
+        &["has no member `zzz`", "(Box::T::make().zzz)"],
+    );
+    // A type written through the parameter is the class each specialization
+    // gives, so a member of a value so declared is read in it.
+    let declared = |given: &str| {
+        format!(
+            "class C; int x; endclass\nclass D; int y; endclass\nclass Box #(type T = C);\n  function void f(); Box::T v; v.x = 1; endfunction\nendclass\nmodule top; Box#({given}) b = new; initial b.f(); endmodule\n"
+        )
+    };
+    let design = resolve(&declared("C"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "v.x"),
+        Target::Member(design.symbols_of(body(&design, "C"))["x"])
+    );
+    one_error(
+        &resolve(&declared("D")),
+        &["has no member `x` where `T` is `D`", "(v.x)"],
+    );
+    // A class nested in the receiver class reads the parameter in each
+    // specialization of the class that declares it.
+    let nested = |given: &str| {
+        format!(
+            "class C; static int S; endclass\nclass D; endclass\nclass Box #(type T = C);\n  class N; function void f(); int a; a = Box::T::S; endfunction endclass\nendclass\nmodule top; Box#({given})::N n = new; initial n.f(); endmodule\n"
+        )
+    };
+    clean(&resolve(&nested("C")));
+    error_at(
+        &nested("D"),
+        4,
+        "S;",
+        &["`S` is not declared in class `D` (Box::T::S)"],
+    );
+}
+
+#[test]
+fn a_type_parameter_is_reached_after_a_scope_naming_a_package_a_typedef_or_a_derived_class() {
+    // The name before the parameter is read as any scope qualifier is:
+    // through a package, whose type parameter cannot be overridden (§6.20.1);
+    // through a typedef, which names a specialization (§8.25.1); through a
+    // class derived from the class that declares the parameter, which
+    // inherits it; and through the class that declares a nested class.
+    let package = |default: &str, body: &str| {
+        format!(
+            "virtual class V; endclass\nclass C; static int P; endclass\npackage p; parameter type T = {default}; endpackage\nmodule top; {body} endmodule\n"
+        )
+    };
+    error_at(
+        &package("V", "V v; initial v = p::T::new();"),
+        4,
+        "new()",
+        &[&typed_construction("p::T::new", "V", "p::T::new", false)],
+    );
+    let design = resolve(&package("C", "int a; initial a = p::T::P;"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "p::T::P"),
+        Target::Symbol(design.symbols_of(body(&design, "C"))["P"])
+    );
+    error_at(
+        "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); endclass\ntypedef Box#(V) B;\nmodule top; V v; initial v = B::T::new(); endmodule\n",
+        5,
+        "new()",
+        &[&typed_construction("B::T::new", "V", "B::T::new", false)],
+    );
+    error_at(
+        "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); endclass\nclass D extends Box#(V); endclass\nmodule top; V v; initial v = D::T::new(); endmodule\n",
+        5,
+        "new()",
+        &[&typed_construction("D::T::new", "V", "D::T::new", false)],
+    );
+    error_at(
+        "virtual class V; endclass\nclass C; endclass\nclass Outer; class Inner #(type T = C); endclass endclass\nmodule top; V v; initial v = Outer::Inner#(V)::T::new(); endmodule\n",
+        4,
+        "new()",
+        &[&typed_construction(
+            "Outer::Inner#(V)::T::new",
+            "V",
+            "Outer::Inner#(V)::T::new",
+            false
+        )],
+    );
+    error_at(
+        "virtual class V; endclass\nclass C; endclass\npackage pk; class Box #(type T = C); endclass endpackage\nmodule top; V v; initial v = pk::Box#(V)::T::new(); endmodule\n",
+        4,
+        "new()",
+        &[&typed_construction(
+            "pk::Box#(V)::T::new",
+            "V",
+            "pk::Box#(V)::T::new",
+            false
+        )],
+    );
+    // The class given through a typedef, and as a specialization of a
+    // parameterized class (§8.25.1).
+    clean(&resolve(
+        "class PC #(int P = 1); static int s; endclass\nclass Box #(type T = PC#(1));\n  function void make(); int a; a = Box#(PC#(2))::T::P; a = Box#(PC#(2))::T::s; endfunction\nendclass\nmodule top; Box#(PC#(2)) b = new; initial b.make(); endmodule\n",
+    ));
+}
+
+#[test]
+fn a_type_reached_after_a_class_name_may_be_no_scope() {
+    // A type that is no class is reported at the parameter, naming the
+    // type, as it is after a type parameter alone.
+    error_at(
+        "class Box #(type T = int);\n  function void make(); T item; item = Box#(int)::T::new(); endfunction\nendclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+        2,
+        "T::new",
+        &["`T` is `int`, which is not a scope; `::` needs a package, a type or a class (Box#(int)::T::new)"],
+    );
+    // Read in each specialization of the receiver class.
+    error_at(
+        "class Box #(type T = int);\n  function void make(); T item; item = Box::T::new(); endfunction\nendclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+        2,
+        "T::new",
+        &["`T` is `int`, which is not a scope; `::` needs a package, a type or a class (Box::T::new)"],
+    );
+    // An array of class handles.
+    let array = "class C; endclass\ntypedef C A[2];\nclass Box #(type T = C);\n  function void make(); C x; x = Box#(A)::T::new(); endfunction\nendclass\nmodule top; Box#(A) b = new; initial b.make(); endmodule\n";
+    error_at(
+        array,
+        4,
+        "T::new",
+        &["`T` is an array type, which is not a scope; `::` needs a package, a type or a class (Box#(A)::T::new)"],
+    );
+    assert_eq!(reference(&resolve(array), "Box#(A)::T::new").target, None);
+}
+
+#[test]
+fn a_typedef_of_an_array_of_a_class_is_no_scope() {
+    use array_qualifier::{DIMENSIONS, FORMS};
+
+    // The class scope resolution operator takes a class type (IEEE 1800
+    // §8.23). A typedef that declares a dimension names an array of class
+    // handles, and so does a typedef of that typedef: the path names
+    // nothing, which is reported at the typedef, and a value declared with
+    // the path has no member of the class of an element.
+    for form in &FORMS {
+        for dimension in DIMENSIONS {
+            for program in [form.typedef(dimension), form.second_typedef(dimension)] {
+                // The position of the character `offset` of `text`.
+                let at = |text: &str, offset: usize| {
+                    let (index, line) = program
+                        .lines()
+                        .enumerate()
+                        .find(|(_, line)| line.contains(text))
+                        .unwrap();
+                    format!(
+                        "t.sv:{}:{}",
+                        index + 1,
+                        line.find(text).unwrap() + offset + 1
+                    )
+                };
+                let mut expected = vec![format!(
+                    "{}: error: `Via` is an array type, which is not a scope; `::` needs a package, a type or a class ({})",
+                    at("Via::", 0),
+                    form.path
+                )];
+                if let Some(read) = form.read {
+                    expected.push(format!(
+                        "{}: error: `v` is a variable and has no member `b` ({read})",
+                        at(read, read.len() - 1)
+                    ));
+                }
+                let design = resolve(&program);
+                assert_eq!(rendered(&design), expected, "{}: {program}", form.name);
+                assert_eq!(reference(&design, form.path).target, None, "{program}");
+            }
+        }
+        // The scalar typedef names the class, and so does a typedef of it.
+        for program in [form.typedef(""), form.second_typedef("")] {
+            let design = resolve(&program);
+            clean(&design);
+            match form.read {
+                Some(read) => assert_eq!(
+                    target(&design, read),
+                    Target::Member(symbol_of(&design, "B", "b")),
+                    "{program}"
+                ),
+                None => assert_eq!(
+                    target(&design, form.path),
+                    Target::Symbol(symbol_of(&design, "K", "s")),
+                    "{program}"
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_typedef_of_an_array_is_no_scope_whatever_its_elements_and_its_qualifier() {
+    let no_scope = |name: &str, path: &str| {
+        format!("`{name}` is an array type, which is not a scope; `::` needs a package, a type or a class ({path})")
+    };
+    let class = "class K; static int s; endclass\n";
+    // After a type parameter, in the class each instantiation gives it.
+    error_at(
+        &format!("{class}class C; typedef K Via[2]; endclass\nmodule m #(type T = C); int value = T::Via::s; endmodule\nmodule top; m a(); endmodule\n"),
+        3,
+        "Via::s",
+        &[&no_scope("Via", "T::Via::s")],
+    );
+    // After a specialization, an array of what it gives a type parameter.
+    error_at(
+        &format!("{class}class G #(type T = K); typedef T Via[2]; endclass\nmodule top; int value = G#(K)::Via::s; endmodule\n"),
+        3,
+        "Via::s",
+        &[&no_scope("Via", "G#(K)::Via::s")],
+    );
+    // A packed array, and an array of an enumeration.
+    error_at(
+        "package p; typedef logic [3:0] nib_t; endpackage\nmodule top; int v = p::nib_t::x; endmodule\n",
+        2,
+        "nib_t::x",
+        &[&no_scope("nib_t", "p::nib_t::x")],
+    );
+    error_at(
+        "package p; typedef enum {A, B} e_t; typedef e_t ea_t[2]; endpackage\nmodule top; int v = p::ea_t::A; endmodule\n",
+        2,
+        "ea_t::A",
+        &[&no_scope("ea_t", "p::ea_t::A")],
+    );
+    // The base type of an enumeration is no dimension of its typedef, and
+    // the array typedef is the type of a declaration as before.
+    clean(&resolve(
+        "package p; typedef enum logic [1:0] {A, B} e_t; endpackage\nmodule top; int v = p::e_t::A; endmodule\n",
+    ));
+    clean(&resolve(&format!(
+        "{class}class C; typedef K Via[2]; endclass\nmodule top; C::Via arr; int v; initial v = arr[0].s; endmodule\n"
+    )));
+}
+
+#[test]
+fn a_type_parameter_is_not_reached_after_the_unadorned_name_outside_the_class() {
+    // Outside the class, the unadorned name of a parameterized class is not
+    // a prefix of `::` (IEEE 1800 §8.25.1): reported once, at the class
+    // name, with the specialization to write.
+    error_at(
+        "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); endclass\nmodule top; Box#(C) b = new; V v; initial v = Box::T::new(); endmodule\n",
+        4,
+        "Box::T",
+        &["`Box` is a parameterized class; outside the class, `::` needs a specialization, `Box#()` or `Box#(...)` (Box::T::new)"],
+    );
+}
+
+#[test]
+fn forwarded_scope_arguments_are_read_in_the_enclosing_specialization() {
+    let classes = "class C; static int c; endclass\nclass D; static int d; endclass\n";
+    let box_decl = "class Box #(type T=C); endclass\n";
+    let instantiate = "module top; Reader#(D) r=new; initial r.f(); endmodule";
+    let reader = |declarations: &str, statement: &str| {
+        format!("{box_decl}class Reader #(type U=C); {declarations} function int f(); {statement} endfunction endclass\n{instantiate}")
+    };
+    for (context, prefix) in [
+        ("class Box #(type T=C); function int f(); return EXPR; endfunction endclass\nmodule top; Box#(D) b=new; initial b.f(); endmodule".to_owned(), "Box#(T)::T"),
+        (reader("", "return EXPR;"), "Box#(U)::T"),
+        (format!("{box_decl}module reader #(type U=C); int a=EXPR; endmodule\nmodule top; reader#(D) r(); endmodule"), "Box#(U)::T"),
+        (reader("typedef Box#(U) B;", "return EXPR;"), "B::T"),
+        (reader("typedef Box#(U) B;", "return EXPR;"), "Box#(B)::T::T"),
+        (reader("class Outer #(type W=C); typedef Box#(W) B; endclass", "return EXPR;"), "Outer#(U)::B::T"),
+        (reader("typedef Box#(U)::T A;", "return EXPR;"), "Box#(A)::T"),
+    ] {
+        let program = |member: &str| format!("{classes}{}", context.replace("EXPR", &format!("{prefix}::{member}")));
+        let design = resolve(&program("d"));
+        clean(&design);
+        assert_eq!(
+            target(&design, &format!("{prefix}::d")),
+            Target::Symbol(design.symbols_of(body(&design, "D"))["d"])
+        );
+        one_error(&resolve(&program("c")), &["`c` is not declared in class `D`"]);
+    }
+
+    // Discovering the class through a qualified typedef must not introduce
+    // its default specialization either: the body of Box is read for D alone.
+    clean(&resolve(concat!(
+        "class C; endclass\nclass D; static int d; endclass\n",
+        "class Box #(type T=C); function int f(); return T::d; endfunction endclass\n",
+        "class Outer #(type W=C); typedef Box#(W) Alias; endclass\n",
+        "class Reader #(type U=C); function int f(); return Outer#(U)::Alias::T::d; endfunction endclass\n",
+        "module top; Reader#(D) r=new; initial r.f(); endmodule",
+    )));
+
+    // A package can declare the qualifier even when no specialization of
+    // the class containing the reference is used.
+    clean(&resolve(concat!(
+        "class C; endclass\n",
+        "package p; class Box #(type T=C); endclass endpackage\n",
+        "class Reader #(type U=C); function int f(); return p::Box#(U)::T::missing; endfunction endclass\n",
+        "module top; endmodule",
+    )));
+
+    // The same substitution determines the type of a declared variable.
+    let declared = |member: &str| {
+        format!(
+            "{classes}{}",
+            reader("", &format!("Box#(U)::T v; return v.{member};"))
+        )
+    };
+    clean(&resolve(&declared("d")));
+    one_error(
+        &resolve(&declared("c")),
+        &["has no member `c` where `U` is `D`"],
+    );
+
+    // The first parameter was already resolved when the second qualifier
+    // forwards U. Both qualifiers must use the same enclosing specialization.
+    clean(&resolve(concat!(
+        "class C; endclass\n",
+        "class D; static int d; class N #(type T=C); endclass endclass\n",
+        "class Reader #(type U=C); function int f(); return U::N#(U)::T::d; endfunction endclass\n",
+        "module top; Reader#(D) r=new; initial r.f(); endmodule",
+    )));
+    error_at(
+        &through_type_parameter(
+            "C",
+            "item = Box#(T)::T::new();",
+            "Box#(V) b = new; initial b.make();",
+        ),
+        7,
+        "new()",
+        &[&typed_construction(
+            "Box#(T)::T::new",
+            "V",
+            "Box#(T)::T::new",
+            false,
+        )],
+    );
+}
+
+#[test]
+fn a_qualified_type_parameter_default_follows_forwarded_arguments() {
+    let program = |declaration: &str, member: &str| {
+        format!(
+            "class C; int c; endclass\n\
+             class D; int d; endclass\n\
+             class Box #(type T=C, type V=T, type W=V); endclass\n\
+             class Reader #(type U=C);\n\
+               {declaration}\n\
+               function int f(); return v.{member}; endfunction\n\
+             endclass\n\
+             module top; Reader#(D) r = new; initial $display(r.f()); endmodule"
+        )
+    };
+    for declaration in [
+        "Box#(U)::V v = new;",
+        "Box#(U)::W v = new;",
+        "typedef Box#(U)::V Item; Item v = new;",
+    ] {
+        let design = resolve(&program(declaration, "d"));
+        clean(&design);
+        assert_eq!(
+            target(&design, "v.d"),
+            Target::Member(design.symbols_of(body(&design, "D"))["d"])
+        );
+        one_error(
+            &resolve(&program(declaration, "c")),
+            &["has no member `c` where `U` is `D`"],
+        );
+    }
+
+    // An explicit actual for V takes precedence over its default.
+    let design = resolve(&program("Box#(U,C)::V v = new;", "c"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "v.c"),
+        Target::Member(design.symbols_of(body(&design, "C"))["c"])
+    );
+}
+
+#[test]
+fn invalid_bare_class_prefix_stops_before_looking_up_its_type_parameter() {
+    for tail in ["new()", "missing"] {
+        let program = format!(
+            "virtual class V; endclass\nclass Box #(type T=V); endclass\nmodule top; V v; initial v=Box::T::{tail}; endmodule"
+        );
+        error_at(
+            &program,
+            3,
+            "Box::T",
+            &["`Box` is a parameterized class; outside the class, `::` needs a specialization"],
+        );
+        let path = format!("Box::T::{}", tail.trim_end_matches("()"));
+        assert_eq!(reference(&resolve(&program), &path).target, None);
+    }
+}
+
+#[test]
+fn defaulted_non_scope_type_is_reported_at_its_parameter() {
+    for (decl, prefix) in [
+        ("class Box #(type T=int); endclass", "Box#()"),
+        ("package p; parameter type T=int; endpackage", "p"),
+    ] {
+        let program = format!("{decl}\nmodule top; int a={prefix}::T::P; endmodule");
+        error_at(&program, 2, "T::P", &["`T` is `int`, which is not a scope"]);
+    }
+}
+
+#[test]
+fn a_qualified_type_parameter_uses_the_written_specialization_inside_its_class() {
+    for (qualifier, receiver, present, absent) in [
+        ("Box#(T)::V", "Box#(D,C)", "d", "c"),
+        ("Box#(D)::V", "Box#(C)", "d", "c"),
+        ("Box#()::T", "Box#(D)", "c", "d"),
+        ("Box#()::V", "Box#(D)", "c", "d"),
+        ("Box#(T)::Alias", "Box#(D,C)", "d", "c"),
+        ("Box#()::Alias", "Box#(D)", "c", "d"),
+        ("Box#()::Nested#()::Item", "Box#(D)", "c", "d"),
+        ("Box::V", "Box#(D,C)", "c", "d"),
+    ] {
+        let program = |member: &str| {
+            format!(
+                "class C; int c; endclass\n\
+                 class D; int d; endclass\n\
+                 class Box #(type T=C, type V=T);\n\
+                   typedef V Alias;\n\
+                   class Nested #(type Item=T); endclass\n\
+                   function int f(); {qualifier} v = new; return v.{member}; endfunction\n\
+                 endclass\n\
+                 module top; {receiver} b = new; initial $display(b.f()); endmodule"
+            )
+        };
+        let design = resolve(&program(present));
+        clean(&design);
+        let class = if present == "d" { "D" } else { "C" };
+        assert_eq!(
+            target(&design, &format!("v.{present}")),
+            Target::Member(design.symbols_of(body(&design, class))[present])
+        );
+        one_error(
+            &resolve(&program(absent)),
+            &[&format!("has no member `{absent}`")],
+        );
+    }
+}
+
+#[test]
+fn a_qualified_inherited_type_parameter_follows_forwarded_arguments() {
+    for qualifier in [
+        "Derived#(U)::T",
+        "Derived#(U)::V",
+        "Derived#(U)::W",
+        "Further#(U)::T",
+        "Further#(U)::V",
+        "Alias::V",
+    ] {
+        let program = |member: &str| {
+            format!(
+                "class C; int c; endclass\n\
+                 class D; int d; endclass\n\
+                 class Box #(type T=C, type V=T); endclass\n\
+                 class Derived #(type W=C) extends Box#(W); endclass\n\
+                 class Further #(type X=C) extends Derived#(X); endclass\n\
+                 class Reader #(type U=C);\n\
+                   typedef Derived#(U) Alias;\n\
+                   function int f(); {qualifier} v = new; return v.{member}; endfunction\n\
+                 endclass\n\
+                 module top; Reader#(D) r = new; initial $display(r.f()); endmodule"
+            )
+        };
+        let design = resolve(&program("d"));
+        clean(&design);
+        assert_eq!(
+            target(&design, "v.d"),
+            Target::Member(design.symbols_of(body(&design, "D"))["d"])
+        );
+        one_error(
+            &resolve(&program("c")),
+            &["has no member `c` where `U` is `D`"],
+        );
+    }
+}
+
+#[test]
+fn a_type_parameter_of_the_compilation_unit_qualifies_a_path() {
+    // A type parameter may be declared at the compilation unit (A.1.1,
+    // A.1.2), and the unit is instantiated nowhere, so nothing gives the
+    // parameter another type: a path whose first name is `T`, `T::P` and
+    // `T::new`, is read from the class its default names, as a path whose
+    // first name is a type parameter of a package is (§6.20.1), and as the
+    // path is read after the name of a class: a typed constructor call
+    // constructs an object of that class (§8.8), which shall not be
+    // abstract (§8.21, §8.26.5) and whose constructor is called under
+    // §8.18; a class parameter, a static property, a nested class, a
+    // typedef and a member inherited from a base are reached (§8.25.1), a
+    // member that is not static is reported (§8.10), and one the class
+    // lacks, and one declared `local` (§8.18). Before, the parameter was
+    // reported as no scope for `::`.
+    let classes = concat!(
+        "class Base; static int s = 1; endclass\n",
+        "class C extends Base;\n",
+        "  parameter P = 3; static int S = 1; local static int l = 1;\n",
+        "  typedef int TD; class N; static int q = 2; endclass\n",
+        "  static function int f(int y); return y; endfunction\n",
+        "  int x; function int g(); return 5; endfunction\n",
+        "endclass\n",
+    );
+    let top = |items: &str| {
+        format!("{classes}parameter type T = C;\nmodule top;\n  {items}\nendmodule\n")
+    };
+    // A class parameter, a static property, a static method, a nested
+    // class and its static property, a typedef used as a type and a static
+    // member inherited from a base class.
+    clean(&resolve(&top(
+        "T::TD d; int a; initial begin a = T::P; a = T::S; a = T::f(1); a = T::N::q; a = T::s; d = 1; end",
+    )));
+    let design = resolve(&top("int a; initial a = T::P;"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "T::P"),
+        Target::Symbol(design.lookup(body(&design, "C"), "P").unwrap())
+    );
+    // The same path through the unit named before the parameter.
+    clean(&resolve(&top("int a; initial a = $unit::T::P;")));
+    // A typed constructor call, with and without an argument list, and
+    // the member of the object it constructs.
+    clean(&resolve(&top(
+        "T item; initial begin item = T::new(); item = T::new; $display(item.x); end",
+    )));
+    // A local parameter of the unit is read the same way.
+    clean(&resolve(&format!(
+        "{classes}localparam type T = C;\nmodule top; int a; initial a = T::P; endmodule\n"
+    )));
+    // The class the default names, through a typedef of it.
+    clean(&resolve(&format!(
+        "{classes}typedef C D;\nparameter type T = D;\nmodule top; int a; initial a = T::S; endmodule\n"
+    )));
+    // An enum, whose names are read after `::` as the type's are (§6.19).
+    clean(&resolve(
+        "typedef enum { RED, BLUE } E;\nparameter type T = E;\nmodule top; int a; initial a = T::RED; endmodule\n",
+    ));
+    // A member the class does not declare.
+    error_at(
+        &top("int a; initial a = T::zzz;"),
+        10,
+        "zzz",
+        &["`zzz` is not declared in class `C` (T::zzz)"],
+    );
+    // A property and a method that are not static are read through an
+    // object, not after `::` outside the class (§8.10).
+    error_at(
+        &top("int a; initial a = T::x;"),
+        10,
+        "x;",
+        &["`x` is a property of the class `C` that is not static, so it is read through an object, not after `::` outside the class (T::x)"],
+    );
+    error_at(
+        &top("int a; initial a = T::g();"),
+        10,
+        "g()",
+        &["`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (T::g)"],
+    );
+    // A static member declared `local` is not read outside the class (§8.18).
+    error_at(
+        &top("int a; initial a = T::l;"),
+        10,
+        "l;",
+        &["`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in module `top` (T::l)"],
+    );
+    // A named argument the static method does not declare.
+    error_at(
+        &top("int a; initial a = T::f(.zzz(1));"),
+        10,
+        "zzz",
+        &["argument `zzz` is not declared by `f`"],
+    );
+    // A member of the result of a static method, read in the type its
+    // header declares (§13.4.1), and one that type lacks.
+    let make = |member: &str| {
+        resolve(&format!(
+            "class R; int good; endclass\n\
+             class C; static function R make(); return null; endfunction endclass\n\
+             parameter type T = C;\n\
+             module top; int a; initial a = T::make().{member}; endmodule\n"
+        ))
+    };
+    clean(&make("good"));
+    one_error(&make("missing"), &["has no member `missing`"]);
+    // An abstract class: the construction is reported at the `new`, for a
+    // virtual class and for an interface class.
+    for (class, name, interface) in [
+        ("virtual class V; endclass", "V", false),
+        ("interface class I; endclass", "I", true),
+    ] {
+        error_at(
+            &format!(
+                "{class}\nparameter type T = {name};\nmodule top; T item; initial item = T::new(); endmodule\n"
+            ),
+            3,
+            "new()",
+            &[&typed_construction("T::new", name, "T::new", interface)],
+        );
+    }
+    // A constructor declared `local` in the class the default names is
+    // called under §8.18.
+    error_at(
+        "class C; local function new(); endfunction endclass\nparameter type T = C;\nmodule top; T item; initial item = T::new(); endmodule\n",
+        3,
+        "new()",
+        &["`new` is `local` in the class `C`, so it is read in that class alone, and this name is written in module `top` (T::new)"],
+    );
+    // A type that is no scope is reported at the parameter, naming the type.
+    error_at(
+        "parameter type T = int;\nmodule top; T item; initial item = T::new(); endmodule\n",
+        2,
+        "T::new",
+        &["`T` is `int`, which is not a scope; `::` needs a package, a type or a class (T::new)"],
+    );
+    // A value parameter is no scope either.
+    error_at(
+        "parameter P = 3;\nmodule top; int a; initial a = P::x; endmodule\n",
+        2,
+        "P::x",
+        &["`P` is a parameter; `::` needs a package, a type or a class (P::x)"],
+    );
+    // The names of the unit are used after their declaration only (§3.12.1).
+    one_error(
+        &resolve("class C; static int P = 3; endclass\nmodule top; int a; initial a = T::P; endmodule\nparameter type T = C;\n"),
+        &["`T` is used before its declaration: the type parameter is declared at 3:16"],
+    );
+}
+
+#[test]
+fn a_type_parameter_of_the_compilation_unit_qualifies_a_path_in_each_scope_it_is_written_in() {
+    // The path is read where it is written: in a function of the unit, in
+    // an interface, in a program, in a class, in each instantiation of a
+    // module with a type parameter and in each specialization of a generic
+    // class the design uses, and once where the scope has no instantiation
+    // of its own, as the class the default names is the same everywhere.
+    let unit = "class C; parameter P = 3; endclass\nparameter type T = C;\n";
+    let read = |member: &str| {
+        format!("{unit}function int f(); return T::{member}; endfunction\nmodule top; initial $display(f()); endmodule\n")
+    };
+    clean(&resolve(&read("P")));
+    one_error(
+        &resolve(&read("zzz")),
+        &["`zzz` is not declared in class `C` (T::zzz)"],
+    );
+    for (element, instantiation) in [
+        ("module m; int a; initial a = T::P; endmodule", "m u();"),
+        (
+            "interface i; int a; initial a = T::P; endinterface",
+            "i u();",
+        ),
+        ("program pg; int a; initial a = T::P; endprogram", "pg p();"),
+        (
+            "module m #(type U = int); int a; initial a = T::P; endmodule",
+            "m#(int) u(); m#(C) v();",
+        ),
+    ] {
+        clean(&resolve(&format!(
+            "{unit}{element}\nmodule top; {instantiation} endmodule\n"
+        )));
+        let missing = element.replace("T::P", "T::zzz");
+        one_error(
+            &resolve(&format!(
+                "{unit}{missing}\nmodule top; {instantiation} endmodule\n"
+            )),
+            &["`zzz` is not declared in class `C` (T::zzz)"],
+        );
+    }
+    // In a class, and in each specialization of a generic class the design
+    // uses.
+    clean(&resolve(&format!(
+        "{unit}class D; function int f(); return T::P; endfunction endclass\nmodule top; initial $display(1); endmodule\n"
+    )));
+    clean(&resolve(&format!(
+        "{unit}class G #(type U = int); function int f(); return T::P; endfunction endclass\nmodule top; G#(int) a = new; G#(C) b = new; initial $display(1); endmodule\n"
+    )));
+    one_error(
+        &resolve(&format!(
+            "{unit}class G #(type U = int); function int f(); return T::zzz; endfunction endclass\nmodule top; G#(int) a = new; G#(C) b = new; initial $display(1); endmodule\n"
+        )),
+        &["`zzz` is not declared in class `C` (T::zzz)"],
+    );
+}
+
+#[test]
+fn a_type_parameter_that_names_no_type_qualifies_no_path() {
+    // A type parameter read from its default names no type when its
+    // declaration gives none, in the compilation unit, in a package or in
+    // the body of a module: `::` after it reaches nothing, which is
+    // reported at the parameter. Icarus Verilog 13.0 and Verilator 5.054
+    // refuse the declaration itself, which the resolver does not read.
+    let reported = "`T` is a type parameter that names no type, which is not a scope; `::` needs a package, a type or a class (T::P)";
+    error_at(
+        "class C; static int P = 3; endclass\nparameter type T;\nmodule top; int a; initial a = T::P; endmodule\n",
+        3,
+        "T::P",
+        &[reported],
+    );
+    error_at(
+        "package p; parameter type T; function int f(); return T::P; endfunction endpackage\nmodule top; initial $display(p::f()); endmodule\n",
+        1,
+        "T::P",
+        &[reported],
+    );
+    error_at(
+        "module top; parameter type T; int a; initial a = T::P; endmodule\n",
+        1,
+        "T::P",
+        &[reported],
+    );
+}
+
+#[test]
+fn a_typed_constructor_call_through_a_typedef_of_a_type_parameter_is_read_in_each_specialization() {
+    // A typedef is another name of its type (§6.18), and a type parameter
+    // of a generic class is the class each specialization used gives it
+    // (§8.25): a path whose first name is a typedef of the parameter,
+    // `TD::new` for `typedef T TD;`, is read as one whose first name is the
+    // parameter, so the construction is read in each specialization and an
+    // abstract class is reported where a specialization gives one (§8.21,
+    // §8.26.5). Before, the typedef was reported as no scope for `::`.
+    let make = |default: &str, body: &str, top: &str| {
+        format!(
+            "virtual class V; endclass\ninterface class I; endclass\nclass C; endclass\nclass Box #(type T={default});\n  typedef T TD;\n  T item;\n  function void make();\n    {body}\n  endfunction\nendclass\nmodule top; {top} endmodule\n"
+        )
+    };
+    // A class that may be constructed, with and without an argument list.
+    clean(&resolve(&make(
+        "C",
+        "item = TD::new();",
+        "Box#(C) b = new; initial b.make();",
+    )));
+    clean(&resolve(&make(
+        "C",
+        "item = TD::new;",
+        "Box#(C) b = new; initial b.make();",
+    )));
+    // The default specialization.
+    clean(&resolve(&make(
+        "C",
+        "item = TD::new();",
+        "Box b = new; initial b.make();",
+    )));
+    // A specialization that gives a virtual class.
+    error_at(
+        &make(
+            "C",
+            "item = TD::new();",
+            "Box#(V) b = new; initial b.make();",
+        ),
+        8,
+        "new()",
+        &[&typed_construction("TD::new", "V", "TD::new", false)],
+    );
+    // The default specialization gives an interface class.
+    error_at(
+        &make("I", "item = TD::new();", "Box b = new; initial b.make();"),
+        8,
+        "new()",
+        &[&typed_construction("TD::new", "I", "TD::new", true)],
+    );
+    // Two specializations give an abstract class each: each is named.
+    let two = make(
+        "C",
+        "item = TD::new();",
+        "Box#(V) a = new; Box#(I) b = new; initial begin a.make(); b.make(); end",
+    );
+    let design = resolve(&two);
+    let reported = rendered(&design);
+    assert_eq!(reported.len(), 2, "{}", design.render());
+    let column = two.lines().nth(7).unwrap().find("new").unwrap() + 1;
+    for expected in [
+        format!(
+            "t.sv:8:{column}: error: {}",
+            typed_construction("TD::new", "V", "TD::new", false)
+        ),
+        format!(
+            "t.sv:8:{column}: error: {}",
+            typed_construction("TD::new", "I", "TD::new", true)
+        ),
+    ] {
+        assert!(
+            reported.iter().any(|line| line.starts_with(&expected)),
+            "{reported:?}"
+        );
+    }
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&make(
+        "V",
+        "item = TD::new();",
+        "initial $display(1);",
+    )));
+    // Through a typedef of the typedef.
+    error_at(
+        &make("V", "item = TD::new();", "Box b = new; initial b.make();")
+            .replace("typedef T TD;", "typedef T TD; typedef TD TD2;")
+            .replace("TD::new", "TD2::new"),
+        8,
+        "new()",
+        &[&typed_construction("TD2::new", "V", "TD2::new", false)],
+    );
+    // A constructor declared `local` or `protected` in the class the
+    // parameter gives is called under §8.18: written outside that class,
+    // it is reported at the `new`.
+    for (qualifier, readers) in [
+        ("local", "in that class alone"),
+        ("protected", "in that class and in a class derived from it"),
+    ] {
+        error_at(
+            &format!(
+                "class C; {qualifier} function new(); endfunction endclass\nclass Box #(type T = C);\n  typedef T TD;\n  function void make(); T item; item = TD::new(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n"
+            ),
+            4,
+            "new()",
+            &[&format!(
+                "`new` is `{qualifier}` in the class `C`, so it is read {readers}, and this name is written in the class `Box` (TD::new)"
+            )],
+        );
+    }
+    // A named argument the constructor does not declare.
+    error_at(
+        "class C; function new(int y); endfunction endclass\nclass Box #(type T = C);\n  typedef T TD;\n  function void make(); T item; item = TD::new(.zzz(2)); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+        4,
+        "zzz",
+        &["argument `zzz` is not declared by `new`"],
+    );
+    // A type that is no scope is reported at the typedef, naming the
+    // parameter it is a typedef of and the type given there.
+    error_at(
+        "class Box #(type T = int);\n  typedef T TD;\n  function void make(); T item; item = TD::new(); endfunction\nendclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+        3,
+        "TD::new",
+        &["`TD` is a typedef of the type parameter `T`, which is `int`, which is not a scope; `::` needs a package, a type or a class (TD::new)"],
+    );
+    // The names of the unit are used after their declaration only (§3.12.1):
+    // a typedef of the unit follows the parameter it names.
+    one_error(
+        &resolve("class C; static int P = 3; endclass\nmodule top; int a; initial a = TD::P; endmodule\nparameter type T = C;\ntypedef T TD;\n"),
+        &["`TD` is used before its declaration: the type is declared at 4:1"],
+    );
+}
+
+#[test]
+fn a_member_is_reached_after_a_typedef_of_a_type_parameter_in_each_specialization() {
+    // After a typedef of a type parameter, `::` reaches what it reaches
+    // after the parameter itself (§6.18, §8.25.1): a class parameter, a
+    // static member, a nested class and a member inherited from a base; a
+    // member that is not static is reported outside the class (§8.10), and
+    // one that is `local` too (§8.18); a member a specialization's class
+    // lacks is reported naming that class, and the names after a call are
+    // read in the type it returns (§13.4.1). Before, the typedef was
+    // reported as no scope for `::`.
+    let classes = concat!(
+        "class Base; static int s = 1; endclass\n",
+        "class R; int good; endclass\n",
+        "class C extends Base;\n",
+        "  parameter P = 3; static int S = 1; local static int l = 1;\n",
+        "  class N; static int q = 2; endclass\n",
+        "  static function int f(int y); return y; endfunction\n",
+        "  static function R make(); return null; endfunction\n",
+        "  int x; function int g(); return 5; endfunction\n",
+        "endclass\n",
+        "class D; endclass\n",
+    );
+    let make = |typedefs: &str, body: &str, top: &str| {
+        format!(
+            "{classes}class Box #(type T = C);\n  typedef T TD;\n  {typedefs}\n  function void run();\n    {body}\n  endfunction\nendclass\nmodule top; {top} endmodule\n"
+        )
+    };
+    let plain = |body: &str, top: &str| make("", body, top);
+    let used = "Box#(C) b = new; initial b.run();";
+    // The line the body of `run` is written on.
+    let body_line = 15;
+    // A class parameter, a static property, a static method, a nested
+    // class and its static property, and a static member inherited from a
+    // base class.
+    clean(&resolve(&plain(
+        "int a; a = TD::P; a = TD::S; a = TD::f(1); a = TD::N::q; a = TD::s;",
+        used,
+    )));
+    let design = resolve(&plain("int a; a = TD::P;", used));
+    clean(&design);
+    assert_eq!(
+        target(&design, "TD::P"),
+        Target::Symbol(design.lookup(body(&design, "C"), "P").unwrap())
+    );
+    // The default specialization, and a typedef of the class given.
+    clean(&resolve(&plain(
+        "int a; a = TD::S;",
+        "Box b = new; initial b.run();",
+    )));
+    clean(&resolve(&format!(
+        "{classes}typedef C CD;\nclass Box #(type T = C);\n  typedef T TD;\n  function void run(); int a; a = TD::S; endfunction\nendclass\nmodule top; Box#(CD) b = new; initial b.run(); endmodule\n"
+    )));
+    // Through a typedef of the typedef.
+    clean(&resolve(&make(
+        "typedef TD TD2;",
+        "int a; a = TD2::P; a = TD2::N::q;",
+        used,
+    )));
+    // A member the class does not declare.
+    error_at(
+        &plain("int a; a = TD::zzz;", used),
+        body_line,
+        "zzz",
+        &["`zzz` is not declared in class `C` (TD::zzz)"],
+    );
+    // A member a second specialization's class lacks is reported there.
+    error_at(
+        &plain(
+            "int a; a = TD::P;",
+            "Box#(C) a = new; Box#(D) b = new; initial begin a.run(); b.run(); end",
+        ),
+        body_line,
+        "P;",
+        &["`P` is not declared in class `D` (TD::P)"],
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&plain(
+        "int a; a = TD::zzz;",
+        "initial $display(1);",
+    )));
+    // A property and a method that are not static are read through an
+    // object, not after `::` outside the class (§8.10).
+    error_at(
+        &plain("int a; a = TD::x;", used),
+        body_line,
+        "x;",
+        &["`x` is a property of the class `C` that is not static, so it is read through an object, not after `::` outside the class (TD::x)"],
+    );
+    error_at(
+        &plain("int a; a = TD::g();", used),
+        body_line,
+        "g()",
+        &["`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (TD::g)"],
+    );
+    // A static member declared `local` is not read outside the class (§8.18).
+    error_at(
+        &plain("int a; a = TD::l;", used),
+        body_line,
+        "l;",
+        &["`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (TD::l)"],
+    );
+    // A named argument the static method does not declare.
+    error_at(
+        &plain("int a; a = TD::f(.zzz(1));", used),
+        body_line,
+        "zzz",
+        &["argument `zzz` is not declared by `f`"],
+    );
+    // The member of the result of the static method, read in the type its
+    // header declares (§13.4.1), and one that type lacks.
+    clean(&resolve(&plain("int a; a = TD::make().good;", used)));
+    one_error(
+        &resolve(&plain("int a; a = TD::make().missing;", used)),
+        &["has no member `missing` (TD::make().missing)"],
+    );
+    // A type that is no scope is reported at the typedef, naming the
+    // parameter it is a typedef of and the type given there.
+    error_at(
+        "class Box #(type T = int);\n  typedef T TD;\n  function void run(); int a; a = TD::P; endfunction\nendclass\nmodule top; Box b = new; initial b.run(); endmodule\n",
+        3,
+        "TD::P",
+        &["`TD` is a typedef of the type parameter `T`, which is `int`, which is not a scope; `::` needs a package, a type or a class (TD::P)"],
+    );
+    // A typedef with a dimension of its own names an array, whose element
+    // cannot qualify a path: it is no scope, as a typedef of a struct is.
+    error_at(
+        &plain("int a; a = TA::P;", used)
+            .replace("typedef T TD;", "typedef T TD; typedef T TA[2];"),
+        body_line,
+        "TA::P",
+        &["`TA` is a type; `::` needs a package, a type or a class (TA::P)"],
+    );
+    // A type read through the typedef and given to another type parameter
+    // is not supported, as one read through the parameter (#728).
+    error_at(
+        "class C; class N; endclass endclass\nclass Use #(type U = int); endclass\nclass Box #(type T = C);\n  typedef T TD;\n  function void run(); Use #(TD::N) u = new; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.run(); endmodule\n",
+        5,
+        "TD::N",
+        &["a type read through a type parameter is not supported yet (TD::N)"],
+    );
+}
+
+#[test]
+fn a_typedef_of_a_type_parameter_is_reached_after_a_class_name() {
+    // A typedef of a type parameter reached after `::` is read as the
+    // parameter reached there is (§6.18, §8.25.1): after a specialization,
+    // `Box#(C)::TD::P`, in the class the specialization written gives,
+    // whichever the design uses; after the receiver class named in the
+    // class, `Box::TD::P` in `Box`, in each specialization used; in a class
+    // derived from the one that declares the parameter, in the
+    // specialization its `extends` clause supplies, and in a class nested
+    // in the generic one. Before, the typedef was reported as no scope.
+    let classes = concat!(
+        "class C; static int P = 3; endclass\n",
+        "class D; static int Q = 4; endclass\n",
+        "class Box #(type T = C);\n",
+        "  typedef T TD;\n",
+        "endclass\n",
+    );
+    // After a specialization written.
+    let written = format!(
+        "{classes}module top;\n  int a = Box#(D)::TD::Q;\n  Box#(D) b;\n  int c = Box#(C)::TD::P;\nendmodule\n"
+    );
+    let design = resolve(&written);
+    clean(&design);
+    assert_eq!(
+        target(&design, "Box#(D)::TD::Q"),
+        Target::Symbol(symbol_of(&design, "D", "Q"))
+    );
+    assert_eq!(
+        target(&design, "Box#(C)::TD::P"),
+        Target::Symbol(symbol_of(&design, "C", "P"))
+    );
+    error_at(
+        &format!("{classes}module top;\n  Box#(C) b;\n  int a = Box#(D)::TD::P;\nendmodule\n"),
+        8,
+        "P;",
+        &["`P` is not declared in class `D` (Box#(D)::TD::P)"],
+    );
+    error_at(
+        "class Box #(type T = int);\n  typedef T TD;\nendclass\nmodule top; int a = Box#(int)::TD::P; endmodule\n",
+        4,
+        "TD::P",
+        &["`TD` is a typedef of the type parameter `T`, which is `int`, which is not a scope; `::` needs a package, a type or a class (Box#(int)::TD::P)"],
+    );
+    // After the receiver class named in the class: in each specialization
+    // used.
+    let in_box = |body: &str, top: &str| {
+        format!(
+            "{classes}class Box2 #(type T = C);\n  typedef T TD;\n  function void run();\n    {body}\n  endfunction\nendclass\nmodule top; {top} endmodule\n"
+        )
+    };
+    clean(&resolve(&in_box(
+        "int a; a = Box2::TD::P;",
+        "Box2#(C) b = new; initial b.run();",
+    )));
+    error_at(
+        &in_box(
+            "int a; a = Box2::TD::P;",
+            "Box2#(C) a = new; Box2#(D) b = new; initial begin a.run(); b.run(); end",
+        ),
+        9,
+        "P;",
+        &["`P` is not declared in class `D` (Box2::TD::P)"],
+    );
+    // Outside the class, the unadorned name of a parameterized class is
+    // not a prefix of `::` (§8.25.1), whatever follows it.
+    error_at(
+        &format!(
+            "{classes}class E extends Box #(C);\n  function void run(); int a; a = Box::TD::P; endfunction\nendclass\nmodule top; E e = new; initial e.run(); endmodule\n"
+        ),
+        7,
+        "Box::TD::P",
+        &["`Box` is a parameterized class; outside the class, `::` needs a specialization, `Box#()` or `Box#(...)` (Box::TD::P)"],
+    );
+    // In a class derived from the one that declares the parameter, by the
+    // typedef it inherits and after its own name, in the specialization
+    // its `extends` clause supplies, and in each specialization of a
+    // derived class that is generic itself.
+    clean(&resolve(&format!(
+        "{classes}class E extends Box #(D);\n  function void run(); int a; a = TD::Q; a = E::TD::Q; endfunction\nendclass\nmodule top; E e = new; initial e.run(); endmodule\n"
+    )));
+    clean(&resolve(&format!(
+        "{classes}class E #(type U = C) extends Box #(U);\n  function void run(); int a; a = TD::P; endfunction\nendclass\nmodule top; E#(C) e = new; initial e.run(); endmodule\n"
+    )));
+    error_at(
+        &format!(
+            "{classes}class E #(type U = C) extends Box #(U);\n  function void run(); int a; a = TD::P; endfunction\nendclass\nmodule top; E#(D) e = new; initial e.run(); endmodule\n"
+        ),
+        7,
+        "P;",
+        &["`P` is not declared in class `D` (TD::P)"],
+    );
+    // In a class nested in the generic one.
+    clean(&resolve(&format!(
+        "{classes}class Outer #(type T = C);\n  typedef T TD;\n  class Inner; int a = TD::P; endclass\n  Inner i = new;\nendclass\nmodule top; Outer#(C) o = new; initial $display(o.i.a); endmodule\n"
+    )));
+    error_at(
+        &format!(
+            "{classes}class Outer #(type T = C);\n  typedef T TD;\n  class Inner; int a = TD::P; endclass\n  Inner i = new;\nendclass\nmodule top; Outer#(D) o = new; initial $display(o.i.a); endmodule\n"
+        ),
+        8,
+        "P;",
+        &["`P` is not declared in class `D` (TD::P)"],
+    );
+}
+
+#[test]
+fn a_typedef_of_a_type_parameter_of_an_element_a_package_or_the_unit_qualifies_a_path() {
+    // A typedef of a type parameter declared in an element with a type
+    // parameter is read in each instantiation of it (§6.20.3), and one of a
+    // type parameter of a package or of the compilation unit is read from
+    // the type its default names, as the parameter is (§6.20.1): before,
+    // the typedef was reported as no scope for `::`.
+    // In an element with a type parameter.
+    let module = |read: &str| {
+        format!(
+            "class C; static int P = 3; endclass\nmodule m #(type T = C);\n  typedef T TD;\n  int a;\n  initial a = {read};\nendmodule\nmodule top;\n  m#(C) u1();\n  m#(C) u2();\nendmodule\n"
+        )
+    };
+    clean(&resolve(&module("TD::P")));
+    error_at(
+        &module("TD::zzz"),
+        5,
+        "zzz",
+        &["`zzz` is not declared in class `C` (TD::zzz)"],
+    );
+    error_at(
+        "class C; static int P = 3; endclass\nmodule m #(type T = C);\n  typedef T TD;\n  int a;\n  initial a = TD::P;\nendmodule\nmodule top;\n  m#(C) u1();\n  m#(int) u2();\nendmodule\n",
+        5,
+        "TD::P",
+        &["`TD` is a typedef of the type parameter `T`, which is `int`, which is not a scope; `::` needs a package, a type or a class (TD::P)"],
+    );
+    // In a package: inside it and after its name.
+    let package = concat!(
+        "class C; static int P = 3; endclass\n",
+        "package pk;\n",
+        "  parameter type T = C;\n",
+        "  typedef T TD;\n",
+        "  static int Q = TD::P;\n",
+        "  function int f(); return TD::S; endfunction\n",
+        "endpackage\n",
+        "module top; int a = pk::TD::P; int b = pk::Q; endmodule\n",
+    );
+    clean(&resolve(&package.replace("TD::S", "TD::P")));
+    error_at(
+        package,
+        6,
+        "S;",
+        &["`S` is not declared in class `C` (TD::S)"],
+    );
+    // At the compilation unit: in a module and in a function of the unit,
+    // and after the unit named before the typedef.
+    let unit = concat!(
+        "class Base; static int s = 1; endclass\n",
+        "class C extends Base; static int S = 1; endclass\n",
+        "parameter type T = C;\n",
+        "typedef T TD;\n",
+        "function int f(); return TD::s; endfunction\n",
+        "module top;\n",
+        "  int a = TD::S;\n",
+        "  int b = $unit::TD::S;\n",
+        "  initial $display(f());\n",
+        "endmodule\n",
+    );
+    clean(&resolve(unit));
+    error_at(
+        &unit.replace("TD::s", "TD::zzz"),
+        5,
+        "zzz",
+        &["`zzz` is not declared in class `C` (TD::zzz)"],
+    );
+    // A typed constructor call through the typedef of the unit.
+    error_at(
+        "virtual class V; endclass\nparameter type T = V;\ntypedef T TD;\nmodule top; T item; initial item = TD::new(); endmodule\n",
+        4,
+        "new()",
+        &[&typed_construction("TD::new", "V", "TD::new", false)],
+    );
+    // A parameter that names no type: neither does its typedef.
+    error_at(
+        "class C; static int P = 3; endclass\nparameter type T;\ntypedef T TD;\nmodule top; int a; initial a = TD::P; endmodule\n",
+        4,
+        "TD::P",
+        &["`TD` is a typedef of the type parameter `T`, which names no type, which is not a scope; `::` needs a package, a type or a class (TD::P)"],
+    );
 }

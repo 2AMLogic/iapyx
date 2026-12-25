@@ -124,6 +124,20 @@ pub struct Element {
     /// What the `extends` clause gives the type parameters of the base
     /// class (§8.25.1, §8.26): the specialization its members are read in.
     pub(super) base_arguments: ClassBindings,
+    /// The interface classes an interface class extends after the first
+    /// (§8.26), each with what the clause gives its type parameters.
+    pub(super) further_bases: Vec<(ElementId, ClassBindings)>,
+    /// Whether the class is an `interface class` (§8.26).
+    pub interface_class: bool,
+}
+
+impl Element {
+    /// The direct bases of a class, in the order of its `extends` clause.
+    pub(super) fn bases(&self) -> impl DoubleEndedIterator<Item = ElementId> + '_ {
+        self.base
+            .into_iter()
+            .chain(self.further_bases.iter().map(|&(base, _)| base))
+    }
 }
 
 /// What a scope belongs to.
@@ -216,7 +230,9 @@ pub struct Scope {
     pub file: FileId,
     /// The design element the scope is the body of.
     pub element: Option<ElementId>,
-    /// The symbol whose type has these members, for a struct or enum scope.
+    /// The symbol whose type has these members, for a struct or enum scope;
+    /// `None` for an aggregate written in place where a type parameter is
+    /// given its type.
     pub owner: Option<SymbolId>,
     /// The names declared in the scope, an explicit import included.
     pub symbols: BTreeMap<String, SymbolId>,
@@ -409,12 +425,28 @@ pub struct Symbol {
     /// The scope the name is declared in.
     pub scope: ScopeId,
     pub file: FileId,
-    /// The declaration of the name.
+    /// The declaration of the name. For a type a forward typedef declares
+    /// (IEEE 1800 §6.18), the definition of the type once one completes it.
     pub node: SyntaxNode,
+    /// The first forward typedef of the name, with its file, when one is
+    /// written before the definition of the type that `node` is (IEEE 1800
+    /// §6.18, §8.27): the name is declared from there on.
+    pub forward: Option<(FileId, SyntaxNode)>,
     /// The scope of the declared type's members or of a subprogram's locals.
     pub members: Option<ScopeId>,
     /// Whether the name is declared as an unpacked array.
     pub array: bool,
+}
+
+impl Symbol {
+    /// Where the name is declared from: its first forward typedef when one
+    /// is written before the definition of its type (IEEE 1800 §6.18), its
+    /// declaration otherwise.
+    pub fn declared_from(&self) -> (FileId, &SyntaxNode) {
+        self.forward
+            .as_ref()
+            .map_or((self.file, &self.node), |(file, node)| (*file, node))
+    }
 }
 
 /// One instantiation in the static instance tree. A module instance, an

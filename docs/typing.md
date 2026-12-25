@@ -27,11 +27,11 @@ things from here:
 | Layer | Module | What it does |
 |---|---|---|
 | Types | `data_type` | The data types of IEEE 1364-2005 clause 3 and IEEE 1800 clauses 6 and 7: vectors with an element, a signing and packed dimensions; the integer atom types; reals; strings; packed and unpacked structs and unions; packed arrays with their element types and dimensions; enums; unpacked arrays with their dimensions. |
-| Values | `value` | A constant value: a [`Vec4`](../iapyx-value/src/vec4.rs) of `iapyx-value` with a signedness, a real, a string, or an aggregate of these (the elements of an unpacked array, the members of an unpacked struct); and the conversion an assignment makes to a target's type. |
+| Values | `value` | A constant value: a [`Vec4`](../iapyx-value/src/vec4.rs) of `iapyx-value` with a signedness, a real, a string, or an aggregate of these (the elements of an unpacked array, the members of an unpacked struct, the entries of an associative array); and the conversion an assignment makes to a target's type. |
 | Literals | `literal`, `time` | Number and string literals read from their tokens; time units and the scale of time of a scope. |
 | The walk | `evaluator`, `expr`, `operators`, `constructs` | One recursive walk over an expression that gives its type and, when it is constant, its value; the constructs that are not operators (calls, casts, `inside`, streaming, assignment patterns). |
-| Declarations | `declaration` | The type a declaration writes, and the bindings its names make: parameters, specparams, typedefs, variables, a function's return type. |
-| Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value, `size` of a dynamic array or of a queue, and the methods that write one. |
+| Declarations | `declaration` | The type a declaration writes, and the bindings its names make: parameters, specparams, typedefs, variables, a function's return type, and the names of an enum written as the type of any of them. |
+| Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value, `size` of a dynamic array or of a queue, the methods that write one, and the methods of an associative array: `num` and `size`, `exists`, `delete` and the four that find a key. |
 | Names | `scope` | The [`Resolver`](../iapyx/src/typing/scope.rs) boundary and a flat table that answers it. |
 | Diagnostics | `diagnostics` | The errors of the language and the constructs not read yet, each with the range of its text. |
 
@@ -75,6 +75,10 @@ ordering.
 
 All integral comparisons in an `inside` set share a width and signedness
 (IEEE 1800-2017 §11.4.13), including when another member is a string.
+The selector must be singular. An unpacked array on the right contributes
+its elements recursively. For an associative array, each stored value is
+an element, so an empty array contributes no matches. A `case ... inside`
+item uses the same comparison (§12.5.4).
 Each integral singleton is the right operand of wildcard equality, and a
 range includes both bounds. Comparisons with a string use the character
 equality and ordering rules above, with the selector evaluated at its own
@@ -117,11 +121,29 @@ struct type is a `Value::Struct` of its members, in the order of the
 declaration. A packed struct or union is an integral value as before. A
 constant of a dynamic array or a queue type is a `Value::Array` of the
 elements it holds, none until a pattern or an assignment gives it some
-(IEEE 1800-2017 §7.5.1, §7.10.1).
+(IEEE 1800-2017 §7.5.1, §7.10.1). A constant of an associative array type is
+a `Value::Assoc` of the entries a write gives it by key, each the key in the
+index type and its element, and none until then (§7.8).
+
+`==` and `!=` compare two values of one unpacked type (§11.4.6), through
+`logical_equality` in [`operators.rs`](../iapyx/src/typing/operators.rs),
+which the arms of a conditional under an ambiguous condition share
+(§11.4.11). The operands shall be of equivalent types (§6.22.2), as the
+unpacked arms of a conditional shall be. Each pair of elements or members
+compares under `==` and the results combine: a pair that differs makes the
+whole differ, and otherwise a pair that is ambiguous makes the whole
+ambiguous, so an `x` or a `z` bit is not equal to itself; two variable-size
+arrays of different lengths differ, and two associative arrays agree when
+each key of one names an entry of the other whose element agrees. The bit is
+`bit` when each operand is of a two-state type in every part, and `logic`
+otherwise. The other comparison operators take no unpacked operand.
 
 An assignment pattern has the type of its target (IEEE 1800-2017 §10.9),
 so it is read where a target is known: at the top of an initializer, in
-[`Evaluator::evaluate`] and [`Evaluator::check_assignment`]. A positional
+[`Evaluator::evaluate`] and [`Evaluator::check_assignment`], and as an
+actual argument of a call, in `Evaluator::argument_typed`, where the formal
+argument it is passed to gives it its type, as does the default value of an
+omitted argument and the argument of a method. A positional
 pattern gives a fixed-size unpacked array or an unpacked struct one value
 per element or member, with a replication `N { value, ... }` giving the
 values of its list `N` times over where it is written. A packed struct
@@ -133,7 +155,13 @@ the value of each `index: value` entry to the element its index names in
 the declared range, and the value of a `default` entry to every element no
 entry names. For a dynamic array or a queue a positional pattern gives as
 many elements as the pattern has values, and the empty pattern `'{}`
-none; a keyed pattern for one of the two is not read. The declared element type applies to every entry, including
+none; a keyed pattern for one of the two is not read. For an associative
+array a keyed pattern gives each `key: value` entry's key an entry, in the
+order the entries are written, the key a constant read as an index is
+(§7.8) and the value in the element type, and the empty pattern no entry;
+a `default: value` entry gives no key an entry, and its value is what a
+read of a key without an entry takes; a data type as a key is not read.
+The declared element type applies to every entry, including
 an unused `default`. The evaluator reads the default's value only when it
 needs to fill an element. Each value takes the conversion of an assignment
 (§10.8). A key must be a known constant within the declared range. An
@@ -176,10 +204,13 @@ The evaluator also accepts the bare `string` key used in the §10.9.2 example.
 
 A type reference, `type(expression)` in a declaration or a cast, takes the
 self-determined type of its operand without reading a value (§6.23). Two
-type references are compared by `==` and `!=` with the matching above: one
-`bit`, `1` when the two types match and `0` otherwise. A type reference is
-an operand of those two operators alone, and there the other operand is one
-too; anywhere else in an expression it is an error.
+type references are compared by `==` and `!=`, or by `===` and `!==`, with
+the matching above: one `bit`, for `==` and `===` `1` when the two types
+match and `0` otherwise. A generate `case` and the `case` of a constant
+function whose selector and items are all type references take the first
+item whose type matches. A type reference is an operand of those four
+operators and an expression of such a `case` alone, beside other type
+references; anywhere else in an expression it is an error.
 
 Each selected value is evaluated in its destination type. Members of a
 matching type share the result, and an unused entry is skipped. A default
@@ -199,6 +230,68 @@ of the element type (§7.5.1, §7.10.1), and a write through it in a constant
 function stores nothing, except at the next queue index of a queue with room,
 which appends an element, also through a select of its bits (§7.10.2).
 
+An index of an associative array is a key (§7.8). `Evaluator::assoc_key` in
+[`expr.rs`](../iapyx/src/typing/expr.rs) reads it where the select is: in
+the index type of a declared one, as an assignment converts it, and on its
+own for the wildcard `*`, where it shall be integral. A key that is not
+known after the conversion names no entry: a read takes the default value of
+the element type and a write gives none a value. `Value::key_names` in
+[`value.rs`](../iapyx/src/typing/value.rs) decides which entry a key names:
+equality in a declared index type, and for the wildcard `*` equality of
+the unsigned bit patterns after zero extension (§7.8.1). For example,
+`8'shff` and `8'hff` name the same entry, while `32'shffffffff` names
+a separate entry. A read adds no entry, so `num` counts the keys
+written. Reading a missing entry constructs its whole default element. If
+that element exceeds the constant width limit, the evaluator reports the
+limit at the select and stops evaluating the constant.
+
+On the left-hand side of an assignment a key is a `Part::Key` of the
+target. For a whole-entry assignment, `Frame::store` inserts or replaces
+the assigned value directly. A partial write or an array method on a new
+entry starts from the array's default, or the element type's default when
+the array has none (§7.8.7). The width limit applies to the key and the
+completed entry. Compound assignments and `++` read the element first
+through `Frame::selected_value`. `num` and `exists` give an `int`. If evaluating the key of `exists` changes the array, the
+lookup reads its current entries using the receiver selectors already
+evaluated. A constant function calls `delete` as a
+statement or as `void'( ... )`, and `Frame::delete_entries` removes the
+entry its key names or every entry and gives their bits back. An
+assignment pattern gives the array its entries: `Evaluator::assoc_pattern`
+in [`constructs.rs`](../iapyx/src/typing/constructs.rs) reads each `key:
+value` entry through `assoc_key`, as a constant key, and charges it as a
+write by key charges an entry. The value of a `default: value` entry is
+kept beside the entries, in `Value::Assoc`: `Value::entry_or_default`
+gives a read of a key without an entry that value, `Frame::insert_default_entry`
+starts the entry of a write that reads the element first from it, a copy
+of the array takes it, and no method counts it. A data type as a key is
+reported as unsupported where it is written.
+
+The methods that find a key, `first`, `last`, `next` and `prev`, and a
+`foreach` over the array take the keys in the order of the index type (IEEE
+1800-2017 §7.8, §12.7.5): `key_before`, `sorted_keys` and `iterated_key` in
+[`methods.rs`](../iapyx/src/typing/methods.rs) order two strings by their
+characters and two integral values by their size with the signedness of
+the index type, and find the smallest key, the largest, the smallest one
+greater than a value and the largest one smaller than it. `Frame::iterator_operand`
+in [`const_fn.rs`](../iapyx/src/typing/const_fn.rs) writes the key into the
+variable that is the argument of the call, as an assignment writes the
+left-hand side, and the call gives whether one was found; the argument is
+read in the index type first, as the argument of `exists` is.
+`Frame::foreach_keys` binds a loop variable of the index type to each key
+the array holds when the loop starts, in that order. The same loop runs in
+a dimension after the first the loop variables name: `Frame::foreach_selected`
+gives the element the loop variables before it select when that loop
+starts, and the keys are read from it then, in that order. An argument of
+an integral type smaller than the index type takes the key truncated to
+fit it, and the call gives -1 in place of 1 (§7.9.8): `narrower_than_index`
+compares the two widths. An array with the wildcard index type shall not be
+used in a `foreach` or with a method that gives an index (§7.8.1), its keys
+having no one type: `Evaluator::method_call` reports the four methods at
+the method name, before their arguments are read, and
+`Frame::foreach_header` the loop at the loop variable of the dimension, in
+the first dimension or in a later one, each an error of the language.
+`size` of an associative array gives what `num` gives (§7.9.1).
+
 The methods that write a dynamic array or a queue are read in a constant
 function alone, where there is a variable to write (§7.10.2; the `delete`
 of a dynamic array, §7.5). `Frame::array_call` in
@@ -214,22 +307,84 @@ width of the constant, as an appended element is charged. `push_back`,
 calls them as statements. A pop gives the element it removes, and is read
 where the pop is the whole of what the function reads for a value: an
 assignment's right-hand side, plain or compound, an initializer, the value
-of a `return` and a condition. `Frame::refit` checks the evaluated index
-of an assignment against the length of the queue after the pop: a write
+of a `return` and a condition, and where the pop is an operand of a
+larger expression. There `Frame::pop_operand` is asked for before the
+value the method is called on is read (`Evaluator::pops`, which the frame
+sets while it reads its body), so the receiver is resolved once, against
+the queue without the element, and the operands after it read the queue
+without it too: `q.pop_back() + q.size()` gives the element and a size
+one less. When an index or slice bound pops from its own receiver, the
+select uses the updated queue. This also applies to a queue in a struct
+member or an array element. Earlier indices are evaluated once. With
+`q = '{1, 3, 7}`, the slice `q[q.pop_front():$]` gives `'{7}`.
+A string-width query such as `$bits(a[1].pop_front())` reads the selected
+string and preserves the queue when `a` is a const local.
+A branch of a conditional that is not taken pops nothing. Under an
+ambiguous condition both arms are read, as the arms of a real or a string
+conditional are, and arms of an unpacked type give their common value when
+they agree and the default of the type otherwise (§11.4.11, Table 7-1).
+`Frame::refit` checks the evaluated index
+of an assignment against the length of the queue after the pop, also
+after a pop written inside the right-hand side of a compound assignment:
+a write
 at the index equal to the new length appends if there is room, and a write
-at a larger index is dropped. A pop as an operand of a larger expression
-is reported as unsupported at the method. A bounded queue keeps its first elements after an
+at a larger index is dropped. A bounded queue keeps its first elements after an
 insertion (§7.10.3). An index that is negative or past the end changes
 nothing. A pop of a queue that holds no element gives the default value of
 the element type: the standard says nothing of it, and Verilator 5.054
-reads 0 for a four-state element. The
-index `$` of the last element is not read yet. `size` gives the number of elements a dynamic
-array or a queue holds (§7.5.3, §7.10.2), and a `foreach` runs over them. A
+reads 0 for a four-state element. The index `$` names the last element of a
+queue (§7.10.1), in a bound of a slice too: `q[lo:hi]` gives a queue of the
+same type with the elements at the indices from `lo` to `hi`, a range that
+reaches past the first or the last element the elements the queue holds
+there, and a range that names none a queue that holds none. The bounds are
+read in order as constant integers, and the slice is a value of its own,
+which an assignment gives to a queue, to a bounded queue or to a dynamic
+array. On the left-hand side of an assignment a slice gives the elements
+at the indices from its low to its high bound, `$` in a bound being the
+last element when the write happens, those of a right-hand side of as many
+elements. The source length is preserved even for a bounded destination
+queue, the queue keeps its size, and the width limit is checked against
+the completed slice write (`Frame::write_slice` in
+[`const_fn.rs`](../iapyx/src/typing/const_fn.rs)); a slice that reaches
+past the elements the queue holds, whose bounds are reversed or that takes
+a right-hand side of another number of elements is reported as unsupported
+at the slice. The [coverage table](typing-coverage.md#dynamic-arrays-and-queues)
+records the results for these cases on Verilator 5.054. `size` gives the
+number of elements a dynamic array or a queue holds (§7.5.3, §7.10.2),
+and a `foreach` runs over them, in the first dimension the loop variables
+name and in a later one alike:
+`Frame::foreach_elements` in
+[`const_fn.rs`](../iapyx/src/typing/const_fn.rs) counts the elements of a
+dynamic array or a queue in a later dimension each time the loop over it
+starts, at the element the loop variables before it select, and keeps that
+bound while the loop runs (§12.7.5). A fixed-size dimension maps its declared
+index to its position from the left bound before selecting that element,
+through a dynamic, a queue or an associative dimension alike
+(`Frame::foreach_selected`).
+The array query functions read the outermost dimension of either as
+`[0:size-1]` (§20.7). `Evaluator::array_query` in
+[`system.rs`](../iapyx/src/typing/system.rs) reads the argument's value for
+`$size`, `$right` and `$high` where the result depends on the current length.
+`$size` gives the number of elements, `$right` and `$high` the index of the last
+element (-1 when empty), `$left` and `$low` give 0, and `$increment` gives -1
+at every length. The counts, fixed dimensions and other type-determined
+results need only the argument's type. A legal runtime `$size` query of a
+dynamic array or queue expression is typed `int` without a value and reports
+an error if a constant value is required but unavailable. All eight array
+queries reject a type identifier or `type(...)` reference for an array with
+a variable-sized dimension, even when the requested dimension is fixed. For
+a queue declared as `int q[$]`, `$dimensions(q)` gives 2 and
+`$size(q, 2)` gives 32. Selecting a nested dynamic array or queue dimension
+of an expression is an error (§20.7–20.7.1). A
 member of a struct constant is the value stored for it. An index outside the range, or one with an `x` or a `z`,
 gives the default value of the element type (§11.5.1, Table 6-7), the same
 value a local of that type starts with in a constant function. An
 aggregate is bounded as a vector is: its values together may hold at most
-2^20 bits. A keyed pattern counts the string bytes in each element before
+2^20 bits. An assignment pattern for a fixed unpacked numeric parameter
+array uses the elaborator's bound of 100,000 elements across all unpacked
+dimensions. Each numeric element may hold up to 2^20 bits. For example,
+a table of 65,536 32-bit words can be initialized by a pattern, including
+in a named instance override. A keyed pattern counts the string bytes in each element before
 copying a default into the array, and in each member before copying a
 default into the struct. An element or member assignment in a constant
 function checks the size of the resulting array or struct, including
@@ -256,6 +411,92 @@ instance's parameter values and module time scale. The rest of the scope tree of
 packages and its named blocks, is name resolution's work and will
 implement the same trait.
 
+The names of an enum are constants of the enum's type in the scope where
+the enum is declared (IEEE 1800-2017 §6.19), as a typedef's are.
+`declares_enum` in [`declaration.rs`](../iapyx/src/typing/declaration.rs)
+finds an enum written as the type of a declaration, a typedef, a variable,
+a net, a port of a module's header, a parameter or a function's return type,
+and `bind_enum_names` binds
+its names there before the declaration's own initializer is read; each
+declaration is a type of its own, and the declared name has the type of its
+names. In a constant function a local, a `const` local and a local parameter
+bind them after the declaration and in the block that holds them. An enum
+among the members of a struct binds nothing.
+
+The ports a module's ANSI header declares are the scope's too (IEEE
+1364-2005 §12.3.3; IEEE 1800-2017 §23.2.2.2, §23.2.2.3). `MapScope::add_ports`
+in [`declaration.rs`](../iapyx/src/typing/declaration.rs) declares each by
+its name with the type it writes before its names and the dimensions after
+them. A port is a variable when its kind is explicitly `var`, its direction
+is `ref`, or it is an output with an explicit data type and no net kind.
+`input reg a` uses the default input net kind because `reg` names a data
+type. `input var logic a` declares a variable. `output logic q` and
+`output event ev` declare variables, and `output [7:0] q` declares a net.
+In `output logic [7:0] a, wire b, c`, the written `wire` starts a scalar
+net declaration and `c` inherits it. A visible typedef can supply the data
+type when direction is inherited, as in `output logic a, word_t b`.
+Input defaults must be constant expressions and assignment-compatible
+with the port type (IEEE 1800-2017 §23.2.2.4). Verilog-2005 output
+variable initializers require constant expressions (IEEE 1364-2005 A.2.1.2). SystemVerilog
+output variable initializers can read signals. An `inout` or `ref`
+port cannot have a default. A first net port with no direction defaults to
+`inout`. Header ranges and input defaults can call constant functions
+declared in the module body. Each callee reads the module constants visible
+at its declaration. A port that shares a name with a later function
+keeps its binding, and the function declaration receives the diagnostic.
+The type of a port then answers `$bits` and the array query functions where
+a constant expression is read; its value is not a constant's to read. A
+`.name` port binds nothing. An interface port is reported as unsupported,
+and it and its bare continuations are bound to the error type.
+
+The parameters of the header's `#( ... )` list are read before its ports
+(IEEE 1364-2005 §12.2.1, §3.11; IEEE 1800-2017 §A.1.3.1, §6.20.2,
+§6.20.3), by `read_parameters`, which the same `MapScope::add_ports` calls
+first. Each is bound as the body binds a parameter declaration, through
+`add_parameters` and `bind_parameters`: by its name, with the type it
+writes and its default value, a type parameter as a type. An element of the
+list that writes `parameter` or `localparam` or a full data type starts a
+new type declaration; a name alone inherits the preceding type. The
+keyword remains in effect until the next explicit `parameter` or
+`localparam`, even across a change of data type. A signing or packed
+dimension without a base type requires an explicit parameter keyword. Thus
+`#(parameter int W = 8, N = W + 1)` makes `N` an `int` too. A default reads
+the parameters before it, and can call a constant function of the body as a
+port's range can. The ports and the items of the body then read every
+parameter. An inline enum used as a type parameter's default binds its names
+in the module's scope (§6.19). Header defaults use the module's time unit and
+precision (§3.14.2, §5.8), including on retries. An overridable parameter
+with no default has the type it writes and no value. Unpacked dimensions
+give an otherwise untyped parameter an implicit logic element type even
+without a default. A value parameter with no written type, unpacked
+dimensions or default is reported as unsupported at its name, since an
+instance gives it both type and value. A localparam with no default reports
+an error at its name (§6.20.1). A value parameter requires a constant
+expression as its default, and a type parameter requires a data type
+(§6.20.2, §6.20.3). A type parameter takes no unpacked dimensions after
+its name (§A.2.4): one is reported where it is written, in a header, in a
+body and in a constant function, and the name is bound to the error type.
+Read as Verilog-2005, the first element of the list requires `parameter`
+(IEEE 1364-2005 §12.2.1): a list that starts with a name is reported at
+that name, and its names are still bound. The port declarations of a module
+with a non-ANSI header, which a net or a variable declaration of the body
+completes, are still not read by a flat scope: name resolution's scope tree
+reads those.
+
+A name is declared once in a scope. `MapScope::add_item` reports a second
+declaration of a name at the second declaration and keeps the first
+binding, through `declared_twice` in [`scope.rs`](../iapyx/src/typing/scope.rs);
+`function_body` in
+[`const_fn/validate.rs`](../iapyx/src/typing/const_fn/validate.rs) does the
+same for the arguments and the declarations of a constant function, when the
+function is first read. A named block declares its label in the enclosing
+scope and its locals in the block. A local can use the function's name.
+Each formal is a declaration, including a formal named after the function.
+A non-ANSI input with an implicit data type can take its type from a
+separate variable declaration (IEEE 1364-2005 §10.3.1). Any written packed
+bounds must agree. Ports in a comma list inherit the preceding base type,
+and a port declared in the header is complete.
+
 A constant function is run on a `Resolver` of its own: the arguments and
 the locals, above the scope where the function was declared. The
 arguments are evaluated where the call is written. The body cannot read
@@ -272,25 +513,55 @@ A `foreach` gives each loop variable, in nested loops, the indices of one
 dimension of an array the function names, from the left bound of its range
 to its right bound (§12.7.3): the unpacked dimensions first, then the packed
 dimensions of the element, an integer atom type having the implicit range of
-its width (§6.3.2). A loop variable is an `int` of its loop alone, and its
-value at the end of a pass gives the next index. An empty loop variable skips
+its width (§6.3.2). A loop variable is an `int` of its loop alone, or of
+the index type of an associative array, and its value at the end of a pass
+gives the next index. An empty loop variable skips
 its dimension, and a header that names none runs the body not at all.
+All loop variables are in scope, with their declared index types and initial
+values, when the receiver is first read. A subscript of the receiver can
+refer to one of them. A loop variable that hides the name of the receiver
+is an error at that variable. The header's named dimensions and unsupported
+nested forms are checked from the declared array type, including in untaken
+statements and calls.
+Repeated calls in one evaluation reuse the checks for foreach headers and call
+arguments, along with local parameters of the same function declaration.
+Constant functions run during these declaration checks share a second statement
+budget of the same size as the execution budget.
 `new [ size ]` gives a dynamic array of the function as many elements as
 its size names, each the default value of its type, the elements of the
 array the value in parentheses names, which shall be one array the
 target takes (IEEE 1800-2017 §7.5.1); the size is a constant, known, nonnegative integer. `$` selects
 the last element of a queue, on either side of an assignment (§7.10.1).
-A `case` whose selector, or one of the expressions of an arm, is of the
-string type compares the selector with each of them in order by `==`, by
-their characters as `strings_equal` reads them, and runs the first arm
-that matches (IEEE 1800-2017 §12.5, §6.16); `casez` and `casex` read as
-`case`, a string having no don't-care bit.
+A `case`, a `casez` and a `casex` compare the selector with the expressions
+of the arms in order and run the first arm that matches (IEEE 1800-2017
+§12.5). `CaseComparison`, in `iapyx/src/typing/case.rs`, holds the rule, for
+a constant function and for the generate construct alike (§27.5). It is made
+from the types of all the expressions, gives the context each is read in and
+decides whether two values match:
+
+- integral expressions are read at the width of the longest, and as unsigned
+  when one is unsigned;
+- with a real among them all compare as reals, each integral expression read
+  on its own;
+- with a string among them each is read on its own. A string and an integral
+  value compare by their characters (§6.16), and two integral values by
+  their bits as unsigned values. An `x` or a `z` bit equals no bit of a
+  string, and `casez` and `casex` pass over the bits that are do-not-cares
+  to them (§12.5.1).
+
+A real beside a string and an unpacked array compare with nothing, and are
+reported before any arm is chosen.
 A statement that calls a method of a string that writes it, `s.putc(i, c);`
 or `void'(s.itoa(n));` (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15),
 gives the string it names, a variable of the function, an argument it
 received, or an element or a member of one, the text the method writes.
 Such a method gives no value: read where a value is needed, it is an
 error, and its type is `void`, as the cast `void'(expression)` is.
+In SystemVerilog a constant function can call a function as a statement, written
+`f(x);`, `void'(f(x));` or `f;` (IEEE 1800-2017 §13.4, A.6.10):
+`Frame::call_statement` runs it as a call read for a value runs and does
+without the value it gives. A function declared `void` is called this way
+alone; a task and a system task are not called from a constant function.
 A constant function can also assign to a character with `s[i] = c`
 (§6.16.2). Compound assignments and increments read the selected byte
 before writing it back.
@@ -303,14 +574,22 @@ the errors of the language, with the range of the construct; the
 it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
-values without, a type key written with a select, a keyed pattern for a
-dynamic array or a queue), the values of associative arrays, a pop of a
-queue as an operand of a larger expression, `new` as an operand of an
-expression or as an argument of a call, a slice of a queue, a `foreach`
-over an associative array or over a dynamic array or a queue nested in
-another dimension, a `case ... matches` statement in a constant function,
-classes, interfaces, tagged unions, randomize, and any name or type
-in another scope.
+values without, a keyed pattern for a dynamic array or a queue, a data
+type as the key of a pattern for an associative array, a `default` that
+reaches into the elements of one), `new` as an operand of an expression or
+as an argument of a call, a
+slice of a queue on the left-hand side of an assignment with out-of-range
+or reversed bounds or a mismatched source length, a slice written by a
+compound assignment or increment, a select after the slice on the
+left-hand side or a slice on which a writing method is called, a
+`foreach` over a dynamic array, a queue or an associative array in a
+dimension that follows an empty loop variable, a method that writes a
+dynamic array, a queue or an associative array called without its
+parentheses, as `a.delete;`,
+a `case ... matches` statement in a constant function, a statement of a
+constant function that is a cast to `void` of anything but a call or a call
+of a system function, classes, interfaces, tagged unions, randomize, and
+any name or type in another scope.
 
 ## Tests
 

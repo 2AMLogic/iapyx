@@ -7,15 +7,37 @@
 //! [`MapScope`] answers from a table of names, which the tests use and which
 //! a flat scope, a constant function's locals or a package's items, is.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 use std::sync::Mutex;
 
 use iapyx_syntax::ast::{AstNode, FunctionDecl};
-use iapyx_syntax::TextRange;
+use iapyx_syntax::{SyntaxKind, SyntaxNode, TextRange};
 
+use crate::design::TimeScale;
 use crate::typing::data_type::DataType;
-use crate::typing::time::TimeScale;
+use crate::typing::diagnostics::Diagnostics;
 use crate::typing::value::Value;
+
+/// A dot after a name with no value binding crosses a scope boundary
+/// (§23.7). Keep the complete path, including selects, in the diagnostic.
+pub(crate) fn hierarchical_name_error(
+    path: &SyntaxNode,
+    is_hierarchical_receiver: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    if !path
+        .children_with_tokens()
+        .any(|child| child.kind() == SyntaxKind::DOT)
+        || !is_hierarchical_receiver(identifier_key(path.child_text(SyntaxKind::PATH_NAME)?))
+    {
+        return None;
+    }
+    let name: String = path.text().split_whitespace().collect();
+    Some(format!(
+        "`{name}` is a hierarchical name: a constant expression reads none \
+         (IEEE 1800-2017 §6.20.2, §11.2.1)"
+    ))
+}
 
 /// The name an identifier is compared by. An escaped identifier whose
 /// characters are those of a simple identifier is that identifier (IEEE
@@ -132,6 +154,26 @@ impl FunctionReturnTypes {
     }
 }
 
+/// The selected value of a min:typ:max expression (IEEE 1800 §11.11).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DelayCorner {
+    Min,
+    #[default]
+    Typ,
+    Max,
+}
+
+impl DelayCorner {
+    pub(super) fn select<T>(self, values: &[T]) -> Option<&T> {
+        let index = match self {
+            Self::Min => 0,
+            Self::Typ => 1,
+            Self::Max => 2,
+        };
+        values.get(index).or_else(|| values.first())
+    }
+}
+
 /// What a path names in a scope.
 pub trait Resolver {
     /// What `path` names, its segments outermost first: `top.u1.P` is
@@ -140,6 +182,15 @@ pub trait Resolver {
     /// In each scope, equivalent escaped and plain identifiers name the
     /// same binding before lookup continues in the parent.
     fn lookup(&self, path: &[&str]) -> Option<Binding>;
+
+    /// The scope this one adds names above, such as the scope around a
+    /// constant function's locals. A method below that depends on no name is
+    /// answered by that scope, unless this one answers it itself. A method
+    /// that takes a name is not passed on: this scope may hide the name, so
+    /// it has to look among its own names first.
+    fn enclosing(&self) -> Option<&dyn Resolver> {
+        None
+    }
 
     /// Reports a reference that is invalid at this use, such as a cyclic or out-of-order read.
     fn reference_error(&self, _name: &str, _at: TextRange) -> Option<String> {
@@ -162,6 +213,30 @@ pub trait Resolver {
         }
     }
 
+    /// The error of reading `name` as a value where the scope declares
+    /// something that is no value to read, as a genvar outside its loop is
+    /// (IEEE 1800-2017 §27.4). `None` for every other name, one the scope
+    /// does not declare included.
+    fn non_value_error(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Whether this scope or one around it declares `name`, whatever it
+    /// names: a value, a type, a function, or a name that is no value to read.
+    fn declares(&self, name: &str) -> bool {
+        self.lookup(&[name]).is_some()
+            || self.function(&[name]).is_some()
+            || self.constant_name(name) != ConstantName::Other
+    }
+
+    /// Whether a dot after this identifier crosses a scope boundary (§23.7).
+    /// The caller normalizes equivalent escaped and plain names. Elaboration
+    /// distinguishes instance and block names from local value bindings.
+    /// Flat scopes leave dotted names to ordinary lookup.
+    fn is_hierarchical_receiver(&self, _name: &str) -> bool {
+        false
+    }
+
     /// The function `path` names. A scope where a value shadows a function's
     /// name, as a constant function's own name does inside its body,
     /// answers with the function rather than the value.
@@ -173,74 +248,168 @@ pub trait Resolver {
     /// The function types owned by this declaring scope. Without persistent
     /// storage, an evaluator keeps the types for the duration of its calls.
     fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
-        None
+        self.enclosing()?.function_return_types()
     }
 
     /// Records a function whose body is being checked for a constant call, or rejects a function
     /// the scope disallows in a constant expression.
-    fn enter_constant_function(&self, _function: &FunctionDecl) -> Result<(), &'static str> {
-        Ok(())
+    fn enter_constant_function(&self, function: &FunctionDecl) -> Result<(), &'static str> {
+        self.enclosing()
+            .map_or(Ok(()), |outer| outer.enter_constant_function(function))
+    }
+
+    /// Records a function named in the operand of a type query. The query
+    /// reads the type the function returns and runs nothing (IEEE 1800-2017
+    /// §20.6.2), so the function is not called as a constant function and the
+    /// scope asks none of the rules of one.
+    fn enter_queried_function(&self, function: &FunctionDecl) {
+        if let Some(outer) = self.enclosing() {
+            outer.enter_queried_function(function);
+        }
     }
 
     /// Whether this is the scope of a constant function's body, where a
     /// name in another scope is not allowed (IEEE 1364-2005 §10.3.5).
     fn is_constant_function(&self) -> bool {
+        self.enclosing()
+            .is_some_and(|outer| outer.is_constant_function())
+    }
+
+    /// Whether the local variable is declared const.
+    fn is_const_variable(&self, _name: &str) -> bool {
         false
+    }
+
+    /// Whether `name` is a variable or an argument of a function whose call
+    /// or body is typed here with no value for it. An expression that needs
+    /// its value waits for a call that binds one.
+    fn is_unvalued_local(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Whether the local name is declared as a net, which no procedural
+    /// write or iterator argument can drive.
+    fn is_net(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// The timing corner used when evaluating expressions in this scope.
+    fn delay_corner(&self) -> DelayCorner {
+        self.enclosing()
+            .map_or(DelayCorner::Typ, |outer| outer.delay_corner())
     }
 
     /// The scale of time of the scope: what a time literal is measured in.
     fn time_scale(&self) -> TimeScale {
-        TimeScale::DEFAULT
+        self.enclosing()
+            .map_or(TimeScale::DEFAULT, |outer| outer.time_scale())
     }
 
-    /// The scope a function called from here was declared in, when this is
-    /// the body of a constant function: a callee reads its free names there,
-    /// never among the caller's locals (IEEE 1800-2017 §13.4.1). `None` for a
-    /// scope that is itself a declaring scope.
+    /// Declarations visible at this function when the module is still being
+    /// built (for example, during evaluation of a port header).
+    fn bindings_at_function(&self, function: &FunctionDecl) -> Option<Rc<MapScope>> {
+        self.enclosing()?.bindings_at_function(function)
+    }
+
+    /// The scope a function called from here was declared in, when this
+    /// scope adds names above another, as the body of a constant function
+    /// does: a callee reads its free names there, never among the names
+    /// added here (IEEE 1800-2017 §13.4.1). `None` for a scope that is
+    /// itself a declaring scope.
     fn declaring_scope(&self) -> Option<&dyn Resolver> {
-        None
+        let outer = self.enclosing()?;
+        Some(outer.declaring_scope().unwrap_or(outer))
+    }
+
+    /// The scope `function` was declared in, where its signature and its
+    /// body read their free names. [`Self::declaring_scope`] for a resolver
+    /// with one scope for every function. A resolver over nested scopes
+    /// answers with the scope of the declaration, as a function a generate
+    /// block declares reads the parameters of the block (IEEE 1800-2017
+    /// §27.2). `None` for a scope that is itself where it was declared.
+    fn declaring_scope_of(&self, function: &FunctionDecl) -> Option<&dyn Resolver> {
+        match self.enclosing() {
+            Some(outer) => Some(outer.declaring_scope_of(function).unwrap_or(outer)),
+            None => self.declaring_scope(),
+        }
     }
 }
 
-impl Resolver for &dyn Resolver {
-    fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
-        (**self).reference_error(name, at)
+/// The module supplies forward function declarations. While reading its
+/// header, ordinary names come from the bindings at each callee instead.
+pub(super) struct FunctionScope<'a> {
+    module: &'a dyn Resolver,
+    lexical: Option<FunctionBindings<'a>>,
+}
+
+struct FunctionBindings<'a> {
+    module: &'a dyn Resolver,
+    names: Rc<MapScope>,
+}
+
+impl<'a> FunctionScope<'a> {
+    pub(super) fn new(site: &'a dyn Resolver, function: &FunctionDecl) -> Self {
+        let module = site.declaring_scope_of(function).unwrap_or(site);
+        let lexical = module
+            .bindings_at_function(function)
+            .map(|names| FunctionBindings { module, names });
+        Self { module, lexical }
     }
 
-    fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
-        (*self).lookup_type(path)
+    /// Where to resolve callees after leaving this function's own bindings.
+    pub(super) fn declaring_scope(&self) -> &'a dyn Resolver {
+        self.module
     }
 
-    fn constant_name(&self, name: &str) -> ConstantName {
-        (**self).constant_name(name)
+    pub(super) fn resolver(&self) -> &dyn Resolver {
+        match &self.lexical {
+            Some(bindings) => bindings,
+            None => self.module,
+        }
     }
+}
 
-    fn is_constant_function(&self) -> bool {
-        (**self).is_constant_function()
-    }
-
+impl Resolver for FunctionBindings<'_> {
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
-        (**self).lookup(path)
+        self.names
+            .lookup(path)
+            .or_else(|| self.module.function(path).map(Binding::Function))
     }
 
-    fn function(&self, path: &[&str]) -> Option<FunctionDecl> {
-        (**self).function(path)
+    fn non_value_error(&self, name: &str) -> Option<String> {
+        self.names
+            .get(name)
+            .is_none()
+            .then(|| self.module.non_value_error(name))
+            .flatten()
     }
 
-    fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
-        (**self).function_return_types()
+    fn is_net(&self, name: &str) -> bool {
+        self.names.is_net(name)
     }
 
-    fn enter_constant_function(&self, function: &FunctionDecl) -> Result<(), &'static str> {
-        (**self).enter_constant_function(function)
+    fn is_const_variable(&self, name: &str) -> bool {
+        self.names.is_const_variable(name)
     }
 
-    fn declaring_scope(&self) -> Option<&dyn Resolver> {
-        (**self).declaring_scope()
+    fn delay_corner(&self) -> DelayCorner {
+        self.module.delay_corner()
     }
 
     fn time_scale(&self) -> TimeScale {
-        (**self).time_scale()
+        self.names.time_scale()
+    }
+
+    fn declaring_scope(&self) -> Option<&dyn Resolver> {
+        Some(self.module)
+    }
+
+    fn declaring_scope_of(&self, function: &FunctionDecl) -> Option<&dyn Resolver> {
+        Some(
+            self.module
+                .declaring_scope_of(function)
+                .unwrap_or(self.module),
+        )
     }
 }
 
@@ -248,13 +417,18 @@ impl Resolver for &dyn Resolver {
 #[derive(Clone, Debug, Default)]
 pub struct MapScope {
     names: BTreeMap<String, Binding>,
+    const_variables: BTreeSet<String>,
+    nets: BTreeSet<String>,
     function_returns: FunctionReturnTypes,
     time_scale: Option<TimeScale>,
 }
 
 impl PartialEq for MapScope {
     fn eq(&self, other: &Self) -> bool {
-        self.names == other.names && self.time_scale == other.time_scale
+        self.names == other.names
+            && self.const_variables == other.const_variables
+            && self.nets == other.nets
+            && self.time_scale == other.time_scale
     }
 }
 
@@ -265,7 +439,57 @@ impl MapScope {
 
     /// Binds a name, and returns what it named before.
     pub fn insert(&mut self, name: &str, binding: Binding) -> Option<Binding> {
-        self.names.insert(identifier_key(name).to_owned(), binding)
+        let key = identifier_key(name);
+        self.const_variables.remove(key);
+        self.nets.remove(key);
+        self.names.insert(key.to_owned(), binding)
+    }
+
+    /// Whether the scope declares `name` already, reported at `at` when it
+    /// does: a name is declared once in a scope, and a second declaration
+    /// of it is an error where it is written that leaves the first in place.
+    pub(super) fn declared_twice(
+        &self,
+        name: &str,
+        at: TextRange,
+        diags: &mut Diagnostics,
+    ) -> bool {
+        if self.get(name).is_none() {
+            return false;
+        }
+        diags.error(
+            at,
+            format!("`{}` is declared twice in this scope", identifier_key(name)),
+        );
+        true
+    }
+
+    /// Binds what a declaration declares under `name`, unless the scope
+    /// declares the name already.
+    pub(super) fn declare(
+        &mut self,
+        name: &str,
+        binding: Binding,
+        at: TextRange,
+        diags: &mut Diagnostics,
+    ) {
+        if !self.declared_twice(name, at, diags) {
+            self.insert(name, binding);
+        }
+    }
+
+    /// A runtime variable declared const has no elaboration-time value,
+    /// but its type-only uses must still respect its read-only declaration.
+    pub(super) fn insert_const_variable(&mut self, name: &str, ty: DataType) {
+        self.insert(name, Binding::variable(ty));
+        self.const_variables.insert(identifier_key(name).to_owned());
+    }
+
+    /// A net has no stored value at elaboration time either, but no
+    /// procedural write or iterator argument may name it.
+    pub(super) fn insert_net(&mut self, name: &str, ty: DataType) {
+        self.insert(name, Binding::variable(ty));
+        self.nets.insert(identifier_key(name).to_owned());
     }
 
     /// What a single name names.
@@ -290,6 +514,14 @@ impl MapScope {
 }
 
 impl Resolver for MapScope {
+    fn is_const_variable(&self, name: &str) -> bool {
+        self.const_variables.contains(identifier_key(name))
+    }
+
+    fn is_net(&self, name: &str) -> bool {
+        self.nets.contains(identifier_key(name))
+    }
+
     /// A flat scope resolves one name; a path of several names names
     /// something in another scope.
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
@@ -304,7 +536,8 @@ impl Resolver for MapScope {
     }
 
     fn time_scale(&self) -> TimeScale {
-        self.time_scale.unwrap_or(TimeScale::DEFAULT)
+        self.time_scale
+            .map_or(TimeScale::DEFAULT, TimeScale::coherent)
     }
 }
 
@@ -313,8 +546,8 @@ mod tests {
     use iapyx_value::Sign;
 
     use super::{Binding, MapScope, Resolver};
+    use crate::design::{Scale, TimeScale, TimeUnit};
     use crate::typing::data_type::DataType;
-    use crate::typing::time::{Measure, TimeScale, TimeUnit};
     use crate::typing::value::Value;
 
     #[test]
@@ -336,14 +569,17 @@ mod tests {
         assert!(scope.lookup(&["W", "x"]).is_none());
         assert_eq!(scope.bindings().count(), 2);
         assert_eq!(scope.time_scale(), TimeScale::DEFAULT);
-        scope.set_time_scale(TimeScale::parse("10ns/1ns").unwrap());
-        assert_eq!(scope.time_scale().precision.unit, TimeUnit::NANOSECOND);
+        scope.set_time_scale(TimeScale {
+            unit: Scale::parse("10ns").unwrap(),
+            precision: Scale::parse("1ns").unwrap(),
+        });
+        assert_eq!(scope.time_scale().precision.unit, TimeUnit::Ns);
         assert_eq!(scope.time_scale().unit.magnitude, 10);
         assert_eq!(
             TimeScale::DEFAULT.unit,
-            Measure {
+            Scale {
                 magnitude: 1,
-                unit: TimeUnit::NANOSECOND
+                unit: TimeUnit::Ns
             }
         );
         assert!(Binding::Type(DataType::logic()).value().is_none());

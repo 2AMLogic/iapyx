@@ -12,7 +12,8 @@ reads SystemVerilog, its synthesizable half and its verification
 half), and the elaborator in `iapyx`. The crate types expressions,
 evaluates constants, resolves instance hierarchies, parameters, `defparam`
 and generate constructs, and lowers ports, objects and processes into the
-design tables. No performance claim is made until one is measured and
+design tables. The `iapyx` command takes source files through parsing and
+elaboration. No performance claim is made until one is measured and
 committed with its method.
 
 ## Why another simulator
@@ -57,6 +58,8 @@ version and reproducing command, under the protocol in
 - 100x on a batched regression, against one reference process per test.
 
 ## Roadmap
+
+[`ROADMAP.md`](ROADMAP.md) tracks which milestones have landed and what comes next.
 
 1. **Conformance and differential infrastructure.** Pinned reference
    simulators, the public conformance suites, a design corpus and a result
@@ -113,6 +116,9 @@ keeps both references' baselines.
   prototype behind it.
 - [`docs/sources.md`](docs/sources.md): the register of external sources,
   their licences and what may be opened from each.
+- [`CHANGELOG.md`](CHANGELOG.md): the notable changes of each release,
+  newest first. A change not yet released is a file of its own under
+  `changelog.d/`, collected into the changelog when its release is cut.
 - [`corpus/README.md`](corpus/README.md): the design corpus of open designs
   with testbenches, pinned in [`corpus/manifest.toml`](corpus/manifest.toml),
   and how it is fetched and run under the references.

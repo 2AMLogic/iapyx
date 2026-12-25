@@ -186,9 +186,13 @@ proptest! {
     }
 
     #[test]
-    fn two_state_matches_four_state(a in known_vector(150), b in known_vector(150), s in sign(), extra in 0..20u32) {
-        let (ra, rb) = (of(&a), of(&b));
-        let (a2, b2) = (Vec2::from_vec4(&ra).unwrap(), Vec2::from_vec4(&rb).unwrap());
+    fn two_state_matches_four_state(
+        a in known_vector(150), b in known_vector(150), e in known_vector(9),
+        s in sign(), es in sign(), extra in 0..20u32, context in 1..170u32,
+    ) {
+        let (ra, rb, re) = (of(&a), of(&b), of(&e));
+        let two = |v: &Vec4| Vec2::from_vec4(v).unwrap();
+        let (a2, b2, e2) = (two(&ra), two(&rb), two(&re));
         let w = ra.width().max(rb.width()) + extra;
         assert_same(a2.add(&b2, w, s).to_vec4(), a.add(&b, w as usize, s), "+ 2-state")?;
         assert_same(a2.sub(&b2, w, s).to_vec4(), a.sub(&b, w as usize, s), "- 2-state")?;
@@ -204,6 +208,15 @@ proptest! {
         assert_same(a2.shl(&b2, w).to_vec4(), from(&ra.shl(&rb, w, Sign::Unsigned)), "<< 2-state")?;
         assert_same(a2.shr_arithmetic(&amt2, w, s).to_vec4(), from(&ra.shr_arithmetic(&amt, w, s)), ">>> 2-state")?;
         assert_same(a2.resized(w + 5, s).to_vec4(), from(&ra.resized(w + 5, s)), "resize 2-state")?;
+        // `context` is drawn without regard to the operand widths, so it is
+        // often below them. The operands are not narrowed to it before `/`,
+        // `%` or `**` runs, and `Vec4` is the expected value: its all-`x`
+        // result is the `None` of the two-state path.
+        let known = |v: Vec4| v.is_two_state().then_some(v);
+        let four = |v: Option<Vec2>| v.map(|v| v.to_vec4());
+        prop_assert_eq!(four(a2.div(&b2, context, s)), known(ra.div(&rb, context, s)), "/ at context {}", context);
+        prop_assert_eq!(four(a2.rem(&b2, context, s)), known(ra.rem(&rb, context, s)), "% at context {}", context);
+        prop_assert_eq!(four(a2.pow(&e2, context, s, es)), known(ra.pow(&re, context, s, es)), "** at context {}", context);
     }
 
     #[test]
@@ -264,6 +277,53 @@ fn two_state_short_lane_slices_zero_extend() {
 #[test]
 fn two_state_signed_resize_from_zero_width() {
     assert_eq!(Vec2::zero(0).resized(8, Sign::Signed), Vec2::zero(8));
+}
+
+/// A context narrower than an operand does not narrow the operand before
+/// `/`, `%` or `**` runs, on the two-state path as on the four-state one.
+/// Every operand here is nine bits wide and every context eight.
+#[test]
+fn two_state_narrow_context_keeps_the_operand_bits() {
+    let two = |v: &Vec4| Vec2::from_vec4(v).unwrap();
+    let four = |v: Option<Vec2>| v.map(|v| v.to_vec4());
+    let bits = |text: &str| Vec4::parse(text).unwrap();
+    // `9'b100000010` read as signed is -254.
+    let divisions = [
+        (256, 2, Sign::Unsigned, "10000000", "00000000"),
+        (5, 256, Sign::Unsigned, "00000000", "00000101"),
+        (257, 3, Sign::Unsigned, "01010101", "00000010"),
+        (0b1_0000_0010, 3, Sign::Signed, "10101100", "11111110"),
+    ];
+    for (a, b, sign, quotient, remainder) in divisions {
+        let (a, b) = (Vec4::from_u64(9, a), Vec4::from_u64(9, b));
+        assert_eq!(a.div(&b, 8, sign), bits(quotient), "{a:?} / {b:?}");
+        assert_eq!(a.rem(&b, 8, sign), bits(remainder), "{a:?} % {b:?}");
+        let (a2, b2) = (two(&a), two(&b));
+        assert_eq!(
+            four(a2.div(&b2, 8, sign)),
+            Some(bits(quotient)),
+            "{a:?} / {b:?}, two-state"
+        );
+        assert_eq!(
+            four(a2.rem(&b2, 8, sign)),
+            Some(bits(remainder)),
+            "{a:?} % {b:?}, two-state"
+        );
+    }
+    // A negative exponent: `1 / base**|exp|` is zero for a base that is
+    // neither `1` nor `-1`, and the base is neither before it is narrowed.
+    let minus_one = Vec4::from_u64(4, 0b1111);
+    for base in [257, 256] {
+        let base = Vec4::from_u64(9, base);
+        let zero = bits("00000000");
+        assert_eq!(
+            base.pow(&minus_one, 8, Sign::Unsigned, Sign::Signed),
+            zero,
+            "{base:?} ** -1"
+        );
+        let got = two(&base).pow(&two(&minus_one), 8, Sign::Unsigned, Sign::Signed);
+        assert_eq!(four(got), Some(zero), "{base:?} ** -1, two-state");
+    }
 }
 
 /// The bit-at-a-time model of net resolution (IEEE 1364-2005 §7.10.3, §7.10.4).

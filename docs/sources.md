@@ -39,12 +39,18 @@ and the new row names the revision read and the specification it produced.
 
 | Source | What it is | Licence | Access | Read on | Revision | Spec |
 |---|---|---|---|---|---|---|
-| IEEE 1364 | The Verilog hardware description language standard, IEEE 1364-2005 | n/a | open to all | 2026-12-14 | — | — |
-| IEEE 1800 | The SystemVerilog language reference manual | n/a | open to all | 2026-12-18 | — | — |
+| IEEE 1364 | The Verilog hardware description language standard, IEEE 1364-2005 | n/a | open to all | 2026-12-22 | — | — |
+| IEEE 1800 | The SystemVerilog language reference manual | n/a | open to all | 2026-12-24 | — | — |
 | IEEE 1497 | The delay and power calculation standard, which specifies Standard Delay Format (SDF) | n/a | open to all | 2026-12-14 | — | — |
+| [Standard Delay Format Specification, Version 3.0](http://web.archive.org/web/2015id_/http://www.eda.org/sdf/sdf_3.0.pdf) | Open Verilog International, May 1995; the SDF text that `iapyx::sdf` follows, read from the Internet Archive copy of the eda.org file | n/a | open to all | 2026-12-25 | — | — |
+| [Standard Delay Format Specification, Version 2.1](http://web.archive.org/web/20100326105926id_/http://www.vhdl.org:80/sdf/sdf_2.1.pdf) | Open Verilog International, February 1994; `NETDELAY` in `iapyx::sdf`, read from the Internet Archive copy of the vhdl.org file | n/a | open to all | 2026-12-25 | — | — |
+| [IEEE P1497 draft, V0.10](http://web.archive.org/web/20100326105622id_/http://www.vhdl.org:80/sdf/sdf_1497_draft_0.10.pdf) | An unapproved draft of the IEEE SDF standard, dated 7 June 2000, from the SDF working group's public site; `LABEL` and `NETDELAY` in `iapyx::sdf`, read from the Internet Archive copy | n/a | open to all | 2026-12-25 | — | — |
 | Papers, textbooks and tool manuals | Published methods and vendor documentation | n/a | open to all | 2026-12-14 | — | — |
-| [slang](https://github.com/MikePopoloski/slang) | A SystemVerilog compiler and language services | MIT | open to all | 2026-12-18 | — | — |
-| [Verible](https://github.com/chipsalliance/verible) | Verilog and SystemVerilog developer tools; its grammar transcribes Annex A | Apache-2.0 | open to all | 2026-12-18 | — | — |
+| Published standards-committee material | Reflector threads, Mantis items and working-group drafts that a standards committee has published, the record of what a clause was meant to mean; one circulated only inside a working group is not covered | n/a | open to all | 2026-12-22 | — | — |
+| [sv-bc reflector thread 9366](https://accellera.org/images/eda/sv-bc/9366.html) | The thread on Mantis 2611, package and class lookup, cited as background by PR #782 for its reading of §23.7.1 | n/a | open to all | 2026-12-22 | — | — |
+| [SystemVerilog merged BNF, 8 March 2002](https://accellera.org/images/eda/vlog-pp/att-0308/02-SystemVerilog_merged_BNF_08-MAR-02.txt) | A grammar the Accellera vlog-pp committee published, merging that of IEEE 1364-2001 with the first of SystemVerilog; cited for the null item of a generate construct in [elaboration-coverage.md](elaboration-coverage.md) | n/a | open to all | 2026-12-23 | — | — |
+| [slang](https://github.com/MikePopoloski/slang) | A SystemVerilog compiler and language services | MIT | open to all | 2026-12-22 | — | — |
+| [Verible](https://github.com/chipsalliance/verible) | Verilog and SystemVerilog developer tools; its grammar transcribes Annex A | Apache-2.0 | open to all | 2026-12-23 | — | — |
 | [cocotb](https://github.com/cocotb/cocotb) | A Python library for verifying RTL designs through a simulator's VPI | BSD-3-Clause | open to all | 2026-12-15 | — | — |
 | [Yosys](https://github.com/YosysHQ/yosys) | An open synthesis suite for Verilog | ISC | open to all | 2026-12-15 | — | — |
 | [sv-tests](https://github.com/chipsalliance/sv-tests) | A test suite that checks compliance with the SystemVerilog standard | ISC | open to all | 2026-12-15 | — | — |
@@ -64,11 +70,19 @@ to read and Verilator, whose dual licence comes from its own notice. The rows
 dated 2026-12-15 were checked that day against GitHub's licence detection for
 the repository linked. Verible's licence file was read on 2026-12-16, with
 slang's, for the comparison of `randsequence` grammar in
-[`syntax.md`](syntax.md). The Verible row dated 2026-12-18 records the
-later comparison of the configuration grammar in the same document.
-The slang row dated 2026-12-18
-records when its licence was read again, for the methods of a string that
-write it that [`typing-coverage.md`](typing-coverage.md) cites it on. The
+[`syntax.md`](syntax.md), on 2026-12-18 for the comparison of the
+configuration grammar in the same document and, with slang's again, for the
+methods of a string that write it that
+[`typing-coverage.md`](typing-coverage.md) cites slang on, and on
+2026-12-20 with slang's for the statement that opens with `(` in
+[`syntax.md`](syntax.md). Verible's was read again on 2026-12-23, at
+`877f60da`, for the instantiation of a user-defined primitive in the same
+document: its grammar there reads a primitive's instance as any
+instantiation and holds no `delay2`, and it carries no section numbers of
+Annex A. slang's licence file was read again on 2026-12-22, for the
+methods of an associative array with the wildcard index type that
+[`typing-coverage.md`](typing-coverage.md) cites slang on.
+The
 three rows with a revision record when the licence notices were read for
 the scheduling specification and the elaborated design note. Icarus
 Verilog's notice offers version 2 of the GNU General Public License or,
@@ -92,6 +106,37 @@ gh api repos/<owner>/<repo> --jq .license.spdx_id
 
 Where a project offers a choice of licences, its own notice is the
 authority and the detection reports `NOASSERTION`.
+
+## Standards-committee material
+
+Standards-committee material is a reflector thread, a Mantis item or a
+working-group draft. The class row in the register covers one its
+committee has published: archived where anyone can read it, without
+membership or credentials. Whether an item is published is checked at its
+own source, item by item. A published item is a text, not software, so it
+is `open to all`: read for what a clause was meant to mean and cited
+where a design relies on that reading; nothing is copied.
+
+A draft circulated only inside a working group, or any other item its
+committee has not published, is not covered by the class row or by any
+other row here. It is a source that is not in this register, so the rule
+at the top of this file applies: add a row before opening it, with the
+terms it was circulated under read from its source.
+
+A published thread, item or draft that a tracked document or a pull
+request's description cites gets a row of its own beside the class row,
+as a paper cited from [`batching.md`](batching.md) gets one below. That
+row's licence and date are read at the item's own source, as
+[Checking a row](#checking-a-row) says, and are not carried over from the
+class row or from another item's row. The class row's `n/a` says only
+that the material is text, not software.
+
+Thread 9366 was the first item read, on 2026-12-22, and the class row
+carries that date. Its page in the sv-bc archive answered without
+credentials and carried no licence notice, and accellera.org, the site
+hosting it, reserved all rights. So that thread is published, its text is
+copyrighted and grants nothing for reuse, and its row's licence is `n/a`.
+Those observations are about thread 9366 and no other item.
 
 ## Not in this register
 

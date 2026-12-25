@@ -13,9 +13,10 @@
 
 use alloc::format;
 
+use crate::diagnostics::Diagnostic;
 use crate::syntax_kind::SyntaxKind::{self, *};
 
-use super::{is_compound_assignment, ConcatContext, ExprContext, GenerateContext, Parser};
+use super::{is_compound_assignment, ConcatContext, Event, ExprContext, Parser, PathStart};
 
 /// What opens a description at the compilation-unit scope.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,8 +26,34 @@ enum DescriptionStart {
     Package,
     Program,
     Checker,
-    ExternProgram,
+    Extern(SyntaxKind),
     Item,
+}
+
+/// What the current token opens as a block item declaration (§A.6.4
+/// `block_item_declaration`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockItemStart {
+    Port,
+    Parameter,
+    Typedef,
+    Import,
+    Let,
+    Event,
+    /// A data declaration that opens with a qualifier or an aggregate
+    /// keyword: `const`, `static`, `var`, `automatic`, `struct`, `union`,
+    /// `enum`, `virtual`, and `type ( ... )`.
+    Data,
+    /// A data declaration of a type that is one keyword, `int x;`.
+    DataType,
+    /// A data declaration of a type named by an identifier, `word_t x;`.
+    Named,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForClause {
+    Initialization,
+    Step,
 }
 
 impl<'s> Parser<'s> {
@@ -86,6 +113,44 @@ impl<'s> Parser<'s> {
             }
     }
 
+    /// Whether `$unit ::` stands here: the compilation-unit scope named as
+    /// a `package_scope` (§A.1.9, §3.12.1). `$unit` is lexed as a system
+    /// identifier.
+    pub(super) fn at_unit_scope(&self) -> bool {
+        self.is_sv() && self.at(SYSTEM_IDENT) && self.text() == "$unit" && self.nth(1) == COLON2
+    }
+
+    /// Whether `$root .` stands here: the root of the instance tree, with
+    /// which a `hierarchical_identifier` starts (§A.9.3, §23.3.1). `$root`
+    /// is lexed as a system identifier, and alone it is the name of a
+    /// system task.
+    pub(super) fn at_root_path(&self) -> bool {
+        self.is_sv() && self.at(SYSTEM_IDENT) && self.text() == "$root" && self.nth(1) == DOT
+    }
+
+    /// The number of tokens of the `$unit ::` that opens a scoped name
+    /// here: `2`, or `0` when none does.
+    fn unit_scope_prefix(&self) -> usize {
+        if self.at_unit_scope() {
+            2
+        } else {
+            0
+        }
+    }
+
+    /// The first name of a path scoped with `::`, the node a `PATH_NAME`:
+    /// `$unit`, the compilation-unit scope (§A.1.9 `package_scope`), or an
+    /// identifier.
+    pub(super) fn scope_name(&mut self) {
+        let part = self.start(PATH_NAME);
+        if self.at_unit_scope() {
+            self.bump();
+        } else {
+            self.name();
+        }
+        self.complete(part);
+    }
+
     // ---- the compilation unit ----------------------------------------------
 
     /// A description of IEEE 1800 that Verilog-2005 has no form of, or an
@@ -112,7 +177,7 @@ impl<'s> Parser<'s> {
             DescriptionStart::Package => self.package_decl(),
             DescriptionStart::Program => self.program_decl(),
             DescriptionStart::Checker => self.checker_decl(),
-            DescriptionStart::ExternProgram => self.extern_program_decl(),
+            DescriptionStart::Extern(kind) => self.extern_declaration(kind),
             DescriptionStart::Item => self.unit_item(),
         }
         true
@@ -122,6 +187,9 @@ impl<'s> Parser<'s> {
     /// anything.
     fn sv_description_start(&self) -> Option<DescriptionStart> {
         use DescriptionStart::*;
+        if let Some((_, kind)) = self.extern_header_at(self.raw()) {
+            return Some(Extern(kind));
+        }
         Some(match self.kind() {
             _ if self.sv_at_class_decl() => Class,
             SEMI => Item,
@@ -129,14 +197,13 @@ impl<'s> Parser<'s> {
             KW_package => Package,
             KW_program => Program,
             KW_checker => Checker,
-            KW_extern if self.nth(1) == KW_program => ExternProgram,
             KW_clocking | KW_property | KW_sequence | KW_covergroup | KW_constraint
             | KW_virtual | KW_extern | KW_pure => Item,
             KW_timeunit | KW_timeprecision | KW_typedef | KW_import | KW_export | KW_parameter
             | KW_localparam | KW_genvar | KW_function | KW_task | KW_var | KW_const | KW_let
             | KW_bind | KW_struct | KW_union | KW_enum | KW_event | KW_nettype => Item,
             kind if kind.is_net_type() || kind.is_data_type_keyword() || kind.is_lifetime() => Item,
-            IDENT | ESCAPED_IDENT if self.sv_at_declaration() => Item,
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => Item,
             _ => return None,
         })
     }
@@ -144,7 +211,7 @@ impl<'s> Parser<'s> {
     /// An item of the compilation-unit scope: a declaration, read like an
     /// item of a body (§3.8.1).
     fn unit_item(&mut self) {
-        self.body_item();
+        self.body_item(SOURCE_FILE);
     }
 
     /// Whether a class declaration opens here: `class`, `virtual class`
@@ -157,16 +224,17 @@ impl<'s> Parser<'s> {
                     || (self.nth(1) == KW_interface && self.nth(2) == KW_class)))
     }
 
-    /// `package name ; { item } endpackage [: name]` (§A.1.1, §26.1).
+    /// `package [lifetime] name ; { item } endpackage [: name]` (§A.1.1, §26.1).
     fn package_decl(&mut self) {
         let mark = self.start(PACKAGE_DECL);
         self.attributes();
         self.bump();
+        self.opt_lifetime();
         self.name();
         self.expect(SEMI);
         self.opt_timeunit_decls();
-        while !self.at_any(&[KW_endpackage, EOF]) {
-            self.body_item();
+        while !self.at_any(&[KW_endpackage, EOF]) && !self.at_description_outside(PACKAGE_DECL) {
+            self.body_item(PACKAGE_DECL);
         }
         self.expect(KW_endpackage);
         self.end_label();
@@ -183,7 +251,7 @@ impl<'s> Parser<'s> {
     }
 
     /// `[lifetime]`: `automatic` or `static` after a module, interface,
-    /// program or function keyword (§A.1.3, §13.4.1).
+    /// program, package or function keyword (§A.1.3, §13.4.1).
     pub(super) fn opt_lifetime(&mut self) {
         if self.kind().is_lifetime() {
             self.bump();
@@ -236,14 +304,10 @@ impl<'s> Parser<'s> {
     /// by both an import and an export.
     fn package_import_item(&mut self) {
         let item = self.start(IMPORT_ITEM);
-        self.package_name();
+        self.unqualified_name();
         self.expect(COLON2);
         if !self.eat(STAR) {
-            let path = self.start(PATH_EXPR);
-            let part = self.start(PATH_NAME);
-            self.name();
-            self.complete(part);
-            self.complete(path);
+            self.unqualified_name();
         }
         self.complete(item);
     }
@@ -268,8 +332,8 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// The name of a package, before the `::` of an import or an export.
-    fn package_name(&mut self) {
+    /// A path consisting of one simple or escaped identifier.
+    fn unqualified_name(&mut self) {
         let path = self.start(PATH_EXPR);
         let part = self.start(PATH_NAME);
         self.name();
@@ -277,17 +341,16 @@ impl<'s> Parser<'s> {
         self.complete(path);
     }
 
-    /// A name with the scope that may qualify it: `pkg::item`
-    /// (§6.20.2 `ps_or_hierarchical_identifier`).
+    /// A name with the scope that may qualify it: `pkg::item` or
+    /// `$unit::item` (§6.20.2 `ps_or_hierarchical_identifier`). Only the
+    /// first name is a scope a type or a class is named in.
     pub(super) fn scoped_name(&mut self) {
         let path = self.start(PATH_EXPR);
-        loop {
+        self.scope_name();
+        while self.eat(COLON2) {
             let part = self.start(PATH_NAME);
             self.name();
             self.complete(part);
-            if !self.eat(COLON2) {
-                break;
-            }
         }
         self.complete(path);
     }
@@ -330,6 +393,12 @@ impl<'s> Parser<'s> {
                 self.named_type();
                 self.complete(mark);
             }
+            // `$unit::T`: a type named in the compilation-unit scope.
+            SYSTEM_IDENT if self.at_unit_scope() => {
+                let mark = self.start(DATA_TYPE);
+                self.named_type();
+                self.complete(mark);
+            }
             _ => self.error("expected a data type"),
         }
     }
@@ -351,7 +420,7 @@ impl<'s> Parser<'s> {
     /// Whether a parameter value assignment `#( ... )` follows the scoped
     /// name that starts here, making the type a class type.
     fn sv_at_class_type(&self) -> bool {
-        let mut n = 0usize;
+        let mut n = self.unit_scope_prefix();
         loop {
             if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
                 return false;
@@ -371,10 +440,12 @@ impl<'s> Parser<'s> {
     fn virtual_type(&mut self) {
         let mark = self.start(CLASS_TYPE);
         self.bump();
-        if !self.eat(KW_class) {
+        if self.eat(KW_class) {
+            self.class_type_name();
+        } else {
             self.eat(KW_interface);
+            self.unqualified_name();
         }
-        self.class_type_name();
         if self.at(HASH) && self.nth(1) == LPAREN {
             self.param_value_assignment();
         }
@@ -419,7 +490,7 @@ impl<'s> Parser<'s> {
                 self.virtual_type();
                 self.complete(mark);
             }
-            IDENT | ESCAPED_IDENT if self.sv_at_type_name() => {
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_type_name() => {
                 let mark = self.start(DATA_TYPE);
                 self.named_type();
                 self.complete(mark);
@@ -432,7 +503,8 @@ impl<'s> Parser<'s> {
     }
 
     /// Whether the current token is a data type (§A.2.2.1) followed by a
-    /// declared name, for the lookahead of a declaration.
+    /// declared name, for the lookahead of a declaration. `$unit ::` opens
+    /// the name of a type as a package does (§A.1.9).
     pub(super) fn sv_at_data_type(&self) -> bool {
         match self.kind() {
             kind if kind.is_data_type_keyword() => true,
@@ -440,15 +512,22 @@ impl<'s> Parser<'s> {
             KW_struct | KW_union | KW_enum => true,
             KW_type => self.nth(1) == LPAREN,
             KW_virtual => true,
-            IDENT | ESCAPED_IDENT => self.sv_at_type_name(),
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT => self.sv_at_type_name(),
             _ => false,
         }
     }
 
     /// Whether an identifier here names a type: a declared name, a scope
     /// or a packed dimension stands after it (§A.2.2.1 `type_identifier`).
+    /// The name may open with `$unit ::`, which the type's identifier
+    /// follows (§A.1.9 `package_scope`); another system identifier is no
+    /// type.
     pub(super) fn sv_at_type_name(&self) -> bool {
-        match self.nth(1) {
+        if self.at(SYSTEM_IDENT) && !self.at_unit_scope() {
+            return false;
+        }
+        let n = self.unit_scope_prefix();
+        match self.nth(n + 1) {
             IDENT | ESCAPED_IDENT | COLON2 => true,
             HASH | LBRACKET => self
                 .after_named_type()
@@ -480,6 +559,7 @@ impl<'s> Parser<'s> {
                     }
                 }
                 STAR => self.bump(),
+                KW_struct | KW_union | KW_enum => self.sv_data_type(),
                 kind if kind.is_data_type_keyword()
                     && !matches!(self.nth(1), EQ | COLON | APOSTROPHE) =>
                 {
@@ -548,7 +628,7 @@ impl<'s> Parser<'s> {
     /// may be `void` (§A.2.2.1 `struct_union_member`).
     fn struct_member(&mut self) {
         let mark = self.start(STRUCT_MEMBER);
-        self.attributes();
+        self.operand_attributes();
         // The `rand` and `randc` of a member that is randomized (§18.x).
         while self.at(KW_rand) || self.at(KW_randc) {
             self.bump();
@@ -767,12 +847,59 @@ impl<'s> Parser<'s> {
         self.bump();
         self.name();
         if self.at_paren_expr() {
-            self.tf_header_ports();
+            self.let_ports();
         }
         self.expect(EQ);
         self.expr();
         self.expect(SEMI);
         self.complete(mark);
+    }
+
+    /// The port list of a `let` (§A.2.11 `let_port_item`): `[ data_type |
+    /// untyped ] name { unpacked_dimension } [= expression]`. A formal has
+    /// no direction and no `var`, and one that writes no type is untyped
+    /// (§11.12).
+    fn let_ports(&mut self) {
+        let list = self.start(ARG_LIST);
+        self.expect(LPAREN);
+        while !self.at_any(&[RPAREN, EOF]) {
+            let before = self.raw();
+            self.reset_suppress();
+            let port = self.start(TF_PORT);
+            self.attributes();
+            // What `sv_tf_port` reads before a type, `const ref` and `var`
+            // included, is refused here at its first word.
+            if self.kind().is_port_direction() || self.at(KW_const) && self.nth(1) == KW_ref {
+                self.error("a formal argument of a `let` has no direction");
+                if self.at(KW_const) {
+                    self.bump();
+                }
+                self.bump();
+                // `ref var` is one mistake: the `var` goes unreported.
+                self.eat(KW_var);
+            } else if self.at(KW_var) {
+                self.error("a formal argument of a `let` is not declared with `var`");
+                self.bump();
+            }
+            if self.at(KW_untyped) {
+                self.bump();
+            } else {
+                self.sv_data_type_or_implicit();
+            }
+            let item = self.start(DECL_ITEM);
+            self.name();
+            self.unpacked_dimensions();
+            if self.eat(EQ) {
+                self.expr();
+            }
+            self.complete(item);
+            self.complete(port);
+            if !self.eat(COMMA) || self.raw() == before {
+                break;
+            }
+        }
+        self.expect(RPAREN);
+        self.complete(list);
     }
 
     /// `bind bind_target_scope [ : bind_target_instance_list ]
@@ -796,7 +923,8 @@ impl<'s> Parser<'s> {
             }
         }
         let instantiation = self.start(INSTANTIATION);
-        self.instantiation_body();
+        self.instantiated_name();
+        self.instantiation_body(false);
         self.complete(instantiation);
         self.expect(SEMI);
         self.complete(mark);
@@ -843,22 +971,8 @@ impl<'s> Parser<'s> {
                 self.sv_header_port_item();
             }
             self.complete(mark);
-        } else if self.at(DOT) {
-            let mark = self.start(PORT);
-            self.bump();
-            self.port_name_and_value();
-            self.complete(mark);
-        } else if self.at(LBRACE) {
-            let mark = self.start(PORT);
-            self.concat(ConcatContext::Bare);
-            self.complete(mark);
-        } else if self.at_any(&[IDENT, ESCAPED_IDENT]) {
-            let mark = self.start(PORT);
-            self.path_or_call();
-            self.complete(mark);
         } else {
-            self.error(format!("expected a port, found {}", self.found()));
-            self.recover_until_comma_or_close();
+            self.non_ansi_port();
         }
     }
 
@@ -943,7 +1057,7 @@ impl<'s> Parser<'s> {
             self.expect(LPAREN);
             while !self.at_any(&[RPAREN, EOF]) {
                 let before = self.raw();
-                self.reset_suppress();
+                self.begin_item();
                 self.modport_port();
                 let comma = self.eat(COMMA);
                 if !comma && self.raw() == before {
@@ -1025,29 +1139,18 @@ impl<'s> Parser<'s> {
     pub(super) fn function_return_type(&mut self) {
         if self.at(KW_void) {
             self.bump();
-        } else if self.at_scoped_method_name() {
-            // `function C::new();`: the scoped name is the method's, and
-            // the return type is implicit (§8.7, §8.24).
+        } else if self.at_any(&[IDENT, ESCAPED_IDENT]) || self.at_unit_scope() {
+            // A named return type (including its dimensions) must be followed
+            // by the method name. With an implicit return, the path here is
+            // the method name itself, as in `function $unit::C::f();`.
+            if self.after_named_type().is_some_and(|(end, _)| {
+                matches!(self.nth(end), IDENT | ESCAPED_IDENT | SYSTEM_IDENT)
+            }) {
+                self.sv_data_type();
+            }
         } else {
             self.sv_data_type_or_implicit();
         }
-    }
-
-    /// Whether `C::name` or `C::new` stands here and ends at the `(` or
-    /// `;` of the method's header: the name of a method declared outside
-    /// its class, not a scoped type.
-    fn at_scoped_method_name(&self) -> bool {
-        if !matches!(self.nth(0), IDENT | ESCAPED_IDENT) || self.nth(1) != COLON2 {
-            return false;
-        }
-        let mut n = 1;
-        while self.nth(n) == COLON2 {
-            if !matches!(self.nth(n + 1), IDENT | ESCAPED_IDENT | KW_new) {
-                return false;
-            }
-            n += 2;
-        }
-        matches!(self.nth(n), LPAREN | SEMI)
     }
 
     /// One port of a task or function (§A.2.3 `tf_port_item`):
@@ -1080,60 +1183,68 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// The declarations at the start of a task or function body (§9.8.1
-    /// `block_item_declaration`), after the ports declared as statements
-    /// when the header named none (§13.3, §13.4).
-    pub(super) fn sv_tf_items(&mut self) {
-        while self.at_any(&[KW_input, KW_output, KW_inout, KW_ref]) {
-            let before = self.raw();
-            self.reset_suppress();
-            let item = self.start(BLOCK_ITEM);
-            self.sv_tf_port(false);
-            // Each name after the first continues the direction and the
-            // type of the port before it (§13.3, §13.4).
-            while self.eat(COMMA) {
-                self.sv_tf_port(true);
-            }
-            self.expect(SEMI);
-            self.complete(item);
-            if self.raw() == before {
-                break;
-            }
-        }
-        self.sv_block_items();
-    }
-
     /// The declarations at the start of a block (§9.8.1): a parameter, a
     /// localparam, a data declaration, a typedef, an import or a `let`.
-    /// A name that begins a statement is not one.
-    pub(super) fn sv_block_items(&mut self) {
+    /// A name that begins a statement is not one. An attribute instance
+    /// belongs to the declaration it precedes (§A.2.8), which keeps it; one
+    /// before the first statement stays with the statement (§A.6.4).
+    pub(super) fn sv_block_declarations(&mut self, allow_ports: bool) {
         loop {
             let before = self.raw();
             self.reset_suppress();
+            let Some(start) = self.sv_block_item_start(allow_ports) else {
+                break;
+            };
             let item = self.start(BLOCK_ITEM);
-            match self.kind() {
-                KW_parameter | KW_localparam => self.param_decl(),
-                KW_typedef => self.typedef_decl(),
-                KW_import => self.import_decl(),
-                KW_let => self.let_decl(),
-                KW_event => self.simple_decl(EVENT_DECL),
-                KW_var | KW_const | KW_static | KW_automatic | KW_struct | KW_union | KW_enum => {
-                    self.sv_data_declaration(VAR_DECL)
-                }
-                KW_type if self.nth(1) == LPAREN => self.sv_data_declaration(VAR_DECL),
-                KW_virtual => self.sv_data_declaration(VAR_DECL),
-                kind if kind.is_data_type_keyword() => self.var_decl(),
-                IDENT | ESCAPED_IDENT if self.sv_at_declaration() => self.sv_typed_decl(),
-                _ => {
-                    self.events.pop();
-                    break;
-                }
+            self.attributes();
+            match start {
+                BlockItemStart::Port => self.tf_body_ports(),
+                BlockItemStart::Parameter => self.param_decl(),
+                BlockItemStart::Typedef => self.typedef_decl(),
+                BlockItemStart::Import => self.import_decl(),
+                BlockItemStart::Let => self.let_decl(),
+                BlockItemStart::Event => self.simple_decl(EVENT_DECL),
+                BlockItemStart::Data => self.sv_data_declaration(VAR_DECL),
+                BlockItemStart::DataType => self.var_decl(),
+                BlockItemStart::Named => self.sv_typed_decl(),
             }
             self.complete(item);
             if self.raw() == before {
                 break;
             }
         }
+    }
+
+    /// What the current token opens as a block item declaration, if
+    /// anything. Attribute instances belong to the declaration they
+    /// precede (§A.2.8), so it is recognised after them, as a description
+    /// is at the compilation-unit scope; the declaration's own parser
+    /// reads them, and an instance before a statement is left to it.
+    fn sv_block_item_start(&mut self, allow_ports: bool) -> Option<BlockItemStart> {
+        use BlockItemStart::*;
+        let saved = self.pos;
+        if self.at_attribute() {
+            self.pos = self.index_after_attributes();
+        }
+        let start = match self.kind() {
+            KW_input | KW_output | KW_inout | KW_ref if allow_ports => Some(Port),
+            KW_const if allow_ports && self.nth(1) == KW_ref => Some(Port),
+            KW_parameter | KW_localparam => Some(Parameter),
+            KW_typedef => Some(Typedef),
+            KW_import => Some(Import),
+            KW_let => Some(Let),
+            KW_event => Some(Event),
+            KW_var | KW_const | KW_static | KW_automatic | KW_struct | KW_union | KW_enum => {
+                Some(Data)
+            }
+            KW_type if self.nth(1) == LPAREN => Some(Data),
+            KW_virtual => Some(Data),
+            kind if kind.is_data_type_keyword() => Some(DataType),
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => Some(Named),
+            _ => None,
+        };
+        self.pos = saved;
+        start
     }
 
     // ---- items ----------------------------------------------------------------
@@ -1166,9 +1277,6 @@ impl<'s> Parser<'s> {
             kind if kind.is_data_type_keyword() => self.var_decl(),
             KW_always_comb | KW_always_ff | KW_always_latch => self.process(),
             KW_final => self.final_process(),
-            KW_if => self.generate_if(GenerateContext::Module),
-            kind if kind.is_case_keyword() => self.generate_case(GenerateContext::Module),
-            KW_for => self.generate_for(GenerateContext::Module),
             KW_class | KW_interface | KW_virtual if self.sv_at_class_decl() => self.class_decl(),
             KW_checker => self.checker_decl(),
             KW_clocking => self.clocking_decl(),
@@ -1197,7 +1305,9 @@ impl<'s> Parser<'s> {
             // list names it, the form without ANSI declarations:
             // `bus.slave p ;` (§A.1.3 `interface_port_declaration`).
             IDENT | ESCAPED_IDENT if self.sv_at_modport_name() => self.interface_port_decl(),
-            IDENT | ESCAPED_IDENT if self.sv_at_declaration() => self.sv_typed_decl(),
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => {
+                self.sv_typed_decl()
+            }
             _ => return false,
         }
         true
@@ -1231,9 +1341,16 @@ impl<'s> Parser<'s> {
     }
 
     /// The token after a scoped type name and its packed dimensions, and
-    /// whether its final name has a parameter value assignment.
+    /// whether its final name has a parameter value assignment. The name
+    /// may open with `$unit ::` (§A.1.9).
     fn after_named_type(&self) -> Option<(usize, bool)> {
-        let mut n = 0usize;
+        let (n, specialized) = self.after_type_path()?;
+        Some((self.after_balanced_brackets(n), specialized))
+    }
+
+    /// The end of the name itself, before any dimensions or selects.
+    fn after_type_path(&self) -> Option<(usize, bool)> {
+        let mut n = self.unit_scope_prefix();
         loop {
             if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
                 return None;
@@ -1244,7 +1361,7 @@ impl<'s> Parser<'s> {
                 n = self.after_balanced_parens(n + 1);
             }
             if self.nth(n) != COLON2 {
-                return Some((self.after_balanced_brackets(n), specialized));
+                return Some((n, specialized));
             }
             n += 1;
         }
@@ -1253,24 +1370,28 @@ impl<'s> Parser<'s> {
     /// The index of the first token after the balanced `( ... )` that
     /// starts at `n`, or `n` itself when none does.
     pub(super) fn after_balanced_parens(&self, n: usize) -> usize {
-        if self.nth(n) != LPAREN {
+        let mut kinds = self.tokens[self.pos..]
+            .iter()
+            .filter(|token| !token.kind.is_trivia())
+            .map(|token| token.kind);
+        if kinds.nth(n) != Some(LPAREN) {
             return n;
         }
-        let mut n = n;
-        let mut depth = 0usize;
-        loop {
-            match self.nth(n) {
+        let mut depth = 1usize;
+        let mut next = n + 1;
+        for kind in kinds {
+            match kind {
                 LPAREN => depth += 1,
                 RPAREN => depth -= 1,
-                EOF => return n,
+                EOF => break,
                 _ => {}
             }
-            n += 1;
+            next += 1;
             if depth == 0 {
                 break;
             }
         }
-        n
+        next
     }
 
     /// The index of the first token after the balanced `[ ... ]` groups
@@ -1299,13 +1420,14 @@ impl<'s> Parser<'s> {
 
     /// The first clause of a generate `for` (§A.4.2 `genvar_initialization`,
     /// §27.4): `genvar name = value`, `name = value`, or a type before the
-    /// name as tools read it.
+    /// name as tools read it. The genvar is an identifier, which no
+    /// `package_scope` precedes.
     pub(super) fn generate_init(&mut self) {
         let assign = self.start(BLOCKING_ASSIGN);
         if self.at(KW_genvar) || self.kind().is_data_type_keyword() {
             self.bump();
         }
-        self.lvalue();
+        self.lvalue_without_unit_scope();
         self.expect(EQ);
         self.expr();
         self.complete(assign);
@@ -1408,10 +1530,17 @@ impl<'s> Parser<'s> {
     }
 
     /// A hierarchical event name whose components may be selected, as in
-    /// `$root.top.u[0].ready` (§A.9.3).
-    fn event_path(&mut self) {
+    /// `$root.top.u[0].ready` (§A.9.3), or an event the compilation unit
+    /// declares, `$unit::e` (§A.1.9, §3.12.1). `$root` and `$unit` are read
+    /// in IEEE 1800 alone.
+    pub(super) fn event_path(&mut self) {
         let mark = self.start(PATH_EXPR);
-        if self.at(SYSTEM_IDENT) && self.text() == "$root" {
+        if self.at_unit_scope() {
+            let unit = self.start(PATH_NAME);
+            self.bump();
+            self.complete(unit);
+            self.expect(COLON2);
+        } else if self.at_root_path() {
             let root = self.start(PATH_NAME);
             self.bump();
             self.complete(root);
@@ -1459,7 +1588,9 @@ impl<'s> Parser<'s> {
         let mark = self.start(RETURN_STMT);
         self.bump();
         if !self.at(SEMI) {
+            let enclosing = core::mem::replace(&mut self.in_return_or_call_args, true);
             self.expr();
+            self.in_return_or_call_args = enclosing;
         }
         self.expect(SEMI);
         self.complete(mark);
@@ -1545,7 +1676,7 @@ impl<'s> Parser<'s> {
                 let mark = self.start(PATTERN);
                 self.bump();
                 if !self.eat(STAR) {
-                    self.scoped_name();
+                    self.unqualified_name();
                 }
                 self.complete(mark);
             }
@@ -1599,7 +1730,7 @@ impl<'s> Parser<'s> {
     fn tagged_pattern(&mut self) {
         let mark = self.start(TAGGED_EXPR);
         self.bump();
-        self.scoped_name();
+        self.unqualified_name();
         if self.at(APOSTROPHE) || self.at(STAR) || self.at_binding_pattern() || self.at_expr_start()
         {
             self.pattern();
@@ -1607,9 +1738,8 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// The first clause of a `for` header (§A.6.1, §12.7.1): a declaration
-    /// `int i = 0`, or assignments `name = value {, ...}` with any
-    /// assignment operator, `lvalue ++` among them.
+    /// The first clause of a `for` header (§A.6.8, §12.7.1): variable
+    /// declarations or a list of `variable_lvalue = expression` assignments.
     pub(super) fn for_init(&mut self) {
         if self.at(KW_var) || self.kind().is_data_type_keyword() || self.sv_at_declaration() {
             // Several declarations, each with its own type: `for (int i =
@@ -1626,38 +1756,105 @@ impl<'s> Parser<'s> {
             }
             return;
         }
-        self.for_step();
+        self.for_assignment_list(ForClause::Initialization);
     }
 
-    /// The clauses of a `for` header that assign: `name = value {, ...}`
-    /// with any assignment operator, or pre- and post-increment/decrement.
-    pub(super) fn for_step(&mut self) {
+    /// Only the step list admits a function call (IEEE 1800-2017 A.6.8).
+    pub(super) fn for_assignment_list(&mut self, clause: ForClause) {
         loop {
             let before = self.raw();
-            self.for_step_assignment();
-            if !self.eat(COMMA) || self.raw() == before || self.at(RPAREN) {
+            if clause == ForClause::Step && !self.at_any(&[PLUS2, DASH2, LBRACE]) {
+                self.for_step_or_call();
+            } else {
+                self.for_header_assignment(clause, Self::lvalue);
+            }
+            if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
+            self.reset_suppress();
         }
     }
 
-    /// One assignment of the step of a `for` header: `name = value`, with
-    /// any assignment operator, or pre- and post-increment/decrement.
-    pub(super) fn for_step_assignment(&mut self) {
-        let assign = self.start(BLOCKING_ASSIGN);
-        let prefix = self.eat(PLUS2) || self.eat(DASH2);
-        self.lvalue();
-        if !prefix {
-            if self.at_any(&[PLUS2, DASH2]) {
-                self.bump();
-            } else if self.kind() == EQ || is_compound_assignment(self.kind()) {
-                self.bump();
-                self.expr();
-            } else {
-                self.expect(EQ);
+    /// A name can start either a call or an assignment. Read the path
+    /// once, then use the following operator or delimiter to distinguish them.
+    fn for_step_or_call(&mut self) {
+        self.flush_trivia();
+        let start = self.events.len();
+        let target = self.range();
+        let system = self.at(SYSTEM_IDENT) && !self.at_unit_scope() && self.text() != "$root";
+        if self.at_unit_scope() {
+            self.path_from(PathStart::UnitScope, true);
+        } else {
+            self.primary_with_suffixes(start);
+        }
+        let root = self.events.get(start);
+        if self.at_any(&[COMMA, RPAREN]) {
+            // A zero-argument call may omit its parentheses. A final
+            // select is a value, even when its receiver was a call.
+            match root {
+                Some(Event::Start(CALL | MEMBER_EXPR)) => {}
+                Some(Event::Start(PATH_EXPR)) if self.tokens[self.pos - 1].kind != RBRACKET => {
+                    self.wrap_range(start, self.events.len(), CALL);
+                }
+                _ => self.error_at(
+                    target,
+                    "expected a function call or an assignment in the for step",
+                ),
             }
+            return;
+        }
+        if system
+            || !matches!(
+                root,
+                Some(Event::Start(PATH_EXPR | MEMBER_EXPR | SELECT_EXPR | CALL))
+            )
+        {
+            self.error_at(target, "expected a variable in the for step assignment");
+        }
+        self.check_write_target(start, target);
+        self.wrap_range(start, self.events.len(), LVALUE);
+        self.open_before(start, BLOCKING_ASSIGN);
+        self.for_assignment_tail();
+        self.complete(start);
+    }
+
+    /// Recover an invalid initializer as an error node so neither statement
+    /// lowering nor constant evaluation can mistake it for an assignment.
+    /// `lvalue` reads each target: the target of a statement admits
+    /// `$unit ::`, and the genvar of a loop generate construct does not.
+    pub(super) fn for_header_assignment(&mut self, clause: ForClause, lvalue: fn(&mut Self)) {
+        let assign = self.start(BLOCKING_ASSIGN);
+        let prefix = self.at_any(&[PLUS2, DASH2]);
+        if !prefix {
+            lvalue(self);
+        }
+        if clause == ForClause::Initialization
+            && (self.at_any(&[PLUS2, DASH2]) || is_compound_assignment(self.kind()))
+        {
+            self.error(format!(
+                "an assignment in the initialization of a `for` header uses `=`, not `{}` (IEEE 1800 Annex A.6.8)",
+                self.text()
+            ));
+            self.retype(assign, ERROR);
+        }
+        if prefix {
+            self.bump();
+            lvalue(self);
+        } else {
+            self.for_assignment_tail();
         }
         self.complete(assign);
+    }
+
+    fn for_assignment_tail(&mut self) {
+        if self.at_any(&[PLUS2, DASH2]) {
+            self.bump();
+        } else if self.kind() == EQ || is_compound_assignment(self.kind()) {
+            self.bump();
+            self.expr();
+        } else {
+            self.expect(EQ);
+        }
     }
 
     // ---- expressions ---------------------------------------------------------------
@@ -1709,11 +1906,21 @@ impl<'s> Parser<'s> {
     }
 
     /// `new [size] [(value)]`, the dynamic array's, or `new [(arguments)]`,
-    /// the class's (§A.8.1, §7.7.1, §8.7).
+    /// the class's (§7.7.1, §8.7).
     fn new_expr(&mut self) {
-        let mark = self.start(NEW_EXPR);
+        let sized = self.nth(1) == LBRACKET;
+        let invalid = self.in_return_or_call_args && !sized;
+        if invalid {
+            // Annex A requires an expression in both positions. Each class_new
+            // can be consumed in full, so report it without suppressing errors
+            // at other allocations in the same statement.
+            self.diagnostics.push(Diagnostic::error(
+                self.range(),
+                "a class `new` cannot appear in a return value or call argument",
+            ));
+        }
+        let mark = self.start(if invalid { ERROR } else { NEW_EXPR });
         self.bump();
-        let sized = self.at(LBRACKET);
         if sized {
             self.select();
         }
@@ -1732,7 +1939,7 @@ impl<'s> Parser<'s> {
     fn tagged_expr(&mut self) {
         let mark = self.start(TAGGED_EXPR);
         self.bump();
-        self.scoped_name();
+        self.unqualified_name();
         if self.at_expr_start() {
             self.expr();
         }
@@ -1756,7 +1963,7 @@ impl<'s> Parser<'s> {
             let item = self.start(PATTERN_ITEM);
             if pattern && self.at(DOT) {
                 self.bump();
-                self.scoped_name();
+                self.unqualified_name();
                 if self.eat(COLON) {
                     self.pattern();
                 }
@@ -1834,15 +2041,24 @@ impl<'s> Parser<'s> {
 
     /// The key of an assignment pattern element: a data type, a member's
     /// name or an index expression (§10.9.1). A name and an index are both
-    /// expressions, and an index may start with a name and continue: `n+1`,
-    /// `a[0]` or `f(n)`.
+    /// expressions, and an index may start with a scoped name and continue,
+    /// as in `$unit::C::I + 1`. A bare path can name either a type or a value.
     fn pattern_key(&mut self) {
         match self.kind() {
             kind if self.sv_at_expr_start(kind) => self.expr(),
             kind if kind.is_data_type_keyword() || matches!(kind, KW_signed | KW_unsigned) => {
                 self.sv_data_type()
             }
-            IDENT | ESCAPED_IDENT if self.sv_at_type_name() => self.sv_data_type(),
+            // Keep a whole pkg::T key as a named type and a plain $unit
+            // path as an expression. A call, select or operator after
+            // either name belongs to the index expression.
+            _ if self.nth(1) == COLON2
+                && self.after_type_path().is_some_and(|(end, specialized)| {
+                    self.nth(end) == COLON && (!self.at_unit_scope() || specialized)
+                }) =>
+            {
+                self.sv_data_type()
+            }
             _ => self.expr(),
         }
     }
@@ -1870,7 +2086,12 @@ impl<'s> Parser<'s> {
         self.expect(LBRACE);
         loop {
             self.expr();
-            self.opt_with_clause();
+            if self.at(KW_with) && self.nth(1) == LBRACKET {
+                let range = self.start(WITH_CLAUSE);
+                self.bump();
+                self.select();
+                self.complete(range);
+            }
             if !self.eat(COMMA) {
                 break;
             }
@@ -1881,18 +2102,16 @@ impl<'s> Parser<'s> {
         self.leave();
     }
 
-    /// `with ( expression )` after an array method, `with [ expression ]`
-    /// in a streaming concatenation, or an inline randomization constraint
-    /// with an optional identifier list (§7.12.2, §11.4.14.2, §18.7).
-    pub(super) fn opt_with_clause(&mut self) {
-        if !self.at(KW_with) {
-            return;
+    /// Reads `with ( expression )` after an array method or an inline
+    /// randomization constraint with an optional identifier list (§7.12.2,
+    /// §18.7). A bracketed range belongs to the stream expression (§11.4.14.2).
+    pub(super) fn call_with_clause(&mut self) -> bool {
+        if !self.at(KW_with) || !matches!(self.nth(1), LPAREN | LBRACE) {
+            return false;
         }
         let mark = self.start(WITH_CLAUSE);
         self.bump();
-        if self.at(LBRACKET) {
-            self.select();
-        } else if self.at(LPAREN) && self.nth(self.after_balanced_parens(0)) == LBRACE {
+        if self.at(LPAREN) && self.nth(self.after_balanced_parens(0)) == LBRACE {
             self.bump();
             if !self.at(RPAREN) {
                 loop {
@@ -1910,6 +2129,7 @@ impl<'s> Parser<'s> {
             self.paren_expr();
         }
         self.complete(mark);
+        true
     }
 
     /// Whether `{` opens a streaming concatenation rather than a
@@ -1933,7 +2153,13 @@ impl<'s> Parser<'s> {
     /// The argument of a call: `.name(expression)`, named (§A.8.1
     /// `list_of_arguments`), or the data type a system function asks for,
     /// `$typename(logic)` (§20.6); `false` when the current token opens none.
-    pub(super) fn call_argument(&mut self) -> bool {
+    pub(super) fn call_argument(&mut self, system_operand: bool) -> bool {
+        if system_operand && self.sv_at_parameterized_type_argument() {
+            let mark = self.start(DATA_TYPE);
+            self.named_type();
+            self.complete(mark);
+            return true;
+        }
         if self.at(DOT) && matches!(self.nth(1), IDENT | ESCAPED_IDENT) && self.nth(2) == LPAREN {
             self.bump();
             self.name();
@@ -1965,8 +2191,8 @@ impl<'s> Parser<'s> {
         self.eat(TIME_UNIT);
     }
 
-    /// The `iff ( expression )` after an expression of an event control
-    /// (§9.4.2).
+    /// The `iff expression` after an item of an event control, its
+    /// condition (§9.4.2.3).
     pub(super) fn opt_iff(&mut self) {
         if self.eat(KW_iff) {
             self.expr();

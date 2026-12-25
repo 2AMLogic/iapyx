@@ -8,27 +8,37 @@
 //! name is not read. Every statement and every pass of a loop costs a step
 //! of a budget, so a loop that never ends is reported, not waited for.
 
+mod formals;
 mod validate;
 
-use std::collections::BTreeMap;
+pub(crate) use formals::ArgumentType;
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use iapyx_syntax::ast::{self, AstNode};
-use iapyx_syntax::text::TextRange;
+use iapyx_syntax::text::{TextRange, TextSize};
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
-use iapyx_value::{Bit, Sign, Vec4};
+use iapyx_value::{Bit, Sign};
 
+use crate::body_rules::{self, Rule};
+use crate::typing::case::{CaseComparison, DontCares};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
-use crate::typing::declaration::bind_typedef;
-use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF};
-use crate::typing::expr::{integral_bits, signs_together, value_selections, Selected, Selection};
+use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum, signing_only};
+use crate::typing::diagnostics::Diagnostics;
+use crate::typing::evaluator::{
+    checked_total, Context, Evaluated, Evaluator, Options, Spendings, Unwrapped, ValueProbe, SELF,
+};
+use crate::typing::expr::{value_selections, variable_read, Bound, ReadPath, Selected, Selection};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
-    array_written, deferred_array_method, dotted_method_name, gives_no_value, method_of, putc,
-    string_byte, string_written, writing_method, ArrayMethod, Method,
+    array_receiver, array_written, deferred_array_method, dotted_method_name, gives_no_value,
+    iterated_key, method_of, putc, sorted_keys, string_byte, string_written, writing_method,
+    ArrayMethod, Method,
 };
-use crate::typing::operators::{strings_equal, Operand};
-use crate::typing::scope::{identifier_key, Binding, Resolver};
-use crate::typing::time::TimeScale;
+use crate::typing::operators::Operand;
+use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
 use crate::typing::value::Value;
 
 /// A call of a method that writes a dynamic array or a queue in a constant
@@ -43,6 +53,18 @@ struct ArrayCall {
     args: Vec<Option<Value>>,
 }
 
+/// A call that finds a key of an associative array, as the evaluator reads
+/// it (IEEE 1800-2017 §7.8): the method, the call, where its name is
+/// written, the value it is called on, and its resolved receiver path
+/// when the argument may change that value.
+struct KeyCall<'a> {
+    method: ArrayMethod,
+    call: &'a ast::Call,
+    name: &'a SyntaxNode,
+    receiver: &'a Evaluated,
+    receiver_path: Option<&'a ReadPath<'a>>,
+}
+
 /// What a statement leaves the function in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Flow {
@@ -53,18 +75,115 @@ enum Flow {
     Disabled(TextRange),
 }
 
-/// The bindings of one call of a constant function.
-struct Frame {
-    /// The function's name, which holds its result.
-    name: String,
-    bindings: BTreeMap<String, Local>,
-    shadowed: Vec<Vec<(String, Option<Local>)>>,
-    disable_targets: validate::DisableTargets,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameMode {
+    Signature,
+    Execute,
+    CheckConstant,
+    CheckSkipped,
+    CheckRuntime,
+    // Check foreach headers and call arguments in their lexical scopes before execution.
+    CheckDeclarations,
 }
 
+type ResolvedParameters = Rc<HashMap<TextRange, Vec<(String, Binding)>>>;
+/// Separate syntax trees can contain function declarations at the same range.
+pub(super) type CheckedBodyDeclarations =
+    HashMap<TextRange, Vec<(ast::FunctionDecl, ResolvedParameters)>>;
+
+/// The argument types of each function, by the range of its declaration, as
+/// [`CheckedBodyDeclarations`] holds the parameters of its body.
+#[derive(Default)]
+pub(super) struct ResolvedFormals(HashMap<TextRange, Vec<(ast::FunctionDecl, ResolvedSignature)>>);
+
+/// The type of each argument, by position, and the calls that finding the
+/// types made.
+#[derive(Clone)]
+struct ResolvedSignature {
+    types: Vec<Option<DataType>>,
+    /// The functions this added to those an initializer has to check. `None`
+    /// when no initializer collected them.
+    calls: Option<Vec<ast::FunctionDecl>>,
+}
+
+impl ResolvedFormals {
+    /// The types resolved for `function` with its calls collected or not, as
+    /// `collected` says.
+    fn get(&self, function: &ast::FunctionDecl, collected: bool) -> Option<&ResolvedSignature> {
+        self.0
+            .get(&function.syntax().text_range())?
+            .iter()
+            .find(|(decl, formals)| decl == function && formals.calls.is_some() == collected)
+            .map(|(_, formals)| formals)
+    }
+
+    fn insert(&mut self, function: &ast::FunctionDecl, formals: ResolvedSignature) {
+        self.0
+            .entry(function.syntax().text_range())
+            .or_default()
+            .push((function.clone(), formals));
+    }
+}
+
+/// The arguments of one call by the ports they supply, before any is read.
+struct MatchedArguments {
+    ports: Vec<ast::TfPort>,
+    /// The argument written for each port, `None` where its default applies.
+    actuals: Vec<Option<ast::Arg>>,
+    port_types: Vec<Option<DataType>>,
+}
+
+/// What is left to do after `statement` ran. A `disable` ends the statement
+/// that opens the block it names, whatever its kind, and the one after it
+/// runs next (IEEE 1800-2017 §9.3.5, §9.6.2).
+fn after_disable(statement: &ast::Stmt, ran: Ran) -> Ran {
+    match ran {
+        Ok(Flow::Disabled(target))
+            if statement
+                .block_scope()
+                .is_some_and(|(block, _)| block.text_range() == target) =>
+        {
+            Ok(Flow::Next)
+        }
+        ran => ran,
+    }
+}
+
+/// The bindings of a function body.
+struct Frame<'a> {
+    declaring_scope: FunctionScope<'a>,
+    /// The function's name, which holds its result.
+    name: String,
+    /// Shared with the evaluators that read the body, so that a pop of a
+    /// queue written as an operand of a larger expression writes the queue
+    /// while that expression is read.
+    bindings: RefCell<BTreeMap<String, Local>>,
+    shadowed: Vec<Vec<(String, Option<Local>)>>,
+    /// Rebind previously resolved local parameters in the same lexical scopes
+    /// during execution.
+    parameters: ResolvedParameters,
+    disable_targets: validate::DisableTargets,
+    mode: FrameMode,
+    /// Names whose initial values could change before a predicate. Populated
+    /// when a skipped call needs to fold its predicates.
+    modified_locals: Option<HashSet<String>>,
+    /// Whether the two logs below are kept, as the argument types of a
+    /// constant call are resolved ([`super::formals`]).
+    recording: Cell<bool>,
+    /// The names read through the frame whose binding is unread, since the
+    /// last read began.
+    unread: RefCell<Vec<String>>,
+    /// Each name bound since the last read began, with what it held before.
+    bound: RefCell<Vec<(String, Option<Local>)>>,
+}
+
+#[derive(Clone)]
 enum Local {
     FunctionResult(Binding, Option<AggregateSize>),
     Variable(Binding, Option<AggregateSize>),
+    /// A `const` variable of the function: read as a variable, never written,
+    /// not even by a pop an expression reads (IEEE 1800-2017 §6.20.6).
+    ReadOnly(Binding),
     /// A parameter, typedef or enum literal, available in later declarations.
     ConstantOrType(Binding),
 }
@@ -74,76 +193,450 @@ impl Local {
         match self {
             Self::FunctionResult(binding, _)
             | Self::Variable(binding, _)
+            | Self::ReadOnly(binding)
             | Self::ConstantOrType(binding) => binding,
         }
     }
 }
 
 /// The scope of a call: the frame's bindings, above the scope where the
-/// function was declared. One name is read in the frame; a path of several names is
-/// not read at all (§10.3.5: no hierarchical reference).
+/// function was declared. Locals shadow bindings in that scope. A runtime
+/// function can also look up hierarchical names in the declaring scope.
 struct Locals<'a> {
     parent: &'a dyn Resolver,
-    bindings: &'a BTreeMap<String, Local>,
+    bindings: &'a RefCell<BTreeMap<String, Local>>,
     read_values: bool,
+    constant_function: bool,
+    recording: &'a Cell<bool>,
+    unread: &'a RefCell<Vec<String>>,
+}
+
+/// A binding the frame holds only to hide the name around the function
+/// until what it declares can be read. The error type is the whole test,
+/// so a name that has it for another reason, as `reg w [zz-1:0];` gives
+/// `w`, reads as unread too, and a declaration that names it waits with
+/// the diagnostics of its reading dropped. That loses no report: the error
+/// that gave the name its type is reported where the name is bound, and a
+/// declaration that waits is read again, once what it named is complete or
+/// by the walk of the body the call makes once every argument has its
+/// type. An argument completed from such a name never has one; the walk of
+/// the body ends with that error alone, and names an argument completed
+/// from a circle only where it reported none ([`formals`]).
+fn unread(local: &Local) -> bool {
+    match local.binding() {
+        Binding::Type(ty) => *ty == DataType::Error,
+        binding => binding.ty() == Some(&DataType::Error),
+    }
 }
 
 impl Resolver for Locals<'_> {
+    fn enclosing(&self) -> Option<&dyn Resolver> {
+        Some(self.parent)
+    }
+
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
-        if self.bindings.contains_key(identifier_key(name)) {
+        if self.bindings.borrow().contains_key(identifier_key(name)) {
             None
         } else {
             self.parent.reference_error(name, at)
         }
     }
 
-    fn lookup(&self, path: &[&str]) -> Option<Binding> {
-        let [name] = path else {
-            return None;
-        };
-        match self.bindings.get(identifier_key(name)) {
-            Some(Local::Variable(binding, _) | Local::FunctionResult(binding, _))
-                if !self.read_values =>
-            {
-                binding.ty().cloned().map(Binding::variable)
-            }
-            Some(local) => Some(local.binding().clone()),
-            None => self.parent.lookup(path),
+    fn non_value_error(&self, name: &str) -> Option<String> {
+        if self.bindings.borrow().contains_key(identifier_key(name)) {
+            None
+        } else {
+            self.parent.non_value_error(name)
         }
     }
 
-    fn time_scale(&self) -> TimeScale {
-        self.parent.time_scale()
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        let (name, rest) = path.split_first()?;
+        let bindings = self.bindings.borrow();
+        let found = bindings.get(identifier_key(name));
+        if self.recording.get() && found.is_some_and(unread) {
+            self.unread
+                .borrow_mut()
+                .push(identifier_key(name).to_owned());
+        }
+        match found {
+            Some(_) if !rest.is_empty() => None,
+            Some(
+                Local::Variable(binding, _)
+                | Local::FunctionResult(binding, _)
+                | Local::ReadOnly(binding),
+            ) if !self.read_values => binding.ty().cloned().map(Binding::variable),
+            Some(local) => Some(local.binding().clone()),
+            None if rest.is_empty() || !self.constant_function => self.parent.lookup(path),
+            None => None,
+        }
     }
 
     fn is_constant_function(&self) -> bool {
-        true
+        self.constant_function
+    }
+
+    fn is_const_variable(&self, name: &str) -> bool {
+        matches!(
+            self.bindings.borrow().get(identifier_key(name)),
+            Some(Local::ReadOnly(_))
+        )
+    }
+
+    fn is_unvalued_local(&self, name: &str) -> bool {
+        match self.bindings.borrow().get(identifier_key(name)) {
+            Some(
+                Local::Variable(binding, _)
+                | Local::FunctionResult(binding, _)
+                | Local::ReadOnly(binding),
+            ) => !self.read_values || matches!(binding, Binding::Value { value: None, .. }),
+            Some(Local::ConstantOrType(_)) | None => false,
+        }
     }
 
     /// The function's own name is a variable of the frame; a call of it is
     /// still a call of the function.
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
-        let [name] = path else {
+        let (name, rest) = path.split_first()?;
+        if self.constant_function && !rest.is_empty() {
             return None;
+        }
+        let is_result = matches!(
+            self.bindings.borrow().get(identifier_key(name)),
+            None | Some(Local::FunctionResult(..))
+        );
+        if is_result {
+            self.parent.function(path)
+        } else {
+            None
+        }
+    }
+}
+
+/// Values that determine which reads a call in a skipped operand would make.
+/// Each call caches folds of its own actuals. A default's type lookups never
+/// need to populate this cache.
+#[derive(Clone, Copy)]
+struct ArgumentValues<'a> {
+    caller: &'a dyn Resolver,
+    options: Options,
+    spendings: &'a Spendings,
+    before: usize,
+    ports: &'a [ast::TfPort],
+    actuals: &'a [Option<ast::Arg>],
+    by_name: &'a HashMap<&'a str, (usize, OnceCell<Option<Value>>)>,
+}
+
+impl ArgumentValues<'_> {
+    fn value(&self, name: &str, ty: &DataType, scope: &SignatureScope<'_>) -> Option<Value> {
+        let (index, value) = self.by_name.get(name)?;
+        value
+            .get_or_init(|| {
+                // Each speculative fold gets its own statement allowance.
+                // Keep the enclosing depth when one argument needs another.
+                let spendings = Rc::new(Spendings {
+                    depth: self.spendings.depth.clone(),
+                    calls: self.spendings.calls.clone(),
+                    ..Spendings::default()
+                });
+                // A supplied expression belongs to the caller. An earlier
+                // omitted default can see only the formals preceding it.
+                let earlier = SignatureScope {
+                    values: Some(ArgumentValues {
+                        before: *index,
+                        spendings: &spendings,
+                        ..*self
+                    }),
+                    default: Some((self.ports, *index)),
+                    ..*scope
+                };
+                let supplied = self.actuals[*index].as_ref();
+                let scope = if supplied.is_some() {
+                    self.caller
+                } else {
+                    &earlier
+                };
+                let mut diagnostics = Diagnostics::new();
+                let mut probe = Evaluator::with_options(scope, &mut diagnostics, self.options);
+                probe.spendings = Rc::clone(&spendings);
+                probe.value_probe = Some(ValueProbe::SkippedOperand);
+                probe.folding_value = true;
+                let value = match supplied {
+                    Some(arg) => probe.argument_typed(arg, ty, true).value,
+                    None => probe.evaluate(&self.ports[*index].default_value()?, Some(ty)),
+                };
+                if diagnostics.is_empty() {
+                    value.map(|v| v.convert_to(ty))
+                } else {
+                    None
+                }
+            })
+            .clone()
+    }
+}
+
+/// The scope of a default value: the arguments a call has bound so far, and
+/// outside them the scope where the function was declared. A default is
+/// written in the function, so a name in it is the argument declared before
+/// it when there is one, whatever the declaring scope declares by that name:
+/// the local item is the one used (IEEE 1800-2017 §23.9). Every other name
+/// is read where the function was declared and never where it is called
+/// (§13.5.3). Lowering reads a default the same way, in the scope of the
+/// subroutine.
+///
+/// An argument is a variable of the function, whatever the call bound to
+/// it. The default of a constant function shall be a constant expression
+/// (§13.4.3), and a variable is no operand of one (§11.2.1), so a call read
+/// for its value gives the default the type of an argument and not its
+/// value (`constant_call`): `$bits(a)` is read, and `a + 1` is refused at
+/// the name. A call read for its type alone binds no values, so a dimension
+/// an argument selects stays unknown. A call in a skipped operand reads the
+/// default with the values it would bind.
+///
+/// ANSI port types use the same lookup with only the earlier argument
+/// types. A non-ANSI port sees the parameters and variable types declared
+/// before it in the body. In both cases free names in a port range are
+/// resolved in the declaring scope (§6.9.1, §11.2.1).
+struct SignatureScope<'a> {
+    parent: &'a dyn Resolver,
+    names: SignatureNames<'a>,
+    values: Option<ArgumentValues<'a>>,
+    /// The call is read for its value, as a constant function call.
+    constant_call: bool,
+    /// The ports of the function and the position of the one whose default
+    /// is read in this scope. An argument declared after it is not declared
+    /// yet where the default stands (IEEE 1800-2017 §6.5). `None` where the
+    /// scope reads no default, as for the type of a port.
+    default: Option<(&'a [ast::TfPort], usize)>,
+}
+
+/// The declarations of the function a signature reads by name.
+#[derive(Clone, Copy)]
+enum SignatureNames<'a> {
+    /// The arguments bound so far, for a default value or an ANSI port.
+    Arguments(&'a BTreeMap<String, Binding>),
+    /// What the body declares, for a port the body declares.
+    Body {
+        locals: &'a BTreeMap<String, Local>,
+        /// Where the body declares each name, and the port being read: a
+        /// name declared below the port is not one it reads.
+        above: Option<(&'a BTreeMap<String, TextSize>, TextSize)>,
+        /// Where to note a name read while its declaration waits ([`unread`]).
+        unread: Option<&'a RefCell<Vec<String>>>,
+    },
+}
+
+impl SignatureScope<'_> {
+    /// What the function declares as `name` before the default or the port
+    /// being read, when it declares the name there.
+    fn local(&self, name: &str) -> Option<&Binding> {
+        let key = identifier_key(name);
+        let binding = match self.names {
+            SignatureNames::Arguments(bound) => bound.get(key)?,
+            SignatureNames::Body {
+                above: Some((declared, port)),
+                ..
+            } if declared.get(key).is_none_or(|at| *at >= port) => return None,
+            SignatureNames::Body {
+                locals,
+                unread: log,
+                ..
+            } => {
+                let local = locals.get(key)?;
+                if let Some(log) = log.filter(|_| unread(local)) {
+                    log.borrow_mut().push(key.to_owned());
+                }
+                local.binding()
+            }
         };
-        match self.bindings.get(identifier_key(name)) {
-            None | Some(Local::FunctionResult(..)) => self.parent.function(path),
-            Some(_) => None,
+        if let Some(values) = self.values {
+            let (index, _) = values.by_name.get(key)?;
+            return (*index < values.before).then_some(binding);
+        }
+        Some(binding)
+    }
+
+    /// The error of the default of the port at `position` when it names an
+    /// argument declared after it. The argument is not declared yet where the
+    /// default stands (IEEE 1800-2017 §6.5), so a name the declaring scope
+    /// declares is read there, as the search of §23.9 continues, and one
+    /// nothing declares names nothing yet.
+    fn declared_after_default(
+        &self,
+        ports: &[ast::TfPort],
+        position: usize,
+        name: &str,
+    ) -> Option<String> {
+        let later = ports[position + 1..].iter().any(|port| {
+            port.name()
+                .is_some_and(|declared| identifier_key(declared) == identifier_key(name))
+        });
+        (later && !self.parent.declares(name))
+            .then(|| used_before_declaration(name, ports[position].name()))
+    }
+}
+
+impl Resolver for SignatureScope<'_> {
+    fn enclosing(&self) -> Option<&dyn Resolver> {
+        Some(self.parent)
+    }
+
+    fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
+        if self.local(name).is_some() {
+            return None;
+        }
+        if let Some(error) = self.parent.reference_error(name, at) {
+            return Some(error);
+        }
+        // A default is that of a constant function whatever the call (§13.4.3).
+        let (ports, position) = self.default?;
+        self.declared_after_default(ports, position, name)
+            .or_else(|| self.parent.non_value_error(name))
+    }
+
+    fn non_value_error(&self, name: &str) -> Option<String> {
+        self.local(name)
+            .is_none()
+            .then(|| self.parent.non_value_error(name))
+            .flatten()
+    }
+
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        let (name, rest) = path.split_first()?;
+        match self.local(name) {
+            Some(_) if !rest.is_empty() => None,
+            Some(binding) if self.constant_call => binding.ty().cloned().map(Binding::variable),
+            Some(Binding::Value { ty, value: None }) => Some(Binding::Value {
+                ty: ty.clone(),
+                value: self
+                    .values
+                    .and_then(|values| values.value(identifier_key(name), ty, self)),
+            }),
+            Some(binding) => Some(binding.clone()),
+            None => self.parent.lookup(path),
         }
     }
 
-    fn enter_constant_function(&self, function: &ast::FunctionDecl) -> Result<(), &'static str> {
-        self.parent.enter_constant_function(function)
+    fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
+        let (name, rest) = path.split_first()?;
+        match self.local(name) {
+            Some(_) if !rest.is_empty() => None,
+            Some(binding) if self.constant_call => binding.ty().cloned().map(Binding::variable),
+            Some(binding) => Some(binding.clone()),
+            None => self.parent.lookup_type(path),
+        }
     }
 
-    fn declaring_scope(&self) -> Option<&dyn Resolver> {
-        Some(self.parent.declaring_scope().unwrap_or(self.parent))
+    fn constant_name(&self, name: &str) -> ConstantName {
+        match self.local(name) {
+            Some(Binding::Value { .. }) if self.constant_call => ConstantName::Variable,
+            Some(Binding::Value { value: None, .. }) => ConstantName::Variable,
+            Some(Binding::Value { .. } | Binding::Type(_)) => ConstantName::ConstantOrType,
+            Some(Binding::Function(_)) => ConstantName::Other,
+            None => self.parent.constant_name(name),
+        }
     }
+
+    fn is_hierarchical_receiver(&self, name: &str) -> bool {
+        self.local(name).is_none() && self.parent.is_hierarchical_receiver(name)
+    }
+
+    /// An argument hides a function of its name, so a call of the name in a
+    /// default calls nothing.
+    fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
+        match path.first().and_then(|name| self.local(name)) {
+            Some(_) => None,
+            None => self.parent.function(path),
+        }
+    }
+
+    fn is_const_variable(&self, name: &str) -> bool {
+        self.local(name).is_none() && self.parent.is_const_variable(name)
+    }
+
+    fn is_unvalued_local(&self, name: &str) -> bool {
+        self.local(name).is_some()
+            && matches!(
+                self.lookup(&[name]),
+                Some(Binding::Value { value: None, .. })
+            )
+    }
+
+    fn is_net(&self, name: &str) -> bool {
+        self.local(name).is_none() && self.parent.is_net(name)
+    }
+}
+
+/// The error of a default that names an argument of its function declared
+/// after it: the argument is not declared yet where the default stands
+/// (IEEE 1800-2017 §6.5).
+fn used_before_declaration(name: &str, argument: Option<&str>) -> String {
+    let default = argument.map_or_else(
+        || "the default of an argument".to_owned(),
+        |argument| format!("the default of argument `{argument}`"),
+    );
+    format!(
+        "`{name}` is used before its declaration: {default} reads an argument declared after it \
+         (IEEE 1800-2017 §6.5)"
+    )
 }
 
 /// What running a statement ended in: the flow, or `Err` when a diagnostic
 /// was reported.
 type Ran = Result<Flow, ()>;
+
+/// Reachability in the outermost frame of a speculative call. Nested calls
+/// may supply values, within the usual limits and without following recursion.
+#[derive(Default)]
+pub(super) struct SkippedCallProbe {
+    /// The invocations in progress. A repeat of a declaration with the same
+    /// argument values cannot end; one with other values may.
+    functions: RefCell<Vec<(ast::FunctionDecl, Vec<Binding>)>>,
+    statements: RefCell<HashSet<TextRange>>,
+    returned: Cell<bool>,
+    /// The calls that this probe, the probes it runs inside and those they
+    /// ran have followed, with what each found.
+    probed: Rc<RefCell<Vec<ProbedCall>>>,
+    /// How many probes this one runs inside.
+    depth: usize,
+    /// A reached array query rejected its dimension during the probe.
+    pub(super) invalid_dimension: Cell<bool>,
+}
+
+/// A call a probe followed: the function and the values of its arguments.
+struct ProbedCall {
+    function: ast::FunctionDecl,
+    arguments: Vec<Binding>,
+    found: Probed,
+}
+
+/// What a probe of a skipped call found.
+#[derive(Clone)]
+enum Probed {
+    /// The call ran to its end, and each read it reached is legal. A call
+    /// met again while it is still followed has this too: what it reaches
+    /// is what the probe in progress checks.
+    Checked,
+    /// The call reached an invalid read of a value.
+    Invalid(Diagnostics),
+    /// The call returned a value the probe could not read, and never
+    /// reached these statements.
+    Returned(Vec<SyntaxNode>),
+    /// The probe stopped at a limit or at another error. Every statement
+    /// is held to the static checks.
+    Unknown,
+}
+
+/// How deep a skipped operand of a call that a probe follows may lead to
+/// another. It ends a recursion that never does. A level takes more stack
+/// than a call that runs, so this is less than
+/// [`Options::max_call_depth`](crate::typing::Options::max_call_depth).
+const MAX_PROBE_DEPTH: usize = 32;
+
+/// How many calls the probes inside one skipped call may follow. It ends a
+/// recursion that calls itself more than once at each level, with other
+/// arguments each time.
+const MAX_PROBED_CALLS: usize = 1024;
 
 /// Reports and fails.
 fn fail(evaluator: &mut Evaluator<'_>, range: TextRange, message: impl Into<String>) -> Ran {
@@ -156,41 +649,327 @@ fn readable_as_truth(ty: &DataType) -> bool {
     ty.is_integral() || ty.is_real() || *ty == DataType::String
 }
 
-/// Equality of two vectors of a case arm: every bit equal for `case`; for
-/// `casez` a `z` on either side matches any bit; for `casex` an `x` does
-/// too (IEEE 1364-2005 §9.5.1).
-fn case_match(selector: &Vec4, candidate: &Vec4, x_wildcard: bool, z_wildcard: bool) -> bool {
-    for i in 0..selector.width() {
-        let (left, right) = (selector.bit(i), candidate.bit(i));
-        let dont_care = |bit: Bit| bit == Bit::Z && z_wildcard || bit == Bit::X && x_wildcard;
-        if left != right && !dont_care(left) && !dont_care(right) {
-            return false;
-        }
+impl<'a> Evaluator<'a> {
+    /// Check constant reads after evaluation, permitting type-query operands
+    /// to name variables. The evaluator itself checks conditional operands in
+    /// their selected or unevaluated contexts.
+    pub(crate) fn check_constant_expression(&mut self, node: &SyntaxNode) -> bool {
+        self.check_constant_reads(node, true)
     }
-    true
-}
 
-impl Evaluator<'_> {
-    /// Check an untaken constant call's arguments and referenced bodies, then
-    /// determine its return type without executing it.
-    pub(crate) fn constant_call_type(
+    /// Type a skipped logical operand, then check the reads its value would
+    /// require. A string expression under `$bits` needs a value even though
+    /// the query and any referenced functions are never run. An operand in
+    /// the body of a constant function that runs is held to the same rule:
+    /// the functions it calls are constant functions too (§13.4.3).
+    pub(super) fn skipped_logical_operand(&mut self, operand: &SyntaxElement) -> Evaluated {
+        let SyntaxElement::Node(node) = operand else {
+            return self.eval_element(operand, SELF, false);
+        };
+        let in_body = self.scope.is_constant_function();
+        if self.value_probe.is_some()
+            || in_body
+                && (self.folding_value
+                    || self.checked_operands.borrow().contains(node)
+                    || !std::iter::once(node.clone())
+                        .chain(node.descendants())
+                        .any(|node| node.kind() == SyntaxKind::CALL))
+        {
+            return self.eval_element(operand, SELF, false);
+        }
+        self.skipped_expression(node, None, &mut Vec::new())
+    }
+
+    fn skipped_expression(
         &mut self,
-        call: &ast::Call,
-        function: &ast::FunctionDecl,
+        node: &SyntaxNode,
+        target: Option<&DataType>,
+        active_defaults: &mut Vec<ast::FunctionDecl>,
     ) -> Evaluated {
-        if !self.check_call_bodies(validate::call_tree(call, self.scope)) {
-            return Self::poison();
-        }
-        self.call_function(call, function, false)
+        let reads = std::rc::Rc::default();
+        let outer_reads = self.skipped_reads.replace(std::rc::Rc::clone(&reads));
+        let result = loop {
+            let typed = match target {
+                Some(target) => self.port_default(node, target, false),
+                None => self.eval(node, SELF, false),
+            };
+            if typed.ty == DataType::Error {
+                break Self::poison();
+            }
+            // A void call cannot supply a port default, regardless of its body.
+            if target.is_some() && typed.ty == DataType::Void {
+                break typed;
+            }
+            match self.check_skipped_reads(node, &reads, active_defaults) {
+                Ok(true) => {
+                    if !reads.borrow_mut().fold_deferred_dimensions() {
+                        // A loop reads an operand of a body many times. One
+                        // that passed on types alone passes on any values.
+                        if self.scope.is_constant_function() && !reads.borrow().used_values() {
+                            self.checked_operands.borrow_mut().push(node.clone());
+                        }
+                        break typed;
+                    }
+                }
+                Ok(false) => break Self::poison(),
+                Err(error) => {
+                    let (validate::BodyError::Invalid(range, _)
+                    | validate::BodyError::DeclaredTwice(range, _)
+                    | validate::BodyError::VariableRead(range, _)) = &error;
+                    if !reads.borrow_mut().retry(*range) {
+                        break self.invalid_function_body(error);
+                    }
+                }
+            }
+        };
+        self.skipped_reads = outer_reads;
+        result
     }
 
-    /// The conditional has already typed both operands. Check the function
-    /// bodies referenced by the skipped operand without requesting its value.
-    pub(super) fn check_untaken_calls(&mut self, operand: &SyntaxElement) -> bool {
+    fn check_skipped_reads(
+        &mut self,
+        node: &SyntaxNode,
+        reads: &RefCell<super::evaluator::SkippedReads>,
+        active_defaults: &mut Vec<ast::FunctionDecl>,
+    ) -> Result<bool, validate::BodyError> {
+        let fold_predicates = reads.borrow().fold_predicates;
+        if !fold_predicates {
+            // Type the bodies first. A nested call can be in an untaken arm,
+            // and typing records the predicates needed to decide which
+            // defaults need constant values. Skipped recursion stays unevaluated.
+            let bodies = validate::skipped_operand(node, self.scope, &reads.borrow(), None)?;
+            if !self.check_call_bodies(Ok(bodies)) {
+                return Ok(false);
+            }
+        }
+        // This walk adds the defaults of the calls and the indexes the
+        // bodies compute. Both matter only where a body reaches them.
+        let bodies = validate::skipped_operand(
+            node,
+            self.scope,
+            &reads.borrow(),
+            Some(&mut |function, scope| {
+                self.check_skipped_defaults(function, scope, active_defaults)
+            }),
+        );
+        if bodies.is_err() {
+            reads.borrow_mut().probe_reachability();
+        }
+        let bodies = bodies?;
+        if !fold_predicates {
+            return Ok(true);
+        }
+        // Recursive references and type-only calls can have no call-specific
+        // frame. Their declaration checks must also defer unbound dimensions.
+        let saved = self.skipped_reads.replace(Rc::default());
+        let valid = self.check_call_bodies(Ok(bodies));
+        self.skipped_reads = saved;
+        Ok(valid)
+    }
+
+    /// Check defaults as skipped constant expressions in their declared port
+    /// types (§13.4.3). A recursive call can refer back to a declaration that
+    /// is already being checked. Its defaults do not depend on the actuals.
+    fn check_skipped_defaults(
+        &mut self,
+        function: &ast::FunctionDecl,
+        scope: &dyn Resolver,
+        active: &mut Vec<ast::FunctionDecl>,
+    ) -> Result<(), validate::BodyError> {
+        if active.contains(function) || !function.ports().any(|port| port.default_value().is_some())
+        {
+            return Ok(());
+        }
+        if active.len() >= self.options.max_call_depth as usize {
+            return Err(validate::BodyError::Invalid(
+                function.syntax().text_range(),
+                format!(
+                    "constant functions call one another deeper than {} levels",
+                    self.options.max_call_depth
+                ),
+            ));
+        }
+        // A surrounding conditional can still discard this read on a retry.
+        let mut diagnostics = Diagnostics::new();
+        let lowered_formals = self.lowered_formals;
+        let mut inner = self.in_scope(scope);
+        inner.lowered_formals = lowered_formals;
+        inner.diags = &mut diagnostics;
+        inner.spendings = inner.spendings.for_default_check();
+        inner.skipped_reads = None;
+        let ports: Vec<_> = function.ports().collect();
+        active.push(function.clone());
+        let range = function.syntax().text_range();
+        if let Some(types) = inner.port_types(function, &ports, scope, range) {
+            let mut arguments = BTreeMap::new();
+            for (position, (port, ty)) in ports.iter().zip(types).enumerate() {
+                let (Some(name), Some(ty)) = (port.name(), ty) else {
+                    continue;
+                };
+                if let Some(default) = port.default_value() {
+                    let bound = SignatureScope {
+                        parent: scope,
+                        names: SignatureNames::Arguments(&arguments),
+                        values: None,
+                        constant_call: true,
+                        default: Some((&ports, position)),
+                    };
+                    let typed =
+                        inner
+                            .in_scope(&bound)
+                            .skipped_expression(&default, Some(&ty), active);
+                    if typed.ty == DataType::Void {
+                        inner.nonconstant_default(
+                            default.text_range(),
+                            function.name().unwrap_or_default(),
+                            name,
+                        );
+                    }
+                    if inner.diags.has_errors() {
+                        break;
+                    }
+                }
+                arguments.insert(identifier_key(name).to_owned(), Binding::variable(ty));
+            }
+        }
+        active.pop();
+        if let Some(error) = diagnostics.all().first() {
+            return Err(if diagnostics.is_declared_twice(error) {
+                validate::BodyError::DeclaredTwice(error.range, error.message.clone())
+            } else if diagnostics.failed_constant_probe() {
+                validate::BodyError::Invalid(error.range, error.message.clone())
+            } else {
+                validate::BodyError::VariableRead(error.range, error.message.clone())
+            });
+        }
+        Ok(())
+    }
+
+    /// Fold a value needed to decide which reads a skipped call requires.
+    /// Speculative failures leave the value unknown.
+    pub(super) fn skipped_value(
+        &self,
+        read: impl FnOnce(&mut Evaluator<'_>) -> Option<Value>,
+    ) -> Option<Value> {
+        let mut diagnostics = Diagnostics::new();
+        let mut probe = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
+        probe.value_probe = Some(ValueProbe::SkippedOperand);
+        probe.folding_value = true;
+        let value = read(&mut probe);
+        if diagnostics.is_empty() {
+            value
+        } else {
+            None
+        }
+    }
+
+    fn check_constant_reads(&mut self, node: &SyntaxNode, evaluated: bool) -> bool {
+        match validate::constant_expression(node, self.scope, evaluated) {
+            Ok(()) => true,
+            Err(error) => {
+                self.invalid_function_body(error);
+                false
+            }
+        }
+    }
+
+    /// Check the functions referenced by an already typed, unselected arm
+    /// of a conditional or min:typ:max without evaluating the arm.
+    pub(super) fn check_untaken_expression(&mut self, operand: &SyntaxElement) -> bool {
         let SyntaxElement::Node(node) = operand else {
             return true;
         };
-        self.check_call_bodies(validate::typed_call_tree(node, self.scope))
+        self.check_call_bodies(validate::typed_call_tree(node, self.scope, None, false))
+    }
+
+    /// Read a query operand for its type. Elaboration also needs to know
+    /// which function declarations this use checks, including nested callees.
+    pub(super) fn type_query_operand(&mut self, node: &SyntaxNode) -> Evaluated {
+        // Calls in a query supply their declared types to the initializer.
+        let initializer_calls = self.initializer_calls.take();
+        let operand = self.eval(node, SELF, false);
+        self.initializer_calls = initializer_calls;
+        if self.in_elaboration_constant
+            && operand.ty != DataType::Error
+            && !self.check_call_bodies(validate::typed_call_tree(node, self.scope, None, true))
+        {
+            return Self::poison();
+        }
+        operand
+    }
+
+    /// Check a variable initializer and the bodies it calls without running
+    /// them. Typing each body can discover more callees, including itself.
+    pub(super) fn check_variable_initializer(&mut self, value: &SyntaxNode, target: &DataType) {
+        let calls = RefCell::new(Vec::new());
+        let mut inner = self.in_scope(self.scope);
+        inner.initializer_calls = Some(&calls);
+        inner.check_assignment(value, target);
+        for index in 0.. {
+            let function = calls.borrow().get(index).cloned();
+            let Some(function) = function else { break };
+            let _ = inner.check_body_types(&function, FrameMode::CheckRuntime);
+        }
+    }
+
+    pub(super) fn check_writable(&mut self, path: &ast::PathExpr) -> bool {
+        if let Some(name) = path.segments().next() {
+            if self.scope.is_const_variable(&name) {
+                self.diags.error(
+                    path.syntax().text_range(),
+                    format!("cannot assign to const variable `{name}`"),
+                );
+                return false;
+            }
+            if self.scope.is_net(&name) {
+                self.diags.error(
+                    path.syntax().text_range(),
+                    format!("cannot assign to net `{name}`, the target shall be a variable"),
+                );
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Check a write and its operator in a function body without running it.
+    fn check_update(&mut self, node: &SyntaxNode) {
+        use SyntaxKind::*;
+        let Some(target) = node
+            .child_node(LVALUE)
+            .and_then(|lvalue| ast::Lvalue::from_syntax(lvalue).expr())
+        else {
+            return;
+        };
+        if ast::PathExpr::cast(target.clone()).is_some_and(|path| !self.check_writable(&path)) {
+            return;
+        }
+        let ty = self.type_of(&target);
+        if ty == DataType::Error {
+            return;
+        }
+        let operator = node
+            .children_with_tokens()
+            .find_map(|child| match child.kind() {
+                PLUS2 => Some(PLUS),
+                DASH2 => Some(DASH),
+                kind => kind.compound_assignment_operator(),
+            });
+        let value = ast::BlockingAssign::cast(node.clone()).and_then(|assign| assign.value());
+        match (operator, value) {
+            (Some(operator), Some(value)) => {
+                let rhs = SyntaxElement::Node(value);
+                let lhs = Operand::Value(&ty, None, target.text_range());
+                let _ =
+                    self.assignment_operator(operator, lhs, Operand::Expression(&rhs), &ty, false);
+            }
+            (Some(operator), None) => {
+                let operand = Operand::Value(&ty, None, node.text_range());
+                let _ = self.assignment_operator(operator, operand, operand, &ty, false);
+            }
+            (None, Some(value)) => self.check_assignment(&value, &ty),
+            (None, None) => {}
+        }
     }
 
     /// Check each referenced body once, including calls reached through
@@ -200,9 +979,10 @@ impl Evaluator<'_> {
         bodies: Result<Vec<ast::FunctionDecl>, validate::BodyError>,
     ) -> bool {
         match bodies {
-            Ok(functions) => functions
-                .iter()
-                .all(|function| self.check_body_types(function)),
+            Ok(functions) => functions.iter().all(|function| {
+                self.check_body_types(function, FrameMode::CheckConstant)
+                    .is_ok()
+            }),
             Err(error) => {
                 self.invalid_function_body(error);
                 false
@@ -212,16 +992,34 @@ impl Evaluator<'_> {
 
     /// Type the declarations and expressions in their lexical scopes without
     /// executing any statements of the referenced function (§13.4.3).
-    fn check_body_types(&mut self, function: &ast::FunctionDecl) -> bool {
-        let Some(name) = function.name() else {
-            return true;
-        };
+    fn check_body_types(
+        &mut self,
+        function: &ast::FunctionDecl,
+        mode: FrameMode,
+    ) -> Result<ResolvedParameters, ()> {
         let errors = self.diags.error_count();
-        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
-        let ports: Vec<ast::TfPort> = function.ports().collect();
-        let Some(port_types) = self.port_types(function, &ports) else {
-            return self.diags.error_count() == errors;
+        let parameters = if let Some(mut frame) = self.typing_frame(function, mode) {
+            frame.check_statement_types(self, function, mode)?;
+            frame.parameters
+        } else {
+            ResolvedParameters::default()
         };
+        (self.diags.error_count() == errors)
+            .then_some(parameters)
+            .ok_or(())
+    }
+
+    fn typing_frame(&mut self, function: &ast::FunctionDecl, mode: FrameMode) -> Option<Frame<'a>> {
+        function.name()?;
+        let lexical = FunctionScope::new(self.scope, function);
+        let declaring_scope = lexical.resolver();
+        let ports: Vec<ast::TfPort> = function.ports().collect();
+        let port_types = self.port_types(
+            function,
+            &ports,
+            declaring_scope,
+            function.syntax().text_range(),
+        )?;
         let variables = ports
             .iter()
             .zip(port_types)
@@ -239,24 +1037,25 @@ impl Evaluator<'_> {
             .in_scope(declaring_scope)
             .function_return_type(function);
         if return_type == DataType::Error {
-            return self.diags.error_count() == errors;
+            return None;
         }
-        let Some(mut frame) = self.frame(
+        self.frame(
             function,
-            name,
             variables,
             &return_type,
             validate::DisableTargets::new(),
-            true,
-        ) else {
-            return self.diags.error_count() == errors;
-        };
-        frame.check_statement_types(self, function).is_ok() && self.diags.error_count() == errors
+            mode,
+            ResolvedParameters::default(),
+        )
     }
 
     fn invalid_function_body(&mut self, error: validate::BodyError) -> Evaluated {
         match error {
             validate::BodyError::Invalid(range, message) => self.error(range, message),
+            validate::BodyError::DeclaredTwice(range, message) => {
+                self.diags.declared_twice_error(range, message);
+                Self::poison()
+            }
             validate::BodyError::VariableRead(range, message) => {
                 self.diags.runtime_value_error(range, message);
                 Self::poison()
@@ -272,8 +1071,23 @@ impl Evaluator<'_> {
         function: &ast::FunctionDecl,
         want: bool,
     ) -> Evaluated {
-        let node = call.syntax();
-        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
+        self.call_at(call.syntax(), function, call.args().as_ref(), want)
+    }
+
+    /// [`Self::call_function`] of a call written at `node`: the call itself,
+    /// or the name of a function called as a statement by its name alone.
+    /// `args` is the list of arguments as the call writes it, `None` for a
+    /// call that writes none.
+    pub(crate) fn call_at(
+        &mut self,
+        node: &SyntaxNode,
+        function: &ast::FunctionDecl,
+        args: Option<&ast::ArgList>,
+        want: bool,
+    ) -> Evaluated {
+        let range = node.text_range();
+        let lexical = FunctionScope::new(self.scope, function);
+        let declaring_scope = lexical.resolver();
         let return_type = self
             .in_scope(declaring_scope)
             .function_return_type(function);
@@ -281,83 +1095,426 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         let Some(name) = function.name() else {
-            return self.error(node.text_range(), "the function has no name");
+            return self.error(range, "the function has no name");
         };
-        let args = Self::arguments(call);
-        let Some(variables) = self.bind_arguments(function, name, &args, node.text_range(), want)
-        else {
+        let Some(variables) = self.bind_arguments(function, name, args, node, want) else {
             return Self::poison();
         };
         if !want {
+            self.collect_initializer_calls(std::slice::from_ref(function));
+            if self.folding_skipped_predicates()
+                && !self.check_skipped_body(node, function, variables, &return_type)
+            {
+                return Self::poison();
+            }
             return Evaluated::new(return_type, None);
         }
+        self.call_constant_body(range, function, variables, return_type)
+    }
+
+    /// Add what an initializer calls to the functions it has to check.
+    fn collect_initializer_calls(&self, functions: &[ast::FunctionDecl]) {
+        if let Some(calls) = self.initializer_calls {
+            let mut calls = calls.borrow_mut();
+            for function in functions {
+                if !calls.contains(function) {
+                    calls.push(function.clone());
+                }
+            }
+        }
+    }
+
+    /// A constant function called one level deeper than the limit allows.
+    fn call_too_deep(&mut self, range: TextRange) -> Evaluated {
+        self.diags.evaluation_limited = true;
+        self.error(
+            range,
+            format!(
+                "constant functions call one another deeper than {} levels",
+                self.options.max_call_depth
+            ),
+        )
+    }
+
+    fn call_constant_body(
+        &mut self,
+        range: TextRange,
+        function: &ast::FunctionDecl,
+        variables: BTreeMap<String, Binding>,
+        return_type: DataType,
+    ) -> Evaluated {
+        let probe = self.skipped_call_probe;
+        if probe.is_some_and(|probe| {
+            probe
+                .functions
+                .borrow()
+                .iter()
+                .any(|(active, bound)| active == function && bound.iter().eq(variables.values()))
+        }) {
+            return self.error(range, "the skipped call's value depends on recursion");
+        }
         if self.spendings.calls.get() >= self.options.max_call_depth {
-            self.diags.evaluation_limited = true;
-            return self.error(
-                node.text_range(),
-                format!(
-                    "constant functions call one another deeper than {} levels",
-                    self.options.max_call_depth
-                ),
-            );
+            return self.call_too_deep(range);
         }
         if let Err(message) = self.scope.enter_constant_function(function) {
-            return self.error(node.text_range(), message);
+            return self.error(range, message);
         }
         if let Err(error) = validate::ports(function) {
             return self.invalid_function_body(error);
         }
+        let lexical = FunctionScope::new(self.scope, function);
+        let declaring_scope = lexical.resolver();
         let disable_targets = match validate::body(function, declaring_scope) {
             Ok(targets) => targets,
             Err(error) => return self.invalid_function_body(error),
         };
-        // A declaration's initializer can call another constant function too.
+        // Declarations can call another constant function too, including
+        // while checking headers or argument types.
         self.spendings.calls.set(self.spendings.calls.get() + 1);
-        let result = self
+        if let Some(probe) = probe {
+            probe
+                .functions
+                .borrow_mut()
+                .push((function.clone(), variables.values().cloned().collect()));
+        }
+        let result = match self.check_body_declarations(function) {
+            Ok(parameters) => {
+                let value = self
+                    .frame(
+                        function,
+                        variables,
+                        &return_type,
+                        disable_targets,
+                        FrameMode::Execute,
+                        parameters,
+                    )
+                    .and_then(|mut frame| frame.run(self, function));
+                Evaluated::new(return_type, value)
+            }
+            Err(()) => Self::poison(),
+        };
+        if let Some(probe) = probe {
+            probe.functions.borrow_mut().pop();
+        }
+        self.spendings.calls.set(self.spendings.calls.get() - 1);
+        result
+    }
+
+    fn check_skipped_body(
+        &mut self,
+        call: &SyntaxNode,
+        function: &ast::FunctionDecl,
+        variables: BTreeMap<String, Binding>,
+        return_type: &DataType,
+    ) -> bool {
+        let reads = Rc::clone(self.skipped_reads.as_ref().unwrap());
+        {
+            let mut reads = reads.borrow_mut();
+            if reads.functions.contains(function)
+                || reads.functions.len() >= self.options.max_call_depth as usize
+            {
+                return true;
+            }
+            reads.functions.push(function.clone());
+            reads.path.push(call.clone());
+            reads.site();
+        }
+        let mode = FrameMode::CheckSkipped;
+        let errors = self.diags.error_count();
+        let valid = self
             .frame(
                 function,
-                name,
-                variables,
-                &return_type,
-                disable_targets,
-                false,
+                variables.clone(),
+                return_type,
+                validate::DisableTargets::new(),
+                mode,
+                ResolvedParameters::default(),
             )
-            .and_then(|mut frame| frame.run(self, function));
-        self.spendings.calls.set(self.spendings.calls.get() - 1);
-        Evaluated::new(return_type, result)
+            .is_some_and(|mut frame| frame.check_statement_types(self, function, mode).is_ok());
+        let valid = valid && self.diags.error_count() == errors;
+        if valid && reads.borrow().needs_reachability() {
+            self.check_body_reachability(call, function, variables, return_type, &reads);
+        }
+        let mut reads = reads.borrow_mut();
+        reads.path.pop();
+        reads.functions.pop();
+        valid
+    }
+
+    /// Use the ordinary statement interpreter in a private frame when typing
+    /// found a value-dependent query, or when a call the body may not reach
+    /// has a default that is no constant expression. Keep the static checks
+    /// for every arm.
+    fn check_body_reachability(
+        &self,
+        call: &SyntaxNode,
+        function: &ast::FunctionDecl,
+        variables: BTreeMap<String, Binding>,
+        return_type: &DataType,
+        reads: &RefCell<super::evaluator::SkippedReads>,
+    ) {
+        if variables
+            .values()
+            .any(|binding| matches!(binding, Binding::Value { value: None, .. }))
+        {
+            return;
+        }
+        let (probed, depth) = self
+            .skipped_call_probe
+            .map(|outer| (Rc::clone(&outer.probed), outer.depth + 1))
+            .unwrap_or_default();
+        let known = probed
+            .borrow()
+            .iter()
+            .find(|call| call.function == *function && call.arguments.iter().eq(variables.values()))
+            .map(|call| call.found.clone());
+        let found = known.unwrap_or_else(|| {
+            let index = probed.borrow().len();
+            if index >= MAX_PROBED_CALLS || depth >= MAX_PROBE_DEPTH {
+                return Probed::Unknown;
+            }
+            probed.borrow_mut().push(ProbedCall {
+                function: function.clone(),
+                arguments: variables.values().cloned().collect(),
+                found: Probed::Checked,
+            });
+            let probe = SkippedCallProbe {
+                probed: Rc::clone(&probed),
+                depth,
+                ..SkippedCallProbe::default()
+            };
+            let found = self.probe_call(&probe, call, function, variables, return_type);
+            probed.borrow_mut()[index].found = found.clone();
+            found
+        });
+        let mut reads = reads.borrow_mut();
+        let site = reads.site();
+        match found {
+            Probed::Checked => site.checked_body_reads = true,
+            Probed::Invalid(diagnostics) => site.probe_diagnostics = Some(diagnostics),
+            Probed::Returned(unreached) => site.untaken_arms.extend(unreached),
+            Probed::Unknown => {}
+        }
+    }
+
+    /// Run a skipped call in a private frame. A probe inside another shares
+    /// its allowance of statements and of nested calls.
+    fn probe_call(
+        &self,
+        probe: &SkippedCallProbe,
+        call: &SyntaxNode,
+        function: &ast::FunctionDecl,
+        variables: BTreeMap<String, Binding>,
+        return_type: &DataType,
+    ) -> Probed {
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
+        evaluator.skipped_call_probe = Some(probe);
+        if self.skipped_call_probe.is_some() {
+            evaluator.spendings = Rc::clone(&self.spendings);
+        }
+        let result = evaluator.call_constant_body(
+            call.text_range(),
+            function,
+            variables,
+            return_type.clone(),
+        );
+        // Keep value-read errors from the bound call, including those from
+        // recursive helpers without their own declaration-walk frame. The
+        // caller's reachability check decides whether this call is taken.
+        // Other failures, including endless recursion, need only the usual
+        // static body checks.
+        if diagnostics.has_errors()
+            && (!diagnostics.failed_constant_probe() || probe.invalid_dimension.get())
+        {
+            Probed::Invalid(diagnostics)
+        } else if result.value.is_some() && diagnostics.is_empty() {
+            Probed::Checked
+        } else if probe.returned.get() {
+            // Even when a reached return's value cannot be read, control
+            // reaches no subsequent statement in this invocation.
+            let statements = probe.statements.borrow();
+            let unreached = function.syntax().descendants().filter(|node| {
+                node.kind() == SyntaxKind::STMT && !statements.contains(&node.text_range())
+            });
+            Probed::Returned(unreached.collect())
+        } else {
+            Probed::Unknown
+        }
+    }
+
+    /// Foreach headers and call argument types depend on declarations in the
+    /// function's scope. Each invocation still binds fresh values.
+    fn check_body_declarations(
+        &mut self,
+        function: &ast::FunctionDecl,
+    ) -> Result<ResolvedParameters, ()> {
+        let range = function.syntax().text_range();
+        if let Some((_, parameters)) = self
+            .checked_body_declarations
+            .borrow()
+            .get(&range)
+            .and_then(|entries| entries.iter().find(|(decl, _)| decl == function))
+        {
+            return Ok(Rc::clone(parameters));
+        }
+
+        let parameters = if function.syntax().descendants().any(|node| {
+            matches!(
+                node.kind(),
+                SyntaxKind::FOREACH_STMT
+                    | SyntaxKind::TASK_ENABLE
+                    | SyntaxKind::EXPR_STMT
+                    | SyntaxKind::ASSIGN_PATTERN
+            )
+        }) {
+            // Nested calls made while checking declarations share the same
+            // allowance, including calls that check headers of their own.
+            let checking = std::mem::replace(&mut self.checking_body_declarations, true);
+            let result = self.check_body_types(function, FrameMode::CheckDeclarations);
+            self.checking_body_declarations = checking;
+            result?
+        } else {
+            ResolvedParameters::default()
+        };
+        self.checked_body_declarations
+            .borrow_mut()
+            .entry(range)
+            .or_default()
+            .push((function.clone(), Rc::clone(&parameters)));
+        Ok(parameters)
     }
 
     /// Match positional and named actuals to their ports before reading any
     /// values. Omitted arguments use their declaration-scope defaults (§13.5).
+    /// A comma that ends the list `args` is an argument the call leaves out.
+    /// A call read for its value checks a default the call does not use as
+    /// well (§13.4.3).
     fn bind_arguments(
         &mut self,
         function: &ast::FunctionDecl,
         name: &str,
-        args: &[ast::Arg],
-        range: TextRange,
+        args: Option<&ast::ArgList>,
+        node: &SyntaxNode,
         want: bool,
     ) -> Option<BTreeMap<String, Binding>> {
+        let matched = self.match_arguments(function, name, args, node.text_range())?;
+        self.bind_matched(function, name, matched, node, want)
+    }
+
+    /// Match the actuals of a call to the ports, with the type of each port.
+    /// Reading the types can call the function again, so this stands apart
+    /// from [`Self::bind_matched`], whose large frame would otherwise stay on
+    /// the stack at each level of that recursion.
+    fn match_arguments(
+        &mut self,
+        function: &ast::FunctionDecl,
+        name: &str,
+        args: Option<&ast::ArgList>,
+        range: TextRange,
+    ) -> Option<MatchedArguments> {
         let ports: Vec<ast::TfPort> = function.ports().collect();
         let actuals = validate::match_arguments(name, &ports, args, range)
             .map_err(|(range, message)| self.diags.error(range, message))
             .ok()?;
-        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
-        let port_types = self.port_types(function, &ports)?;
+        let lexical = FunctionScope::new(self.scope, function);
+        let port_types = self.port_types(function, &ports, lexical.resolver(), range)?;
+        Some(MatchedArguments {
+            ports,
+            actuals,
+            port_types,
+        })
+    }
+
+    /// Read the arguments [`Self::match_arguments`] placed, in the order of
+    /// the ports.
+    fn bind_matched(
+        &mut self,
+        function: &ast::FunctionDecl,
+        name: &str,
+        matched: MatchedArguments,
+        node: &SyntaxNode,
+        want: bool,
+    ) -> Option<BTreeMap<String, Binding>> {
+        let MatchedArguments {
+            ports,
+            actuals,
+            port_types,
+        } = matched;
+        let range = node.text_range();
+        let lexical = FunctionScope::new(self.scope, function);
+        let declaring_scope = lexical.resolver();
+        if let Some(reads) = &self.skipped_reads {
+            if let Some(last_default) = actuals.iter().rposition(Option::is_none) {
+                reads
+                    .borrow_mut()
+                    .record_default_formals(node, &port_types[..last_default]);
+            }
+        }
+        let fold = !want && self.folding_skipped_predicates();
+        let by_name = fold.then(|| {
+            ports
+                .iter()
+                .enumerate()
+                .filter_map(|(index, port)| {
+                    Some((identifier_key(port.name()?), (index, OnceCell::new())))
+                })
+                .collect()
+        });
+        let spendings = Rc::clone(&self.spendings);
         let mut variables = BTreeMap::new();
-        for ((port, supplied), port_type) in ports.iter().zip(actuals).zip(port_types) {
+        for (position, ((port, supplied), port_type)) in
+            ports.iter().zip(&actuals).zip(port_types).enumerate()
+        {
             let (Some(port_name), Some(port_type)) = (port.name(), port_type) else {
                 continue;
             };
             let key = identifier_key(port_name);
-            let ctx = Context::of_target(&port_type);
+            let supplied = supplied.as_ref();
             let supplied_range = supplied.map_or(range, |argument| argument.syntax().text_range());
-            let evaluated = if let Some(argument) = supplied {
-                self.argument(argument, ctx, want)
-            } else {
-                let probing_constant = self.probing_constant;
-                let mut default = self.in_scope(declaring_scope);
-                default.probing_constant = probing_constant;
-                default.value_of_node(&port.default_value()?, ctx, want)
+            // The default of a port is read among the arguments bound before
+            // it, and outside them where the function was declared, a
+            // pattern at its top in the type of the port (§10.9).
+            let default_scope = SignatureScope {
+                parent: declaring_scope,
+                names: SignatureNames::Arguments(&variables),
+                values: by_name.as_ref().map(|by_name| ArgumentValues {
+                    caller: self.scope,
+                    options: self.options,
+                    spendings: &spendings,
+                    before: position,
+                    ports: &ports,
+                    actuals: &actuals,
+                    by_name,
+                }),
+                // A skipped operand may need the run-time result to determine
+                // which arm it would read. That fold supplies no value of a
+                // constant expression. The private frame of a skipped call
+                // refuses what the call itself would.
+                constant_call: want && self.value_probe != Some(ValueProbe::SkippedOperand),
+                default: Some((&ports, position)),
+            };
+            let value_probe = self.value_probe;
+            let evaluated = match supplied {
+                Some(argument) => self.argument_typed(argument, &port_type, want),
+                None => {
+                    let default = port.default_value()?;
+                    // This call's arguments decide what the default reads,
+                    // so what typing finds in it is recorded for this call
+                    // alone: another call of the function reads the same
+                    // syntax with its own arguments.
+                    let outer = self
+                        .skipped_reads
+                        .as_ref()
+                        .map(|reads| reads.borrow_mut().enter_default(&default, node));
+                    let mut default_in = self.in_scope(&default_scope);
+                    default_in.value_probe = value_probe;
+                    let evaluated = default_in.port_default(&default, &port_type, want);
+                    if let (Some(reads), Some(outer)) = (&self.skipped_reads, outer) {
+                        reads.borrow_mut().path = outer;
+                    }
+                    evaluated
+                }
             };
             if evaluated.ty == DataType::Error {
                 return None;
@@ -379,7 +1536,36 @@ impl Evaluator<'_> {
                 );
                 return None;
             }
-            let value = evaluated.value.map(|v| v.convert_to(&port_type));
+            // A default the call does not use is a default of the constant
+            // function still (§13.4.3). The skipped-expression walk checks
+            // those defaults itself. Its private predicate folds only need
+            // the supplied value, including in a default that calls itself.
+            // No call reads this default, so an argument in it is a variable
+            // whatever the call is probed for.
+            if want && supplied.is_some() && !self.folding_value {
+                if let Some(default) = port.default_value() {
+                    let unused_scope = SignatureScope {
+                        values: None,
+                        constant_call: true,
+                        ..default_scope
+                    };
+                    let mut inner = self.in_scope(&unused_scope);
+                    inner.value_probe = value_probe;
+                    inner.check_unused_default(name, port_name, default, &port_type)?;
+                }
+            }
+            let value = if fold {
+                default_scope
+                    .values
+                    .and_then(|values| values.value(key, &port_type, &default_scope))
+            } else {
+                // A call read for its type binds no values, whether or not
+                // typing an actual happened to find one.
+                evaluated
+                    .value
+                    .filter(|_| want)
+                    .map(|value| value.convert_to(&port_type))
+            };
             variables.insert(
                 key.to_owned(),
                 Binding::Value {
@@ -391,101 +1577,256 @@ impl Evaluator<'_> {
         Some(variables)
     }
 
+    /// A default the call does not use shall be a constant expression as
+    /// well: a constant function may have default argument values, but any
+    /// of them shall be one (IEEE 1800-2017 §13.4.3), and the argument the
+    /// call supplies decides the value passed and nothing more. The default
+    /// is checked as a skipped expression in the declaration scope. The
+    /// caller needs its constant reads checked, but never needs its value.
+    fn check_unused_default(
+        &mut self,
+        name: &str,
+        port_name: &str,
+        default: SyntaxNode,
+        port_type: &DataType,
+    ) -> Option<()> {
+        let key = (default, self.value_probe.is_some());
+        if self.checked_unused_defaults.borrow().contains(&key) {
+            return Some(());
+        }
+        let errors = self.diags.error_count();
+        self.spendings = self.spendings.for_default_check();
+        let evaluated = self.skipped_expression(&key.0, Some(port_type), &mut Vec::new());
+        if evaluated.ty == DataType::Error {
+            return None;
+        }
+        if evaluated.ty == DataType::Void {
+            self.nonconstant_default(key.0.text_range(), name, port_name);
+            return None;
+        }
+        if self.diags.error_count() == errors {
+            self.checked_unused_defaults.borrow_mut().push(key);
+        }
+        Some(())
+    }
+
+    fn nonconstant_default(&mut self, at: TextRange, name: &str, port_name: &str) {
+        self.diags.error(
+            at,
+            format!(
+                "the default value of the argument `{port_name}` of `{name}` is not a constant"
+            ),
+        );
+    }
+
+    fn port_default(&mut self, node: &SyntaxNode, ty: &DataType, want: bool) -> Evaluated {
+        let evaluated = self
+            .assignment_pattern(node, Some(ty), want)
+            .unwrap_or_else(|| self.value_of_node(node, Context::of_target(ty), want));
+        // A pattern can produce a value without reading every entry (§10.9).
+        // Its unused entries must still satisfy the constant-expression rules
+        // for a port default (§13.4.3), just as they do in a skipped call.
+        // A speculative fold inside that check only supplies operand values.
+        if want
+            && evaluated.value.is_some()
+            && self.value_probe.is_none()
+            && node.descendant(SyntaxKind::ASSIGN_PATTERN).is_some()
+            && self.skipped_expression(node, Some(ty), &mut Vec::new()).ty == DataType::Error
+        {
+            return Self::poison();
+        }
+        evaluated
+    }
+
+    fn folding_skipped_predicates(&self) -> bool {
+        self.skipped_reads
+            .as_ref()
+            .is_some_and(|reads| reads.borrow().fold_predicates)
+    }
+
     /// The type of each port, by position: `None` for a port with no name.
+    /// The type of a port can name an argument declared before it, as a
+    /// default value can: the formals are declared in the scope of the
+    /// function (IEEE 1800-2017 §13.4). `$bits(a)` reads the type of the
+    /// argument (§20.6.2); its value is no operand of the constant
+    /// expression a range bound is (§6.9.1, §11.2.1), so none is bound. A
+    /// port the body completes takes the type of that declaration, read
+    /// where the body declares it. `range` is where a call of the function
+    /// stands, or the function.
+    ///
+    /// The types depend on the declaration and not on the call, so they are
+    /// resolved once. A body parameter that completes a port can call another
+    /// function whose ports are completed the same way, and resolving each
+    /// again for every call multiplies the work at each step of the chain.
     fn port_types(
         &mut self,
         function: &ast::FunctionDecl,
         ports: &[ast::TfPort],
+        declaring_scope: &dyn Resolver,
+        range: TextRange,
     ) -> Option<Vec<Option<DataType>>> {
-        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
-        // What the body declares, by name: a port with no type of its own
-        // has the type of its declaration in the body, as `input n;
-        // integer n;` makes `n` an integer (IEEE 1364-2005 §10.2.1).
-        let mut declared: BTreeMap<String, DataType> = BTreeMap::new();
-        for item in function.items() {
-            if let ast::Item::Var(decl) = ast::Item::from_node(item) {
-                for item in decl.names() {
-                    let Some(name) = item.name() else { continue };
-                    let key = identifier_key(name);
-                    if ports
-                        .iter()
-                        .any(|port| port.name().map(identifier_key) == Some(key))
-                    {
-                        let mut signature = self.in_scope(declaring_scope);
-                        let ty = signature
-                            .type_in(decl.syntax())
-                            .unwrap_or_else(DataType::logic);
-                        declared.insert(key.to_owned(), signature.with_dimensions(&ty, &item));
-                    }
-                }
+        // Elaboration already read the arguments of a function it lowered,
+        // each with the declaration of the body that completes it.
+        let lowered = self
+            .lowered_formals
+            .iter()
+            .find(|(declaration, _)| declaration == function.syntax());
+        if let Some((_, lowered)) = lowered {
+            let types: Option<Vec<_>> = ports
+                .iter()
+                .map(|port| match port.name() {
+                    Some(name) => lowered.get(identifier_key(name)).cloned().map(Some),
+                    None => Some(None),
+                })
+                .collect();
+            if types.is_some() {
+                return types;
             }
         }
-        // A port with no type of its own has the type of the port before it,
-        // as `input int a, b` makes `b` an `int` too (IEEE 1800-2017 §13.3).
-        let mut previous = DataType::logic();
-        let mut types = Vec::with_capacity(ports.len());
-        for port in ports {
-            let Some(port_name) = port.name() else {
-                types.push(None);
-                continue;
+        let resolved = match &self.skipped_reads {
+            Some(reads) => reads.borrow_mut().resolved_formals(),
+            None => Rc::clone(&self.resolved_formals),
+        };
+        if let Some(types) = self.recall_port_types(&resolved, function) {
+            return Some(types);
+        }
+        // Collect the calls made here apart from those already known, to add
+        // them again when a later initializer takes the types from memory.
+        let errors = self.diags.error_count();
+        let earlier = self.initializer_calls.map(RefCell::take);
+        let asker = formals::Asker::ConstantCall;
+        let (types, complete) =
+            formals::resolve(self, function, ports, declaring_scope, range, asker);
+        let types = complete.then(|| types.into_iter().map(|argument| argument.ty).collect());
+        self.remember_port_types(&resolved, function, types, earlier, errors)
+    }
+
+    /// The types of the arguments of the task or function `declaration`, by
+    /// the position of its port, as elaboration declares them. The scope of
+    /// this evaluator is the one that declares it. An argument whose type was
+    /// not read has none, and the diagnostics say why.
+    pub(crate) fn argument_types(&mut self, declaration: &SyntaxNode) -> Vec<ArgumentType> {
+        // A task declares its ports and its body as a function does.
+        let function = ast::FunctionDecl::from_syntax(declaration.clone());
+        let ports: Vec<_> = function.ports().collect();
+        let asker = if declaration.kind() == SyntaxKind::TASK_DECL {
+            formals::Asker::Task
+        } else {
+            formals::Asker::Function
+        };
+        let scope = self.scope;
+        let range = declaration.text_range();
+        formals::resolve(self, &function, &ports, scope, range, asker).0
+    }
+
+    /// The argument types of `function` if `resolved` has them, with the
+    /// calls that finding them made collected again.
+    fn recall_port_types(
+        &self,
+        resolved: &RefCell<ResolvedFormals>,
+        function: &ast::FunctionDecl,
+    ) -> Option<Vec<Option<DataType>>> {
+        let formals = resolved
+            .borrow()
+            .get(function, self.initializer_calls.is_some())
+            .cloned()?;
+        self.collect_initializer_calls(formals.calls.as_deref().unwrap_or_default());
+        Some(formals.types)
+    }
+
+    /// Keep the argument types just resolved for `function`, and return them.
+    /// `earlier` holds the calls collected before they were resolved, and
+    /// `errors` is the number of errors reported by then.
+    fn remember_port_types(
+        &self,
+        resolved: &RefCell<ResolvedFormals>,
+        function: &ast::FunctionDecl,
+        types: Option<Vec<Option<DataType>>>,
+        earlier: Option<Vec<ast::FunctionDecl>>,
+        errors: usize,
+    ) -> Option<Vec<Option<DataType>>> {
+        let calls = self
+            .initializer_calls
+            .zip(earlier)
+            .map(|(calls, earlier)| calls.replace(earlier));
+        self.collect_initializer_calls(calls.as_deref().unwrap_or_default());
+        let types = types?;
+        // A declaration that is no port can be in error above the one that
+        // completes a port. Resolve again to report it for the next call.
+        if self.diags.error_count() == errors {
+            let formals = ResolvedSignature {
+                types: types.clone(),
+                calls,
             };
-            let mut signature = self.in_scope(declaring_scope);
-            let explicit = signature.type_in(port.syntax());
-            // Inherit the base type only. Each ANSI declarator supplies its
-            // own unpacked dimensions. A separate body declaration already
-            // includes the dimensions of its declarator.
-            let key = identifier_key(port_name);
-            let body_type = declared.get(key).filter(|_| explicit.is_none());
-            if let Some(base) = explicit {
-                previous = base;
-            } else if port.direction().is_some() {
-                previous = DataType::logic();
-            }
-            let port_type = if let Some(ty) = body_type {
-                ty.clone()
-            } else {
-                match port
-                    .syntax()
-                    .child_node(SyntaxKind::DECL_ITEM)
-                    .and_then(ast::DeclItem::cast)
-                {
-                    Some(item) => signature.with_dimensions(&previous, &item),
-                    None => previous.clone(),
-                }
-            };
-            if port_type == DataType::Error {
-                return None;
-            }
-            types.push(Some(port_type));
+            resolved.borrow_mut().insert(function, formals);
         }
         Some(types)
+    }
+
+    /// Read a declaration of a body no call has entered yet. A range or a
+    /// parameter initializer in it may call a constant function, the one
+    /// that declares it included, so the reading is one call deep.
+    fn one_call_deep<T>(
+        &mut self,
+        range: TextRange,
+        read: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        let depth = self.spendings.calls.get();
+        if depth >= self.options.max_call_depth {
+            let _ = self.call_too_deep(range);
+            return None;
+        }
+        self.spendings.calls.set(depth + 1);
+        let read = read(self);
+        self.spendings.calls.set(depth);
+        read
     }
 
     /// Initialize the locals and the implicit result after the arguments bind.
     fn frame(
         &mut self,
         function: &ast::FunctionDecl,
-        name: &str,
         variables: BTreeMap<String, Binding>,
         return_type: &DataType,
         disable_targets: validate::DisableTargets,
-        type_only: bool,
-    ) -> Option<Frame> {
-        let mut frame = Frame {
-            name: name.to_owned(),
-            bindings: variables
+        mode: FrameMode,
+        parameters: ResolvedParameters,
+    ) -> Option<Frame<'a>> {
+        let name = function.name()?;
+        let modified_locals = (mode == FrameMode::CheckSkipped
+            && self.folding_skipped_predicates())
+        .then(|| modified_locals(function));
+        let mut variables = variables;
+        if mode == FrameMode::CheckSkipped {
+            for (name, binding) in &mut variables {
+                if modified_locals
+                    .as_ref()
+                    .is_none_or(|written| written.contains(name))
+                {
+                    if let Binding::Value { value, .. } = binding {
+                        *value = None;
+                    }
+                }
+            }
+        }
+        let mut frame = Frame::declarations(self.scope, function, mode);
+        frame.bindings = RefCell::new(
+            variables
                 .into_iter()
                 .map(|(name, binding)| (name, Local::Variable(binding, None)))
                 .collect(),
-            shadowed: Vec::new(),
-            disable_targets,
-        };
+        );
+        frame.parameters = parameters;
+        frame.disable_targets = disable_targets;
+        frame.modified_locals = modified_locals;
         frame.bind(
             name,
             Local::FunctionResult(
                 Binding::Value {
                     ty: return_type.clone(),
-                    value: Value::initial(return_type),
+                    value: (mode != FrameMode::CheckSkipped || frame.knows_initial_value(name))
+                        .then(|| Value::initial(return_type))
+                        .flatten(),
                 },
                 None,
             ),
@@ -494,7 +1835,7 @@ impl Evaluator<'_> {
             let decl = match ast::Item::from_node(item) {
                 ast::Item::Var(decl) => decl,
                 ast::Item::Param(decl) => {
-                    frame.declare_parameters(self, &decl).ok()?;
+                    frame.declare_parameters(self, &decl, mode).ok()?;
                     continue;
                 }
                 ast::Item::Typedef(decl) => {
@@ -503,39 +1844,50 @@ impl Evaluator<'_> {
                 }
                 _ => continue,
             };
-            let ty = frame
-                .read_declarations(self, |inner| inner.type_in(decl.syntax()))
-                .unwrap_or_else(DataType::logic);
-            if ty == DataType::Error {
-                return None;
-            }
+            let ty = frame.variable_type(self, &decl)?;
             for declared in decl.names() {
                 let Some(declared_name) = declared.name() else {
                     continue;
                 };
-                let item_type =
-                    frame.read_declarations(self, |inner| inner.with_dimensions(&ty, &declared));
+                let item_type = frame.declarator_type(self, declared_name, &ty, &declared);
                 // A port declared again in the body, as `input n;
                 // integer n;`, keeps the value of its argument.
-                let start = match frame.binding(declared_name).and_then(Binding::value) {
+                let start = match frame.value(declared_name) {
                     Some(value) => Some(value.convert_to(&item_type)),
+                    None if mode == FrameMode::CheckSkipped
+                        && (!frame.knows_initial_value(declared_name)
+                            || frame.declared(declared_name).is_some()) =>
+                    {
+                        None
+                    }
                     None => Value::initial(&item_type),
                 };
-                frame.bind(
-                    declared_name,
-                    Local::Variable(
-                        Binding::Value {
-                            ty: item_type.clone(),
-                            value: start,
-                        },
-                        None,
-                    ),
-                );
+                let binding = Binding::Value {
+                    ty: item_type.clone(),
+                    value: start,
+                };
+                // The initializer is stored as a write; a `const` variable
+                // is sealed after it.
+                frame.bind(declared_name, Local::Variable(binding, None));
                 if let Some(init) = declared.value() {
-                    if type_only {
-                        frame.read_declarations(self, |inner| {
-                            inner.check_assignment(&init, &item_type);
-                        });
+                    if mode != FrameMode::Execute {
+                        if mode != FrameMode::CheckDeclarations {
+                            frame.read_for_check(self, mode, |inner| {
+                                inner.check_assignment(&init, &item_type);
+                            });
+                        }
+                        if frame.knows_initial_value(declared_name) {
+                            let value = frame.initializer_value(self, &init, &item_type);
+                            let mut bindings = frame.bindings.borrow_mut();
+                            if let Some(Local::Variable(Binding::Value { value: slot, .. }, _)) =
+                                bindings.get_mut(identifier_key(declared_name))
+                            {
+                                *slot = value;
+                            }
+                        }
+                        if decl.is_const() {
+                            frame.seal(declared_name);
+                        }
                         continue;
                     }
                     // A later declaration can shadow a name used in this initializer.
@@ -550,23 +1902,188 @@ impl Evaluator<'_> {
                         )
                         .ok()?;
                 }
+                if decl.is_const() {
+                    frame.seal(declared_name);
+                }
             }
         }
         Some(frame)
     }
 }
 
-impl Frame {
-    fn binding(&self, name: &str) -> Option<&Binding> {
-        self.bindings.get(identifier_key(name)).map(Local::binding)
+fn modified_locals(function: &ast::FunctionDecl) -> HashSet<String> {
+    // Visit every possible target, including a key passed to a writing
+    // method and loop updates. Shadowed names can conservatively share a key.
+    function
+        .syntax()
+        .descendants()
+        .filter(|node| {
+            matches!(
+                node.kind(),
+                SyntaxKind::LVALUE | SyntaxKind::INC_DEC_STMT | SyntaxKind::FOR_STMT
+            ) || ast::Call::cast(node.clone())
+                .and_then(|call| call.callee())
+                .and_then(|callee| dotted_method_name(&callee))
+                .is_some_and(|method| {
+                    writing_method(&method).is_some()
+                        || method
+                            .first_token_text()
+                            .is_some_and(|name| ArrayMethod::writes_name(identifier_key(name)))
+                })
+        })
+        .flat_map(|node| node.descendants())
+        .filter_map(ast::PathExpr::cast)
+        .filter_map(|path| {
+            path.segments()
+                .next()
+                .map(|name| identifier_key(&name).to_owned())
+        })
+        .collect()
+}
+
+impl<'a> Frame<'a> {
+    /// A frame of `function` that holds declarations only: no call has bound
+    /// an argument, and the result has no type. A name the body has not
+    /// declared yet is read where the function was declared, as a scope
+    /// outside the body reads it.
+    fn declarations(site: &'a dyn Resolver, function: &ast::FunctionDecl, mode: FrameMode) -> Self {
+        Self {
+            declaring_scope: FunctionScope::new(site, function),
+            name: function.name().unwrap_or_default().to_owned(),
+            bindings: RefCell::new(BTreeMap::new()),
+            shadowed: Vec::new(),
+            parameters: ResolvedParameters::default(),
+            disable_targets: validate::DisableTargets::new(),
+            mode,
+            modified_locals: None,
+            recording: Cell::new(false),
+            unread: RefCell::new(Vec::new()),
+            bound: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl Frame<'_> {
+    /// The type a variable declaration of the body writes before its names,
+    /// read among the declarations before it. `None` when it is not read.
+    /// The names of an enum written as the type of the variables are the
+    /// function's before an initializer reads them (§6.19).
+    fn variable_type(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        decl: &ast::VarDecl,
+    ) -> Option<DataType> {
+        let ty = self
+            .read_declarations(evaluator, |inner| inner.type_in(decl.syntax()))
+            .unwrap_or_else(DataType::logic);
+        if ty == DataType::Error {
+            return None;
+        }
+        if declares_enum(decl.syntax()).is_some() {
+            self.bind_enum(&ty);
+        }
+        Some(ty)
+    }
+
+    /// The type one declarator of a variable declaration gives its name. A
+    /// completed port already has its combined type, including signing
+    /// supplied by either declaration; any other name takes the type of the
+    /// declaration with the dimensions of its declarator.
+    fn declarator_type(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        name: &str,
+        ty: &DataType,
+        item: &ast::DeclItem,
+    ) -> DataType {
+        let port = match self.bindings.borrow().get(identifier_key(name)) {
+            Some(Local::Variable(binding, _)) => binding.ty().cloned(),
+            _ => None,
+        };
+        port.unwrap_or_else(|| {
+            self.read_declarations(evaluator, |inner| inner.with_dimensions(ty, item))
+        })
+    }
+
+    fn knows_initial_value(&self, name: &str) -> bool {
+        self.modified_locals
+            .as_ref()
+            .is_some_and(|written| !written.contains(identifier_key(name)))
+    }
+
+    fn read_for_check<T>(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        mode: FrameMode,
+        read: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> T {
+        if mode == FrameMode::CheckSkipped {
+            self.read(evaluator, read)
+        } else {
+            self.read_declarations(evaluator, read)
+        }
+    }
+
+    fn initializer_value(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        init: &SyntaxNode,
+        ty: &DataType,
+    ) -> Option<Value> {
+        self.read(evaluator, |inner| {
+            inner.skipped_value(|probe| probe.evaluate(init, Some(ty)))
+        })
+    }
+
+    /// The type the frame's name `name` is declared with.
+    fn declared(&self, name: &str) -> Option<DataType> {
+        self.bindings
+            .borrow()
+            .get(identifier_key(name))?
+            .binding()
+            .ty()
+            .cloned()
+    }
+
+    /// The value the frame's name `name` holds.
+    fn value(&self, name: &str) -> Option<Value> {
+        self.bindings
+            .borrow()
+            .get(identifier_key(name))?
+            .binding()
+            .value()
+            .cloned()
+    }
+
+    /// Makes the variable `name` a `const` one: it is read and no longer
+    /// written, not even by a pop an expression reads.
+    fn seal(&mut self, name: &str) {
+        let mut bindings = self.bindings.borrow_mut();
+        let key = identifier_key(name);
+        if let Some(Local::Variable(binding, _)) = bindings.remove(key) {
+            bindings.insert(key.to_owned(), Local::ReadOnly(binding));
+        }
     }
 
     fn bind(&mut self, name: &str, local: Local) {
         let name = identifier_key(name).to_owned();
-        let previous = self.bindings.insert(name.clone(), local);
+        let previous = self.bindings.borrow_mut().insert(name.clone(), local);
+        if self.recording.get() {
+            self.bound
+                .borrow_mut()
+                .push((name.clone(), previous.clone()));
+        }
         if let Some(block) = self.shadowed.last_mut() {
             block.push((name, previous));
         }
+    }
+
+    /// Binds the names of the enum that `ty` is, as a typedef of the
+    /// function binds them (IEEE 1800-2017 §6.19).
+    fn bind_enum(&mut self, ty: &DataType) {
+        bind_enum_names(ty, |name, binding| {
+            self.bind(name, Local::ConstantOrType(binding));
+        });
     }
 
     /// Parameters are constants in both views of the frame. Read their
@@ -575,9 +2092,17 @@ impl Frame {
         &mut self,
         evaluator: &mut Evaluator<'_>,
         decl: &ast::ParamDecl,
+        mode: FrameMode,
     ) -> Result<(), ()> {
+        let range = decl.syntax().text_range();
+        if let Some(parameters) = self.parameters.get(&range).cloned() {
+            for (name, binding) in parameters {
+                self.bind(&name, Local::ConstantOrType(binding));
+            }
+            return Ok(());
+        }
         let (signing, written) = self.read_declarations(evaluator, |inner| {
-            let signing = inner.signing_only(decl.syntax());
+            let signing = signing_only(decl.syntax());
             let written = if signing.is_none() {
                 inner.type_in(decl.syntax())
             } else {
@@ -585,13 +2110,31 @@ impl Frame {
             };
             (signing, written)
         });
+        let mut parameters = Vec::new();
+        // The names of an enum written as the type of the parameters are the
+        // function's before a value reads them (§6.19).
+        if let Some(ty) = written
+            .as_ref()
+            .filter(|_| declares_enum(decl.syntax()).is_some())
+        {
+            bind_enum_names(ty, |name, binding| {
+                self.bind(name, Local::ConstantOrType(binding.clone()));
+                parameters.push((name.to_owned(), binding));
+            });
+        }
         for assign in decl.assignments() {
             let (name, binding) = self
                 .read_declarations(evaluator, |inner| {
-                    inner.parameter(&assign, written.as_ref(), signing)
+                    inner.parameter(&assign, written.as_ref(), signing, decl.is_type())
                 })
                 .ok_or(())?;
+            if mode == FrameMode::CheckDeclarations {
+                parameters.push((name.clone(), binding.clone()));
+            }
             self.bind(&name, Local::ConstantOrType(binding));
+        }
+        if mode == FrameMode::CheckDeclarations {
+            Rc::make_mut(&mut self.parameters).insert(range, parameters);
         }
         Ok(())
     }
@@ -614,7 +2157,7 @@ impl Frame {
         if ty == DataType::Error {
             return Err(());
         }
-        bind_typedef(decl, &name, ty, |name, binding| {
+        bind_typedef(decl, &name, ty, |name, binding, _| {
             self.bind(name, Local::ConstantOrType(binding));
         });
         Ok(())
@@ -628,11 +2171,13 @@ impl Frame {
     ) -> T {
         // The body reads its free names where the function was declared, not
         // among the locals of the function that called it.
-        let declared_in = evaluator.scope.declaring_scope().unwrap_or(evaluator.scope);
         let locals = Locals {
-            parent: declared_in,
+            parent: self.declaring_scope.resolver(),
             bindings: &self.bindings,
             read_values: true,
+            constant_function: self.mode != FrameMode::CheckRuntime,
+            recording: &self.recording,
+            unread: &self.unread,
         };
         // A pattern key may use a local's type, but its current value is
         // available only to expressions executed by this call (§10.9.1).
@@ -640,10 +2185,37 @@ impl Frame {
             read_values: false,
             ..locals
         };
-        let probing_constant = evaluator.probing_constant;
+        let value_probe = evaluator.value_probe;
         let mut inner = evaluator.in_scope(&locals);
         inner.constant_scope = &declarations;
-        inner.probing_constant = probing_constant;
+        inner.value_probe = value_probe;
+        // A pop written as an operand of a larger expression writes the
+        // queue while the expression is read (`pop_operand`), and `first`,
+        // `last`, `next` and `prev` of an associative array write the key
+        // they find into their argument (`iterator_operand`).
+        let pops =
+            |evaluator: &mut Evaluator<'_>, call: &ast::Call| self.pop_operand(evaluator, call);
+        inner.pops = Some(&pops);
+        let iterator = |evaluator: &mut Evaluator<'_>,
+                        method: ArrayMethod,
+                        call: &ast::Call,
+                        name: &SyntaxNode,
+                        receiver: &Evaluated,
+                        receiver_path: Option<&ReadPath<'_>>,
+                        want: bool| {
+            self.iterator_operand(
+                evaluator,
+                &KeyCall {
+                    method,
+                    call,
+                    name,
+                    receiver,
+                    receiver_path,
+                },
+                want,
+            )
+        };
+        inner.iterator = Some(&iterator);
         body(&mut inner)
     }
 
@@ -652,8 +2224,30 @@ impl Frame {
         evaluator: &mut Evaluator<'_>,
         body: impl FnOnce(&mut Evaluator<'_>) -> T,
     ) -> T {
+        if self.mode == FrameMode::Signature {
+            let bindings = self.bindings.borrow();
+            let scope = SignatureScope {
+                parent: self.declaring_scope.resolver(),
+                names: SignatureNames::Body {
+                    locals: &bindings,
+                    above: None,
+                    unread: self.recording.get().then_some(&self.unread),
+                },
+                values: None,
+                constant_call: false,
+                default: None,
+            };
+            return body(&mut evaluator.in_scope(&scope));
+        }
         self.read(evaluator, |inner| {
-            body(&mut inner.in_scope(inner.constant_scope))
+            // The inner scope keeps the two writes of the frame: a pop and
+            // a key written into its argument are checked where no value
+            // is read too.
+            let (pops, iterator) = (inner.pops, inner.iterator);
+            let mut declarations = inner.in_scope(inner.constant_scope);
+            declarations.pops = pops;
+            declarations.iterator = iterator;
+            body(&mut declarations)
         })
     }
 
@@ -725,13 +2319,18 @@ impl Frame {
     }
 
     fn result(&self) -> Option<Value> {
-        self.binding(&self.name).and_then(Binding::value).cloned()
+        self.value(&self.name)
     }
 
     /// Spends one step of the budget of the call.
     fn step(&self, evaluator: &mut Evaluator<'_>, range: TextRange) -> Ran {
-        let steps = evaluator.spendings.steps.get() + 1;
-        evaluator.spendings.steps.set(steps);
+        let spent = if evaluator.checking_body_declarations {
+            &evaluator.spendings.declaration_steps
+        } else {
+            &evaluator.spendings.steps
+        };
+        let steps = spent.get() + 1;
+        spent.set(steps);
         if steps > evaluator.options.max_steps {
             evaluator.diags.evaluation_limited = true;
             fail(
@@ -776,12 +2375,13 @@ impl Frame {
             .into_iter()
             .rev()
         {
+            let mut bindings = self.bindings.borrow_mut();
             match previous {
                 Some(binding) => {
-                    self.bindings.insert(name, binding);
+                    bindings.insert(name, binding);
                 }
                 None => {
-                    self.bindings.remove(&name);
+                    bindings.remove(&name);
                 }
             }
         }
@@ -789,10 +2389,13 @@ impl Frame {
 
     /// Visit each statement once, including both arms of a branch and the
     /// body of a loop. Blocks and loop headers introduce lexical bindings.
+    /// Before execution, check foreach headers, calls used as statements, and
+    /// calls that provide a target type for an assignment pattern.
     fn check_statement_types(
         &mut self,
         evaluator: &mut Evaluator<'_>,
         function: &ast::FunctionDecl,
+        mode: FrameMode,
     ) -> Result<(), ()> {
         use SyntaxKind::*;
         enum Visit {
@@ -809,22 +2412,35 @@ impl Frame {
                 self.leave_scope();
                 continue;
             };
+            if matches!(
+                node.kind(),
+                CASE_STMT
+                    | FOR_STMT
+                    | FOREACH_STMT
+                    | WHILE_STMT
+                    | DO_WHILE_STMT
+                    | REPEAT_STMT
+                    | FOREVER_STMT
+                    | RETURN_STMT
+            ) {
+                if let Some(reads) = &evaluator.skipped_reads {
+                    reads.borrow_mut().has_deferred_predicate = true;
+                }
+            }
             match node.kind() {
                 SEQ_BLOCK | FOR_STMT | FOREACH_STMT => {
                     self.shadowed.push(Vec::new());
                     pending.push(Visit::LeaveScope);
                     if let Some(foreach) = ast::ForeachStmt::cast(node.clone()) {
-                        if let Some(array) = foreach.array() {
-                            self.read_declarations(evaluator, |inner| {
-                                inner.type_of(array.syntax())
-                            });
-                        }
-                        for name in foreach.loop_variables() {
-                            self.bind(
-                                name,
-                                Local::Variable(Binding::variable(DataType::int()), None),
+                        let Some(array) = foreach.array() else {
+                            return report(
+                                evaluator,
+                                node.text_range(),
+                                "`foreach` names no array",
                             );
-                        }
+                        };
+                        let names = foreach.loop_variable_slots();
+                        self.foreach_header(evaluator, &array, &names, mode)?;
                         if let Some(body) = foreach.body() {
                             pending.push(Visit::Node(body.syntax().clone()));
                         }
@@ -832,35 +2448,81 @@ impl Frame {
                     }
                 }
                 BLOCK_ITEM | VAR_DECL => {
-                    self.declare(evaluator, &node, true)?;
+                    self.declare(evaluator, &node, mode)?;
                     continue;
                 }
-                BLOCKING_ASSIGN => {
-                    if let Some((lvalue, value)) = assigned_constructor(&node) {
-                        self.read_declarations(evaluator, |inner| {
-                            let target = inner.type_of(&lvalue);
-                            if target != DataType::Error {
-                                inner.check_assignment(&value, &target);
-                            }
-                        });
+                TASK_ENABLE => {
+                    // A call of a function as a statement is checked as a
+                    // call read for a value is, each argument in the type of
+                    // its port; any other call has its arguments typed one by
+                    // one, as its children.
+                    let call = ast::TaskEnable::from_syntax(node.clone()).call();
+                    let callee = call
+                        .as_ref()
+                        .and_then(|call| call.callee())
+                        .or_else(|| node.child_node(PATH_EXPR).and_then(ast::PathExpr::cast));
+                    let args = call.as_ref().and_then(ast::Call::args);
+                    if self.check_call_statement(evaluator, mode, &node, callee, args.as_ref())? {
                         continue;
                     }
                 }
-                TF_PORT | ATTRIBUTE | TYPE_EXPR | TYPEDEF_DECL => continue,
-                _ if ast::is_expr(&node) => {
-                    // A pattern, constructor or type operand needs its enclosing context.
-                    if !std::iter::once(node.clone())
-                        .chain(node.descendants())
-                        .any(|child| {
-                            matches!(
-                                child.kind(),
-                                ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
-                            )
-                        })
-                    {
-                        self.read_declarations(evaluator, |inner| inner.type_of(&node));
+                EXPR_STMT if mode == FrameMode::CheckDeclarations => {
+                    if let Some(call) = void_call(&ast::ExprStmt::from_syntax(node.clone())) {
+                        self.read_declarations(evaluator, |inner| inner.call(&call, false));
+                        continue;
                     }
+                }
+                // A disable target names a block and is not a value expression.
+                DISABLE_STMT | TF_PORT | ATTRIBUTE | TYPE_EXPR | TYPEDEF_DECL => continue,
+                _ if ast::is_expr(&node) => {
+                    self.check_expression_type(evaluator, mode, &node);
                     continue;
+                }
+                // Walk through the statement to its calls without reading unrelated
+                // values, which can depend on the parameter currently being defined.
+                _ if mode == FrameMode::CheckDeclarations => {}
+                BLOCKING_ASSIGN | INC_DEC_STMT => {
+                    self.read_declarations(evaluator, |inner| inner.check_update(&node));
+                    continue;
+                }
+                IF_STMT if evaluator.skipped_reads.is_some() => {
+                    let statement = ast::IfStmt::from_syntax(node.clone());
+                    if let Some(condition) = statement.condition() {
+                        if evaluator.folding_skipped_predicates() {
+                            let truth = self
+                                .read(evaluator, |inner| {
+                                    inner.skipped_value(|probe| probe.evaluate(&condition, None))
+                                })
+                                .and_then(|value| value.truth());
+                            let skipped = match truth {
+                                Some(true) => statement.else_branch(),
+                                Some(false) => statement.then_branch(),
+                                None => None,
+                            };
+                            if let Some(skipped) = skipped {
+                                if let Some(reads) = &evaluator.skipped_reads {
+                                    reads
+                                        .borrow_mut()
+                                        .site()
+                                        .untaken_arms
+                                        .push(skipped.syntax().clone());
+                                }
+                            }
+                        } else if let Some(reads) = &evaluator.skipped_reads {
+                            reads.borrow_mut().has_deferred_predicate = true;
+                        }
+                    }
+                }
+                RETURN_STMT => {
+                    if let Some(value) = ast::ReturnStmt::from_syntax(node.clone()).value() {
+                        let target = self.declared(&self.name).unwrap_or(DataType::Error);
+                        if target != DataType::Error {
+                            self.read_for_check(evaluator, mode, |inner| {
+                                inner.check_assignment(&value, &target);
+                            });
+                        }
+                        continue;
+                    }
                 }
                 _ => {}
             }
@@ -871,18 +2533,53 @@ impl Frame {
         Ok(())
     }
 
+    /// A call supplies its own formal types. Check its pattern arguments even
+    /// when another operand prevents typing the enclosing expression on its own.
+    fn check_expression_type(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        mode: FrameMode,
+        expression: &SyntaxNode,
+    ) {
+        use SyntaxKind::*;
+        let mut check_calls_only = mode == FrameMode::CheckDeclarations;
+        let mut calls = Vec::new();
+        let mut pending = vec![expression.clone()];
+        while let Some(node) = pending.pop() {
+            if let Some(call) = ast::Call::cast(node.clone()) {
+                calls.push(call);
+                continue;
+            }
+            check_calls_only |= matches!(
+                node.kind(),
+                ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
+            );
+            pending.extend(node.children());
+        }
+        if check_calls_only {
+            // Calls within an argument are checked by the outer call.
+            for call in calls.into_iter().rev() {
+                if call.syntax().descendant(ASSIGN_PATTERN).is_some() {
+                    self.read_for_check(evaluator, mode, |inner| inner.call(&call, false));
+                }
+            }
+        } else {
+            self.read_for_check(evaluator, mode, |inner| inner.type_of(expression));
+        }
+    }
+
     /// Bind a block or loop declaration. An untaken call checks the
     /// initializer against the declared type without reading its value.
     fn declare(
         &mut self,
         evaluator: &mut Evaluator<'_>,
         item: &SyntaxNode,
-        type_only: bool,
+        mode: FrameMode,
     ) -> Ran {
         let declaration = match ast::Item::from_node(item.clone()) {
             ast::Item::Var(decl) => Some(decl),
             ast::Item::Param(decl) => {
-                self.declare_parameters(evaluator, &decl)?;
+                self.declare_parameters(evaluator, &decl, mode)?;
                 return Ok(Flow::Next);
             }
             ast::Item::Typedef(decl) => {
@@ -904,31 +2601,47 @@ impl Frame {
         if ty == DataType::Error {
             return Err(());
         }
+        // The names of an enum written as the type of the variables are the
+        // block's before an initializer reads them, and leave with it (§6.19).
+        if declares_enum(decl.syntax()).is_some() {
+            self.bind_enum(&ty);
+        }
         for declared in decl.names() {
             let Some(name) = declared.name() else {
                 continue;
             };
             let item_type = self.read(evaluator, |inner| inner.with_dimensions(&ty, &declared));
             let value = match declared.value() {
-                Some(init) if type_only => {
-                    self.read_declarations(evaluator, |inner| {
-                        inner.check_assignment(&init, &item_type)
-                    });
+                Some(init) if mode == FrameMode::CheckDeclarations => {
+                    self.check_expression_type(evaluator, mode, &init);
                     None
                 }
-                None if type_only => None,
+                Some(init) if mode != FrameMode::Execute => {
+                    self.read_for_check(evaluator, mode, |inner| {
+                        inner.check_assignment(&init, &item_type)
+                    });
+                    if self.knows_initial_value(name) {
+                        self.initializer_value(evaluator, &init, &item_type)
+                    } else {
+                        None
+                    }
+                }
+                None if self.knows_initial_value(name) => Value::initial(&item_type),
+                None if mode != FrameMode::Execute => None,
                 Some(init) => Some(self.value_of(evaluator, &init, Some(&item_type))?),
                 None => Value::initial(&item_type),
             };
+            let binding = Binding::Value {
+                ty: item_type,
+                value,
+            };
             self.bind(
                 name,
-                Local::Variable(
-                    Binding::Value {
-                        ty: item_type,
-                        value,
-                    },
-                    None,
-                ),
+                if decl.is_const() {
+                    Local::ReadOnly(binding)
+                } else {
+                    Local::Variable(binding, None)
+                },
             );
         }
         Ok(Flow::Next)
@@ -937,7 +2650,17 @@ impl Frame {
     fn execute(&mut self, evaluator: &mut Evaluator<'_>, statement: &ast::Stmt) -> Ran {
         let range = statement.syntax().text_range();
         self.step(evaluator, range)?;
-        match statement.kind() {
+        if let Some(probe) = evaluator.skipped_call_probe {
+            if probe.functions.borrow().len() == 1 {
+                probe.statements.borrow_mut().insert(range);
+                if matches!(statement.kind(), ast::StmtKind::Return(_)) {
+                    probe.returned.set(true);
+                }
+            }
+        }
+        // A `disable` a statement inside this one ran is the value of its arm,
+        // not returned from it: this may be the statement it ends.
+        let ran = match statement.kind() {
             ast::StmtKind::Null => Ok(Flow::Next),
             ast::StmtKind::Unclassified => {
                 evaluator
@@ -947,12 +2670,11 @@ impl Frame {
             }
             ast::StmtKind::Seq(block) => self.scoped(|frame| {
                 for item in block.items() {
-                    frame.declare(evaluator, &item, false)?;
+                    frame.declare(evaluator, &item, FrameMode::Execute)?;
                 }
                 for inner in block.statements() {
                     match frame.execute(evaluator, &inner)? {
                         Flow::Next => {}
-                        Flow::Disabled(target) if block.syntax().text_range() == target => break,
                         other => return Ok(other),
                     }
                 }
@@ -971,23 +2693,12 @@ impl Frame {
                     statement.then_branch()
                 };
                 if let Some(skipped) = skipped {
-                    // The running function's own body is checked already.
                     let node = skipped.syntax();
-                    let calls: Vec<_> = std::iter::once(node.clone())
-                        .chain(node.descendants())
-                        .filter_map(ast::Call::cast)
-                        .filter(|call| {
-                            let callee = call.callee();
-                            let segments: Vec<_> =
-                                callee.iter().flat_map(|c| c.segments()).collect();
-                            segments.as_slice() != [self.name.clone()]
-                        })
-                        .collect();
-                    for call in calls {
-                        let element = SyntaxElement::Node(call.syntax().clone());
-                        if !evaluator.check_untaken_calls(&element) {
-                            return Err(());
-                        }
+                    let bodies = self.read_declarations(evaluator, |inner| {
+                        validate::typed_call_tree(node, inner.scope, Some(&self.name), false)
+                    });
+                    if !evaluator.check_call_bodies(bodies) {
+                        return Err(());
                     }
                 }
                 match truth {
@@ -1049,21 +2760,25 @@ impl Frame {
                         "the count of `repeat` shall be a known integer",
                     );
                 };
+                let mut flow = Flow::Next;
                 for _ in 0..count.max(0).min(i32::MAX as i128) {
                     self.step(evaluator, range)?;
                     match self.body(evaluator, statement.body())? {
                         Flow::Broken => break,
-                        exit @ (Flow::Returned | Flow::Disabled(_)) => return Ok(exit),
+                        exit @ (Flow::Returned | Flow::Disabled(_)) => {
+                            flow = exit;
+                            break;
+                        }
                         Flow::Next | Flow::Continued => {}
                     }
                 }
-                Ok(Flow::Next)
+                Ok(flow)
             }
             ast::StmtKind::Forever(statement) => loop {
                 self.step(evaluator, range)?;
                 match self.body(evaluator, statement.body())? {
                     Flow::Broken => break Ok(Flow::Next),
-                    exit @ (Flow::Returned | Flow::Disabled(_)) => return Ok(exit),
+                    exit @ (Flow::Returned | Flow::Disabled(_)) => break Ok(exit),
                     Flow::Next | Flow::Continued => {}
                 }
             },
@@ -1071,10 +2786,7 @@ impl Frame {
             ast::StmtKind::IncDec(statement) => self.inc_dec(evaluator, statement),
             ast::StmtKind::Return(statement) => {
                 if let Some(value) = statement.value() {
-                    let ty = self
-                        .binding(&self.name)
-                        .and_then(|binding| binding.ty().cloned())
-                        .unwrap_or(DataType::Error);
+                    let ty = self.declared(&self.name).unwrap_or(DataType::Error);
                     let value = self.value_of(evaluator, &value, Some(&ty))?;
                     let name = self.name.clone();
                     self.store(evaluator, &name, &Target::default(), value, range)?;
@@ -1112,19 +2824,9 @@ impl Frame {
                 "a procedural continuous assignment in a constant function",
             ),
             ast::StmtKind::Task(task) => {
-                // A method of a string that writes it is called as a
-                // statement (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15).
                 if let Some(call) = task.call() {
-                    if let Some(flow) = self.string_method(evaluator, &call)? {
+                    if let Some(flow) = self.discarded_call(evaluator, &call)? {
                         return Ok(flow);
-                    }
-                    if let Some(flow) = self.array_write(evaluator, &call)? {
-                        return Ok(flow);
-                    }
-                    if let Some(callee) = call.callee() {
-                        if self.array_method(evaluator, &callee)? {
-                            return Err(());
-                        }
                     }
                 } else if let Some(callee) = task
                     .syntax()
@@ -1133,6 +2835,16 @@ impl Frame {
                 {
                     if self.array_method(evaluator, &callee)? {
                         return Err(());
+                    }
+                    // A function called by its name alone writes no list of
+                    // arguments.
+                    if self.call_statement(
+                        evaluator,
+                        callee.syntax(),
+                        Some(callee.clone()),
+                        None,
+                    )? {
+                        return Ok(Flow::Next);
                     }
                 }
                 let name = task
@@ -1153,19 +2865,13 @@ impl Frame {
                 Err(())
             }
             ast::StmtKind::Expr(statement) => {
-                // `void'(s.itoa(5));` calls the method as a statement does
-                // (IEEE 1800-2017 §6.24, §13.4).
+                // `void'(s.itoa(5));` and `void'(f(x));` call the method or
+                // the function as a statement does (IEEE 1800-2017 §6.24,
+                // §13.4): the call runs and the value the cast does without
+                // is not read (A.6.10).
                 if let Some(call) = void_call(statement) {
-                    if let Some(flow) = self.string_method(evaluator, &call)? {
+                    if let Some(flow) = self.discarded_call(evaluator, &call)? {
                         return Ok(flow);
-                    }
-                    if let Some(flow) = self.array_write(evaluator, &call)? {
-                        return Ok(flow);
-                    }
-                    if let Some(callee) = call.callee() {
-                        if self.array_method(evaluator, &callee)? {
-                            return Err(());
-                        }
                     }
                 }
                 evaluator
@@ -1185,7 +2891,8 @@ impl Frame {
                 range,
                 "a verification statement in a constant function",
             ),
-        }
+        };
+        after_disable(statement, ran)
     }
 
     /// Runs the body of a loop.
@@ -1207,15 +2914,20 @@ impl Frame {
         };
         let mut condition = None;
         let mut steps: Vec<SyntaxNode> = Vec::new();
-        let mut in_steps = false;
-        for child in spec.children() {
-            if child.kind() == SyntaxKind::EXPR && !in_steps {
-                condition = Some(child);
-                in_steps = true;
-            } else if in_steps {
-                steps.push(child);
-            } else {
-                self.step_of(evaluator, &child)?;
+        let mut clause = 0;
+        for element in spec.children_with_tokens() {
+            if element.kind() == SyntaxKind::SEMI {
+                clause += 1;
+            } else if let Some(child) = element.into_node() {
+                match clause {
+                    // The parser diagnosed this initializer at its operator.
+                    0 if child.kind() == SyntaxKind::ERROR => return Err(()),
+                    0 => {
+                        self.step_of(evaluator, &child)?;
+                    }
+                    1 => condition = Some(child),
+                    _ => steps.push(child),
+                }
             }
         }
         loop {
@@ -1238,8 +2950,8 @@ impl Frame {
         Ok(Flow::Next)
     }
 
-    /// A clause of a `for` header: an assignment, a declaration or an
-    /// increment.
+    /// A clause of a `for` header. In the step, a function can be called
+    /// for its side effects (IEEE 1800-2017 A.6.8).
     fn step_of(&mut self, evaluator: &mut Evaluator<'_>, clause: &SyntaxNode) -> Ran {
         match clause.kind() {
             SyntaxKind::BLOCKING_ASSIGN => {
@@ -1262,16 +2974,188 @@ impl Frame {
                     _ => self.assign(evaluator, &assignment, clause.text_range()),
                 }
             }
-            SyntaxKind::VAR_DECL => self.declare(evaluator, clause, false),
+            SyntaxKind::VAR_DECL => self.declare(evaluator, clause, FrameMode::Execute),
+            SyntaxKind::CALL | SyntaxKind::MEMBER_EXPR => {
+                if let Some(call) = ast::Call::cast(clause.clone()) {
+                    if let Some(flow) = self.method_statement(evaluator, &call)? {
+                        return Ok(flow);
+                    }
+                }
+                self.value_of(evaluator, clause, None)?;
+                Ok(Flow::Next)
+            }
             SyntaxKind::INC_DEC_STMT => {
                 self.inc_dec(evaluator, &ast::IncDecStmt::from_syntax(clause.clone()))
             }
             _ => fail(
                 evaluator,
                 clause.text_range(),
-                "a clause of a `for` header is an assignment, a declaration or an increment",
+                "unrecognized clause of a `for` header",
             ),
         }
+    }
+
+    /// The declared array shape, before checking index expressions in the
+    /// receiver. A select may itself name one of the loop variables, whose
+    /// type depends on the dimensions that remain after the select. An
+    /// unpacked array's element type (or a queue slice's array type) needs
+    /// no index value or type to determine it. A member likewise has a
+    /// declared type. Packed receivers have only integer loop variables.
+    fn foreach_receiver_type(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        array: &ast::PathExpr,
+    ) -> Option<DataType> {
+        self.read_declarations(evaluator, |inner| {
+            let names = inner.path_binding_names(array.syntax());
+            let (len, binding) = inner.lookup_path_binding(&names, false)?;
+            let mut ty = binding.ty()?.clone();
+            for selection in value_selections(array.syntax(), len) {
+                let selection = selection.ok()?;
+                ty = match (&ty, selection.kind()) {
+                    (DataType::Array(array), SyntaxKind::SELECT) => {
+                        if ast::exprs(&selection).count() == 1 {
+                            array.element_type()
+                        } else if matches!(array.dims.first(), Some(ArrayDimension::Queue { .. })) {
+                            ty
+                        } else {
+                            return None;
+                        }
+                    }
+                    (DataType::Struct(record), SyntaxKind::PATH_NAME) => {
+                        let index = record.member_index(selection.first_token_text()?)?;
+                        record.members[index].ty.clone()
+                    }
+                    _ => return None,
+                };
+            }
+            Some(ty)
+        })
+    }
+
+    /// Resolve and bind every implicit loop variable before reading the
+    /// receiver. Subscripts that name a loop variable are checked in that
+    /// scope. The header is checked even when the loop or call is untaken.
+    fn foreach_header(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        array: &ast::PathExpr,
+        names: &[Option<SyntaxNode>],
+        mode: FrameMode,
+    ) -> Result<(DataType, Vec<Iterated>), ()> {
+        // A loop variable with the name of its array (IEEE 1800 §12.7.3) is
+        // one of the rules of the body that need neither a type nor a
+        // scope, decided once for this reader and for elaboration; the
+        // header reports it before the receiver is read.
+        for (variable, rule) in body_rules::loop_variables(Some(array), names) {
+            if rule == Rule::LoopVariableOfArray {
+                return report(
+                    evaluator,
+                    variable.text_range(),
+                    format!(
+                        "`{}` is a loop variable that hides the array name in this `foreach`",
+                        variable.text()
+                    ),
+                );
+            }
+        }
+        // Only a receiver subscript that references an implicit variable
+        // needs the shape-only pass. Otherwise the full receiver type is
+        // already available, even for a packed select.
+        let loop_index = array.selects().any(|selection| {
+            selection
+                .descendants()
+                .filter_map(ast::PathExpr::cast)
+                .any(|path| {
+                    names.iter().flatten().any(|name| {
+                        path.name().map(identifier_key) == Some(identifier_key(name.text()))
+                    })
+                })
+        });
+        let receiver_type = if loop_index {
+            self.foreach_receiver_type(evaluator, array)
+        } else {
+            Some(self.read_declarations(evaluator, |inner| inner.type_of(array.syntax())))
+        };
+        for (dimension, name) in names.iter().enumerate() {
+            let Some(name) = name else {
+                continue;
+            };
+            let ty = receiver_type
+                .as_ref()
+                .map_or_else(DataType::int, |ty| loop_variable_type(ty, dimension));
+            let value = if mode == FrameMode::Execute {
+                Value::initial(&ty)
+            } else {
+                None
+            };
+            self.bind(
+                name.text(),
+                Local::Variable(Binding::Value { ty, value }, None),
+            );
+        }
+        let array = array.syntax();
+        let ty = if loop_index {
+            self.read_declarations(evaluator, |inner| inner.type_of(array))
+        } else {
+            receiver_type.ok_or(())?
+        };
+        if ty == DataType::Error {
+            return Err(());
+        }
+        let dimensions = foreach_dimensions(&ty);
+        let mut unindexed = false;
+        for (index, name) in names.iter().enumerate() {
+            let Some(variable) = name else {
+                unindexed = true;
+                continue;
+            };
+            let Some(dimension) = dimensions.get(index) else {
+                let at = if index == 0 { array } else { variable };
+                let named = names.iter().flatten().count();
+                return report(
+                    evaluator,
+                    at.text_range(),
+                    format!(
+                        "a `foreach` names no more loop variables than its array has dimensions: \
+                         `{}` has {}, and this one names {named} loop variables",
+                        array.text(),
+                        dimensions.len()
+                    ),
+                );
+            };
+            // An associative array with the wildcard index type shall not
+            // be used in a `foreach` (IEEE 1800-2017 §7.8.1): its keys have
+            // no one type for the loop variable. A rule of the language,
+            // whether or not the loop is one a constant evaluates.
+            if matches!(
+                unpacked_dimensions(&ty).get(index),
+                Some(ArrayDimension::Any)
+            ) {
+                return report(
+                    evaluator,
+                    variable.text_range(),
+                    "a `foreach` shall not iterate an associative array with the wildcard \
+                     index type `*`",
+                );
+            }
+            // These limitations apply to constant evaluation of the loop.
+            if self.mode == FrameMode::CheckRuntime {
+                continue;
+            }
+            let unsupported = match dimension {
+                Iterated::Values(kind) if unindexed => format!(
+                    "`foreach` over a {kind}, nested after an empty loop variable, in \
+                     a constant function"
+                ),
+                _ => continue,
+            };
+            evaluator
+                .diags
+                .unsupported(variable.text_range(), unsupported);
+            return Err(());
+        }
+        Ok((ty, dimensions))
     }
 
     /// `foreach ( a [ i, j ] ) body`: each loop variable takes, in nested
@@ -1289,14 +3173,8 @@ impl Frame {
         let Some(path) = statement.array() else {
             return fail(evaluator, range, "`foreach` names no array");
         };
-        let ty = self.read(evaluator, |inner| inner.type_of(path.syntax()));
-        if ty == DataType::Error {
-            return Err(());
-        }
-        let iterated = path.syntax().text().to_owned();
-        let dimensions = foreach_dimensions(&ty);
-        let names = loop_variable_slots(statement.syntax());
-        let named = names.iter().filter(|name| name.is_some()).count();
+        let names = statement.loop_variable_slots();
+        let (ty, dimensions) = self.foreach_header(evaluator, &path, &names, FrameMode::Execute)?;
         let mut slots = Vec::new();
         let mut holds_none = false;
         for (index, name) in names.into_iter().enumerate() {
@@ -1307,31 +3185,36 @@ impl Frame {
             };
             match dimensions.get(index) {
                 Some(Iterated::Fixed(bound)) => slots.push(Slot::Variable(variable, *bound)),
+                Some(Iterated::Values(Values::Associative)) => {
+                    // The keys of an associative array are read from its
+                    // value when the loop over its dimension starts, in the
+                    // order of its index type, and the loop variable has
+                    // that type (IEEE 1800-2017 §12.7.5, §7.8). The header
+                    // has already refused the wildcard index type (§7.8.1).
+                    let index_type = match unpacked_dimensions(&ty).get(index) {
+                        Some(ArrayDimension::Associative(index)) => (**index).clone(),
+                        _ => return Err(()),
+                    };
+                    slots.push(Slot::Key(variable, index_type));
+                }
                 // The elements a dynamic array or a queue holds are read
                 // from its value when the loop starts (IEEE 1800-2017
-                // §12.7.5, §7.5.1, §7.10.1); none have been indexed by a
-                // loop variable of their own only when the dimension is the
-                // first the loop variables name.
-                Some(Iterated::Values(Values::Associative)) => {
-                    evaluator.diags.unsupported(
-                        variable.text_range(),
-                        "`foreach` over an associative array in a constant function",
-                    );
-                    return Err(());
-                }
-                Some(Iterated::Values(kind)) => {
-                    let value = if index == 0 {
-                        self.value_of(evaluator, path.syntax(), None).ok()
-                    } else {
-                        None
-                    };
+                // §12.7.5, §7.5.1, §7.10.1). In the first dimension the loop
+                // variables name, they are read once, here; in a later one,
+                // the loop over it starts at each pass of the loop before,
+                // and reads the elements the loop variables of those select
+                // then (`foreach_elements`).
+                Some(Iterated::Values(_)) => {
+                    if index != 0 {
+                        slots.push(Slot::Elements(variable));
+                        continue;
+                    }
+                    let value = self.value_of(evaluator, path.syntax(), None).ok();
                     let Some(Value::Array(elements)) = value else {
                         evaluator.diags.unsupported(
                             variable.text_range(),
-                            format!(
-                                "`foreach` over a {kind}, nested in another dimension of its array, \
-                                 in a constant function"
-                            ),
+                            "`foreach` over a dynamic array or a queue that holds no constant value \
+                             in a constant function",
                         );
                         return Err(());
                     };
@@ -1347,31 +3230,22 @@ impl Frame {
                         Range::new(0, elements.len() as i128 - 1),
                     ));
                 }
-                None => {
-                    // What has no dimension for its loop variable: the array
-                    // itself when it has none, else the first extra one.
-                    let at = if index == 0 {
-                        path.syntax().text_range()
-                    } else {
-                        variable.text_range()
-                    };
-                    return fail(
-                        evaluator,
-                        at,
-                        format!(
-                            "a `foreach` names no more loop variables than its array has dimensions: \
-                             `{iterated}` has {}, and this one names {named} loop variables",
-                            dimensions.len()
-                        ),
-                    );
-                }
+                None => return Err(()),
             }
         }
-        if holds_none || !slots.iter().any(|slot| matches!(slot, Slot::Variable(..))) {
+        if holds_none
+            || !slots.iter().any(|slot| {
+                matches!(
+                    slot,
+                    Slot::Variable(..) | Slot::Elements(..) | Slot::Key(..)
+                )
+            })
+        {
             return Ok(Flow::Next);
         }
         let loops = Loops {
             statement,
+            array: path.syntax().clone(),
             slots,
             range,
         };
@@ -1390,13 +3264,26 @@ impl Frame {
         loops: &Loops<'_>,
         level: usize,
     ) -> Ran {
-        let (variable, bound) = match loops.slots.get(level) {
+        let slot = match loops.slots.get(level) {
             None => {
                 self.step(evaluator, loops.range)?;
                 return self.body(evaluator, loops.statement.body());
             }
             Some(Slot::Skipped) => return self.foreach_level(evaluator, loops, level + 1),
-            Some(Slot::Variable(variable, bound)) => (variable, *bound),
+            Some(slot) => slot,
+        };
+        let (variable, bound) = match slot {
+            Slot::Key(..) => return self.foreach_keys(evaluator, loops, level),
+            // The elements of a dynamic array or a queue in a later
+            // dimension are counted each time the loop over it starts.
+            Slot::Elements(variable) => {
+                let Some(bound) = self.foreach_elements(evaluator, loops, level)? else {
+                    return Ok(Flow::Next);
+                };
+                (variable, bound)
+            }
+            Slot::Variable(variable, bound) => (variable, *bound),
+            Slot::Skipped => return Err(()),
         };
         let name = variable.text();
         let step = if bound.is_ascending() { 1 } else { -1 };
@@ -1410,9 +3297,8 @@ impl Frame {
             // The next index follows the value the loop variable has at the
             // end of the pass, which the body may have assigned.
             let Some(next) = self
-                .binding(name)
-                .and_then(Binding::value)
-                .and_then(Value::to_i128)
+                .value(name)
+                .and_then(|current| current.to_i128())
                 .and_then(|current| current.checked_add(step))
             else {
                 return Err(());
@@ -1422,6 +3308,128 @@ impl Frame {
             }
             index = next;
         }
+    }
+
+    /// The elements of a dynamic array or a queue in a later dimension
+    /// (IEEE 1800-2017 §12.7.5, §7.5.1, §7.10.1): as many as the array
+    /// holds at the element the loop variables of the slots before `level`
+    /// select when the loop over it starts, read from 0, the bound kept for
+    /// the loop as the one of the first dimension is. `Ok(None)` when it
+    /// holds none, or when a loop variable before it selects no element, so
+    /// that the body runs not at all.
+    fn foreach_elements(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        loops: &Loops<'_>,
+        level: usize,
+    ) -> Result<Option<Range>, ()> {
+        self.foreach_selected(evaluator, loops, level, |value| match value {
+            Value::Array(elements) if !elements.is_empty() => {
+                Some(Range::new(0, elements.len() as i128 - 1))
+            }
+            _ => None,
+        })
+    }
+
+    /// The value, in the array of the `foreach`, at the element the loop
+    /// variables of the slots before `level` select: the array itself for
+    /// the first slot, and below it one select for each slot. `Ok(None)`
+    /// when one of them selects no element, as a dimension whose array
+    /// holds none is not gone into.
+    fn foreach_selected<T>(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        loops: &Loops<'_>,
+        level: usize,
+        read: impl FnOnce(&Value) -> Option<T>,
+    ) -> Result<Option<T>, ()> {
+        let select = |frame: &Self, mut value: &Value| {
+            for slot in &loops.slots[..level] {
+                value = match slot {
+                    Slot::Variable(variable, _) | Slot::Elements(variable) => frame
+                        .value(variable.text())
+                        .and_then(|index| index.to_i128())
+                        .and_then(|index| match slot {
+                            Slot::Variable(_, bound) => bound.position(index),
+                            _ => usize::try_from(index).ok(),
+                        })
+                        .and_then(|position| match value {
+                            Value::Array(elements) => elements.get(position),
+                            _ => None,
+                        }),
+                    Slot::Key(variable, ..) => {
+                        frame.value(variable.text()).and_then(|key| match value {
+                            Value::Assoc(entries, _) => Value::entry(entries, &key),
+                            _ => None,
+                        })
+                    }
+                    // A dimension whose array holds none is not gone into.
+                    Slot::Skipped => None,
+                }?;
+            }
+            read(value)
+        };
+        // For a whole local array, borrow its current value and walk to the
+        // selected row before reading its keys or length. No other row (or
+        // even the selected row's elements) needs to be copied.
+        if loops.array.children().count() == 1 {
+            if let Some(name) = loops.array.child_text(SyntaxKind::PATH_NAME) {
+                let bindings = self.bindings.borrow();
+                if let Some(value) = bindings
+                    .get(identifier_key(name))
+                    .and_then(|local| local.binding().value())
+                {
+                    return Ok(select(self, value));
+                }
+            }
+        }
+        let value = self.value_of(evaluator, &loops.array, None)?;
+        Ok(select(self, &value))
+    }
+
+    /// One slot of a `foreach` whose loop variable takes the keys of an
+    /// associative array, in the order of its index type, each read when
+    /// the loop over that dimension starts, at the element the loop
+    /// variables of the slots before it select (IEEE 1800-2017 §12.7.5,
+    /// §7.8): the body runs once for each key in that order, whatever the
+    /// body assigns the loop variable, as Verilator reads it, and an entry
+    /// the body deletes is still visited. An array that holds no entry,
+    /// and one a loop variable before it selects no element of, run no pass.
+    fn foreach_keys(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        loops: &Loops<'_>,
+        level: usize,
+    ) -> Ran {
+        let Some(Slot::Key(variable, ty)) = loops.slots.get(level) else {
+            return Err(());
+        };
+        let name = variable.text();
+        let ty = ty.clone();
+        let Some(keys) = self.foreach_selected(evaluator, loops, level, |value| match value {
+            Value::Assoc(entries, _) => Some(sorted_keys(entries)),
+            _ => None,
+        })?
+        else {
+            return Ok(Flow::Next);
+        };
+        for key in keys {
+            self.bind(
+                name,
+                Local::Variable(
+                    Binding::Value {
+                        ty: ty.clone(),
+                        value: Some(key.clone()),
+                    },
+                    None,
+                ),
+            );
+            match self.foreach_level(evaluator, loops, level + 1)? {
+                Flow::Next | Flow::Continued => {}
+                exit => return Ok(exit),
+            }
+        }
+        Ok(Flow::Next)
     }
 
     /// A `case ... inside` (IEEE 1800-2017 §12.5.2, §11.4.13): each value of
@@ -1494,6 +3502,12 @@ impl Frame {
         }
     }
 
+    /// A `case`, a `casez` or a `casex` (IEEE 1364-2005 §9.5; IEEE 1800-2017
+    /// §12.5): the first item that matches the selector as [`CaseComparison`]
+    /// compares them runs, else the `default`, else the statement after the
+    /// `case`. Every item is typed before the selector is read, and those
+    /// after the one that runs are not read. Over type references the first
+    /// item whose type matches runs ([`Evaluator::case_of_types`]).
     fn case(
         &mut self,
         evaluator: &mut Evaluator<'_>,
@@ -1514,12 +3528,28 @@ impl Frame {
         let Some(selector) = statement.selector() else {
             return fail(evaluator, range, "the `case` has no selector");
         };
-        let keyword = statement.keyword().unwrap_or_default();
-        let (x_wildcard, z_wildcard) = match keyword {
-            "casex" => (true, true),
-            "casez" => (false, true),
-            _ => (false, false),
-        };
+        let mut default = None;
+        let mut items = Vec::new();
+        for arm in statement.arms() {
+            if arm.kind() == SyntaxKind::CASE_DEFAULT {
+                default = ast::CaseDefault::cast(arm).and_then(|default| default.statement());
+            } else if let Some(item) = ast::CaseItem::cast(arm) {
+                items.extend(item.patterns().map(|pattern| (pattern, item.clone())));
+            }
+        }
+        if !statement.is_inside() {
+            let expressions: Vec<_> = std::iter::once(&selector)
+                .chain(items.iter().map(|(pattern, _)| pattern))
+                .collect();
+            let of_types = self.read(evaluator, |inner| inner.case_of_types(&expressions, true));
+            if let Some(selected) = of_types {
+                return match (selected?, default) {
+                    (Some(index), _) => self.body(evaluator, items[index].1.statement()),
+                    (None, Some(statement)) => self.execute(evaluator, &statement),
+                    (None, None) => Ok(Flow::Next),
+                };
+            }
+        }
         let selector_type = self.read(evaluator, |inner| {
             inner.value_of_node(&selector, SELF, false).ty
         });
@@ -1529,176 +3559,53 @@ impl Frame {
         if statement.is_inside() {
             return self.case_inside(evaluator, statement, &selector, &selector_type, range);
         }
-        let Some(mut width) = selector_type.bit_width() else {
-            if selector_type == DataType::String {
-                return self.string_case(evaluator, &selector, &selector_type, statement);
+        let mut types = vec![selector_type];
+        for (pattern, _) in &items {
+            let ty = self.read(evaluator, |inner| {
+                inner.value_of_node(pattern, SELF, false).ty
+            });
+            if ty == DataType::Error {
+                return Err(());
             }
-            return fail(
-                evaluator,
-                selector.text_range(),
-                format!(
-                    "the selector of a `case` shall be integral, and this is a {selector_type}"
-                ),
-            );
-        };
-        let mut sign = selector_type.sign().unwrap_or_default();
-        let mut default = None;
-        let mut items = Vec::new();
-        for arm in statement.arms() {
-            if arm.kind() == SyntaxKind::CASE_DEFAULT {
-                default = Some(arm);
-            } else if let Some(item) = ast::CaseItem::cast(arm) {
-                for pattern in item.patterns() {
-                    let ty = self.read(evaluator, |inner| {
-                        inner.value_of_node(&pattern, SELF, false).ty
-                    });
-                    let Some(bits) = ty.bit_width() else {
-                        if ty == DataType::Error {
-                            return Err(());
-                        }
-                        if ty == DataType::String {
-                            return self.string_case(
-                                evaluator,
-                                &selector,
-                                &selector_type,
-                                statement,
-                            );
-                        }
-                        return fail(
-                            evaluator,
-                            pattern.text_range(),
-                            "an arm of a `case` shall be integral",
-                        );
-                    };
-                    width = width.max(bits);
-                    sign = signs_together(sign, ty.sign().unwrap_or_default());
-                }
-                items.push(item);
-            }
+            types.push(ty);
         }
-        let at = Context {
-            width: Some(width),
-            sign: Some(sign),
-            zero_replication: false,
+        let comparison = match CaseComparison::of(&types) {
+            Ok(comparison) => comparison,
+            Err(index) => {
+                let at = index
+                    .checked_sub(1)
+                    .map_or(&selector, |item| &items[item].0);
+                return fail(
+                    evaluator,
+                    at.text_range(),
+                    CaseComparison::refused(&types, index),
+                );
+            }
         };
-        let selector_range = selector.text_range();
-        let selector = self
-            .read(evaluator, |inner| inner.eval(&selector, at, true))
+        let dont_cares = DontCares::of_keyword(statement.keyword().unwrap_or_default());
+        let value = |evaluator: &mut Evaluator<'_>, node: &SyntaxNode| {
+            self.read(evaluator, |inner| {
+                inner.eval(node, comparison.context(), true)
+            })
             .value
-            .as_ref()
-            .and_then(integral_bits);
-        let Some(selector) = selector else {
-            return fail(
-                evaluator,
-                selector_range,
-                "the selector of a `case` is not a constant",
-            );
         };
-        let selector = selector.resized(width, sign);
-        for item in items {
-            for pattern in item.patterns() {
-                let candidate = self
-                    .read(evaluator, |inner| inner.eval(&pattern, at, true))
-                    .value
-                    .as_ref()
-                    .and_then(integral_bits)
-                    .ok_or(())?;
-                if case_match(
-                    &selector,
-                    &candidate.resized(width, sign),
-                    x_wildcard,
-                    z_wildcard,
-                ) {
-                    return self.body(evaluator, item.statement());
-                }
-            }
-        }
-        match default
-            .and_then(ast::CaseDefault::cast)
-            .and_then(|default| default.statement())
-        {
-            Some(statement) => self.execute(evaluator, &statement),
-            None => Ok(Flow::Next),
-        }
-    }
-
-    /// A `case` beside a string (IEEE 1800-2017 §12.5, §13.4, §6.16): the
-    /// selector and the expression of each arm are compared in order, by
-    /// their characters as `==` compares them, and the first arm that
-    /// matches runs. Each shall be a string or an integral value, and every
-    /// arm is typed before the selector is read. A string has no bit to
-    /// treat as a don't-care, so `casez` and `casex` read as `case`.
-    fn string_case(
-        &mut self,
-        evaluator: &mut Evaluator<'_>,
-        selector: &SyntaxNode,
-        selector_type: &DataType,
-        statement: &ast::CaseStmt,
-    ) -> Ran {
-        let beside = "shall be a string or an integral value";
-        if *selector_type != DataType::String && !selector_type.is_integral() {
+        let Some(selected) = value(evaluator, &selector) else {
             return fail(
                 evaluator,
                 selector.text_range(),
-                format!(
-                    "the selector of a `case` beside a string {beside}, and this is a {selector_type}"
-                ),
-            );
-        }
-        let mut default = None;
-        let mut items = Vec::new();
-        for arm in statement.arms() {
-            if arm.kind() == SyntaxKind::CASE_DEFAULT {
-                default = Some(arm);
-            } else if let Some(item) = ast::CaseItem::cast(arm) {
-                for pattern in item.patterns() {
-                    let ty = self.read(evaluator, |inner| {
-                        inner.value_of_node(&pattern, SELF, false).ty
-                    });
-                    if ty == DataType::Error {
-                        return Err(());
-                    }
-                    if ty != DataType::String && !ty.is_integral() {
-                        return fail(
-                            evaluator,
-                            pattern.text_range(),
-                            format!(
-                                "an arm of a `case` beside a string {beside}, and this is a {ty}"
-                            ),
-                        );
-                    }
-                }
-                items.push(item);
-            }
-        }
-        let selector_range = selector.text_range();
-        let selector = self
-            .read(evaluator, |inner| inner.eval(selector, SELF, true))
-            .value;
-        let Some(selector) = selector else {
-            return fail(
-                evaluator,
-                selector_range,
                 "the selector of a `case` is not a constant",
             );
         };
-        for item in items {
-            for pattern in item.patterns() {
-                let candidate = self
-                    .read(evaluator, |inner| inner.eval(&pattern, SELF, true))
-                    .value;
-                let Some(candidate) = candidate else {
-                    return Err(());
-                };
-                if strings_equal(&selector, &candidate) == Some(true) {
-                    return self.body(evaluator, item.statement());
-                }
+        for (pattern, item) in items {
+            let candidate = value(evaluator, &pattern).ok_or(())?;
+            if comparison
+                .matches(&selected, &candidate, dont_cares)
+                .ok_or(())?
+            {
+                return self.body(evaluator, item.statement());
             }
         }
-        match default
-            .and_then(ast::CaseDefault::cast)
-            .and_then(|default| default.statement())
-        {
+        match default {
             Some(statement) => self.execute(evaluator, &statement),
             None => Ok(Flow::Next),
         }
@@ -1728,6 +3635,15 @@ impl Frame {
         self.variable_of(evaluator, &path)
     }
 
+    /// Whether the frame's name `name` is a variable the function assigns:
+    /// an argument, a local, the function's own name or a loop variable.
+    fn writable(&self, name: &str) -> bool {
+        matches!(
+            self.bindings.borrow().get(identifier_key(name)),
+            Some(Local::Variable(..) | Local::FunctionResult(..))
+        )
+    }
+
     /// The variable of the frame a path names, and the selects and member
     /// names after the variable's own name, in source order. Only a
     /// variable of the function, its name or a member or an element of one
@@ -1744,14 +3660,7 @@ impl Frame {
             [name] => name,
             // A member of a local, as `s.x`, or of an element of one, as
             // `a[0].x`, is assigned through the local.
-            [base, _, ..]
-                if matches!(
-                    self.bindings.get(identifier_key(base)),
-                    Some(Local::Variable(..) | Local::FunctionResult(..))
-                ) =>
-            {
-                base
-            }
+            [base, _, ..] if self.writable(base) => base,
             _ => {
                 return report(
                     evaluator,
@@ -1760,10 +3669,7 @@ impl Frame {
                 );
             }
         };
-        if !matches!(
-            self.bindings.get(identifier_key(name)),
-            Some(Local::Variable(..) | Local::FunctionResult(..))
-        ) {
+        if !self.writable(name) {
             return report(evaluator, at, invalid_target(name));
         }
         // The selects and member names after the variable's own name.
@@ -1798,7 +3704,7 @@ impl Frame {
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .find_map(|token| token.kind().compound_assignment_operator());
-        let (ty, mut path) = self.selection_path(evaluator, &name, &steps)?;
+        let (ty, mut path) = self.selection_path(evaluator, &name, &steps, operator.is_none())?;
         let new = if let Some(operator) = operator {
             // The left-hand side is read before a pop that is the whole
             // right-hand side removes its element (§7.10.2), as the two
@@ -1831,10 +3737,21 @@ impl Frame {
                 .ok_or(())?
             } else {
                 let rhs = SyntaxElement::Node(value);
-                self.read(evaluator, |inner| {
-                    inner.assignment_operator(operator, left, Operand::Expression(&rhs), &ty, true)
-                })?
-                .ok_or(())?
+                let new = self
+                    .read(evaluator, |inner| {
+                        inner.assignment_operator(
+                            operator,
+                            left,
+                            Operand::Expression(&rhs),
+                            &ty,
+                            true,
+                        )
+                    })?
+                    .ok_or(())?;
+                // A pop written inside the right-hand side may have
+                // shortened the queue the left-hand side selects from.
+                self.refit(&name, &mut path);
+                new
             }
         } else {
             let new = self.value_of(evaluator, &value, Some(&ty))?;
@@ -1878,7 +3795,7 @@ impl Frame {
         // What stands before the method's own name names the string.
         let (name, mut steps) = self.variable_of(evaluator, &callee)?;
         steps.pop();
-        let (ty, path) = self.selection_path(evaluator, &name, &steps)?;
+        let (ty, path) = self.selection_path(evaluator, &name, &steps, false)?;
         if ty != DataType::String {
             return report(
                 evaluator,
@@ -1907,6 +3824,133 @@ impl Frame {
             .map(|_| Some(Flow::Next))
     }
 
+    /// A call a statement of a constant function makes and does without the
+    /// value of (IEEE 1800-2017 §13.4, A.6.10), written `f(x);` or
+    /// `void'(f(x));`. A method that updates the frame is tried first, then
+    /// a function the scope knows, and a method of a local array that is
+    /// neither is reported where it stands. `Ok(None)` when the call is none
+    /// of these: the statement reports it in its own words.
+    fn discarded_call(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        call: &ast::Call,
+    ) -> Result<Option<Flow>, ()> {
+        // A method of a string that writes it is called as a statement
+        // (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15).
+        if let Some(flow) = self.method_statement(evaluator, call)? {
+            return Ok(Some(flow));
+        }
+        // A call of a function the scope knows is a statement too: the
+        // function runs and its value is done without (IEEE 1800-2017
+        // §13.4, A.6.10).
+        let callee = call.callee();
+        if self.call_statement(
+            evaluator,
+            call.syntax(),
+            callee.clone(),
+            call.args().as_ref(),
+        )? {
+            return Ok(Some(Flow::Next));
+        }
+        if let Some(callee) = callee {
+            if self.array_method(evaluator, &callee)? {
+                return Err(());
+            }
+        }
+        Ok(None)
+    }
+
+    /// A call of a function the scope knows, written as a statement (IEEE
+    /// 1800-2017 §13.4, A.6.10): `f(x);`, `void'(f(x));` or `f;`. The
+    /// function runs as a call read for a value runs, and the value it
+    /// gives is done without; a function declared `void` is called this way
+    /// alone. `Ok(false)` when the callee names no function of the scope:
+    /// a task, a system call and a method keep their own diagnostics.
+    fn call_statement(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        at: &SyntaxNode,
+        callee: Option<ast::PathExpr>,
+        args: Option<&ast::ArgList>,
+    ) -> Result<bool, ()> {
+        if !at.language().is_systemverilog() {
+            return Ok(false);
+        }
+        let Some(function) = self.called_function(evaluator, callee) else {
+            return Ok(false);
+        };
+        // A callee that reports an error where it runs ends where it stands,
+        // and its own caller gives no value: both end this function too.
+        let errors = evaluator.diags.error_count();
+        let evaluated = self.read(evaluator, |inner| inner.call_at(at, &function, args, true));
+        if evaluated.ty == DataType::Error || evaluator.diags.error_count() != errors {
+            return Err(());
+        }
+        Ok(true)
+    }
+
+    /// [`Self::call_statement`] where no value is read: the call is checked
+    /// with each argument in the type of its port, as a call read for a
+    /// value is. `Ok(false)` when the callee names no function.
+    fn check_call_statement(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        mode: FrameMode,
+        at: &SyntaxNode,
+        callee: Option<ast::PathExpr>,
+        args: Option<&ast::ArgList>,
+    ) -> Result<bool, ()> {
+        let Some(function) = self.called_function(evaluator, callee) else {
+            return Ok(false);
+        };
+        if !at.language().is_systemverilog() {
+            let name = function.name().unwrap_or_default();
+            return report(
+                evaluator,
+                at.text_range(),
+                format!("a call of `{name}` in a constant function"),
+            );
+        }
+        let evaluated = self.read_for_check(evaluator, mode, |inner| {
+            inner.call_at(at, &function, args, false)
+        });
+        if evaluated.ty == DataType::Error {
+            return Err(());
+        }
+        Ok(true)
+    }
+
+    /// The function the callee of a statement names, `None` for a system
+    /// call, a task, a method or a name the scope does not know.
+    fn called_function(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        callee: Option<ast::PathExpr>,
+    ) -> Option<ast::FunctionDecl> {
+        let callee = callee?;
+        if callee.is_system() {
+            return None;
+        }
+        let segments: Vec<String> = callee.segments().collect();
+        let names: Vec<&str> = segments.iter().map(String::as_str).collect();
+        self.read(evaluator, |inner| inner.scope.function(&names))
+    }
+
+    /// Methods that update the frame when the result of the call is discarded.
+    fn method_statement(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        call: &ast::Call,
+    ) -> Result<Option<Flow>, ()> {
+        if let Some(flow) = self.string_method(evaluator, call)? {
+            return Ok(Some(flow));
+        }
+        if let Some(flow) = self.array_write(evaluator, call)? {
+            return Ok(Some(flow));
+        }
+        self.iterator_statement(evaluator, call)
+    }
+
     /// Reports a deferred or invalid method in a statement on a local
     /// array. Supported methods fall through to the ordinary call handling.
     fn array_method(
@@ -1921,16 +3965,13 @@ impl Frame {
         let [base, _, ..] = segments.as_slice() else {
             return Ok(false);
         };
-        if !matches!(
-            self.bindings.get(identifier_key(base)),
-            Some(Local::Variable(..) | Local::FunctionResult(..))
-        ) {
+        if !self.writable(base) {
             return Ok(false);
         }
         let steps = value_selections(callee.syntax(), 1)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|(range, message)| evaluator.diags.error(range, message))?;
-        let (ty, _) = self.selection_path(evaluator, base, &steps[..steps.len() - 1])?;
+        let (ty, _) = self.selection_path(evaluator, base, &steps[..steps.len() - 1], false)?;
         let text = identifier_key(method.first_token_text().unwrap_or_default());
         if ty.array().is_none() {
             return Ok(false);
@@ -1946,8 +3987,19 @@ impl Frame {
                     if writing.pops() {
                         "a queue"
                     } else {
-                        "a dynamic array or a queue"
+                        array_receiver(&ty)
                     }
+                ),
+            );
+            return Ok(true);
+        }
+        if ArrayMethod::iterates_name(text) {
+            evaluator.diags.error(
+                method.text_range(),
+                format!(
+                    "`{text}` is a method of {}: call it with parentheses and its required \
+                     arguments",
+                    array_receiver(&ty)
                 ),
             );
             return Ok(true);
@@ -2021,6 +4073,221 @@ impl Frame {
         Ok(Some((popped.ok_or(())?, element)))
     }
 
+    /// `q.pop_front()` or `q.pop_back()` as an operand of a larger
+    /// expression of the function, read where it is written, before the
+    /// selects of its receiver and the operands after it are read: the
+    /// queue loses the element and the call gives it, in its type (IEEE
+    /// 1800-2017 §7.10.2). `Ok(None)` when the call pops no queue a
+    /// variable of the function holds.
+    fn pop_operand(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        call: &ast::Call,
+    ) -> Result<Option<Evaluated>, ()> {
+        if let Some(read) = self.read_only_pop(evaluator, call) {
+            return Ok(Some(read));
+        }
+        let Some(writing) = self.array_call(evaluator, call)? else {
+            return Ok(None);
+        };
+        if !writing.method.pops() {
+            return Ok(None);
+        }
+        let range = call.syntax().text_range();
+        let popped = self.write_array(evaluator, &writing, range)?;
+        let element = writing
+            .ty
+            .array()
+            .map(|array| array.element_type())
+            .ok_or(())?;
+        Ok(Some(Evaluated::new(element, popped)))
+    }
+
+    /// `first`, `last`, `next` or `prev` of an associative array in a
+    /// constant function (IEEE 1800-2017 §7.8): the key the method finds is
+    /// written into the variable that is its argument, a variable of the
+    /// function, or a member or an element of one, and the call gives
+    /// whether one was found. Resolve the argument's selections once,
+    /// then use the target to read the key for `next` or `prev` and to
+    /// write the key the method finds.
+    fn iterator_operand(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        found: &KeyCall<'_>,
+        want: bool,
+    ) -> Evaluated {
+        self.iterator_in_frame(evaluator, found, want)
+            .unwrap_or_else(|()| Evaluator::poison())
+    }
+
+    fn iterator_in_frame(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        found: &KeyCall<'_>,
+        want: bool,
+    ) -> Result<Evaluated, ()> {
+        let KeyCall {
+            method,
+            call,
+            name,
+            receiver,
+            receiver_path,
+        } = *found;
+        // The wildcard index type is refused where the method is read
+        // (`Evaluator::method_call`, §7.8.1): an index type is declared.
+        let Some(ArrayDimension::Associative(index)) =
+            receiver.ty.array().and_then(|array| array.dims.first())
+        else {
+            return Err(());
+        };
+        let index = (**index).clone();
+        let path = evaluator.iterator_target(method, call)?;
+        let at = path.syntax().text_range();
+        let (variable, steps) = self.variable_of(evaluator, &path)?;
+        if !want {
+            let declared =
+                self.read_declarations(evaluator, |inner| inner.type_of_write_target(&path));
+            if !evaluator.check_iterator_assignment(method, &path, &declared, &index) {
+                return Err(());
+            }
+            return Ok(Evaluated::new(DataType::int(), None));
+        }
+        // Declaration-time scopes expose only the types of runtime locals.
+        // An iterator may write a local only while the function is running.
+        if !evaluator
+            .scope
+            .lookup(&[&variable])
+            .is_some_and(|binding| binding.value().is_some())
+        {
+            evaluator
+                .diags
+                .runtime_value_error(at, variable_read(&variable));
+            return Err(());
+        }
+        let (ty, mut target) = self.selection_path(evaluator, &variable, &steps, false)?;
+        self.refit(&variable, &mut target);
+        if !evaluator.check_iterator_assignment(method, &path, &ty, &index) {
+            return Err(());
+        }
+        let from = if matches!(method, ArrayMethod::Next | ArrayMethod::Prev) {
+            Some(
+                self.selected_value(evaluator, &variable, &target, at)?
+                    .convert_to(&index),
+            )
+        } else {
+            None
+        };
+        // The argument's selectors may have created an entry in the
+        // receiver. Read its current value through the saved selections.
+        let current = receiver_path.map(|path| path.read(evaluator));
+        let receiver = current.as_ref().unwrap_or(receiver);
+        let Some(Value::Assoc(entries, _)) = receiver.value.as_ref() else {
+            return Err(());
+        };
+        let keys = sorted_keys(entries);
+        let found = iterated_key(method, &keys, from.as_ref());
+        // An argument whose selects reach no element takes no key, as an
+        // assignment to it gives none a value.
+        if let Some(key) = found.clone().filter(|_| target.reaches()) {
+            self.store(
+                evaluator,
+                &variable,
+                &target,
+                key.convert_to(&ty),
+                name.text_range(),
+            )?;
+        }
+        // An argument of an integral type smaller than the index type takes
+        // the key truncated to fit it, and the method gives -1 in place of
+        // 1 (IEEE 1800-2017 §7.9.8). The two types decide, whether or not
+        // the key found fits the argument.
+        let status = match found {
+            Some(_) if narrower_than_index(&ty, &index) => -1,
+            Some(_) => 1,
+            None => 0,
+        };
+        Ok(Evaluated::new(
+            DataType::int(),
+            Some(Value::int(status, 32, Sign::Signed)),
+        ))
+    }
+
+    /// A statement that calls `first`, `last`, `next` or `prev` of an
+    /// associative array of the function (IEEE 1800-2017 §7.8),
+    /// `a.first(s);` or `void'(a.next(s));`: the call is read as an operand
+    /// of an expression is, and the bit it gives is done without.
+    /// `Ok(None)` when the call is not one.
+    fn iterator_statement(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        call: &ast::Call,
+    ) -> Result<Option<Flow>, ()> {
+        let Some(callee) = call.callee() else {
+            return Ok(None);
+        };
+        let Some(method) = dotted_method_name(&callee) else {
+            return Ok(None);
+        };
+        if !ArrayMethod::iterates_name(identifier_key(
+            method.first_token_text().unwrap_or_default(),
+        )) {
+            return Ok(None);
+        }
+        self.read(evaluator, |inner| inner.evaluate(call.syntax(), None))
+            .ok_or(())?;
+        Ok(Some(Flow::Next))
+    }
+
+    /// `q.pop_front()` or `q.pop_back()` of a `const` queue of the function,
+    /// read where an operand is evaluated without being run, as the argument
+    /// of `$bits` is for a string: the element the call names, the queue
+    /// untouched. A `const` variable is never written, and a pop a body
+    /// runs is rejected where the body is checked. `None` when the call is
+    /// no such pop.
+    fn read_only_pop(&self, evaluator: &mut Evaluator<'_>, call: &ast::Call) -> Option<Evaluated> {
+        let callee = call.callee()?;
+        let method = dotted_method_name(&callee)?;
+        let base = callee.name()?;
+        if !matches!(
+            self.bindings.borrow().get(identifier_key(base)),
+            Some(Local::ReadOnly(_))
+        ) {
+            return None;
+        }
+        let receiver = evaluator.path_before(&callee, SELF, true, Some(&method));
+        if receiver.ty == DataType::Error {
+            return Some(receiver);
+        }
+        let text = method.first_token_text()?;
+        let Some(Method::Array(pop)) = method_of(&receiver.ty, identifier_key(text)) else {
+            return Some(evaluator.error(
+                method.text_range(),
+                format!(
+                    "`{text}` is not a method of a value of type `{}`",
+                    receiver.ty
+                ),
+            ));
+        };
+        if let Err(error) = evaluator.method_arguments(Method::Array(pop), &receiver.ty, call, true)
+        {
+            return Some(error);
+        }
+        let element = receiver.ty.array()?.element_type();
+        let held = match receiver.value {
+            Some(Value::Array(elements)) => {
+                let mut elements = elements.into_iter();
+                let popped = if pop == ArrayMethod::PopFront {
+                    elements.next()
+                } else {
+                    elements.next_back()
+                };
+                popped.or_else(|| Value::initial(&element))
+            }
+            _ => None,
+        };
+        Some(Evaluated::new(element, held))
+    }
+
     /// What a call of a method that writes an array names (IEEE 1800-2017
     /// §7.5, §7.10.2), as an [`ArrayCall`]. `Ok(None)` when the call names
     /// no such method. An element a select appends to a queue is not read
@@ -2028,7 +4295,7 @@ impl Frame {
     /// is not settled by the standard, and Verilator 5.054 reads it another
     /// way.
     fn array_call(
-        &mut self,
+        &self,
         evaluator: &mut Evaluator<'_>,
         call: &ast::Call,
     ) -> Result<Option<ArrayCall>, ()> {
@@ -2046,22 +4313,24 @@ impl Frame {
         let [base, _, ..] = segments.as_slice() else {
             return Ok(None);
         };
-        if !matches!(
-            self.bindings.get(identifier_key(base)),
-            Some(Local::Variable(..) | Local::FunctionResult(..))
-        ) {
+        if !self.writable(base) {
             return Ok(None);
         }
         let (name, mut steps) = self.variable_of(evaluator, &callee)?;
         steps.pop();
-        let (ty, path) = self.selection_path(evaluator, &name, &steps)?;
+        let (ty, path) = self.selection_path(evaluator, &name, &steps, false)?;
         let Some(Method::Array(method)) = method_of(&ty, text) else {
             return Ok(None);
         };
         if !method.writes() {
             return Ok(None);
         }
-        if path.parts.iter().any(Part::appends) {
+        if path
+            .parts
+            .iter()
+            .take_while(|part| !part.missing())
+            .any(|part| matches!(part, Part::Append(..)))
+        {
             evaluator.diags.unsupported(
                 callee.syntax().text_range(),
                 "a method that writes an array through a select that appends an element to a \
@@ -2096,7 +4365,7 @@ impl Frame {
     /// queue holds none. A path that reaches no element writes nothing.
     /// `None` when the method gives no element.
     fn write_array(
-        &mut self,
+        &self,
         evaluator: &mut Evaluator<'_>,
         writing: &ArrayCall,
         range: TextRange,
@@ -2111,97 +4380,17 @@ impl Frame {
         let Some(array) = ty.array() else {
             return Err(());
         };
-        // A bounded queue keeps its first `bound + 1` elements (§7.10.3).
-        let capacity = match array.dims.first() {
-            Some(ArrayDimension::Queue { bound: Some(bound) }) => {
-                Some(usize::try_from(bound.saturating_add(1)).unwrap_or(usize::MAX))
-            }
-            _ => None,
-        };
-        let default = Value::initial(&array.element_type());
-        let none = match (method.pops(), &default) {
-            (true, Some(default)) => Some(default.clone()),
-            _ => None,
-        };
-        if !self.variable_has_value(name) {
-            if path.reaches() {
-                return report(
-                    evaluator,
-                    range,
-                    format!("the array `{name}` has no constant value to update"),
-                );
-            }
-            // A select that names no element takes nothing from the write.
-            return Ok(none);
-        }
-        // The width a variable-size array stores is the sum of what its
-        // elements store, as `AggregateSize::replace` counts it.
         let element = array.element_type();
-        let bits = |value: &Value| value.unaccounted_bits_of(&element, false);
-        // What the variable holds now is charged before the write, so that
-        // a variable nothing has charged yet starts from what it holds.
-        self.charge_array(evaluator, name, 0, range)?;
-        let written = match self.elements_at(name, path) {
-            Some(elements) => array_written(*method, elements, args, capacity, default, bits),
-            None => Ok((none, 0)),
+        let pop_default = || {
+            if method.pops() {
+                Value::initial(&element)
+            } else {
+                None
+            }
         };
-        if written.is_err() {
-            return report(
-                evaluator,
-                range,
-                "the array element has no default constant value",
-            );
-        }
-        let (popped, added) = written?;
-        self.charge_array(evaluator, name, added, range)?;
-        Ok(popped)
-    }
-
-    /// Whether the variable `name` holds a value a write can update.
-    fn variable_has_value(&self, name: &str) -> bool {
-        self.binding(name).and_then(Binding::value).is_some()
-    }
-
-    /// The elements of the unpacked array the selects of `path` reach in
-    /// the variable `name`, when each of them reaches a part its value
-    /// holds and the last one an array.
-    fn elements_at(&mut self, name: &str, path: &Target) -> Option<&mut Vec<Value>> {
-        let Some(Local::Variable(binding, _) | Local::FunctionResult(binding, _)) =
-            self.bindings.get_mut(identifier_key(name))
-        else {
-            return None;
-        };
-        let Binding::Value { value: slot, .. } = binding else {
-            return None;
-        };
-        let mut current = slot.as_mut()?;
-        for part in &path.parts {
-            current = match (part, current) {
-                (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position)?,
-                (Part::Last { .. }, Value::Array(elements)) => elements.last_mut()?,
-                (Part::Member(index), Value::Struct(members)) => members.get_mut(*index)?,
-                _ => return None,
-            };
-        }
-        match current {
-            Value::Array(elements) => Some(elements),
-            _ => None,
-        }
-    }
-
-    /// Charges what a method's write adds to the width of the constant the
-    /// variable `name` holds, as `store` charges an element a write appends
-    /// to a queue. A variable nothing has charged yet is charged for what
-    /// it holds now first.
-    fn charge_array(
-        &mut self,
-        evaluator: &mut Evaluator<'_>,
-        name: &str,
-        added: i128,
-        range: TextRange,
-    ) -> Result<(), ()> {
+        let mut bindings = self.bindings.borrow_mut();
         let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
-            self.bindings.get_mut(identifier_key(name))
+            bindings.get_mut(identifier_key(name))
         else {
             return Err(());
         };
@@ -2212,16 +4401,139 @@ impl Frame {
         else {
             return Err(());
         };
-        if size.is_none() {
-            *size = Some(AggregateSize::of(declared, slot.as_ref().ok_or(())?));
-        }
-        let Some(size) = size.as_mut() else {
-            return Err(());
+        let Some(mut current) = slot.as_mut() else {
+            if path.reaches() {
+                return report(
+                    evaluator,
+                    range,
+                    format!("the array `{name}` has no constant value to update"),
+                );
+            }
+            return Ok(pop_default());
         };
-        if let Err(message) = size.grow_by(added) {
-            return report(evaluator, range, message);
+        let size = size.get_or_insert_with(|| AggregateSize::of(declared, current));
+        for part in &path.parts {
+            let next = match (part, current) {
+                (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position),
+                (Part::Last { .. }, Value::Array(elements)) => elements.last_mut(),
+                (Part::Member(index), Value::Struct(members)) => members.get_mut(*index),
+                (Part::Key(Some(key), ty), Value::Assoc(entries, default)) => {
+                    Some(match Value::entry_position(entries, key) {
+                        Some(position) => &mut entries[position].1,
+                        None => {
+                            Self::insert_default_entry(entries, default.as_deref(), key, ty, size)
+                                .map_err(|message| evaluator.diags.error(range, message))?
+                        }
+                    })
+                }
+                _ => None,
+            };
+            let Some(next) = next else {
+                checked_total(size.bits, "the constant")
+                    .map_err(|message| evaluator.diags.error(range, message))?;
+                return Ok(pop_default());
+            };
+            current = next;
         }
-        Ok(())
+        let (popped, added) = match current {
+            Value::Assoc(entries, _) => {
+                let key = args.first().and_then(Option::as_ref);
+                (None, -Self::delete_entries(entries, key, &element))
+            }
+            Value::Array(elements) => {
+                // A bounded queue keeps its first `bound + 1` elements (§7.10.3).
+                let capacity = match array.dims.first() {
+                    Some(ArrayDimension::Queue { bound: Some(bound) }) => {
+                        Some(usize::try_from(bound.saturating_add(1)).unwrap_or(usize::MAX))
+                    }
+                    _ => None,
+                };
+                array_written(*method, elements, args, capacity, pop_default(), |value| {
+                    value.unaccounted_bits_of(&element, false)
+                })
+                .map_err(|_| {
+                    evaluator
+                        .diags
+                        .error(range, "the array element has no default constant value")
+                })?
+            }
+            _ => return Err(()),
+        };
+        size.grow_by(added)
+            .map_err(|message| evaluator.diags.error(range, message))?;
+        Ok(popped)
+    }
+
+    /// Remove the selected entries and return the width they occupied (§7.8).
+    fn delete_entries(
+        entries: &mut Vec<(Value, Value)>,
+        key: Option<&Value>,
+        ty: &DataType,
+    ) -> i128 {
+        if key.is_some_and(Value::is_unknown) {
+            return 0;
+        }
+        let mut removed = 0;
+        entries.retain(|(stored, value)| {
+            if key.is_none_or(|key| Value::key_names(key, stored)) {
+                removed += Value::entry_bits(stored, value, ty);
+                false
+            } else {
+                true
+            }
+        });
+        removed as i128
+    }
+
+    /// A write through a key creates and charges its default element once
+    /// (§7.8): the value the `default` of an assignment pattern gave the
+    /// array, where one did, as a read of the key takes it (§10.9), and the
+    /// default value of the element type otherwise.
+    /// Check the total width after the write: it can shrink the copied default.
+    fn insert_default_entry<'a>(
+        entries: &'a mut Vec<(Value, Value)>,
+        default: Option<&Value>,
+        key: &Value,
+        ty: &DataType,
+        size: &mut AggregateSize,
+    ) -> Result<&'a mut Value, String> {
+        // A new entry can only add to its enclosing array, even if the
+        // operation about to run removes most of the entry's initial value.
+        checked_total(size.bits, "the constant")?;
+        let initial = default
+            .cloned()
+            .or_else(|| Value::initial(ty))
+            .ok_or_else(|| "the array element has no default constant value".to_owned())?;
+        size.bits += Value::entry_bits(key, &initial, ty);
+        entries.push((key.clone(), initial));
+        Ok(&mut entries.last_mut().expect("just added").1)
+    }
+
+    /// The length of a dynamic array or queue reached by these selects. In
+    /// a new entry or appended element, every variable-size array starts empty.
+    fn variable_array_len(&self, name: &str, parts: &[Part]) -> Option<usize> {
+        let bindings = self.bindings.borrow();
+        let mut current = bindings.get(identifier_key(name))?.binding().value()?;
+        for part in parts {
+            let next = match (part, current) {
+                (Part::Element(position), Value::Array(elements)) => elements.get(*position),
+                (Part::Last { .. }, Value::Array(elements)) => elements.last(),
+                (Part::Key(key, _), Value::Assoc(entries, default)) => {
+                    Value::entry_or_default(entries, default, key.as_ref())
+                }
+                (Part::Append(..) | Part::Missing(_), _) => None,
+                (Part::Member(index), Value::Struct(members)) => members.get(*index),
+                _ => return None,
+            };
+            // Below a select that reads its element's default, all queues
+            // and dynamic arrays are empty, including those inside aggregates.
+            let Some(next) = next else { return Some(0) };
+            current = next;
+        }
+        match current {
+            Value::Array(elements) => Some(elements.len()),
+            _ => None,
+        }
     }
 
     /// Resolve each select and each member name once, using the type the
@@ -2229,36 +4541,33 @@ impl Frame {
     /// struct, then the bits of the integral value they lead to. A member of
     /// a packed struct is a part select of its bits. The next index of a
     /// queue with room to grow selects a new element. Further selections
-    /// apply to its default value.
+    /// apply to its default value. Where `slice` is set, a slice of a queue
+    /// as the last select is what the assignment writes (IEEE 1800-2017
+    /// §7.10.1). The right-hand side is read in the type of an unbounded
+    /// queue of the same elements so its length is preserved.
     fn selection_path(
         &self,
         evaluator: &mut Evaluator<'_>,
         name: &str,
         steps: &[SyntaxNode],
+        slice: bool,
     ) -> Result<(DataType, Target), ()> {
-        let mut ty = self.binding(name).and_then(Binding::ty).ok_or(())?.clone();
+        let mut ty = self.declared(name).ok_or(())?;
         let mut path = Target::default();
-        let mut reached = self.binding(name).and_then(Binding::value);
-        let mut in_new_element = false;
-        for step in steps {
+        // A bit select leaves one bit, which no select writes again (IEEE
+        // 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1).
+        let mut bit = false;
+        for (position, step) in steps.iter().enumerate() {
             let member = step.kind() == SyntaxKind::PATH_NAME;
-            if !member
-                && ty.array().is_some_and(|array| {
-                    matches!(
-                        array.dims.first(),
-                        Some(ArrayDimension::Any | ArrayDimension::Associative(_))
-                    )
-                })
-            {
-                evaluator.diags.unsupported(
+            if bit && !member {
+                return report(
+                    evaluator,
                     step.text_range(),
-                    format!(
-                        "an element write to the associative array `{name}` of type `{ty}` \
-                         in a constant function"
-                    ),
+                    "a bit select reads one bit, which no select writes again",
                 );
-                return Err(());
             }
+            bit = false;
+            let packed = ty.is_integral() && !member;
             let selected = self
                 .read(evaluator, |inner| {
                     if member {
@@ -2270,24 +4579,25 @@ impl Frame {
                 .map_err(|_| ())?;
             match selected {
                 Selected::Bits(selection, selected_type) => {
+                    bit = packed
+                        && selected_type.bit_width() == Some(1)
+                        && selected_type.packed_dims().is_empty();
                     path.bits.push(selection);
                     ty = selected_type;
                 }
                 Selected::Element(position) => {
                     let array = ty.array().expect("an array");
                     let element = array.element_type();
-                    // Below an append, a dynamic array or queue in the new
-                    // element's default value starts empty (§7.5.1, §7.10.2).
-                    let len = match reached {
-                        Some(Value::Array(elements)) => Some(elements.len()),
-                        _ if in_new_element => Some(0),
+                    let len = match array.dims.first() {
+                        Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
+                            self.variable_array_len(name, &path.parts)
+                        }
                         _ => None,
                     };
                     let part = match (position, len, array.dims.first()) {
                         (Some(pos), Some(len), Some(ArrayDimension::Queue { bound }))
                             if pos == len && bound.is_none_or(|b| (pos as i128) <= b) =>
                         {
-                            in_new_element = true;
                             Part::Append(pos, element.clone())
                         }
                         (
@@ -2303,12 +4613,16 @@ impl Frame {
                 }
                 Selected::Last => {
                     let element = ty.array().expect("a queue").element_type();
-                    let empty =
-                        matches!(reached, Some(Value::Array(elements)) if elements.is_empty());
+                    let empty = self.variable_array_len(name, &path.parts) == Some(0);
                     path.parts.push(Part::Last {
                         ty: element.clone(),
                         empty,
                     });
+                    ty = element;
+                }
+                Selected::Key(key) => {
+                    let element = ty.array().expect("an array").element_type();
+                    path.parts.push(Part::Key(key, element.clone()));
                     ty = element;
                 }
                 Selected::Member(index, member_type) => {
@@ -2319,13 +4633,32 @@ impl Frame {
                     path.parts.push(Part::StringByte(index));
                     ty = DataType::Vector(VectorType::scalar(ElementType::Byte));
                 }
+                // A slice is a value of its own, not part of a variable
+                // the function can write (§7.10.1), but as the last select
+                // of what an assignment writes it gives the queue's elements
+                // the right-hand side holds.
+                Selected::Slice(low, high) => {
+                    if !slice || position + 1 != steps.len() || !path.bits.is_empty() {
+                        evaluator.diags.unsupported(
+                            step.text_range(),
+                            "a slice of a queue as what a method is called on, as a select of \
+                             the left-hand side that another follows, or as what a compound \
+                             assignment or an increment writes",
+                        );
+                        return Err(());
+                    }
+                    path.parts.push(Part::Slice(SliceTarget {
+                        low,
+                        high,
+                        range: step.text_range(),
+                    }));
+                    // Keep all source elements until write_slice checks
+                    // their count. Only the outer queue bound is removed.
+                    if let DataType::Array(array) = &mut ty {
+                        array.dims[0] = ArrayDimension::Queue { bound: None };
+                    }
+                }
             }
-            reached = reached.and_then(|value| match (path.parts.last(), value) {
-                (Some(Part::Element(position)), Value::Array(elements)) => elements.get(*position),
-                (Some(Part::Last { .. }), Value::Array(elements)) => elements.last(),
-                (Some(Part::Member(index)), Value::Struct(members)) => members.get(*index),
-                _ => None,
-            });
         }
         Ok((ty, path))
     }
@@ -2340,10 +4673,13 @@ impl Frame {
     /// element it holds now, as Verilator 5.054 reads the left-hand side's
     /// `$` after the right-hand side.
     fn refit(&self, name: &str, path: &mut Target) {
-        let Some(mut ty) = self.binding(name).and_then(Binding::ty).cloned() else {
+        let Some(mut ty) = self.declared(name) else {
             return;
         };
-        let mut reached = self.binding(name).and_then(Binding::value);
+        let bindings = self.bindings.borrow();
+        let mut reached = bindings
+            .get(identifier_key(name))
+            .and_then(|local| local.binding().value());
         for part in &mut path.parts {
             match part {
                 Part::Element(position) | Part::Append(position, _) => {
@@ -2384,6 +4720,19 @@ impl Frame {
                     reached = elements.last();
                     ty = element;
                 }
+                // A key names the same entry whatever the right-hand side
+                // wrote; a write gives it an entry if it has none.
+                Part::Key(key, _) => {
+                    let Some(array) = ty.array() else {
+                        return;
+                    };
+                    let element = array.element_type();
+                    let Some(Value::Assoc(entries, default)) = reached else {
+                        return;
+                    };
+                    reached = Value::entry_or_default(entries, default, key.as_ref());
+                    ty = element;
+                }
                 Part::Member(index) => {
                     let DataType::Struct(record) = &ty else {
                         return;
@@ -2410,7 +4759,11 @@ impl Frame {
         path: &Target,
         range: TextRange,
     ) -> Result<Value, ()> {
-        let Some(mut value) = self.binding(name).and_then(Binding::value) else {
+        let bindings = self.bindings.borrow();
+        let Some(mut value) = bindings
+            .get(identifier_key(name))
+            .and_then(|local| local.binding().value())
+        else {
             return report(
                 evaluator,
                 range,
@@ -2446,6 +4799,23 @@ impl Frame {
                     }
                 },
                 (Part::Member(index), Value::Struct(members)) => members.get(*index).ok_or(())?,
+                // A key no write has given an element reads the value the
+                // `default` of an assignment pattern gave the array, and
+                // without one the default value of the element type (IEEE
+                // 1800-2017 §7.8, §10.9).
+                (Part::Key(key, ty), Value::Assoc(entries, default)) => {
+                    match Value::entry_or_default(entries, default, key.as_ref()) {
+                        Some(value) => value,
+                        None => {
+                            initial = Value::initial(ty).ok_or_else(|| {
+                                evaluator
+                                    .diags
+                                    .error(range, "the array element has no default constant value")
+                            })?;
+                            &initial
+                        }
+                    }
+                }
                 (Part::StringByte(index), Value::Str(bytes)) => {
                     let (bits, sign) = string_byte(bytes, *index);
                     return path.read_bits(Value::Int(bits, sign));
@@ -2481,7 +4851,7 @@ impl Frame {
         range: TextRange,
     ) -> Ran {
         let (name, steps) = self.target(evaluator, lvalue)?;
-        let (ty, path) = self.selection_path(evaluator, &name, &steps)?;
+        let (ty, path) = self.selection_path(evaluator, &name, &steps, false)?;
         let reaches = path.reaches();
         // A missing element still has a type for the operator to check.
         let selected = reaches
@@ -2512,15 +4882,16 @@ impl Frame {
     /// of its arrays or the member of one of its structs that the selects
     /// and member names reach, or in the packed select of one.
     fn store(
-        &mut self,
+        &self,
         evaluator: &mut Evaluator<'_>,
         name: &str,
         path: &Target,
         value: Value,
         range: TextRange,
     ) -> Ran {
+        let mut bindings = self.bindings.borrow_mut();
         let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
-            self.bindings.get_mut(identifier_key(name))
+            bindings.get_mut(identifier_key(name))
         else {
             return Err(());
         };
@@ -2566,18 +4937,36 @@ impl Frame {
         // changed element.
         if size.is_none()
             && (ty.value_bits().is_none()
-                || matches!(value, Value::Str(_) | Value::Array(_) | Value::Struct(_)))
+                || matches!(
+                    value,
+                    Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..)
+                ))
         {
             *size = Some(AggregateSize::of(ty, current));
         }
         // The type of the part reached, to charge a value at its own width.
         let mut reached_ty = ty.clone();
         let mut parts = path.parts.iter();
-        while let Some(part) = parts.next() {
+        loop {
+            let Some(part) = parts.next() else {
+                if path.bits.is_empty() {
+                    if let Some(size) = size {
+                        size.bits -= current.unaccounted_bits_of(&reached_ty, size.declared);
+                        size.bits += value.unaccounted_bits_of(&reached_ty, size.declared);
+                    }
+                    *current = value;
+                } else {
+                    let Value::Int(base, _) = current else {
+                        return Err(());
+                    };
+                    Selection::store(&path.bits, base, value.bits().ok_or(())?);
+                }
+                break;
+            };
             let inner_ty = match part {
-                Part::Missing(_) => return Ok(Flow::Next),
-                Part::Append(_, ty) => Some(ty.clone()),
-                Part::Element(_) | Part::Last { .. } => {
+                Part::Missing(_) => break,
+                Part::Append(_, ty) | Part::Key(_, ty) => Some(ty.clone()),
+                Part::Element(_) | Part::Last { .. } | Part::Slice(_) => {
                     reached_ty.array().map(|array| array.element_type())
                 }
                 Part::Member(index) => match &reached_ty {
@@ -2589,21 +4978,15 @@ impl Frame {
             reached_ty = inner_ty.unwrap_or(DataType::Error);
             current = match (part, current) {
                 (Part::Append(_, ty), Value::Array(elements)) => {
-                    let mut push = |element: Value| -> Result<(), ()> {
+                    let mut push = |element: Value| {
                         if let Some(size) = size {
-                            let grown = size
-                                .bits
-                                .saturating_add(element.unaccounted_bits_of(ty, size.declared));
-                            checked_total(grown, "the constant")
-                                .map_err(|message| evaluator.diags.error(range, message))?;
-                            size.bits = grown;
+                            size.bits += element.unaccounted_bits_of(ty, size.declared);
                         }
                         elements.push(element);
-                        Ok(())
                     };
                     if parts.as_slice().is_empty() && path.bits.is_empty() {
-                        push(value)?;
-                        return Ok(Flow::Next);
+                        push(value);
+                        break;
                     }
                     let Some(initial) = Value::initial(ty) else {
                         return fail(
@@ -2612,7 +4995,7 @@ impl Frame {
                             "the queue element has no default constant value",
                         );
                     };
-                    push(initial)?;
+                    push(initial);
                     elements.last_mut().expect("just appended")
                 }
                 (Part::Element(position), Value::Array(elements)) => {
@@ -2622,38 +5005,125 @@ impl Frame {
                 // and the write gives none a value (IEEE 1800-2017 §7.10.1).
                 (Part::Last { .. }, Value::Array(elements)) => match elements.last_mut() {
                     Some(last) => last,
-                    None => return Ok(Flow::Next),
+                    None => break,
                 },
                 (Part::Member(index), Value::Struct(members)) => {
                     members.get_mut(*index).ok_or(())?
+                }
+                // A whole-entry write supplies its own initial value. A
+                // partial write starts from what a read would see (§7.8.7).
+                (Part::Key(key, ty), Value::Assoc(entries, default)) => {
+                    let Some(key) = key else {
+                        break;
+                    };
+                    let size = size
+                        .as_mut()
+                        .expect("associative arrays have variable width");
+                    match Value::entry_position(entries, key) {
+                        Some(position) => &mut entries[position].1,
+                        None if parts.as_slice().is_empty() && path.bits.is_empty() => {
+                            size.bits += Value::entry_bits(key, &value, ty);
+                            entries.push((key.clone(), value));
+                            break;
+                        }
+                        None => {
+                            Self::insert_default_entry(entries, default.as_deref(), key, ty, size)
+                                .map_err(|message| evaluator.diags.error(range, message))?
+                        }
+                    }
                 }
                 (Part::StringByte(index), Value::Str(bytes)) => {
                     let (mut byte, _) = string_byte(bytes, *index);
                     Selection::store(&path.bits, &mut byte, value.bits().ok_or(())?);
                     putc(bytes, *index, byte.to_u64().ok_or(())? as u8);
-                    return Ok(Flow::Next);
+                    break;
+                }
+                (Part::Slice(slice), Value::Array(elements)) => {
+                    Self::write_slice(
+                        evaluator,
+                        elements,
+                        *slice,
+                        &value,
+                        &reached_ty,
+                        size.as_mut(),
+                    )?;
+                    break;
                 }
                 _ => return Err(()),
             };
         }
-        if path.bits.is_empty() {
-            if let Some(size) = size {
-                if let Err(message) = size.replace(&reached_ty, current, &value) {
-                    return fail(evaluator, range, message);
-                }
-            }
-            *current = value;
-        } else {
-            let Value::Int(base, _) = current else {
-                return Err(());
-            };
-            Selection::store(&path.bits, base, value.bits().ok_or(())?);
+        if let Some(size) = size {
+            checked_total(size.bits, "the constant")
+                .map_err(|message| evaluator.diags.error(range, message))?;
         }
         Ok(Flow::Next)
+    }
+
+    /// A slice of a queue as the last select of the left-hand side of an
+    /// assignment gives the elements at the indices from its low to its high
+    /// bound those of the right-hand side, a `$` in a bound naming the last
+    /// element the queue holds when the write happens (IEEE 1800-2017
+    /// §7.10.1). The slice lies within the queue and the right-hand side
+    /// gives as many elements as it names. A slice that reaches past the
+    /// elements the queue holds, one whose bounds are reversed and a
+    /// right-hand side of another count are reported as unsupported at the
+    /// slice.
+    fn write_slice(
+        evaluator: &mut Evaluator<'_>,
+        elements: &mut [Value],
+        slice: SliceTarget,
+        value: &Value,
+        element: &DataType,
+        size: Option<&mut AggregateSize>,
+    ) -> Result<(), ()> {
+        let SliceTarget { low, high, range } = slice;
+        let unsupported = |evaluator: &mut Evaluator<'_>| {
+            evaluator.diags.unsupported(
+                range,
+                "a slice of a queue on the left-hand side of an assignment that reaches past \
+                 the elements the queue holds, whose bounds are reversed, or that takes a \
+                 right-hand side of another number of elements than it names",
+            );
+            Err(())
+        };
+        let len = elements.len() as i128;
+        let (Some(low), Some(high)) = (low.index(elements.len()), high.index(elements.len()))
+        else {
+            return unsupported(evaluator);
+        };
+        let count = high
+            .checked_sub(low)
+            .filter(|&width| low >= 0 && high < len && width >= 0)
+            .and_then(|width| usize::try_from(width).ok())
+            .and_then(|width| width.checked_add(1));
+        let Some(count) = count else {
+            return unsupported(evaluator);
+        };
+        let Value::Array(values) = value else {
+            return unsupported(evaluator);
+        };
+        if values.len() != count {
+            return unsupported(evaluator);
+        }
+        let written = low as usize..=high as usize;
+        if let Some(size) = size {
+            // Check the width of the completed write before replacing any
+            // elements. A shrinking element can offset a growing one.
+            let mut added = 0;
+            for (old, new) in elements[written.clone()].iter().zip(values) {
+                added += new.unaccounted_bits_of(element, size.declared) as i128
+                    - old.unaccounted_bits_of(element, size.declared) as i128;
+            }
+            size.grow_by(added)
+                .map_err(|message| evaluator.diags.error(range, message))?;
+        }
+        elements[written].clone_from_slice(values);
+        Ok(())
     }
 }
 
 /// The width reserved for an aggregate and its stored payload.
+#[derive(Clone)]
 struct AggregateSize {
     bits: u128,
     /// Whether a declared width was reserved.
@@ -2680,19 +5150,14 @@ impl AggregateSize {
         self.bits = bits as u128;
         Ok(())
     }
-
-    fn replace(&mut self, ty: &DataType, old: &Value, new: &Value) -> Result<(), String> {
-        let retained = self.bits - old.unaccounted_bits_of(ty, self.declared);
-        let bits = retained + new.unaccounted_bits_of(ty, self.declared);
-        checked_total(bits, "the constant")?;
-        self.bits = bits;
-        Ok(())
-    }
 }
 
 /// What the nested loops of one `foreach` share.
 struct Loops<'a> {
     statement: &'a ast::ForeachStmt,
+    /// The array the header names, whose value the elements of a dynamic
+    /// array or a queue in a later dimension are counted from.
+    array: SyntaxNode,
     /// One slot of the header, in order.
     slots: Vec<Slot>,
     range: TextRange,
@@ -2705,6 +5170,30 @@ enum Slot {
     /// The name of a loop variable, and the range of the dimension it
     /// iterates.
     Variable(SyntaxNode, Range),
+    /// The name of a loop variable over the elements of a dynamic array or
+    /// a queue in a dimension after the first the loop variables name: they
+    /// are counted each time the loop over that dimension starts, at the
+    /// element the loop variables before it select (IEEE 1800-2017 §12.7.5,
+    /// §7.5.1, §7.10.1).
+    Elements(SyntaxNode),
+    /// The name of a loop variable over the keys of an associative array,
+    /// and the index type it has. The keys are read in the order of that
+    /// type when the loop over that dimension starts: once for the first
+    /// dimension the loop variables name, and at each pass of the loop
+    /// before for a later one, from the element the loop variables before
+    /// it select, and are kept for the loop (IEEE 1800-2017 §12.7.5, §7.8).
+    Key(SyntaxNode, DataType),
+}
+
+/// Whether the argument of a key iterator, of type `argument`, is of an
+/// integral type smaller than the index type `index` of its array, so that
+/// the key it takes is truncated (IEEE 1800-2017 §7.9.8). A string, and an
+/// argument as wide as the index type or wider, hold every key.
+fn narrower_than_index(argument: &DataType, index: &DataType) -> bool {
+    match (argument.bit_width(), index.bit_width()) {
+        (Some(argument), Some(index)) => argument < index,
+        _ => false,
+    }
 }
 
 /// A loop variable of a `foreach`, an `int` that holds `index`.
@@ -2718,32 +5207,28 @@ fn loop_variable(index: i128) -> Local {
     )
 }
 
-/// The slots between the brackets of the header of a `foreach`, in order:
-/// the name written in each, or `None` for an empty one, which skips its
-/// dimension.
-fn loop_variable_slots(syntax: &SyntaxNode) -> Vec<Option<SyntaxNode>> {
-    let mut slots = Vec::new();
-    // Whether the next name opens a slot of its own.
-    let mut open = true;
-    let mut header = false;
-    for element in syntax.children_with_tokens() {
-        match element.kind() {
-            SyntaxKind::LBRACKET if !header => header = true,
-            SyntaxKind::RBRACKET if header => break,
-            SyntaxKind::NAME if header => {
-                slots.push(element.into_node());
-                open = false;
-            }
-            SyntaxKind::COMMA if header => {
-                if open {
-                    slots.push(None);
-                }
-                open = true;
-            }
-            _ => {}
-        }
+/// The type a loop variable of a `foreach` over a value of type `ty` has
+/// for the dimension `dimension` (IEEE 1800-2017 §12.7.5): the index type
+/// of an associative array, and `int` for every other dimension; the
+/// wildcard `*` takes no loop variable (§7.8.1), and the header reports one.
+fn loop_variable_type(ty: &DataType, dimension: usize) -> DataType {
+    match unpacked_dimensions(ty).get(dimension) {
+        Some(ArrayDimension::Associative(index)) => (**index).clone(),
+        _ => DataType::int(),
     }
-    slots
+}
+
+/// The unpacked dimensions of a value of type `ty`, outermost first,
+/// through an array type that is the element of another, in the order
+/// `foreach_dimensions` iterates them.
+fn unpacked_dimensions(ty: &DataType) -> Vec<&ArrayDimension> {
+    let mut dimensions = Vec::new();
+    let mut base = ty;
+    while let DataType::Array(array) = base {
+        dimensions.extend(array.dims.iter());
+        base = &array.element;
+    }
+    dimensions
 }
 
 /// One dimension a loop variable of a `foreach` iterates.
@@ -2835,14 +5320,34 @@ enum Part {
     /// A member of an unpacked struct at its index among the declared
     /// members.
     Member(usize),
+    /// The entry of an associative array a key names (IEEE 1800-2017 §7.8),
+    /// in the type of its element. A read takes the element the key names,
+    /// or the default value where no write gave it one; a write gives the
+    /// key an entry. A key that is not known names none.
+    Key(Option<Value>, DataType),
     /// A character of a string. Only packed selects can follow it.
     StringByte(Option<i128>),
+    /// A slice `q[lo:hi]` of a queue as the last select of the left-hand
+    /// side of an assignment (IEEE 1800-2017 §7.10.1).
+    Slice(SliceTarget),
+}
+
+/// The slice of a queue a left-hand side ends with: where it is written and
+/// what its bounds name, a `$` being read from what the queue holds when the
+/// write is stored.
+#[derive(Clone, Copy)]
+struct SliceTarget {
+    low: Bound,
+    high: Bound,
+    range: TextRange,
 }
 
 impl Part {
-    /// An element a write would append to a queue.
-    fn appends(part: &Self) -> bool {
-        matches!(part, Self::Append(..))
+    fn missing(&self) -> bool {
+        matches!(
+            self,
+            Self::Missing(_) | Self::Key(None, _) | Self::Last { empty: true, .. }
+        )
     }
 }
 
@@ -2854,13 +5359,13 @@ impl Target {
         Ok(value)
     }
 
-    /// An append grows the queue even if a later select of the new
-    /// element is out of range. A missing element before it ignores the write.
+    /// An append or a known key can create an element even if a later
+    /// select is out of range. A missing element before it ignores the write.
     fn reaches(&self) -> bool {
         for part in &self.parts {
             match part {
-                Part::Append(..) => return true,
-                Part::Missing(_) | Part::Last { empty: true, .. } => return false,
+                Part::Append(..) | Part::Key(Some(_), _) => return true,
+                part if part.missing() => return false,
                 _ => {}
             }
         }
@@ -2870,20 +5375,6 @@ impl Target {
 
 fn invalid_target(name: &str) -> String {
     format!("a constant function shall only assign its own variables, its arguments and its name, and `{name}` is none of them")
-}
-
-/// A plain assignment supplies the target type of a dynamic-array constructor.
-fn assigned_constructor(node: &SyntaxNode) -> Option<(SyntaxNode, SyntaxNode)> {
-    if !node
-        .children_with_tokens()
-        .any(|child| child.kind() == SyntaxKind::EQ)
-    {
-        return None;
-    }
-    let assign = ast::BlockingAssign::from_syntax(node.clone());
-    let value = assign.value()?;
-    whole_expression::<ast::NewExpr>(&value)?;
-    Some((assign.lvalue()?.expr()?, value))
 }
 
 /// The whole expression, through its wrapper and grouping parentheses.
@@ -2931,4 +5422,51 @@ fn report<T>(
 ) -> Result<T, ()> {
     evaluator.diags.error(range, message);
     Err(())
+}
+
+#[cfg(test)]
+mod tests {
+    use iapyx_syntax::Language;
+
+    use super::*;
+    use crate::typing::scope::MapScope;
+
+    /// An initializer checks every function it calls, so it collects `g`,
+    /// which only the type of an argument of `f` names, for each call of
+    /// `f`: after a type query that read `f` and collects nothing, and for
+    /// a second initializer that starts a list of its own.
+    #[test]
+    fn an_initializer_collects_the_calls_of_argument_types_resolved_before() {
+        let parse = Language::SystemVerilog.parse(
+            "module m;\n\
+             function automatic int g(input int x); return x; endfunction\n\
+             function automatic int f(input logic [(1 ? 8 : g(1))-1:0] a); return 1; endfunction\n\
+             wire [31:0] w = f(1);\nendmodule\n",
+        );
+        assert!(parse.is_ok());
+        let mut diagnostics = Diagnostics::new();
+        let mut scope = MapScope::new();
+        for function in parse.syntax().descendants() {
+            if let Some(function) = ast::FunctionDecl::cast(function) {
+                scope.add_item(&ast::Item::Function(function), &mut diagnostics);
+            }
+        }
+        let call = parse
+            .syntax()
+            .descendants()
+            .filter_map(ast::Call::cast)
+            .find(|call| call.syntax().text() == "f(1)")
+            .unwrap();
+        let (first, second) = (RefCell::default(), RefCell::default());
+        let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+        assert_eq!(evaluator.type_of(call.syntax()), DataType::int());
+        for calls in [&first, &second] {
+            evaluator.initializer_calls = Some(calls);
+            assert_eq!(evaluator.type_of(call.syntax()), DataType::int());
+            let calls = calls.borrow();
+            let names: Vec<_> = calls.iter().filter_map(ast::FunctionDecl::name).collect();
+            assert_eq!(names, ["g", "f"]);
+        }
+        assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    }
 }

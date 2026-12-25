@@ -3,7 +3,8 @@
 //! it came from.
 
 use std::collections::HashMap;
-use std::io;
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -42,9 +43,18 @@ const OPERATORS: &[&str] = &[
 
 /// Reads a file the sources name.
 pub trait Loader {
+    /// Reads a root file named by the caller.
     fn load(&self, path: &Path) -> io::Result<Vec<u8>>;
 
-    /// Whether `include may find a file at `path`.
+    /// Reads a file selected by an include directive. Filesystem loaders can
+    /// restrict which inputs a source file may open. Root and include reads
+    /// are cached separately.
+    fn load_include(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.load(path)
+    }
+
+    /// Whether include lookup finds this path. By default only regular files
+    /// are found. A read error on a found path is reported at the directive.
     fn exists(&self, path: &Path) -> bool {
         path.is_file()
     }
@@ -56,8 +66,57 @@ pub struct FsLoader;
 
 impl Loader for FsLoader {
     fn load(&self, path: &Path) -> io::Result<Vec<u8>> {
-        std::fs::read(path)
+        fs::read(path)
     }
+
+    fn exists(&self, path: &Path) -> bool {
+        // Search passes over directories. Special files are found so the
+        // checked reader can accept the null device or report a read error.
+        fs::metadata(path).is_ok_and(|found| !found.is_dir())
+    }
+
+    fn load_include(&self, path: &Path) -> io::Result<Vec<u8>> {
+        check_include_type(&fs::metadata(path)?)?;
+        let mut options = fs::File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt;
+            // A FIFO substituted after lookup must not block the open.
+            options.custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32);
+        }
+        let mut file = options.open(path)?;
+        let metadata = file.metadata()?;
+        // Validate the opened file as the path could have changed.
+        check_include_type(&metadata)?;
+        let mut bytes = Vec::new();
+        if metadata.is_file() {
+            file.read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    }
+}
+
+fn check_include_type(metadata: &fs::Metadata) -> io::Result<()> {
+    if metadata.is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if metadata.file_type().is_char_device()
+            && fs::metadata("/dev/null").is_ok_and(|null| {
+                null.file_type().is_char_device() && null.rdev() == metadata.rdev()
+            })
+        {
+            return Ok(());
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "include requires a regular file or the null device",
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -156,12 +215,18 @@ struct Cond {
     tick: Origin,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ReadKind {
+    Root,
+    Include,
+}
+
 struct Engine<'a> {
     sources: Sources,
     macros: HashMap<String, Macro>,
     loader: &'a dyn Loader,
     options: &'a Options,
-    loaded: HashMap<PathBuf, FileId>,
+    loaded: HashMap<(PathBuf, ReadKind), FileId>,
     out: String,
     segments: Vec<(usize, Origin)>,
     stack: Vec<Level>,
@@ -178,6 +243,11 @@ struct Engine<'a> {
     /// How many design elements are open around the text being read.
     design_depth: u32,
     last_word: String,
+    /// Whether the text being read continues an escaped identifier (IEEE
+    /// 1800-2023 §5.6.1), which runs to the next white space: no keyword is
+    /// read inside one, and no comment or string literal starts in one. White
+    /// space written to the output ends it.
+    escaped: bool,
     diags: Diagnostics,
     halted: bool,
 }
@@ -203,6 +273,7 @@ impl<'a> Engine<'a> {
             squash: false,
             design_depth: 0,
             last_word: String::new(),
+            escaped: false,
             diags: Diagnostics::new(),
             halted: false,
         }
@@ -248,7 +319,7 @@ impl<'a> Engine<'a> {
     }
 
     fn root(&mut self, path: &Path) {
-        let file = match self.load(path) {
+        let file = match self.load(path, ReadKind::Root) {
             Ok(file) => file,
             Err(message) => {
                 self.diags
@@ -285,6 +356,7 @@ impl<'a> Engine<'a> {
         }
         self.pending = None;
         self.design_depth = 0;
+        self.escaped = false;
         if !self.out.is_empty() && !self.out.ends_with('\n') {
             if let Some((_, origin)) = self.segments.last().copied() {
                 self.push_raw("\n", origin);
@@ -295,18 +367,20 @@ impl<'a> Engine<'a> {
     /// Reads a file and adds it to the sources. A file that cannot be read
     /// is not added: the error names it and says why, for the caller to
     /// report where it asked for the file.
-    fn load(&mut self, path: &Path) -> Result<FileId, String> {
-        if let Some(&file) = self.loaded.get(path) {
+    fn load(&mut self, path: &Path, kind: ReadKind) -> Result<FileId, String> {
+        let key = (path.to_path_buf(), kind);
+        if let Some(&file) = self.loaded.get(&key) {
             return Ok(file);
         }
-        let bytes = self
-            .loader
-            .load(path)
-            .map_err(|error| format!("cannot read {}: {}", path.display(), error))?;
+        let bytes = match kind {
+            ReadKind::Root => self.loader.load(path),
+            ReadKind::Include => self.loader.load_include(path),
+        }
+        .map_err(|error| format!("cannot read {}: {}", path.display(), error))?;
         let text = String::from_utf8(bytes)
             .map_err(|_| format!("{} is not UTF-8 text", path.display()))?;
         let file = self.sources.add_file(path.to_path_buf(), text);
-        self.loaded.insert(path.to_path_buf(), file);
+        self.loaded.insert(key, file);
         Ok(file)
     }
 
@@ -405,6 +479,9 @@ impl<'a> Engine<'a> {
             );
             return;
         }
+        if self.string_depth == 0 && text.bytes().any(scan::is_space_or_newline) {
+            self.escaped = false;
+        }
         let start = self.out.len();
         self.out.push_str(text);
         if self.segments.last().is_none_or(|(_, last)| *last != origin) {
@@ -431,7 +508,11 @@ impl<'a> Engine<'a> {
 
     fn emit_verbatim(&mut self, text: &str, origin: Origin) {
         if self.string_depth == 0 {
-            if text.bytes().any(|byte| byte == b'\n') || text.bytes().all(scan::is_space_or_newline)
+            // White space would end the escaped identifier the text
+            // continues.
+            if self.escaped
+                || text.bytes().any(|byte| byte == b'\n')
+                || text.bytes().all(scan::is_space_or_newline)
             {
                 self.pending = None;
             } else if let Some(origin) = self.pending.take() {
@@ -447,6 +528,10 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Copies `[start..end)` of the top level to the output, without reading
+    /// it for design-element keywords: `step` does that for the source text
+    /// it copies, and a directive that is passed through has none, in its
+    /// arguments or in the comments on its line.
     fn copy(&mut self, start: usize, end: usize) {
         let text = self.top_text();
         let string_literal = text.as_bytes()[start] == b'"';
@@ -460,9 +545,6 @@ impl<'a> Engine<'a> {
             }
         }
         self.set_pos(&Cursor::new(&text, end));
-        if !self.squash {
-            self.note_words(&text[start..end]);
-        }
     }
 
     fn step(&mut self) {
@@ -491,13 +573,25 @@ impl<'a> Engine<'a> {
             self.emit("\\\"", origin);
             return;
         }
-        let length = match byte {
-            b'"' => scan::string_len(rest).0,
-            b'/' => scan::comment_len(rest).map_or(scan::plain_len(rest), |(length, _)| length),
-            _ if scan::is_space_or_newline(byte) => scan::blank_len(rest),
-            _ => scan::plain_len(rest),
+        // A design-element keyword opens or closes one only as a token of the
+        // source. The text of a string literal, of a comment and of a macro
+        // string is copied without being read for one, and so is an escaped
+        // identifier, which runs to the next white space whatever it holds
+        // (IEEE 1800-2023 §5.6.1).
+        let escaped = self.escaped && self.string_depth == 0;
+        let (length, source) = match byte {
+            b'"' if !escaped => (scan::string_len(rest).0, false),
+            b'/' if !escaped => match scan::comment_len(rest) {
+                Some((length, _)) => (length, false),
+                None => (scan::source_len(rest, false), true),
+            },
+            _ if scan::is_space_or_newline(byte) => (scan::blank_len(rest), true),
+            _ => (scan::source_len(rest, escaped), true),
         };
         self.copy(start, start + length);
+        if source && self.string_depth == 0 && !self.squash {
+            self.escaped = self.note_words(&rest[..length], escaped);
+        }
     }
 
     fn pop_level(&mut self) {
@@ -552,10 +646,23 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn note_words(&mut self, text: &str) {
+    /// Reads source text for the keywords that open and close a design
+    /// element. An escaped identifier (IEEE 1800-2023 §5.6.1) is one word
+    /// that is no keyword, whatever it spells; `escaped` says one is open
+    /// where `text` starts. Returns whether one is open where `text` ends.
+    fn note_words(&mut self, text: &str, mut escaped: bool) -> bool {
         let bytes = text.as_bytes();
         let mut index = 0;
         while index < bytes.len() {
+            if escaped || bytes[index] == b'\\' {
+                self.last_word.clear();
+                index += scan::escaped_len(&text[index..]);
+                if index == bytes.len() {
+                    return true;
+                }
+                escaped = false;
+                continue;
+            }
             if scan::is_ident_start(bytes[index]) {
                 let length = scan::identifier_len(&text[index..]);
                 let word = &text[index..index + length];
@@ -573,6 +680,7 @@ impl<'a> Engine<'a> {
                 index += 1;
             }
         }
+        false
     }
 
     fn tick(&mut self) {
@@ -1206,8 +1314,10 @@ impl<'a> Engine<'a> {
         let saved_squash = self.squash;
         let saved_words = std::mem::take(&mut self.last_word);
         let saved_design = self.design_depth;
+        let saved_escaped = self.escaped;
         self.squash = squash;
         self.string_depth = 0;
+        self.escaped = false;
         let saved_conds = std::mem::take(&mut self.conds);
         let depth = self.stack.len();
         self.stack.push(level);
@@ -1230,6 +1340,7 @@ impl<'a> Engine<'a> {
         self.squash = saved_squash;
         self.last_word = saved_words;
         self.design_depth = saved_design;
+        self.escaped = saved_escaped;
         let mut traced = Traced::default();
         for (index, (start, origin)) in segments.iter().enumerate() {
             let end = segments
@@ -1598,7 +1709,7 @@ impl<'a> Engine<'a> {
                 self.error(origin, format!("cannot find the include file `{}`", name.1));
                 None
             }
-            Some(path) => match self.load(&path) {
+            Some(path) => match self.load(&path, ReadKind::Include) {
                 Ok(file) => Some(file),
                 Err(message) => {
                     self.error(origin, message);

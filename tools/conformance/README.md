@@ -109,7 +109,14 @@ and never passed through a shell; an executable named relative to the
 repository root is looked up from where the runner was started, not from the
 test's scratch directory. `--version-command` records the simulator's
 version in the results; `--unsupported-regex` adds a pattern that marks a
-failing step as unsupported.
+failing step as unsupported. `--unsupported-exit STATUS` names an exit
+status, from 1 to 255, that marks one: a step that exits with it is
+unsupported whatever it printed, and any other nonzero exit is read as
+without the option. A simulator that keeps one exit status for what it does
+not support yet then needs no pattern, which would follow the wording of its
+messages and could match a file name or text quoted from the source. The
+results record both under `options`, the patterns as `unsupported` and the
+status as `unsupported_exit`, `null` when none is named.
 
 ### What an outcome means
 
@@ -117,7 +124,7 @@ failing step as unsupported.
 |---|---|
 | `pass` | Did what the test asks of it: a test that should pass was accepted and its simulation ended cleanly; a test that `:should_fail_because:` declares illegal was rejected. |
 | `fail` | Ran a test that should pass and it did not end cleanly: a nonzero exit, a `$stop`, or an `:assert:` line that read false. Also a test that should fail and was accepted. |
-| `unsupported` | Could not build the test, or said it cannot support it. |
+| `unsupported` | Could not build the test, or said it cannot support it: in what a failing step printed, or by the exit status `--unsupported-exit` names. |
 | `timeout` | Exceeded `--build-timeout` or the test's `:timeout:` (`--timeout` when it names none). |
 
 A simulator that is killed by a signal never passes a test, whichever phase
@@ -201,6 +208,30 @@ At the pinned revision all 100 pass; the `pinned-oracles` CI job runs this
 after fetching the suite. The same selection through `iverilog -E` and
 `verilator -E` passes 98 and 96.
 
+### The front end's tests
+
+The tests typed `parsing` and `elaboration` need no simulation either. The
+`iapyx` command takes a test's files through preprocessing, parsing and
+elaboration as one design and stops after the stage it is asked for, so
+each selection runs through it with the stage of its type:
+
+```sh
+cargo build -p iapyx
+tools/conformance/conformance run --type parsing --name iapyx --unsupported-exit 3 \
+    --run "target/debug/iapyx --stop-after parsing -I{include} -D{defines} {sources}"
+tools/conformance/conformance run --type elaboration --name iapyx --unsupported-exit 3 \
+    --run "target/debug/iapyx --stop-after elaboration -I{include} -D{defines} {sources}"
+```
+
+`iapyx` exits 0 for a design it accepts, 1 for one it rejects and 3 when at
+least one of the errors is a construct it does not read yet, whatever other
+errors come with it; `--unsupported-exit 3` reads that status, so neither
+run takes an `--unsupported-regex`. A test the suite expects to be accepted
+is then `unsupported` when it waits on such a construct and a `fail` when
+iapyx rejects it. Neither run is `--strict`: elaboration does not read every
+construct yet, and what it reads is tracked by language section in
+[`docs/elaboration-coverage.md`](../../docs/elaboration-coverage.md).
+
 ### Elaboration's tests
 
 The tests typed `elaboration` that carry the tags of IEEE 1800 §6.20.2 to
@@ -266,3 +297,8 @@ self-checking test prints, and the `conf/runners/libs.json` list of libraries
 a tag needs. A copyleft suite is never read to write an adapter for it: it
 would be fetched by pinned reference and run as external programs, under the
 spec route in `CONTRIBUTING.md`.
+
+The tests hold the tree to this: no tracked `.sv` or `.svh` file, except under
+`site/presets/`, which holds the web workbench's own demo sources. Another
+first-party location is added to `FIRST_PARTY_SV` in
+[`tests/test_baselines.py`](tests/test_baselines.py) and named here.

@@ -57,6 +57,31 @@ pub fn plain_len(text: &str) -> usize {
     index
 }
 
+/// The rest of an escaped identifier at the start of `text`: up to the white
+/// space that ends it (IEEE 1800-2023 §5.6.1) or to a backtick, which the
+/// preprocessor reads. Whatever the identifier holds, no string and no
+/// comment starts in it.
+pub fn escaped_len(text: &str) -> usize {
+    text.bytes()
+        .take_while(|&byte| byte != b'`' && !is_space_or_newline(byte))
+        .count()
+}
+
+/// The run of source text at the start of `text`, as `plain_len` measures it,
+/// except that an escaped identifier runs on to its white space over a quote
+/// and the start of a comment: a keyword spelled inside one is part of its
+/// name. `escaped` says the run starts inside one.
+pub fn source_len(text: &str, escaped: bool) -> usize {
+    if escaped {
+        return escaped_len(text);
+    }
+    let plain = plain_len(text);
+    let open = text[..plain]
+        .rsplit_once('\\')
+        .is_some_and(|(_, after)| !after.bytes().any(is_space_or_newline));
+    plain + if open { escaped_len(&text[plain..]) } else { 0 }
+}
+
 /// The comment at the start of `text`, if one starts there: `None` for none,
 /// `Some((length, terminated))`. An unterminated block comment runs to the
 /// end of the text.
@@ -449,6 +474,22 @@ mod tests {
         assert_eq!(plain_len("a`b"), 1);
         assert_eq!(plain_len("a\"b\""), 1);
         assert_eq!(plain_len("a/b"), 3);
+    }
+
+    #[test]
+    fn an_escaped_identifier_runs_to_the_next_white_space() {
+        assert_eq!(escaped_len("x`FOO y"), 1);
+        assert_eq!(escaped_len("a//b ;"), 4);
+        assert_eq!(source_len("wire [7:0] x; // c", false), 14);
+        assert_eq!(source_len("wire \\a//b ; endmodule\n", false), 10);
+        assert_eq!(source_len("wire \\a\"module ;", false), 14);
+        assert_eq!(source_len("wire \\x.module ;", false), 16);
+        assert_eq!(source_len("a \\b ; endmodule", false), 16);
+        assert_eq!(source_len("a \\b // c", false), 5);
+        assert_eq!(source_len("a \\b\"s\" // c", false), 7);
+        assert_eq!(source_len("\\", false), 1);
+        assert_eq!(source_len("\"a b\" ;", true), 2);
+        assert_eq!(source_len("x`FOO y", true), 1);
     }
 
     #[test]

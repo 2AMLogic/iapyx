@@ -450,6 +450,14 @@ fn the_tokens_ieee_1800_adds() {
         ]
     );
     assert_eq!(kinds("1ns", Language::Verilog2005), vec![INT_NUMBER, IDENT]);
+    // The number of a time literal is an integer or a fixed-point number
+    // (§5.8, A.8.4). One with an exponent takes no unit: the letters after
+    // it are a name.
+    for source in ["1e3ns", "1.5e3ns", "1e-3us", "1E2ps", "1e+3fs", "1e999s"] {
+        assert_eq!(sv_kinds(source), vec![REAL_NUMBER, IDENT], "{source}");
+    }
+    assert_eq!(sv_kinds("1_000ns"), vec![INT_NUMBER, TIME_UNIT]);
+    assert_eq!(sv_kinds("1_0.2_5ns"), vec![REAL_NUMBER, TIME_UNIT]);
     // The maximal munch of `++` and `--` is the language's (§A.8.3).
     assert_eq!(
         sv_kinds("a+++b a---b"),
@@ -467,6 +475,51 @@ fn the_tokens_ieee_1800_adds() {
         kinds("a &&& b a && &b", Language::Verilog2005),
         vec![IDENT, AND3, IDENT, IDENT, AND2, AMP, IDENT]
     );
+}
+
+/// `time_literal` admits an `unsigned_number` or a `fixed_point_number`
+/// before its unit (IEEE 1800-2017 §5.8, A.8.4), so `1e3ns` is the number
+/// `1e3` and the name `ns`: a syntax error where one number is read, and a
+/// delay before an assignment to `ns` where a statement follows.
+#[test]
+fn a_number_with_an_exponent_takes_no_time_unit() {
+    // Each with the token its first diagnostic stands at: the unit, or the
+    // token after it where a name may follow the number.
+    for (item, at) in [
+        ("initial x = 1e3ns;", "ns"),
+        ("initial x = 1e999s;", "s"),
+        ("initial x = 1.5e3ns;", "ns"),
+        ("initial x = 1e-3us;", "us"),
+        ("localparam real P = 1E2ps;", "ps"),
+        ("initial #1e3ns x = 1.0;", "x"),
+        ("assign #1e3ns a = b;", "a"),
+        // The other way round: a unit after an integer is its unit, so no
+        // name is left to assign to.
+        ("initial #1ns = 1;", "="),
+    ] {
+        let source = format!("module top; real x; wire a, b; logic ns; {item} endmodule");
+        let parsed = parse_systemverilog(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        let Some(first) = parsed.diagnostics().first() else {
+            panic!("`{item}` is read without a diagnostic");
+        };
+        let literal = source.find(item).unwrap() + item.find('1').unwrap();
+        let expected = literal + source[literal..].find(at).unwrap();
+        assert_eq!(
+            first.range.as_usize(),
+            (expected, expected + at.len()),
+            "`{item}`\n{}",
+            parsed.render("top.sv")
+        );
+    }
+
+    let parsed = ok("module top; logic ns; initial #1e3ns = 1; endmodule");
+    let delay = node(&parsed, DELAY_CONTROL);
+    assert_eq!(delay.text(), "#1e3");
+    assert!(!ast::Number::cast(node(&parsed, NUMBER))
+        .unwrap()
+        .is_time_literal());
+    assert_eq!(node(&parsed, BLOCKING_ASSIGN).text(), "ns = 1;");
 }
 
 #[test]
@@ -1005,6 +1058,29 @@ fn typedef_declarations_distinguish_forward_declarations_from_definitions() {
 }
 
 #[test]
+fn a_typedef_declaration_names_the_basic_data_type_it_writes() {
+    for (declaration, basic) in [
+        ("typedef s;", None),
+        ("typedef class c;", Some("class")),
+        ("typedef interface class ic;", Some("interface class")),
+        ("typedef struct s2;", Some("struct")),
+        ("typedef enum e3;", Some("enum")),
+        ("typedef union u4;", Some("union")),
+        ("typedef struct { int member; } s2;", Some("struct")),
+        ("typedef enum { Value } e3;", Some("enum")),
+        ("typedef union { int member; } u4;", Some("union")),
+        ("typedef existing_t alias_t;", None),
+        ("typedef int x;", None),
+        ("typedef logic [3:0] x;", None),
+        ("typedef int x [3];", None),
+    ] {
+        let parsed = ok(&format!("module m; {declaration} endmodule"));
+        let typedef = ast::TypedefDecl::cast(node(&parsed, TYPEDEF_DECL)).unwrap();
+        assert_eq!(typedef.basic_data_type(), basic, "{declaration}");
+    }
+}
+
+#[test]
 fn event_is_a_data_type() {
     // §A.2.2.1 lists `event` among the alternatives of `data_type`, so a
     // typedef names the event type (§15.5), and a port takes it as its type
@@ -1501,6 +1577,1752 @@ fn processes_and_statements_of_ieee_1800() {
     );
 }
 
+/// The `edge` keyword and the `iff` qualifier of an event control (IEEE
+/// 1800 §9.4.2, §9.4.2.3): each item carries the edge written before it
+/// and the condition written after it, which qualifies that item alone,
+/// as `iff` has precedence over `or`. An `iff` belongs to the form in
+/// parentheses and an unparenthesized `@` names one event, and the
+/// `edge [01]` of a timing check is no form of an event control. Read as
+/// Verilog-2005, `edge` is a keyword that opens no event and `iff` is an
+/// identifier.
+#[test]
+fn an_event_control_item_carries_its_edge_and_its_iff_condition() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  logic clk, rst, en, a, b, c, d, x, y;\n",
+        "  always_ff @(posedge clk iff en) x <= y;\n",
+        "  always @(a or b iff c) x = y;\n",
+        "  always @(edge clk iff en == 1, negedge rst or d) x = y;\n",
+        "  always @(a) x = y;\n",
+        "  always @clk x = y;\n",
+        "  always @(edge clk) x = y;\n",
+        "endmodule\n",
+    ));
+    let events: Vec<String> = ast::SourceFile::cast(parsed.syntax())
+        .unwrap()
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == EVENT_CONTROL)
+        .filter_map(ast::EventControl::cast)
+        .map(|control| {
+            control
+                .expression()
+                .unwrap()
+                .items()
+                .map(|item| match (item.edge, item.cond) {
+                    (None, None) => item.expr.text().to_owned(),
+                    (edge, None) => format!("{} {}", edge.unwrap_or_default(), item.expr.text()),
+                    (None, Some(cond)) => format!("{} iff {}", item.expr.text(), cond.text()),
+                    (Some(edge), Some(cond)) => {
+                        format!("{edge} {} iff {}", item.expr.text(), cond.text())
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" | ")
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "posedge clk iff en",
+            "a | b iff c",
+            "edge clk iff en == 1 | negedge rst | d",
+            "a",
+            "clk",
+            "edge clk",
+        ]
+    );
+    let refused = [
+        (
+            Language::SystemVerilog,
+            "module m; logic clk, en, x; always @clk iff en x = 1; endmodule",
+            "found `iff`",
+        ),
+        (
+            Language::SystemVerilog,
+            "module m; logic clk, x; always @(edge [01] clk) x = 1; endmodule",
+            "found `[`",
+        ),
+        (
+            Language::Verilog2005,
+            "module m; reg clk, x; always @(edge clk) x = 1; endmodule",
+            "found `edge`",
+        ),
+        (
+            Language::Verilog2005,
+            "module m; reg a, b, x; always @(a iff b) x = 1; endmodule",
+            "found `iff`",
+        ),
+    ];
+    for (language, source, message) in refused {
+        let parsed = language.parse(source);
+        assert!(
+            parsed
+                .diagnostics()
+                .iter()
+                .any(|d| d.message.contains(message)),
+            "{source}: {}",
+            parsed.render("test.v")
+        );
+    }
+    let identifier = Language::Verilog2005.parse(concat!(
+        "module m;\n",
+        "  reg x;\n",
+        "  event iff;\n",
+        "  always @(iff) x = 1;\n",
+        "endmodule\n",
+    ));
+    assert!(identifier.is_ok(), "{}", identifier.render("test.v"));
+}
+
+#[test]
+fn an_edge_keyword_in_an_event_control_requires_parentheses() {
+    for (statement, keyword) in [
+        ("always @edge clk q = 1;", "edge"),
+        ("always @posedge clk q = 1;", "posedge"),
+        ("always @negedge clk q = 1;", "negedge"),
+        ("initial q <= @edge clk 1;", "edge"),
+        ("initial q <= repeat (2) @edge clk 1;", "edge"),
+        ("always @a or edge clk q = 1;", "edge"),
+    ] {
+        let source = format!("module top; logic clk, a, q; {statement} endmodule");
+        let parsed = parse_systemverilog(&source);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!(
+                "{statement}: expected one diagnostic\n{}",
+                parsed.render("top.sv")
+            );
+        };
+        assert_eq!(
+            parsed.syntax().text_at(diagnostic.range),
+            keyword,
+            "{statement}"
+        );
+    }
+}
+
+#[test]
+fn unit_scope_names_the_target_of_an_assignment_at_the_start_of_a_statement() {
+    let parsed = ok(concat!(
+        "int x;\n",
+        "module m;\n",
+        "  initial begin\n",
+        "    $unit::x = 1;\n",
+        "    $unit::x <= 2;\n",
+        "    $unit::x[3] = 1;\n",
+        "    $unit::x = $unit::x + 1;\n",
+        "    $unit::t(3);\n",
+        "    $display(\"x\", $unit::x);\n",
+        "    $finish;\n",
+        "    $stop;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let statements = initial_statements(&parsed);
+    assert_eq!(
+        statements
+            .iter()
+            .map(|stmt| stmt.kind().name())
+            .collect::<Vec<_>>(),
+        [
+            "blocking",
+            "nonblocking",
+            "blocking",
+            "blocking",
+            "task",
+            "task",
+            "task",
+            "task"
+        ]
+    );
+    let assignments: Vec<(SyntaxKind, String, String)> = statements[..4]
+        .iter()
+        .map(|stmt| {
+            let (kind, target, value) = match stmt.kind() {
+                StmtKind::Blocking(assign) => (
+                    BLOCKING_ASSIGN,
+                    assign.lvalue().unwrap(),
+                    assign.value().unwrap(),
+                ),
+                StmtKind::Nonblocking(assign) => (
+                    NONBLOCKING_ASSIGN,
+                    assign.lvalue().unwrap(),
+                    assign.value().unwrap(),
+                ),
+                kind => panic!("{kind:?}"),
+            };
+            (
+                kind,
+                target.syntax().text().to_string(),
+                value.text().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        assignments
+            .iter()
+            .map(|(kind, _, _)| *kind)
+            .collect::<Vec<_>>(),
+        [
+            BLOCKING_ASSIGN,
+            NONBLOCKING_ASSIGN,
+            BLOCKING_ASSIGN,
+            BLOCKING_ASSIGN
+        ]
+    );
+    assert_eq!(
+        assignments
+            .iter()
+            .map(|(_, target, _)| target.as_str())
+            .collect::<Vec<_>>(),
+        ["$unit::x", "$unit::x", "$unit::x[3]", "$unit::x"]
+    );
+    assert_eq!(
+        assignments
+            .iter()
+            .map(|(_, _, value)| value.as_str())
+            .collect::<Vec<_>>(),
+        ["1", "2", "1", "$unit::x + 1"]
+    );
+    let StmtKind::Blocking(plain) = statements[0].kind() else {
+        panic!("{:?}", statements[0].kind());
+    };
+    let target = ast::PathExpr::cast(plain.lvalue().unwrap().expr().unwrap()).unwrap();
+    assert_eq!(target.segments().collect::<Vec<_>>(), ["$unit", "x"]);
+    assert!(target.is_system());
+    assert_eq!(target.selects().count(), 0);
+    let StmtKind::Blocking(selected) = statements[2].kind() else {
+        panic!("{:?}", statements[2].kind());
+    };
+    let target = ast::PathExpr::cast(selected.lvalue().unwrap().expr().unwrap()).unwrap();
+    assert_eq!(
+        target
+            .selects()
+            .map(|node| node.text().to_string())
+            .collect::<Vec<_>>(),
+        ["[3]"]
+    );
+    let StmtKind::Blocking(read) = statements[3].kind() else {
+        panic!("{:?}", statements[3].kind());
+    };
+    let value = read.value().unwrap();
+    let path = ast::PathExpr::cast(value.descendant(PATH_EXPR).unwrap()).unwrap();
+    assert_eq!(path.segments().collect::<Vec<_>>(), ["$unit", "x"]);
+    assert!(path.is_system());
+    let calls: Vec<(String, Vec<String>)> = statements[4..]
+        .iter()
+        .map(|stmt| match stmt.kind() {
+            StmtKind::Task(task) => {
+                let call = task.call().expect("the task enable is a call");
+                let callee = call.callee().unwrap();
+                let args = call
+                    .args()
+                    .map(|args| args.exprs().map(|arg| arg.text().to_string()).collect())
+                    .unwrap_or_default();
+                (callee.syntax().text().to_string(), args)
+            }
+            kind => panic!("{kind:?}"),
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("$unit::t".to_string(), vec!["3".to_string()]),
+            (
+                "$display".to_string(),
+                vec!["\"x\"".to_string(), "$unit::x".to_string()],
+            ),
+            ("$finish".to_string(), vec![]),
+            ("$stop".to_string(), vec![]),
+        ]
+    );
+    let parsed = ok(concat!(
+        "int x;\n",
+        "module m;\n",
+        "  initial $unit::x = 1;\n",
+        "  initial step: (* keep *) $unit::x += 3;\n",
+        "  initial $unit::x++;\n",
+        "  initial if (x) $unit::x <= #1 0;\n",
+        "endmodule\n",
+    ));
+    let outer: Vec<Stmt> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == INITIAL)
+        .filter_map(ast::Initial::cast)
+        .filter_map(|initial| initial.statement())
+        .collect();
+    assert_eq!(
+        outer
+            .iter()
+            .map(|stmt| stmt.kind().name())
+            .collect::<Vec<_>>(),
+        ["blocking", "blocking", "increment", "if"]
+    );
+    let targets: Vec<String> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == LVALUE)
+        .map(|node| node.text().to_string())
+        .collect();
+    assert_eq!(targets, ["$unit::x"; 4]);
+    assert!(!Language::Verilog2005
+        .parse("module m; initial $unit::x = 1; endmodule")
+        .is_ok());
+    for (statement, found) in [("$foo::x = 1;", "found `::`"), ("$unit = 1;", "found `=`")] {
+        let source = format!("module m; initial {statement} endmodule");
+        let parsed = round_trip(&source);
+        assert!(parsed.render("test.sv").contains(found), "{statement}");
+    }
+}
+
+/// `$unit ::` is a `package_scope` (§A.1.9, §3.12.1), which the left-hand
+/// side of each assignment admits as it admits `$root .` (A.8.5
+/// `variable_lvalue`, A.4.2 `net_lvalue`): the target of a continuous
+/// assignment, of `force`, `release`, a procedural `assign` and `deassign`,
+/// of `++` and `--`, and of the initialization of a `for` header (A.6.8)
+/// reads the same path as at the start of a blocking assignment, and it
+/// names the event of `->` and `->>` (A.6.5). `disable` and `defparam` name
+/// a block or a parameter that no `package_scope` precedes, and each stays
+/// a syntax error.
+#[test]
+fn unit_scope_names_the_target_of_each_assignment_and_the_event_of_a_trigger() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  assign $unit::w = 1;\n",
+        "  assign $unit::w[2] = 1, $unit::w[1] = 0;\n",
+        "  initial begin\n",
+        "    force $unit::x = 3;\n",
+        "    release $unit::x;\n",
+        "    assign $unit::x = 4;\n",
+        "    deassign $unit::x;\n",
+        "    ++$unit::x;\n",
+        "    --$unit::x;\n",
+        "    -> $unit::e;\n",
+        "    ->> $unit::e;\n",
+        "    for ($unit::i = 0; $unit::i < 2; $unit::i++) ;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let statements = initial_statements(&parsed);
+    assert_eq!(
+        statements
+            .iter()
+            .map(|stmt| stmt.kind().name())
+            .collect::<Vec<_>>(),
+        [
+            "procd",
+            "procd",
+            "procd",
+            "procd",
+            "increment",
+            "increment",
+            "trigger",
+            "trigger",
+            "for"
+        ]
+    );
+    let lvalues = |parsed: &iapyx_syntax::Parse| -> Vec<String> {
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == LVALUE)
+            .map(|node| node.text().to_string())
+            .collect()
+    };
+    assert_eq!(
+        lvalues(&parsed),
+        [
+            "$unit::w",
+            "$unit::w[2]",
+            "$unit::w[1]",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::i",
+            "$unit::i",
+        ]
+    );
+    // Every path, as written: `$unit` is its first segment and a system
+    // identifier, as in `$unit::x = 1;`.
+    let paths: Vec<String> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == PATH_EXPR)
+        .filter_map(ast::PathExpr::cast)
+        .map(|path| {
+            assert_eq!(path.segments().next(), Some("$unit".to_string()));
+            assert_eq!(path.segments().count(), 2);
+            assert!(path.is_system());
+            path.syntax().text().to_string()
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "$unit::w",
+            "$unit::w[2]",
+            "$unit::w[1]",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::x",
+            "$unit::e",
+            "$unit::e",
+            "$unit::i",
+            "$unit::i",
+            "$unit::i",
+        ]
+    );
+    for (index, keyword, value) in [
+        (0, "force", Some("3")),
+        (1, "release", None),
+        (2, "assign", Some("4")),
+        (3, "deassign", None),
+    ] {
+        let StmtKind::ProcdAssign(assign) = statements[index].kind() else {
+            panic!("{:?}", statements[index].kind())
+        };
+        assert_eq!(assign.keyword(), Some(keyword));
+        assert_eq!(assign.lvalue().unwrap().text(), "$unit::x");
+        assert_eq!(
+            assign.value().map(|value| value.text().to_string()),
+            value.map(str::to_string)
+        );
+    }
+    for (index, operator) in [(4, "++"), (5, "--")] {
+        let StmtKind::IncDec(increment) = statements[index].kind() else {
+            panic!("{:?}", statements[index].kind())
+        };
+        assert!(increment.is_prefix());
+        assert_eq!(increment.operator(), Some(operator));
+        assert_eq!(increment.lvalue().unwrap().text(), "$unit::x");
+    }
+    for (index, nonblocking) in [(6, false), (7, true)] {
+        let StmtKind::Trigger(trigger) = statements[index].kind() else {
+            panic!("{:?}", statements[index].kind())
+        };
+        assert_eq!(trigger.is_nonblocking(), nonblocking);
+        let event = trigger.event().unwrap();
+        assert_eq!(event.segments().collect::<Vec<_>>(), ["$unit", "e"]);
+        assert!(event.is_system());
+        assert_eq!(event.selects().count(), 0);
+    }
+    let StmtKind::For(for_stmt) = statements[8].kind() else {
+        panic!("{:?}", statements[8].kind())
+    };
+    let spec = for_stmt.spec().unwrap();
+    assert_eq!(spec.text(), "$unit::i = 0; $unit::i < 2; $unit::i++");
+    let initialization = spec
+        .descendants()
+        .find(|node| node.kind() == BLOCKING_ASSIGN)
+        .unwrap();
+    let initialization = ast::BlockingAssign::cast(initialization).unwrap();
+    assert_eq!(initialization.lvalue().unwrap().text(), "$unit::i");
+    assert_eq!(initialization.value().unwrap().text(), "0");
+
+    // A concatenation, an increment of `$unit::i` as the step of a `for`
+    // header, an event control, a task called through `$unit`, a system
+    // task at the start of a statement and `$unit` alone are read as
+    // before; a compound assignment in a `for` step reads the same target.
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  assign {$unit::a, $unit::b} = 2;\n",
+        "  initial begin\n",
+        "    {$unit::a, $unit::b} = 2;\n",
+        "    for (i = 0; i < 2; $unit::i++) ;\n",
+        "    for (i = 0; i < 2; $unit::i += 1) ;\n",
+        "    @($unit::e) $display(\"x\", $unit::e);\n",
+        "    $unit::t(3);\n",
+        "    $finish;\n",
+        "    $unit;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let statements = initial_statements(&parsed);
+    assert_eq!(
+        statements
+            .iter()
+            .map(|stmt| stmt.kind().name())
+            .collect::<Vec<_>>(),
+        ["blocking", "for", "for", "event", "task", "task", "task"]
+    );
+    assert_eq!(
+        lvalues(&parsed),
+        [
+            "{$unit::a, $unit::b}",
+            "{$unit::a, $unit::b}",
+            "i",
+            "$unit::i",
+            "i",
+            "$unit::i",
+        ]
+    );
+    let calls: Vec<Vec<String>> = statements[4..]
+        .iter()
+        .map(|stmt| match stmt.kind() {
+            StmtKind::Task(task) => task
+                .call()
+                .expect("the task enable is a call")
+                .callee()
+                .unwrap()
+                .segments()
+                .collect(),
+            kind => panic!("{kind:?}"),
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            vec!["$unit".to_string(), "t".to_string()],
+            vec!["$finish".to_string()],
+            vec!["$unit".to_string()],
+        ]
+    );
+
+    // `disable` names a block or a task, `defparam` a parameter and a loop
+    // generate construct its genvar by an identifier no `package_scope`
+    // precedes (A.6.5, §12.2.1, A.4.2): each is refused at the `$unit`.
+    for (source, target) in [
+        ("module m; initial disable $unit::b; endmodule", "$unit::b"),
+        ("module m; defparam $unit::u.P = 1; endmodule", "$unit::u.P"),
+        (
+            "module m; for (genvar $unit::i = 0; $unit::i < 2; $unit::i++) begin : g end endmodule",
+            "$unit::i",
+        ),
+        (
+            "module m; genvar i; for (i = 0; i < 2; $unit::i++) begin : g end endmodule",
+            "$unit::i",
+        ),
+    ] {
+        let parsed = round_trip(source);
+        let [diagnostic, ..] = parsed.diagnostics() else {
+            panic!("{source}: one diagnostic\n{}", parsed.render("test.sv"))
+        };
+        assert_eq!(diagnostic.message, "expected a name", "{target}: {source}");
+        assert_eq!(
+            parsed.syntax().text_at(diagnostic.range),
+            "$unit",
+            "{source}"
+        );
+    }
+    // A trigger whose event is missing or unscoped is reported at the name.
+    for statement in ["-> $unit::;", "-> $unit;", "-> $unit e;"] {
+        let parsed = round_trip(&format!("module m; initial {statement} endmodule"));
+        assert!(
+            parsed.render("test.sv").contains("expected a name"),
+            "{statement}: {}",
+            parsed.render("test.sv")
+        );
+    }
+    // IEEE 1364-2005 has no `$unit`: read as Verilog-2005 each is a syntax error.
+    for item in [
+        "assign $unit::w = 1;",
+        "initial force $unit::x = 3;",
+        "initial release $unit::x;",
+        "initial assign $unit::x = 4;",
+        "initial deassign $unit::x;",
+        "initial ++$unit::x;",
+        "initial --$unit::x;",
+        "initial -> $unit::e;",
+        "initial for ($unit::i = 0; $unit::i < 2; $unit::i++) ;",
+    ] {
+        let source = format!("module m; {item} endmodule");
+        assert!(!Language::Verilog2005.parse(&source).is_ok(), "{item}");
+    }
+}
+
+/// A hierarchical name that starts at `$root` is read where one that
+/// starts with an identifier is the target of a write, or names an event,
+/// a block or a task (IEEE 1800-2017 A.9.3 `hierarchical_identifier`, in
+/// the `variable_lvalue` of A.8.5, the `event_trigger` of A.6.5, the
+/// `disable_statement` and the `subroutine_call_statement` of A.6.9): it
+/// is no
+/// system task enable, which the `$` of `$root` alone would make it. The
+/// `$root` is the first segment of the path.
+#[test]
+fn root_names_the_target_of_an_assignment_at_the_start_of_a_statement() {
+    let parsed = ok(concat!(
+        "module leaf; reg [3:0] x, y; wire w; event e; task t; input integer a; endtask endmodule\n",
+        "module top; leaf u(); event b; wire [7:0] q;\n",
+        "  assign $root.top.u.w = 1;\n",
+        "  assign {$root.top.u.x, $root.top.u.y} = 8;\n",
+        "  initial begin\n",
+        "    $root.top.u.x = 1;\n",
+        "    $root.top.u.x <= 2;\n",
+        "    force $root.top.u.x = 3;\n",
+        "    release $root.top.u.x;\n",
+        "    assign $root.top.u.x = 4;\n",
+        "    deassign $root.top.u.x;\n",
+        "    {$root.top.u.x, $root.top.u.y} = 8;\n",
+        "    -> $root.top.e;\n",
+        "    ->> $root.top.e;\n",
+        "    $root.top.u.t(3);\n",
+        "    disable $root.top.b;\n",
+        "    $display(\"x\", $root.top.u.x);\n",
+        "    $finish;\n",
+        "    $stop;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let statements = initial_statements(&parsed);
+    assert_eq!(
+        statements
+            .iter()
+            .map(|stmt| stmt.kind().name())
+            .collect::<Vec<_>>(),
+        [
+            "blocking",
+            "nonblocking",
+            "procd",
+            "procd",
+            "procd",
+            "procd",
+            "blocking",
+            "trigger",
+            "trigger",
+            "task",
+            "disable",
+            "task",
+            "task",
+            "task",
+        ]
+    );
+    let targets = |parsed: &iapyx_syntax::Parse| -> Vec<String> {
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == LVALUE)
+            .map(|node| node.text().to_string())
+            .collect()
+    };
+    assert_eq!(
+        targets(&parsed),
+        [
+            "$root.top.u.w",
+            "{$root.top.u.x, $root.top.u.y}",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "{$root.top.u.x, $root.top.u.y}",
+        ]
+    );
+    // Every path from `$root`, as written and as the view reads it.
+    let paths: Vec<(String, Vec<String>)> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == PATH_EXPR)
+        .filter_map(ast::PathExpr::cast)
+        .filter(|path| {
+            path.segments()
+                .next()
+                .is_some_and(|segment| segment == "$root")
+        })
+        .map(|path| (path.syntax().text().to_string(), path.segments().collect()))
+        .collect();
+    assert_eq!(
+        paths
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "$root.top.u.w",
+            "$root.top.u.x",
+            "$root.top.u.y",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.y",
+            "$root.top.e",
+            "$root.top.e",
+            "$root.top.u.t",
+            "$root.top.b",
+            "$root.top.u.x",
+        ]
+    );
+    for (text, segments) in &paths {
+        assert_eq!(segments[0], "$root", "{text}");
+        assert_eq!(segments.join("."), *text, "{text}");
+    }
+    let StmtKind::Blocking(plain) = statements[0].kind() else {
+        panic!("{:?}", statements[0].kind());
+    };
+    let target = ast::PathExpr::cast(plain.lvalue().unwrap().expr().unwrap()).unwrap();
+    assert_eq!(
+        target.segments().collect::<Vec<_>>(),
+        ["$root", "top", "u", "x"]
+    );
+    assert!(target.is_system());
+    assert_eq!(target.selects().count(), 0);
+    assert_eq!(plain.value().unwrap().text(), "1");
+    let StmtKind::ProcdAssign(release) = statements[3].kind() else {
+        panic!("{:?}", statements[3].kind());
+    };
+    assert_eq!(release.keyword(), Some("release"));
+    assert_eq!(release.lvalue().unwrap().text(), "$root.top.u.x");
+    assert!(release.value().is_none());
+    let StmtKind::Blocking(concatenation) = statements[6].kind() else {
+        panic!("{:?}", statements[6].kind());
+    };
+    assert_eq!(
+        concatenation.lvalue().unwrap().expr().unwrap().kind(),
+        CONCAT
+    );
+    assert_eq!(concatenation.value().unwrap().text(), "8");
+    let StmtKind::Trigger(trigger) = statements[7].kind() else {
+        panic!("{:?}", statements[7].kind());
+    };
+    assert!(!trigger.is_nonblocking());
+    assert_eq!(
+        trigger.event().unwrap().segments().collect::<Vec<_>>(),
+        ["$root", "top", "e"]
+    );
+    let StmtKind::Trigger(deferred) = statements[8].kind() else {
+        panic!("{:?}", statements[8].kind());
+    };
+    assert!(deferred.is_nonblocking());
+    assert_eq!(
+        deferred.event().unwrap().segments().collect::<Vec<_>>(),
+        ["$root", "top", "e"]
+    );
+    let StmtKind::Task(call) = statements[9].kind() else {
+        panic!("{:?}", statements[9].kind());
+    };
+    let call = call.call().expect("the task enable is a call");
+    assert_eq!(
+        call.callee().unwrap().segments().collect::<Vec<_>>(),
+        ["$root", "top", "u", "t"]
+    );
+    let args = |call: &ast::Call| -> Vec<String> {
+        call.args()
+            .map(|args| args.exprs().map(|arg| arg.text().to_string()).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(args(&call), ["3"]);
+    let StmtKind::Disable(disable) = statements[10].kind() else {
+        panic!("{:?}", statements[10].kind());
+    };
+    assert_eq!(
+        disable.target().unwrap().segments().collect::<Vec<_>>(),
+        ["$root", "top", "b"]
+    );
+    // A system task at the start of a statement is a call, as before.
+    let calls: Vec<(String, Vec<String>)> = statements[11..]
+        .iter()
+        .map(|stmt| match stmt.kind() {
+            StmtKind::Task(task) => {
+                let call = task.call().expect("the task enable is a call");
+                (
+                    call.callee().unwrap().syntax().text().to_string(),
+                    args(&call),
+                )
+            }
+            kind => panic!("{kind:?}"),
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (
+                "$display".to_string(),
+                vec!["\"x\"".to_string(), "$root.top.u.x".to_string()],
+            ),
+            ("$finish".to_string(), vec![]),
+            ("$stop".to_string(), vec![]),
+        ]
+    );
+    // A select, a compound assignment, `++` and `--`, a delay, the
+    // initializer and the step of a `for` header (A.6.8) and a `defparam`
+    // (§12.2.1) read the same path as without `$root`.
+    let parsed = ok(concat!(
+        "module leaf; parameter P = 1; reg [3:0] x; endmodule\n",
+        "module top; integer i; leaf u();\n",
+        "  defparam $root.top.u.P = 3;\n",
+        "  initial $root.top.u.x[2] = 1;\n",
+        "  initial step: (* keep *) $root.top.u.x += 3;\n",
+        "  initial $root.top.u.x++;\n",
+        "  initial --$root.top.u.x;\n",
+        "  initial if (i) $root.top.u.x <= #1 0;\n",
+        "  initial for ($root.top.i = 0; $root.top.i < 2; $root.top.i++) ;\n",
+        "endmodule\n",
+    ));
+    let outer: Vec<Stmt> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == INITIAL)
+        .filter_map(ast::Initial::cast)
+        .filter_map(|initial| initial.statement())
+        .collect();
+    assert_eq!(
+        outer
+            .iter()
+            .map(|stmt| stmt.kind().name())
+            .collect::<Vec<_>>(),
+        [
+            "blocking",
+            "blocking",
+            "increment",
+            "increment",
+            "if",
+            "for"
+        ]
+    );
+    assert_eq!(
+        targets(&parsed),
+        [
+            "$root.top.u.P",
+            "$root.top.u.x[2]",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.i",
+            "$root.top.i",
+        ]
+    );
+    let selected = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == LVALUE)
+        .nth(1)
+        .unwrap();
+    let selected =
+        ast::PathExpr::cast(ast::Lvalue::cast(selected).unwrap().expr().unwrap()).unwrap();
+    assert_eq!(
+        selected
+            .selects()
+            .map(|select| select.text().to_string())
+            .collect::<Vec<_>>(),
+        ["[2]"]
+    );
+    // IEEE 1364-2005 has no `$root`: read as Verilog-2005 each form is
+    // refused, as a system task enable followed by what it does not take.
+    for item in [
+        "assign $root.top.u.w = 1;",
+        "initial $root.top.u.x = 1;",
+        "initial $root.top.u.x <= 2;",
+        "initial force $root.top.u.x = 3;",
+        "initial release $root.top.u.x;",
+        "initial assign $root.top.u.x = 4;",
+        "initial deassign $root.top.u.x;",
+        "initial -> $root.top.e;",
+        "initial $root.top.u.t(3);",
+        "initial disable $root.top.b;",
+        "initial $root.top.u.x++;",
+        "initial for ($root.top.i = 0; $root.top.i < 2; $root.top.i = $root.top.i + 1) ;",
+    ] {
+        let source = format!("module m; {item} endmodule");
+        assert!(!Language::Verilog2005.parse(&source).is_ok(), "{item}");
+    }
+    // `$root` alone is a system task enable, and the `.` of the path takes a name.
+    for (statement, found) in [
+        ("$root = 1;", "found `=`"),
+        ("$root. = 1;", "expected a name"),
+        ("$root.top = 1;", "none"),
+    ] {
+        let source = format!("module m; initial {statement} endmodule");
+        let parsed = round_trip(&source);
+        assert_eq!(parsed.is_ok(), found == "none", "{statement}");
+        if found != "none" {
+            assert!(parsed.render("test.sv").contains(found), "{statement}");
+        }
+    }
+}
+
+/// The block or the task a `disable` statement names is a
+/// `hierarchical_identifier` (IEEE 1800-2017 A.6.5, A.9.3; IEEE 1364-2005
+/// A.6.5, A.9.3): every name but the last takes a `constant_bit_select`,
+/// so `disable a[1].b;` names the block `b` of one element of an array of
+/// instances, from `$root` in IEEE 1800. The select is a node of the path,
+/// after the name it selects. No select follows the last name: it is
+/// reported where it is written and kept in the tree, and the statement
+/// after is read on its own. `$unit ::` opens no such name, which the test
+/// of the compilation-unit scope pins.
+#[test]
+fn a_disable_names_an_element_of_an_array_of_instances_through_its_select() {
+    // The target of each `disable` in the tree, in order.
+    let targets = |parsed: &iapyx_syntax::Parse| -> Vec<ast::PathExpr> {
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == DISABLE_STMT)
+            .filter_map(ast::DisableStmt::cast)
+            .map(|disable| disable.target().expect("the `disable` names a target"))
+            .collect()
+    };
+    let segments = |parsed: &iapyx_syntax::Parse| -> Vec<Vec<String>> {
+        targets(parsed)
+            .iter()
+            .map(|target| target.segments().collect())
+            .collect()
+    };
+    let selects = |parsed: &iapyx_syntax::Parse| -> Vec<Vec<String>> {
+        targets(parsed)
+            .iter()
+            .map(|target| {
+                target
+                    .selects()
+                    .map(|select| select.text().to_string())
+                    .collect()
+            })
+            .collect()
+    };
+    let parsed = ok(concat!(
+        "module leaf; integer c; initial begin : b forever begin c = c + 1; #5; end end endmodule\n",
+        "module mid; leaf a[1:0](); initial begin : b c = 1; end endmodule\n",
+        "module top; leaf a[1:0](); mid m[1:0]();\n",
+        "  initial begin\n",
+        "    disable a[1].b;\n",
+        "    disable $root.a[1].b;\n",
+        "    disable m[2 * 1].a[0].b;\n",
+        "    disable a[1].b ;\n",
+        "    disable b;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        targets(&parsed)
+            .iter()
+            .map(|target| target.syntax().text())
+            .collect::<Vec<_>>(),
+        ["a[1].b", "$root.a[1].b", "m[2 * 1].a[0].b", "a[1].b", "b"]
+    );
+    assert_eq!(
+        segments(&parsed),
+        [
+            vec!["a", "b"],
+            vec!["$root", "a", "b"],
+            vec!["m", "a", "b"],
+            vec!["a", "b"],
+            vec!["b"],
+        ]
+    );
+    assert_eq!(
+        selects(&parsed),
+        [
+            vec!["[1]"],
+            vec!["[1]"],
+            vec!["[2 * 1]", "[0]"],
+            vec!["[1]"],
+            vec![],
+        ]
+    );
+    let kinds = |node: &SyntaxNode| -> Vec<SyntaxKind> {
+        node.children_with_tokens()
+            .map(|element| element.kind())
+            .filter(|kind| !kind.is_trivia())
+            .collect()
+    };
+    let paths = targets(&parsed);
+    assert_eq!(
+        kinds(paths[0].syntax()),
+        [PATH_NAME, SELECT, DOT, PATH_NAME]
+    );
+    assert_eq!(
+        kinds(paths[2].syntax()),
+        [PATH_NAME, SELECT, DOT, PATH_NAME, SELECT, DOT, PATH_NAME]
+    );
+    assert!(paths[1].is_system());
+    assert!(!paths[0].is_system());
+
+    // Read as Verilog-2005 the select is read the same way; `$root` is of
+    // IEEE 1800 alone.
+    let verilog = concat!(
+        "module leaf; integer c; endmodule\n",
+        "module top; leaf a[1:0](); initial disable a[1].b; endmodule\n",
+    );
+    let parsed = Language::Verilog2005.parse(verilog);
+    assert!(parsed.is_ok(), "{}", parsed.render("test.v"));
+    assert_eq!(
+        parsed.syntax().text(),
+        verilog,
+        "the tree does not round-trip"
+    );
+    assert_eq!(segments(&parsed), [vec!["a", "b"]]);
+    assert_eq!(selects(&parsed), [vec!["[1]"]]);
+    assert!(!Language::Verilog2005
+        .parse("module top; leaf a[1:0](); initial disable $root.a[1].b; endmodule")
+        .is_ok());
+
+    // A select after the last name is reported once, at its `[`, and stays
+    // in the tree: the name before it is not read as the block.
+    let refused = |statement: &str| {
+        format!(
+            concat!(
+                "module leaf; integer c; endmodule\n",
+                "module top; leaf a[1:0]();\n",
+                "  initial begin\n",
+                "    {statement}\n",
+                "    c = 1;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            statement = statement
+        )
+    };
+    let reported = |source: &str| {
+        let (line, column) = position(source, "[0]");
+        format!(
+            "test.sv:{line}:{column}: error: the name of a block or a task a `disable` \
+             names takes no select after it\n"
+        )
+    };
+    for (statement, target) in [
+        ("disable b[0];", "b[0]"),
+        ("disable a[1].b[0];", "a[1].b[0]"),
+        ("disable b[0][1];", "b[0][1]"),
+        ("disable $root.a[1].b[0];", "$root.a[1].b[0]"),
+    ] {
+        let source = refused(statement);
+        let parsed = round_trip(&source);
+        assert_eq!(parsed.render("test.sv"), reported(&source), "{statement}");
+        let statements = initial_statements(&parsed);
+        assert_eq!(
+            statements
+                .iter()
+                .map(|stmt| stmt.kind().name())
+                .collect::<Vec<_>>(),
+            ["disable", "blocking"],
+            "{statement}"
+        );
+        assert!(
+            statements[0].syntax().child_node(ERROR).is_none(),
+            "{statement}"
+        );
+        let paths = targets(&parsed);
+        assert_eq!(paths.len(), 1, "{statement}");
+        assert_eq!(paths[0].syntax().text(), target, "{statement}");
+        // The select reported is the first after the last name.
+        let [diagnostic, ..] = parsed.diagnostics() else {
+            panic!("{statement}: one diagnostic\n{}", parsed.render("test.sv"))
+        };
+        assert_eq!(
+            parsed.syntax().text_at(diagnostic.range),
+            "[",
+            "{statement}"
+        );
+        let names = paths[0]
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == PATH_NAME);
+        let last_name = names.last().expect("a name").text_range().end;
+        let after = paths[0]
+            .selects()
+            .find(|select| select.text_range().start >= last_name)
+            .unwrap_or_else(|| panic!("{statement}: a select after the last name"));
+        assert_eq!(
+            after.text_range().start,
+            diagnostic.range.start,
+            "{statement}"
+        );
+    }
+    // Read as Verilog-2005, the same.
+    let source = refused("disable a[1].b[0];");
+    let parsed = Language::Verilog2005.parse(&source);
+    assert_eq!(parsed.render("test.sv"), reported(&source));
+}
+
+/// The select a name but the last of the `hierarchical_identifier` a
+/// `disable` names takes is a `constant_bit_select` (IEEE 1800-2017 A.9.3;
+/// IEEE 1364-2005 A.9.3): one index, `a[1]`, which names one element of an
+/// array of instances. A part-select before a `.`, `disable a[1:0].b;`,
+/// names no element and is a syntax error at its `[`, read as IEEE 1800 as
+/// Verilog-2005, in any name of the path but the last and from `$root`.
+/// Icarus Verilog 13.0 and Verilator 5.054 refuse each form. The select
+/// stays in the tree and the statement is read on. A `:` inside the index
+/// of a bit-select, `a[q ? 1 : 0].b`, is part of the index, not of the
+/// select: Icarus Verilog 13.0 reads those.
+#[test]
+fn a_part_select_before_a_dot_in_the_target_of_a_disable_is_a_syntax_error() {
+    let source = |statement: &str| {
+        format!(
+            concat!(
+                "module leaf; integer c; endmodule\n",
+                "module top; leaf a[0:1](); localparam integer q = 1;\n",
+                "  initial begin\n",
+                "    {statement}\n",
+                "    c = 1;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            statement = statement
+        )
+    };
+    let message =
+        "a select before a `.` in the target of a `disable` takes one index, not a part-select";
+    // Each statement, the target it names and the part-select reported,
+    // which the source holds in the statement alone.
+    let refused = [
+        ("disable a[1:0].b;", "a[1:0].b", "[1:0]"),
+        ("disable a[0+:2].b;", "a[0+:2].b", "[0+:2]"),
+        ("disable a[1-:2].b;", "a[1-:2].b", "[1-:2]"),
+        ("disable $root.a[1:0].b;", "$root.a[1:0].b", "[1:0]"),
+        ("disable a[1].a[1:0].b;", "a[1].a[1:0].b", "[1:0]"),
+        ("disable a[1:0].b.c;", "a[1:0].b.c", "[1:0]"),
+        ("disable a[1][1:0].b;", "a[1][1:0].b", "[1:0]"),
+        ("disable a [ 1 : 0 ] . b;", "a [ 1 : 0 ] . b", "[ 1 : 0 ]"),
+    ];
+    let reported = |source: &str, part_select: &str| {
+        let (line, column) = position(source, part_select);
+        format!("test.sv:{line}:{column}: error: {message}\n")
+    };
+    for (statement, target, part_select) in refused {
+        let source = source(statement);
+        let parsed = round_trip(&source);
+        assert_eq!(
+            parsed.render("test.sv"),
+            reported(&source, part_select),
+            "{statement}"
+        );
+        let statements = initial_statements(&parsed);
+        assert_eq!(
+            statements
+                .iter()
+                .map(|stmt| stmt.kind().name())
+                .collect::<Vec<_>>(),
+            ["disable", "blocking"],
+            "{statement}"
+        );
+        let [disable, ..] = &statements[..] else {
+            panic!("{statement}: a statement")
+        };
+        assert!(disable.syntax().child_node(ERROR).is_none(), "{statement}");
+        let StmtKind::Disable(path) = disable.kind() else {
+            panic!("{statement}: the statement is a `disable`")
+        };
+        assert_eq!(
+            path.target()
+                .expect("the `disable` names a target")
+                .syntax()
+                .text(),
+            target,
+            "{statement}"
+        );
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!("{statement}: one diagnostic\n{}", parsed.render("test.sv"))
+        };
+        assert_eq!(
+            parsed.syntax().text_at(diagnostic.range),
+            "[",
+            "{statement}"
+        );
+    }
+
+    // Read as Verilog-2005, the same; `$root` is of IEEE 1800 alone.
+    for (statement, _, part_select) in refused
+        .into_iter()
+        .filter(|(statement, _, _)| !statement.contains("$root"))
+    {
+        let source = source(statement);
+        let parsed = Language::Verilog2005.parse(&source);
+        assert_eq!(
+            parsed.render("test.sv"),
+            reported(&source, part_select),
+            "{statement}"
+        );
+    }
+
+    // A `:` inside the index is the index's own: a conditional operator, a
+    // select of a name that stands in the index, and a part-select of one.
+    for statement in [
+        "disable a[q ? 1 : 0].b;",
+        "disable a[q[1:0]].b;",
+        "disable a[q[0]].b;",
+        "disable a[1 + 1].b;",
+        "disable a[1].b;",
+    ] {
+        ok(&source(statement));
+    }
+}
+
+/// A method is called on a `primary` (IEEE 1800-2017 A.8.2
+/// `method_call_root`), and the `select` of a `primary` ends in a
+/// part-select range (A.8.4): a slice of an unpacked array is an unpacked
+/// array (§7.4.6), which the array methods take (§7.12). So in an
+/// expression, an assignment target and any other name `path_segments`
+/// reads, `q[1:2].sum()` is read as IEEE 1800 and the parser reports
+/// nothing, whatever name resolution makes of the method. Icarus Verilog
+/// 13.0 reads the slice and refuses the method; Verilator 5.054 makes the
+/// slice a syntax error. IEEE 1364-2005 has no method call: read as
+/// Verilog-2005, a `.` after a select continues a hierarchy, whose names
+/// take one index (A.9.3), and a part-select before a `.`, with `:`,
+/// `+:` and `-:` alike, is a syntax error at its `[`. The select stays in
+/// the tree and the statement is read on. Icarus Verilog 13.0 `-g2005`
+/// reads the slice and refuses the method; Verilator 5.054
+/// `--language 1364-2005` gives its syntax error. One index before a `.`,
+/// a `:` inside an index and a part-select after the last name are read as
+/// before.
+#[test]
+fn a_part_select_before_a_dot_is_a_method_receiver_in_ieee_1800_and_an_error_as_verilog_2005() {
+    let message =
+        "read as Verilog-2005, a select before a `.` in a name takes one index, not a part-select";
+    let reported = |source: &str, part_select: &str| {
+        let (line, column) = position(source, part_select);
+        format!("test.v:{line}:{column}: error: {message}\n")
+    };
+    let verilog = |statement: &str| {
+        format!(
+            concat!(
+                "module leaf; reg [3:0] b; endmodule\n",
+                "module top; leaf a[0:1](); integer q[0:3]; integer s;\n",
+                "  initial begin\n",
+                "    {statement}\n",
+                "    s = 1;\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            statement = statement
+        )
+    };
+
+    // Read as IEEE 1800, in each form of the range and of the call: the
+    // slice is a select of the path whose last segment names the method.
+    let source = |expression: &str| {
+        format!("module top;\n  int q[4];\n  int s;\n  initial s = {expression};\nendmodule\n")
+    };
+    for (expression, range, method, call, with) in [
+        ("q[1:2].sum()", "[1:2]", "sum", true, false),
+        ("q[1+:2].sum()", "[1+:2]", "sum", true, false),
+        ("q[1-:2].sum()", "[1-:2]", "sum", true, false),
+        ("q[1:2].size()", "[1:2]", "size", true, false),
+        ("q[1:2].sum", "[1:2]", "sum", false, false),
+        ("q[1:2].sum() with (item > 0)", "[1:2]", "sum", true, true),
+    ] {
+        let parsed = ok(&source(expression));
+        let path = ast::PathExpr::cast(
+            parsed
+                .syntax()
+                .descendants()
+                .find(|node| {
+                    node.kind() == PATH_EXPR && node.text() == format!("q{range}.{method}")
+                })
+                .unwrap_or_else(|| panic!("no path of the slice in {expression}")),
+        )
+        .unwrap();
+        assert_eq!(
+            path.segments().collect::<Vec<_>>(),
+            ["q", method],
+            "{expression}"
+        );
+        assert_eq!(
+            path.selects()
+                .map(|select| select.text().to_string())
+                .collect::<Vec<_>>(),
+            [range],
+            "{expression}"
+        );
+        assert_eq!(
+            parsed
+                .syntax()
+                .descendants()
+                .filter(|node| node.kind() == CALL)
+                .count(),
+            usize::from(call),
+            "{expression}"
+        );
+        assert_eq!(
+            parsed
+                .syntax()
+                .descendants()
+                .any(|node| node.kind() == WITH_CLAUSE),
+            with,
+            "{expression}"
+        );
+    }
+
+    // Each statement, the name it reads and the part-select reported,
+    // which the source holds in the statement alone.
+    let refused = [
+        ("s = q[1:2].r;", "q[1:2].r", "[1:2]"),
+        ("s = q[1+:2].r;", "q[1+:2].r", "[1+:2]"),
+        ("s = q[1-:2].r;", "q[1-:2].r", "[1-:2]"),
+        ("s = q[1:2].f();", "q[1:2].f", "[1:2]"),
+        ("q[1:2].r = 1;", "q[1:2].r", "[1:2]"),
+        ("s = a[1].a[1:0].b;", "a[1].a[1:0].b", "[1:0]"),
+        ("s = a[1:0].b.c;", "a[1:0].b.c", "[1:0]"),
+        ("s = a[1][1:0].b;", "a[1][1:0].b", "[1:0]"),
+        ("s = a [ 1 : 0 ] . b;", "a [ 1 : 0 ] . b", "[ 1 : 0 ]"),
+    ];
+    for (statement, name, part_select) in refused {
+        let source = verilog(statement);
+        let parsed = Language::Verilog2005.parse(&source);
+        assert_eq!(
+            parsed.render("test.v"),
+            reported(&source, part_select),
+            "{statement}"
+        );
+        assert_eq!(
+            parsed.syntax().text(),
+            source,
+            "{statement}: the tree does not round-trip"
+        );
+        let statements = initial_statements(&parsed);
+        assert_eq!(
+            statements
+                .iter()
+                .map(|stmt| stmt.kind().name())
+                .collect::<Vec<_>>(),
+            ["blocking", "blocking"],
+            "{statement}"
+        );
+        assert!(
+            statements[0]
+                .syntax()
+                .descendants()
+                .any(|node| node.kind() == PATH_EXPR && node.text() == name),
+            "{statement}: the name stays in the tree"
+        );
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!("{statement}: one diagnostic\n{}", parsed.render("test.v"))
+        };
+        assert_eq!(
+            parsed.syntax().text_at(diagnostic.range),
+            "[",
+            "{statement}"
+        );
+
+        // Read as IEEE 1800, the same text reports nothing.
+        ok(&source);
+    }
+
+    // A `defparam` names its parameter through the same reader.
+    let source = concat!(
+        "module leaf; parameter p = 1; endmodule\n",
+        "module top; leaf a[0:1](); defparam a[1:0].p = 1; endmodule\n",
+    );
+    let parsed = Language::Verilog2005.parse(source);
+    assert_eq!(parsed.render("test.v"), reported(source, "[1:0]"));
+    assert_eq!(parsed.syntax().text(), source);
+    ok(source);
+
+    // One index before a `.`, a `:` inside an index and a part-select
+    // after the last name are read as before.
+    for statement in [
+        "s = a[1].b;",
+        "s = a[q[1:0]].b;",
+        "s = a[q[0]].b;",
+        "s = a[q ? 1 : 0].b;",
+        "s = q[1:2];",
+        "s = q[1+:2];",
+        "s = a[1].b[3:0];",
+        "s = a[1].b[0+:2];",
+    ] {
+        let source = verilog(statement);
+        let parsed = Language::Verilog2005.parse(&source);
+        assert!(parsed.is_ok(), "{statement}\n{}", parsed.render("test.v"));
+        assert_eq!(
+            parsed.syntax().text(),
+            source,
+            "{statement}: the tree does not round-trip"
+        );
+    }
+}
+
+#[test]
+fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
+    // A.8.5 gives no left-hand side in parentheses, and no member of one:
+    // `(a) = 1;` and `(v).a = 1;` are no `blocking_assignment` (A.6.2).
+    // Each form is one flat error node up to its `;`, reported once at its
+    // `(`, and the statement after it parses on its own. A method called on
+    // the parentheses is a statement, which
+    // `a_method_called_on_a_parenthesized_receiver_is_a_statement` reads.
+    let member = "a member of a parenthesized expression is not a left-hand side";
+    let lvalue = "a parenthesized expression is not a left-hand side";
+    let bare = "a parenthesized expression is not a statement";
+    let cases = [
+        ("(v).a = 1;", member),
+        ("(make()).x = 1;", member),
+        ("((v)).a = 1;", member),
+        ("(v.a).b = 1;", member),
+        ("(make().x).y = 1;", member),
+        ("(v).a.b = 1;", member),
+        ("(v).a[0] = 1;", member),
+        ("(c).x = 1;", member),
+        ("(v).a <= 1;", member),
+        ("(v).a <= #1 1;", member),
+        ("(v).a += 1;", member),
+        ("(v).a++;", member),
+        ("(v).a--;", member),
+        ("(v).m() = 1;", member),
+        ("(a) = 1;", lvalue),
+        ("(a) <= #1 1;", lvalue),
+        ("(a) += 1;", lvalue),
+        ("(a)++;", lvalue),
+        ("(a)--;", lvalue),
+        ("((a)) = 1;", lvalue),
+        ("({a, b}) = 2;", lvalue),
+        ("(a[0]) = 1;", lvalue),
+        ("(a);", bare),
+        ("(a) (b);", "expected a statement, found `(`"),
+        ("(a;", "expected a statement, found `(`"),
+        ("(v)[3:0] = 1;", "expected a statement, found `(`"),
+        ("(a : a : a).m = 1;", member),
+        ("((a) = 1).m();", "expected a statement, found `(`"),
+        ("(v ? v : v).a = 1;", member),
+    ];
+    for (statement, message) in cases {
+        let source = format!(
+            "module m;\n  int a, b;\n  initial begin\n    setup();\n    {statement}\n    next();\n  end\nendmodule\n"
+        );
+        let parsed = round_trip(&source);
+        let (line, column) = position(&source, statement);
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!("test.sv:{line}:{column}: error: {message}\n"),
+            "{statement}"
+        );
+        let statements = initial_statements(&parsed);
+        assert_eq!(
+            statements
+                .iter()
+                .map(|stmt| stmt.kind().name())
+                .collect::<Vec<_>>(),
+            ["task", "unclassified", "task"],
+            "{statement}"
+        );
+        assert_eq!(statements[0].syntax().text(), "setup();");
+        let error = statements[1].syntax().child_node(ERROR).unwrap();
+        assert_eq!(error.text(), statement, "{statement}");
+        // The constructs read inside the statement leave no node of their
+        // own: the error node holds its tokens and nothing else.
+        assert!(error.children().next().is_none(), "{statement}");
+        assert_eq!(statements[2].syntax().text(), "next();");
+    }
+    // Read as Verilog-2005 the statement is reported the same way.
+    let source =
+        "module m;\n  reg a;\n  initial begin\n    (a) = 1;\n    a = 2;\n  end\nendmodule\n";
+    let parsed = Language::Verilog2005.parse(source);
+    assert_eq!(
+        parsed.syntax().text(),
+        source,
+        "the tree does not round-trip"
+    );
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:4:5: error: a parenthesized expression is not a left-hand side\n"
+    );
+    assert_eq!(node(&parsed, ERROR).text(), "(a) = 1;");
+    assert_eq!(node(&parsed, BLOCKING_ASSIGN).text(), "a = 2;");
+    let source = "module m; initial (v).a = 1; endmodule";
+    let parsed = Language::Verilog2005.parse(source);
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:1:19: error: expected a statement, found `(`\n"
+    );
+    // A label, an attribute instance and a statement header come before it,
+    // and without its `;` the statement ends at the closer that follows.
+    for (body, after) in [
+        ("lbl: (a) = 1;", "unclassified"),
+        ("(* keep *) (a) = 1;", "unclassified"),
+        ("if (a) (a) = 1; else a = 0;", "if"),
+        ("begin (a) = 1; a = 2; end", "seq"),
+        ("begin (a) = 1 end", "seq"),
+        ("(a) = 1", "unclassified"),
+    ] {
+        let source = format!("module m;\n  int a;\n  initial {body}\nendmodule\n");
+        let parsed = round_trip(&source);
+        let (line, column) = position(&source, "(a) = 1");
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!(
+                "test.sv:{line}:{column}: error: a parenthesized expression is not a left-hand side\n"
+            ),
+            "{body}"
+        );
+        let initial = ast::Initial::cast(node(&parsed, INITIAL)).unwrap();
+        assert_eq!(initial.statement().unwrap().kind().name(), after, "{body}");
+    }
+    // Without its `;` the statement ends before the closer that follows,
+    // which still closes its own construct.
+    for (source, kind, closer) in [
+        (
+            "module m;\n  int a;\n  initial (a) = 1\nendmodule\n",
+            MODULE_DECL,
+            KW_endmodule,
+        ),
+        (
+            "module m;\n  function void f();\n    int a;\n    (a) = 1\n  endfunction\nendmodule\n",
+            FUNCTION_DECL,
+            KW_endfunction,
+        ),
+        (
+            "module m;\n  task t();\n    int a;\n    (v).a = 1\n  endtask\nendmodule\n",
+            TASK_DECL,
+            KW_endtask,
+        ),
+    ] {
+        let parsed = round_trip(source);
+        assert_eq!(
+            parsed.diagnostics().len(),
+            1,
+            "{source}\n{}",
+            parsed.render("test.sv")
+        );
+        assert!(closes_with(&node(&parsed, kind), closer), "{source}");
+    }
+    let source =
+        "module m;\n  function void f();\n    int a;\n    (a) = 1;\n    a = 2;\n  endfunction\nendmodule\n";
+    let parsed = round_trip(source);
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:4:5: error: a parenthesized expression is not a left-hand side\n"
+    );
+    assert_eq!(node(&parsed, BLOCKING_ASSIGN).text(), "a = 2;");
+    ok(concat!(
+        "module m;\n",
+        "  int a;\n",
+        "  initial begin\n",
+        "    a = (a + 1) * 2;\n",
+        "    void'(f(a));\n",
+        "    task1((a));\n",
+        "  end\n",
+        "endmodule\n"
+    ));
+}
+
+#[test]
+fn consecutive_parenthesized_statements_each_have_one_error_node() {
+    let parsed = round_trip(concat!(
+        "module m; initial begin\n",
+        "  a = 0;\n",
+        "  (c).m();\n",
+        "  (v).a = 1;\n",
+        "  (a) = 1;\n",
+        "  next();\n",
+        "end endmodule",
+    ));
+    assert_eq!(
+        parsed.render("test.sv"),
+        concat!(
+            "test.sv:4:3: error: a member of a parenthesized expression is not a left-hand side\n",
+            "test.sv:5:3: error: a parenthesized expression is not a left-hand side\n",
+        )
+    );
+    let statements = initial_statements(&parsed);
+    assert_eq!(statements.len(), 5);
+    for (stmt, (kind, text)) in statements.iter().zip([
+        (BLOCKING_ASSIGN, "a = 0;"),
+        (TASK_ENABLE, "(c).m();"),
+        (ERROR, "(v).a = 1;"),
+        (ERROR, "(a) = 1;"),
+        (TASK_ENABLE, "next();"),
+    ]) {
+        assert_eq!(stmt.syntax().child_node(kind).unwrap().text(), text);
+    }
+    let call = statements[1].syntax().child_node(TASK_ENABLE).unwrap();
+    assert_eq!(call.child_node(MEMBER_EXPR).unwrap().text(), "(c).m()");
+}
+
+/// A method called on a receiver in parentheses is a subroutine call
+/// statement (IEEE 1800 A.6.9): the `method_call` of A.8.2 takes any
+/// `primary` for its root, and a parenthesized expression is one (A.8.4),
+/// so `(c).m();` at the start of a statement is read as a statement that
+/// starts with a name is, a task enable whose call is the member the
+/// parentheses are the receiver of. The argument list of a method call is
+/// optional (A.8.2), so `(c).m;` is read the same way: syntax does not
+/// tell a method from a member that is none, which is decided after
+/// parsing. The references part on the form as they do on a member after
+/// parentheses in an expression: Verilator 5.054 reads `(c).m();`, but
+/// rejects a conditional when resolving the member. Icarus Verilog 13.0
+/// reports a syntax error for both receivers.
+#[test]
+fn a_method_called_on_a_parenthesized_receiver_is_a_statement() {
+    let parsed = ok(concat!(
+        "class C; int x; function void m(); endfunction endclass\n",
+        "function C make(); make = new; endfunction\n",
+        "module top;\n",
+        "  C a, b, c, d; bit p;\n",
+        "  initial begin\n",
+        "    (c).m();\n",
+        "    (p ? c : d).m();\n",
+        "    (a:b:c).m();\n",
+        "    (p ? a : b : c : d).m();\n",
+        "    ((c)).m();\n",
+        "    (make()).m();\n",
+        "    (c).m;\n",
+        "    (c).randomize() with { x == 1; };\n",
+        "    (c).randomize() with { if (x) x == 1; else x == 2; };\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    // Each statement is a task enable whose call is the member, the
+    // parentheses its receiver, as the member is in an expression.
+    let forms = [
+        ("(c).m();", "(c)", "m", true, false),
+        ("(p ? c : d).m();", "(p ? c : d)", "m", true, false),
+        ("(a:b:c).m();", "(a:b:c)", "m", true, false),
+        (
+            "(p ? a : b : c : d).m();",
+            "(p ? a : b : c : d)",
+            "m",
+            true,
+            false,
+        ),
+        ("((c)).m();", "((c))", "m", true, false),
+        ("(make()).m();", "(make())", "m", true, false),
+        ("(c).m;", "(c)", "m", false, false),
+        (
+            "(c).randomize() with { x == 1; };",
+            "(c)",
+            "randomize",
+            true,
+            true,
+        ),
+        (
+            "(c).randomize() with { if (x) x == 1; else x == 2; };",
+            "(c)",
+            "randomize",
+            true,
+            true,
+        ),
+    ];
+    let statements = initial_statements(&parsed);
+    assert_eq!(statements.len(), forms.len());
+    for (stmt, (text, receiver, name, args, with)) in statements.iter().zip(forms) {
+        let StmtKind::Task(task) = stmt.kind() else {
+            panic!("{text} is {:?}", stmt.kind());
+        };
+        assert_eq!(task.syntax().text(), text);
+        assert!(closes_with(task.syntax(), SEMI), "{text}");
+        let call = task.syntax().child_node(MEMBER_EXPR).unwrap();
+        assert_eq!(call.text(), text.trim_end_matches(';'));
+        let member = ast::MemberExpr::cast(call).unwrap();
+        let value = member.receiver().unwrap();
+        assert_eq!(value.text(), receiver, "{text}");
+        assert!(matches!(value, Expr::Node(ExprKind::Paren(_))), "{text}");
+        if receiver == "(a:b:c)" {
+            let mintypmax = value.node().unwrap().child_node(MIN_TYP_MAX).unwrap();
+            assert_eq!(mintypmax.text(), "a:b:c");
+        }
+        assert_eq!(member.name(), Some(name), "{text}");
+        assert_eq!(member.args().is_some(), args, "{text}");
+        assert_eq!(
+            member.syntax().child_node(WITH_CLAUSE).is_some(),
+            with,
+            "{text}"
+        );
+    }
+
+    // Wherever a statement stands: after a label, after an attribute
+    // instance, in either branch of an `if`, as the body of a `for`, in a
+    // `fork` block, in a task and in a function.
+    let parsed = ok(concat!(
+        "module top;\n",
+        "  C c;\n",
+        "  int p;\n",
+        "  task t; begin lbl: (c).m(); (* keep *) (c).m(); end endtask\n",
+        "  function int f; fork (c).m(); join_none return 1; endfunction\n",
+        "  initial if (p) (c).m(); else (c).m();\n",
+        "  initial for (int i = 0; i < 2; i++) (c).m();\n",
+        "endmodule\n",
+    ));
+    let calls: Vec<SyntaxNode> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == TASK_ENABLE && node.child_node(MEMBER_EXPR).is_some())
+        .collect();
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    assert!(calls.iter().all(|call| call.text() == "(c).m();"));
+    let labeled: Vec<SyntaxNode> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == STMT)
+        .collect();
+    assert!(labeled.iter().any(|stmt| stmt.text() == "lbl: (c).m();"));
+
+    // The tree round-trips with comments and white space in the receiver,
+    // before the member and before the argument list.
+    ok(concat!(
+        "module top; C c; initial begin\n",
+        "  ( /* the handle */ c )\n",
+        "    .m /* the call */ ();\n",
+        "  (c) .m (* keep *) (1);\n",
+        "end endmodule\n",
+    ));
+
+    // Neither called to its `;` nor assigned to, the member keeps what a
+    // statement that starts with a name reports.
+    for call in ["(c).m()", "c.m()"] {
+        let source = format!("module m; initial begin\n  {call} + 1;\n  next();\nend endmodule\n");
+        let parsed = round_trip(&source);
+        let (line, column) = position(&source, "+");
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!("test.sv:{line}:{column}: error: expected `;`, found `+`\n"),
+            "{call}"
+        );
+    }
+
+    // Read as Verilog-2005, which has no member access, the statement is
+    // not one.
+    let source = "module m;\n  initial begin\n    (c).m();\n    next();\n  end\nendmodule\n";
+    let parsed = Language::Verilog2005.parse(source);
+    let (line, column) = position(source, "(c).m();");
+    assert_eq!(
+        parsed.render("test.sv"),
+        format!("test.sv:{line}:{column}: error: expected a statement, found `(`\n")
+    );
+}
+
+#[test]
+fn a_parenthesized_statement_without_its_semicolon_leaves_the_else_branch() {
+    let parsed = round_trip("module m; initial if (p)\n  (a) = 1 else b = 2; endmodule");
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:2:3: error: a parenthesized expression is not a left-hand side\n"
+    );
+    let conditional = ast::IfStmt::cast(node(&parsed, IF_STMT)).unwrap();
+    let then_branch = conditional.then_branch().unwrap();
+    assert_eq!(
+        then_branch.syntax().child_node(ERROR).unwrap().text(),
+        "(a) = 1"
+    );
+    let else_branch = conditional.else_branch().unwrap();
+    assert_eq!(
+        else_branch
+            .syntax()
+            .child_node(BLOCKING_ASSIGN)
+            .unwrap()
+            .text(),
+        "b = 2;"
+    );
+}
+
+#[test]
+fn a_unit_scoped_task_rejects_a_parameterized_type_as_an_argument() {
+    let parsed = round_trip(concat!(
+        "class C #(type T = int); endclass\n",
+        "task automatic t(input int value); endtask\n",
+        "module top; initial $unit::t(C#(int)); endmodule\n",
+    ));
+    let diagnostic = parsed.render("test.sv");
+    assert!(diagnostic.contains("found `#`"), "{diagnostic}");
+}
+
+#[test]
+fn a_unit_scoped_call_in_an_expression_preserves_its_type_argument() {
+    let parsed = ok(concat!(
+        "class C #(type T = int); endclass\n",
+        "function automatic int f(input int v); return v; endfunction\n",
+        "module top; int y; initial y = $unit::f(C#(int)); endmodule\n",
+    ));
+    let call = node(&parsed, BLOCKING_ASSIGN).descendant(CALL).unwrap();
+    let arg = call.descendant(ARG).unwrap();
+    assert_eq!(arg.descendant(DATA_TYPE).unwrap().text(), "C#(int)");
+}
+
 #[test]
 fn a_fork_reports_its_own_join_kind() {
     let parsed = ok("module dut; initial fork begin end fork ; join_any join_none endmodule");
@@ -1532,6 +3354,21 @@ fn assignment_pattern_values_exclude_their_keys() {
         // An index is an expression, as a member's name is a name: one that
         // starts with a name does not end with it (§10.9.1).
         ("'{n+1:10, n:20}", [Some("n+1"), Some("n")], ["10", "20"]),
+        (
+            "'{$unit::C::I + 1:10, pkg::f(2):20}",
+            [Some("$unit::C::I + 1"), Some("pkg::f(2)")],
+            ["10", "20"],
+        ),
+        (
+            "'{$unit::C::I[0 +: 2]:10, pkg::T'(1):20}",
+            [Some("$unit::C::I[0 +: 2]"), Some("pkg::T'(1)")],
+            ["10", "20"],
+        ),
+        (
+            "'{$unit::C#(int)::I + 1:10, pkg::C#(int):20}",
+            [Some("$unit::C#(int)::I + 1"), Some("pkg::C#(int)")],
+            ["10", "20"],
+        ),
         (
             "'{a[0]:10, f(n):20}",
             [Some("a[0]"), Some("f(n)")],
@@ -1571,6 +3408,56 @@ fn assignment_pattern_values_exclude_their_keys() {
 }
 
 #[test]
+fn a_scoped_type_key_and_a_unit_scoped_index_keep_their_node_kinds() {
+    let parsed = ok(concat!(
+        "package p; typedef int T; endpackage\n",
+        "class C; localparam int I = 1; endclass\n",
+        "module m; int a[2] = '{p::T: 10, $unit::C::I: 20}; endmodule",
+    ));
+    let pattern = ast::AssignPattern::cast(node(&parsed, ASSIGN_PATTERN)).unwrap();
+    let keys: Vec<_> = pattern.items().map(|item| item.key().unwrap()).collect();
+    assert_eq!(keys[0].kind(), DATA_TYPE);
+    assert!(ast::is_expr(&keys[1]));
+}
+
+#[test]
+fn a_class_new_in_a_return_value_or_call_argument_is_a_syntax_error() {
+    let invalid = concat!(
+        "    if (1) return new;\n",
+        "    if (1) return (new());\n",
+        "    if (1) return new handle;\n",
+        "    take(new, new());\n",
+        "    take(.a((new)), .b(null));\n",
+        "    take(f(new), new);\n",
+        "    $display(new);\n",
+    );
+    let source = [
+        "class C; endclass\nmodule top;\n  function C f(C handle);\n",
+        invalid,
+        "    handle = new;\n    return handle;\n  endfunction\nendmodule\n",
+    ]
+    .concat();
+    let parsed = parse_systemverilog(&source);
+    assert_eq!(parsed.syntax().text(), source);
+    let errors: Vec<_> = parsed
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            assert!(diagnostic.message.contains("a class `new` cannot appear"));
+            let (start, end) = diagnostic.range.as_usize();
+            assert_eq!(&source[start..end], "new");
+            start
+        })
+        .collect();
+    let first = source.find(invalid).unwrap();
+    let expected: Vec<_> = invalid
+        .match_indices("new")
+        .map(|(offset, _)| first + offset)
+        .collect();
+    assert_eq!(errors, expected, "{}", parsed.render("test.sv"));
+}
+
+#[test]
 fn expressions_of_ieee_1800() {
     let parsed = ok(concat!(
         "module m;\n",
@@ -1594,6 +3481,7 @@ fn expressions_of_ieee_1800() {
         "    a = signed'(b);\n",
         "    a = pkg::t'(b);\n",
         "    a = my_t'(b);\n",
+        "    a = (a + 1)'(b);\n",
         "    a = type(b)'(c);\n",
         "    if (type(a) == type(int)) a = $bits(logic [7:0]);\n",
         "    pkt = new[5](0);\n",
@@ -1673,6 +3561,11 @@ fn expressions_of_ieee_1800() {
             .type_text(),
         Some("type(b)")
     );
+    // A size in parentheses is one expression before the apostrophe; the
+    // operand is the parenthesized expression after it (IEEE 1800-2017 A.8.5).
+    let sized = ast::CastExpr::cast(expr("(a + 1)'(b)")).unwrap();
+    assert_eq!(sized.type_text(), Some("(a + 1)"));
+    assert_eq!(sized.expression().unwrap().text(), "(b)");
     let type_expression = ast::TypeExpr::cast(expr("type(a + b)")).unwrap();
     assert_eq!(type_expression.operand().unwrap().text(), "a + b");
     let declared = ast::VarDecl::cast(expr("var type(a + b) v;")).unwrap();
@@ -1797,8 +3690,16 @@ fn functions_and_tasks_with_the_new_port_forms() {
     assert_eq!(functions[1].ports().count(), 0);
     let task = ast::TaskDecl::cast(node(&parsed, TASK_DECL)).unwrap();
     assert!(!task.is_automatic());
-    assert_eq!(task.ports().count(), 2);
-    assert_eq!(task.ports().nth(1).unwrap().direction(), Some("input"));
+    // The body declares `y` beside the list of the header, which is an item
+    // of the body and no port of the task (A.2.7).
+    let ports: Vec<_> = task.ports().collect();
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0].name(), Some("N"));
+    let items: Vec<_> = task.items().collect();
+    assert_eq!(items.len(), 1);
+    let declared = ast::TfPort::cast(items[0].child_node(TF_PORT).unwrap()).unwrap();
+    assert_eq!(declared.name(), Some("y"));
+    assert_eq!(declared.direction(), Some("input"));
 }
 
 #[test]
@@ -2192,6 +4093,114 @@ fn nettype_bind_let_and_the_compilation_unit() {
     );
 }
 
+/// A formal of a `let` writes a data type or `untyped`, and no direction
+/// (IEEE 1800 §11.12, A.2.11 `let_port_item`). One that writes neither, or
+/// `untyped`, is untyped; a formal of a task or a function takes no
+/// `untyped` (A.2.3).
+#[test]
+fn let_ports_take_a_type_or_untyped_and_no_direction() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  typedef logic [7:0] byte_t;\n",
+        "  let f(a, untyped b, byte_t c [2], untyped d [2] = 8'h00) = a;\n",
+        "endmodule\n",
+    ));
+    let ports: Vec<ast::TfPort> = node(&parsed, LET_DECL)
+        .descendants()
+        .filter(|node| node.kind() == TF_PORT)
+        .filter_map(ast::TfPort::cast)
+        .collect();
+    assert_eq!(
+        ports
+            .iter()
+            .map(|port| port.syntax().text().to_string())
+            .collect::<Vec<_>>(),
+        ["a", "untyped b", "byte_t c [2]", "untyped d [2] = 8'h00"]
+    );
+    assert_eq!(
+        ports.iter().map(|port| port.name()).collect::<Vec<_>>(),
+        [Some("a"), Some("b"), Some("c"), Some("d")]
+    );
+    assert_eq!(
+        ports
+            .iter()
+            .map(|port| port.inherits_type())
+            .collect::<Vec<_>>(),
+        [true, false, false, false]
+    );
+    assert_eq!(
+        ports
+            .iter()
+            .map(|port| port.is_untyped())
+            .collect::<Vec<_>>(),
+        [false, true, false, true]
+    );
+    assert_eq!(
+        ports
+            .iter()
+            .map(|port| port.writes_type())
+            .collect::<Vec<_>>(),
+        [false, false, true, false]
+    );
+    assert_eq!(
+        ports
+            .iter()
+            .map(|port| port.direction())
+            .collect::<Vec<_>>(),
+        [None, None, None, None]
+    );
+    for header in [
+        "function f(untyped a); endfunction",
+        "task t(untyped a); endtask",
+        "function f(input a, untyped b); endfunction",
+    ] {
+        assert!(!parse_systemverilog(header).is_ok(), "{header}");
+    }
+    // A direction before the name of a formal of a `let` is reported once.
+    let parsed = round_trip("module m; let f(input a, b) = a; endmodule\n");
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:1:17: error: a formal argument of a `let` has no direction\n"
+    );
+    let ports: Vec<ast::TfPort> = node(&parsed, LET_DECL)
+        .descendants()
+        .filter(|node| node.kind() == TF_PORT)
+        .filter_map(ast::TfPort::cast)
+        .collect();
+    assert_eq!(
+        ports.iter().map(|port| port.name()).collect::<Vec<_>>(),
+        [Some("a"), Some("b")]
+    );
+    // So are `var` and `const ref`, and what follows the `let` is still read.
+    let direction = "a formal argument of a `let` has no direction";
+    let var = "a formal argument of a `let` is not declared with `var`";
+    for (formals, column, message) in [
+        ("var a", 17, var),
+        ("var int a", 17, var),
+        ("(* keep *) var a", 28, var),
+        ("a, var b", 20, var),
+        ("const ref a", 17, direction),
+        ("const ref int a", 17, direction),
+        ("(* keep *) const ref a", 28, direction),
+        ("ref var a", 17, direction),
+        ("input var int a", 17, direction),
+    ] {
+        let parsed = round_trip(&format!(
+            "module m; let f({formals}) = a; logic w; assign w = 1'b0; endmodule\n"
+        ));
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!("test.sv:1:{column}: error: {message}\n"),
+            "{formals}"
+        );
+        assert_eq!(
+            items(&parsed).iter().map(Item::kind).collect::<Vec<_>>(),
+            [LET_DECL, VAR_DECL, CONT_ASSIGN],
+            "{formals}"
+        );
+    }
+}
+
 #[test]
 fn recovery_in_systemverilog_reports_once_with_line_and_column() {
     let parsed = parse_systemverilog(
@@ -2289,7 +4298,7 @@ fn a_list_element_that_reads_nothing_is_reported_once_with_or_without_white_spac
             "package p;\n  interface x;\nendpackage\n",
             "package p;interface x;\nendpackage\n",
             "interface",
-            "expected a module item, found `interface`",
+            "expected `endpackage`, found `interface`",
         ),
         (
             "module m;\n  function f;\n    x = 1;\n    endtask\n  endfunction\nendmodule\n",
@@ -2728,7 +4737,7 @@ fn unpacked_dimensions_use_the_outer_index_tokens() {
     let parsed = ok(concat!(
         "module m;\n",
         "  localparam N = 3;\n",
-        "  logic fixed_size[2*N], any_index[ * ], pending[$:2*N], typed_index[logic [2*N:0]];\n",
+        "  logic fixed_size[2*N], any_index[ * ], pending[$:2*N], typed_index[logic [2*N:0]], by_record[struct packed { int x; }];\n",
         "endmodule\n",
     ));
     let declaration = ast::VarDecl::cast(node(&parsed, VAR_DECL)).unwrap();
@@ -2743,6 +4752,7 @@ fn unpacked_dimensions_use_the_outer_index_tokens() {
     assert!(dims[2].is_queue() && !dims[2].is_associative());
     assert_eq!(dims[2].queue_bound().unwrap().text(), "2*N");
     assert!(dims[3].is_associative() && !dims[3].is_wildcard());
+    assert!(dims[4].is_associative() && dims[4].size().is_none());
 }
 
 #[test]
@@ -2949,6 +4959,26 @@ fn a_pattern_binds_a_name_or_a_wildcard_under_tagged_and_in_a_case_arm() {
         "  end\n",
         "endmodule\n",
     ));
+}
+
+#[test]
+fn tag_and_pattern_identifiers_are_unqualified() {
+    for qualifier in ["", "$unit::", "pkg::"] {
+        for item in [
+            format!("u w = tagged {qualifier}n 1;"),
+            format!("initial if (v matches tagged {qualifier}n .x) ;"),
+            format!("initial if (v matches .{qualifier}x) ;"),
+            format!("initial if (v matches '{{ .{qualifier}n: .x }}) ;"),
+        ] {
+            let source =
+                format!("module m; typedef union tagged {{ int n; }} u; u v; {item} endmodule");
+            assert_eq!(
+                parse_systemverilog(&source).is_ok(),
+                qualifier.is_empty(),
+                "{item}"
+            );
+        }
+    }
 }
 
 // ---- the verification half of IEEE 1800 --------------------------------------
@@ -3236,6 +5266,282 @@ fn methods_are_declared_outside_their_class_and_prototyped_inside_it() {
         outside[0].syntax().text(),
         "function void C::f(int a, output int b);\n  b = a;\nendfunction"
     );
+}
+
+/// The segments of a scoped name, as the typed view lists them.
+fn scoped_path(segments: &[&str]) -> Vec<String> {
+    segments.iter().map(|segment| segment.to_string()).collect()
+}
+
+/// `$unit ::` is a `package_scope` (§A.1.9, §3.12.1), so a type is named
+/// through it wherever one is named through a package (§A.2.1.1
+/// `ps_type_identifier`). The scope is the first segment of the type's
+/// path, the system identifier it is in an expression.
+#[test]
+fn unit_scope_qualifies_a_type() {
+    let parsed = ok(concat!(
+        "typedef int T;\n",
+        "class C; endclass\n",
+        "module top($unit::T p, input $unit::T q);\n",
+        "  $unit::T x = 1;\n",
+        "  wire $unit::T w;\n",
+        "  var $unit::T v;\n",
+        "  input $unit::T r;\n",
+        "  parameter $unit::T P = 3;\n",
+        "  typedef $unit::T U;\n",
+        "  $unit::T [3:0] a;\n",
+        "  $unit::C #(T) h;\n",
+        "  struct packed { $unit::T m; } s;\n",
+        "  function $unit::T f($unit::T b);\n",
+        "    $unit::T l = b;\n",
+        "    return l;\n",
+        "  endfunction\n",
+        "  initial $display(x, $unit::T'(3));\n",
+        "endmodule\n",
+        "$unit::T y;\n",
+    ));
+    let mut data_types = Vec::new();
+    let mut scoped = Vec::new();
+    for data_type in parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == DATA_TYPE)
+    {
+        data_types.push(data_type.text().to_owned());
+        if data_type.first_token_text() == Some("$unit") {
+            let path = ast::DataType::cast(data_type).unwrap().type_name().unwrap();
+            scoped.push((path.segments().collect::<Vec<_>>(), path.is_system()));
+        }
+    }
+    assert_eq!(
+        data_types,
+        [
+            "$unit::T",                      // p
+            "$unit::T",                      // q
+            "$unit::T",                      // x
+            "$unit::T",                      // w
+            "$unit::T",                      // v
+            "$unit::T",                      // r
+            "$unit::T",                      // P
+            "$unit::T",                      // U
+            "$unit::T [3:0]",                // a
+            "$unit::C #(T)",                 // h
+            "struct packed { $unit::T m; }", // s
+            "$unit::T",                      // m
+            "$unit::T",                      // the return type of f
+            "$unit::T",                      // b
+            "$unit::T",                      // l
+            "$unit::T",                      // y
+        ]
+    );
+    let unit_t = (scoped_path(&["$unit", "T"]), true);
+    let unit_c = (scoped_path(&["$unit", "C"]), true);
+    let expected: Vec<_> = data_types
+        .iter()
+        .filter(|text| text.starts_with("$unit::"))
+        .map(|text| {
+            if text.starts_with("$unit::C") {
+                unit_c.clone()
+            } else {
+                unit_t.clone()
+            }
+        })
+        .collect();
+    assert_eq!(scoped, expected);
+    // The scope is read in IEEE 1800 alone, and only as the first name of
+    // the type, which a declared name follows; a `$unit::name` of an
+    // expression is no type.
+    assert!(!parse("module m; $unit::T x; endmodule\n").is_ok());
+    for source in [
+        "module m; $unit x; endmodule\n",
+        "module m; pkg::$unit::T x; endmodule\n",
+        "module m; $unit::T; endmodule\n",
+    ] {
+        assert!(!parse_systemverilog(source).is_ok(), "{source} is read");
+    }
+    let expression = ok("module m; initial $display($unit::x, $unit::T'(x)); endmodule\n");
+    assert!(expression.syntax().descendant(DATA_TYPE).is_none());
+    let path = ast::PathExpr::cast(
+        expression
+            .syntax()
+            .descendants()
+            .find(|inner| inner.kind() == PATH_EXPR && inner.text() == "$unit::x")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(path.segments().collect::<Vec<_>>(), ["$unit", "x"]);
+    assert!(path.is_system());
+}
+
+/// `class_type` is a `ps_type_identifier` (§A.2.2.2), so the base of an
+/// `extends` clause and the interface classes of an `implements` clause are
+/// named through `$unit ::` as through a package (§8.13, §8.26).
+#[test]
+fn unit_scope_qualifies_a_base_class() {
+    let parsed = ok(concat!(
+        "class G; function new(int v); endfunction endclass\n",
+        "interface class I; endclass\n",
+        "class D extends $unit::G; endclass\n",
+        "class E extends $unit::G (1); endclass\n",
+        "class F implements $unit::I; endclass\n",
+        "interface class J extends $unit::I, $unit::G; endclass\n",
+    ));
+    let classes: Vec<ast::ClassDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == CLASS_DECL)
+        .map(ast::ClassDecl::from_syntax)
+        .collect();
+    assert_eq!(
+        classes.iter().map(|class| class.name()).collect::<Vec<_>>(),
+        [
+            Some("G"),
+            Some("I"),
+            Some("D"),
+            Some("E"),
+            Some("F"),
+            Some("J")
+        ]
+    );
+    let bases = |class: &ast::ClassDecl| -> Vec<(String, Vec<String>, bool)> {
+        class
+            .extends()
+            .chain(class.implements())
+            .map(|base| {
+                let path = base.path().unwrap();
+                (
+                    base.name().unwrap().to_owned(),
+                    path.segments().collect(),
+                    path.is_system(),
+                )
+            })
+            .collect()
+    };
+    let g = ("G".to_owned(), scoped_path(&["$unit", "G"]), true);
+    let i = ("I".to_owned(), scoped_path(&["$unit", "I"]), true);
+    assert_eq!(bases(&classes[2]).as_slice(), std::slice::from_ref(&g));
+    // The constructor arguments of the base follow its type.
+    assert_eq!(
+        classes[3].syntax().text(),
+        "class E extends $unit::G (1); endclass"
+    );
+    assert_eq!(bases(&classes[3]).as_slice(), std::slice::from_ref(&g));
+    assert!(classes[4].extends().next().is_none());
+    assert_eq!(bases(&classes[4]).as_slice(), std::slice::from_ref(&i));
+    assert_eq!(bases(&classes[5]), [i, g]);
+    assert!(!parse_systemverilog("class D extends G::$unit; endclass\n").is_ok());
+}
+
+/// `class_scope` is `class_type ::` (§A.1.9), so a method declared outside
+/// its class names the class through `$unit ::` (§8.24, A.1.4) as
+/// `pk::G::f` names it through a package, and so does a constraint declared
+/// outside the class (§18.5.11).
+#[test]
+fn unit_scope_qualifies_the_class_of_a_method_declared_outside_it() {
+    let parsed = ok(concat!(
+        "class G;\n",
+        "  extern function int f();\n",
+        "  extern task t();\n",
+        "  extern function new();\n",
+        "  int x;\n",
+        "  extern constraint c;\n",
+        "endclass\n",
+        "function int $unit::G::f(); return 2; endfunction\n",
+        "task $unit::G::t(); endtask\n",
+        "function $unit::G::new(); endfunction\n",
+        "function $unit::G::g(); return 1; endfunction\n",
+        "constraint $unit::G::c { x > 0; }\n",
+    ));
+    let mut scoped = Vec::new();
+    for declaration in parsed
+        .syntax()
+        .descendants()
+        .filter(|node| matches!(node.kind(), FUNCTION_DECL | TASK_DECL))
+    {
+        let Some(path) = declaration
+            .child_node(NAME)
+            .and_then(|name| name.child_node(PATH_EXPR))
+        else {
+            continue;
+        };
+        let path = ast::PathExpr::cast(path).unwrap();
+        scoped.push((
+            declaration.kind(),
+            path.segments().collect::<Vec<_>>(),
+            path.is_system(),
+        ));
+    }
+    let names = |segments: &[&str], kind| {
+        (
+            kind,
+            segments
+                .iter()
+                .map(|segment| segment.to_string())
+                .collect::<Vec<_>>(),
+            true,
+        )
+    };
+    assert_eq!(
+        scoped,
+        [
+            names(&["$unit", "G", "f"], FUNCTION_DECL),
+            names(&["$unit", "G", "t"], TASK_DECL),
+            names(&["$unit", "G", "new"], FUNCTION_DECL),
+            names(&["$unit", "G", "g"], FUNCTION_DECL),
+        ]
+    );
+    let outside = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == CONSTRAINT_DECL)
+        .find(|inner| inner.child_node(PATH_EXPR).is_some())
+        .unwrap();
+    assert_eq!(outside.text(), "constraint $unit::G::c { x > 0; }");
+    let path = ast::PathExpr::cast(outside.child_node(PATH_EXPR).unwrap()).unwrap();
+    assert_eq!(path.segments().collect::<Vec<_>>(), ["$unit", "G", "c"]);
+    // The return type of the declaration is a type of its own, read in the
+    // scope of the declaration, and the class may be named without `$unit`.
+    let typed = ok(concat!(
+        "typedef int T;\n",
+        "class G; extern function T f(); endclass\n",
+        "function $unit::T G::f(); return 1; endfunction\n",
+    ));
+    let function = typed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == FUNCTION_DECL)
+        .find(|inner| inner.text().contains("$unit::T G::f"))
+        .map(ast::FunctionDecl::from_syntax)
+        .unwrap();
+    assert_eq!(
+        function.syntax().child_node(DATA_TYPE).unwrap().text(),
+        "$unit::T"
+    );
+    assert_eq!(function.name(), Some("G"));
+    assert!(!parse("module m; function $unit::G::f(); endfunction endmodule\n").is_ok());
+    assert!(!parse_systemverilog(
+        "class G; extern function int f(); endclass\nfunction int G::$unit::f(); endfunction\n"
+    )
+    .is_ok());
+}
+
+#[test]
+fn unit_scoped_method_name_follows_the_complete_return_type() {
+    for return_type in ["T", "$unit::T", "T [7:0]", "C#(1)", "C#(1)::T [7:0]", ""] {
+        let source = format!("function {return_type} $unit::G::f(); return 1; endfunction");
+        let parsed = ok(&source);
+        let function = node(&parsed, FUNCTION_DECL);
+        let ty = function.child_node(DATA_TYPE);
+        assert_eq!(
+            ty.as_ref().map(SyntaxNode::text),
+            (!return_type.is_empty()).then_some(return_type),
+            "{source}"
+        );
+        let name = function.child_node(NAME).unwrap();
+        let path = ast::PathExpr::cast(name.child_node(PATH_EXPR).unwrap()).unwrap();
+        assert_eq!(path.segments().collect::<Vec<_>>(), ["$unit", "G", "f"]);
+    }
+    assert!(!parse_systemverilog("function T $other::G::f(); endfunction").is_ok());
 }
 
 #[test]
@@ -4259,6 +6565,27 @@ fn a_keyword_literal_is_a_present_tagged_payload() {
 }
 
 #[test]
+fn edge_is_an_edge_identifier_of_a_path_in_systemverilog() {
+    // IEEE 1800 A.7.4: `edge_identifier ::= posedge | negedge | edge`.
+    // Read as Verilog-2005 the text keeps the two edges that parser read
+    // before, and `edge` there is a syntax error.
+    let source =
+        "module m (input clk, d, output reg q); specify (edge clk => (q : d)) = (1, 2); endspecify endmodule";
+    let parsed = ok(source);
+    let path = ast::PathDesc::cast(node(&parsed, PATH_DESC)).unwrap();
+    assert_eq!(path.edge(), Some("edge"));
+    assert_eq!(path.edge_node().unwrap().text(), "edge");
+    assert_eq!(
+        path.inputs()
+            .map(|terminal| terminal.name().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        ["clk"]
+    );
+    assert_eq!(path.data_source().unwrap().text(), "d");
+    assert!(!parse(source).is_ok());
+}
+
+#[test]
 fn a_timing_check_event_takes_a_condition_after_triple_ampersand() {
     // `$setup(d, posedge clk &&& en, 1)` (IEEE 1364 §A.7.5.2) reads in both
     // languages; Icarus Verilog 13.0 accepts it in `-g2005` and `-g2012`.
@@ -4287,6 +6614,289 @@ fn a_timing_check_event_takes_a_condition_after_triple_ampersand() {
     let parsed = ok("module m(input clk, d, en); specify $width(posedge clk, en &&& d ? 1 : 2); endspecify endmodule");
     assert_eq!(node(&parsed, COND_PREDICATE).text(), "en &&& d");
     assert!(parsed.syntax().descendant(TIMING_CONDITION).is_none());
+}
+
+/// `edge [ descriptor { , descriptor } ]` before the event of a timing
+/// check argument is the `edge_control_specifier` of IEEE 1364-2005
+/// A.7.5.3 and IEEE 1800 A.7.5.3: a list of the ten edge descriptors,
+/// `01`, `10`, `0x`, `x1`, `1x`, `x0`, `0z`, `z1`, `1z` and `z0`, of which
+/// the lexer reads a digit followed by a letter as a number and a name.
+/// Icarus Verilog 13.0 and Verilator 5.054 read the list alike, in `-g2012`
+/// and in `-g2005`, with a `&&&` condition after the event. Malformed
+/// descriptor lists and `edge` in a limit argument (A.7.5.2) produce one
+/// diagnostic and preserve the following timing check. IEEE 1800 A.7.5.3
+/// also allows bare `edge` before an event. IEEE 1364-2005 requires the list.
+/// The `x` and `z` of A.7.5.3's `z_or_x` are accepted in either case.
+#[test]
+fn an_edge_control_specifier_qualifies_the_event_of_a_timing_check_argument() {
+    // The reported form, a comma-separated list with every descriptor, and
+    // the ordinary edges and the `&&&` conditions beside them.
+    let source = concat!(
+        "module m(input a, b, en);\n",
+        "  specify\n",
+        "    $setup(edge[01] a, posedge b, 1);\n",
+        "    $hold(posedge b, edge [01, 10] a, 2);\n",
+        "    $period(edge[01, 10, 0x, x1, 1x, x0, 0z, z1, 1z, z0] a, 3);\n",
+        "    $width(edge[10, 01] a &&& en, 4);\n",
+        "    $setup(edge[0X, X1, 1Z, Z0, 1X, X0, 0Z, Z1] a, posedge b, 5);\n",
+        "    $setup(d, negedge b, 1);\n",
+        "  endspecify\n",
+        "endmodule\n",
+    );
+    for language in [Language::SystemVerilog, Language::Verilog2005] {
+        let parsed = language.parse(source);
+        assert!(parsed.is_ok(), "{}", parsed.render("test.v"));
+        assert_eq!(
+            parsed.syntax().text(),
+            source,
+            "the tree does not round-trip"
+        );
+        let lists: Vec<String> = parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == EDGE_CONTROL_SPECIFIER)
+            .filter_map(ast::EdgeControlSpecifier::cast)
+            .map(|specifier| {
+                specifier
+                    .descriptors()
+                    .map(|descriptor| descriptor.text().to_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        assert_eq!(
+            lists,
+            [
+                "01",
+                "01 10",
+                "01 10 0x x1 1x x0 0z z1 1z z0",
+                "10 01",
+                "0X X1 1Z Z0 1X X0 0Z Z1",
+            ],
+            "{language:?}"
+        );
+        // The list is part of the event argument it qualifies, and each
+        // argument keeps its bounds.
+        let arguments: Vec<Vec<String>> = parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == TIMING_CHECK)
+            .map(|check| {
+                check
+                    .descendant(ARG_LIST)
+                    .expect("an argument list")
+                    .child_nodes(ARG)
+                    .map(|arg| arg.text().to_owned())
+                    .collect()
+            })
+            .collect();
+        let expected: [&[&str]; 6] = [
+            &["edge[01] a", "posedge b", "1"],
+            &["posedge b", "edge [01, 10] a", "2"],
+            &["edge[01, 10, 0x, x1, 1x, x0, 0z, z1, 1z, z0] a", "3"],
+            &["edge[10, 01] a &&& en", "4"],
+            &["edge[0X, X1, 1Z, Z0, 1X, X0, 0Z, Z1] a", "posedge b", "5"],
+            &["d", "negedge b", "1"],
+        ];
+        assert_eq!(arguments, expected, "{language:?}");
+        assert_eq!(
+            node(&parsed, TIMING_CONDITION).text(),
+            "&&& en",
+            "{language:?}"
+        );
+    }
+
+    // Each malformed list or edge control in a limit argument has one
+    // diagnostic. The tree retains the descriptors, any skipped tokens,
+    // and the following timing check.
+    const DESCRIPTOR: &str = "expected an edge descriptor (`01`, `10`, `0x`, `x1`, `1x`, `x0`, \
+                              `0z`, `z1`, `1z` or `z0`, with `x` and `z` in either case), found ";
+    /// A refused form: the check as written, the token the diagnostic
+    /// names, the diagnostic, the descriptors read before it, and what the
+    /// recovery skips.
+    struct Refused {
+        check: &'static str,
+        at: &'static str,
+        message: String,
+        descriptors: &'static [&'static str],
+        skipped: &'static [&'static str],
+    }
+    let refused = [
+        Refused {
+            check: "$setup(edge[2] a, posedge b, 1);",
+            at: "2",
+            message: format!("{DESCRIPTOR}`2`"),
+            descriptors: &[],
+            skipped: &["2"],
+        },
+        Refused {
+            check: "$setup(edge[0 x] a, posedge b, 1);",
+            at: "0 x",
+            message: format!("{DESCRIPTOR}`0 x`"),
+            descriptors: &[],
+            skipped: &["0 x"],
+        },
+        Refused {
+            check: "$setup(edge[2 /* not\n one */ a] b, posedge c, 1);",
+            at: "2 /*",
+            message: format!("{DESCRIPTOR}`2 /* not one */ a`"),
+            descriptors: &[],
+            skipped: &["2 /* not\n one */ a"],
+        },
+        Refused {
+            check: "$setup(edge[] a, posedge b, 1);",
+            at: "]",
+            message: format!("{DESCRIPTOR}`]`"),
+            descriptors: &[],
+            skipped: &[],
+        },
+        Refused {
+            check: "$setup(edge[01,] a, posedge b, 1);",
+            at: "]",
+            message: format!("{DESCRIPTOR}`]`"),
+            descriptors: &["01"],
+            skipped: &[],
+        },
+        Refused {
+            check: "$setup(edge[01 10, z0] a, posedge b, 1);",
+            at: "10",
+            message: "expected `,` or `]` after an edge descriptor, found `10`".to_owned(),
+            descriptors: &["01", "z0"],
+            skipped: &["10"],
+        },
+        Refused {
+            check: "$setup(edge[01, 10 01] a, posedge b, 1);",
+            at: "01] a",
+            message: "expected `,` or `]` after an edge descriptor, found `01`".to_owned(),
+            descriptors: &["01", "10"],
+            skipped: &["01"],
+        },
+        Refused {
+            check: "$width(posedge a, edge[01] b);",
+            at: "edge[01]",
+            message: "an `edge [ ... ]` list qualifies an event argument of a timing check alone"
+                .to_owned(),
+            descriptors: &[],
+            skipped: &["edge[01] b);"],
+        },
+        Refused {
+            check: "$width(posedge a, edge);",
+            at: "edge);",
+            message: "`edge` qualifies an event argument of a timing check alone".to_owned(),
+            descriptors: &[],
+            skipped: &["edge);"],
+        },
+    ];
+    for Refused {
+        check,
+        at,
+        message,
+        descriptors,
+        skipped,
+    } in refused
+    {
+        let source = format!(
+            "module m(input a, b);\n  specify\n    {check}\n    $hold(posedge b, a, 2);\n  endspecify\nendmodule\n"
+        );
+        let (line, column) = position(&source, at);
+        for language in [Language::SystemVerilog, Language::Verilog2005] {
+            let parsed = language.parse(&source);
+            assert_eq!(
+                parsed.syntax().text(),
+                source,
+                "the tree does not round-trip: {check}"
+            );
+            assert_eq!(
+                parsed.render("test.v"),
+                format!("test.v:{line}:{column}: error: {message}\n"),
+                "{check} read as {language:?}"
+            );
+            let checks: Vec<String> = parsed
+                .syntax()
+                .descendants()
+                .filter(|node| node.kind() == TIMING_CHECK)
+                .map(|node| node.text().to_owned())
+                .collect();
+            assert_eq!(
+                checks.len(),
+                2,
+                "{check}: the timing check after it is read"
+            );
+            assert_eq!(
+                checks[0], check,
+                "{check}: the malformed timing check is kept"
+            );
+            assert_eq!(checks[1], "$hold(posedge b, a, 2);", "{check}");
+            let read: Vec<String> = parsed
+                .syntax()
+                .descendants()
+                .filter(|node| node.kind() == EDGE_DESCRIPTOR)
+                .map(|node| node.text().to_owned())
+                .collect();
+            assert_eq!(read, descriptors, "{check}");
+            let errors: Vec<String> = parsed
+                .syntax()
+                .descendant(TIMING_CHECK)
+                .expect("the refused timing check")
+                .descendants()
+                .filter(|node| node.kind() == ERROR)
+                .map(|node| node.text().to_owned())
+                .collect();
+            assert_eq!(errors, skipped, "{check}");
+        }
+    }
+
+    // A bare `edge` before an event argument: IEEE 1800 A.7.5.3 lists it
+    // beside the `edge [ ... ]` list, so SystemVerilog reads it, with the
+    // event and the argument after it kept; IEEE 1364-2005 gives the event
+    // control the list alone, and refuses it once, skipping the rest of the
+    // check.
+    let source = concat!(
+        "module m(input a, b);\n",
+        "  specify\n",
+        "    $setup(edge a, posedge b, 1);\n",
+        "    $hold(posedge b, a, 2);\n",
+        "  endspecify\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    assert!(parsed.is_ok(), "{}", parsed.render("test.sv"));
+    assert_eq!(parsed.syntax().text(), source);
+    let arguments: Vec<String> = parsed
+        .syntax()
+        .descendant(TIMING_CHECK)
+        .expect("a timing check")
+        .descendant(ARG_LIST)
+        .expect("an argument list")
+        .child_nodes(ARG)
+        .map(|arg| arg.text().to_owned())
+        .collect();
+    assert_eq!(arguments, ["edge a", "posedge b", "1"]);
+    assert_eq!(
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == TIMING_CHECK)
+            .count(),
+        2
+    );
+    let (line, column) = position(source, "edge a");
+    let parsed = Language::Verilog2005.parse(source);
+    assert_eq!(parsed.syntax().text(), source);
+    assert_eq!(
+        parsed.render("test.v"),
+        format!(
+            "test.v:{line}:{column}: error: `edge` in a timing check takes its edge descriptors in brackets, as `edge [01, 10]`\n"
+        )
+    );
+    let checks: Vec<String> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == TIMING_CHECK)
+        .map(|node| node.text().to_owned())
+        .collect();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[1], "$hold(posedge b, a, 2);");
 }
 
 #[test]
@@ -4548,6 +7158,13 @@ fn a_class_field_may_be_a_virtual_interface() {
         class C;\n  virtual interface bus vif;\n  virtual bus.rd vif2;\n\
         virtual bus vif3;\n  virtual function void f(); endfunction\nendclass\n",
     );
+    for prefix in ["virtual interface", "virtual"] {
+        for name in ["$unit::bus", "pkg::bus"] {
+            let source =
+                format!("interface bus; endinterface\nclass C; {prefix} {name} vif; endclass");
+            assert!(!parse_systemverilog(&source).is_ok(), "{prefix} {name}");
+        }
+    }
 }
 
 #[test]
@@ -5616,6 +8233,56 @@ fn nonblocking_event_triggers_include_their_optional_timing_control() {
 }
 
 #[test]
+fn an_event_trigger_names_a_selected_event() {
+    let sub = "module sub; event e; endmodule\n";
+    for (statement, event, segments) in [
+        ("-> e[1];", "e[1]", &["e"][..]),
+        ("->> e[1];", "e[1]", &["e"][..]),
+        ("->> #2 e[1];", "e[1]", &["e"][..]),
+        ("-> e[i];", "e[i]", &["e"][..]),
+        ("-> u[1].e;", "u[1].e", &["u", "e"][..]),
+        (
+            "-> $root.top.u[1].e;",
+            "$root.top.u[1].e",
+            &["$root", "top", "u", "e"][..],
+        ),
+    ] {
+        let parsed = ok(&format!(
+            "{sub}module top;\n  event e[2];\n  int i;\n  sub u[2] ();\n  initial {statement}\nendmodule\n"
+        ));
+        let trigger = ast::EventTrigger::cast(node(&parsed, EVENT_TRIGGER)).unwrap();
+        assert_eq!(trigger.text(), statement);
+        let named = trigger.event().unwrap();
+        assert_eq!(named.text(), event, "{statement}");
+        assert_eq!(named.selects().count(), 1, "{statement}");
+        assert_eq!(
+            named.segments().collect::<Vec<_>>(),
+            segments,
+            "{statement}"
+        );
+    }
+
+    for statement in ["-> e[1];", "-> e[i];", "-> u[1].e;"] {
+        let text = format!(
+            "{sub}module top;\n  event e[2];\n  integer i;\n  sub u[1:0] ();\n  initial {statement}\nendmodule\n"
+        );
+        let parsed = Language::Verilog2005.parse(&text);
+        assert!(
+            parsed.is_ok(),
+            "{statement} read as Verilog-2005: {}",
+            parsed.render("top.v")
+        );
+        let trigger = ast::EventTrigger::cast(node(&parsed, EVENT_TRIGGER)).unwrap();
+        assert_eq!(trigger.event().unwrap().selects().count(), 1, "{statement}");
+    }
+    let nonblocking = format!("{sub}module top;\n  event e[2];\n  initial ->> e[1];\nendmodule\n");
+    assert!(
+        !Language::Verilog2005.parse(&nonblocking).is_ok(),
+        "{nonblocking}"
+    );
+}
+
+#[test]
 fn classes_accept_explicit_lifetimes() {
     for lifetime in ["automatic", "static"] {
         let parsed = ok(&format!(
@@ -5759,6 +8426,121 @@ fn attributes_follow_the_operators_of_ieee_1800_and_stand_before_the_arguments_o
         );
         assert_eq!(parsed.syntax().text_at(diagnostic.range), "(", "{source}");
     }
+}
+
+/// An attribute instance before a declaration at the start of a task, a
+/// function or a named block belongs to that declaration in IEEE 1800 as
+/// well: `tf_port_declaration` takes one (§A.2.6, §A.2.7) and so does each
+/// `block_item_declaration` (§A.2.8). Icarus Verilog 13.0 (`-g2012`)
+/// reports a syntax error at each instance below and Verilator 5.054
+/// reads each, so the grammar decides. The instance is kept inside the
+/// `BLOCK_ITEM` of its declaration, and one before the first statement of
+/// a body stays with the statement (§A.6.4).
+#[test]
+fn an_attribute_instance_before_a_declaration_of_a_body_belongs_to_the_declaration() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  function automatic int f((* keep *) input int a);\n",
+        "    (* keep *) int x;\n",
+        "    (* keep *) (* full_case *) const logic [7:0] c = 1;\n",
+        "    (* keep *) type (x) t;\n",
+        "    (* keep *) (* note *) typedef int byte_t;\n",
+        "    (* keep *) byte_t b;\n",
+        "    (* keep *) import p::*;\n",
+        "    (* keep *) let big = a > 2;\n",
+        "    (* note *) x = a;\n",
+        "    return x;\n",
+        "  endfunction\n",
+        "  task t;\n",
+        "    (* keep *) input int a;\n",
+        "    (* keep *) output int y;\n",
+        "    (* keep *) ref int r;\n",
+        "    (* keep *) static int s;\n",
+        "    begin : b\n",
+        "      (* keep *) parameter P = 1;\n",
+        "      (* keep *) localparam L = 2;\n",
+        "      (* keep *) event e;\n",
+        "      (* keep *) var logic v;\n",
+        "      (* keep *) enum { A, B } choice;\n",
+        "      lbl: (* note *) v = a;\n",
+        "    end\n",
+        "  endtask\n",
+        "endmodule\n",
+    ));
+    // For each item at the start of a body, the nodes it is made of: the
+    // attribute instances, then its declaration.
+    let opening = |items: Vec<SyntaxNode>| -> Vec<Vec<String>> {
+        items
+            .iter()
+            .map(|item| {
+                item.children()
+                    .map(|child| child.text().to_owned())
+                    .collect()
+            })
+            .collect()
+    };
+    // The attribute of a header port stays inside the `TF_PORT`.
+    let function = ast::FunctionDecl::cast(node(&parsed, FUNCTION_DECL)).unwrap();
+    let port = function.ports().next().unwrap();
+    assert_eq!(port.text(), "(* keep *) input int a");
+    assert_eq!(
+        port.syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* keep *)"
+    );
+    assert_eq!(
+        opening(function.items().collect()),
+        [
+            vec!["(* keep *)", "int x;"],
+            vec!["(* keep *)", "(* full_case *)", "const logic [7:0] c = 1;"],
+            vec!["(* keep *)", "type (x) t;"],
+            vec!["(* keep *)", "(* note *)", "typedef int byte_t;"],
+            vec!["(* keep *)", "byte_t b;"],
+            vec!["(* keep *)", "import p::*;"],
+            vec!["(* keep *)", "let big = a > 2;"],
+        ]
+    );
+    let statements: Vec<Stmt> = function.statements().collect();
+    let texts: Vec<&str> = statements.iter().map(|stmt| stmt.text()).collect();
+    assert_eq!(texts, ["(* note *) x = a;", "return x;"]);
+    assert_eq!(
+        statements[0].syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* note *)"
+    );
+    assert!(statements[1].syntax().child_node(ATTRIBUTE).is_none());
+
+    let task = ast::TaskDecl::cast(node(&parsed, TASK_DECL)).unwrap();
+    assert_eq!(
+        opening(task.items().collect()),
+        [
+            vec!["(* keep *)", "input int a"],
+            vec!["(* keep *)", "output int y"],
+            vec!["(* keep *)", "ref int r"],
+            vec!["(* keep *)", "static int s;"],
+        ]
+    );
+    let statements: Vec<Stmt> = task.statements().collect();
+    assert_eq!(statements.len(), 1);
+    let StmtKind::Seq(block) = statements[0].kind() else {
+        panic!("the body is a named block, {}", statements[0].text())
+    };
+    assert_eq!(block.name(), Some("b"));
+    assert_eq!(
+        opening(block.items().collect()),
+        [
+            vec!["(* keep *)", "parameter P = 1;"],
+            vec!["(* keep *)", "localparam L = 2;"],
+            vec!["(* keep *)", "event e;"],
+            vec!["(* keep *)", "var logic v;"],
+            vec!["(* keep *)", "enum { A, B } choice;"],
+        ]
+    );
+    let statements: Vec<Stmt> = block.statements().collect();
+    assert_eq!(statements.len(), 1);
+    assert_eq!(statements[0].text(), "lbl: (* note *) v = a;");
+    assert_eq!(
+        statements[0].syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* note *)"
+    );
 }
 
 #[test]
@@ -6001,6 +8783,104 @@ fn foreach_arrays_keep_package_scopes_and_instance_selects() {
     let stmt = ast::ForeachStmt::from_syntax(node(&parsed, FOREACH_STMT));
     assert_eq!(stmt.array().unwrap().syntax().text(), "a");
     assert_eq!(stmt.loop_variables(), ["i", "j"]);
+}
+
+#[test]
+fn foreach_loop_variable_slots_keep_the_position_of_an_empty_one() {
+    fn slots(source: &str) -> Vec<Option<String>> {
+        let parsed = ok(source);
+        ast::ForeachStmt::from_syntax(node(&parsed, FOREACH_STMT))
+            .loop_variable_slots()
+            .into_iter()
+            .map(|name| name.map(|name| name.text().to_owned()))
+            .collect()
+    }
+    let named = |names: &[Option<&str>]| -> Vec<Option<String>> {
+        names
+            .iter()
+            .map(|name| name.map(|name| name.to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        slots("module m; int a[2][3]; initial foreach (a[i, j]) a[i][j] = 0; endmodule"),
+        named(&[Some("i"), Some("j")])
+    );
+    assert_eq!(
+        slots("module m; int a[2][3][4]; initial foreach (a[i, , j]) a[i][j][0] = 0; endmodule"),
+        named(&[Some("i"), None, Some("j")])
+    );
+    assert_eq!(
+        slots("module m; int a[2][3]; initial foreach (a[, j]) a[0][j] = 0; endmodule"),
+        named(&[None, Some("j")])
+    );
+    assert_eq!(
+        slots("module m; initial foreach (inst[0].a[i]) inst[0].a[i] = 0; endmodule"),
+        named(&[Some("i")])
+    );
+}
+
+#[test]
+fn extern_design_headers_end_at_their_semicolon() {
+    for (keyword, kind) in [
+        ("module", MODULE_DECL),
+        ("macromodule", MODULE_DECL),
+        ("interface", INTERFACE_DECL),
+        ("program", PROGRAM_DECL),
+    ] {
+        for (prefix, header) in [
+            ("extern", "m;"),
+            (
+                "(* keep *) extern",
+                "automatic m #(parameter N = 4)(input logic [N-1:0] a);",
+            ),
+            ("extern (* keep *)", "static m(a, b);"),
+        ] {
+            let declaration = format!("{prefix} {keyword} {header}");
+            let source = format!("{declaration}\nmodule good; wire body; endmodule");
+            let parsed = ok(&source);
+            let file = ast::SourceFile::from_syntax(parsed.syntax());
+            let descriptions: Vec<_> = file.descriptions().collect();
+            assert_eq!(descriptions.len(), 2);
+            assert_eq!(descriptions[0].syntax().kind(), kind);
+            assert_eq!(descriptions[0].name(), Some("m"));
+            assert_eq!(descriptions[0].syntax().text(), declaration);
+            assert_eq!(
+                descriptions[1].syntax().text(),
+                "module good; wire body; endmodule"
+            );
+        }
+    }
+    assert!(parse("module m; reg extern; endmodule").is_ok());
+}
+
+#[test]
+fn extern_design_headers_in_module_and_interface_bodies() {
+    for (outer, end, headers) in [
+        (
+            "module",
+            "endmodule",
+            &["module", "macromodule", "interface", "program"][..],
+        ),
+        ("interface", "endinterface", &["interface", "program"][..]),
+    ] {
+        for keyword in headers {
+            let header = format!("extern {keyword} inner(input a);");
+            let source = format!("{outer} outer; wire a; (* keep *) {header} wire b; {end}");
+            let parsed = ok(&source);
+            let body = parsed.syntax().children().next().unwrap();
+            let items: Vec<_> = body.child_nodes(MODULE_ITEM).map(Item::from_node).collect();
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[1].syntax().text(), header);
+            assert_eq!(items[2].kind(), NET_DECL);
+        }
+    }
+    for item in [
+        "generate extern program p; endgenerate",
+        "if (1) begin : g extern program p; end",
+    ] {
+        let source = format!("module m; {item} endmodule");
+        assert!(!parse_systemverilog(&source).is_ok(), "{source}");
+    }
 }
 
 #[test]
@@ -7061,6 +9941,825 @@ fn a_concatenation_takes_one_select_and_an_lvalue_none() {
     }
 }
 
+/// After the argument list of a call, IEEE 1800 reads a member of the
+/// result of the call, `make().x`, a method called on it, `u.f(1).g()`, and
+/// a select of it, `f()[3:0]` (Annex A.8.1). Each is a node whose first
+/// child is the expression it applies to, the call or the suffix before
+/// it, so a chain nests to the left: in `u.f(1).g()` the result of `u.f(1)`
+/// is the receiver of `g()`. An attribute instance may stand before the
+/// argument list of the method, as before that of any call (A.8.2), and a
+/// `with` clause follows it (§7.12). IEEE 1364-2005 has none of these
+/// readings: read as Verilog-2005, the `.` and the `[` are errors where
+/// they stand. Verilator 5.054 lints the first program below without an
+/// error and Icarus Verilog 13.0 reports a syntax error at each of its
+/// forms.
+#[test]
+fn a_member_a_method_call_or_a_select_after_a_call() {
+    let parsed = ok(concat!(
+        "class D; int z[3]; function int g(input int a); g = a; endfunction endclass\n",
+        "class C; int x; function D f(input int a); f = new; endfunction endclass\n",
+        "function C make(); make = new; endfunction\n",
+        "module top;\n",
+        "  C u;\n",
+        "  function int f(input int a); f = a; endfunction\n",
+        "  wire [3:0] w = f(8'hA5)[3:0];\n",
+        "  initial begin\n",
+        "    $display(make().x);\n",
+        "    $display(u.f(1).g(2));\n",
+        "    $display(u.f(3).z[1]);\n",
+        "    $display(u.f(5).g(6)[1]);\n",
+        "    $display(f(8'hA5)[7:4]);\n",
+        "    u.f(7).g(8);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    // The first node of a kind under `parsed` whose text is `text`.
+    fn found(parsed: &iapyx_syntax::Parse, text: &str, kind: SyntaxKind) -> SyntaxNode {
+        parsed
+            .syntax()
+            .descendants()
+            .find(|node| node.kind() == kind && node.text() == text)
+            .unwrap_or_else(|| panic!("no {kind:?} with the text {text:?}"))
+    }
+    let call = |text: &str| ast::Call::cast(found(&parsed, text, CALL)).unwrap();
+
+    // A member of the result of a call, which is not called: the call is
+    // the receiver, and the member has no argument list.
+    let member = ast::MemberExpr::cast(found(&parsed, "make().x", MEMBER_EXPR)).unwrap();
+    let receiver = member.receiver().unwrap();
+    assert_eq!(receiver.text(), "make()");
+    assert!(matches!(receiver, Expr::Node(ExprKind::Call(_))));
+    assert_eq!(call("make()").callee().unwrap().name(), Some("make"));
+    assert_eq!(member.name(), Some("x"));
+    assert!(member.args().is_none());
+
+    // The result of `u.f(1)` is the receiver of `g()`: the call keeps its
+    // callee and its argument, and the member keeps its name and its own
+    // list.
+    let member = ast::MemberExpr::cast(found(&parsed, "u.f(1).g(2)", MEMBER_EXPR)).unwrap();
+    let receiver = call("u.f(1)");
+    assert_eq!(member.receiver().unwrap().text(), "u.f(1)");
+    assert_eq!(member.receiver().unwrap().node(), Some(receiver.syntax()));
+    assert_eq!(
+        receiver.callee().unwrap().segments().collect::<Vec<_>>(),
+        ["u", "f"]
+    );
+    assert_eq!(receiver.args().unwrap().exprs().count(), 1);
+    assert_eq!(member.name(), Some("g"));
+    assert_eq!(member.args().unwrap().exprs().count(), 1);
+
+    // A member is selected in its turn, and so is a method call.
+    let select = ast::SelectExpr::cast(found(&parsed, "u.f(3).z[1]", SELECT_EXPR)).unwrap();
+    assert_eq!(select.receiver().unwrap().text(), "u.f(3).z");
+    assert_eq!(select.select().unwrap().text(), "[1]");
+    let select = ast::SelectExpr::cast(found(&parsed, "u.f(5).g(6)[1]", SELECT_EXPR)).unwrap();
+    assert_eq!(select.receiver().unwrap().text(), "u.f(5).g(6)");
+    assert_eq!(select.select().unwrap().text(), "[1]");
+
+    // A select of the result of a call, in an expression and in the
+    // initializer of a net: its range stays a `SELECT` of two expressions.
+    for text in ["f(8'hA5)[3:0]", "f(8'hA5)[7:4]"] {
+        let select = ast::SelectExpr::cast(found(&parsed, text, SELECT_EXPR)).unwrap();
+        assert_eq!(select.receiver().unwrap().text(), "f(8'hA5)");
+        let range = select.select().unwrap();
+        assert_eq!(range.child_nodes(EXPR).count(), 2, "{text}");
+        assert_eq!(range.text(), &text["f(8'hA5)".len()..]);
+    }
+
+    // Called as a statement, the chain is what the statement enables.
+    let statement = ast::TaskEnable::cast(found(&parsed, "u.f(7).g(8);", TASK_ENABLE)).unwrap();
+    assert_eq!(
+        statement.syntax().child_node(MEMBER_EXPR).unwrap().text(),
+        "u.f(7).g(8)"
+    );
+
+    // A member named by a keyword, a `with` clause after a method called on
+    // the result of a call, an attribute instance before the argument list
+    // of that method, and a select of the result of a system call.
+    let parsed = ok(concat!(
+        "module top;\n",
+        "  typedef int q_t[$];\n",
+        "  function q_t bag(); bag = {1, 2}; endfunction\n",
+        "  function int f(input int x); f = x; endfunction\n",
+        "  int n;\n",
+        "  initial begin\n",
+        "    $display(bag().unique);\n",
+        "    $display(bag().sum() with (item > 0));\n",
+        "    $display(bag().sum() with (item > 0)[0]);\n",
+        "    $display(f(1).f (* keep *) (2));\n",
+        "    $display($clog2(n)[0]);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let keyword = ast::MemberExpr::cast(found(&parsed, "bag().unique", MEMBER_EXPR)).unwrap();
+    assert_eq!(keyword.name(), Some("unique"));
+    assert_eq!(
+        keyword
+            .syntax()
+            .child_node(PATH_NAME)
+            .unwrap()
+            .first_token()
+            .unwrap()
+            .kind(),
+        KW_unique
+    );
+    let with =
+        ast::MemberExpr::cast(found(&parsed, "bag().sum() with (item > 0)", MEMBER_EXPR)).unwrap();
+    assert_eq!(with.name(), Some("sum"));
+    assert!(with.args().is_some());
+    assert!(with.syntax().child_node(WITH_CLAUSE).is_some());
+    // The chain goes on after the `with` clause.
+    let after = ast::SelectExpr::cast(found(
+        &parsed,
+        "bag().sum() with (item > 0)[0]",
+        SELECT_EXPR,
+    ))
+    .unwrap();
+    assert_eq!(
+        after.receiver().unwrap().text(),
+        "bag().sum() with (item > 0)"
+    );
+    assert_eq!(after.select().unwrap().text(), "[0]");
+    let attributed =
+        ast::MemberExpr::cast(found(&parsed, "f(1).f (* keep *) (2)", MEMBER_EXPR)).unwrap();
+    assert_eq!(attributed.name(), Some("f"));
+    assert_eq!(attributed.args().unwrap().exprs().count(), 1);
+    assert_eq!(
+        attributed.syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* keep *)"
+    );
+    let system = ast::SelectExpr::cast(found(&parsed, "$clog2(n)[0]", SELECT_EXPR)).unwrap();
+    let receiver = ast::Call::cast(system.receiver().unwrap().node().unwrap().clone()).unwrap();
+    assert!(receiver.callee().unwrap().is_system());
+    assert_eq!(system.select().unwrap().text(), "[0]");
+
+    // A repetition of a sequence is not a select: `f(1)[*2]` repeats the call.
+    let parsed = ok(concat!(
+        "module top;\n",
+        "  logic clk;\n",
+        "  function int f(input int x); f = x; endfunction\n",
+        "  assert property (@(posedge clk) f(1)[*2]);\n",
+        "endmodule\n",
+    ));
+    assert!(parsed
+        .syntax()
+        .descendants()
+        .all(|node| node.kind() != SELECT_EXPR));
+    assert_eq!(
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == SEQUENCE_REPEAT)
+            .count(),
+        1
+    );
+
+    // A method called on the result of a call is a sequence match item, as
+    // a call is; a select of the result is none.
+    let parsed = ok(concat!(
+        "module m(input clk, a);\n",
+        "  function void f(input int x); endfunction\n",
+        "  sequence s; first_match(a, f(1).f(2)); endsequence\n",
+        "  assert property (@(posedge clk) s);\n",
+        "endmodule\n",
+    ));
+    let sequence = ast::SequenceDecl::cast(node(&parsed, SEQUENCE_DECL)).unwrap();
+    let expression = sequence.spec().unwrap().expression().unwrap();
+    let Expr::Node(ExprKind::FirstMatch(first)) = expression else {
+        panic!("expected a first_match in {}", expression.text());
+    };
+    let items = first.sequence_match_items().collect::<Vec<_>>();
+    let [ast::SequenceMatchItem::Member(member)] = items.as_slice() else {
+        panic!("expected one member call among the match items");
+    };
+    assert_eq!(member.receiver().unwrap().text(), "f(1)");
+    assert_eq!(member.name(), Some("f"));
+    assert_eq!(member.args().unwrap().exprs().count(), 1);
+    let source = concat!(
+        "module m(input clk, a);\n",
+        "  function void f(input int x); endfunction\n",
+        "  sequence s; first_match(a, f(1)[0]); endsequence\n",
+        "  assert property (@(posedge clk) s);\n",
+        "endmodule\n",
+    );
+    let parsed = round_trip(source);
+    assert!(
+        parsed
+            .render("test.sv")
+            .contains("error: expected a sequence match item"),
+        "{}",
+        parsed.render("test.sv")
+    );
+
+    // A `.` with no name after it is reported at what stands there, and
+    // the tree round-trips.
+    let source = "module top; initial $display(f(1).); endmodule\n";
+    let parsed = round_trip(source);
+    assert_eq!(
+        parsed.render("test.sv"),
+        format!(
+            "test.sv:1:{}: error: expected a name\n",
+            position(source, ".)").1 + 1
+        )
+    );
+
+    // A suffix is read after an argument list that closed: the `[` an
+    // argument left open is reported there and is no select of the result.
+    let source = "module top; initial $display(f(1][0]); endmodule\n";
+    let parsed = round_trip(source);
+    assert_eq!(
+        parsed.render("test.sv"),
+        format!(
+            "test.sv:1:{}: error: expected `)`, found `]`\n",
+            position(source, "]").1
+        ),
+        "{}",
+        dump(&parsed.syntax())
+    );
+    assert!(parsed
+        .syntax()
+        .descendants()
+        .all(|node| node.kind() != SELECT_EXPR));
+
+    // IEEE 1364-2005 has none of the readings: the `.` and the `[` after the
+    // argument list are errors where they stand, and the tree holds no node
+    // of the chain.
+    for (source, at, message) in [
+        (
+            "module top; initial $display(make().x); endmodule",
+            ".x",
+            "expected `)`, found `.`",
+        ),
+        (
+            "module top; initial $display(u.f(1).g()); endmodule",
+            ".g",
+            "expected `)`, found `.`",
+        ),
+        (
+            "module top; wire w = f()[3:0]; endmodule",
+            "[3:0]",
+            "expected `;`, found `[`",
+        ),
+    ] {
+        let verilog = parse(source);
+        let rendered = verilog.render("test.sv");
+        let column = position(source, at).1;
+        assert!(
+            rendered.starts_with(&format!("test.sv:1:{column}: error: {message}")),
+            "{source}\n{rendered}"
+        );
+        assert!(verilog
+            .syntax()
+            .descendants()
+            .all(|node| { !matches!(node.kind(), MEMBER_EXPR | SELECT_EXPR) }));
+        ok(source);
+    }
+}
+
+#[test]
+fn a_method_after_a_root_qualified_call_takes_its_own_attribute() {
+    let parsed = ok(concat!(
+        "class C; function int g(); return 1; endfunction endclass\n",
+        "module top; function C make(); make = new; endfunction\n",
+        "  int out; initial out = $root.top.make().g (* keep *) (); endmodule",
+    ));
+    let member = ast::MemberExpr::cast(node(&parsed, MEMBER_EXPR)).unwrap();
+    assert_eq!(member.receiver().unwrap().text(), "$root.top.make()");
+    assert_eq!(member.name(), Some("g"));
+    assert_eq!(
+        member.syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* keep *)"
+    );
+    assert_eq!(member.args().unwrap().syntax().text(), "()");
+}
+
+#[test]
+fn a_bracket_with_clause_belongs_to_the_stream_expression() {
+    let parsed = ok(
+        "module m; initial out = {>>{make().a with [0:1], f() with [2], a with [3]}}; endmodule",
+    );
+    let stream = ast::StreamConcat::cast(node(&parsed, STREAM_CONCAT)).unwrap();
+    let mut parts = stream.expressions();
+    for (kind, value, range) in [
+        (MEMBER_EXPR, "make().a", "[0:1]"),
+        (CALL, "f()", "[2]"),
+        (PATH_EXPR, "a", "[3]"),
+    ] {
+        let expr = parts.next().unwrap();
+        assert_eq!(expr.child_node(kind).unwrap().text(), value);
+        let clause = parts.next().unwrap();
+        assert_eq!(clause.kind(), WITH_CLAUSE);
+        assert_eq!(clause.child_node(SELECT).unwrap().text(), range);
+    }
+    assert!(parts.next().is_none());
+
+    for value in ["make().g()", "f()", "a"] {
+        let source = format!("module m; initial out = {value} with [0:1]; endmodule");
+        let parsed = round_trip(&source);
+        assert!(parsed.render("test.sv").starts_with(&format!(
+            "test.sv:1:{}: error: expected `;`, found `with`",
+            position(&source, "with").1
+        )));
+    }
+}
+
+#[test]
+fn for_step_calls_are_confined_to_procedural_systemverilog_steps() {
+    let parsed = ok(r#"module top;
+        initial for (;; f, $random, p::f(1, 2), $unit::f(), (obj).m(), get().m(), a[i].m()) ;
+    endmodule"#);
+    let steps: Vec<_> = node(&parsed, FOR_SPEC)
+        .children()
+        .map(|child| child.kind())
+        .collect();
+    assert_eq!(
+        steps,
+        [CALL, CALL, CALL, CALL, MEMBER_EXPR, MEMBER_EXPR, CALL]
+    );
+
+    for (lang, statement) in [
+        (Language::Verilog2005, "initial for (i=0; i<3; step()) ;"),
+        (Language::SystemVerilog, "initial for (step(); i<3; i++) ;"),
+        (
+            Language::SystemVerilog,
+            "for (genvar i=0; i<3; step()) begin : g end",
+        ),
+        (
+            Language::SystemVerilog,
+            "initial for (i=0; i<3; step() + 1) ;",
+        ),
+        (
+            Language::SystemVerilog,
+            "initial for (i=0; i<3; step()[0]) ;",
+        ),
+        (Language::SystemVerilog, "initial for (i=0; i<3; i[0]) ;"),
+        (
+            Language::SystemVerilog,
+            "initial for (i=0; i<3; step()++) ;",
+        ),
+        (Language::SystemVerilog, "initial for (i=0; i<3; 1) ;"),
+        (Language::SystemVerilog, "initial for (i=0; i<3; (i + 1)) ;"),
+        (Language::SystemVerilog, "initial for (i=0; i<3; step(),) ;"),
+    ] {
+        let source = format!("module top; integer i; {statement} endmodule");
+        let parsed = lang.parse(&source);
+        assert!(!parsed.is_ok(), "{statement}");
+    }
+}
+
+#[test]
+fn a_call_result_select_can_be_a_value_or_receiver_but_cannot_stand_alone() {
+    for value in [
+        "f()[0]",
+        "c.m().args[0]",
+        "(c).m()[0]",
+        "(c).m()[3:0]",
+        "(c).x[0]",
+    ] {
+        let source = format!("module m; initial begin {value}; c.m().t(); end endmodule");
+        let parsed = round_trip(&source);
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!(
+                "test.sv:1:{}: error: a select of a call result cannot be a statement\n",
+                position(&source, "; c.m()").1
+            )
+        );
+        assert_eq!(
+            node(&parsed, ERROR).child_node(SELECT_EXPR).unwrap().text(),
+            value
+        );
+        assert_eq!(node(&parsed, TASK_ENABLE).text(), "c.m().t();");
+    }
+    ok("module m; initial begin out = f()[0]; c.m().args[0].t(); end endmodule");
+    let parsed = ok("module m; initial (b).xs[0].m(); endmodule");
+    let call = node(&parsed, TASK_ENABLE).child_node(MEMBER_EXPR).unwrap();
+    assert_eq!(call.child_node(SELECT_EXPR).unwrap().text(), "(b).xs[0]");
+}
+
+#[test]
+fn a_write_through_a_call_requires_a_member_that_can_name_a_variable() {
+    for (target, write) in [
+        ("f()[0]", "= 1"),
+        ("f()[0]", "+= 1"),
+        ("f()[0]", "<= 1"),
+        ("f()[0]", "++"),
+        ("make().g()", "= 1"),
+        ("make().g()[0][1]", "--"),
+        ("bag().unique", "= 1"),
+        ("bag().sum with (item)", "+= 1"),
+        ("{a, f()[0]}", "= 1"),
+        ("{>>{a, make().g()}}", "= 1"),
+    ] {
+        let source =
+            format!("module m; initial begin {target} {write}; next_stmt(); end endmodule");
+        let parsed = round_trip(&source);
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!(
+                "test.sv:1:{}: error: a call result is not a variable\n",
+                position(&source, write).1
+            ),
+            "{target} {write}"
+        );
+        assert_eq!(node(&parsed, TASK_ENABLE).text(), "next_stmt();");
+    }
+    for body in [
+        "initial ++f()[0];",
+        "initial out = f()[0]++;",
+        "initial out = --make().g();",
+        "initial out = (f()[0] = 0);",
+        "sequence s; (a, make().g() += 1); endsequence",
+    ] {
+        let parsed = round_trip(&format!("module m; {body} endmodule"));
+        assert!(
+            parsed
+                .render("test.sv")
+                .contains("a call result is not a variable"),
+            "{body}"
+        );
+    }
+    ok(concat!(
+        "module m; initial begin out = f()[0]; make().x[0] = 1; ",
+        "make().g()[0].x[f()]++; out = f()[0] <= 1; ",
+        "{a[f()], make().x} = 0; end endmodule",
+    ));
+}
+
+#[test]
+fn only_builtin_method_keywords_can_name_a_member_after_a_call() {
+    for receiver in ["make()", "obj", "$root.top", "$root.top.make()"] {
+        for member in ["endmodule", "if()", "this", "super", "new()"] {
+            let source = format!("module m; initial out = {receiver}.{member}; endmodule");
+            let parsed = round_trip(&source);
+            let column = position(&source, &format!(".{member}")).1 + 1;
+            assert!(
+                parsed
+                    .render("test.sv")
+                    .starts_with(&format!("test.sv:1:{column}: error: expected a name")),
+                "{source}\n{}",
+                parsed.render("test.sv")
+            );
+        }
+        for method in ["unique", "and", "or", "xor", "sum", r"\if "] {
+            ok(&format!(
+                "module m; initial out = {receiver}.{method}(); endmodule"
+            ));
+        }
+    }
+    let parsed = ok(concat!(
+        r"class C; function int \if (); return 1; endfunction endclass ",
+        r"module m; function C make(); make = new; endfunction int out; initial out = make().\if (); endmodule"
+    ));
+    let member = ast::MemberExpr::cast(node(&parsed, MEMBER_EXPR)).unwrap();
+    assert_eq!(member.name(), Some(r"\if"));
+    assert!(member.args().is_some());
+    ok(concat!(
+        "class A; endclass class B extends A; function new(); super.new(); endfunction endclass ",
+        "module m; B b; initial b = B::new(); endmodule"
+    ));
+}
+
+/// After a parenthesized expression IEEE 1800 reads a member of its value,
+/// `(v).a`, and a method called on it, `(c).m()`, and after a cast
+/// `s_t'(y).a` a member of a value of the type the cast names (Annex A.8.1;
+/// §6.24): the parentheses are the expression they enclose, and the cast
+/// has the type written before its apostrophe. Each is the node a suffix
+/// after a call is, a `MEMBER_EXPR` whose first child is the expression it
+/// applies to, so a chain nests to the left. A member is read after the `)`
+/// and after the cast alone: a select of a parenthesized expression,
+/// `(v)[3:0]`, is not read, nor is a member after a sequence in
+/// parentheses, `(a ##1 b).matched`. IEEE 1364-2005 has none of the
+/// readings: read as Verilog-2005, the `.` and the `'` are errors where they
+/// stand. The references part on the forms: Verilator 5.054 lints the
+/// parenthesized ones without an error and reads a cast as having the type
+/// it names, and Icarus Verilog 13.0 reports a syntax error at each.
+#[test]
+fn a_member_or_a_method_call_after_a_parenthesized_expression_or_a_cast() {
+    let parsed = ok(concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "class D; int x; int z[3]; endclass\n",
+        "class C; D d; function D f(input int a); f = new; endfunction endclass\n",
+        "function C make(); make = new; endfunction\n",
+        "module top;\n",
+        "  s_t v;\n",
+        "  int y;\n",
+        "  s_t arr[4];\n",
+        "  C a, b, c;\n",
+        "  int out;\n",
+        "  wire [31:0] w = (v).b;\n",
+        "  wire [31:0] z = s_t'(y).b;\n",
+        "  initial begin\n",
+        "    out = (v).a;\n",
+        "    out = ((v)).b;\n",
+        "    out = (arr[0]).a;\n",
+        "    out = (c).f(1).x;\n",
+        "    out = (a:b:c).f(1).x;\n",
+        "    out = (make()).x;\n",
+        "    out = s_t'(y).a;\n",
+        "    out = (s_t'(y)).a;\n",
+        "    out = ((make()).d).x;\n",
+        "    if ((v).a) out = (c).f(1).z[1];\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    // The first node of a kind under `parsed` whose text is `text`.
+    fn found(parsed: &iapyx_syntax::Parse, text: &str, kind: SyntaxKind) -> SyntaxNode {
+        parsed
+            .syntax()
+            .descendants()
+            .find(|node| node.kind() == kind && node.text() == text)
+            .unwrap_or_else(|| panic!("no {kind:?} with the text {text:?}"))
+    }
+    let member = |text: &str| ast::MemberExpr::cast(found(&parsed, text, MEMBER_EXPR)).unwrap();
+
+    // A member of the value a parenthesized expression has: the
+    // parentheses are the receiver, and the member has no argument list.
+    for (text, name, receiver) in [
+        ("(v).a", "a", "(v)"),
+        ("((v)).b", "b", "((v))"),
+        ("(arr[0]).a", "a", "(arr[0])"),
+        ("(make()).x", "x", "(make())"),
+    ] {
+        let member = member(text);
+        let value = member.receiver().unwrap();
+        assert_eq!(value.text(), receiver, "{text}");
+        assert!(matches!(value, Expr::Node(ExprKind::Paren(_))), "{text}");
+        assert_eq!(member.name(), Some(name), "{text}");
+        assert!(member.args().is_none(), "{text}");
+    }
+    // The parentheses hold the expression itself: a name with its select,
+    // or the call whose result has the member.
+    let inside = |text: &str, kind: SyntaxKind| {
+        let paren = ast::ParenExpr::cast(found(&parsed, text, PAREN_EXPR)).unwrap();
+        assert!(matches!(paren.inner().unwrap().kind(), EXPR), "{text}");
+        found(&parsed, text, PAREN_EXPR)
+            .descendants()
+            .find(|node| node.kind() == kind)
+            .unwrap_or_else(|| panic!("no {kind:?} in {text:?}"))
+    };
+    assert_eq!(
+        inside("(arr[0])", SELECT).text(),
+        "[0]",
+        "the index belongs to the name in parentheses"
+    );
+    let call = ast::Call::cast(inside("(make())", CALL)).unwrap();
+    assert_eq!(call.callee().unwrap().name(), Some("make"));
+    assert_eq!(call.syntax().text(), "make()");
+
+    // The result of `(c).f(1)` is the receiver of `x`, and the parentheses
+    // hold the handle the method is called on.
+    let chain = member("(c).f(1).x");
+    assert_eq!(chain.name(), Some("x"));
+    assert_eq!(chain.receiver().unwrap().text(), "(c).f(1)");
+    let method = member("(c).f(1)");
+    assert_eq!(method.name(), Some("f"));
+    assert_eq!(method.args().unwrap().exprs().count(), 1);
+    assert_eq!(method.receiver().unwrap().text(), "(c)");
+    let method = member("(a:b:c).f(1)");
+    let receiver = method.receiver().unwrap();
+    assert_eq!(receiver.text(), "(a:b:c)");
+    assert_eq!(
+        receiver
+            .node()
+            .unwrap()
+            .child_node(MIN_TYP_MAX)
+            .unwrap()
+            .text(),
+        "a:b:c"
+    );
+
+    // A cast is the receiver of a member of a value of the type it names,
+    // written before its apostrophe; the parentheses of its operand are its
+    // own.
+    let cast = member("s_t'(y).a");
+    assert_eq!(cast.name(), Some("a"));
+    assert!(cast.args().is_none());
+    let value = cast.receiver().unwrap();
+    assert_eq!(value.text(), "s_t'(y)");
+    let Expr::Node(ExprKind::Cast(ty)) = value else {
+        panic!("the receiver of a member after a cast is the cast");
+    };
+    assert_eq!(ty.type_text(), Some("s_t"));
+    assert_eq!(ty.expression().unwrap().text(), "(y)");
+
+    // Parentheses around a cast or around a member keep the outer
+    // parentheses as the receiver.
+    for (text, kind) in [("(s_t'(y)).a", CAST_EXPR), ("((make()).d).x", MEMBER_EXPR)] {
+        let member = member(text);
+        let value = member.receiver().unwrap();
+        let receiver = &text[..text.rfind(").").unwrap() + 1];
+        assert_eq!(value.text(), receiver, "{text}");
+        assert!(matches!(value, Expr::Node(ExprKind::Paren(_))), "{text}");
+        let paren = ast::ParenExpr::cast(value.node().unwrap().clone()).unwrap();
+        assert_eq!(
+            paren.inner().unwrap().children().next().unwrap().kind(),
+            kind,
+            "{text}"
+        );
+    }
+
+    // A member after a select of a member, as the condition of an `if`: the
+    // select is the receiver of the member.
+    let select = ast::SelectExpr::cast(found(&parsed, "(c).f(1).z[1]", SELECT_EXPR)).unwrap();
+    assert_eq!(select.receiver().unwrap().text(), "(c).f(1).z");
+    assert_eq!(select.select().unwrap().text(), "[1]");
+
+    // In the initializer of a net too, and the tree round-trips with
+    // comments and white space in the chain.
+    assert_eq!(member("(v).b").receiver().unwrap().text(), "(v)");
+    assert_eq!(member("s_t'(y).b").receiver().unwrap().text(), "s_t'(y)");
+    let source = concat!(
+        "module top; s_t v; int out;\n",
+        "  initial out = ( /* the value */ v )\n",
+        "    .a;\n",
+        "endmodule\n",
+    );
+    let spaced = ok(source);
+    let spaced =
+        ast::MemberExpr::cast(found(&spaced, "( /* the value */ v )\n    .a", MEMBER_EXPR))
+            .unwrap();
+    assert_eq!(spaced.name(), Some("a"));
+    assert_eq!(spaced.receiver().unwrap().text(), "( /* the value */ v )");
+
+    // A member named by a keyword, a `with` clause after a method called
+    // through parentheses, an attribute instance before its argument list,
+    // and a select after a member of a cast.
+    let parsed = ok(concat!(
+        "module top;\n",
+        "  typedef struct packed {int a; int b;} s_t;\n",
+        "  typedef int q_t[$];\n",
+        "  function q_t bag(); bag = {1, 2}; endfunction\n",
+        "  class C; int x; function int g(); return x; endfunction endclass\n",
+        "  C c;\n",
+        "  int y;\n",
+        "  int out;\n",
+        "  initial begin\n",
+        "    out = (bag()).unique;\n",
+        "    out = (bag()).sum() with (item > 0);\n",
+        "    out = (c).g (* keep *) ();\n",
+        "    out = s_t'(y).a[3:0];\n",
+        "    out = (c).x;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let member = |text: &str| ast::MemberExpr::cast(found(&parsed, text, MEMBER_EXPR)).unwrap();
+    let keyword = member("(bag()).unique");
+    assert_eq!(keyword.name(), Some("unique"));
+    assert_eq!(
+        keyword
+            .syntax()
+            .child_node(PATH_NAME)
+            .unwrap()
+            .first_token()
+            .unwrap()
+            .kind(),
+        KW_unique
+    );
+    let with = member("(bag()).sum() with (item > 0)");
+    assert_eq!(with.name(), Some("sum"));
+    assert!(with.args().is_some());
+    assert!(with.syntax().child_node(WITH_CLAUSE).is_some());
+    let attributed = member("(c).g (* keep *) ()");
+    assert_eq!(attributed.name(), Some("g"));
+    assert_eq!(attributed.args().unwrap().exprs().count(), 0);
+    assert_eq!(
+        attributed.syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* keep *)"
+    );
+    let select = ast::SelectExpr::cast(found(&parsed, "s_t'(y).a[3:0]", SELECT_EXPR)).unwrap();
+    assert_eq!(select.receiver().unwrap().text(), "s_t'(y).a");
+    assert_eq!(select.select().unwrap().text(), "[3:0]");
+
+    // In a sequence, a method called through parentheses is a match item,
+    // and in a property a member of a name in parentheses is an operand; a
+    // member is not read after a sequence in parentheses.
+    let parsed = ok(concat!(
+        "module m(input clk, a, b);\n",
+        "  class C; function void t(int x); endfunction endclass\n",
+        "  C h;\n",
+        "  int s;\n",
+        "  sequence s_q; first_match(a, (h).t(2)); endsequence\n",
+        "  assert property (@(posedge clk) (s).a |-> b);\n",
+        "endmodule\n",
+    ));
+    let sequence = ast::SequenceDecl::cast(node(&parsed, SEQUENCE_DECL)).unwrap();
+    let expression = sequence.spec().unwrap().expression().unwrap();
+    let Expr::Node(ExprKind::FirstMatch(first)) = expression else {
+        panic!("expected a first_match in {}", expression.text());
+    };
+    let items = first.sequence_match_items().collect::<Vec<_>>();
+    let [ast::SequenceMatchItem::Member(item)] = items.as_slice() else {
+        panic!("expected one member call among the match items");
+    };
+    assert_eq!(item.receiver().unwrap().text(), "(h)");
+    assert_eq!(item.name(), Some("t"));
+    assert_eq!(found(&parsed, "(s).a", MEMBER_EXPR).text(), "(s).a");
+    for sequence in [
+        "a ##1 b",
+        "a ? b : a, f()",
+        "a ##1 b : a : b",
+        "a : a ##1 b : b",
+        "a : b : a ##1 b",
+    ] {
+        let source = format!(
+            "module m(input clk, a, b);\n  assert property (@(posedge clk) ({sequence}).matched |-> b);\nendmodule\n"
+        );
+        let parsed = round_trip(&source);
+        assert!(
+            parsed.render("test.sv").starts_with(&format!(
+                "test.sv:2:{}: error:",
+                position(&source, ".matched").1
+            )),
+            "{}",
+            parsed.render("test.sv")
+        );
+        assert!(parsed
+            .syntax()
+            .descendants()
+            .all(|node| node.kind() != MEMBER_EXPR));
+    }
+
+    // A `.` with no name after it is reported at what stands there.
+    let source = "module top; int v; initial $display((v).); endmodule\n";
+    let parsed = round_trip(source);
+    assert_eq!(
+        parsed.render("test.sv"),
+        format!(
+            "test.sv:1:{}: error: expected a name\n",
+            position(source, ".)").1 + 1
+        )
+    );
+
+    // A select is not read after a parenthesized expression or after a
+    // cast: the bracket is reported there and is no select of the value.
+    for expression in ["(v)[3:0]", "s_t'(y)[3:0]"] {
+        let source = format!("module top; initial $display({expression}); endmodule\n");
+        let parsed = round_trip(&source);
+        assert!(
+            parsed.render("test.sv").starts_with(&format!(
+                "test.sv:1:{}: error: expected `)`, found `[`\n",
+                position(&source, "[3:0]").1
+            )),
+            "{source}\n{}",
+            parsed.render("test.sv")
+        );
+        assert!(parsed
+            .syntax()
+            .descendants()
+            .all(|node| node.kind() != SELECT_EXPR));
+    }
+
+    // IEEE 1364-2005 has none of the readings: the `.` after a
+    // parenthesized expression and the `'` of a cast are errors where they
+    // stand, and the tree holds no node of the chain.
+    for (source, at, message) in [
+        (
+            "module top; reg [31:0] v; initial $display((v).a); endmodule",
+            ".a",
+            "expected `)`, found `.`",
+        ),
+        (
+            "module top; reg [31:0] v; initial $display(((v)).b); endmodule",
+            ".b",
+            "expected `)`, found `.`",
+        ),
+        (
+            "module top; reg [31:0] arr[4]; initial $display((arr[0]).a); endmodule",
+            ".a",
+            "expected `)`, found `.`",
+        ),
+        (
+            "module top; reg c; initial $display((c).m()); endmodule",
+            ".m",
+            "expected `)`, found `.`",
+        ),
+        (
+            "module top; reg c; initial $display((make()).x); endmodule",
+            ".x",
+            "expected `)`, found `.`",
+        ),
+        (
+            "module top; int y; initial $display(s_t'(y).a); endmodule",
+            "'(y)",
+            "expected a number base after `'`",
+        ),
+    ] {
+        let verilog = parse(source);
+        let rendered = verilog.render("test.sv");
+        let column = position(source, at).1;
+        assert!(
+            rendered.starts_with(&format!("test.sv:1:{column}: error: {message}")),
+            "{source}\n{rendered}"
+        );
+        assert!(verilog
+            .syntax()
+            .descendants()
+            .all(|node| node.kind() != MEMBER_EXPR));
+        ok(source);
+    }
+}
+
 #[test]
 fn a_case_generate_construct_takes_case_not_casez_or_casex() {
     for (source, keyword, arms) in [
@@ -7127,4 +10826,304 @@ fn a_case_generate_construct_takes_case_not_casez_or_casex() {
     ] {
         ok(source);
     }
+}
+
+#[test]
+fn ref_ports_can_follow_local_declarations() {
+    let parsed = ok(
+        "module m; task automatic t; const int N=4; (* keep *) const ref logic [N-1:0] a;
+        int x; ref int b; b = a; endtask endmodule",
+    );
+    let ports: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::TfPort::cast)
+        .collect();
+    assert_eq!(ports.len(), 2);
+    assert!(ports[0].is_const());
+    assert_eq!(ports[1].direction(), Some("ref"));
+}
+
+/// A `const ref` port declared in the body of a task or a function (IEEE
+/// 1800-2017 A.2.7: `tf_port_direction ::= port_direction | const ref`) is a
+/// `TF_PORT` that is `const` and whose direction is `ref`, with and without
+/// an attribute instance before it, and the declarations after it are read
+/// with it. Read as a variable declaration instead, `ref` was reported in
+/// place of a data type and the declarations after it were lost. Icarus
+/// Verilog 13.0 (`-g2012`) reports a syntax error at each form below and
+/// Verilator 5.054 reads each, so the grammar decides.
+#[test]
+fn a_const_ref_port_in_the_body_of_a_task_or_a_function_is_read_with_what_follows_it() {
+    // Each program, the declarations of the body as they are read, and the
+    // statements after them.
+    let programs: [(&str, &[&str], &[&str]); 4] = [
+        (
+            concat!(
+                "module m;\n",
+                "  task automatic t;\n",
+                "    const ref int r;\n",
+                "    int x;\n",
+                "    output int y;\n",
+                "    begin x = r; y = x; end\n",
+                "  endtask\n",
+                "endmodule\n",
+            ),
+            &["const ref int r;", "int x;", "output int y;"],
+            &["x = r;", "y = x;"],
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  task automatic t;\n",
+                "    (* keep *) const ref int r;\n",
+                "    int x;\n",
+                "    output int y;\n",
+                "    begin x = r; y = x; end\n",
+                "  endtask\n",
+                "endmodule\n",
+            ),
+            &["(* keep *) const ref int r;", "int x;", "output int y;"],
+            &["x = r;", "y = x;"],
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  function automatic int f;\n",
+                "    const ref int r;\n",
+                "    int x;\n",
+                "    input int a;\n",
+                "    begin x = r + a; f = x; end\n",
+                "  endfunction\n",
+                "endmodule\n",
+            ),
+            &["const ref int r;", "int x;", "input int a;"],
+            &["x = r + a;", "f = x;"],
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  function automatic int f;\n",
+                "    (* keep *) const ref int r;\n",
+                "    int x;\n",
+                "    input int a;\n",
+                "    begin x = r + a; f = x; end\n",
+                "  endfunction\n",
+                "endmodule\n",
+            ),
+            &["(* keep *) const ref int r;", "int x;", "input int a;"],
+            &["x = r + a;", "f = x;"],
+        ),
+    ];
+    for (source, declarations, statements) in programs {
+        let parsed = ok(source);
+        let ports: Vec<_> = parsed
+            .syntax()
+            .descendants()
+            .filter_map(ast::TfPort::cast)
+            .collect();
+        assert_eq!(ports.len(), 2, "{source}");
+        assert!(ports[0].is_const(), "{source}");
+        assert_eq!(ports[0].direction(), Some("ref"), "{source}");
+        assert_eq!(ports[0].name(), Some("r"), "{source}");
+        assert!(!ports[1].is_const(), "{source}");
+        let read: Vec<String> = parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == BLOCK_ITEM)
+            .map(|node| node.text().to_owned())
+            .collect();
+        assert_eq!(read, declarations, "{source}");
+        let block = ast::SeqBlock::cast(node(&parsed, SEQ_BLOCK)).unwrap();
+        let read: Vec<String> = block
+            .statements()
+            .map(|stmt| stmt.text().to_owned())
+            .collect();
+        assert_eq!(read, statements, "{source}");
+    }
+}
+
+/// A `begin`/`end` block declares no port: its declarations are the
+/// `block_item_declaration`s (IEEE 1800-2017 A.2.8), and a
+/// `tf_port_declaration` stands in the body of a task or a function alone
+/// (A.2.7). So `const ref int r;` is still an error there, `expected a data
+/// type` at the `ref`, and no `TF_PORT` is read. Both references refuse each
+/// form below with a syntax error.
+#[test]
+fn a_const_ref_port_in_a_begin_and_end_block_is_still_an_error() {
+    for source in [
+        concat!(
+            "module m;\n",
+            "  initial begin\n",
+            "    const ref int r;\n",
+            "    int x;\n",
+            "    x = r;\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module m;\n",
+            "  initial begin : b\n",
+            "    const ref int r;\n",
+            "    int x;\n",
+            "    x = r;\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module m;\n",
+            "  initial begin : b\n",
+            "    (* keep *) const ref int r;\n",
+            "    int x;\n",
+            "    x = r;\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    ] {
+        let parsed = round_trip(source);
+        let (line, column) = position(source, "ref int r;");
+        let (next_line, next_column) = position(source, "int x;");
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!(
+                "test.sv:{line}:{column}: error: expected a data type\n\
+                 test.sv:{next_line}:{next_column}: error: expected a statement, found `int`\n"
+            ),
+            "{source}"
+        );
+        assert!(
+            parsed
+                .syntax()
+                .descendants()
+                .all(|node| node.kind() != TF_PORT),
+            "{source}"
+        );
+    }
+}
+
+/// The delays of a tree, of nets, assignments, gates, statements and
+/// clocking skews.
+fn delays(parsed: &iapyx_syntax::Parse) -> Vec<String> {
+    parsed
+        .syntax()
+        .descendants()
+        .filter(|node| matches!(node.kind(), DELAY | DELAY_CONTROL))
+        .map(|node| node.text().to_string())
+        .collect()
+}
+
+/// IEEE 1800-2017 A.2.2.3 adds the time literal and the package scope to
+/// `delay_value`. The operand after it is the value, the terminals of the
+/// gate or the statement, as in Verilog-2005.
+#[test]
+fn a_bare_delay_of_ieee_1800_ends_before_the_operand_that_follows_it() {
+    for (delay, value) in [
+        ("#1ns", "-x"),
+        ("#1.5ns", "&x"),
+        ("#1", "'b0"),
+        ("#D", "'1"),
+        ("#D", "'{1, 2}"),
+        ("#D", "(x & y)"),
+        ("#D", "x -> y"),
+        ("#pk::P", "(x & y)"),
+        ("#pk::P", "-x"),
+        ("#$unit::U", "-x"),
+        ("#(pk::P)", "-x"),
+    ] {
+        let source = format!("module m; initial q <= {delay} {value}; endmodule");
+        let parsed = ok(&source);
+        assert_eq!(delays(&parsed), [delay], "{source}");
+        let assign = ast::NonblockingAssign::cast(node(&parsed, NONBLOCKING_ASSIGN)).unwrap();
+        assert_eq!(assign.value().unwrap().text(), value, "{source}");
+    }
+    for (item, delay, kind, rest) in [
+        ("initial #D ++i;", "#D", INC_DEC_STMT, "++i;"),
+        ("initial #1 --i;", "#1", INC_DEC_STMT, "--i;"),
+        ("initial #1ns -> e;", "#1ns", EVENT_TRIGGER, "-> e;"),
+        ("initial #pk::P q = 1;", "#pk::P", BLOCKING_ASSIGN, "q = 1;"),
+        (
+            "initial #$unit::U q = 1;",
+            "#$unit::U",
+            BLOCKING_ASSIGN,
+            "q = 1;",
+        ),
+        ("initial ->> #D e;", "#D", EVENT_TRIGGER, "->> #D e;"),
+        ("and #pk::P (o, x, y);", "#pk::P", INSTANCE, "(o, x, y)"),
+        ("wire #pk::P w = -x;", "#pk::P", DECL_ITEM, "w = -x"),
+    ] {
+        let source = format!("module m; {item} endmodule");
+        let parsed = ok(&source);
+        assert_eq!(delays(&parsed), [delay], "{source}");
+        assert_eq!(node(&parsed, kind).text(), rest, "{source}");
+    }
+    let parsed = ok(concat!(
+        "module m(input clk);\n",
+        "  clocking ck @(posedge clk);\n",
+        "    default input #1step output #D;\n",
+        "    input posedge #1ns a;\n",
+        "    output #pk::P b;\n",
+        "    input #(D + 1) c;\n",
+        "  endclocking\n",
+        "endmodule\n",
+    ));
+    assert_eq!(delays(&parsed), ["#1", "#D", "#1ns", "#pk::P", "#(D + 1)"]);
+    assert_eq!(node(&parsed, CLOCKING_SKEW).text(), "#1step");
+}
+
+/// What `delay_value` does not hold needs parentheses in IEEE 1800 too: an
+/// unsized number, a hierarchical name, a name in a class of a package. Each
+/// is reported once, and what follows is read.
+#[test]
+fn a_delay_of_ieee_1800_that_is_an_expression_requires_parentheses() {
+    // The delay, and where in it the diagnostic stands.
+    for (delay, token) in [
+        ("#'1", "'1"),
+        ("#'d5", "'d"),
+        ("#8'd5", "'d"),
+        ("#D + 1", "+"),
+        ("#1ns + 1", "+"),
+        ("#-1", "-"),
+        ("#top.t", "."),
+        ("#pk::C::Q", "::Q"),
+        ("#this.d", "this"),
+        ("#1:2:3", ":"),
+    ] {
+        for (place, closer) in [
+            ("initial @ q = 1;", ""),
+            ("initial ->> @ e;", ""),
+            ("wire @ w;", ""),
+            ("assign @ w = x;", ""),
+            ("and @ g (o, x, y);", ""),
+            ("clocking ck @@(posedge clk); input @ a;", " endclocking"),
+            (
+                "clocking ck @@(posedge clk); default input posedge @;",
+                " output b; endclocking",
+            ),
+        ] {
+            let item = place
+                .replace("@@", "\0")
+                .replacen('@', delay, 1)
+                .replace('\0', "@")
+                + closer;
+            let source = format!("module m;\n  {item}\n  wire tail;\nendmodule\n");
+            let parsed = parse_systemverilog(&source);
+            let column =
+                3 + item.rfind(delay).unwrap() + 1 + delay[1..].find(token).expect("the token");
+            assert_eq!(
+                parsed.render("m.sv"),
+                format!(
+                    "m.sv:2:{column}: error: a delay that is an expression requires parentheses\n"
+                ),
+                "{item}"
+            );
+            assert_eq!(parsed.syntax().text(), source);
+            let last = items(&parsed).pop();
+            assert!(
+                matches!(&last, Some(Item::Net(net)) if net.names()[0].name() == Some("tail")),
+                "{item}"
+            );
+        }
+    }
+    // `#1step` is a clocking skew alone (§14.4).
+    let parsed = parse_systemverilog("module m; initial #1step q = 1; endmodule");
+    assert!(!parsed.is_ok());
 }

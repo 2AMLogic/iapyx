@@ -1,0 +1,33 @@
+- `iapyx-value`, the four-state value library: two-plane vectors, the IEEE
+  1364 and 1800 expression operators, net strength resolution and a two-state
+  fast path, with differential tests against the pinned references.
+- `iapyx-syntax`, a lexer and recursive-descent parser for Verilog and
+  synthesizable SystemVerilog that produces a lossless syntax tree.
+- `iapyx-preproc`, a Verilog and SystemVerilog preprocessor that resolves
+  macros, includes and conditionals and maps its output back to the source.
+- Pinned reference simulators under `tools/oracle`: Icarus Verilog and
+  Verilator, built and verified at fixed revisions for local runs and CI.
+- A conformance runner over the pinned SystemVerilog suite,
+  `tools/conformance`, recording an outcome per test by IEEE clause against
+  any simulator and keeping both references' baselines.
+- A design corpus with a pinned manifest, `tools/corpus`, fetched, verified
+  and run in CI under both references.
+- `tools/result-compare`, which reports the first divergence between
+  simulation runs by comparing VCD waveforms, text output and exit status.
+- `tools/bench`, a harness and baselines for timing benchmark designs on
+  the pinned reference simulators.
+- `tools/preproc-fuzz`, a seeded fuzz target that checks preprocessor
+  diagnostics and source maps in CI.
+- `timing-census`, a lexical census of timing constructs in Verilog cell
+  libraries, Liberty views and SDF files.
+- CI on every pull request and push to `main`: fmt, clippy and tests on Linux
+  x86-64 and arm64.
+- A licence gate on every pull request: cargo-deny licence and source checks,
+  a copyleft-notice scan and the spec-route path check.
+- Design notes: the architecture, batched simulation, fewer cocotb crossings,
+  gate-level timing and SDF, and the VPI surface cocotb uses; the benchmark
+  protocol and the sources register; a specification of event scheduling in
+  the reference simulators.
+- Release plumbing: this changelog, a release workflow that runs the
+  pull-request gates before it packages the crates, and a check that the tag,
+  the crates and this changelog agree on a version.

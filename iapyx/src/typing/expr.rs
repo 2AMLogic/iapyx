@@ -7,19 +7,21 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
+use crate::design::TimeUnit;
 use crate::typing::data_type::{
-    ArrayDimension, DataType, ElementType, PackedArrayType, Range, VectorType,
+    ArrayDimension, ArrayType, DataType, ElementType, PackedArrayType, Range, VectorType,
 };
+use crate::typing::declaration::TYPE_AS_VALUE;
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
-    checked_width, Context, Evaluated, Evaluator, OperandState, SelectorRead, Unwrapped, SELF,
+    checked_width, Context, Evaluated, Evaluator, LookupSite, OperandState, SelectorRead,
+    Unwrapped, ValueProbe, SELF,
 };
 use crate::typing::literal;
 use crate::typing::methods::{
     dotted_method_name, getc_index, string_byte, EnumMethod, Method, GETC_INDEX_WIDTH,
 };
 use crate::typing::scope::{identifier_key, Binding, ConstantName};
-use crate::typing::time::TimeUnit;
 use crate::typing::value::Value;
 
 /// How an operator reads its operands and what it gives.
@@ -83,7 +85,7 @@ pub(crate) fn integral_bits(value: &Value) -> Option<Vec4> {
     match value {
         Value::Int(bits, _) => Some(bits.clone()),
         Value::Str(bytes) => Some(Value::byte_string_bits(bytes)),
-        Value::Real(_) | Value::Array(_) | Value::Struct(_) => None,
+        Value::Real(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => None,
     }
 }
 
@@ -132,6 +134,30 @@ pub(crate) enum Index {
     Broken,
 }
 
+/// The signed or unsigned index, or the nearest endpoint on overflow.
+pub(super) fn index_number(bits: &Vec4, sign: Sign) -> Result<Option<i128>, i128> {
+    if !bits.is_two_state() {
+        return Ok(None);
+    }
+    let width = bits.width();
+    let extension = if sign.is_signed() && width > 0 {
+        bits.bit(width - 1)
+    } else {
+        Bit::Zero
+    };
+    if (127..width).any(|bit| bits.bit(bit) != extension) {
+        return Err(if extension == Bit::One {
+            i128::MIN
+        } else {
+            i128::MAX
+        });
+    }
+    Ok(bits
+        .resized(128, sign)
+        .to_u128()
+        .map(|number| number as i128))
+}
+
 /// What a select of a value takes from it.
 pub(crate) enum Selected {
     /// Bits of an integral type, where the selection places them.
@@ -149,6 +175,157 @@ pub(crate) enum Selected {
     /// §6.16, Table 6-9); `None` for an index outside the string or one that
     /// is not known.
     StringByte(Option<i128>),
+    /// The elements a slice `q[lo:hi]` of a queue takes, from its low to
+    /// its high bound (IEEE 1800-2017 §7.10.1).
+    Slice(Bound, Bound),
+    /// The entry of an associative array its key names (IEEE 1800-2017
+    /// §7.8), the key read in the index type; `None` for a key that is not
+    /// known, which names no entry.
+    Key(Option<Value>),
+}
+
+pub(super) fn contains_call(node: &SyntaxNode) -> bool {
+    node.descendants()
+        .any(|child| child.kind() == SyntaxKind::CALL)
+}
+
+/// The binding and already evaluated selections of a path into a function frame.
+pub(super) struct ReadPath<'a> {
+    names: Vec<&'a str>,
+    steps: Vec<(Selected, TextRange)>,
+}
+
+impl ReadPath<'_> {
+    pub(super) fn read(&self, evaluator: &mut Evaluator<'_>) -> Evaluated {
+        let Some(Binding::Value { ty, value }) = evaluator.scope.lookup(&self.names) else {
+            return Evaluated::error();
+        };
+        let mut receiver = Evaluated::new(ty, value);
+        for (step, range) in &self.steps {
+            receiver = step.read(evaluator, &receiver.ty, receiver.value, true, *range);
+            if receiver.ty == DataType::Error {
+                break;
+            }
+        }
+        receiver
+    }
+}
+
+impl Selected {
+    /// Apply the resolved selection to the receiver without evaluating an index again.
+    fn read(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        ty: &DataType,
+        value: Option<Value>,
+        want: bool,
+        range: TextRange,
+    ) -> Evaluated {
+        match self {
+            Self::Bits(selection, ty) => {
+                let selected = value
+                    .as_ref()
+                    .and_then(Value::bits)
+                    .map(|bits| selection.read(bits));
+                Evaluated::new(ty.clone(), selected)
+            }
+            // A select that names no element of an array reads the element
+            // type's default (§7.5.1, §7.8, §7.10.1, §11.5.1). This also
+            // applies to the last element of an empty queue. A key without
+            // an entry reads the value the `default` of an assignment
+            // pattern gave its associative array, where one did (§10.9).
+            Self::Element(_) | Self::Last | Self::Key(_) => {
+                let element = ty.array().expect("an array").element_type();
+                let entry = match (self, &value) {
+                    (Self::Element(position), Some(Value::Array(elements))) => {
+                        position.and_then(|position| elements.get(position))
+                    }
+                    (Self::Last, Some(Value::Array(elements))) => elements.last(),
+                    (Self::Key(key), Some(Value::Assoc(entries, default))) => {
+                        Value::entry_or_default(entries, default, key.as_ref())
+                    }
+                    _ => return Evaluated::new(element, None),
+                };
+                if let Some(entry) = entry {
+                    return Evaluated::new(element, Some(entry.clone()));
+                }
+                match Value::checked_initial(&element) {
+                    Ok(default) => Evaluated::new(element, Some(default)),
+                    Err(message) if want => evaluator.error(range, message),
+                    Err(_) => Evaluated::new(element, None),
+                }
+            }
+            // A member of an unpacked struct is a value of its own.
+            Self::Member(index, ty) => Evaluated::new(
+                ty.clone(),
+                match value {
+                    Some(Value::Struct(members)) => members.into_iter().nth(*index),
+                    _ => None,
+                },
+            ),
+            // An index of a string reads a byte, the ASCII code at the index,
+            // as `getc` does (IEEE 1800-2017 §6.16, Table 6-9): an index
+            // outside the string or one that is not known reads 0.
+            Self::StringByte(index) => Evaluated::new(
+                DataType::Vector(VectorType::scalar(ElementType::Byte)),
+                match value {
+                    Some(Value::Str(bytes)) if want => {
+                        let (bits, sign) = string_byte(&bytes, *index);
+                        Some(Value::Int(bits, sign))
+                    }
+                    _ => None,
+                },
+            ),
+            // A slice of a queue is a queue of the same type with the
+            // elements at the indices from its low to its high bound, `$`
+            // the last one; a range that names no element the queue holds
+            // gives a queue that holds none (IEEE 1800-2017 §7.10.1). The
+            // slice is a value of its own and shares nothing with the
+            // queue.
+            Self::Slice(low, high) => {
+                let selected = match value {
+                    Some(Value::Array(elements)) => {
+                        let (Some(low), Some(high)) =
+                            (low.index(elements.len()), high.index(elements.len()))
+                        else {
+                            return Evaluated::new(ty.clone(), None);
+                        };
+                        let start = low.max(0);
+                        let end = high.min(elements.len() as i128 - 1);
+                        let range = match (usize::try_from(start), usize::try_from(end)) {
+                            (Ok(start), Ok(end)) if start <= end => Some(start..=end),
+                            _ => None,
+                        };
+                        Some(range.map_or_else(Vec::new, |range| elements[range].to_vec()))
+                    }
+                    _ => None,
+                };
+                Evaluated::new(ty.clone(), selected.map(Value::Array))
+            }
+        }
+    }
+}
+
+/// A bound of a slice of a queue (IEEE 1800-2017 §7.10.1): a constant
+/// index, the last element a queue holds, or one that is not known, which
+/// arises where no value is read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Bound {
+    Known(i128),
+    Last,
+    Unknown,
+}
+
+impl Bound {
+    /// The index the bound names in a queue of `len` elements; `None`
+    /// where it is not known.
+    pub(crate) fn index(self, len: usize) -> Option<i128> {
+        match self {
+            Bound::Known(number) => Some(number),
+            Bound::Last => Some(len as i128 - 1),
+            Bound::Unknown => None,
+        }
+    }
 }
 
 /// After resolving the leading names to a value, only dot members and
@@ -178,6 +355,27 @@ fn last_index(expr: &SyntaxNode) -> Option<TextRange> {
         Unwrapped::Token(token) if token.kind() == SyntaxKind::DOLLAR => Some(token.text_range()),
         _ => None,
     }
+}
+
+/// Finds a `$` used as an operand in the current index, as in `q[$ - 1]`.
+/// A nested select resolves its own `$` against the queue it reads.
+fn dollar_operand(expr: &SyntaxNode) -> Option<TextRange> {
+    let mut levels = vec![expr.children_with_tokens()];
+    while let Some(children) = levels.last_mut() {
+        match children.next() {
+            Some(SyntaxElement::Node(node)) if node.kind() != SyntaxKind::SELECT => {
+                levels.push(node.children_with_tokens());
+            }
+            Some(SyntaxElement::Token(token)) if token.kind() == SyntaxKind::DOLLAR => {
+                return Some(token.text_range());
+            }
+            Some(_) => {}
+            None => {
+                levels.pop();
+            }
+        }
+    }
+    None
 }
 
 /// Where a packed selection reads or writes, and how to read its bits.
@@ -312,7 +510,7 @@ impl Evaluator<'_> {
             context,
             want,
             declaration_scope: std::ptr::eq(self.scope, self.constant_scope),
-            probing_constant: self.probing_constant,
+            value_probe: self.value_probe,
             in_type_reference: self.in_type_reference,
         };
         let reads = self.selector_reads.as_ref().unwrap().clone();
@@ -364,10 +562,9 @@ impl Evaluator<'_> {
                 is_type: true,
                 state: OperandState::Typed,
             },
-            Some(ExprKind::Type(reference)) => self.error(
-                reference.syntax().text_range(),
-                "`type ( expression )` is a type, not a value: it is compared with another `type ( expression )` by `==` or `!=`",
-            ),
+            Some(ExprKind::Type(reference)) => {
+                self.error(reference.syntax().text_range(), TYPE_AS_VALUE)
+            }
             Some(ExprKind::Inside(inside)) => self.inside(&inside, want),
             Some(ExprKind::Streaming(streaming)) => self.streaming(&streaming, want),
             Some(ExprKind::Macro(macro_item)) => self.unsupported(
@@ -464,15 +661,15 @@ impl Evaluator<'_> {
 
     /// Reads a constant index expression on its own.
     pub(crate) fn index(&mut self, node: &SyntaxNode) -> Index {
-        let probing_constant = std::mem::take(&mut self.probing_constant);
+        let value_probe = std::mem::take(&mut self.value_probe);
         let index = self.index_element(&SyntaxElement::Node(node.clone()));
-        self.probing_constant = probing_constant;
+        self.value_probe = value_probe;
         index
     }
 
     /// Reads a constant index expression on its own, from an operand.
     pub(crate) fn index_element(&mut self, node: &SyntaxElement) -> Index {
-        self.index_element_for(node, true).unwrap_or_else(|| {
+        self.index_element_for(node, true).unwrap_or_else(|_| {
             self.diags
                 .error(node.text_range(), "the number is too large for an index");
             Index::Broken
@@ -491,8 +688,6 @@ impl Evaluator<'_> {
     /// parentheses and the context-determined unary `+`, `-` and `~` alone
     /// (Table 5-22), which pass their context to the operand. The width is
     /// decided by what the index is, not by how its first token is spelled.
-    /// The elaborator's own evaluator asks the same of the index of a
-    /// string (`crate::elab::plan::eval`).
     pub(crate) fn is_unbased_in_context(node: &SyntaxNode) -> bool {
         // Iterative over a finite tree, so no depth bound is needed here: the
         // evaluator reports its own configured limit when the nesting reaches it.
@@ -549,14 +744,16 @@ impl Evaluator<'_> {
             .unwrap_or(Index::Unknown)
     }
 
-    /// Reads the index of a string through `getc_index`, the reading the
-    /// elaborator's own evaluator gives it too. `Str[index]` is equivalent
-    /// to `getc` (IEEE 1800-2017 §6.16, Table 6-9), whose argument is an
-    /// `int` (§6.16.3): the index is cut to 32 signed bits before it is
-    /// read, so the bits above the 32nd are dropped, known or not, and an
-    /// unknown bit among the 32 kept makes the index unknown. An unbased
-    /// literal (`'1`) takes the width of that `int`; any other index is
-    /// self-determined, as the index of a bit-select is (§11.6.1).
+    /// Reads the index of a string through `getc_index`, the one reading of
+    /// it: elaboration reads the whole of `S[i]` through this evaluator, as
+    /// it reads a constant function, so no other evaluator reads the index.
+    /// `Str[index]` is equivalent to `getc` (IEEE 1800-2017 §6.16,
+    /// Table 6-9), whose argument is an `int` (§6.16.3): the index is cut
+    /// to 32 signed bits before it is read, so the bits above the 32nd are
+    /// dropped, known or not, and an unknown bit among the 32 kept makes
+    /// the index unknown. An unbased literal (`'1`) takes the width of that
+    /// `int`; any other index is self-determined, as the index of a
+    /// bit-select is (§11.6.1).
     fn string_index_for(&mut self, node: &SyntaxNode, want: bool) -> Index {
         let unbased = Self::is_unbased_in_context(node);
         let ctx = if unbased {
@@ -584,72 +781,65 @@ impl Evaluator<'_> {
 
     /// The key of an entry of an assignment pattern (IEEE 1800-2017
     /// §10.9.1): a constant index, read as a constant whatever is asked of
-    /// the pattern's values. A type reached this way is one written with a
-    /// select or a qualifier; the keyword and the one name a pattern reads
-    /// are resolved before.
+    /// the pattern's values. A keyword, a type's name and a type's name
+    /// followed by dimensions are resolved as type keys before a key comes
+    /// here, so a type reached this way is one written in a form the
+    /// pattern does not read.
     pub(crate) fn pattern_key(&mut self, node: &SyntaxNode) -> Index {
         let element = SyntaxElement::Node(node.clone());
         let evaluated = self.in_scope(self.constant_scope).eval(node, SELF, true);
         if evaluated.is_type {
             self.unsupported(
                 node.text_range(),
-                "a type as the key of an assignment pattern, written with a select or a qualifier",
+                "a type as the key of an assignment pattern, in a form the pattern does not read",
             );
             return Index::Broken;
         }
-        self.index_of(evaluated, &element, true).unwrap_or_else(|| {
-            self.diags
-                .error(node.text_range(), "the number is too large for an index");
-            Index::Broken
-        })
+        self.index_of(evaluated, &element, true)
+            .unwrap_or_else(|_| {
+                self.diags
+                    .error(node.text_range(), "the number is too large for an index");
+                Index::Broken
+            })
     }
 
     /// Reads a constant index expression from an operand: an index to
-    /// select with, or `None` for a known number outside i128.
-    fn index_element_for(&mut self, node: &SyntaxElement, want: bool) -> Option<Index> {
-        let evaluated = self.eval_element(node, SELF, want);
+    /// select with, or the nearest i128 endpoint on overflow.
+    fn index_element_for(&mut self, node: &SyntaxElement, want: bool) -> Result<Index, i128> {
+        let evaluated = self.value_of_element(node, SELF, want);
         self.index_of(evaluated, node, want)
     }
 
-    /// The index a read expression names. A known number outside i128
-    /// returns None so a selection can read its default, while a declaration
-    /// can diagnose an unrepresentable bound.
+    /// The index a read expression names. An error carries the nearest
+    /// i128 endpoint for a known number outside the representable range.
+    /// A queue slice can clip that endpoint to its range, an element select
+    /// can read its default, and a declaration can diagnose the overflow.
     fn index_of(
         &mut self,
         evaluated: Evaluated,
         node: &SyntaxElement,
         want: bool,
-    ) -> Option<Index> {
+    ) -> Result<Index, i128> {
         if evaluated.ty == DataType::Error {
-            return Some(Index::Broken);
+            return Ok(Index::Broken);
         }
         if !evaluated.ty.is_integral() {
             self.diags.error(
                 node.text_range(),
                 format!("`{}` is not an integer", evaluated.ty),
             );
-            return Some(Index::Broken);
+            return Ok(Index::Broken);
         }
         let Some(value) = evaluated.value else {
-            return Some(if want { Index::Broken } else { Index::Unknown });
+            return Ok(if want { Index::Broken } else { Index::Unknown });
         };
         let Value::Int(bits, sign) = value else {
-            return Some(Index::Broken);
+            return Ok(Index::Broken);
         };
-        if !bits.is_two_state() {
-            return Some(Index::Unknown);
-        }
-        let width = bits.width();
-        let extension = if sign.is_signed() && width > 0 {
-            bits.bit(width - 1)
-        } else {
-            Bit::Zero
-        };
-        if (127..width).any(|bit| bits.bit(bit) != extension) {
-            return None;
-        }
-        let number = bits.resized(128, sign).to_u128()? as i128;
-        Some(Index::Known { number })
+        Ok(match index_number(&bits, sign)? {
+            Some(number) => Index::Known { number },
+            None => Index::Unknown,
+        })
     }
 
     // ---- leaves ---------------------------------------------------------------
@@ -680,10 +870,10 @@ impl Evaluator<'_> {
 
     fn number(&mut self, number: &ast::Number, ctx: Context) -> Evaluated {
         let node = number.syntax();
-        if node
+        let unbased = node
             .first_token()
-            .is_some_and(|token| token.kind() == SyntaxKind::UNBASED)
-        {
+            .is_some_and(|token| token.kind() == SyntaxKind::UNBASED);
+        if unbased {
             return self.unbased(node, ctx);
         }
         if number.is_time_literal() {
@@ -696,38 +886,7 @@ impl Evaluator<'_> {
                 None => self.error(node.text_range(), format!("`{text}` is not a real number")),
             };
         }
-        let read = if number.is_based() {
-            let base = number.base().unwrap_or_default();
-            let signed = base.to_ascii_lowercase().contains('s');
-            // The base token spells `'<s?><d|b|o|h>`: the `s` marks a signed literal.
-            let radix = match base
-                .chars()
-                .find(|c| c.is_ascii_alphabetic() && !matches!(c, 's' | 'S'))
-                .map(|c| c.to_ascii_lowercase())
-            {
-                Some('b') => 2,
-                Some('o') => 8,
-                Some('d') => 10,
-                Some('h') => 16,
-                _ => {
-                    return self.error(node.text_range(), format!("`{base}` is not a number base"));
-                }
-            };
-            let size = match number.size() {
-                Some(text) => match text.parse::<u32>() {
-                    Ok(size) => Some(size),
-                    Err(_) => {
-                        return self
-                            .error(node.text_range(), format!("`{text}` is not a number size"));
-                    }
-                },
-                None => None,
-            };
-            literal::based(size, radix, signed, number.digits().unwrap_or_default())
-        } else {
-            literal::decimal(node.first_token_text().unwrap_or_default())
-        };
-        match read {
+        match literal::integral_number(number) {
             Ok(read) => Evaluated {
                 state: OperandState::Literal,
                 ..self.integral(read.value, read.width, read.sign, ctx)
@@ -769,7 +928,7 @@ impl Evaluator<'_> {
         let Some(unit_text) = number.time_unit() else {
             return self.error(node.text_range(), "the time literal has no unit");
         };
-        let Some(unit) = TimeUnit::from_name(unit_text) else {
+        let Some(unit) = TimeUnit::parse(unit_text) else {
             return self.error(
                 node.text_range(),
                 format!("`{unit_text}` is not a unit of time"),
@@ -828,36 +987,75 @@ impl Evaluator<'_> {
         })
     }
 
+    /// Check a dotted value or callee before looking up a binding for the
+    /// whole path. A type reference has its own diagnostic (§6.23).
+    pub(super) fn hierarchical_constant_reference(
+        &mut self,
+        path: &SyntaxNode,
+    ) -> Option<Evaluated> {
+        let message = super::scope::hierarchical_name_error(path, |name| {
+            self.scope.is_hierarchical_receiver(name)
+        })?;
+        Some(
+            self.hierarchical_type_reference(path)
+                .unwrap_or_else(|| self.error(path.text_range(), message)),
+        )
+    }
+
     /// A path: a name with its scope, its member selects and its bit, part
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
-        if let Some(result) = want.then(|| self.bare_enum_query(path, ctx)).flatten() {
-            return result;
+        if want {
+            if let Some(result) =
+                dotted_method_name(path).and_then(|name| self.enum_query(path, &name, None))
+            {
+                return self.leaf(result.ty, result.value, ctx);
+            }
         }
         self.path_before(path, ctx, want, None)
     }
 
     /// An enum query can read the type of a receiver without evaluating it.
-    fn bare_enum_query(&mut self, path: &ast::PathExpr, ctx: Context) -> Option<Evaluated> {
-        let name = dotted_method_name(path)?;
+    pub(super) fn enum_query(
+        &mut self,
+        path: &ast::PathExpr,
+        name: &SyntaxNode,
+        call: Option<&ast::Call>,
+    ) -> Option<Evaluated> {
         let method = EnumMethod::type_query(identifier_key(name.first_token_text()?))?;
-        // A binding of the whole path takes precedence over a method.
-        if path.selects().next().is_none() {
+        // A binding of the whole path takes precedence over a bare method.
+        if call.is_none() && path.selects().next().is_none() {
             let segments: Vec<_> = path.segments().collect();
             let names: Vec<_> = segments.iter().map(String::as_str).collect();
             if self.scope.lookup_type(&names).is_some() {
                 return None;
             }
         }
-        let receiver = self.path_before(path, SELF, false, Some(&name));
+        let receiver = self.path_before(path, SELF, false, Some(name));
         if receiver.ty == DataType::Error {
             return Some(receiver);
         }
         if !matches!(receiver.ty, DataType::Enum(_)) || receiver.is_type {
             return None;
         }
-        let result = self.method_call(receiver, Method::Enum(method), &name, None, true);
-        Some(self.leaf(result.ty, result.value, ctx))
+        Some(self.method_call(receiver, Method::Enum(method), name, call, true, None))
+    }
+
+    /// The name a path starts with, read as a value on its own and without
+    /// the selects from `before` on: a select of the path, or the name a
+    /// method call writes after the receiver. Elaboration asks here for the
+    /// constant a name on its own denotes (`crate::elab::plan::hierarchy::const_fn`).
+    /// A system name is read whole.
+    pub(crate) fn path_name(
+        &mut self,
+        path: &SyntaxNode,
+        before: Option<&SyntaxNode>,
+    ) -> Evaluated {
+        match ast::PathExpr::cast(path.clone()) {
+            Some(expr) if expr.is_system() => self.system_function(&expr, None, true),
+            Some(expr) => self.path_before(&expr, SELF, true, before),
+            None => self.error(path.text_range(), "this expression is not a name"),
+        }
     }
 
     /// [`Self::path`] with its selects read only up to `before`: a name of
@@ -870,11 +1068,19 @@ impl Evaluator<'_> {
         want: bool,
         before: Option<&SyntaxNode>,
     ) -> Evaluated {
-        let node = path.syntax();
-        // Only uninterrupted names can identify a binding. An index and
-        // everything after it select from that binding's value.
-        let names: Vec<_> = node
-            .children_with_tokens()
+        self.resolve_path(path, ctx, want, before, None, false)
+    }
+
+    /// The declared type of an assignment target, checked without reading
+    /// its value. A method result or a queue slice is not a writable path.
+    pub(super) fn type_of_write_target(&mut self, path: &ast::PathExpr) -> DataType {
+        self.resolve_path(path, SELF, false, None, None, true).ty
+    }
+
+    /// Only uninterrupted names can identify a binding. An index and
+    /// everything after it select from that binding's value.
+    pub(super) fn path_binding_names<'p>(&self, node: &'p SyntaxNode) -> Vec<&'p str> {
+        node.children_with_tokens()
             .take_while(|child| {
                 child.kind() != SyntaxKind::SELECT
                     && !(self.in_type_reference && child.kind() == SyntaxKind::DOT)
@@ -882,14 +1088,15 @@ impl Evaluator<'_> {
             .filter_map(SyntaxElement::into_node)
             .filter(|child| child.kind() == SyntaxKind::PATH_NAME)
             .filter_map(|child| Some(node.text_at(child.first_token()?.text_range())))
-            .collect();
-        if let Some(message) = names
-            .first()
-            .and_then(|name| self.scope.reference_error(name, node.text_range()))
-        {
-            return self.error(node.text_range(), message);
-        }
-        let mut found = None;
+            .collect()
+    }
+
+    /// Find the binding with the longest matching prefix of the names.
+    pub(super) fn lookup_path_binding(
+        &self,
+        names: &[&str],
+        want: bool,
+    ) -> Option<(usize, Binding)> {
         for len in (1..=names.len()).rev() {
             let binding = if want {
                 self.scope.lookup(&names[..len])
@@ -897,8 +1104,44 @@ impl Evaluator<'_> {
                 self.scope.lookup_type(&names[..len])
             };
             if let Some(binding) = binding {
-                found = Some((len, binding));
-                break;
+                return Some((len, binding));
+            }
+        }
+        None
+    }
+
+    /// Save the resolved path when a method argument can mutate its receiver.
+    pub(super) fn resolve_path<'p>(
+        &mut self,
+        path: &'p ast::PathExpr,
+        ctx: Context,
+        want: bool,
+        before: Option<&SyntaxNode>,
+        saved: Option<&mut Option<ReadPath<'p>>>,
+        write_target: bool,
+    ) -> Evaluated {
+        let node = path.syntax();
+        let names = self.path_binding_names(node);
+        if let Some(message) = names
+            .first()
+            .and_then(|name| self.scope.reference_error(name, node.text_range()))
+        {
+            return self.error(node.text_range(), message);
+        }
+        if let Some(error) = self.hierarchical_constant_reference(node) {
+            return error;
+        }
+        let previous = self.lookup_site.and_then(|site| {
+            site.replace(Some(LookupSite {
+                path: node.clone(),
+                diagnosed: false,
+            }))
+        });
+        let found = self.lookup_path_binding(&names, want);
+        if let Some(site) = self.lookup_site {
+            let current = site.replace(previous);
+            if found.is_none() && current.is_some_and(|lookup| lookup.diagnosed) {
+                return Self::poison();
             }
         }
         let Some((len, binding)) = found else {
@@ -912,17 +1155,44 @@ impl Evaluator<'_> {
                     "a constant function shall not read a hierarchical name",
                 )
             } else if path.segments().count() > 1 {
-                self.unsupported(node.text_range(), "a name in another scope")
+                if !want
+                    && self.initializer_calls.is_some()
+                    && self.scope.declaring_scope().is_some()
+                {
+                    // A flat scope cannot resolve this name. Leave it for
+                    // elaboration while checking the rest of the runtime body.
+                    Self::poison()
+                } else {
+                    self.unsupported(node.text_range(), "a name in another scope")
+                }
             } else {
+                // The body of a constant function refuses a name that is no
+                // value to read, as a genvar outside its loop, as what it is.
+                let name = names.first().copied().unwrap_or_default();
+                let non_value = self
+                    .scope
+                    .is_constant_function()
+                    .then(|| self.scope.non_value_error(name))
+                    .flatten();
                 self.error(
                     node.text_range(),
-                    format!(
-                        "`{}` is not a name this scope knows",
-                        names.first().copied().unwrap_or_default()
-                    ),
+                    non_value.unwrap_or_else(|| format!("`{name}` is not a name this scope knows")),
                 )
             };
         };
+        if write_target
+            && (!matches!(&binding, Binding::Value { value: None, .. })
+                || (len == 1
+                    && matches!(
+                        self.scope.constant_name(names[0]),
+                        ConstantName::ConstantOrType | ConstantName::Specparam
+                    )))
+        {
+            return self.error(
+                node.text_range(),
+                "the assignment target shall be a variable",
+            );
+        }
         let is_type_binding = matches!(binding, Binding::Type(_));
         let (mut ty, mut value) = match binding {
             Binding::Type(ty) if len == names.len() => {
@@ -994,6 +1264,21 @@ impl Evaluator<'_> {
         // A type's member, as `state_t::A`, was read above; what follows
         // selects from it.
         let rest = if is_type_binding { len + 1 } else { len };
+        // A bit select leaves one bit, which no select reads again (IEEE
+        // 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1): a second
+        // select follows an element of an unpacked array, and a part select
+        // leaves a vector.
+        let mut bit = false;
+        // A call in a selector or a subsequent method argument can change
+        // the frame. Keep the resolved selectors to read its current value.
+        let mut holder = (want
+            && self.pops.is_some()
+            && !is_type_binding
+            && (saved.is_some() || path.selects().any(|select| contains_call(&select))))
+        .then(|| ReadPath {
+            names: names.into_iter().take(len).collect(),
+            steps: Vec::new(),
+        });
         for step in value_selections(node, rest) {
             let child = match step {
                 Ok(child) => child,
@@ -1002,12 +1287,33 @@ impl Evaluator<'_> {
             if before == Some(&child) {
                 break;
             }
-            let selected = self.select(&ty, value, &child, want);
+            if bit && child.kind() == SyntaxKind::SELECT {
+                return self.error(
+                    child.text_range(),
+                    "a bit select reads one bit, which no select reads again",
+                );
+            }
+            let packed = ty.is_integral();
+            let selected = self.select_of(
+                &ty,
+                value,
+                &mut holder,
+                &child,
+                want,
+                write_target.then_some(node.text_range()),
+            );
             if selected.ty == DataType::Error {
                 return selected;
             }
+            bit = packed
+                && child.kind() == SyntaxKind::SELECT
+                && selected.ty.bit_width() == Some(1)
+                && selected.ty.packed_dims().is_empty();
             ty = selected.ty;
             value = selected.value;
+        }
+        if let Some(saved) = saved {
+            *saved = holder;
         }
         self.leaf(ty, value, ctx)
     }
@@ -1017,7 +1323,9 @@ impl Evaluator<'_> {
     /// offset, or a member of an unpacked struct, at its index. `Err`
     /// carries the error a select reports: the methods of a real are not
     /// read yet, a name after a string, an enum value or an array is a
-    /// method of it, and a value of another type has no members.
+    /// method of it, and a value of another type has no members. A type
+    /// that is none stands for a read that reported already: the member
+    /// is not reported again, and the placeholder is never named.
     pub(crate) fn member_selection(
         &mut self,
         ty: &DataType,
@@ -1026,6 +1334,7 @@ impl Evaluator<'_> {
         let segment = node.first_token_text().unwrap_or_default();
         let DataType::Struct(record) = ty else {
             return Err(match ty {
+                DataType::Error => Self::poison(),
                 DataType::String
                 | DataType::Enum(_)
                 | DataType::Real(_)
@@ -1079,7 +1388,7 @@ impl Evaluator<'_> {
                 ctx,
             ),
             Value::Real(_) | Value::Str(_) => value,
-            Value::Array(_) | Value::Struct(_) => value,
+            Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => value,
             Value::Int(_, _) => value,
         });
         Evaluated::new(ty, value)
@@ -1098,6 +1407,23 @@ impl Evaluator<'_> {
         select: &SyntaxNode,
         want: bool,
     ) -> Evaluated {
+        self.select_of(ty, value, &mut None, select, want, None)
+    }
+
+    /// [`Self::select`] of the value a name holds. An index that pops the
+    /// queue the name holds, as `q[q.pop_front()]`, is read before the
+    /// element is chosen, so the element is chosen from what the queue holds
+    /// after the pop, not from the value read before the index (IEEE
+    /// 1800-2017 §7.10.2, §11.3.6). `holder` names the variable to read again.
+    fn select_of(
+        &mut self,
+        ty: &DataType,
+        value: Option<Value>,
+        holder: &mut Option<ReadPath<'_>>,
+        select: &SyntaxNode,
+        want: bool,
+        write_at: Option<TextRange>,
+    ) -> Evaluated {
         // A name after a string, an enum value or an array is a method of
         // it, as `e.next` is (IEEE 1800-2017 §6.16, §6.19.5, §7.5.3, §7.10.2).
         if select.kind() == SyntaxKind::PATH_NAME
@@ -1106,83 +1432,93 @@ impl Evaluator<'_> {
                 DataType::String | DataType::Enum(_) | DataType::Array(_)
             )
         {
+            if let Some(at) = write_at {
+                return self.error(at, "the assignment target shall be a variable");
+            }
+            *holder = None;
             return self.named_method(ty, value, select, want);
+        }
+        if !want && write_at.is_none() {
+            if let Some((_, slice_type)) = self.fixed_slices.iter().find(|(node, _)| node == select)
+            {
+                return Evaluated::new(slice_type.clone(), None);
+            }
         }
         let selected = if select.kind() == SyntaxKind::PATH_NAME {
             self.member_selection(ty, select)
         } else {
             self.selection(ty, select, want)
         };
-        match selected {
-            Ok(Selected::Bits(selection, ty)) => {
-                let selected = value
-                    .as_ref()
-                    .and_then(Value::bits)
-                    .map(|bits| selection.read(bits));
-                Evaluated::new(ty, selected)
+        let selected = match selected {
+            Ok(selected) => selected,
+            Err(reported) => return reported,
+        };
+        if let Some(at) = write_at.filter(|_| matches!(selected, Selected::Slice(..))) {
+            return self.error(at, "the assignment target shall be a variable");
+        }
+        let value = match holder {
+            Some(path) if contains_call(select) => {
+                let receiver = path.read(self);
+                if receiver.ty == DataType::Error {
+                    return receiver;
+                }
+                receiver.value
             }
-            Ok(Selected::Element(position)) => {
-                let element = ty.array().expect("an array").element_type();
-                let selected = match value {
-                    Some(Value::Array(elements)) => position
-                        .and_then(|position| elements.get(position).cloned())
-                        // An index outside the range, one with an `x` or a
-                        // `z`, or one past the elements a dynamic array or a
-                        // queue holds, reads the default value of the
-                        // element type (IEEE 1800-2017 §7.5.1, §7.10.1,
-                        // §11.5.1).
-                        .or_else(|| Value::initial(&element)),
-                    _ => None,
-                };
-                Evaluated::new(element, selected)
-            }
-            // The last element of a queue; a queue that holds none reads the
-            // default value of the element type (IEEE 1800-2017 §7.10.1,
-            // §7.10.2).
-            Ok(Selected::Last) => {
-                let element = ty.array().expect("a queue").element_type();
-                let selected = match value {
-                    Some(Value::Array(elements)) => elements
-                        .last()
-                        .cloned()
-                        .or_else(|| Value::initial(&element)),
-                    _ => None,
-                };
-                Evaluated::new(element, selected)
-            }
-            // A member of an unpacked struct is a value of its own.
-            Ok(Selected::Member(index, ty)) => Evaluated::new(
-                ty,
-                match value {
-                    Some(Value::Struct(members)) => members.into_iter().nth(index),
-                    _ => None,
-                },
-            ),
-            // An index of a string reads a byte, the ASCII code at the index,
-            // as `getc` does (IEEE 1800-2017 §6.16, Table 6-9): an index
-            // outside the string or one that is not known reads 0.
-            Ok(Selected::StringByte(index)) => Evaluated::new(
-                DataType::Vector(VectorType::scalar(ElementType::Byte)),
-                match value {
-                    Some(Value::Str(bytes)) if want => {
-                        let (bits, sign) = string_byte(&bytes, index);
-                        Some(Value::Int(bits, sign))
-                    }
-                    _ => None,
-                },
-            ),
-            Err(reported) => reported,
+            _ => value,
+        };
+        let result = selected.read(self, ty, value, want, select.text_range());
+        if matches!(selected, Selected::Slice(..)) {
+            // A slice produces an independent queue.
+            *holder = None;
+        } else if let Some(path) = holder {
+            path.steps.push((selected, select.text_range()));
+        }
+        result
+    }
+
+    /// A bound of a slice of a queue (IEEE 1800-2017 §7.10.1): `$` is the
+    /// index of the last element, and any other bound is a constant index
+    /// read as the index of an element is. Where a value is read, a bound
+    /// that is not known is an error at the bound.
+    fn slice_bound(&mut self, expr: &SyntaxNode, want: bool) -> Result<Bound, Evaluated> {
+        if last_index(expr).is_some() {
+            return Ok(Bound::Last);
+        }
+        if let Some(dollar) = dollar_operand(expr) {
+            return Err(self.unsupported(dollar, "`$` as an expression"));
+        }
+        match self.index_element_for(&SyntaxElement::Node(expr.clone()), want) {
+            Ok(Index::Known { number }) | Err(number) => Ok(Bound::Known(number)),
+            Ok(Index::Unknown) if !want => Ok(Bound::Unknown),
+            Ok(Index::Unknown) => Err(self.error(
+                expr.text_range(),
+                "a bound of a slice of a queue shall be a known integer",
+            )),
+            Ok(Index::Broken) => Err(Self::poison()),
         }
     }
 
+    /// Whether `node` stands in the branch of an `if` that a constant
+    /// condition of a process leaves, which cannot run.
+    fn in_untaken_branch(&self, node: &SyntaxNode) -> bool {
+        self.untaken.is_some_and(|branch| {
+            let within = node.text_range();
+            branch.start <= within.start && within.end <= branch.end
+        })
+    }
+
     /// What a select of a value of type `ty` takes. `Err` carries the error
-    /// a select reports.
+    /// a select reports; a type that is none stands for a read that
+    /// reported already.
     pub(crate) fn selection(
         &mut self,
         ty: &DataType,
         select: &SyntaxNode,
         want: bool,
     ) -> Result<Selected, Evaluated> {
+        if *ty == DataType::Error {
+            return Err(Self::poison());
+        }
         let exprs: Vec<SyntaxNode> = ast::exprs(select).collect();
         let operator = select
             .children_with_tokens()
@@ -1220,23 +1556,38 @@ impl Evaluator<'_> {
                 return Ok(Selected::Last);
             }
             if exprs.len() != 1 || operator.is_some() {
-                // A queue also has a slice `q[msb:lsb]` (§7.10.1), which is
-                // not read yet.
-                if exprs.len() == 2
-                    && operator.is_none()
-                    && matches!(array.dims.first(), Some(ArrayDimension::Queue { .. }))
-                {
-                    return Err(self.unsupported(select.text_range(), "a slice of a queue"));
+                // A queue also has a slice `q[lo:hi]` (§7.10.1), of no
+                // other array.
+                if let ([low, high], None) = (exprs.as_slice(), operator) {
+                    if matches!(array.dims.first(), Some(ArrayDimension::Queue { .. })) {
+                        let low = self.slice_bound(low, want)?;
+                        let high = self.slice_bound(high, want)?;
+                        return Ok(Selected::Slice(low, high));
+                    }
                 }
                 return Err(self.error(
                     select.text_range(),
                     "an element of an array is selected by one index",
                 ));
             }
+            // The key of an associative array is read in the index type of
+            // a declared one and on its own for the wildcard `*` (IEEE
+            // 1800-2017 §7.8).
+            if matches!(
+                array.dims.first(),
+                Some(ArrayDimension::Any | ArrayDimension::Associative(_))
+            ) {
+                return self
+                    .assoc_key(&exprs[0], array, want, false)
+                    .map(Selected::Key);
+            }
             // The position is in the declared range, from its left bound; a
             // dynamic array or a queue is indexed from 0, and whether it
             // holds an element there is read from its value (IEEE 1800-2017
             // §7.5.1, §7.10.1).
+            if let Some(dollar) = dollar_operand(&exprs[0]) {
+                return Err(self.unsupported(dollar, "`$` as an expression"));
+            }
             let position = match self.index_for(&exprs[0], want) {
                 Index::Known { number } => match array.dims.first() {
                     Some(ArrayDimension::Fixed(range)) => range.position(number),
@@ -1280,16 +1631,16 @@ impl Evaluator<'_> {
             ([msb, lsb], None) => match (self.index(msb), self.index(lsb)) {
                 (Index::Known { number: msb, .. }, Index::Known { number: lsb, .. }) => {
                     // The bounds run in the direction the dimension was declared.
-                    let wrong_way = if layout.range.is_ascending() {
-                        msb > lsb
-                    } else {
-                        msb < lsb
-                    };
-                    if wrong_way {
-                        return Err(self.error(
-                            select.text_range(),
-                            "the left bound of a part-select is on the wrong side of its right bound for the declared direction",
-                        ));
+                    // The standard gives no exception for a statement that
+                    // cannot run (IEEE 1800-2017 §11.5.1). Icarus Verilog 13.0
+                    // reads the select in the branch a constant condition of an
+                    // `if` leaves, and so does elaboration there, as
+                    // `docs/elaboration-coverage/disagreements/1071-reversed-select-untaken-branch.md`
+                    // records.
+                    let reversed = reversed_part_select(ty, msb, lsb)
+                        .filter(|_| !self.in_untaken_branch(select));
+                    if let Some(message) = reversed {
+                        return Err(self.error(select.text_range(), message));
                     }
                     (Some(layout.offset(lsb)), Some(Range::new(msb, lsb)))
                 }
@@ -1374,6 +1725,98 @@ impl Evaluator<'_> {
         Ok(Selected::Bits(selection, selected_type))
     }
 
+    /// The key an index of the associative array `array` names, read where
+    /// the select is (IEEE 1800-2017 §7.8): in the index type of a declared
+    /// one, as an assignment converts it, and on its own for the wildcard
+    /// `*`, where it shall be an integral value. A key of an assignment
+    /// pattern is a constant, read in the declaration-time scope with its
+    /// value whatever is asked of the pattern. `None` for a key that is
+    /// not known, which names no entry. `Err` carries the diagnostic a
+    /// select reports.
+    pub(super) fn assoc_key(
+        &mut self,
+        expr: &SyntaxNode,
+        array: &ArrayType,
+        want: bool,
+        constant: bool,
+    ) -> Result<Option<Value>, Evaluated> {
+        let range = expr.text_range();
+        let errors = self.diags.error_count();
+        let value = match array.dims.first() {
+            Some(ArrayDimension::Associative(index)) => {
+                let index = (**index).clone();
+                let evaluated = self.key_value(expr, Context::of_target(&index), want, constant);
+                if evaluated.ty == DataType::Error {
+                    return Err(Self::poison());
+                }
+                if evaluated.incompatible_assignment(&index, want) {
+                    self.cannot_take(range, expr.text(), &evaluated.ty, &index);
+                    return Err(Self::poison());
+                }
+                evaluated.value.map(|value| value.convert_to(&index))
+            }
+            Some(ArrayDimension::Any) => {
+                let evaluated = self.key_value(expr, SELF, want, constant);
+                if evaluated.ty == DataType::Error {
+                    return Err(Self::poison());
+                }
+                if !evaluated.ty.is_integral() {
+                    return Err(self.error(
+                        range,
+                        format!(
+                            "the index of an associative array with the index type `*` shall be \
+                             an integral value, not a `{}`",
+                            evaluated.ty
+                        ),
+                    ));
+                }
+                evaluated.value
+            }
+            _ => return Err(Self::poison()),
+        };
+        // A read that failed has no key value. Only a successfully read
+        // X/Z key selects the element default or makes a write a no-op.
+        if want && value.is_none() {
+            return Err(self.missing_assoc_key(range, errors));
+        }
+        Ok(value.filter(|value| !value.is_unknown()))
+    }
+
+    /// The value of a key of an associative array: a constant of the scope,
+    /// read for its value, when `constant` is set, as the key of an entry
+    /// of an assignment pattern is (§10.9); else in the scope and with the
+    /// value `want` asks for, as an index is.
+    fn key_value(
+        &mut self,
+        expr: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+        constant: bool,
+    ) -> Evaluated {
+        if constant {
+            self.in_scope(self.constant_scope)
+                .value_of_node(expr, ctx, true)
+        } else {
+            self.value_of_node(expr, ctx, want)
+        }
+    }
+
+    /// Preserve a key expression's diagnostic, or report the missing constant
+    /// at the index when the expression supplied only a type.
+    pub(super) fn missing_assoc_key(
+        &mut self,
+        range: TextRange,
+        errors_before: usize,
+    ) -> Evaluated {
+        if self.diags.error_count() == errors_before {
+            self.diags.error(
+                range,
+                "the index of an associative array has no constant value",
+            );
+        }
+        Self::poison()
+    }
+
     /// An indexed slice allows a variable base. Try its declaration-time value
     /// for the result type, even when only typing a query such as `$left`.
     /// The caller checks a nonconstant base in the normal expression scope.
@@ -1393,7 +1836,7 @@ impl Evaluator<'_> {
     ) -> Result<Option<T>, Evaluated> {
         let mut diagnostics = Diagnostics::new();
         let mut probe = self.in_constant_scope();
-        probe.probing_constant = true;
+        probe.value_probe = Some(ValueProbe::DeclarationConstant);
         probe.diags = &mut diagnostics;
         let result = read(&mut probe);
         if diagnostics.failed_constant_probe() {
@@ -1402,6 +1845,26 @@ impl Evaluator<'_> {
         }
         Ok(diagnostics.is_empty().then_some(result))
     }
+}
+
+/// The diagnostic of the part select `[msb:lsb]` of a value of type `ty`
+/// whose bounds run against the direction its first packed dimension was
+/// declared (IEEE 1800-2017 §11.5.1): the first bound shall address a more
+/// significant bit than the second. `None` where the bounds run as
+/// declared, and for a type a part select of bits does not read: an
+/// unpacked array, whose `[lo:hi]` is a slice, a string, an error or a
+/// type with no bits. One rule for the typing layer and for lowering,
+/// which reads it where no typing query stands.
+pub(crate) fn reversed_part_select(ty: &DataType, msb: i128, lsb: i128) -> Option<&'static str> {
+    if ty.array().is_some() || *ty == DataType::String || ty.bit_width().is_none() {
+        return None;
+    }
+    PackedLayout::of(ty)
+        .part_select_reversed(msb, lsb)
+        .then_some(
+            "the left bound of a part-select is on the wrong side of its right bound for the \
+             declared direction",
+        )
 }
 
 /// How the first packed dimension of an integral type is laid out in its
@@ -1470,6 +1933,16 @@ impl PackedLayout {
         }
     }
 
+    /// Whether the bounds of the part select `[msb:lsb]` run against the
+    /// direction the dimension was declared (IEEE 1800-2017 §11.5.1).
+    fn part_select_reversed(&self, msb: i128, lsb: i128) -> bool {
+        if self.range.is_ascending() {
+            msb > lsb
+        } else {
+            msb < lsb
+        }
+    }
+
     /// Bounds of a slice in the declared direction. A variable position
     /// keeps the right bound of the declared dimension (IEEE 1800-2017 §7.4.6).
     fn indexed_range(&self, base: Option<i128>, span: i128, plus: bool) -> Range {
@@ -1478,18 +1951,7 @@ impl PackedLayout {
             Some(base) => (base, plus),
             None => (self.range.right, !ascending),
         };
-        // Keep the full width even when an out-of-range endpoint exceeds i128.
-        let low = if is_low {
-            bound.min(i128::MAX - span)
-        } else {
-            bound.saturating_sub(span)
-        };
-        let high = low + span;
-        if ascending {
-            Range::new(low, high)
-        } else {
-            Range::new(high, low)
-        }
+        self.range.indexed_slice(bound, span, is_low)
     }
 
     /// An index removes the first dimension. A slice of a packed array

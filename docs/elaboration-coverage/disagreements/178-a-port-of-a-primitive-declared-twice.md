@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A port declared twice: `primitive p (output o, input a, input a); table 0 0 : 1 ; endtable endprimitive` | reads it | refuses it: `Duplicate declaration of signal: 'a'` | refuses it at the second declaration with the code `udp`: `` `a` is declared twice as a port of the primitive `` | IEEE 1364-2005 clause 8 and IEEE 1800 clause 29 give the primitive one port of each name its header lists. Elaboration follows the standard and Verilator 5.054. The regression is `tests/elaboration_differential/user_defined_primitives.rs::user_defined_primitives_are_read_as_both_references_read_them`. Measured on 2026-12-24 with the pinned references |

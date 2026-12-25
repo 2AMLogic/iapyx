@@ -45,6 +45,23 @@ impl Range {
         self.left < self.right
     }
 
+    /// The bounds of a constant indexed slice in declaration order (§7.4.6).
+    /// The span is the positive width minus one. `+:` starts at the low index.
+    pub(crate) fn indexed_slice(self, base: i128, span: i128, plus: bool) -> Self {
+        // Keep the full width even when an out-of-range endpoint exceeds i128.
+        let low = if plus {
+            base.min(i128::MAX - span)
+        } else {
+            base.saturating_sub(span)
+        };
+        let high = low + span;
+        if self.is_ascending() {
+            Range::new(low, high)
+        } else {
+            Range::new(high, low)
+        }
+    }
+
     /// The position of an index in the order of the range, counting from
     /// its left bound: `Some(0)` for the left bound itself, and `None` for
     /// an index outside the range (IEEE 1364-2005 §3.10: the left bound is
@@ -392,7 +409,7 @@ impl ArrayDimension {
         bound.saturating_add(1).clamp(0, usize::MAX as i128) as usize
     }
 
-    fn matches_dimension(&self, other: &Self) -> bool {
+    pub(crate) fn matches_dimension(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Associative(a), Self::Associative(b)) => a.matches_type(b),
             (Self::Queue { .. }, Self::Queue { .. }) => true,
@@ -760,6 +777,37 @@ impl DataType {
         }
     }
 
+    /// Assignment compatibility of the types before conversion (IEEE
+    /// 1800-2017 §6.16, §6.19.3, §6.22).
+    pub(crate) fn incompatible_assignment_from(&self, source: &Self) -> bool {
+        if *source == DataType::Error {
+            return false;
+        }
+        if (matches!(self, DataType::Enum(_)) && !self.matches_type(source))
+            || (*self == DataType::String && source.is_real())
+            || (*source == DataType::String && (self.is_integral() || self.is_real()))
+        {
+            return true;
+        }
+        // A chandle, an event or a void takes only its own type, with or
+        // without a value (IEEE 1800-2017 §6.14), and a value of type
+        // `void`, the call of a function declared `void` or a cast to
+        // `void`, gives no other type a value (§13.4).
+        if (matches!(self, DataType::Chandle | DataType::Event | DataType::Void)
+            || *source == DataType::Void)
+            && !matches!(*source, DataType::Named(_))
+            && *source != *self
+        {
+            return true;
+        }
+        if (self.is_aggregate() || source.is_aggregate())
+            && !self.accepts_aggregate_assignment(source)
+        {
+            return true;
+        }
+        false
+    }
+
     /// Declared compatibility for an aggregate assignment (§6.22, §7.6).
     /// Array element types must be equivalent, even when the outer
     /// dimensions allow different array kinds.
@@ -830,6 +878,20 @@ impl DataType {
             Self::Enum(enumeration) => enumeration.base.is_two_state(),
             Self::Real(_) | Self::String | Self::Chandle | Self::Event | Self::Void => true,
             Self::Array(_) | Self::Named(_) | Self::Error | Self::Struct(_) => false,
+        }
+    }
+
+    /// Whether every part of the type holds only `0` and `1`:
+    /// [`Self::is_two_state`] for a type that is not an unpacked aggregate,
+    /// and for one, whether each of its elements or members does.
+    pub(crate) fn wholly_two_state(&self) -> bool {
+        match self {
+            Self::Array(array) => array.element.wholly_two_state(),
+            Self::Struct(record) => record
+                .members
+                .iter()
+                .all(|member| member.ty.wholly_two_state()),
+            _ => self.is_two_state(),
         }
     }
 

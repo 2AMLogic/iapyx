@@ -45,6 +45,26 @@ pub enum Code {
     Connection,
     /// An assignment or driver targets a read-only object.
     Assignment,
+    /// An edge in an event control has a non-integral operand, an event
+    /// trigger names what is no single named event, or an event of a
+    /// `wait_order` is none.
+    EventControl,
+    /// A `break` or a `continue` outside a loop, or inside a fork-join
+    /// block to control a loop outside the block.
+    Jump,
+    /// A `foreach` header that names more loop variables than its array
+    /// has dimensions, or a loop variable with the name of its array.
+    Loop,
+    /// A delay control, an event control, a cycle delay, a `wait` or a
+    /// `wait_order` that is a statement of the body of a function, or a
+    /// `fork ... join` or a `fork ... join_any` block of one.
+    Timing,
+    /// A call that does not match the task or the function it names: a
+    /// wrong number of arguments, an argument it does not have, an actual
+    /// of an argument that shall be an lvalue or a variable, a task, a
+    /// system task or a `void` function called in an expression, or a task
+    /// called in a function.
+    Call,
     /// A module missing, defined twice, or no top-level module.
     Definition,
     /// An instance tree that loops back on itself.
@@ -55,10 +75,46 @@ pub enum Code {
     Range,
     /// A parameter declaration or constant evaluation that failed.
     Parameter,
-    /// A gate or switch with the wrong number of terminals.
+    /// A gate or switch with invalid terminals or the wrong number of terminals.
     Gate,
     /// A time scale that cannot be read.
     TimeScale,
+    /// A module path of a specify block that breaks a rule of the
+    /// language: an end that is not a port of the right direction, a
+    /// parallel connection of ends of different sizes, a delay that is no
+    /// constant, or a number of delays the language gives no meaning. The
+    /// pulse limits and the pulse styles of the paths too: a `PATHPULSE$`
+    /// specparam that names no path, an error limit below the reject limit,
+    /// or a pulse style declared after a path to its output.
+    Path,
+    /// A system timing check of a specify block that breaks a rule of the
+    /// language: a name that is no timing check, an argument that is
+    /// missing or one too many, an event that is not on a port or lacks the
+    /// edge its check needs, a limit that is no constant or is negative
+    /// where the check takes none, or a notifier that is no variable.
+    TimingCheck,
+    /// An immediate assertion that breaks a rule of the language: a
+    /// `cover` deferred by `#0` or by `final`.
+    Assertion,
+    /// A `randcase` that breaks a rule of the language: a statement with
+    /// no item, an item written with `default` where the grammar gives
+    /// `weight : statement` alone, or a weight that is no integral value.
+    Randomize,
+    /// A clocking block that breaks a rule of the language: a signal
+    /// declared twice in one block, a second default clocking block, a
+    /// `default clocking` that names no block, a skew written with another
+    /// unit than `1step`, or a cycle delay in a module with no default
+    /// clocking block.
+    Clocking,
+    /// A user-defined primitive that breaks a rule of the language: an
+    /// output that is not the first port or a second one, a port declared
+    /// twice or not at all, a row with another number of symbols than the
+    /// primitive has inputs or of the other kind than its output declares,
+    /// an edge in the row of a combinational primitive or two in one row,
+    /// a symbol a table does not have, an initial value that is not a bit,
+    /// or an instance with another number of terminals than the primitive
+    /// has ports.
+    Udp,
 }
 
 impl Code {
@@ -71,6 +127,11 @@ impl Code {
             Code::Port => "port",
             Code::Connection => "connection",
             Code::Assignment => "assignment",
+            Code::EventControl => "event_control",
+            Code::Jump => "jump",
+            Code::Loop => "loop",
+            Code::Timing => "timing",
+            Code::Call => "call",
             Code::Definition => "definition",
             Code::Recursion => "recursion",
             Code::Literal => "literal",
@@ -78,6 +139,12 @@ impl Code {
             Code::Parameter => "parameter",
             Code::Gate => "gate",
             Code::TimeScale => "time_scale",
+            Code::Path => "path",
+            Code::TimingCheck => "timing_check",
+            Code::Clocking => "clocking",
+            Code::Udp => "udp",
+            Code::Assertion => "assertion",
+            Code::Randomize => "randomize",
         }
     }
 }
@@ -265,7 +332,7 @@ impl Section {
             }
             Section::LocalDeclarations => "Declarations in named blocks and loop headers",
             Section::SvStatements => {
-                "`do`, `foreach`, `break`, `continue`, `return`, `wait_order`, cycle delays, immediate assertions, `randcase`, `randsequence`, clocking block statements"
+                "`foreach`, `break`, `continue`, `return`, `wait_order`, cycle delays, immediate assertions, `randcase`, `randsequence`, clocking block statements"
             }
             Section::TasksFunctions => "Tasks and functions",
             Section::Gates => "Gate and switch instantiation",
@@ -322,7 +389,7 @@ impl Section {
             }
             Section::LocalDeclarations => "IEEE 1364-2005 §9.8.1; IEEE 1800 §9.8.1",
             Section::SvStatements => {
-                "IEEE 1800 clause 12, clause 14, clause 15, clause 16, clause 18"
+                "IEEE 1800 §9.4.2, clause 12, clause 14, clause 15, clause 16, clause 18"
             }
             Section::TasksFunctions => "IEEE 1364-2005 clause 10; IEEE 1800 clause 13",
             Section::Gates => "IEEE 1364-2005 clause 7; IEEE 1800 clause 28",

@@ -2,18 +2,22 @@
 //! elaboration reads as done, partial or not started. The table is
 //! written by hand, so this test keeps it honest: its rows are the
 //! sections the code reports, each with the label and the clauses the code
-//! gives it; a status is one of the three, and says whether anything is
-//! left unread; every row names tests that exist; the totals under the
-//! table agree with its rows; and a probe of each section elaborates the
-//! way its status says.
+//! gives it; a status is one of the three, and the block under the table
+//! says whether anything is left unread; every row names tests that exist,
+//! a test a line of its block; the totals under the table agree with its
+//! rows; and a probe of each section elaborates the way its status says.
 
 mod common;
 
-use common::{code_tables, coverage_table, crate_dir, defines_function, read};
+use common::{
+    code_tables, coverage_table, crate_dir, defines_function, escaped_cells, read, repo_root,
+    says_nothing, unfenced,
+};
 use iapyx::design::{Code, ProcessKind, Section, Severity, SourceUnit};
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_syntax::Language;
 use std::collections::BTreeMap;
+use std::fs;
 use std::sync::Arc;
 
 const DOC: &str = "docs/elaboration-coverage.md";
@@ -26,6 +30,9 @@ const COLUMNS: [&str; 5] = [
     "Tests",
 ];
 const HERE: &str = "tests/elaboration_coverage.rs";
+const DISAGREE: &str = "## Where the references disagree";
+const DISAGREEMENTS: &str = "docs/elaboration-coverage/disagreements";
+const DIFFERENTIAL: &str = "tests/elaboration_differential";
 
 /// What a probe of a section shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,19 +117,23 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "system_calls",
-            Probe {
-                shown: Shown::Reported(Some(Section::Names)),
-                ..UNREAD(concat!(
-                    "module top; reg [7:0] x;\n",
-                    "  initial begin $display(\"a\"); $finish; $my_own_task(1); x = $my_own_function(2); end\n",
-                    "  initial $dumpvars(0, top);\n",
-                    "endmodule\n",
-                ))
-            },
+            // The calls elaboration reads are held with their arguments, a
+            // scope among them; a system task in an expression is refused
+            // by a rule no diagnostic of this section reports.
+            VERILOG(concat!(
+                "module sub; endmodule\n",
+                "module top; reg [7:0] x;\n",
+                "  initial begin $display(\"a\"); $finish; $my_own_task(1); x = $my_own_function(2); end\n",
+                "  initial begin $dumpvars(0, top); $dumpvars(1, u); $printtimescale(u); $dumpports(u, \"p.dump\"); end\n",
+                "  sub u();\n",
+                "endmodule\n",
+            )),
         ),
         (
             "nets",
-            UNREAD(concat!(
+            // The part of the section the row reads is read whole; what is
+            // left is a rule no diagnostic of this section reports.
+            VERILOG(concat!(
                 "module top; wire clk;\n",
                 "  wire w; tri t; tri0 z0; tri1 z1; wand d; wor o; triand ta; trior to;\n",
                 "  supply0 gnd; supply1 vdd; trireg (small) c; uwire u;\n",
@@ -179,14 +190,20 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "instance_arrays",
+            // The ports and the terminals bind by bit; an actual of an
+            // operator expression is the part not read.
             UNREAD(concat!(
-                "module top; wire y, a; buf b[3:0] (y, a); m u[1:0] (); endmodule\n",
-                "module m; wire w; endmodule\n",
+                "module top; wire [3:0] y, a; wire [1:0] c, d;\n",
+                "  buf b[3:0] (y, a); and g[1:0] (c, a[1:0], d);\n",
+                "  m u[1:0] (a, y); m v[1:0] (a & y, y);\n",
+                "endmodule\n",
+                "module m(input [3:0] i, output [3:0] o); wire w; endmodule\n",
             )),
         ),
         (
             "ports",
-            UNREAD("module m({a, b}); output a; output b; endmodule\n"),
+            // A concatenation port whose references differ in direction.
+            UNREAD("module m({a, b}); input a; output b; endmodule\n"),
         ),
         (
             "parameters",
@@ -208,7 +225,16 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "names",
-            UNREAD("module top; wire y; sub u1 (); assign y = u1.x; endmodule\nmodule sub; wire x; endmodule\n"),
+            // The names of objects are read, a scope where a system task
+            // takes one, and a call and a `disable` through a hierarchy; a
+            // member of an object is not.
+            SV_UNREAD(concat!(
+                "module top; wire y, z; sub u1 (); logic q; string s;\n",
+                "  assign y = u1.x, z = top.y, q = s.len;\n",
+                "  initial begin $dumpvars(0, u1); u1.t(1); disable u1.b; end\n",
+                "endmodule\n",
+                "module sub; wire x; task t; input a; begin end endtask initial begin : b end endmodule\n",
+            )),
         ),
         (
             "continuous_assign",
@@ -291,25 +317,33 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         (
             "sv_statements",
             SV_UNREAD(concat!(
-                "module top; int x; int a[4]; logic clk;\n",
+                "module top; int x; int a[4]; logic clk; event ev;\n",
                 "  initial begin\n",
-                "    do x++; while (x); foreach (a[i]) ; break; continue; return;\n",
-                "    wait_order(x, y); randcase 1: ; endcase\n",
+                "    do x++; while (x); foreach (a[i]) ;\n",
+                "    while (x) begin break; continue; end\n",
+                "    wait_order(ev, ev);\n",
                 "    randsequence(main) main : { x = 1; }; endsequence\n",
-                "    cb; ##2 ; unique if (x) ;\n",
+                "    cb; ##2 ;\n",
                 "  end\n",
-                "  always_ff @(posedge clk iff x) ;\n",
-                "  clocking cb @(posedge clk); endclocking\n",
+                "  initial begin ->> ev; fork x = 1; join_none disable fork; wait fork; end\n",
+                // The cycle delay waits for the default clocking block.
+                "  default clocking cb @(posedge clk); endclocking\n",
                 "endmodule\n",
             )),
         ),
         (
             "tasks_functions",
-            UNREAD(concat!(
+            // The tasks and functions of the design are held with their calls,
+            // a call through a hierarchy among them; a default value of an
+            // `output` argument is not read.
+            SV_UNREAD(concat!(
+                "module child; function f; input a; f = a; endfunction endmodule\n",
                 "module top; reg r;\n",
                 "  function f; input a; f = a; endfunction\n",
                 "  task t; input a; $display(a); endtask\n",
-                "  initial begin r = f(1); t(2); end\n",
+                "  task d(output q = 1); begin end endtask\n",
+                "  child u();\n",
+                "  initial begin r = f(1); t(2); r = u.f(1); d(r); end\n",
                 "endmodule\n",
             )),
         ),
@@ -330,17 +364,21 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "udps",
-            UNREAD(concat!(
-                "module top; wire y, a; udp1 u (y, a); endmodule\n",
-                "primitive udp1(out, a); output out; input a; table 0 : 0; 1 : 1; endtable endprimitive\n",
-            )),
+            Probe {
+                language: Language::Verilog2005,
+                text: concat!(
+                    "module top; wire [1:0] y, a; udp1 u (y[0], a[0]); udp1 v[1:0] (y, a); endmodule\n",
+                    "primitive udp1(out, a); output out; input a; table 0 : 0; 1 : 1; endtable endprimitive\n",
+                ),
+                shown: Shown::Reported(Some(Section::InstanceArrays)),
+            },
         ),
         (
             "specify",
             UNREAD(concat!(
                 "module top(input a, b, output y); assign y = a & b;\n",
                 "  specparam t = 1;\n",
-                "  specify specparam u = 1; (a => y) = 1; (b *> y) = (1, 2); $setup(a, posedge b, 1);\n",
+                "  specify specparam u = 1; (a => y) = 1; (b *> y) = (1, 2); $setup(a, posedge b, 1); $hold(posedge b, u.a, 1);\n",
                 "  endspecify\n",
                 "endmodule\n",
             )),
@@ -385,7 +423,19 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "clocking",
-            SV_UNREAD("module top; logic x; clocking cb @(posedge x); endclocking endmodule\n"),
+            // The declarations are read, and with them the event of a block
+            // in an event control and a drive and a read through a block; a
+            // clocking block statement is not.
+            SV(concat!(
+                "module top; logic x; int n, q;\n",
+                "  default clocking cb @(posedge x); input n; output q; endclocking\n",
+                "  initial begin\n",
+                "    @(cb) n = 1;\n",
+                "    ##1 cb.q <= 2;\n",
+                "    n = cb.n;\n",
+                "  end\n",
+                "endmodule\n",
+            )),
         ),
         ("coverage", SV_UNREAD("module top; logic x; covergroup cg; endgroup endmodule\n")),
         (
@@ -404,11 +454,10 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         (
             "sv_expressions",
             SV_UNREAD(concat!(
-                "module top; int x, y; int a[4];\n",
+                "module top; int x, y;\n",
                 "  let max2(a, b) = (a > b) ? a : b;\n",
                 "  initial begin\n",
                 "    x = int'(y); x = x inside {1}; if (x matches 1) ; x = {>>{y}}; x = new [4];\n",
-                "    x = {a, 1};\n",
                 "  end\n",
                 "endmodule\n",
             )),
@@ -589,27 +638,46 @@ fn every_row_is_a_section_with_its_label_its_clauses_and_a_status() {
             "the status of {}",
             section.id()
         );
-        assert_eq!(
-            row[3].is_empty(),
-            row[2] == "done",
-            "{} is {}, so its cell of what is not elaborated is {}",
-            section.id(),
-            row[2],
-            if row[3].is_empty() {
-                "empty"
-            } else {
-                "not empty"
-            }
-        );
+        check_what_is_left(section.id(), &row[2], &row[3]);
     }
     for section in Section::ALL {
         assert!(seen.contains(section), "{} has no row", section.id());
     }
 }
 
+/// Holds what a row says is not elaborated to its status: a row that is
+/// done says nothing, and every other row says something, which an item of
+/// formatting alone does not.
+fn check_what_is_left(id: &str, status: &str, not_elaborated: &str) {
+    let nothing = if status == "done" {
+        not_elaborated.is_empty()
+    } else {
+        says_nothing(not_elaborated)
+    };
+    assert_eq!(
+        nothing,
+        status == "done",
+        "{id} is {status}, so what is not elaborated of it is {}",
+        if nothing { "nothing" } else { "said" }
+    );
+}
+
+#[test]
+fn a_row_says_what_its_status_says_is_left() {
+    check_what_is_left("literals", "done", "");
+    check_what_is_left("ports", "partial", "A concatenation port is not read.");
+}
+
+#[test]
+#[should_panic(expected = "ports is partial, so what is not elaborated of it is nothing")]
+fn a_code_span_around_a_space_does_not_say_what_is_left() {
+    check_what_is_left("ports", "partial", "` `");
+}
+
+/// The lines of a row's `Tests`: a test a line, as `tests/file.rs::name`.
 fn check_tests_cell(section: &str, cell: &str) {
     let mut here = false;
-    for test in cell.replace('`', "").split(',').map(str::trim) {
+    for test in cell.replace('`', "").lines().map(str::trim) {
         let (file, name) = test
             .split_once("::")
             .filter(|(file, _)| file.starts_with("tests/"))
@@ -636,7 +704,7 @@ fn every_row_names_tests_that_exist() {
 fn a_repeated_separator_keeps_the_test_path_relative_to_the_crate() {
     check_tests_cell(
         "literals",
-        "tests/elaboration_coverage.rs::literals, \
+        "tests/elaboration_coverage.rs::literals\n\
          tests//elaboration.rs::integer_literals_take_the_size_the_base_and_the_digits_give",
     );
 }
@@ -660,6 +728,312 @@ fn the_totals_agree_with_the_table() {
         document.contains(&total),
         "the document does not say `{total}`"
     );
+}
+
+/// The lines of the table under `## Where the references disagree`: its
+/// header, its separator and a line a row.
+fn disagreement_table(document: &str) -> Vec<&str> {
+    let mut lines = unfenced(document).into_iter();
+    lines
+        .find(|line| line.trim() == DISAGREE)
+        .unwrap_or_else(|| panic!("{DOC} has no `{DISAGREE}` heading"));
+    lines
+        .take_while(|line| !line.starts_with('#'))
+        .filter(|line| line.trim_start().starts_with('|'))
+        .collect()
+}
+
+/// The tests a row names, each the file it is in and the function:
+/// `<file>.rs::<name>`, written in code or in prose. The file is a path
+/// from the root of the crate, as `tests/elaboration.rs`, or from the root
+/// of the repository, as `iapyx-syntax/tests/syntax.rs`.
+fn named_tests(row: &str) -> Vec<(String, String)> {
+    const RS: &str = ".rs::";
+    let is_path = |character: char| character.is_ascii_alphanumeric() || "._/-".contains(character);
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(found_at) = row[at..].find(RS) {
+        let end = at + found_at;
+        let start = row[..end]
+            .char_indices()
+            .rev()
+            .find(|(_, character)| !is_path(*character))
+            .map_or(0, |(at, character)| at + character.len_utf8());
+        let path = &row[start..end + ".rs".len()];
+        let name = &row[end + RS.len()..];
+        let name_end = name
+            .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+            .unwrap_or(name.len());
+        if path.contains("tests/") && name_end > 0 {
+            found.push((path.to_owned(), name[..name_end].to_owned()));
+        }
+        at = end + RS.len() + name_end;
+    }
+    found
+}
+
+/// Whether a test a row names is one of this repository: a path from the
+/// root of the crate names a file of the crate, and any other a file of the
+/// repository.
+fn test_exists(file: &str, name: &str) -> bool {
+    let base = if file.starts_with("tests/") {
+        crate_dir()
+    } else {
+        repo_root()
+    };
+    defines_function(&base.join(file), name)
+}
+
+/// Whether a line is the separator of a table: cells of `-` and `:` alone.
+fn is_separator(line: &str) -> bool {
+    let cells = escaped_cells(line);
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
+            !cell.is_empty()
+                && cell
+                    .chars()
+                    .all(|character| character == '-' || character == ':')
+        })
+}
+
+/// What keeps a file of the directory of the disagreements from being a row
+/// of the table (CONTRIBUTING.md, "Everything else"): a name in lower case
+/// of two words at least, `<issue>-<words>.md`, the first word the issue
+/// when there is one; the header of the table, `header`, the separator and
+/// one row, and nothing else; five cells, none empty; and a test that
+/// exists and pins the disagreement, one of them of the differential test.
+/// The problems name the file and its line.
+fn disagreement_problems(name: &str, text: &str, header: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let named = name.strip_suffix(".md").is_some_and(|stem| {
+        let words: Vec<&str> = stem.split('-').collect();
+        words.len() >= 2
+            && words.iter().all(|word| {
+                !word.is_empty()
+                    && word
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            })
+    });
+    if !named {
+        problems.push(format!(
+            "{name}: the name is `<issue>-<words>.md` in lower case, two words at least"
+        ));
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    if lines
+        .first()
+        .is_none_or(|line| line.trim() != header.trim())
+    {
+        problems.push(format!(
+            "{name}:1: a disagreement file opens with the header of the table, `{}`",
+            header.trim()
+        ));
+    }
+    if lines.get(1).is_none_or(|line| !is_separator(line)) {
+        problems.push(format!(
+            "{name}:2: the second line is the separator of the table"
+        ));
+    }
+    if lines.len() != 3 {
+        problems.push(format!(
+            "{name}: holds the header, the separator and one row, and has {} lines",
+            lines.len()
+        ));
+    }
+    if let Some(row) = lines.get(2) {
+        let cells = escaped_cells(row);
+        let wanted = escaped_cells(header).len();
+        if cells.len() != wanted {
+            problems.push(format!(
+                "{name}:3: the row has {} cells, and the table {wanted}",
+                cells.len()
+            ));
+        }
+        for (index, cell) in cells.iter().enumerate() {
+            if cell.is_empty() {
+                problems.push(format!("{name}:3: cell {} is empty", index + 1));
+            }
+        }
+        let tests = named_tests(row);
+        if tests.is_empty() {
+            problems.push(format!(
+                "{name}:3: the row names no test, as `tests/<file>.rs::<name>`"
+            ));
+        }
+        for (file, test) in &tests {
+            if !test_exists(file, test) {
+                problems.push(format!("{name}:3: no test `{file}::{test}` exists"));
+            }
+        }
+        if !tests.iter().any(|(file, _)| {
+            file == &format!("{DIFFERENTIAL}.rs") || file.starts_with(&format!("{DIFFERENTIAL}/"))
+        }) {
+            problems.push(format!(
+                "{name}:3: the row names no test of the differential test, `{DIFFERENTIAL}`"
+            ));
+        }
+    }
+    problems
+}
+
+/// A disagreement recorded after the table was complete is a row in a file
+/// of its own under the directory (#1046). Nearly every change added its
+/// row to the end of the one table, so two concurrent changes always
+/// conflicted, though each only added a line.
+#[test]
+fn every_disagreement_after_the_table_is_a_row_in_a_file_of_its_own() {
+    let document = read(DOC);
+    let table = disagreement_table(&document);
+    let [header, separator, ..] = table.as_slice() else {
+        panic!("the table of the disagreements has no header")
+    };
+    assert!(
+        is_separator(separator),
+        "the second line of the table is its separator: {separator}"
+    );
+    let mut names: Vec<String> = fs::read_dir(repo_root().join(DISAGREEMENTS))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| !name.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let mut problems = Vec::new();
+    for name in names {
+        let relative = format!("{DISAGREEMENTS}/{name}");
+        if !repo_root().join(&relative).is_file() {
+            problems.push(format!("{relative}: not a file"));
+            continue;
+        }
+        let found = disagreement_problems(&name, &read(&relative), header);
+        problems.extend(
+            found
+                .iter()
+                .map(|problem| format!("{DISAGREEMENTS}/{problem}")),
+        );
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_disagreement_file_out_of_form_is_reported() {
+    const HEADER: &str = "| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |";
+    const SEPARATOR: &str = "|---|---|---|---|---|";
+    const ROW: &str = "| A `.*` written twice, and `a \\| b` | accepts | refuses | rejects | The regression is `tests/elaboration_differential.rs::the_references_and_iapyx_reject_the_same_bad_elaboration`. |";
+    let good = format!("{HEADER}\n{SEPARATOR}\n{ROW}\n");
+    for name in [
+        "repeated-wildcard-connection.md",
+        "1046-repeated-wildcard.md",
+    ] {
+        assert!(
+            disagreement_problems(name, &good, HEADER).is_empty(),
+            "{name}: {good}"
+        );
+    }
+    let another = "| Another `.*` | accepts | refuses | rejects | No test. |";
+    let cases = [
+        ("Repeated-Wildcard.md", good.clone(), "the name is"),
+        ("wildcard.md", good.clone(), "the name is"),
+        (
+            "1046-wildcard.md",
+            format!(
+                "| Construct | Icarus Verilog 12.0 | Verilator 5.054 | iapyx | Clause |\n{SEPARATOR}\n{ROW}\n"
+            ),
+            "opens with the header of the table",
+        ),
+        (
+            "1046-wildcard.md",
+            format!("{HEADER}\n{ROW}\n"),
+            "the separator of the table",
+        ),
+        (
+            "1046-wildcard.md",
+            format!("{good}{another}\n"),
+            "one row, and has 4 lines",
+        ),
+        (
+            "1046-wildcard.md",
+            format!("{HEADER}\n{SEPARATOR}\n| a | b | c | d |\n"),
+            "4 cells, and the table 5",
+        ),
+        (
+            "1046-wildcard.md",
+            format!("{HEADER}\n{SEPARATOR}\n| a | b | c |  | e |\n"),
+            "cell 4 is empty",
+        ),
+        (
+            "1046-wildcard.md",
+            format!("{HEADER}\n{SEPARATOR}\n| a | b | c | d | No regression. |\n"),
+            "names no test",
+        ),
+        (
+            "1046-wildcard.md",
+            format!(
+                "{HEADER}\n{SEPARATOR}\n| a | b | c | d | `tests/elaboration_differential.rs::no_such_test_is_written_here`. |\n"
+            ),
+            "no test `tests/elaboration_differential.rs::no_such_test_is_written_here` exists",
+        ),
+        (
+            "1046-wildcard.md",
+            format!(
+                "{HEADER}\n{SEPARATOR}\n| a | b | c | d | `tests/elaboration_coverage.rs::the_totals_agree_with_the_table`. |\n"
+            ),
+            "names no test of the differential test",
+        ),
+    ];
+    for (name, text, expected) in cases {
+        let problems = disagreement_problems(name, &text, HEADER);
+        assert!(
+            problems.iter().any(|problem| problem.contains(expected)),
+            "{name}: {problems:?} reports nothing with `{expected}`"
+        );
+    }
+}
+
+#[test]
+fn an_escaped_pipe_stays_in_its_cell() {
+    assert_eq!(escaped_cells("| a \\| b | c |"), ["a \\| b", "c"]);
+    assert_eq!(escaped_cells("|---|---|---|---|---|"), ["---"; 5]);
+    let found = named_tests(
+        "`tests/a.rs::b`, tests/ alone, `iapyx-syntax/tests/syntax.rs::e`, \
+         `tests//c.rs::d` and `tests/elaboration_differential/x.rs::f`.",
+    );
+    let found: Vec<(&str, &str)> = found
+        .iter()
+        .map(|(file, name)| (file.as_str(), name.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("tests/a.rs", "b"),
+            ("iapyx-syntax/tests/syntax.rs", "e"),
+            ("tests//c.rs", "d"),
+            ("tests/elaboration_differential/x.rs", "f"),
+        ]
+    );
+}
+
+/// A row that cites a test of a module of the directory was written once
+/// the directory existed, so it is a file of its own: the end of the table
+/// is a line two changes still meet on.
+#[test]
+fn no_row_of_the_table_names_a_test_of_a_module_of_the_directory() {
+    let document = read(DOC);
+    let table = disagreement_table(&document);
+    for row in &table[2..] {
+        for (file, name) in named_tests(row) {
+            assert!(
+                !file.starts_with(&format!("{DIFFERENTIAL}/")),
+                "`{file}::{name}` is a test of a module of `{DIFFERENTIAL}/`, so its \
+                 disagreement is a file of its own under `{DISAGREEMENTS}/`, not a row \
+                 of the table"
+            );
+        }
+    }
 }
 
 #[test]

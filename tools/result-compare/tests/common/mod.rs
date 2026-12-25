@@ -74,23 +74,3 @@ pub fn run(args: &[&str]) -> Output {
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
 }
-
-/// Runs a command in a directory and fails the test with its output when
-/// the command does not exit 0.
-pub fn succeed(command: &mut Command, dir: &Path, what: &str) -> String {
-    let output = command
-        .current_dir(dir)
-        .output()
-        .unwrap_or_else(|error| panic!("{what}: {}", error));
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        output.status.success(),
-        "{what} exited {:?}:\n{text}",
-        output.status
-    );
-    text
-}

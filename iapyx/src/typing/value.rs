@@ -1,14 +1,18 @@
 //! A constant value: an integral value of a width and a signedness, a real,
-//! a string, or an aggregate of them: the elements of an unpacked array or
-//! the members of an unpacked struct.
+//! a string, or an aggregate of them: the elements of an unpacked array, the
+//! members of an unpacked struct or the entries of an associative array.
 //!
 //! The bits of an integral value are a [`Vec4`] of `iapyx-value`, so `x`
 //! and `z` travel through constant expressions the way they do through the
-//! operators of the standard. A real that an unknown bit produced is NaN.
+//! operators of the standard. Numeric conversion to a real treats each
+//! unknown integral bit as zero (IEEE 1800-2017 §6.12.2).
+
+use std::borrow::Cow;
 
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, RealType, StructType};
+use crate::typing::evaluator::checked_total;
 use crate::typing::literal::MAX_WIDTH;
 
 /// A constant value.
@@ -28,6 +32,15 @@ pub enum Value {
     /// The members of a constant of an unpacked struct type, in the order
     /// of the declaration.
     Struct(Vec<Value>),
+    /// The entries of a constant of an associative array type, each a key
+    /// in the index type and the element it names (IEEE 1800-2017 §7.8), in
+    /// the order a write first gave each key an element; none until one
+    /// does. Beside them, the value a `default` entry of an assignment
+    /// pattern gave the array, when the pattern that gave the array its
+    /// value wrote one (§10.9): what a read of a key without an entry
+    /// takes in place of the default value of the element type. It is no
+    /// entry, so no key names it and no method counts it.
+    Assoc(Vec<(Value, Value)>, Option<Box<Value>>),
 }
 
 impl Value {
@@ -99,17 +112,22 @@ impl Value {
     pub fn bits(&self) -> Option<&Vec4> {
         match self {
             Value::Int(bits, _) => Some(bits),
-            Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => None,
+            Value::Real(_)
+            | Value::Str(_)
+            | Value::Array(_)
+            | Value::Struct(_)
+            | Value::Assoc(..) => None,
         }
     }
 
-    /// The real, or the integral value read as a real; `None` for a string,
-    /// an aggregate and when an integral value has an unknown bit.
+    /// The real value, or the integral value converted with its own sign.
+    /// Each `x` or `z` bit reads as zero (IEEE 1800-2017 §6.12.2).
+    /// Returns `None` for strings and aggregates.
     pub fn as_real(&self) -> Option<f64> {
         match self {
             Value::Real(real) => Some(*real),
-            Value::Int(bits, sign) if bits.is_two_state() => Some(real_of_bits(bits, *sign)),
-            Value::Int(_, _) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => None,
+            Value::Int(bits, sign) => Some(real_of_bits(&bits_for_real(bits), *sign)),
+            Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => None,
         }
     }
 
@@ -117,7 +135,11 @@ impl Value {
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Value::Str(bytes) => Some(bytes),
-            Value::Int(_, _) | Value::Real(_) | Value::Array(_) | Value::Struct(_) => None,
+            Value::Int(_, _)
+            | Value::Real(_)
+            | Value::Array(_)
+            | Value::Struct(_)
+            | Value::Assoc(..) => None,
         }
     }
 
@@ -138,6 +160,11 @@ impl Value {
             Value::Array(parts) | Value::Struct(parts) => {
                 parts.iter().map(|part| part.unaccounted_bits(true)).sum()
             }
+            Value::Assoc(entries, default) => entries
+                .iter()
+                .map(|(key, value)| key.unaccounted_bits(true) + value.unaccounted_bits(true))
+                .chain(default.iter().map(|value| value.unaccounted_bits(true)))
+                .sum(),
             Value::Int(_, _) | Value::Real(_) => 0,
         }
     }
@@ -156,6 +183,21 @@ impl Value {
                 parts
                     .iter()
                     .map(|part| part.unaccounted_bits_of(&element, false))
+                    .sum()
+            }
+            // An entry stores its key at its own width and its element as an
+            // element of any array does, and so does the value of a
+            // `default`, which has no key.
+            (Value::Assoc(entries, default), DataType::Array(array)) => {
+                let element = array.element_type();
+                entries
+                    .iter()
+                    .map(|(key, value)| Self::entry_bits(key, value, &element))
+                    .chain(
+                        default
+                            .iter()
+                            .map(|value| value.unaccounted_bits_of(&element, false)),
+                    )
                     .sum()
             }
             (
@@ -185,6 +227,11 @@ impl Value {
             Value::Array(parts) | Value::Struct(parts) => {
                 parts.iter().map(Value::stored_bits).sum()
             }
+            Value::Assoc(entries, default) => entries
+                .iter()
+                .map(|(key, value)| key.stored_bits() + value.stored_bits())
+                .chain(default.iter().map(|value| value.stored_bits()))
+                .sum(),
         }
     }
 
@@ -197,7 +244,60 @@ impl Value {
             Value::Real(real) => real.is_nan(),
             Value::Str(_) => false,
             Value::Array(parts) | Value::Struct(parts) => parts.iter().any(Value::is_unknown),
+            // A key that is not known names no entry, so it is not one.
+            Value::Assoc(entries, _) => entries.iter().any(|(_, value)| value.is_unknown()),
         }
+    }
+
+    /// Integral keys compare by their unsigned bits, ignoring leading zeros
+    /// (IEEE 1800-2017 §7.8.1). A declared index type has already converted
+    /// both keys to the same width. A string key compares its bytes.
+    pub(crate) fn key_names(key: &Value, stored: &Value) -> bool {
+        match (key, stored) {
+            (Value::Int(left, _), Value::Int(right, _)) if left.width() == right.width() => {
+                left == right
+            }
+            (Value::Int(left, _), Value::Int(right, _)) => {
+                left.case_eq(right, Sign::Unsigned) == Bit::One
+            }
+            _ => key == stored,
+        }
+    }
+
+    /// The storage charged for one associative entry, including its key.
+    pub(crate) fn entry_bits(key: &Value, value: &Value, element: &DataType) -> u128 {
+        key.stored_bits() + value.unaccounted_bits_of(element, false)
+    }
+
+    /// The element the key of an associative array names among its
+    /// `entries`, when a write gave the key one.
+    pub(crate) fn entry<'a>(entries: &'a [(Value, Value)], key: &Value) -> Option<&'a Value> {
+        entries
+            .iter()
+            .find(|(stored, _)| Self::key_names(key, stored))
+            .map(|(_, value)| value)
+    }
+
+    /// What a read of the key of an associative array takes: the element
+    /// the key names among `entries`, or else the value the `default` of
+    /// an assignment pattern gave the array for a key without an entry.
+    /// `None` where the array has neither, and the read takes the default
+    /// value of the element type; a key that is not known names no entry.
+    pub(crate) fn entry_or_default<'a>(
+        entries: &'a [(Value, Value)],
+        default: &'a Option<Box<Value>>,
+        key: Option<&Value>,
+    ) -> Option<&'a Value> {
+        key.and_then(|key| Self::entry(entries, key))
+            .or(default.as_deref())
+    }
+
+    /// The position of the entry `key` names among `entries`, when a write
+    /// gave the key one.
+    pub(crate) fn entry_position(entries: &[(Value, Value)], key: &Value) -> Option<usize> {
+        entries
+            .iter()
+            .position(|(stored, _)| Self::key_names(key, stored))
     }
 
     /// The width of an integral value.
@@ -209,7 +309,11 @@ impl Value {
     pub fn sign(&self) -> Option<Sign> {
         match self {
             Value::Int(_, sign) => Some(*sign),
-            Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => None,
+            Value::Real(_)
+            | Value::Str(_)
+            | Value::Array(_)
+            | Value::Struct(_)
+            | Value::Assoc(..) => None,
         }
     }
 
@@ -223,26 +327,21 @@ impl Value {
     /// every bit is known and it fits in 128.
     pub fn to_i128(&self) -> Option<i128> {
         let bits = self.bits()?;
-        let magnitude = bits.to_u128()?;
         match self {
-            Value::Int(_, Sign::Signed)
-                if bits.width() < 128 && magnitude >> (bits.width() - 1) & 1 == 1 =>
-            {
-                Some(magnitude as i128 - (1i128 << bits.width()))
-            }
-            _ => Some(magnitude as i128),
+            Value::Int(_, Sign::Signed) => signed_i128(bits),
+            _ => Some(bits.to_u128()? as i128),
         }
     }
 
-    /// Whether the value is true: `None` when an unknown bit decides it
+    /// Whether the value is true (a real NaN is nonzero, so true): `None` when an unknown bit decides it
     /// (IEEE 1364-2005 §5.1.4), and for an aggregate, which no condition
     /// reads.
     pub fn truth(&self) -> Option<bool> {
         match self {
             Value::Int(bits, _) => bits.truth(),
-            Value::Real(real) => (!real.is_nan()).then_some(*real != 0.0),
+            Value::Real(real) => Some(*real != 0.0),
             Value::Str(bytes) => Some(bytes.iter().any(|&byte| byte != 0)),
-            Value::Array(_) | Value::Struct(_) => None,
+            Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => None,
         }
     }
 
@@ -251,7 +350,11 @@ impl Value {
     pub fn unknown_bits(&self) -> Option<Vec4> {
         match self {
             Value::Int(bits, _) => (!bits.is_two_state()).then(|| bits.clone()),
-            Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => None,
+            Value::Real(_)
+            | Value::Str(_)
+            | Value::Array(_)
+            | Value::Struct(_)
+            | Value::Assoc(..) => None,
         }
     }
 
@@ -262,7 +365,11 @@ impl Value {
     pub fn resized(&self, width: u32, fill: Sign) -> Value {
         match self {
             Value::Int(bits, sign) => Value::Int(bits.resized(width, fill), *sign),
-            Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => self.clone(),
+            Value::Real(_)
+            | Value::Str(_)
+            | Value::Array(_)
+            | Value::Struct(_)
+            | Value::Assoc(..) => self.clone(),
         }
     }
 
@@ -272,8 +379,9 @@ impl Value {
     /// rounded half away from zero and written in two's complement in the
     /// target's width, at every width ([`Vec4::from_real`]), an `x` or a
     /// `z` becomes `0` in a two-state type, a string is its bytes, and an
-    /// aggregate takes its parts one by one. A value that cannot take the
-    /// type is returned as it is, for the caller to report.
+    /// aggregate takes its parts one by one, an associative array each key
+    /// in its index type and each element in the element type. A value that
+    /// cannot take the type is returned as it is, for the caller to report.
     pub fn convert_to(&self, target: &DataType) -> Value {
         match target {
             DataType::Vector(vector) => {
@@ -314,24 +422,49 @@ impl Value {
                             .collect(),
                     )
                 }
+                Value::Assoc(entries, default) if self.fits(target) => {
+                    let index = match array.dims.first() {
+                        Some(ArrayDimension::Associative(index)) => Some((**index).clone()),
+                        _ => None,
+                    };
+                    let element = array.element_type();
+                    Value::Assoc(
+                        entries
+                            .iter()
+                            .map(|(key, value)| {
+                                let key = index
+                                    .as_ref()
+                                    .map_or_else(|| key.clone(), |index| key.convert_to(index));
+                                (key, value.convert_to(&element))
+                            })
+                            .collect(),
+                        default
+                            .as_ref()
+                            .map(|value| Box::new(value.convert_to(&element))),
+                    )
+                }
                 _ => self.clone(),
             },
             DataType::Enum(enumeration) => self.convert_to(&enumeration.base),
             DataType::Real(_) if self.is_aggregate() => self.clone(),
             DataType::Real(RealType::Shortreal) => {
                 let rounded = match self {
-                    Value::Int(bits, sign) => shortreal_of_bits(bits, *sign),
+                    Value::Int(bits, sign) => shortreal_of_bits(&bits_for_real(bits), *sign),
                     Value::Real(real) => *real as f32,
-                    Value::Str(_) | Value::Array(_) | Value::Struct(_) => f32::NAN,
+                    Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => {
+                        f32::NAN
+                    }
                 };
                 Value::Real(f64::from(rounded))
             }
             DataType::Real(_) => Value::Real(self.as_real().unwrap_or(f64::NAN)),
             DataType::String => match self {
-                Value::Str(_) => self.clone(),
-                Value::Real(real) => Value::Str(real.to_string().into_bytes()),
                 Value::Int(bits, _) => Value::Str(bytes_of(bits)),
-                Value::Array(_) | Value::Struct(_) => self.clone(),
+                Value::Str(_)
+                | Value::Real(_)
+                | Value::Array(_)
+                | Value::Struct(_)
+                | Value::Assoc(..) => self.clone(),
             },
             DataType::Chandle
             | DataType::Event
@@ -346,14 +479,32 @@ impl Value {
             Value::Int(bits, own) => Value::Int(convert_bits(bits, width, *own, two_state), sign),
             Value::Real(real) => Value::Int(Vec4::from_real(width, *real, two_state), sign),
             Value::Str(bytes) => Value::Int(convert_string_bits(bytes, width), sign),
-            Value::Array(_) | Value::Struct(_) => self.clone(),
+            Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => self.clone(),
+        }
+    }
+
+    /// The value a cast to a real type gives of this one (IEEE 1800-2017
+    /// §6.24.1): an integral value by its known bits, an `x` or a `z` reading
+    /// 0 (IEEE 1364-2005 §4.8.2), and a string by its bytes, the unsigned
+    /// constant it stands for (IEEE 1364-2005 §2.6.1), as Icarus Verilog 13.0
+    /// and Verilator 5.054 read `real'(8'hx1)`, `real'(X)` and `real'(S)`.
+    /// Any other value is converted as an assignment converts it.
+    pub(crate) fn cast_to_real(&self, target: &DataType) -> Value {
+        match self {
+            Value::Str(bytes) => Value::Int(
+                convert_string_bits(bytes, 8 * bytes.len().max(1) as u32),
+                Sign::Unsigned,
+            )
+            .convert_to(target),
+            other => other.convert_to(target),
         }
     }
 
     /// Whether the value is an aggregate: the elements of an unpacked
-    /// array or the members of an unpacked struct.
+    /// array, the members of an unpacked struct or the entries of an
+    /// associative array.
     pub fn is_aggregate(&self) -> bool {
-        matches!(self, Value::Array(_) | Value::Struct(_))
+        matches!(self, Value::Array(_) | Value::Struct(_) | Value::Assoc(..))
     }
 
     /// Whether the value can take the type `target`, as an assignment gives
@@ -393,6 +544,28 @@ impl Value {
                 }
                 _ => false,
             },
+            // An associative array takes entries whose keys have its index
+            // type, any integral key for the wildcard `*` (IEEE 1800-2017
+            // §7.8), and whose elements fit its element type, as the value
+            // of its `default` does.
+            Value::Assoc(entries, default) => match target {
+                DataType::Array(array) => {
+                    let keys_fit = match array.dims.first() {
+                        Some(ArrayDimension::Any) => {
+                            entries.iter().all(|(key, _)| key.bits().is_some())
+                        }
+                        Some(ArrayDimension::Associative(index)) => {
+                            entries.iter().all(|(key, _)| key_fits(key, index))
+                        }
+                        _ => false,
+                    };
+                    let element = array.element_type();
+                    keys_fit
+                        && entries.iter().all(|(_, value)| value.fits(&element))
+                        && default.iter().all(|value| value.fits(&element))
+                }
+                _ => false,
+            },
             Value::Struct(members) => match target {
                 DataType::Struct(record) => {
                     !record.packed
@@ -411,56 +584,62 @@ impl Value {
     /// The default value of a type (IEEE 1800-2017 Table 6-7): `x` in a
     /// four-state integral type, `0` in a two-state one, 0.0 in a real, the
     /// empty string, and an aggregate of the defaults of its parts; a
-    /// dynamic array and a queue hold no element. `None` where no value of
-    /// the type is read: a type that is none, an associative array, or an
-    /// aggregate wider than [`MAX_WIDTH`], which is not allocated.
+    /// dynamic array, a queue and an associative array hold no element.
+    /// `None` where no value of the type is read: a type that is none, or
+    /// an aggregate wider than [`MAX_WIDTH`], which is not allocated.
     pub(crate) fn initial(ty: &DataType) -> Option<Value> {
+        Self::checked_initial(ty).ok()
+    }
+
+    /// Construct a default when a read requires it, preserving the allocation
+    /// limit diagnostic for the caller to report at the select.
+    pub(crate) fn checked_initial(ty: &DataType) -> Result<Value, String> {
         if let Some(width) = ty.bit_width() {
             let bit = if ty.is_two_state() { Bit::Zero } else { Bit::X };
-            return Some(Value::filled(bit, width, ty.sign().unwrap_or_default()));
+            return Ok(Value::filled(bit, width, ty.sign().unwrap_or_default()));
+        }
+        let no_default = || format!("the type `{ty}` has no representable default constant value");
+        if ty.is_aggregate() {
+            let bits = ty
+                .value_bits()
+                .or_else(|| initial_stored_bits(ty))
+                .ok_or_else(no_default)?;
+            checked_total(bits, "the default value")?;
+            if allocated_parts(ty).is_none_or(|parts| parts > u128::from(MAX_WIDTH)) {
+                return Err(format!(
+                    "the default value exceeds the allocation limit of {MAX_WIDTH} parts"
+                ));
+            }
         }
         match ty {
-            DataType::Real(_) => Some(Value::Real(0.0)),
-            DataType::String => Some(Value::Str(Vec::new())),
-            DataType::Array(_)
-            | DataType::Struct(StructType {
-                packed: false,
-                union: false,
-                ..
-            }) => {
-                if ty
-                    .value_bits()
-                    .or_else(|| initial_stored_bits(ty))
-                    .is_none_or(|bits| bits > u128::from(MAX_WIDTH))
-                    || allocated_parts(ty).is_none_or(|parts| parts > u128::from(MAX_WIDTH))
-                {
-                    return None;
+            DataType::Real(_) => Ok(Value::Real(0.0)),
+            DataType::String => Ok(Value::Str(Vec::new())),
+            DataType::Array(array) => match array.dims.first() {
+                Some(ArrayDimension::Fixed(range)) => {
+                    let count = range
+                        .checked_len()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(no_default)?;
+                    let element = Self::checked_initial(&array.element_type())?;
+                    Ok(Value::Array(vec![element; count]))
                 }
-                match ty {
-                    DataType::Array(array) => match array.dims.first() {
-                        Some(ArrayDimension::Fixed(range)) => Some(Value::Array(vec![
-                            Value::initial(&array.element_type())?;
-                            usize::try_from(range.checked_len()?).ok()?
-                        ])),
-                        // A dynamic array or a queue that nothing has given
-                        // an element holds none (IEEE 1800-2017 §7.5.1,
-                        // §7.10.1).
-                        Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
-                            Some(Value::Array(Vec::new()))
-                        }
-                        _ => None,
-                    },
-                    DataType::Struct(record) => Some(Value::Struct(
-                        record
-                            .members
-                            .iter()
-                            .map(|member| Value::initial(&member.ty))
-                            .collect::<Option<Vec<_>>>()?,
-                    )),
-                    _ => None,
+                // A variable-size dimension starts empty (§7.5.1, §7.8, §7.10.1).
+                Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
+                    Ok(Value::Array(Vec::new()))
                 }
-            }
-            _ => None,
+                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) => {
+                    Ok(Value::Assoc(Vec::new(), None))
+                }
+                _ => Err(no_default()),
+            },
+            DataType::Struct(record) if !record.packed && !record.union => Ok(Value::Struct(
+                record
+                    .members
+                    .iter()
+                    .map(|member| Self::checked_initial(&member.ty))
+                    .collect::<Result<_, _>>()?,
+            )),
+            _ => Err(no_default()),
         }
     }
 
@@ -468,8 +647,25 @@ impl Value {
     pub fn is_filled_with(&self, bit: Bit) -> bool {
         match self {
             Value::Int(bits, _) => (0..bits.width()).all(|i| bits.bit(i) == bit),
-            Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => false,
+            Value::Real(_)
+            | Value::Str(_)
+            | Value::Array(_)
+            | Value::Struct(_)
+            | Value::Assoc(..) => false,
         }
+    }
+}
+
+/// Whether a key of an associative array has the index type `index`, as a
+/// write converts it: the bytes of a `string` index, the width and the
+/// signedness of an integral one (IEEE 1800-2017 §7.8).
+fn key_fits(key: &Value, index: &DataType) -> bool {
+    match key {
+        Value::Str(_) => *index == DataType::String,
+        Value::Int(bits, sign) if index.is_integral() => {
+            Some(bits.width()) == index.bit_width() && Some(*sign) == index.sign()
+        }
+        _ => matches!(index, DataType::Named(_) | DataType::Error),
     }
 }
 
@@ -482,8 +678,11 @@ fn initial_stored_bits(ty: &DataType) -> Option<u128> {
             ArrayDimension::Fixed(range) => range
                 .checked_len()?
                 .checked_mul(initial_stored_bits(&array.element_type())?),
-            ArrayDimension::Dynamic | ArrayDimension::Queue { .. } => Some(0),
-            _ => None,
+            // A variable-size dimension starts empty.
+            ArrayDimension::Dynamic
+            | ArrayDimension::Queue { .. }
+            | ArrayDimension::Any
+            | ArrayDimension::Associative(_) => Some(0),
         },
         DataType::Struct(StructType {
             packed: false,
@@ -520,12 +719,19 @@ fn allocated_parts(ty: &DataType) -> Option<u128> {
     }
 }
 
-/// Round an integer directly to binary32. Rounding via binary64 can lose
+/// Integral-to-real conversion treats each unknown bit as zero before
+/// interpreting the sign or rounding to either precision (IEEE 1800-2017 §6.12.2).
+fn bits_for_real(bits: &Vec4) -> Cow<'_, Vec4> {
+    if bits.is_two_state() {
+        Cow::Borrowed(bits)
+    } else {
+        Cow::Owned(collapse_unknown(bits))
+    }
+}
+
+/// Round a known integer directly to binary32. Rounding via binary64 can lose
 /// the bit that decides which side of a binary32 midpoint the integer is on.
 fn shortreal_of_bits(bits: &Vec4, sign: Sign) -> f32 {
-    if !bits.is_two_state() {
-        return f32::NAN;
-    }
     let negative = sign.is_signed() && bits.width() > 0 && bits.bit(bits.width() - 1) == Bit::One;
     let absolute;
     let magnitude = if negative {
@@ -552,7 +758,7 @@ fn shortreal_of_bits(bits: &Vec4, sign: Sign) -> f32 {
 
 /// Convert a known integer's magnitude to binary64 after taking its sign
 /// in two's complement. The caller handles unknown bits.
-pub(crate) fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
+fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
     if sign.is_signed() && bits.width() > 0 && bits.bit(bits.width() - 1) == Bit::One {
         return -unsigned_real(&bits.neg(bits.width(), sign));
     }
@@ -624,8 +830,8 @@ pub(crate) fn collapse_unknown(bits: &Vec4) -> Vec4 {
 
 /// The bytes of an integral value, most significant first, without the
 /// zero bytes a string does not hold (IEEE 1800-2017 §6.16): a byte that
-/// is 0 gives no character.
-fn bytes_of(bits: &Vec4) -> Vec<u8> {
+/// is 0 gives no character. A bit that is not 1 reads as 0.
+pub(crate) fn bytes_of(bits: &Vec4) -> Vec<u8> {
     // Bytes are aligned at bit zero, so a short group stands at the high end
     // and is padded with zeros there.
     (0..bits.width().div_ceil(8))
@@ -639,6 +845,25 @@ fn bytes_of(bits: &Vec4) -> Vec<u8> {
         })
         .filter(|byte| *byte != 0)
         .collect()
+}
+
+/// The bits of a signed integral value as an `i128`, read as two's
+/// complement in their own width (IEEE 1364-2005 §5.5.1): the sign bit
+/// fills the bits above the value, and a value of 128 bits keeps its bits,
+/// its top bit the sign. `None` for an `x` or a `z` bit or a value wider
+/// than 128 bits ([`Vec4::to_u128`]). The caller reads an unsigned value
+/// by its bits itself.
+pub(crate) fn signed_i128(bits: &Vec4) -> Option<i128> {
+    let unsigned = bits.to_u128()?;
+    let width = bits.width();
+    if width == 128 {
+        return Some(unsigned as i128);
+    }
+    if width > 0 && unsigned >> (width - 1) & 1 == 1 {
+        Some((unsigned | (!0u128 << width)) as i128)
+    } else {
+        Some(unsigned as i128)
+    }
 }
 
 impl core::fmt::Display for Value {
@@ -663,6 +888,14 @@ impl core::fmt::Display for Value {
                 let values: Vec<String> = elements.iter().map(Value::to_string).collect();
                 write!(f, "'{{{}}}", values.join(", "))
             }
+            Value::Assoc(entries, default) => {
+                let entries: Vec<String> = entries
+                    .iter()
+                    .map(|(key, value)| format!("{key}: {value}"))
+                    .chain(default.iter().map(|value| format!("default: {value}")))
+                    .collect();
+                write!(f, "'{{{}}}", entries.join(", "))
+            }
         }
     }
 }
@@ -686,6 +919,54 @@ mod tests {
         assert!(Value::unknown(4, Sign::Signed).is_unknown());
         assert_eq!(Value::unknown(4, Sign::Signed).width(), Some(4));
         assert_eq!(Value::unknown(4, Sign::Signed).sign(), Some(Sign::Signed));
+        // The sign bit is read at every width a value may have: -1 is every
+        // bit set, at one bit as at 128, and a value of no bit is 0.
+        for width in [1, 31, 32, 63, 64, 65, 126, 127, 128] {
+            assert_eq!(
+                Value::int(-1, width, Sign::Signed).to_i128(),
+                Some(-1),
+                "signed, {width} bits"
+            );
+        }
+        for width in [0, 1, 126, 127, 128] {
+            assert_eq!(
+                Value::int(0, width, Sign::Signed).to_i128(),
+                Some(0),
+                "signed, {width} bits"
+            );
+        }
+        assert_eq!(
+            Value::int(-(1 << 126), 127, Sign::Signed).to_i128(),
+            Some(-(1 << 126))
+        );
+        assert_eq!(
+            Value::int(i128::MIN, 128, Sign::Signed).to_i128(),
+            Some(i128::MIN)
+        );
+        assert_eq!(
+            Value::int(i128::MAX, 128, Sign::Signed).to_i128(),
+            Some(i128::MAX)
+        );
+        // An unsigned value is read by its bits whatever its top bit: a
+        // value of 128 bits is read as the `i128` of the same bits.
+        assert_eq!(Value::int(-1, 8, Sign::Unsigned).to_i128(), Some(255));
+        assert_eq!(
+            Value::int(-1, 127, Sign::Unsigned).to_i128(),
+            Some(i128::MAX)
+        );
+        assert_eq!(Value::int(-1, 128, Sign::Unsigned).to_i128(), Some(-1));
+        assert_eq!(Value::int(0, 0, Sign::Unsigned).to_i128(), Some(0));
+        // An unknown bit or a width past 128 gives no number.
+        for width in [1, 127, 128] {
+            assert_eq!(
+                Value::unknown(width, Sign::Signed).to_i128(),
+                None,
+                "unknown, {width} bits"
+            );
+        }
+        assert_eq!(Value::int(-1, 129, Sign::Signed).to_i128(), None);
+        assert_eq!(Value::int(-1, 129, Sign::Unsigned).to_i128(), None);
+        assert_eq!(Value::unknown(129, Sign::Signed).to_i128(), None);
     }
 
     #[test]
@@ -757,11 +1038,20 @@ mod tests {
                 .as_real(),
             Some(255.0)
         );
-        assert!(Value::unknown(8, Sign::Signed)
-            .convert_to(&DataType::real())
-            .as_real()
-            .unwrap()
-            .is_nan());
+        // An unknown bit reads 0 in a real (IEEE 1364-2005 §4.8.2), the
+        // sign bit kept: `1001x000` signed is -112.
+        assert_eq!(
+            Value::unknown(8, Sign::Signed)
+                .convert_to(&DataType::real())
+                .as_real(),
+            Some(0.0)
+        );
+        assert_eq!(
+            Value::Int(iapyx_value::Vec4::parse("1001x000").unwrap(), Sign::Signed)
+                .convert_to(&DataType::real())
+                .as_real(),
+            Some(-112.0)
+        );
         assert_eq!(
             Value::int(-1, 32, Sign::Signed)
                 .convert_to(&DataType::Vector(
@@ -930,7 +1220,7 @@ mod tests {
         );
         assert_eq!(Value::from_bit(Bit::X).to_string(), "1'bx");
         assert_eq!(Value::real(0.0).truth(), Some(false));
-        assert_eq!(Value::real(f64::NAN).truth(), None);
+        assert_eq!(Value::real(f64::NAN).truth(), Some(true));
         assert_eq!(Value::string("A").truth(), Some(true));
         assert_eq!(Value::string_bits("A").to_string(), "01000001");
         assert_eq!(Value::string("A").to_string(), "\"A\"");
@@ -1048,8 +1338,8 @@ mod tests {
                 Value::real(0.0),
             ]))
         );
-        // A dynamic array and a queue that nothing has given an element
-        // hold none, and an associative array is not read.
+        // A dynamic array, a queue and an associative array that nothing has
+        // given an element hold none (IEEE 1800-2017 §7.5.1, §7.8, §7.10.1).
         let dynamic = |dims| {
             DataType::Array(ArrayType {
                 element: Box::new(DataType::int()),
@@ -1064,7 +1354,59 @@ mod tests {
             Value::initial(&dynamic(vec![ArrayDimension::Queue { bound: None }])),
             Some(Value::Array(Vec::new()))
         );
-        assert_eq!(Value::initial(&dynamic(vec![ArrayDimension::Any])), None);
+        assert_eq!(
+            Value::initial(&dynamic(vec![ArrayDimension::Any])),
+            Some(Value::Assoc(Vec::new(), None))
+        );
+        assert_eq!(
+            Value::initial(&dynamic(vec![ArrayDimension::Associative(Box::new(
+                DataType::String
+            ))])),
+            Some(Value::Assoc(Vec::new(), None))
+        );
+        // The entries of an associative array fit its index type and its
+        // element type. Integral keys compare by their unsigned bits.
+        let assoc = dynamic(vec![ArrayDimension::Associative(Box::new(DataType::int()))]);
+        let any = dynamic(vec![ArrayDimension::Any]);
+        let key = |number: i128| Value::int(number, 32, Sign::Signed);
+        let list = vec![(key(3), key(30)), (key(-1), key(40))];
+        let entries = Value::Assoc(list.clone(), None);
+        assert!(entries.fits(&assoc));
+        assert!(entries.fits(&any));
+        assert!(!entries.fits(&dynamic(vec![ArrayDimension::Dynamic])));
+        assert!(!Value::Array(vec![key(30), key(40)]).fits(&assoc));
+        assert!(!Value::Assoc(vec![(Value::string("k"), key(1))], None).fits(&assoc));
+        assert!(!Value::Assoc(vec![(Value::string("k"), key(1))], None).fits(&any));
+        assert_eq!(entries.convert_to(&assoc), entries);
+        assert_eq!(entries.unaccounted_bits(false), 128);
+        assert_eq!(entries.stored_bits(), 128);
+        assert!(!entries.is_unknown());
+        assert_eq!(entries.width(), None);
+        assert_eq!(entries.truth(), None);
+        assert_eq!(
+            Value::entry(&list, &key(3)).and_then(Value::to_i128),
+            Some(30)
+        );
+        assert_eq!(Value::entry(&list, &key(4)), None);
+        assert_eq!(Value::entry_position(&list, &key(-1)), Some(1));
+        assert!(Value::key_names(&key(3), &Value::int(3, 8, Sign::Unsigned)));
+        assert!(Value::key_names(
+            &key(255),
+            &Value::int(-1, 8, Sign::Signed)
+        ));
+        assert!(!Value::key_names(
+            &key(-1),
+            &Value::int(-1, 8, Sign::Signed)
+        ));
+        assert!(!Value::key_names(
+            &key(-1),
+            &Value::int(255, 8, Sign::Unsigned)
+        ));
+        assert!(!Value::key_names(&key(3), &Value::string("3")));
+        assert_eq!(
+            entries.to_string(),
+            format!("'{{{}: {}, {}: {}}}", key(3), key(30), key(-1), key(40))
+        );
         // Any number of elements takes a dynamic array or a queue, a
         // bounded queue too (it keeps the first `bound + 1`), and a fixed
         // array its own.

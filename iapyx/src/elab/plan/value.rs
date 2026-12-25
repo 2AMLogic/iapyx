@@ -4,6 +4,8 @@
 
 use iapyx_value::{Bit, Sign, Vec4};
 
+use crate::design::Element;
+
 /// The bits of an integer that does not fit them, or an unknown or a high
 /// impedance, as the standard's operators give them (IEEE 1364-2005 §4.8,
 /// §5.1); the real types and the string type are the other two value types.
@@ -33,25 +35,12 @@ pub enum Value {
 }
 
 impl Value {
-    /// A SystemVerilog string omits zero bytes (IEEE 1800 §6.16).
-    pub(super) fn string_from_bytes(bytes: impl IntoIterator<Item = u8>) -> Self {
-        Self::Str(bytes.into_iter().filter(|&byte| byte != 0).collect())
-    }
-
     /// Convert known packed character bits to a string (IEEE 1800 §6.16).
     pub(super) fn string_from_bits(bits: &Vec4) -> Option<Self> {
         if !bits.is_two_state() {
             return None;
         }
-        let mut raw = bits.to_bits();
-        while !raw.len().is_multiple_of(8) {
-            raw.insert(0, Bit::Zero);
-        }
-        let bytes = raw.chunks(8).map(|byte| {
-            byte.iter()
-                .fold(0u8, |byte, bit| (byte << 1) | u8::from(*bit == Bit::One))
-        });
-        Some(Self::string_from_bytes(bytes))
+        Some(Self::Str(crate::typing::value::bytes_of(bits)))
     }
 
     /// An unsigned constant of `width` bits.
@@ -70,12 +59,6 @@ impl Value {
         Value::Int(Vec4::from_u128(width, value as u128), Sign::Signed)
     }
 
-    /// An `int` result: 32 signed bits whatever the number, as the array
-    /// query functions give (IEEE 1800-2017 §20.7).
-    pub fn int32(value: i128) -> Value {
-        Value::Int(Vec4::from_u128(32, value as u128), Sign::Signed)
-    }
-
     /// The bits of an integral value, when it is one.
     pub fn bits(&self) -> Option<&Vec4> {
         match self {
@@ -88,32 +71,13 @@ impl Value {
         }
     }
 
-    /// Whether the value is a data type or an array, which no operator of a
-    /// constant expression takes as an operand.
-    pub fn is_aggregate(&self) -> bool {
-        matches!(self, Value::Type(_) | Value::Array { .. })
-    }
-
-    /// The value as a known integer that fits in 128 bits, sign extended for
-    /// a signed value; `None` for `x` or `z` bits, a wider value or another
-    /// type.
+    /// The value as a known integer that fits in 128 bits, read as two's
+    /// complement for a signed value; `None` for `x` or `z` bits, a wider
+    /// value, an unsigned value above `i128::MAX` or another type.
     pub fn to_i128(&self) -> Option<i128> {
         match self {
-            Value::Int(bits, sign) => {
-                let unsigned = bits.to_u128()?;
-                let width = bits.width();
-                if *sign == Sign::Signed && width == 128 {
-                    // The sign bit is the top bit of the 128: reinterpret.
-                    return Some(unsigned as i128);
-                }
-                let raw = i128::try_from(unsigned).ok()?;
-                if *sign == Sign::Signed && width > 0 && width < 128 && raw >> (width - 1) & 1 == 1
-                {
-                    Some((unsigned | (!0u128 << width)) as i128)
-                } else {
-                    Some(raw)
-                }
-            }
+            Value::Int(bits, Sign::Signed) => crate::typing::value::signed_i128(bits),
+            Value::Int(bits, _) => i128::try_from(bits.to_u128()?).ok(),
             Value::Real(_)
             | Value::Str(_)
             | Value::Type(_)
@@ -122,18 +86,66 @@ impl Value {
         }
     }
 
-    /// The value as a real (IEEE 1364-2005 §4.8.2, §5.4.1).
-    pub fn to_f64(&self) -> Option<f64> {
-        match self {
-            Value::Int(bits, sign) => {
-                if !bits.is_two_state() {
-                    return None;
-                }
-                Some(crate::typing::value::real_of_bits(bits, *sign))
-            }
-            Value::Real(real) => Some(*real),
-            Value::Str(_) | Value::Type(_) | Value::Array { .. } | Value::Error => None,
+    /// Whether the number is less than another: two integral values by what
+    /// each is, whatever its width and its sign, and a real and any other by
+    /// the reals they read as. False when an `x` or a `z` leaves no order, or
+    /// when either is no number.
+    pub(in crate::elab) fn is_below(&self, other: &Value) -> bool {
+        if let (Value::Int(bits, sign), Value::Int(other, other_sign)) = (self, other) {
+            // One bit more than either has holds both as signed values.
+            let width = bits.width().max(other.width()) + 1;
+            return bits
+                .resized(width, *sign)
+                .lt(&other.resized(width, *other_sign), Sign::Signed)
+                == iapyx_value::Bit::One;
         }
+        let known = |value: &Value| match value {
+            Value::Int(bits, _) if !bits.is_two_state() => None,
+            value => value.real(),
+        };
+        matches!((known(self), known(other)), (Some(this), Some(other)) if this < other)
+    }
+
+    /// The real a value reads as where a constant expression makes it one:
+    /// an integral value by its known bits, as the typing layer converts it,
+    /// with an `x` or a `z` reading 0 (IEEE 1364-2005 §4.8.2), as Icarus
+    /// Verilog 13.0 and Verilator 5.054 read `8'hx1 + 0.5` as 1.5; a real as
+    /// it is; and a string by its bytes, the unsigned constant it stands for
+    /// (IEEE 1364-2005 §2.6.1). A `real` or a `realtime` parameter uses this
+    /// conversion. `None` for a value that is no number.
+    pub(super) fn real(&self) -> Option<f64> {
+        use crate::typing::Value as Typed;
+        match self {
+            Value::Int(bits, sign) => Typed::Int(bits.clone(), *sign).as_real(),
+            Value::Real(real) => Some(*real),
+            Value::Str(bytes) => {
+                Typed::Int(Typed::byte_string_bits(bytes), Sign::Unsigned).as_real()
+            }
+            Value::Type(_) | Value::Array { .. } | Value::Error => None,
+        }
+    }
+
+    /// The real a parameter of the real type `element` holds of a value:
+    /// [`Value::real`] for a `real` and a `realtime`, and for a `shortreal`
+    /// the value rounded to single precision once, as the typing layer casts
+    /// it to `shortreal` (IEEE 1800-2017 §6.12, §6.24.1). An integral value
+    /// and a string keep their bits and their sign until that conversion: a
+    /// `real` on the way would round a wide one twice, and to another
+    /// `shortreal` where the first rounding lands on the midpoint of two. An
+    /// `x` or a `z` reads 0 and a string is the unsigned constant it stands
+    /// for, as in [`Value::real`]. `None` for a value that is no number.
+    pub(super) fn real_of(&self, element: Element) -> Option<f64> {
+        use crate::typing::{DataType, Value as Typed};
+        if element != Element::ShortReal {
+            return self.real();
+        }
+        let typed = match self {
+            Value::Int(bits, sign) => Typed::Int(bits.clone(), *sign),
+            Value::Real(real) => Typed::Real(*real),
+            Value::Str(bytes) => Typed::Str(bytes.clone()),
+            Value::Type(_) | Value::Array { .. } | Value::Error => return None,
+        };
+        typed.cast_to_real(&DataType::shortreal()).as_real()
     }
 
     /// Whether a value is true: `x` when an unknown bit makes the answer

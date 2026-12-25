@@ -1,6 +1,5 @@
 //! Resolve instance and generate scopes before lowering them into the design tables.
 
-pub mod eval;
 pub mod param;
 pub(super) mod probe;
 pub mod value;
@@ -11,13 +10,17 @@ mod timing;
 
 pub(super) use blocks::block_names;
 pub(super) use hierarchy::const_fn::{
-    call_resolved, data_type, operand_bits_resolved, Declaration,
+    argument_types, data_type, elaborated_type, expression_at_corner, expression_resolved,
+    expression_type_resolved, in_width_resolved, lookup_resolved, query_expression_resolved,
+    token_resolved, type_resolved, written_dimension, written_type, Declaration, ExpressionResult,
+    Formals, Lowered, Site,
 };
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
+use iapyx_syntax::SyntaxKind::{ARG_LIST, CONCAT, DECL_ITEM, PORT};
 use iapyx_syntax::TextRange;
 
 use super::SourceFile;
@@ -61,6 +64,7 @@ pub struct Definition {
     /// program are no place to declare one.
     pub specparams: Vec<Declared>,
     has_parameter_ports: bool,
+    /// Identifier keys for the objects visible from the port list.
     port_names: Vec<String>,
     ports: Option<ast::PortList>,
     /// The items of the body, in order.
@@ -105,7 +109,6 @@ use crate::design::ParameterOrigin as Origin;
 pub struct Parameter {
     pub name: String,
     pub value: Value,
-    pub(super) packed_range: Option<(i128, i128)>,
     /// The parameter's type once its dimensions are read, which names the
     /// type of an array and of a type parameter.
     pub(super) ty: param::ResolvedType,
@@ -114,6 +117,22 @@ pub struct Parameter {
     pub local: bool,
     pub origin: Origin,
     pub value_loc: Option<crate::design::Loc>,
+    /// What gives the value, for a read under another selection of a
+    /// `min:typ:max` than the typical one `value` is of. `None` for a type
+    /// parameter given a type and for a parameter without a value.
+    pub(super) source: Option<ValueSource>,
+}
+
+/// The expression a parameter takes its value from, and the scope the
+/// expression is read in: the parameter's own for its default, and the one
+/// the instantiation or the `defparam` stands in for an override.
+#[derive(Clone, Debug)]
+pub(super) struct ValueSource {
+    pub(super) expr: iapyx_syntax::SyntaxNode,
+    pub(super) scope: ScopeId,
+    /// A `defparam`, whose value is converted to the type of the parameter
+    /// after it is read.
+    pub(super) defparam: bool,
 }
 
 /// A specparam with its value in one scope (IEEE 1364-2005 §3.12; IEEE 1800
@@ -129,6 +148,22 @@ pub struct Specparam {
     pub(super) declared: Declared,
 }
 
+/// The element of an instance array a scope is (IEEE 1364-2005 clause 7,
+/// §12.1; IEEE 1800 §23.3.3, §28.3.6): how many elements the array has and
+/// which one this is, counted from the left bound of the range as written.
+/// A port or a terminal of each element takes the bits its actual gives it:
+/// all of them when the actual is as wide as the port, else the part that
+/// is the element's share of an actual as wide as the whole array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArrayElement {
+    /// The elements of the array.
+    pub count: usize,
+    /// The element's position from the left bound of the range as written:
+    /// 0 for the element of the left bound, which takes the most
+    /// significant bits.
+    pub ordinal: usize,
+}
+
 /// One scope of the hierarchy: a root, an instance, a gate or a generate
 /// block.
 #[derive(Clone, Debug)]
@@ -137,6 +172,9 @@ pub struct Scope {
     pub name: String,
     segment: ScopeSegment,
     pub kind: ScopeKind,
+    /// The element of an instance array the scope is; `None` for a root, a
+    /// gate or an instance that is not one, and for a generate block.
+    pub element: Option<ArrayElement>,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
     /// Controls in this scope whose active generate blocks could not be determined.
@@ -263,9 +301,6 @@ pub struct Plan {
     pub scopes: Vec<Scope>,
     pub roots: Vec<ScopeId>,
     pub diagnostics: Vec<Diagnostic>,
-    /// The declarations checked as constant functions (IEEE 1364-2005 §10.3.5). A function no constant expression
-    /// called is not read for its body, and elaboration reports it.
-    pub(super) constant_functions: HashSet<Loc>,
 }
 
 /// Parses nothing and elaborates everything: the definitions of `files`, and
@@ -292,7 +327,6 @@ impl Plan {
             scopes: Vec::new(),
             roots: Vec::new(),
             diagnostics: Vec::new(),
-            constant_functions: HashSet::new(),
         };
         let timing: Vec<_> = design
             .files
@@ -311,7 +345,7 @@ impl Plan {
             .flat_map(|(file, source)| {
                 let root = source.parse.syntax();
                 ast::SourceFile::from_syntax(root)
-                    .descriptions()
+                    .definitions()
                     .filter_map(|description| {
                         let (kind, node) = match &description {
                             ast::Description::Module(module) => {
@@ -401,15 +435,43 @@ impl Plan {
                     definition.ports = header.ports();
                     if let Some(ports) = &definition.ports {
                         for port in ports.ports() {
-                            if let Some(name) = ast::Port::cast(port.clone())
-                                .and_then(|port| port.name().map(str::to_owned))
-                            {
-                                definition.port_names.push(name);
+                            if port.kind() == PORT {
+                                // Only the internal names are in module scope:
+                                // `sig` of `.EXT(sig)`, and the references of
+                                // a concatenation, `{b, c}` or `.CX({b, c})`;
+                                // the name `CX` is not.
+                                let names = if let Some(concat) = port.child_node(CONCAT) {
+                                    ast::exprs(&concat)
+                                        .filter_map(|operand| super::selected_name(&operand))
+                                        .map(|(name, _)| simple_name(&name))
+                                        .collect::<Vec<_>>()
+                                } else if port.child_node(ARG_LIST).is_some() {
+                                    match super::port_object(&port) {
+                                        super::PortObject::Name(name)
+                                        | super::PortObject::Select { name, .. } => {
+                                            vec![simple_name(&name)]
+                                        }
+                                        super::PortObject::Concatenation(concat) => {
+                                            ast::exprs(&concat)
+                                                .filter_map(|operand| {
+                                                    super::selected_name(&operand)
+                                                })
+                                                .map(|(name, _)| simple_name(&name))
+                                                .collect()
+                                        }
+                                        _ => Vec::new(),
+                                    }
+                                } else {
+                                    super::selected_name(&port)
+                                        .map(|(name, _)| vec![simple_name(&name)])
+                                        .unwrap_or_default()
+                                };
+                                definition.port_names.extend(names);
                             }
                             definition.port_names.extend(
-                                port.child_nodes(iapyx_syntax::SyntaxKind::DECL_ITEM)
+                                port.child_nodes(DECL_ITEM)
                                     .filter_map(ast::DeclItem::cast)
-                                    .filter_map(|decl| decl.name().map(str::to_owned)),
+                                    .filter_map(|decl| decl.name().map(simple_name)),
                             );
                         }
                     }

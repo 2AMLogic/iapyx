@@ -2,11 +2,17 @@
 //! byte of the result came from.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use iapyx_preproc::diagnostic::Severity;
 use iapyx_preproc::{preprocess, preprocess_with, Loader, Options, Preprocessed};
+
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
+use oracle_scratch::Scratch;
 
 /// Sources held in memory, so a test needs no files on disk.
 #[derive(Default)]
@@ -487,6 +493,48 @@ fn includes_are_inlined_and_found_by_the_search_order() {
 }
 
 #[test]
+fn root_and_include_reads_of_the_same_path_are_cached_separately() {
+    struct Views(Memory);
+
+    impl Loader for Views {
+        fn load(&self, path: &Path) -> io::Result<Vec<u8>> {
+            self.0.load(path)
+        }
+
+        fn load_include(&self, path: &Path) -> io::Result<Vec<u8>> {
+            assert_eq!(path, Path::new("shared.v"));
+            Ok(b"wire include_view;\n".to_vec())
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            self.0.exists(path)
+        }
+    }
+
+    let loader = Views(Memory::new(&[
+        ("shared.v", "wire root_view;\n"),
+        ("top.v", "`include \"shared.v\"\n`include \"shared.v\"\n"),
+    ]));
+    for (files, expected) in [
+        (
+            ["shared.v", "top.v", "shared.v"],
+            "wire root_view;\nwire include_view;\nwire include_view;\nwire root_view;",
+        ),
+        (
+            ["top.v", "shared.v", "shared.v"],
+            "wire include_view;\nwire include_view;\nwire root_view;\nwire root_view;",
+        ),
+    ] {
+        let out = run(&loader, Options::default(), &files);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert_eq!(squeezed(&out.text), expected);
+        assert!(out.map.check().is_ok());
+        // Two views of shared.v and one of top.v, even with repeated reads.
+        assert_eq!(out.map.sources().files().len(), 3);
+    }
+}
+
+#[test]
 fn an_include_file_that_cannot_be_read_is_reported_at_the_include_directive() {
     let locked = Locked {
         readable: Memory::new(&[
@@ -523,6 +571,168 @@ fn an_include_file_that_cannot_be_read_is_reported_at_the_include_directive() {
         )]
     );
     assert_eq!(squeezed(&out.text), "module m;\nendmodule");
+}
+
+/// The rendered diagnostics of one file on disk, preprocessed from the file
+/// system.
+fn rendered_from_disk(file: &Path, options: &Options) -> Vec<String> {
+    preprocess(std::slice::from_ref(&file.to_path_buf()), options)
+        .diagnostics
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// `/dev/null` is a character device, not a regular file, and it is still
+/// the file the include names: it reads as the empty file, as both
+/// references read it. A directory is not a file to include, by an absolute
+/// path either.
+#[cfg(unix)]
+#[test]
+fn an_include_of_dev_null_is_the_empty_file_and_a_directory_is_not_found() {
+    let work = Scratch::new("iapyx-preproc", "include-dev-null");
+    let top = work.path().join("top.v");
+    fs::write(&top, "`include \"/dev/null\"\nmodule m;\nendmodule\n").expect("the source");
+    let out = preprocess(std::slice::from_ref(&top), &Options::default());
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    assert_eq!(squeezed(&out.text), "module m;\nendmodule");
+    assert!(out.map.check().is_ok());
+    let module = out.map.position(out.text.find("module").unwrap()).unwrap();
+    assert_eq!((module.path, module.line, module.column), (top, 2, 1));
+
+    let top = work.path().join("directory.v");
+    fs::write(&top, "`include \"/dev\"\nmodule m;\nendmodule\n").expect("the source");
+    assert_eq!(
+        rendered_from_disk(&top, &Options::default()),
+        [format!(
+            "{}:1:1: error: cannot find the include file `/dev`",
+            top.display()
+        )]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_default_loader_lookup_still_skips_special_files() {
+    use std::os::unix::fs::symlink;
+
+    struct DefaultLoader;
+
+    impl Loader for DefaultLoader {
+        fn load(&self, path: &Path) -> io::Result<Vec<u8>> {
+            fs::read(path)
+        }
+    }
+
+    let work = Scratch::new("iapyx-preproc", "custom-loader");
+    let first = work.path().join("first");
+    let second = work.path().join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    symlink("/dev/null", first.join("kind.vh")).unwrap();
+    fs::write(second.join("kind.vh"), "wire from_second;\n").unwrap();
+    let top = work.path().join("top.v");
+    fs::write(&top, "`include \"/dev/null\"\n`include <kind.vh>\n").unwrap();
+    let options = Options {
+        include_paths: vec![first, second],
+        ..Options::default()
+    };
+
+    let out = preprocess_with(&DefaultLoader, std::slice::from_ref(&top), &options);
+    let errors: Vec<_> = out.diagnostics.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        errors,
+        [format!(
+            "{}:1:1: error: cannot find the include file `/dev/null`",
+            top.display()
+        )]
+    );
+    assert_eq!(squeezed(&out.text), "wire from_second;");
+    assert!(out.map.check().is_ok());
+}
+
+/// A special file found on the include path gets an error at the directive.
+#[cfg(unix)]
+#[test]
+fn an_include_rejects_a_fifo_without_waiting_for_a_writer() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let work = Scratch::new("iapyx-preproc", "include-special");
+    let fifo = work.path().join("stream.vh");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    symlink("/dev/null", work.path().join("empty.vh")).expect("the null device alias");
+    let top = work.path().join("top.v");
+    fs::write(
+        &top,
+        "`include <empty.vh>\n`include <stream.vh>\nmodule m;\nendmodule\n",
+    )
+    .expect("the source");
+
+    let options = Options {
+        include_paths: vec![work.path().to_owned()],
+        ..Options::default()
+    };
+    let (send, receive) = mpsc::channel();
+    let source = top.clone();
+    std::thread::spawn(move || send.send(preprocess(&[source], &options)).unwrap());
+    let out = receive
+        .recv_timeout(Duration::from_secs(5))
+        .expect("include waited for a FIFO writer");
+    let errors: Vec<_> = out.diagnostics.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        errors,
+        [format!(
+            "{}:2:1: error: cannot read {}: include requires a regular file or the null device",
+            top.display(),
+            fifo.display()
+        )]
+    );
+    assert_eq!(squeezed(&out.text), "module m;\nendmodule");
+}
+
+/// A directory that has the name of the include is not the include: the
+/// search passes over it and takes the file a later directory holds.
+#[test]
+fn an_include_passes_over_a_directory_of_its_name_for_the_file_after_it() {
+    let work = Scratch::new("iapyx-preproc", "include-directory");
+    let first = work.path().join("first");
+    let second = work.path().join("second");
+    fs::create_dir_all(first.join("kind.vh")).expect("the directory named as the include");
+    fs::create_dir_all(&second).expect("the second include directory");
+    fs::write(second.join("kind.vh"), "wire from_second;\n").expect("the included file");
+    let top = work.path().join("top.v");
+    fs::write(&top, "`include \"kind.vh\"\nmodule m;\nendmodule\n").expect("the source");
+
+    let options = Options {
+        include_paths: vec![first.clone(), second],
+        ..Options::default()
+    };
+    let out = preprocess(std::slice::from_ref(&top), &options);
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    assert_eq!(
+        squeezed(&out.text),
+        "wire from_second;\nmodule m;\nendmodule"
+    );
+    assert!(out.map.check().is_ok());
+
+    let options = Options {
+        include_paths: vec![first],
+        ..Options::default()
+    };
+    assert_eq!(
+        rendered_from_disk(&top, &options),
+        [format!(
+            "{}:1:1: error: cannot find the include file `kind.vh`",
+            top.display()
+        )]
+    );
 }
 
 #[test]
@@ -606,6 +816,127 @@ fn directives_for_later_stages_pass_through_unchanged_and_are_checked() {
     }
     assert!(!memory.one("module m; endmodule\n`resetall\n").has_errors());
     assert!(!memory.one("`begin_keywords \"1800-2050\"\n").has_errors());
+}
+
+#[test]
+fn a_design_element_keyword_in_a_comment_or_a_string_opens_and_closes_nothing() {
+    let memory = Memory::default();
+    // Each ends with a `resetall after its last design element.
+    for accepted in [
+        "`resetall\nmodule m;\n// one interface per port\nendmodule\n`resetall\n",
+        "`resetall\nmodule m;\ninitial $display(\"the interface is up\");\nendmodule\n`resetall\n",
+        "module m;\n/* the ports of a\n   package */\nendmodule\n`resetall\n",
+        // A comment on a directive's line, and a string a directive takes.
+        "`resetall // before the first module\nmodule m;\nendmodule\n`resetall\n",
+        "`default_nettype none /* in every module */\nmodule m;\nendmodule\n`resetall\n",
+        "`pragma note \"module\"\nmodule m;\nendmodule\n`resetall\n",
+        // A string literal a macro expands to, and a macro string.
+        "`define UP \"the interface is up\"\nmodule m;\ninitial $display(`UP);\nendmodule\n`resetall\n",
+        "`define STR(x) `\"module x`\"\nmodule m;\ninitial $display(`STR(a));\nendmodule\n`resetall\n",
+        // A comment is no word between `extern` and the keyword it stands before.
+        "extern /* declared elsewhere */ module e(input a);\nmodule m;\nendmodule\n`resetall\n",
+    ] {
+        let out = memory.one(accepted);
+        assert!(!out.has_errors(), "{accepted}: {:?}", out.diagnostics);
+    }
+    // Inside a design element the directive is an error whatever a comment or
+    // a string before it names: neither opens a second element nor closes the
+    // one it stands in.
+    for inside in [
+        "module m;\n// one interface per port\n`resetall\nendmodule\n",
+        "module m;\n// up to endmodule\n`resetall\nendmodule\n",
+        "module m;\ninitial $display(\"endmodule\");\n`resetall\nendmodule\n",
+    ] {
+        assert_eq!(
+            memory.errors(inside),
+            ["top.v:3:1: error: `resetall` is not allowed inside a design element"],
+            "{inside}"
+        );
+    }
+}
+
+#[test]
+fn an_escaped_identifier_is_no_design_element_keyword() {
+    let memory = Memory::default();
+    // Each ends with a `resetall after its last design element, and the text
+    // passes through as written.
+    for accepted in [
+        "module m; wire \\module ; endmodule\n`resetall\n",
+        "module m; wire \\x.module ; endmodule\n`resetall\n",
+        "module m; wire \\endmodule ; endmodule\n`resetall\n",
+        // A comment opener or a quote inside the identifier hides nothing after it.
+        "module m; wire \\a//b ; endmodule\n`resetall\n",
+        "module m; wire \\a/*b*/ ; endmodule\n`resetall\n",
+        "module m; wire \\a\"module ; endmodule\n`resetall\n",
+    ] {
+        let out = memory.one(accepted);
+        assert!(!out.has_errors(), "{accepted}: {:?}", out.diagnostics);
+        assert_eq!(out.text, accepted, "{accepted}");
+    }
+    // What a macro use inside the identifier expands to is part of it, and
+    // nothing separates it from the identifier.
+    for (expanded, text) in [
+        (
+            "`define FOO module\nmodule m; wire \\a`FOO ; endmodule\n`resetall\n",
+            "module m; wire \\amodule ; endmodule\n`resetall",
+        ),
+        (
+            "`define EMPTY\nmodule m; wire \\x`EMPTY-module ; endmodule\n`resetall\n",
+            "module m; wire \\x-module ; endmodule\n`resetall",
+        ),
+        // A formal argument is substituted inside one as before.
+        (
+            "`define M(a) \\a[0] = 1;\nmodule m; wire z; initial `M(z); endmodule\n`resetall\n",
+            "module m; wire z; initial \\z[0] = 1;; endmodule\n`resetall",
+        ),
+        (
+            "`define FOO bar\nmodule top; wire \\x`FOO y; endmodule\n",
+            "module top; wire \\xbar y; endmodule",
+        ),
+    ] {
+        let out = memory.one(expanded);
+        assert!(!out.has_errors(), "{expanded}: {:?}", out.diagnostics);
+        assert_eq!(squeezed(&out.text), text, "{expanded}");
+    }
+    // Inside a design element the directive is still an error, whatever an
+    // escaped identifier before it names: neither opens a second element nor
+    // closes the one it stands in.
+    for (inside, at) in [
+        (
+            "module m; wire \\endmodule ;\n`resetall\nendmodule\n",
+            "top.v:2:1",
+        ),
+        (
+            "module m;\nwire \\module ;\n`resetall\nendmodule\n",
+            "top.v:3:1",
+        ),
+        (
+            "module m;\nwire \\x.module ;\n`resetall\nendmodule\n",
+            "top.v:3:1",
+        ),
+        (
+            "module m;\nwire \\a//b ;\n`resetall\nendmodule\n",
+            "top.v:3:1",
+        ),
+        (
+            "module m;\nwire \\a\"module ;\n`resetall\nendmodule\n",
+            "top.v:3:1",
+        ),
+        (
+            "`define FOO endmodule\nmodule m; wire \\`FOO ;\n`resetall\nendmodule\n",
+            "top.v:3:1",
+        ),
+        (
+            "`define K endmodule\n`define M(a) \\a[0] = 1;\nmodule m;\ninitial `M(`K);\n`resetall\nendmodule\n",
+            "top.v:5:1",
+        ),
+    ] {
+        assert_eq!(
+            memory.errors(inside),
+            [format!("{at}: error: `resetall` is not allowed inside a design element")],
+            "{inside}"
+        );
+    }
 }
 
 #[test]

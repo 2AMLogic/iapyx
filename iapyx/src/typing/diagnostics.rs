@@ -20,6 +20,9 @@ pub struct Diagnostics {
     /// Errors caused solely by requesting the value of a runtime expression.
     runtime_value_errors: usize,
     errors: Vec<Diagnostic>,
+    /// The errors that report a name declared twice in one scope, each one
+    /// of `errors` as well.
+    declared_twice: Vec<Diagnostic>,
     unsupported: Vec<Diagnostic>,
 }
 
@@ -31,6 +34,22 @@ impl Diagnostics {
     /// Reports that the design breaks a rule of the language.
     pub fn error(&mut self, range: TextRange, message: impl Into<String>) {
         self.errors.push(Diagnostic::error(range, message));
+    }
+
+    /// Reports a name a constant function declares twice in one scope, at
+    /// its later declaration. The error is one of [`Self::errors`], and an
+    /// elaborator that declares the scope itself reports it as well: it
+    /// tells the error by [`Self::is_declared_twice`].
+    pub(super) fn declared_twice_error(&mut self, range: TextRange, message: String) {
+        let diagnostic = Diagnostic::error(range, message);
+        self.errors.push(diagnostic.clone());
+        self.declared_twice.push(diagnostic);
+    }
+
+    /// Whether `error` reports a name declared twice in one scope
+    /// ([`Self::declared_twice_error`]).
+    pub fn is_declared_twice(&self, error: &Diagnostic) -> bool {
+        self.declared_twice.contains(error)
     }
 
     pub(super) fn runtime_value_error(&mut self, range: TextRange, message: String) {
@@ -111,6 +130,7 @@ impl Diagnostics {
         self.evaluation_limited |= other.evaluation_limited;
         self.runtime_value_errors += other.runtime_value_errors;
         self.errors.append(&mut other.errors);
+        self.declared_twice.append(&mut other.declared_twice);
         self.unsupported.append(&mut other.unsupported);
     }
 }
@@ -151,5 +171,23 @@ mod tests {
         more.error(TextRange::at(0, 1), "first");
         diagnostics.extend(more);
         assert_eq!(diagnostics.all().len(), 3);
+    }
+
+    #[test]
+    fn a_name_declared_twice_is_told_apart_among_the_errors() {
+        let mut diagnostics = Diagnostics::new();
+        diagnostics.error(TextRange::at(4, 1), "a rule of the language");
+        diagnostics.declared_twice_error(TextRange::at(9, 1), "`a` is declared twice".to_owned());
+        let mut more = Diagnostics::new();
+        more.declared_twice_error(TextRange::at(2, 1), "`b` is declared twice".to_owned());
+        diagnostics.extend(more);
+        let declared: Vec<_> = diagnostics
+            .errors()
+            .iter()
+            .filter(|error| diagnostics.is_declared_twice(error))
+            .map(|error| error.message.as_str())
+            .collect();
+        assert_eq!(declared, ["`a` is declared twice", "`b` is declared twice"]);
+        assert_eq!(diagnostics.messages().len(), 3);
     }
 }

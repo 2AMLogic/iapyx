@@ -48,7 +48,11 @@ opens an assignment pattern `'{ ... }` or a cast `int'(x)`, which
 Verilog-2005 reports as a stray `'`; the scope operator `::`; `++` and
 `--`, which Verilog-2005 reads as two signs; the time literal, a number
 and its unit standing directly after it, `1ns`, `2.1ms` (§5.8); the
-equivalence operator `<->` (§11.4.7).
+equivalence operator `<->` (§11.4.7). A unit follows an integer or a
+fixed-point number only (IEEE 1800-2017 A.8.4). After an exponent the
+letters are a name, so `x = 1e3ns;` is a syntax error and `#1e3ns = 1;`
+is a delay of `1e3` and an assignment to `ns`, as both references read
+them.
 
 `&&&` is not among them: both languages read it as one token, the pattern
 guard of IEEE 1800 (§12.6.1) and the condition of a timing-check event in
@@ -194,7 +198,7 @@ the file still parses.
   a declaration; the token after the balanced ranges decides.
 - `pulsestyle_onevent`, `pulsestyle_ondetect`, `showcancelled` and
   `noshowcancelled` are specify items (A.7.1) over a list of output
-  terminals.
+  terminals, which `PulseDecl::keyword` and `PulseDecl::outputs` give.
 - The polarity operator of an edge-sensitive path is read as the single
   `+:` or `-:` token (A.7.4). The grammar spells it as two tokens, but
   `+:` and `-:` are tokens of the language (A.8.3), so maximal munch makes
@@ -211,14 +215,127 @@ the file still parses.
   spelling and without an edge as well, and so does this parser.
 - `specparam PATHPULSE$ = ( reject , error )` is a
   `pulse_control_specparam` (A.2.4): a `specparam` whose simple name
-  begins `PATHPULSE$` and whose value stands in parentheses takes one or
+  begins `PATHPULSE$` and whose whole value stands in parentheses takes one or
   two limits, `PulseControl::reject_limit` and `PulseControl::error_limit`;
-  `PATHPULSE$ = 1` is an ordinary specparam, as the grammar reads it. A
+  `PATHPULSE$ = 1` and `PATHPULSE$ = (3 + 1) * 2` are ordinary specparams, as
+  the grammar reads them. A
   limit is a `constant_mintypmax_expression`, and here the references
   disagree: Icarus Verilog 13.0 reports a syntax error for
   `PATHPULSE$ = (1:2:3, 4:5:6);` and Verilator 5.054 accepts it. This
   parser accepts it, as the standard does, and records the disagreement
   here.
+- A delay without parentheses is a `delay_value` (A.2.2.3): an unsigned
+  number, a real number or an identifier, to which IEEE 1800-2017 adds the
+  time literal, the package scope of a `ps_identifier` (`#pk::P`,
+  `#$unit::P`) and the `1step` of a clocking skew. It is complete by
+  itself, so what follows it is the value of the assignment, the terminals
+  of the gate, the instances of a user-defined primitive or the statement:
+  `q <= #D -x;` assigns `-x`, `q <= #D (x);` calls nothing, `q <= #8'd5;`
+  assigns `'d5` after 8, `and #D (o, x, y);` is a gate without a name, and
+  `ud #1 (o, x, y);` an instance of a primitive without one. A text macro
+  stands for a delay as well, with its arguments when a `(` follows it. Any
+  other expression is a delay only in parentheses (A.6.5): `#x + y q = 1;`,
+  `#-1 q = 1;`, `#8'd5 q = 1;`, `#a[0] q = 1;` and `wire #1:2:3 w;` are
+  errors, at the first token the delay cannot hold, and both references
+  refuse each. They disagree on an unsized based number and on a
+  hierarchical name: Icarus Verilog 13.0 refuses `#'d5 q = 1;`, `#top.t
+  q = 1;` and, as IEEE 1800, `#'1 q = 1;`, and Verilator 5.054 reads
+  them. This parser refuses them, as the grammar does. Both references
+  refuse `#pk::P q = 1;`, which the grammar has, and this parser reads it.
+- An instance of a user-defined primitive takes a drive strength and a
+  `delay2` before its instances (A.5 `udp_instantiation`):
+  `ud #1 u1 (o, x, y);`, `ud #1 u1 (o, x, y), u2 (o2, x, y);` and
+  `ud (strong0, strong1) #(1, 2) u1 (o, x, y);`. A `#( ... )` that is also
+  the text of a module's ordered parameter values, `#(1)` and `#(1, 2)`, is
+  read as those, a `PARAM_VALUE_ASSIGNMENT`, since the parser does not know
+  that the name is a primitive's; only a drive strength before it, which a
+  module instance cannot have, or a `min:typ:max` inside it makes it a
+  `DELAY`. The second is ambiguous in IEEE 1800, where an ordered parameter
+  value may be a `min:typ:max` (A.4.1.1 `ordered_parameter_assignment`, A.10
+  `param_expression`), so `sub #(1:2:3) u1 (a);` is also a module's override;
+  IEEE 1364-2005 has no such reading, since it gives the value an
+  `expression`. Both references refuse the override, and elaboration
+  refuses it on an instance of a module, an interface or a program, as it
+  refuses a drive strength there.
+  `Instantiation::drive_strength` and `Instantiation::delay` give them. The
+  references disagree with each other and with the grammar here, in both
+  languages: Icarus Verilog 13.0 reads `ud #1 (o, x, y);`, an instance
+  without a name, and refuses `ud #d u1 (o, x, y);`, a name as the delay,
+  and Verilator 5.054 reads the second and refuses the first. This parser
+  reads both, as the grammar does.
+  Both references refuse a drive strength and a `min:typ:max`,
+  `ud (strong0, strong1) u1 (o, x, y);` and `ud #(1:2:3) u1 (o, x, y);`,
+  which the grammar has and this parser reads, and both refuse a delay that
+  is an expression without parentheses, `ud #1 + 1 u1 (o, x, y);`, which
+  this parser reports as it does everywhere. The grammar of Verible at
+  `877f60da` reads a primitive's instance as any instantiation, without a
+  `delay2` ([`sources.md`](sources.md)). A `bind` instantiation takes
+  parameter values only (§23.11), so it reads neither a drive strength nor
+  a delay.
+  A `udp_instance` takes an `output_terminal` and at least one
+  `input_terminal` (A.5.4), so an instance under a drive strength with
+  fewer than two terminals, `p (strong0, strong1) u1 (o);`, is reported
+  once at the `(` of its list, and the item after it is still read.
+  Elaboration drops that report where the design declares the name a
+  module, an interface or a program, and reports the strength alone. The
+  count is made under a drive strength alone, since a bare `#` may hold
+  the parameter values of a module, `sub #1 u1 (a);`: `p #1 u1 (o);` and
+  `assert #0 (a != 0);` are read, and an instance without a strength is
+  counted by no stage here yet, elaboration reporting a user-defined
+  primitive as not elaborated yet. The references are no oracle for the
+  count: both refuse a drive strength with a syntax error, whatever the
+  number of terminals. Read as Verilog-2005, Icarus Verilog 13.0 parses
+  `p #1 u1 (o);` and refuses it at elaboration, and Verilator 5.054 reads
+  it with a `PINMISSING` warning. A deferred assertion at the level of a
+  module, `assert #0 (a != 0);`, Icarus Verilog reads as an instance of a
+  module `assert` and refuses for the unknown module, and Verilator
+  refuses with a syntax error. This parser reads both, as it reads any
+  instantiation of one connection.
+- A `#value` without parentheses after the name of a module, an interface
+  or a program is the first ordered parameter value of each instance where
+  the value is a number: `sub #5 u1 (a);` sets `P` to 5, and a real rounds
+  to an integer parameter as `#( ... )` rounds it, several instances and an
+  instance array under the one value alike. Annex A gives the form to the
+  instance of a primitive alone (A.5 `delay2`); Icarus Verilog 13.0 and
+  Verilator 5.054 read it so, in IEEE 1364-2005 and in IEEE 1800, and so
+  does elaboration. They disagree on a name and on a time literal,
+  `sub #W u1 (a);` and `sub #1ns u1 (a);`, which Verilator reads and Icarus
+  Verilog refuses with a syntax error: elaboration refuses both and says to
+  write the value in parentheses, `#(W)`, as it refuses the package scope
+  of a `ps_identifier` there, `sub #pk::P u1 (a);`, which both references
+  refuse. A `min:typ:max` in parentheses, `sub #(1:2:3) u1 (a);`, which
+  IEEE 1800 derives as an ordered value and IEEE 1364-2005 does not, both
+  references refuse, and so does elaboration.
+  `Instantiation::param_values` gives the values, and
+  [`elaboration-coverage.md`](elaboration-coverage.md#where-the-references-disagree)
+  records the disagreements.
+- An attribute instance before a declaration at the start of the body of
+  a task, a function or a named block belongs to the declaration: IEEE
+  1364-2005 gives the port of a body and of a function's header an
+  instance (A.2.6, A.2.7) and each block item declaration one (A.2.8),
+  and so does IEEE 1800-2017 (A.2.6, A.2.7, A.2.8). The instance is kept
+  inside the `BLOCK_ITEM` of its declaration, as one before a module item
+  is kept inside its `MODULE_ITEM`, and one before the first statement of
+  a body stays with the statement (IEEE 1364-2005 A.6.4; IEEE 1800-2017
+  A.6.3). The references disagree: Icarus Verilog 13.0 reports a syntax
+  error at the instance under `-g2005` and under `-g2012`, and Verilator
+  5.054 reads it as 1364-2005 and as 1800-2017. This parser reads it, as
+  the grammar does, and records the disagreement here and in
+  [`elaboration-coverage.md`](elaboration-coverage.md).
+- A `const ref` port is declared in the body of a task or a function as
+  `input`, `output`, `inout` and `ref` are, after any attribute instances:
+  `tf_port_direction ::= port_direction | const ref`, and
+  `tf_port_declaration ::= { attribute_instance } tf_port_direction [ var ]
+  data_type_or_implicit list_of_tf_variable_identifiers ;` (IEEE 1800-2017
+  A.2.7). So `const ref int r;` there is a `TF_PORT` whose `is_const` is
+  set and whose direction is `ref`, and the declarations after it are read.
+  A `begin`/`end` block takes block item declarations alone, and none of
+  them declares a port (A.2.8, A.6.3 `seq_block`), so the same line there
+  is still an error, `expected a data type` at the `ref`; both references
+  refuse it with a syntax error. They disagree on the port of a subroutine:
+  Icarus Verilog 13.0 reports a syntax error at the declaration under
+  `-g2012`, and Verilator 5.054 reads it. This parser reads it, as the
+  grammar does, and records the disagreement here.
 - A block comment on a compiler-directive line ends the directive's
   arguments for `` `timescale ``, `` `include ``, `` `ifdef `` and the rest
   (§19.3.1). The comment is its own trivia token, so it may span lines, an
@@ -256,6 +373,21 @@ the file still parses.
   nets in this mode. Icarus rejects them. The parser retains the named-type
   extension accepted by Icarus, including `output logic a, b = 1`.
   Verilator requires a declared type for `logic` in Verilog-2005 mode.
+- A comma stands between two elements of a header's parameter port list
+  and none follows the last (IEEE 1364-2005 A.1.3
+  `module_parameter_port_list`, IEEE 1800-2017 A.1.3
+  `parameter_port_list`), so `module m #(parameter N = 2,)();` is an error
+  at the `)` in both languages, and so is the same comma in the header of
+  an interface, a program or a class. Icarus Verilog 13.0 (`-g2005`,
+  `-g2012`) and Verilator 5.054 (`--lint-only`, with `--language
+  1364-2005` for Verilog-2005) refuse it in a module header in both
+  languages and in an interface and a class header, Verilator at the `)`.
+  The empty list `#()` parses in SystemVerilog and is an error at the `)`
+  in Verilog-2005: IEEE 1800-2017 A.1.3 has `#( )` as a
+  `parameter_port_list`, and the `module_parameter_port_list` of IEEE
+  1364-2005 A.1.3 has no empty form. On `module m #()(); endmodule` the
+  references part: Verilator accepts it in both languages and Icarus
+  Verilog reports a syntax error in both.
 
 ## Forms of IEEE 1800 that look like gaps
 
@@ -362,15 +494,18 @@ the file still parses.
   branch of an `if` is, and it ends the statement: in
   `if (en) wait_order(a, b); else x = 1;` the `else` is the `if`'s. An
   event path may start at `$root` and select an instance, as in
-  `$root.top.u[0].ready`. Verilator 5.054 reports `wait_order`
-  unsupported. Icarus Verilog 13.0 reports a syntax error.
+  `$root.top.u[0].ready`, or open with the `package_scope` of the
+  compilation unit, as in `-> $unit::e;` (§3.12.1). Verilator 5.054
+  reports `wait_order` unsupported. Icarus Verilog 13.0 reports a syntax
+  error.
 - The key of an assignment pattern's element is found by a bounded look
   ahead: a `:` before the next `,` or `}` at the element's depth that is
   not the `:` of a conditional operator. The look ahead stops after 256
   tokens, so an element never scans the rest of the file.
-- A member or a method may be named by a keyword, `arr.unique`,
-  `arr.sum`: the names of the built-in array methods are reserved words
-  (§7.12), and after a `.` any keyword is read as a name.
+- The built-in array methods `unique`, `and`, `or` and `xor` take keyword
+  spellings after a dot (§7.12, A.8.2). Other method names such as `sum`
+  are identifiers. A user-defined member whose name is a reserved word
+  uses an escaped identifier, as in `obj.\if ()`.
 - A `;` alone is an item of a body, as tools read a `;` after `end`
   (`initial begin ... end;`).
 - `typedef name;` and `typedef struct name;` are forward declarations
@@ -387,8 +522,131 @@ the file still parses.
   5.054 diagnoses these brackets. Icarus Verilog 13.0 reports a syntax
   error at every select after a concatenation. An empty concatenation `{}`
   is the empty queue or string (§5.11).
+- A member, a method call or a select may follow the argument list of a
+  call, `make().x`, `u.f(1).g()` and `f()[3:0]` (Annex A.8.1). Each is a
+  node whose first child is the expression it applies to, the call or the
+  suffix before it, so a chain nests to the left: a `MEMBER_EXPR` holds the
+  receiver, the `.` and the `PATH_NAME` of the member, with an `ARG_LIST`
+  and a `with` clause when the member is called, and a `SELECT_EXPR` holds
+  the receiver and its `SELECT`. In `u.f(1).g()` the receiver is the `CALL`
+  of `u.f(1)`, so the result of the call is the object of `g()`, and
+  `f(1)[3:0].x` is a member of a select of a call. `MemberExpr::receiver`,
+  `MemberExpr::name`, `MemberExpr::args`, `SelectExpr::receiver` and
+  `SelectExpr::select` read them. A call result and a select of that
+  result are values. A write through a returned handle can target a
+  property, as in `make().x[0] = 1`. An attribute instance may stand
+  before the argument list of a method (A.8.2), and the chain goes on
+  after a `with` clause. A repetition of a sequence, `f(1)[*2]`, is not
+  a select. In a sequence, a method called on the result of a call is a
+  match item,
+  `SequenceMatchItem::Member`, and a select of the result is not one. A
+  suffix is read after an argument list that closed: the `[` an argument
+  left open is not a select of the result. IEEE 1364-2005 has none of the
+  readings: read as Verilog-2005, the `.` and the `[` are errors where
+  they stand. The references part on the forms: Verilator 5.054 lints each
+  probe of `POST_CALL_PROBES` in
+  [`tests/conformance.rs`](../iapyx-syntax/tests/conformance.rs) without
+  an error, and Icarus Verilog 13.0 reports a syntax error at each, so
+  Verilator is the reference for them, and
+  `tests/conformance.rs::every_probe_of_a_suffix_after_a_call_is_read_as_the_references_part`
+  holds both to that verdict. The name resolver reads the member in the
+  type the function returns
+  ([`name-resolution-coverage.md`](name-resolution-coverage.md)), and the
+  typing and the elaboration report the expression as one they do not
+  read.
+- A member or a method call may follow a parenthesized expression, `(v).a`,
+  `((v)).b`, `(arr[0]).a`, `(c).m()` and `(make()).x`, and a cast,
+  `s_t'(y).a` and `(s_t'(y)).a`: the parentheses are the expression they
+  enclose, and the cast has the type written before its apostrophe (§6.24).
+  The node is the one a suffix after a call is, a `MEMBER_EXPR` whose first
+  child is the `PAREN_EXPR` or the `CAST_EXPR` it applies to, and a chain
+  nests to the left from there: in `(c).f(1).g()` the result of `(c).f(1)`
+  is the receiver of `g()`. The first suffix is a member: a select is not
+  read after a parenthesized expression or after a cast, `(v)[3:0]` and
+  `s_t'(y)[3:0]`, as neither reference reads one. Nor is a member read
+  after a sequence in parentheses, `(a ##1 b).matched`. In a sequence, a
+  method called through parentheses is a match item. The references part on
+  the forms as they do on the suffixes of a call: Verilator 5.054 lints each
+  probe of `PAREN_AND_CAST_PROBES` without a syntax error, reading
+  `s_t'(y).a` as a member of the cast's type and refusing `s_t'(y).nope`
+  after parsing, and Icarus Verilog 13.0 reports a syntax error at each, so
+  `tests/conformance.rs::every_probe_of_a_member_after_parentheses_or_a_cast_is_read_as_the_references_part`
+  holds both to that verdict. Verilator 5.054 refuses a member after a cast
+  to a built-in type, `int'(y).a`, and after a parenthesized operator
+  expression, `(v + v).a`, which this parser reads into the same node; the
+  name resolver reports the one and has no type for the other. Read as
+  Verilog-2005, the `.` after the parentheses and the `'` of the cast are
+  errors where they stand.
 - `(lvalue = expression)` and `(lvalue += expression)` are assignments
   within an expression, in parentheses (§11.3.6).
+- A statement cannot open with `(` and assign. The left-hand side of an
+  assignment is a `variable_lvalue` (A.8.5): an identifier with its
+  selects, a braced list, an assignment pattern or a streaming
+  concatenation, never an expression in parentheses nor a member of one.
+  So `(a) = 1;` is no `blocking_assignment` (A.6.2), and neither are
+  `(a) <= 1;` and `(a) += 1;` nor `(a)++;`, an `inc_or_dec_expression`
+  (§11.4.1) that A.6.2 admits as a `blocking_assignment` over a
+  `variable_lvalue`, nor `(v).a = 1;` and `(make()).x = 1;`. This parser
+  reports `a parenthesized expression is not a left-hand side` for a
+  bare parenthesized target in either dialect. For a member of that target,
+  IEEE 1800 reports `a member of a parenthesized expression is not a
+  left-hand side`; Verilog-2005 reports an unexpected opening parenthesis.
+  The references agree on a bare parenthesized target: Verilator 5.054
+  refuses each form at its operator ("syntax error, unexpected `=`") and
+  so does Icarus Verilog 13.0 (`-g2012`). For a member of that target,
+  the references part: Verilator 5.054 reads
+  `(v).a = 1;` and `(make()).x = 1;`, the latter up to the member the
+  struct does not have ("Member 'x' not found in structure"), and
+  `(make()).a = 1;` with a member it has without a diagnostic, while
+  Icarus Verilog 13.0 reports a syntax error at each. The standard
+  decides: a member after the parentheses makes the expression no
+  `variable_lvalue`, so these forms stay unread. The `primary` row in the
+  coverage table records support for member access in expressions. Its
+  `blocking_assignment` row lists the statement forms and the verdicts of
+  the references ([grammar-coverage.md](grammar-coverage.md)).
+- A method called on a receiver in parentheses is a subroutine call
+  statement of §13, a `subroutine_call_statement` (A.6.9) whose
+  `method_call` takes the parenthesized expression for its
+  `method_call_root` (A.8.2, A.8.4). So `(c).m();` is read at the start
+  of a statement as a statement that starts with a name is: a
+  `TASK_ENABLE` whose call is the `MEMBER_EXPR` the parentheses are the
+  receiver of, the node `(c).m()` is in an expression. The argument list
+  of a method call is optional (A.8.2), so `(c).m;` is read the same way,
+  and `(v).a;` with it: syntax does not tell a method from a member that
+  is none, which is decided after parsing, as it is for `c.m;`. A member
+  chain that is neither called to its `;` nor assigned to keeps what a
+  statement that starts with a name reports: `(c).m() + 1;` reports the
+  missing `;`, as `c.m() + 1;` does. A select can supply the receiver in
+  `(b).xs[0].m();`. If the select ends the statement, as in
+  `(c).m()[0];`, the parser reports the select at the semicolon.
+  The references part on the form as they do on a member after parentheses
+  in an expression: Verilator 5.054
+  reads `(c).m();`, `(c).m;`, `((c)).m();`, `(make()).m();` and
+  `(c).randomize() with { ... };`, and parses `(v).a;` as the call of a
+  member that is no method, refusing it after parsing; Icarus Verilog
+  13.0 reports a syntax error at the `(` of each. A conditional expression
+  in parentheses also supplies a `primary`, so this parser reads
+  `(p ? c : d).m();`. Verilator 5.054 rejects the conditional when
+  resolving the member, and Icarus Verilog 13.0 reports a syntax error.
+  A parenthesized `mintypmax_expression` is also a `primary` (A.8.4),
+  so `(a:b:c).m();` is read with a `MIN_TYP_MAX` inside the receiver.
+  Verilator 5.054 reads it and warns that it selects the typical arm;
+  Icarus Verilog 13.0 reports a syntax error.
+  Read as Verilog-2005, which has no member access, `(c).m();` is reported as
+  `expected a statement, found `(``.
+- Two transcriptions of Annex A were read for this, the grammar of slang at
+  `d958dd0` and the grammar of Verible at `18044dc`
+  ([`sources.md`](sources.md)): the first gives
+  `method_call_root ::= primary | implicit_class_handle` with the argument
+  list optional in `method_call_body`, and derives no left-hand side in
+  parentheses; the second derives none of the assignment forms, its
+  left-hand side being a name with extensions, a braced list, an
+  assignment pattern or a streaming concatenation. An assignment to a
+  parenthesized target or its member is reported once at the opening parenthesis.
+  Its error node is flat and includes the terminating semicolon, even when
+  an inline constraint contains semicolons of its own.
+  A missing terminator leaves an enclosing `else` for the conditional.
+  A bare `(a);` reports `a parenthesized expression is not a statement`.
 - A checker (§17, §A.1.5) is a `CHECKER_DECL` at compilation-unit scope or
   in a module body. The form is
   `checker name [ ( ports ) ] ; { item } endchecker [: name]`.

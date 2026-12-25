@@ -13,13 +13,17 @@
 mod common;
 
 use common::{
-    declared_in, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, hex, scope_of_sv, typed_sv,
-    typed_sv_diags,
+    declared_in, eval, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, header_reporting_of, hex,
+    module_reporting_in, module_reporting_sv, scope_of, scope_of_sv, scope_of_sv_params,
+    scope_of_sv_ports, scope_reporting_of, typed_diags, typed_sv, typed_sv_diags, ARRAY_METHODS,
+    ASSOCIATIVE_ITERATORS,
 };
+use iapyx::design::{Const, ObjKind, SourceUnit, TimeScale};
+use iapyx::elab::{elaborate, SourceFile};
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
-    Evaluator, MapScope, Member, Options, PackedArrayType, Range, Sign, StructType, Value,
-    VectorType,
+    Evaluator, MapScope, Member, Options, PackedArrayType, Range, Resolver, Sign, StructType,
+    Value, VectorType,
 };
 use iapyx_syntax::Language;
 use iapyx_value::Vec4;
@@ -152,10 +156,127 @@ fn a_type_reference_distinguishes_scope_resolution_from_hierarchy() {
     assert!(diagnostics.errors()[0].message.contains("hierarchical"));
 }
 
+/// A hierarchical name is no operand of a constant expression (IEEE 1800-2017
+/// §6.20.2, §11.2.1). Where the scope reads a receiver through the
+/// hierarchy, as an instance is read, a member of it is an error at the
+/// name, in a taken arm and in an untaken one, in an operand, in a
+/// concatenation and in an argument of a constant function. The scope binds
+/// such a receiver as a variable of no type, and neither the variable rule
+/// nor the rule of a constant function is reported for it.
+#[test]
+fn a_hierarchical_receiver_is_reported_as_a_hierarchical_name() {
+    use iapyx::typing::scope::{ConstantName, FunctionReturnTypes};
+    use iapyx::typing::Resolver;
+    struct Scope(MapScope);
+    impl Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            (path == ["u"])
+                .then(|| Binding::variable(DataType::Error))
+                .or_else(|| self.0.lookup(path))
+        }
+        fn constant_name(&self, name: &str) -> ConstantName {
+            if name == "u" {
+                ConstantName::Other
+            } else {
+                self.0.constant_name(name)
+            }
+        }
+        fn function(&self, path: &[&str]) -> Option<iapyx_syntax::ast::FunctionDecl> {
+            // Even a known function cannot be called through an instance
+            // in a constant expression.
+            match path {
+                ["u", "f"] => self.0.function(&["f"]),
+                _ => self.0.function(path),
+            }
+        }
+        fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
+            self.0.function_return_types()
+        }
+        fn is_hierarchical_receiver(&self, name: &str) -> bool {
+            name == "u"
+        }
+    }
+    let scope = Scope(scope_of_sv(
+        "function automatic int f(input int a); return a; endfunction",
+    ));
+    for (expression, path) in [
+        ("u.P", "u.P"),
+        ("1 ? 42 : u.P", "u.P"),
+        ("{u.P}", "u.P"),
+        ("1 ? 42 : {u.P}", "u.P"),
+        ("f(u.P)", "u.P"),
+        ("1 ? 42 : f(u.P)", "u.P"),
+        ("u.f(1)", "u.f"),
+        ("1 ? 42 : u.f(1)", "u.f"),
+    ] {
+        let source = format!("module m;\nwire w = {expression};\nendmodule\n");
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+        evaluator.evaluate(&expr_sv(expression), None);
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+        let (start, end) = errors[0].range.as_usize();
+        assert_eq!(&source[start..end], path, "{expression}");
+        assert_eq!(
+            errors[0].message,
+            format!(
+                "`{path}` is a hierarchical name: a constant expression reads none \
+                 (IEEE 1800-2017 §6.20.2, §11.2.1)"
+            ),
+            "{expression}"
+        );
+    }
+    // A receiver the scope does not read through the hierarchy keeps the
+    // rule of its own declaration: a variable of a type is one, and a
+    // member it does not have is reported by that type.
+    let scope = Scope(scope_of_sv("int v;"));
+    let mut diagnostics = Diagnostics::new();
+    let ty = Evaluator::new(&scope, &mut diagnostics).type_of(&expr_sv("1 ? 42 : {v.x}"));
+    assert_eq!(ty, DataType::Error);
+    assert_eq!(diagnostics.messages(), ["`int` has no member `x`"]);
+}
+
+/// A select of a value whose type is none adds no report of its own: the
+/// read that gave the type its `error` reported already, and no diagnostic
+/// names that placeholder as the receiver of a member or of a bit.
+#[test]
+fn a_select_of_a_receiver_of_no_type_names_no_placeholder() {
+    let mut scope = scope_of_sv("localparam P = 1;");
+    scope.insert("broken", Binding::variable(DataType::Error));
+    for expression in [
+        "1 ? 42 : broken.x",
+        "1 ? 42 : {broken.x}",
+        "1 ? 42 : broken[0]",
+        "1 ? 42 : {broken[0]}",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.is_empty(),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    // A value read of the variable still reports the variable.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "{broken.x}", &mut diagnostics), None);
+    assert_eq!(diagnostics.messages().len(), 1);
+    assert!(diagnostics.messages()[0].starts_with("`broken` is a variable"));
+}
+
 /// `type(a) == type(b)` and `type(a) != type(b)` give one `bit` by the
 /// matching rules of IEEE 1800-2017 §6.22.1 (§6.23): `1` when the two types
 /// match as a type key of an assignment pattern matches a slot, and `0`
-/// when they do not.
+/// when they do not. `===` gives what `==` gives, and `!==` what `!=` does.
 #[test]
 fn type_references_compare_by_the_matching_rules() {
     let scope = scope_of_sv(
@@ -172,6 +293,17 @@ fn type_references_compare_by_the_matching_rules() {
          int aa[string]; int ab[string]; int ax[*];",
     );
     let same = |text: &str| eval_sv(&scope, text).to_i128();
+    let compares = |text: &str, matches: i128| {
+        for (operator, expected) in [
+            ("==", matches),
+            ("===", matches),
+            ("!=", 1 - matches),
+            ("!==", 1 - matches),
+        ] {
+            let text = text.replace("==", operator);
+            assert_eq!(same(&text), Some(expected), "`{text}`");
+        }
+    };
     for text in [
         "type(i) == type(int)",
         "type(i) == type(sb)",
@@ -198,7 +330,7 @@ fn type_references_compare_by_the_matching_rules() {
         "type(t) == type(time)",
         "type(logic signed [6:2]) == type(logic signed [6:2])",
     ] {
-        assert_eq!(same(text), Some(1), "`{text}`");
+        compares(text, 1);
     }
     for text in [
         "type(i) == type(n)",
@@ -223,19 +355,20 @@ fn type_references_compare_by_the_matching_rules() {
         "type(ch) == type(i)",
         "type(logic signed [6:2]) == type(logic [5:0])",
     ] {
-        assert_eq!(same(text), Some(0), "`{text}`");
+        compares(text, 0);
     }
-    // `!=` is the other way round, and the result is one `bit`.
-    assert_eq!(same("type(i) != type(n)"), Some(1));
-    assert_eq!(same("type(i) != type(int)"), Some(0));
-    assert_eq!(typed_sv(&scope, "type(i) == type(int)"), DataType::bit());
-    assert_eq!(typed_sv(&scope, "type(i) != type(int)"), DataType::bit());
+    // The result is one `bit`.
+    for operator in ["==", "!=", "===", "!=="] {
+        let text = format!("type(i) {operator} type(int)");
+        assert_eq!(typed_sv(&scope, &text), DataType::bit(), "`{text}`");
+    }
     assert_eq!(same("type(type(i) == type(int)) == type(bit)"), Some(1));
     assert_eq!(same("type(type(i) == type(int)) == type(logic)"), Some(0));
     assert_eq!(same("type(type(i) != type(int)) == type(bit)"), Some(1));
     // Grouping parentheses change nothing.
     assert_eq!(same("(type(i)) == (type(int))"), Some(1));
     assert_eq!(same("(type(n)) != type(int)"), Some(1));
+    assert_eq!(same("(type(i)) === (type(int))"), Some(1));
     // A number literal is of a four-state type whatever its digits (§5.7),
     // so a sum with one is four-state where Verilator 5.054 gives `bit`.
     assert_eq!(same("type(bw + 8'd0) == type(logic [7:0])"), Some(1));
@@ -307,13 +440,17 @@ fn a_type_comparison_reads_no_value_and_stands_in_a_constant_expression() {
          if (type(k) == type(int)) k += 1; \
          if (type(m) != type(int)) k += 2; \
          return (type(i) == type(int)) ? k + 10 : k + 20; endfunction \
+         function automatic int h(); int k; \
+         return {type(k) === type(int), type(k) !== type(int)}; endfunction \
          localparam A = type(i) == type(j); \
          localparam B = (type(i) != type(byte_t)) ? 5 : 6; \
          localparam C = (type(i) == type(int)) + 3; \
          localparam [7:0] D = type(i) == type(int); \
          localparam E = f(0); \
          localparam F = $bits(type(i) == type(int)); \
-         int V = type(i) == type(int);",
+         localparam G = type(i) !== type(j); \
+         localparam H = h(); \
+         int V = type(i) == type(int); int W = type(i) === type(int);",
     );
     let value = |name: &str| eval_sv(&scope, name).to_i128();
     assert_eq!(value("A"), Some(1));
@@ -322,6 +459,8 @@ fn a_type_comparison_reads_no_value_and_stands_in_a_constant_expression() {
     assert_eq!(value("D"), Some(1));
     assert_eq!(value("E"), Some(13));
     assert_eq!(value("F"), Some(1));
+    assert_eq!(value("G"), Some(0));
+    assert_eq!(value("H"), Some(2));
     // A call in the operand gives its return type and is not made: `reads`
     // would report reading the variable `i`.
     for text in [
@@ -347,20 +486,22 @@ fn a_type_comparison_reads_no_value_and_stands_in_a_constant_expression() {
     }
     assert_eq!(typed_sv(&scope, "type(i) == type(int)"), DataType::bit());
     assert_eq!(*scope.get("V").unwrap().ty().unwrap(), DataType::int());
+    assert_eq!(*scope.get("W").unwrap().ty().unwrap(), DataType::int());
 }
 
-/// A type reference is compared with another by `==` or `!=` (IEEE 1800-2017
-/// §6.23): beside another operator it is an error at the type references,
-/// beside an operand that is not a type reference an error at that operand,
-/// and anywhere else in an expression an error at itself. An operand that
-/// breaks a rule of §6.23 is reported there, once.
+/// A type reference is compared with another by an equality or a case
+/// equality operator (IEEE 1800-2017 §6.23, footnote 40 of A.8.4): beside
+/// another operator it is an error at the type references, beside an operand
+/// that is not a type reference an error at that operand, and anywhere else
+/// in an expression an error at itself. An operand that breaks a rule of
+/// §6.23 is reported there, once.
 #[test]
 fn a_type_reference_is_compared_with_another_by_equality_alone() {
     for (declarations, place, message) in [
         (
             "localparam P = type(i) == 3;",
             "3",
-            "`3` is not a type reference: `type ( expression )` is compared with another by `==` or `!=`",
+            "`3` is not a type reference: `type ( expression )` is compared with another by `==`, `!=`, `===` or `!==`",
         ),
         (
             "localparam P = 3 == type(int);",
@@ -378,14 +519,24 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
             "`(3)` is not a type reference",
         ),
         (
-            "localparam P = type(i) === type(int);",
-            "type(i) === type(int)",
-            "a type reference is compared with another by `==` or `!=`, not with `===`",
+            "localparam P = type(i) === 3;",
+            "3",
+            "`3` is not a type reference",
+        ),
+        (
+            "localparam P = 3 !== type(int);",
+            "3",
+            "`3` is not a type reference",
         ),
         (
             "localparam P = type(i) ==? type(int);",
             "type(i) ==? type(int)",
-            "not with `==?`",
+            "a type reference is compared with another by `==`, `!=`, `===` or `!==`, not with `==?`",
+        ),
+        (
+            "localparam P = type(i) !=? type(int);",
+            "type(i) !=? type(int)",
+            "not with `!=?`",
         ),
         (
             "localparam P = type(i) < type(int);",
@@ -439,13 +590,7 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
         ),
     ] {
         let source = format!("module m;\nint i;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{declarations}");
         let errors = diagnostics.errors();
         assert_eq!(errors.len(), 1, "{declarations}: {:?}", diagnostics.messages());
@@ -470,9 +615,14 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
     // In the body of a constant function the same rules hold.
     for (function, place, message) in [
         (
-            "function automatic int f(); int k; return type(k) === type(int); endfunction",
-            "type(k) === type(int)",
-            "not with `===`",
+            "function automatic int f(); int k; return type(k) ==? type(int); endfunction",
+            "type(k) ==? type(int)",
+            "not with `==?`",
+        ),
+        (
+            "function automatic int f(); int k; return type(k) !== 1; endfunction",
+            "1",
+            "is not a type reference",
         ),
         (
             "function automatic int f(); int k; return type(k) == 1; endfunction",
@@ -481,13 +631,7 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
         ),
     ] {
         let source = format!("module m;\n{function};\nlocalparam P = f();\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{function}");
         let errors = diagnostics.errors();
         assert_eq!(errors.len(), 1, "{function}: {:?}", diagnostics.messages());
@@ -530,13 +674,7 @@ fn type_reference_errors_point_to_the_invalid_operand_or_declaration() {
         ("int x; type(x) y;", "type(x)", "requires `var`"),
     ] {
         let source = format!("module m; {declarations} endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -644,11 +782,7 @@ fn a_packed_range_wider_than_the_widest_value_is_reported_not_allocated() {
         let source = format!("module m; {declarations} endmodule");
         let parse = language.parse(&source);
         assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         (scope, diagnostics, parse)
     };
     let struct_t = "typedef struct packed { logic [1048575:0] a; logic b; } T;";
@@ -943,9 +1077,9 @@ fn an_empty_string_literal_stays_empty_where_a_string_is_wanted() {
 /// defines, as it casts an integral expression: Icarus Verilog 13.0 refuses
 /// the cast, `Cast base expression must be a vector type.`, and Verilator
 /// 5.054 rounds the real to the nearest integer (IEEE 1364-2005 §4.8.2) and
-/// reads that integer signed. The cast is read as Verilator reads it, as the
-/// elaboration evaluator does
-/// (`tests/elaboration.rs::size_casts_give_the_low_bits_of_the_operand_with_its_signedness`).
+/// reads that integer signed. The cast is read as Verilator reads it, and
+/// elaboration reads it through this evaluator
+/// (`tests/elaboration.rs::size_casts_are_read_by_the_typing_layer_where_a_constant_is_read`).
 #[test]
 fn casts_convert_to_the_cast_type() {
     let scope = scope_of_sv(
@@ -1030,14 +1164,25 @@ fn casts_convert_to_the_cast_type() {
     assert_eq!(eval_sv(&scope, "shortint'(70000)").to_i128(), Some(4464));
 }
 
-/// A string cast to an integral type is the unsigned constant of its
-/// bytes: the type keeps its low bytes when it is narrower, with the low
-/// bits of the byte its width cuts, zeros extend it at the left when the
-/// type is wider, and the cast's own signing reads the result (IEEE
-/// 1800-2017 §5.9, §6.24.1). The bits are what Icarus Verilog 13.0 and
-/// Verilator 5.050 print with `%h` for the same string literal given to a
-/// parameter of the same width; Icarus Verilog 13.0 refuses a cast whose
-/// operand is a string, `Cast base expression must be a vector type.`
+/// The text a diagnostic of the expression `expression` names, from the
+/// expression's own start.
+fn reported_text(expression: &str, range: iapyx_syntax::TextRange) -> String {
+    let node = expr_sv(expression);
+    let offset = node.text_range().start.as_usize();
+    node.text()[range.start.as_usize() - offset..range.end.as_usize() - offset].to_owned()
+}
+
+/// A string cast to an integer type is the unsigned constant of its bytes:
+/// the type keeps its low bytes when it is narrower, with the low bits of
+/// the byte its width cuts, zeros extend it at the left when the type is
+/// wider, and the cast's own signing reads the result (IEEE 1800-2017 §5.9,
+/// §6.24.1). The bits are what Icarus Verilog 13.0 and Verilator 5.054 print
+/// for `int'(S)` of a string parameter and with `%h` for the same string
+/// literal given to a parameter of the same width; Icarus Verilog 13.0 reads
+/// `longint'("a")` as 0. The operand of a size cast shall be an integral
+/// expression (§6.24.1): a value of the string type is an error at the
+/// operand, as Icarus Verilog 13.0 refuses `8'(S)`, and Verilator 5.054
+/// stops on it; a string literal is the unsigned constant it stands for.
 #[test]
 fn a_string_cast_to_an_integral_type_keeps_its_low_bytes() {
     let scope = scope_of_sv("localparam string S = \"abcd\";");
@@ -1046,40 +1191,412 @@ fn a_string_cast_to_an_integral_type_keeps_its_low_bytes() {
         ("shortint'(S)", Value::int(0x6364, 16, Sign::Signed)),
         ("int'(S)", Value::int(0x61626364, 32, Sign::Signed)),
         ("longint'(S)", Value::int(0x61626364, 64, Sign::Signed)),
-        ("12'(S)", Value::int(0x364, 12, Sign::Unsigned)),
-        ("64'(S)", Value::int(0x61626364, 64, Sign::Unsigned)),
+        ("12'(\"abcd\")", Value::int(0x364, 12, Sign::Unsigned)),
+        ("64'(\"abcd\")", Value::int(0x61626364, 64, Sign::Unsigned)),
     ] {
         assert_eq!(eval_sv(&scope, expression), expected, "{expression}");
     }
+    for (expression, at) in [("8'(S)", "(S)"), ("12'(S)", "(S)"), ("64'(S)", "(S)")] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_none(),
+            "{expression}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            error.message,
+            "the operand of a size cast shall be an integral value, and this is a string",
+            "{expression}"
+        );
+        assert_eq!(reported_text(expression, error.range), at, "{expression}");
+    }
 }
 
-/// A size cast keeps the signedness of its operand in a constant function
-/// too: `4'(v)` of a negative `v` reads negative there, as `4'(S)` does in
-/// the initializer of a parameter (IEEE 1800-2017 §6.24.1, §13.4).
+/// Skipping the right operand of a logical operator leaves its reads
+/// subject to the rules of constant expressions (IEEE 1800-2017 §11.2.1,
+/// §11.4.7). A type query may name a runtime variable (§20.6.2).
 #[test]
-fn a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function() {
+fn short_circuited_logical_operators_require_constant_operands() {
+    let scope = scope_of_sv("logic signal;");
+    for (left, operator, expected) in [(0, "&&", false), (1, "||", true), (0, "->", true)] {
+        let mut diagnostics = Diagnostics::new();
+        let expression = format!("{left} {operator} signal");
+        assert_eq!(eval_sv_diags(&scope, &expression, &mut diagnostics), None);
+        assert_eq!(diagnostics.errors().len(), 1, "{expression}");
+        assert!(diagnostics.messages()[0].contains("`signal`"));
+        let query = format!("{left} {operator} $bits(signal)");
+        assert_eq!(eval_sv(&scope, &query), bit_value(expected), "{query}");
+    }
+}
+
+/// Explicit real casts of strings read their packed unsigned bytes
+/// (IEEE 1364-2005 §2.6.1, §4.8.2).
+#[test]
+fn a_string_cast_to_a_real_type_reads_its_packed_bytes() {
+    let scope = scope_of_sv("localparam string S = \"abc\", EMPTY = \"\";");
+    for (expression, expected) in [
+        ("real'(S)", 6382179.0),
+        ("realtime'(S)", 6382179.0),
+        ("shortreal'(S)", 6382179.0),
+        ("-real'(S)", -6382179.0),
+        ("real'(S) + 1.0", 6382180.0),
+        ("real'(EMPTY)", 0.0),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression),
+            real_value(expected),
+            "{expression}"
+        );
+    }
+}
+
+/// The size of a size cast is a constant expression (IEEE 1800-2017 §6.24.1,
+/// Annex A.8.5): a literal, `4'(x)` or `4'bx'(x)`, one in parentheses,
+/// `(W + 1)'(x)`, and the name of a parameter, `W'(x)`, where the name of a
+/// type casts to the type. The cast is a vector of that many bits with the
+/// signedness of its operand. A size that is zero, negative, real, a string,
+/// unknown or wider than a value may be is an error at the size, and the
+/// operand is not read: Icarus Verilog 13.0 refuses the first four with
+/// `Cast size expression must be constant and greater than zero.`
+#[test]
+fn the_size_of_a_size_cast_is_a_constant_expression() {
     let scope = scope_of_sv(
-        "localparam signed [7:0] S = -8'sd5; localparam [7:0] V = 8'hFD; \
-         function automatic integer value(input signed [7:0] v); return 4'(v); endfunction \
-         function automatic integer negative(input signed [7:0] v); return 4'(v) < 0; endfunction \
-         function automatic integer twice(input signed [7:0] v); return 4'(v) * 2; endfunction \
-         function automatic integer wide(input signed [7:0] v); return 12'(v); endfunction \
-         function automatic integer wide_negative(input signed [7:0] v); return 12'(v) < 0; endfunction \
-         function automatic integer narrowed(input signed [7:0] v); integer r; r = 4'(v); return r; endfunction \
-         function automatic integer plain(input [7:0] v); return 4'(v) < 0; endfunction \
-         function automatic integer plain_value(input [7:0] v); return 4'(v); endfunction",
+        "localparam W = 4; localparam [7:0] V = 8'hA5; localparam signed [7:0] S = -8'sd1; \
+         parameter type T = logic [3:0]; localparam real R = 2.5; localparam X = 4'bx010; \
+         localparam string S4 = \"abcd\";",
     );
-    assert_eq!(eval_sv(&scope, "4'(S)").to_i128(), Some(-5));
-    assert_eq!(eval_sv(&scope, "4'(S) < 0"), bit_value(true));
-    assert_eq!(eval_sv(&scope, "value(S)").to_i128(), Some(-5));
-    assert_eq!(eval_sv(&scope, "narrowed(S)").to_i128(), Some(-5));
-    assert_eq!(eval_sv(&scope, "negative(S)").to_i128(), Some(1));
-    assert_eq!(eval_sv(&scope, "twice(S)").to_i128(), Some(-10));
-    assert_eq!(eval_sv(&scope, "wide(S)").to_i128(), Some(-5));
-    assert_eq!(eval_sv(&scope, "wide_negative(S)").to_i128(), Some(1));
-    assert_eq!(eval_sv(&scope, "plain_value(V)").to_i128(), Some(13));
-    assert_eq!(eval_sv(&scope, "plain(V)").to_i128(), Some(0));
-    assert_eq!(eval_sv(&scope, "plain(8'h9C)").to_i128(), Some(0));
+    for (expression, width, sign, value) in [
+        ("(4)'(1)", 4, Sign::Signed, 1),
+        ("(W)'(1)", 4, Sign::Signed, 1),
+        ("(W + 1)'(1)", 5, Sign::Signed, 1),
+        ("(2 + 2)'(1)", 4, Sign::Signed, 1),
+        ("W'(V)", 4, Sign::Unsigned, 5),
+        ("(W)'(S)", 4, Sign::Signed, -1),
+        ("(W)'(R)", 4, Sign::Signed, 3),
+        ("(W)'(\"AB\")", 4, Sign::Unsigned, 2),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            DataType::vector(width, sign),
+            "{expression}"
+        );
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(value),
+            "{expression}"
+        );
+    }
+    // The size is the value of the name: `V` is 165.
+    assert_eq!(
+        typed_sv(&scope, "V'(0)"),
+        DataType::vector(165, Sign::Signed)
+    );
+    assert_eq!(
+        eval_sv(&scope, "V'(0)").to_string(),
+        format!("165'b{}", "0".repeat(165))
+    );
+    // The name of a type casts to the type, not to a size.
+    assert_eq!(
+        typed_sv(&scope, "T'(19)"),
+        DataType::vector(4, Sign::Unsigned)
+    );
+    assert_eq!(eval_sv(&scope, "T'(19)").to_i128(), Some(3));
+    const RULE: &str = "the size of a cast shall be a positive constant integer";
+    const UNKNOWN: &str = "a number with an `x` or a `z` bit";
+    for (expression, at, message) in [
+        ("0'(V)", "0", format!("{RULE}, and this is 0")),
+        ("(-4)'(V)", "(-4)", format!("{RULE}, and this is -4")),
+        ("(2.5)'(V)", "(2.5)", format!("{RULE}, and this is a real")),
+        ("R'(V)", "R", format!("{RULE}, and this is a real")),
+        ("(X)'(V)", "(X)", format!("{RULE}, and this is {UNKNOWN}")),
+        ("4'bx'(V)", "4'bx", format!("{RULE}, and this is {UNKNOWN}")),
+        ("S4'(V)", "S4", format!("{RULE}, and this is a string")),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_none(),
+            "{expression}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(error.message, message, "{expression}");
+        assert_eq!(reported_text(expression, error.range), at, "{expression}");
+    }
+    // A size wider than any value is an error of the same kind as a type
+    // that is too wide.
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "(1 << 30)'(V)", &mut diagnostics).is_none());
+    assert_eq!(
+        diagnostics.messages(),
+        ["the size of a cast would be 1073741824 bits wide: the widest a value may be is 1048576"]
+    );
+    // An invalid size is the one error: the operand is not read.
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "0'(NOPE)", &mut diagnostics).is_none());
+    assert_eq!(diagnostics.messages(), [format!("{RULE}, and this is 0")]);
+}
+
+#[test]
+fn a_wide_size_cast_parameter_is_checked_by_value() {
+    let scope =
+        scope_of_sv("localparam [255:0] W = 4, OVER = 1048577, HIGH = (256'd1 << 200) | 4;");
+    assert_eq!(
+        eval_sv(&scope, "W'(8'hAB)"),
+        Value::int(11, 4, Sign::Unsigned)
+    );
+    for (name, message) in [
+        ("OVER", "the size of a cast would be 1048577 bits wide"),
+        ("HIGH", "the size of a cast is too large"),
+    ] {
+        let expression = format!("{name}'(NOPE)");
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, &expression, &mut diagnostics).is_none());
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all());
+        };
+        assert_eq!(
+            error.message,
+            format!("{message}: the widest a value may be is 1048576")
+        );
+        assert_eq!(reported_text(&expression, error.range), name);
+    }
+}
+
+/// A cast to a real type reads an integral value by its known bits, an `x`
+/// or a `z` reading 0 (IEEE 1364-2005 §4.8.2), and a string by its bytes,
+/// the unsigned constant it stands for (IEEE 1364-2005 §2.6.1; IEEE
+/// 1800-2017 §6.24.1). Icarus Verilog 13.0 and Verilator 5.054 print 1, 2
+/// and 6382179 for `real'(8'hx1)`, `real'(X)` and `real'(S)`.
+#[test]
+fn a_cast_to_a_real_reads_the_known_bits_and_the_bytes_of_a_string() {
+    let scope = scope_of_sv(
+        "localparam X = 4'bx010; localparam string S = \"abc\"; localparam string E = \"\"; \
+         localparam [7:0] U = 8'hx5;",
+    );
+    for (expression, expected) in [
+        ("real'(8'hx1)", 1.0),
+        ("real'(X)", 2.0),
+        ("real'(U)", 5.0),
+        ("real'(S)", 6382179.0),
+        ("real'(E)", 0.0),
+        ("real'(\"A\")", 65.0),
+        ("realtime'(X)", 2.0),
+        ("shortreal'(8'hx1)", 1.0),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression),
+            real_value(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(typed_sv(&scope, "real'(X)"), DataType::real());
+    assert_eq!(typed_sv(&scope, "shortreal'(X)"), DataType::shortreal());
+    assert_eq!(typed_sv(&scope, "realtime'(X)"), DataType::realtime());
+}
+
+/// A cast to `string` gives a character for each byte of the operand that
+/// is not zero (IEEE 1800-2017 §6.16), so a byte with an `x` or a `z` bit
+/// names no character and is an error at the operand. Neither reference
+/// reads the cast: Verilator 5.054 stops on it.
+#[test]
+fn a_cast_to_a_string_takes_no_unknown_bit() {
+    let scope = scope_of_sv("localparam X = 4'bx010; localparam [15:0] Z = 16'h4100;");
+    assert_eq!(eval_sv(&scope, "string'(65)"), Value::string("A"));
+    assert_eq!(eval_sv(&scope, "string'(Z)"), Value::string("A"));
+    for expression in ["string'(X)", "string'(8'h4x)", "string'(Z | X)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_none(),
+            "{expression}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            error.message,
+            "the operand of a cast to `string` holds an `x` or a `z` bit, which names no \
+             character",
+            "{expression}"
+        );
+    }
+}
+
+/// A real is neither string-assignment-compatible nor cast-compatible
+/// with string (IEEE 1800-2017 §6.16, §6.22.4, §6.24.1). The operand is an
+/// error even when only its type is needed.
+#[test]
+fn a_real_cannot_be_cast_to_a_string() {
+    let scope = scope_of_sv(
+        "localparam real R = 2.5; localparam shortreal SR = 2.5; typedef string text_t;",
+    );
+    for (expression, operand) in [
+        ("string'(R)", "R"),
+        ("string'(2.5)", "2.5"),
+        ("text_t'(R)", "R"),
+        ("string'(SR)", "SR"),
+        ("1 ? string'(65) : string'(R)", "R"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_none(),
+            "{expression}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all());
+        };
+        assert!(
+            error.message.starts_with(
+                "the operand of a cast to `string` shall be an integral value or a string"
+            ),
+            "{expression}: {}",
+            error.message
+        );
+        assert_eq!(
+            reported_text(expression, error.range),
+            operand,
+            "{expression}"
+        );
+    }
+}
+
+/// `$signed` and `$unsigned` are called by a bare system identifier, take
+/// one argument, given by position, and no `with` clause (IEEE 1364-2005
+/// §5.5.2; IEEE 1800-2017 §11.7, Annex A.8.2). Icarus Verilog 13.0 reports
+/// ``The system function `$signed` has no argument called `x`.`` and Verilator
+/// 5.054 a syntax error for `$signed(.x(1))`.
+#[test]
+fn the_signedness_functions_take_no_named_argument_no_scoped_name_and_no_with_clause() {
+    let scope = scope_of_sv("localparam [7:0] V = 8'hA5;");
+    for (expression, at, message) in [
+        ("$signed(V,)", "$signed(V,)", "`$signed` takes one argument"),
+        (
+            "$unsigned(V,)",
+            "$unsigned(V,)",
+            "`$unsigned` takes one argument",
+        ),
+        (
+            "$signed(.x(1))",
+            ".x(1)",
+            "`$signed` takes no named argument",
+        ),
+        (
+            "$unsigned(.x(V))",
+            ".x(V)",
+            "`$unsigned` takes no named argument",
+        ),
+        (
+            "$signed.x(1)",
+            "$signed.x",
+            "`$signed` requires a bare system function identifier",
+        ),
+        (
+            "$unsigned::x(V)",
+            "$unsigned::x",
+            "`$unsigned` requires a bare system function identifier",
+        ),
+        (
+            "$signed[0](V)",
+            "$signed[0]",
+            "`$signed` requires a bare system function identifier",
+        ),
+        (
+            "$signed(V) with (item == 1)",
+            "with (item == 1)",
+            "`$signed` does not accept a `with` clause",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_none(),
+            "{expression}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(error.message, message, "{expression}");
+        assert_eq!(reported_text(expression, error.range), at, "{expression}");
+    }
+}
+
+/// `$signed.with(1)` never reaches the typing layer: the parser reads a
+/// name after the dot and refuses the keyword `with` there.
+#[test]
+fn a_with_clause_spelled_as_a_select_of_a_signedness_function_is_a_parse_error() {
+    let parse = iapyx_syntax::Language::SystemVerilog
+        .parse("module m;\nwire w = $signed.with(1);\nendmodule\n");
+    assert!(!parse.is_ok());
+    assert!(
+        parse
+            .render("expr.v")
+            .contains("expr.v:2:18: error: expected a name"),
+        "{}",
+        parse.render("expr.v")
+    );
+}
+
+/// An input of a constant function is a variable in the size of a size
+/// cast, whatever value the call supplied (IEEE 1800-2017 §6.24.1,
+/// §11.2.1): `n'(8'hAB)` and `(n + 1)'(8'hAB)` report the input alone and
+/// give no value, as a formal does in the key of an assignment pattern, and
+/// so do a local of the function and a formal read by a nested call, which
+/// Icarus Verilog 13.0 and Verilator 5.050 refuse the same way. What the
+/// function reads as a constant elsewhere, it reads as a size: a module
+/// localparam, a localparam of its own, the type `$bits` sizes and a nested
+/// call of constant arguments; and a formal stays legal as the operand of a
+/// size cast (`tests/elaboration.rs::a_function_input_is_no_size_of_a_size_cast`).
+#[test]
+fn a_function_input_is_no_size_of_a_size_cast() {
+    let decls = "localparam int N = 4, M = 3; \
+         function automatic int step(input int x); return x + 1; endfunction \
+         function automatic int size(input int n); return n'(8'hAB); endfunction \
+         function automatic int sum(input int n); return (n + 1)'(8'hAB); endfunction \
+         function automatic int from_local(input int n); int w = 4; return w'(8'hAB); endfunction \
+         function automatic int nested(input int n); return step(n)'(8'hAB); endfunction \
+         function automatic int by_name(); return N'(8'hAB); endfunction \
+         function automatic int by_sum(); return (M + 1)'(8'hAB); endfunction \
+         function automatic int by_localparam(); localparam int P = 4; return P'(8'hAB); endfunction \
+         function automatic int by_bits(input int n); return $bits(n)'(8'hAB); endfunction \
+         function automatic int by_call(); return step(3)'(8'hAB); endfunction \
+         function automatic int operand(input int n); return 4'(n); endfunction";
+    let scope = scope_of_sv(decls);
+    let source = format!("module m;\n{decls}\nendmodule\n");
+    for (call, name) in [
+        ("size(4)", "n"),
+        ("sum(3)", "n"),
+        ("from_local(4)", "w"),
+        ("nested(3)", "n"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, call, &mut diagnostics).is_none(),
+            "{call}"
+        );
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{call}: {:?}", diagnostics.messages());
+        assert_eq!(
+            errors[0].message,
+            format!(
+                "`{name}` is a variable: a constant expression may only read parameters, \
+                 localparams, specparams, genvars and the members of enums"
+            ),
+            "{call}"
+        );
+        let (start, end) = errors[0].range.as_usize();
+        assert_eq!(&source[start..end], name, "{call}");
+    }
+    for (call, value) in [
+        ("by_name()", 11),
+        ("by_sum()", 11),
+        ("by_localparam()", 11),
+        ("by_bits(4)", 171),
+        ("by_call()", 11),
+        ("operand(8'hAB)", -5),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(value), "{call}");
+    }
 }
 
 /// A size cast of a real rounds the real to the nearest integer, away from
@@ -1828,6 +2345,115 @@ fn two_state_selects_read_zero_outside_the_declared_range() {
     }
 }
 
+/// A second select follows an element of an unpacked array, which is a
+/// value of a type of its own, and a part select, which leaves a vector; a
+/// bit select leaves one bit, which no select reads again (IEEE 1364-2005
+/// §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1, Annex A.8.4). Verilator 5.054
+/// rejects the last with `Illegal bit or array select; type does not have a
+/// bit range`. Icarus Verilog 13.0 accepts the program and reads the last
+/// select alone, `V[0]`, which `elaboration-coverage.md` records.
+#[test]
+fn a_bit_select_leaves_one_bit_which_no_select_reads_again() {
+    let scope = scope_of_sv(
+        "localparam [7:0] V = 8'hA5; localparam P = 1; localparam int A[2] = '{1, 2}; \
+         localparam logic [1:0][3:0] K = 8'hA5;",
+    );
+    for (expression, expected) in [
+        ("A[1][5]", "1'b0"),
+        ("A[1][31]", "1'b0"),
+        ("A[1][1:0]", "2'b10"),
+        ("A[1][1+:2]", "2'b01"),
+        ("V[3:1][1]", "1'b1"),
+        ("V[3:1][1:0]", "2'b10"),
+        ("K[1][2]", "1'b0"),
+        ("K[1][1:0]", "2'b10"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    for expression in [
+        "V[1][0]",
+        "V[P][0]",
+        "V[1][P]",
+        "V[2 +: 1][0]",
+        "A[1][5][0]",
+        "V[3:1][1][0]",
+        "K[1][2][0]",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.messages().iter().any(|message| message
+                .contains("a bit select reads one bit, which no select reads again")),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    // What a constant function writes is selected as what it reads.
+    let scope = scope_of_sv(
+        "function automatic int put(); logic [7:0] L = 8'hA5; L[1][0] = 1'b1; return L; endfunction",
+    );
+    let mut diagnostics = Diagnostics::new();
+    let call = expr_sv("put()");
+    assert_eq!(
+        common::with_scope(&scope, &mut diagnostics, |evaluator| {
+            evaluator.evaluate(&call, None)
+        }),
+        None
+    );
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("a bit select reads one bit")),
+        "{:?}",
+        diagnostics.messages()
+    );
+}
+
+/// A select is read up to the widest a value may be, an indexed part select
+/// and a fixed part select alike, and one wider is reported where it is
+/// written.
+#[test]
+fn a_select_is_read_up_to_the_widest_value() {
+    let scope = scope_of_sv("localparam [7:0] V = 8'hA5;");
+    let (Value::Int(indexed, _), Value::Int(fixed, _)) = (
+        eval_sv(&scope, "V[0+:1048576]"),
+        eval_sv(&scope, "V[1048575:0]"),
+    ) else {
+        panic!("a select gives an integral value");
+    };
+    assert_eq!(indexed.width(), 1 << 20);
+    assert_eq!(indexed, fixed);
+    assert_eq!(
+        indexed.part_select(7, 0).map(|bits| bits.to_string()),
+        Some("10100101".to_owned())
+    );
+    for expression in ["V[0+:1048577]", "V[1048576:0]", "V[0+:128'h1_0000_0000]"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("the select is too wide")),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
 /// The same fill reads `0` in the two-state integer atom types and in a
 /// packed array of a two-state element, and `x` in a four-state one
 /// (IEEE 1800-2017 §11.5.1).
@@ -1956,6 +2582,111 @@ fn a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector() {
     }
 }
 
+/// A replication with a count of zero has no bits, and is legal only
+/// within a concatenation that has an operand of a positive size (IEEE
+/// 1800-2017 §11.4.12.1). There the concatenation ignores it: it gives the
+/// vector neither a width nor a state type, so a select reads `0` outside a
+/// vector of two-state operands and `x` outside a four-state one (§11.3.4,
+/// §11.5.1). Alone, alone in its own braces or in their parentheses, beside
+/// operands that are all ignored, and as the list a replication repeats, it
+/// is an error. Its own operands are still read, so a real among them is
+/// reported, and a select of it names no bit. Icarus Verilog 13.0 reads the
+/// concatenations with another operand and rejects the rest with
+/// `Concatenation repeat may not be zero in this context`; Verilator 5.054
+/// reads the same and rejects the rest with `Replication value of 0 is only
+/// legal under a concatenation`.
+#[test]
+fn a_replication_with_a_count_of_zero_is_ignored_beside_an_operand_of_a_positive_size() {
+    let scope = scope_of_sv(
+        "localparam [7:0] u8 = 8'hA5; localparam [3:0] u4 = 4'h3; localparam bit [7:0] t8 = 8'hA5; \
+         parameter N = 0;",
+    );
+    for (expression, width, expected) in [
+        ("{ {0{u4}}, u8 }", 8, "10100101"),
+        ("{u8, {0{u4}} }", 8, "10100101"),
+        ("{ ({0{u4}}), u8 }", 8, "10100101"),
+        ("{ {N{u4}}, u8 }", 8, "10100101"),
+        ("{ {0{ {u4, u4} }}, u8 }", 8, "10100101"),
+        ("{2{ {0{u4}}, u8 }}", 16, "1010010110100101"),
+        ("{ {0{u4}}, {0{u4}}, u8, {0{u4}} }", 8, "10100101"),
+        (
+            "{3{ {0{u4}}, {0{u4}}, u8, {0{u4}} }}",
+            24,
+            "101001011010010110100101",
+        ),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            vector(
+                ElementType::Logic,
+                Sign::Unsigned,
+                &[Range::new(i128::from(width) - 1, 0)]
+            ),
+            "{expression}"
+        );
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            format!("{width}'b{expected}"),
+            "{expression}"
+        );
+    }
+    // Read the same in Verilog-2005.
+    let verilog =
+        scope_of("localparam [7:0] u8 = 8'hA5; localparam [3:0] u4 = 4'h3; parameter N = 0;");
+    for expression in ["{ {0{u4}}, u8 }", "{ {N{u4}}, u8 }"] {
+        assert_eq!(
+            eval(&verilog, expression).to_string(),
+            "8'b10100101",
+            "{expression}"
+        );
+    }
+
+    for (expression, expected) in [
+        ("{ {0{t8}}, t8 }[8]", "1'b0"),
+        ("{ {2{t8}}, t8 }[24]", "1'b0"),
+        ("{ {0{t8}}, u8 }[8]", "1'bx"),
+        ("{ {2{u8}}, t8 }[24]", "1'bx"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+
+    let alone = "a replication with a count of zero shall appear only in a concatenation with an \
+                 operand of a positive size";
+    for (expression, message) in [
+        ("{0{u4}}", "a replication count shall be positive"),
+        ("{ {0{u4}} }", alone),
+        ("{ ({0{u4}}) }", alone),
+        ("{ {0{u4}}, {0{u4}} }", alone),
+        ("{3{ {0{u4}} }}", alone),
+        ("{2{ {0{u4}}, {0{u4}} }}", alone),
+        (
+            "{ {0{1.5}}, 4'hF }",
+            "an operand of a concatenation shall be integral, and this is a real",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert_eq!(diagnostics.messages(), [message], "{expression}");
+    }
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "{ {0{u4}}[3], 4'hF }", &mut diagnostics),
+        DataType::Error
+    );
+    assert_eq!(
+        diagnostics.unsupported_constructs()[0].message,
+        "a select of a replication with a zero count is not supported yet"
+    );
+}
+
 #[test]
 fn concatenation_selects_preserve_the_state_type_of_the_operands() {
     let scope =
@@ -1988,9 +2719,10 @@ fn concatenation_selects_preserve_the_state_type_of_the_operands() {
 }
 
 /// An operand of a concatenation that an operator, a conditional or a cast
-/// computes gives the vector the state type of its expression, as the
-/// constant evaluator of elaboration reads it (IEEE 1800-2017 §11.4.12,
-/// §11.5.1, §6.11.2), so the two layers read one select the same way. An
+/// computes gives the vector the state type of its expression (IEEE
+/// 1800-2017 §11.4.12, §11.5.1, §6.11.2). The elaborator's constant
+/// evaluator reads the family through this evaluator (#519), so one
+/// reading serves both. An
 /// operator, a conditional (its predicate too) or a replication gives a
 /// two-state type to the vector when each of its operands does and its
 /// value holds no unknown bit. A data type cast uses the state of its type,
@@ -1999,9 +2731,9 @@ fn concatenation_selects_preserve_the_state_type_of_the_operands() {
 /// concatenation is four-state whatever its digits (§5.7). Inside an
 /// operator it is two-state when its value holds no unknown bit. The first
 /// eight rows are those of the issue, for `localparam bit [7:0] A = 8'h5A,
-/// B = 8'hA5`, and
-/// `tests/elaboration.rs::a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it`
-/// reads them in a parameter.
+/// B = 8'hA5`; elaboration reads every row through this evaluator (#519),
+/// and `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`
+/// holds a parameter to it.
 #[test]
 fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands() {
     let scope = scope_of_sv(
@@ -2073,6 +2805,7 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
         ("{$clog2(B), B}[40+:8]", "8'b00000000"),
         ("{$countones(A), B}[40+:8]", "8'b00000000"),
         ("{mask(), B}[9+:8]", "8'b00101101"),
+        ("{$onehot(A), B}[8+:2]", "2'b00"),
     ] {
         let ty = typed_sv(&scope, expression);
         assert!(ty.is_two_state(), "{expression}: {ty}");
@@ -2088,7 +2821,6 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
         ("{signed'(8'h5A), B}[9+:8]", "8'bx0101101"),
         ("{signed'(8'h5A) + 8'd0, B}[9+:8]", "8'bx0101101"),
         ("{signed'(A + C), B}[9+:8]", "8'bx1011010"),
-        ("{$onehot(A), B}[8+:2]", "2'bx0"),
         ("{wide(), B}[9+:8]", "8'bx0101101"),
     ] {
         let ty = typed_sv(&scope, expression);
@@ -2142,8 +2874,8 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
         // The arm a known condition leaves is typed and not run (IEEE
         // 1800-2017 §11.4.11), so an unknown bit that only its evaluation
         // would produce, in an operator, in a nested concatenation or in a
-        // call, is not seen. The elaborator reads the same rows, in
-        // `tests/elaboration.rs::a_select_after_a_concatenation_reads_only_the_arm_a_known_condition_selects`.
+        // call, is not seen. Elaboration reads these rows through this evaluator
+        // (#518, #519).
         ("{Y ? A : (A / 8'd0), B}[9+:8]", "8'b00101101"),
         ("{Y ? A : {A / 8'd0}, B}[9+:8]", "8'b00101101"),
         ("{N ? (A / 8'd0) : A, B}[9+:8]", "8'b00101101"),
@@ -3123,14 +3855,8 @@ fn implicit_array_parameters_give_positional_patterns_a_type() {
     assert_eq!(eval_sv(&scope, "B[3]").to_i128(), Some(-1));
     assert_eq!(eval_sv(&scope, "B[2]").to_i128(), Some(0));
 
-    let parse =
-        Language::SystemVerilog.parse("module m; localparam A[2] = '{1'b0, missing}; endmodule");
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) =
+        module_reporting_sv("module m; localparam A[2] = '{1'b0, missing}; endmodule");
     assert_eq!(diagnostics.errors().len(), 1, "{:?}", diagnostics.all());
     assert!(scope.get("A").is_none());
 }
@@ -3156,6 +3882,637 @@ fn conditional_of_array_values_keeps_the_array_type_in_patterns() {
     assert_eq!(diagnostics.errors().len(), 1);
 }
 
+/// IEEE 1800-2017 §11.4.11 and Table 7-1 give two string arms their common
+/// value if they agree and the empty string otherwise under an ambiguous
+/// condition. A cast such as `string'(66)` makes the integral value a string
+/// (§6.16). As an extension, iapyx also accepts a bare packed integral arm
+/// beside a string and converts it before comparison.
+#[test]
+fn a_branch_of_the_string_type_makes_a_conditional_a_string() {
+    let scope = scope_of_sv(
+        "localparam bit P = 1, N = 0; localparam string S = \"abc\"; localparam [7:0] V = 8'hA5; \
+         localparam logic X = 1'bx, Z = 1'bz; localparam string SAME = \"abc\", OTHER = \"cd\", \
+         PART = \"ab\"; logic runtime_pick; string runtime_arm;",
+    );
+    assert_eq!(typed_sv(&scope, "P ? S : 66"), DataType::String);
+    assert_eq!(typed_sv(&scope, "P ? V : S"), DataType::String);
+    assert_eq!(eval_sv(&scope, "P ? S : 66"), Value::string("abc"));
+    assert_eq!(eval_sv(&scope, "P ? 66 : S"), Value::string("B"));
+    assert_eq!(eval_sv(&scope, "N ? S : 66"), Value::string("B"));
+    assert_eq!(eval_sv(&scope, "N ? S : V"), Value::Str(vec![0xA5]));
+
+    for condition in ["X", "Z"] {
+        for arms in [
+            "S : S",
+            "S : SAME",
+            "S : \"abc\"",
+            "string'(32'h00616263) : S",
+            "24'h616263 : S",
+            "S : 24'h616263",
+            // A byte that is 0 gives no character, so these agree as strings
+            // though their vectors differ in width.
+            "32'h00616263 : S",
+            "S : 32'h00616263",
+        ] {
+            let expression = format!("{condition} ? {arms}");
+            assert_eq!(typed_sv(&scope, &expression), DataType::String);
+            assert_eq!(eval_sv(&scope, &expression), Value::string("abc"));
+        }
+        for arms in [
+            "S : OTHER",
+            "S : PART",
+            "S : string'(66)",
+            "S : 66",
+            "66 : S",
+            "V : S",
+        ] {
+            let expression = format!("{condition} ? {arms}");
+            assert_eq!(typed_sv(&scope, &expression), DataType::String);
+            assert_eq!(
+                eval_sv(&scope, &expression),
+                Value::string(""),
+                "{expression}"
+            );
+        }
+    }
+    // A missing constant operand cannot supply a four-state value.
+    for expression in ["runtime_pick ? S : OTHER", "X ? S : runtime_arm"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "P ? S : 8'hx1"), Value::string("abc"));
+    assert_eq!(eval_sv(&scope, "N ? 8'hz1 : S"), Value::string("abc"));
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "X ? S : 8'hx1", &mut diagnostics),
+        None
+    );
+    assert_eq!(diagnostics.errors().len(), 1);
+
+    assert_eq!(
+        typed_sv(&scope, "P ? \"abc\" : 66"),
+        DataType::vector(32, Sign::Unsigned)
+    );
+    assert_eq!(
+        eval_sv(&scope, "P ? \"abc\" : 66").to_string(),
+        "32'b00000000011000010110001001100011"
+    );
+
+    // An `x` or a `z` bit names no character, and a real is no string.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "N ? S : 8'hx1", &mut diagnostics),
+        None
+    );
+    assert_eq!(diagnostics.errors().len(), 1);
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "P ? S : 0.5", &mut diagnostics), None);
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("the branches of `?:` are `string` and `real`")),
+        "{diagnostics:?}"
+    );
+}
+
+/// A real that is no number is no zero either: it takes the branch a
+/// nonzero real takes (IEEE 1800-2017 §11.4.11), as Icarus Verilog 13.0 and
+/// Verilator 5.054 read `NAN ? 1 : 2`, printing 1. An integral branch
+/// beside a real one reads as a real by its known bits, an `x` or a `z` bit
+/// reading 0 (IEEE 1364-2005 §4.8.2), as both references read
+/// `1 ? 8'hx1 : 2.0`: 1.0.
+#[test]
+fn a_real_that_is_no_number_takes_the_branch_a_nonzero_real_takes() {
+    let scope =
+        scope_of_sv("localparam real NAN = 0.0 / 0.0; localparam [7:0] U = 8'hx1, V = 8'hxz;");
+    assert_eq!(eval_sv(&scope, "NAN ? 1 : 2").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "NAN ? 1.5 : 2.5"), Value::Real(1.5));
+    assert_eq!(eval_sv(&scope, "1 ? U : 2.0"), Value::Real(1.0));
+    assert_eq!(eval_sv(&scope, "0 ? 2.0 : U"), Value::Real(1.0));
+    assert_eq!(eval_sv(&scope, "0 ? 2.0 : V"), Value::Real(0.0));
+}
+
+/// The element at `index` of an array value.
+fn element(value: &Value, index: usize) -> &Value {
+    let Value::Array(elements) = value else {
+        panic!("not an array value: {value:?}")
+    };
+    &elements[index]
+}
+
+/// IEEE 1800-2017 §11.4.11 reads both arms of a conditional under an
+/// ambiguous condition, `x` or `z`, and compares them for logical equality
+/// (§11.4.5). Two arms of one unpacked type that agree give their common
+/// value; two that differ give what Table 7-1 gives an aggregate, its default
+/// members and elements (Table 6-7): `x` in a four-state part, 0 in a
+/// two-state one, 0.0 in a real, the empty string and the first name of an
+/// enumeration. An arm with an unknown bit compares unknown, which is not
+/// equal, so two arms of one value that holds one give the default.
+/// Verilator 5.054 takes the false arm for each ambiguous condition instead,
+/// and Icarus Verilog 13.0 reads no array as an operand of `?:`;
+/// `docs/typing-coverage.md` records the disagreement.
+#[test]
+fn an_ambiguous_condition_with_unpacked_branches_gives_the_common_value_or_the_default() {
+    let scope = scope_of_sv(
+        "typedef enum { ea, eb } e_t; \
+         typedef struct { int a; byte b; } s_t; \
+         typedef struct { logic [3:0] l; real r; string s; bit k; int m[2]; e_t e; } mix_t; \
+         localparam int D[2] = '{5, 6}; localparam int E[2] = '{7, 8}; localparam int F[-1:0] = '{5, 6}; \
+         localparam int M[2][2] = '{'{1, 2}, '{3, 4}}; localparam int N[2][2] = '{'{1, 2}, '{3, 5}}; \
+         localparam s_t S = '{1, 2}, T = '{3, 4}; \
+         localparam mix_t P = '{4'h5, 1.5, \"ab\", 1, '{7, 8}, eb}; \
+         localparam mix_t Q = '{4'h5, 1.5, \"ab\", 1, '{7, 9}, eb}; \
+         localparam logic L[2] = '{1, 0}; localparam logic U[2] = '{1'bx, 1'b0}; \
+         localparam logic X = 1'bx, Z = 1'bz; localparam logic [1:0] X2 = 2'bx0; \
+         localparam int CD[2] = X ? D : D; localparam int CE[2] = X ? D : E; \
+         localparam int CZ[2] = Z ? E : D; localparam mix_t CP = Z ? P : P; \
+         localparam mix_t CQ = X ? P : Q; localparam logic CU[2] = X ? U : U; \
+         int RT[2]; logic runtime_pick; int V[2] = runtime_pick ? D : E;",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    let ints = |a: i128, b: i128| {
+        Value::Array(vec![
+            Value::int(a, 32, Sign::Signed),
+            Value::int(b, 32, Sign::Signed),
+        ])
+    };
+    let zero = Value::int(0, 32, Sign::Signed);
+    // A known condition reads the arm it selects, as before.
+    assert_eq!(eval_sv(&scope, "1 ? D : E"), ints(5, 6));
+    assert_eq!(eval_sv(&scope, "0 ? D : E"), ints(7, 8));
+    for condition in ["X", "Z", "X2"] {
+        let read = |arms: &str| eval_sv(&scope, &format!("{condition} ? {arms}"));
+        assert_eq!(read("D : D"), ints(5, 6), "{condition}");
+        // Fixed dimensions correspond by length (§6.22.2).
+        assert_eq!(read("D : F"), ints(5, 6), "{condition}");
+        assert_eq!(read("F : D"), ints(5, 6), "{condition}");
+        assert_eq!(read("D : E"), ints(0, 0), "{condition}");
+        assert_eq!(read("E : D"), ints(0, 0), "{condition}");
+        let same = read("M : M");
+        assert_eq!(element(&same, 1), &ints(3, 4), "{condition}");
+        let other = read("M : N");
+        assert_eq!(element(&other, 0), &ints(0, 0), "{condition}");
+        assert_eq!(element(&other, 1), &ints(0, 0), "{condition}");
+        assert_eq!(
+            read("S : S"),
+            Value::Struct(vec![
+                Value::int(1, 32, Sign::Signed),
+                Value::int(2, 8, Sign::Signed)
+            ]),
+            "{condition}"
+        );
+        assert_eq!(
+            read("S : T"),
+            Value::Struct(vec![zero.clone(), Value::int(0, 8, Sign::Signed)]),
+            "{condition}"
+        );
+        // Each member takes the default of its own type.
+        assert_eq!(
+            eval_sv(&scope, &format!("{condition} ? P : P")),
+            eval_sv(&scope, "P"),
+            "{condition}"
+        );
+        let mixed = eval_sv(&scope, &format!("{condition} ? P : Q"));
+        let Value::Struct(members) = &mixed else {
+            panic!("{mixed:?}")
+        };
+        assert_eq!(members[0], Value::unknown(4, Sign::Unsigned), "{condition}");
+        assert_eq!(members[1], Value::Real(0.0), "{condition}");
+        assert_eq!(members[2], Value::string(""), "{condition}");
+        assert_eq!(members[3], Value::int(0, 1, Sign::Unsigned), "{condition}");
+        assert_eq!(members[4], ints(0, 0), "{condition}");
+        assert_eq!(members[5], eval_sv(&scope, "ea"), "{condition}");
+        // An unknown bit is not equal to itself under `==`, so two arms of
+        // one value that holds one give the default.
+        let bits = |a: u8, b: u8| {
+            Value::Array(vec![
+                Value::int(i128::from(a), 1, Sign::Unsigned),
+                Value::int(i128::from(b), 1, Sign::Unsigned),
+            ])
+        };
+        assert_eq!(read("L : L"), bits(1, 0), "{condition}");
+        let unknown = read("U : U");
+        assert!(
+            [0, 1]
+                .into_iter()
+                .all(|index| element(&unknown, index).is_unknown()),
+            "{condition}: {unknown:?}"
+        );
+        // The conditional has the type of its arms where no value is read.
+        assert_eq!(typed_sv(&scope, &format!("{condition} ? D : E")), ty("D"));
+    }
+    assert_eq!(eval_sv(&scope, "CD[0]").to_i128(), Some(5));
+    assert_eq!(eval_sv(&scope, "CE[1]").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "CZ[0]").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "CP.s"), Value::string("ab"));
+    assert_eq!(eval_sv(&scope, "CP.m[1]").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "CQ.r"), Value::Real(0.0));
+    assert_eq!(eval_sv(&scope, "CQ.s"), Value::string(""));
+    assert_eq!(eval_sv(&scope, "CQ.m[0]").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "CU[0]"), Value::unknown(1, Sign::Unsigned));
+    assert_eq!(typed_sv(&scope, "runtime_pick ? D : E"), ty("D"));
+    assert_eq!(ty("V"), ty("D"));
+}
+
+/// The same rule in a constant function: a local of an unpacked type takes
+/// the conditional in a branch and in a loop, for a fixed-size array, a
+/// struct, a dynamic array, a queue and an associative array, whose default
+/// holds no element.
+#[test]
+fn an_ambiguous_condition_with_unpacked_branches_is_read_in_a_constant_function() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; } s_t; \
+         function automatic int same(); int d[2] = '{5, 6}; int e[2]; int f[2]; e = '{5, 6}; \
+         f = 1'bx ? d : e; return f[0] * 10 + f[1]; endfunction \
+         function automatic int differ(); int d[2] = '{5, 6}; int e[2] = '{7, 8}; int f[2]; \
+         f = 1'bz ? d : e; return f[0] * 10 + f[1]; endfunction \
+         function automatic int record(); s_t s = '{1, 2}; s_t t = '{1, 2}; s_t v = 1'bx ? s : t; \
+         s_t u = 1'bx ? s : t; s_t w; v.a = 3; w = 1'bx ? s : v; \
+         return u.a * 1000 + u.b * 100 + w.a * 10 + w.b; endfunction \
+         function automatic int matrix(); int m[2][2] = '{'{1, 2}, '{3, 4}}; \
+         int n[2][2] = '{'{1, 2}, '{3, 4}}; int r[2][2]; r = 1'bx ? m : n; return r[1][0] * 10 + r[1][1]; endfunction \
+         function automatic int dynamic(input bit agree); int d[] = '{1, 2}; int e[]; int f[]; \
+         if (agree) e = '{1, 2}; else e = '{3}; f = 1'bx ? d : e; return f.size(); endfunction \
+         function automatic int queued(input bit agree); int q[$]; int r[$]; int s[$]; \
+         q.push_back(1); q.push_back(2); if (agree) begin r.push_back(1); r.push_back(2); end else r.push_back(9); \
+         s = 1'bx ? q : r; return s.size(); endfunction \
+         function automatic int mapped(input bit agree); int a[string]; int b[string]; int c[string]; \
+         a[\"k\"] = 1; b[\"k\"] = agree; c = 1'bx ? a : b; return c.num() * 10 + c.exists(\"k\"); endfunction \
+         function automatic int in_loop(); int s = 0; int d[2] = '{1, 2}; \
+         for (int i = 0; i < 2; i++) begin int e[2]; int f[2]; if (i) e = '{1, 2}; else e = '{3, 4}; \
+         f = 1'bx ? d : e; s += f[0] + f[1]; end return s; endfunction \
+         localparam int SAME = same(), DIFFER = differ(), RECORD = record(), MATRIX = matrix(); \
+         localparam int DYNAMIC = dynamic(1), DYNAMIC_DIFFERS = dynamic(0); \
+         localparam int QUEUED = queued(1), QUEUE_DIFFERS = queued(0); \
+         localparam int MAPPED = mapped(1), MAPPED_DIFFERS = mapped(0), LOOP = in_loop();",
+    );
+    for (name, value) in [
+        ("SAME", 56),
+        ("DIFFER", 0),
+        ("RECORD", 1200),
+        ("MATRIX", 34),
+        ("DYNAMIC", 2),
+        ("DYNAMIC_DIFFERS", 0),
+        ("QUEUED", 2),
+        ("QUEUE_DIFFERS", 0),
+        ("MAPPED", 11),
+        ("MAPPED_DIFFERS", 0),
+        ("LOOP", 3),
+    ] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(value), "{name}");
+    }
+}
+
+/// Under an ambiguous condition both arms are read, as the arms of a real or
+/// a string conditional are: each pops the queue its index reads, where a
+/// known condition reads the selected arm alone. An arm that is no constant
+/// supplies no value, where a known condition leaves the other arm unread.
+#[test]
+fn an_ambiguous_condition_with_unpacked_branches_reads_both_arms() {
+    let scope = scope_of_sv(
+        "function automatic int pops(input logic c); int idx[$]; int a[2][2] = '{'{5, 6}, '{7, 8}}; \
+         int f[2]; idx.push_back(0); idx.push_back(1); \
+         f = c ? a[idx.pop_front()] : a[idx.pop_front()]; return idx.size() * 100 + f[0] * 10 + f[1]; endfunction \
+         function automatic int same_pops(); int idx[$]; int a[2][2] = '{'{5, 6}, '{7, 8}}; int f[2]; \
+         idx.push_back(0); idx.push_back(0); \
+         f = 1'bx ? a[idx.pop_front()] : a[idx.pop_front()]; return idx.size() * 100 + f[0] * 10 + f[1]; endfunction \
+         localparam int AMBIGUOUS = pops(1'bx), KNOWN = pops(1'b1), BOTH = same_pops(); \
+         localparam int D[2] = '{5, 6}; localparam logic X = 1'bx; int RT[2]; logic runtime_pick;",
+    );
+    assert_eq!(eval_sv(&scope, "AMBIGUOUS").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "KNOWN").to_i128(), Some(156));
+    assert_eq!(eval_sv(&scope, "BOTH").to_i128(), Some(56));
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "1 ? D : RT", &mut diagnostics),
+        Some(eval_sv(&scope, "D"))
+    );
+    assert!(diagnostics.messages().is_empty(), "{diagnostics:?}");
+    assert_eq!(eval_sv_diags(&scope, "X ? D : RT", &mut diagnostics), None);
+    assert_eq!(eval_sv_diags(&scope, "X ? RT : D", &mut diagnostics), None);
+    assert_eq!(eval_sv_diags(&scope, "0 ? D : RT", &mut diagnostics), None);
+    // The untaken arm of a known condition is still typed.
+    let runtime = scope.get("RT").unwrap().ty().unwrap().clone();
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "1 ? D : RT", &mut diagnostics),
+        runtime
+    );
+    assert!(diagnostics.messages().is_empty(), "{diagnostics:?}");
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "X ? D : 5", &mut diagnostics),
+        DataType::Error
+    );
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("the branches of `?:`")),
+        "{diagnostics:?}"
+    );
+}
+
+/// IEEE 1800-2017 §11.4.6: `==` and `!=` compare two values of one unpacked
+/// type, each pair of elements or members under `==`. A pair that differs
+/// makes the whole differ, and otherwise a pair that is ambiguous makes the
+/// whole ambiguous, so an `x` or a `z` bit is not equal to itself. The
+/// operands shall be of equivalent types (§6.22.2), fixed dimensions
+/// corresponding by length; the result is `bit` when each operand is of a
+/// two-state type in every part and `logic` otherwise; and the other
+/// comparison operators take no unpacked operand. Verilator 5.054 reads `x`
+/// as 0, and Icarus Verilog 13.0 reads no unpacked array as an operand;
+/// `docs/typing-coverage.md` records the disagreement.
+#[test]
+fn equality_of_unpacked_values_compares_each_part() {
+    let scope = scope_of_sv(
+        "typedef enum { ea, eb } e_t; \
+         typedef struct { int a; byte b; } s_t; typedef struct { int a; byte b; } s2_t; \
+         typedef struct { logic [3:0] l; real r; string s; bit k; int m[2]; e_t e; } mix_t; \
+         localparam int D[2] = '{5, 6}; localparam int E[2] = '{7, 8}; localparam int F[2] = '{5, 6}; \
+         localparam int G[3] = '{5, 6, 7}; localparam int H[-1:0] = '{5, 6}; \
+         localparam int M[2][2] = '{'{1, 2}, '{3, 4}}; localparam int N[2][2] = '{'{1, 2}, '{3, 5}}; \
+         localparam s_t S = '{1, 2}, T = '{1, 2}, U = '{1, 3}; localparam s2_t S2 = '{1, 2}; \
+         localparam mix_t P = '{4'h5, 1.5, \"ab\", 1, '{7, 8}, eb}; \
+         localparam mix_t Q = '{4'h5, 1.5, \"ab\", 1, '{7, 9}, eb}; \
+         localparam logic L[2] = '{1'bx, 1'b0}, L2[2] = '{1'bx, 1'b0}, L3[2] = '{1'bx, 1'b1}, \
+         L4[2] = '{1'b1, 1'b0}; localparam bit B[2] = '{1, 0}, B2[2] = '{1, 0}; \
+         localparam int DD[] = '{5, 6}, EE[] = '{5, 6}, E3[] = '{5, 6, 7}; \
+         localparam int QQ[$] = '{5, 6}, Q2[$] = '{5, 6}; \
+         localparam int AA[string] = '{\"a\": 1, \"b\": 2}; localparam int AB[string] = '{\"b\": 2, \"a\": 1}; \
+         localparam int AC[string] = '{\"a\": 1, \"c\": 2}; \
+         localparam bit ONE = D == F, ZERO = D == E; localparam logic AMBIGUOUS = L == L2; \
+         int RT[2]; logic runtime_pick;",
+    );
+    let one = || Value::int(1, 1, Sign::Unsigned);
+    let zero = || Value::int(0, 1, Sign::Unsigned);
+    let unknown = || Value::unknown(1, Sign::Unsigned);
+    // Each pair of elements or members compares, in a fixed-size array of
+    // one or two dimensions, a struct, a dynamic array, a queue and an
+    // associative array, whose entries may stand in another order.
+    for expression in [
+        "D == F", "F == D", "D == H", "H == D", "M == M", "S == T", "P == P", "B == B2",
+        "DD == EE", "QQ == Q2", "AA == AB", "D != E", "E != D", "M != N", "S != U", "P != Q",
+        "DD != E3", "L != L3", "AA != AC",
+    ] {
+        assert_eq!(eval_sv(&scope, expression), one(), "{expression}");
+    }
+    for expression in [
+        "D == E", "E == D", "M == N", "S == U", "P == Q", "DD == E3", "L == L3", "AA == AC",
+        "D != F", "H != D", "S != T", "DD != EE", "QQ != Q2", "AB != AA",
+    ] {
+        assert_eq!(eval_sv(&scope, expression), zero(), "{expression}");
+    }
+    // An `x` or a `z` bit in either operand is ambiguous where no other
+    // pair differs.
+    for expression in ["L == L2", "L != L2", "L == L4", "L != L4", "L4 == L"] {
+        assert_eq!(eval_sv(&scope, expression), unknown(), "{expression}");
+    }
+    // Read from a parameter of the type of the result.
+    assert_eq!(eval_sv(&scope, "ONE"), one());
+    assert_eq!(eval_sv(&scope, "ZERO"), zero());
+    assert_eq!(eval_sv(&scope, "AMBIGUOUS"), unknown());
+    assert_eq!(eval_sv(&scope, "(D == F) ? 3 : 4").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "(D == E) ? 3 : 4").to_i128(), Some(4));
+    assert!(eval_sv(&scope, "(L == L2) ? 3 : 4").is_unknown());
+    assert_eq!(eval_sv(&scope, "$bits(D == F)").to_i128(), Some(1));
+    // The bit is `bit` when each operand is of a two-state type in every
+    // part, and `logic` otherwise, as it is for an integral operand.
+    for expression in [
+        "D == F",
+        "S != U",
+        "DD == EE",
+        "QQ != Q2",
+        "B == B2",
+        "RT == D",
+        "(D == F) != (B == B2)",
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            DataType::bit(),
+            "{expression}"
+        );
+    }
+    for expression in ["L == L2", "L != L2", "P == Q", "(D == F) == (L == L2)"] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            DataType::logic(),
+            "{expression}"
+        );
+    }
+    assert_eq!(
+        typed_sv(&scope, "{D == F, D == E}"),
+        DataType::vector_of(2, Sign::Unsigned, true)
+    );
+    assert_eq!(
+        typed_sv(&scope, "{D == F, L == L2}"),
+        DataType::vector_of(2, Sign::Unsigned, false)
+    );
+    // An operand that is no constant gives no value, with the type of the
+    // comparison.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "RT == D", &mut diagnostics), None);
+    // Operands of types that are not equivalent are an error at the
+    // comparison, as is one operand of an unpacked type beside one that is
+    // not.
+    for (expression, left, right) in [
+        ("D == G", "int $ [0:1]", "int $ [0:2]"),
+        ("G != D", "int $ [0:2]", "int $ [0:1]"),
+        ("D != M", "int $ [0:1]", "int $ [0:1] [0:1]"),
+        ("L == B", "logic $ [0:1]", "bit $ [0:1]"),
+        ("DD == D", "int $ []", "int $ [0:1]"),
+        ("DD != QQ", "int $ []", "int $ [$]"),
+        ("AA == D", "int $ [string]", "int $ [0:1]"),
+        ("D == 5", "int $ [0:1]", "logic signed [31:0]"),
+        ("5 != D", "logic signed [31:0]", "int $ [0:1]"),
+        ("D == \"ab\"", "int $ [0:1]", "logic [15:0]"),
+    ] {
+        let operator = expression.split(' ').nth(1).unwrap();
+        let expected = format!(
+            "`{operator}` compares operands of equivalent types, not `{left}` and `{right}`"
+        );
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(error.message, expected, "{expression}");
+        assert_eq!(reported_text(expression, error.range), expression);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert_eq!(diagnostics.messages(), [expected], "{expression}");
+    }
+    for (expression, left, right) in [
+        ("D < F", "int $ [0:1]", "int $ [0:1]"),
+        ("D <= F", "int $ [0:1]", "int $ [0:1]"),
+        ("D > F", "int $ [0:1]", "int $ [0:1]"),
+        ("D >= F", "int $ [0:1]", "int $ [0:1]"),
+        ("D === F", "int $ [0:1]", "int $ [0:1]"),
+        ("D !== F", "int $ [0:1]", "int $ [0:1]"),
+        ("D ==? F", "int $ [0:1]", "int $ [0:1]"),
+        ("D !=? F", "int $ [0:1]", "int $ [0:1]"),
+        ("D < 5", "int $ [0:1]", "logic signed [31:0]"),
+        ("5 === D", "logic signed [31:0]", "int $ [0:1]"),
+    ] {
+        let operator = expression.split(' ').nth(1).unwrap();
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            error.message,
+            format!("`{operator}` needs integral or real operands, not `{left}` and `{right}`"),
+            "{expression}"
+        );
+        assert_eq!(reported_text(expression, error.range), expression);
+    }
+}
+
+/// Two struct types of separate declarations are not equivalent, whatever
+/// their members, and a typedef of one is (§6.22.1, §6.22.2). An integer atom
+/// type and a vector of its width, signing and state are equivalent, as two
+/// fixed dimensions of one length are; two bounded queues of other bounds and
+/// two associative arrays of other index types are not.
+#[test]
+fn equality_of_unpacked_values_takes_equivalent_types_alone() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; } s_t; typedef struct { int a; byte b; } s2_t; typedef s_t s3_t; \
+         typedef int i32_t; localparam i32_t I[2] = '{5, 6}; \
+         localparam s_t S = '{1, 2}, T = '{1, 2}; localparam s2_t S2 = '{1, 2}; localparam s3_t S3 = '{1, 2}; \
+         localparam int D[2] = '{5, 6}; localparam bit signed [31:0] W[2] = '{5, 6}; localparam real R[2] = '{1.0, 2.0}; \
+         localparam int Q[$:3] = '{1, 2}, U[$:3] = '{1, 2}, V[$:5] = '{1, 2}; \
+         localparam int K[string] = '{\"a\": 1}, J[int] = '{5: 1}; int runtime_pick;",
+    );
+    let one = Value::int(1, 1, Sign::Unsigned);
+    assert_eq!(eval_sv(&scope, "S == T"), one);
+    assert_eq!(eval_sv(&scope, "S == S3"), one);
+    assert_eq!(eval_sv(&scope, "Q == U"), one);
+    assert_eq!(eval_sv(&scope, "S3 != T"), Value::int(0, 1, Sign::Unsigned));
+    // `int` and `bit signed [31:0]` are of one width, signing and state.
+    assert_eq!(eval_sv(&scope, "D == I"), one);
+    assert_eq!(eval_sv(&scope, "I == W"), one);
+    assert_eq!(eval_sv(&scope, "W == D"), one);
+    assert_eq!(typed_sv(&scope, "I == W"), DataType::bit());
+    for (expression, left, right) in [
+        (
+            "S == S2",
+            "struct { int a, byte b }",
+            "struct { int a, byte b }",
+        ),
+        (
+            "S2 != S",
+            "struct { int a, byte b }",
+            "struct { int a, byte b }",
+        ),
+        ("D == R", "int $ [0:1]", "real $ [0:1]"),
+        ("S == Q", "struct { int a, byte b }", "int $ [$:3]"),
+        ("Q == V", "int $ [$:3]", "int $ [$:5]"),
+        ("K == J", "int $ [string]", "int $ [int]"),
+    ] {
+        let operator = expression.split(' ').nth(1).unwrap();
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error
+        );
+        assert_eq!(
+            diagnostics.messages(),
+            [format!(
+                "`{operator}` compares operands of equivalent types, not `{left}` and `{right}`"
+            )],
+            "{expression}"
+        );
+    }
+}
+
+/// The same in a constant function: the comparison of two locals, of an
+/// argument, in a branch and in a loop, for a fixed-size array, a struct, a
+/// dynamic array, a queue and an associative array, with an unknown bit
+/// ambiguous.
+#[test]
+fn equality_of_unpacked_values_is_read_in_a_constant_function() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; } s_t; \
+         function automatic int fixed(); int d[2] = '{5, 6}; int e[2] = '{5, 6}; int f[2] = '{7, 8}; \
+         int r = 0; if (d == e) r += 1; if (d != f) r += 10; if (f == d) r += 100; r += (d == f); \
+         return r; endfunction \
+         function automatic int record(); s_t s = '{1, 2}; s_t t = '{1, 2}; s_t u = '{1, 3}; \
+         bit same; bit differs; same = s == t; differs = s != u; return same * 10 + differs; endfunction \
+         function automatic int dynamic(input bit agree); int d[] = '{1, 2}; int e[]; int f[]; int r = 0; \
+         if (agree) e = '{1, 2}; else e = '{1}; f = e; if (d == e) r += 1; if (d != f) r += 10; \
+         return r * 10 + f.size(); endfunction \
+         function automatic int queued(input bit agree); int q[$]; int r[$]; int s = 0; \
+         q.push_back(1); q.push_back(2); if (agree) begin r.push_back(1); r.push_back(2); end \
+         else r.push_back(1); if (q == r) s += 1; if (q != r) s += 10; return s; endfunction \
+         function automatic int mapped(input bit agree); int a[string]; int b[string]; int r = 0; \
+         a[\"k\"] = 1; if (agree) b[\"k\"] = 1; else b[\"k\"] = 2; if (a == b) r += 1; if (a != b) r += 10; \
+         return r; endfunction \
+         function automatic int ambiguous(); logic d[2] = '{1'bx, 1'b0}; logic e[2]; int r = 0; \
+         e = d; if (d == e) r += 1; if (d != e) r += 10; if ((d == e) === 1'bx) r += 100; \
+         return r + ((e != d) === 1'bx); endfunction \
+         function automatic int in_loop(); int s = 0; int d[2] = '{1, 2}; \
+         for (int i = 0; i < 2; i++) begin int e[2]; if (i) e = '{1, 2}; else e = '{3, 4}; \
+         s += (d == e) + (d != e) * 2; end return s; endfunction \
+         function automatic int argument(input int a[2], input int b[2]); return a == b; endfunction \
+         localparam int D[2] = '{5, 6}, E[2] = '{7, 8}, F[2] = '{5, 6}; \
+         localparam int FIXED = fixed(), RECORD = record(), AMBIGUOUS = ambiguous(), LOOP = in_loop(); \
+         localparam int ARGUMENT = argument(D, F), ARGUMENT_DIFFERS = argument(D, E); \
+         localparam int DYNAMIC = dynamic(1), DYNAMIC_DIFFERS = dynamic(0); \
+         localparam int QUEUED = queued(1), QUEUE_DIFFERS = queued(0); \
+         localparam int MAPPED = mapped(1), MAPPED_DIFFERS = mapped(0);",
+    );
+    for (name, value) in [
+        ("FIXED", 11),
+        ("RECORD", 11),
+        ("AMBIGUOUS", 101),
+        ("LOOP", 3),
+        ("ARGUMENT", 1),
+        ("ARGUMENT_DIFFERS", 0),
+        ("DYNAMIC", 12),
+        ("DYNAMIC_DIFFERS", 101),
+        ("QUEUED", 1),
+        ("QUEUE_DIFFERS", 10),
+        ("MAPPED", 1),
+        ("MAPPED_DIFFERS", 10),
+    ] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(value), "{name}");
+    }
+}
+
+/// Both operands are read, each popping the queue its index selects: the
+/// comparison of two rows of a two-dimensional array leaves the index queue
+/// empty, whichever operand the comparison reads first.
+#[test]
+fn equality_of_unpacked_values_reads_both_operands() {
+    let scope = scope_of_sv(
+        "function automatic int rows_differ(); int idx[$]; int a[2][2] = '{'{5, 6}, '{7, 8}}; bit same; \
+         idx.push_back(0); idx.push_back(1); same = a[idx.pop_front()] == a[idx.pop_front()]; \
+         return idx.size() * 100 + same * 10; endfunction \
+         function automatic int rows_agree(); int idx[$]; int a[2][2] = '{'{5, 6}, '{5, 6}}; bit same; \
+         idx.push_back(0); idx.push_back(1); same = a[idx.pop_front()] == a[idx.pop_front()]; \
+         return idx.size() * 100 + same * 10; endfunction \
+         localparam int DIFFER = rows_differ(), AGREE = rows_agree();",
+    );
+    assert_eq!(eval_sv(&scope, "DIFFER").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "AGREE").to_i128(), Some(10));
+}
+
 #[test]
 fn array_initializers_check_types_without_storing_runtime_arrays() {
     let scope = scope_of_sv(
@@ -3177,13 +4534,7 @@ fn array_initializers_check_types_without_storing_runtime_arrays() {
         "int source[2]; int target[string] = source;",
         "int source[2][3]; int target[][2] = source;",
     ] {
-        let parse = Language::SystemVerilog.parse(&format!("module m; {declarations} endmodule"));
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&format!("module m; {declarations} endmodule"));
         assert_eq!(diagnostics.errors().len(), 1, "{declarations}");
         assert!(diagnostics.errors()[0]
             .message
@@ -3291,13 +4642,7 @@ fn assignment_pattern_elements_keep_the_declared_enum_type() {
         ),
     ] {
         let source = format!("module m; {enumeration} {declaration} endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declaration}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for node in common::module_items(&parse) {
-            scope.add_item(&node, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -4096,11 +5441,7 @@ fn a_constant_function_iterates_with_foreach() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -4124,38 +5465,26 @@ fn a_constant_function_iterates_with_foreach() {
         }
     }
 
-    // The values of an associative array are not read, and the elements of
-    // a dynamic array or a queue nested in another dimension are not read
-    // for each pass of the loop over it: a loop variable for such a
-    // dimension is reported where it is written.
+    // A dynamic array or a queue nested after an empty loop variable is
+    // reported where its loop variable is written: the empty slot names no
+    // index of the dimension before it to select the elements of the
+    // nested one. An associative array with the wildcard index type takes
+    // no loop variable at all, an error of the language
+    // (`the_wildcard_index_type_takes_no_key_iterator_and_no_foreach`).
     for (locals, statement, context, construct, nested) in [
         (
-            "int a[string]; int n = 0;",
-            "foreach (a[i]) n++;",
-            "foreach (a[",
-            "associative array",
-            "",
-        ),
-        (
-            "int a[*]; int n = 0;",
-            "foreach (a[i]) n++;",
-            "foreach (a[",
-            "associative array",
-            "",
-        ),
-        (
             "int a[2][]; int n = 0;",
-            "foreach (a[i, j]) n++;",
-            "foreach (a[i, ",
-            "dynamic array",
-            ", nested in another dimension of its array,",
+            "foreach (a[, j]) n++;",
+            "foreach (a[, ",
+            "a dynamic array",
+            ", nested after an empty loop variable,",
         ),
         (
-            "int a[2][$]; int n = 0;",
-            "foreach (a[i, j]) n++;",
-            "foreach (a[i, ",
-            "queue",
-            ", nested in another dimension of its array,",
+            "int a[2][3][$]; int n = 0;",
+            "foreach (a[i, , j]) n++;",
+            "foreach (a[i, , ",
+            "a queue",
+            ", nested after an empty loop variable,",
         ),
     ] {
         let source = format!(
@@ -4164,11 +5493,7 @@ fn a_constant_function_iterates_with_foreach() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{source}"
@@ -4183,14 +5508,9 @@ fn a_constant_function_iterates_with_foreach() {
         };
         assert_eq!(
             unsupported.message,
-            if nested.is_empty() {
-                "`foreach` over an associative array in a constant function is not supported yet"
-                    .to_owned()
-            } else {
-                format!(
-                    "`foreach` over a {construct}{nested} in a constant function is not supported yet"
-                )
-            },
+            format!(
+                "`foreach` over {construct}{nested} in a constant function is not supported yet"
+            ),
             "{source}"
         );
         let (start, end) = unsupported.range.as_usize();
@@ -4235,11 +5555,7 @@ fn a_constant_function_iterates_with_foreach() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -4275,11 +5591,7 @@ fn a_constant_function_iterates_with_foreach() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{source}"
@@ -4357,11 +5669,7 @@ fn declarations_check_assignment_compatibility_before_conversion() {
         let parse = Language::SystemVerilog
             .parse(&format!("module m; {declarations} {declaration} endmodule"));
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         let [error] = diagnostics.errors() else {
             panic!("{declaration}: {:?}", diagnostics.all());
         };
@@ -4507,11 +5815,7 @@ fn writes_to_struct_members_report_their_target() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -4542,13 +5846,7 @@ fn constant_function_locals_declared_const_reject_writes_at_the_lvalue() {
                 "module m; function automatic int f(); {open} {decl} {statement} \
                  return a[0]; {close} endfunction localparam int P = f(); endmodule"
             );
-            let parse = Language::SystemVerilog.parse(&source);
-            assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = module_reporting_sv(&source);
             assert!(
                 scope.get("P").and_then(Binding::value).is_none(),
                 "{source}"
@@ -4807,11 +6105,7 @@ fn constant_array_writes_diagnose_values_above_the_allocation_limit() {
              {target} = {value}; return a[0]; endfunction localparam int P = f(); endmodule"
         ));
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(scope.get("P").and_then(Binding::value).is_none());
         let [error] = diagnostics.errors() else {
             panic!("{target}: {:?}", diagnostics.all());
@@ -4835,11 +6129,7 @@ fn constant_array_writes_diagnose_values_above_the_allocation_limit() {
          b.m[0] = 5; return b.m[0]; endfunction localparam int P = f(); endmodule",
     );
     assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = scope_reporting_of(&parse);
     assert!(scope.get("P").and_then(Binding::value).is_none());
     let [error] = diagnostics.errors() else {
         panic!("{:?}", diagnostics.all());
@@ -5089,13 +6379,7 @@ fn assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(errors.len(), 1, "{declarations}: {:?}", diagnostics.messages());
         assert!(
@@ -5119,14 +6403,9 @@ fn assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern() {
     }
     // In the body of a constant function the same rules hold, and the call
     // that runs it gives no value.
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(
+    let (scope, diagnostics) = module_reporting_sv(
         "module m;\nfunction automatic int f(); int L[2] = '{1}; return L[0]; endfunction\nlocalparam P = f();\nendmodule\n",
     );
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
     assert!(scope.get("P").is_none());
     assert!(
         diagnostics.errors().iter().any(|error| error
@@ -5363,13 +6642,7 @@ fn keyed_assignment_pattern_charges_for_expanded_strings() {
         let source = format!(
             "module m; localparam string S = \"{bytes}\", Longer = \"{bytes}x\"; {declarations} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -5528,13 +6801,7 @@ fn keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -5576,13 +6843,7 @@ fn keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{function};\nlocalparam P = f();\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{function}");
         assert_eq!(
             diagnostics.errors().len(),
@@ -5859,13 +7120,7 @@ fn keyed_assignment_pattern_charges_for_the_strings_of_a_struct() {
         let source = format!(
             "module m; localparam string S = \"{bytes}\", Longer = \"{bytes}x\"; {declarations} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -5978,13 +7233,7 @@ fn keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern() {
         let source = format!(
             "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n{declarations}\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -6011,12 +7260,7 @@ fn keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern() {
     }
     // A member named twice is an error at the second of the two keys.
     let source = "module m;\ntypedef struct { int a; byte b; } s_t;\nlocalparam s_t S = '{a: 1, b: 2, a: 3};\nendmodule\n";
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     let errors = diagnostics.errors();
     assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
     assert_eq!(
@@ -6050,13 +7294,7 @@ fn keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern() {
         let source = format!(
             "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n{function};\nlocalparam P = f();\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{function}");
         assert_eq!(
             diagnostics.errors().len(),
@@ -6460,11 +7698,7 @@ fn a_forward_typedef_in_a_constant_function_is_reported_at_the_declaration() {
                   typedef struct { int a; } slot_t; return 1; endfunction localparam R = f(); endmodule";
     let parse = Language::SystemVerilog.parse(source);
     assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = scope_reporting_of(&parse);
     assert!(scope.get("R").is_none());
     assert!(
         diagnostics.errors().is_empty(),
@@ -6616,13 +7850,7 @@ fn type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern() 
         let source = format!(
             "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n{declarations}\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -6661,13 +7889,7 @@ fn type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern() 
         let source = format!(
             "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n{function};\nlocalparam P = f();\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{function}");
         assert_eq!(
             diagnostics.errors().len(),
@@ -6988,13 +8210,7 @@ fn type_keyed_array_pattern_errors_point_at_the_key_the_value_or_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -7032,13 +8248,7 @@ fn type_keyed_array_pattern_errors_point_at_the_key_the_value_or_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{function};\nlocalparam P = f();\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{function}");
         assert_eq!(
             diagnostics.errors().len(),
@@ -7083,6 +8293,277 @@ fn a_type_key_no_element_takes_is_not_read() {
             "{expression}"
         );
     }
+}
+
+/// A type key written as a type identifier followed by dimensions,
+/// `'{T[1:0]: value}`, names the data type that `type ( T[1:0] )` names
+/// (IEEE 1800-2017 §10.9.2, §6.23): of the keys whose type matches a slot's
+/// type under §6.22.1, the last written gives the slot its value as a whole,
+/// read in the type of the key, beside index keys and a `default`, for an
+/// element of an array, a member of a struct and an unnamed member reached
+/// into. A key whose type no slot has is not read.
+#[test]
+fn type_keys_written_with_dimensions_give_slots_of_that_type_their_values() {
+    let scope = scope_of_sv(
+        "typedef int T; typedef T [1:0] pair_t; typedef bit K; typedef K [1:0] kpair_t; \
+         typedef byte B_t; typedef B_t [1:0] bytes_t; \
+         typedef struct { pair_t p; int q; } s_t; \
+         typedef struct { pair_t p; byte b; } inner_t; typedef struct { inner_t in; int q; } outer_t; \
+         int i; \
+         localparam pair_t A[2] = '{T[1:0]: '{5, 6}, default: '{0, 0}}; \
+         localparam pair_t B[2] = '{0: '{7, 8}, T[1:0]: '{1, 2}}; \
+         localparam pair_t C[2] = '{T[3:0]: '{9, 9}, T[1:0]: '{1, 2}}; \
+         localparam pair_t D[2] = '{T[1:0]: '{1, 2}, T[1:0]: '{5, 6}}; \
+         localparam pair_t E[2] = '{T[0:1]: '{1, 2}, default: '{3, 4}}; \
+         localparam int G[2] = '{T[1:0]: i, int: 1}; \
+         localparam int H[2] = '{T[1:0]: 1, default: 0}; \
+         localparam s_t S = '{T[1:0]: '{5, 6}, default: 1}; \
+         localparam s_t U = '{q: 3, T[1:0]: '{9, 10}}; \
+         localparam outer_t O = '{T[1:0]: '{5, 6}, default: 0}; \
+         localparam N = 1; localparam pair_t W[2] = '{T[N:0]: '{5, 6}, default: '{0, 0}}; \
+         localparam kpair_t X[2] = '{K[1:0]: '{1'b1, 1'bx}, default: '{1'b0, 1'b0}}; \
+         localparam bytes_t Y[2] = '{B_t[1:0]: '{300, -1}, default: '{0, 0}}; \
+         localparam pair_t Z[2] = '{T[1:0]: 7};",
+    );
+    let typedef = |name: &str| match iapyx::typing::Resolver::lookup(&scope, &[name]) {
+        Some(Binding::Type(ty)) => ty,
+        _ => unreachable!("`{name}` is a typedef"),
+    };
+    // The key names the data type that `type ( T[1:0] )` names.
+    assert_eq!(typedef("pair_t").to_string(), "int [1:0]");
+    assert_eq!(typedef("pair_t").bit_width(), Some(64));
+    assert_eq!(
+        typedef("kpair_t"),
+        vector(ElementType::Bit, Sign::Unsigned, &[Range::new(1, 0)])
+    );
+    assert_eq!(typed_sv(&scope, "A[0]"), typedef("pair_t"));
+    assert_eq!(typed_sv(&scope, "S.p"), typedef("pair_t"));
+    assert_eq!(typed_sv(&scope, "X[0]"), typedef("kpair_t"));
+    for (expression, expected) in [
+        ("A[0][1]", 5),
+        ("A[0][0]", 6),
+        ("A[1][1]", 5),
+        ("A[1][0]", 6),
+        // An index names its element first.
+        ("B[0][1]", 7),
+        ("B[0][0]", 8),
+        ("B[1][1]", 1),
+        ("B[1][0]", 2),
+        // Of the keys whose type matches, the last written wins.
+        ("C[0][1]", 1),
+        ("C[0][0]", 2),
+        ("C[1][1]", 1),
+        ("C[1][0]", 2),
+        ("D[0][1]", 5),
+        ("D[0][0]", 6),
+        ("D[1][1]", 5),
+        ("D[1][0]", 6),
+        // The bounds are part of the type (§6.22.1).
+        ("E[0][1]", 3),
+        ("E[0][0]", 4),
+        ("E[1][1]", 3),
+        // A key no slot takes is not read, even where its value is no
+        // constant.
+        ("G[0]", 1),
+        ("G[1]", 1),
+        ("H[0]", 0),
+        ("H[1]", 0),
+        ("S.p[1]", 5),
+        ("S.p[0]", 6),
+        ("S.q", 1),
+        ("U.p[1]", 9),
+        ("U.p[0]", 10),
+        ("U.q", 3),
+        // Reaching into an unnamed member.
+        ("O.in.p[1]", 5),
+        ("O.in.p[0]", 6),
+        ("O.in.b", 0),
+        ("O.q", 0),
+        // A constant bound.
+        ("W[0][1]", 5),
+        ("W[1][1]", 5),
+        // The conversion of each element of the key's type.
+        ("X[0][1]", 1),
+        ("X[0][0]", 0),
+        ("X[1][1]", 1),
+        ("X[1][0]", 0),
+        ("Y[0][1]", 44),
+        ("Y[0][0]", -1),
+        // An integral value read in the type of the key takes the conversion
+        // of an assignment (§10.8).
+        ("Z[0][1]", 0),
+        ("Z[0][0]", 7),
+        ("Z[1][0]", 7),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "X[0]").to_string(), "2'b10");
+}
+
+/// A type key written with dimensions is read in the initializer of a
+/// variable, typed and not evaluated, and in a local of a constant
+/// function, by an initializer and by an assignment, where the nearest
+/// declaration of the name is the one the key names.
+#[test]
+fn type_keys_written_with_dimensions_are_read_in_variables_and_constant_functions() {
+    let scope = scope_of_sv(
+        "typedef int T; typedef T [1:0] pair_t; \
+         typedef struct { pair_t p; int q; } s_t; \
+         int i; \
+         pair_t V[2] = '{T[1:0]: '{i, 6}, default: '{0, 0}}; \
+         s_t SV = '{T[1:0]: '{5, 6}, default: 1}; \
+         pair_t W[2] = '{T[0:1]: '{1, 2}, default: '{3, 4}}; \
+         function automatic int f(); \
+           pair_t a[2]; a = '{T[1:0]: '{5, 6}, default: '{0, 0}}; return a[0][1] * 10 + a[1][0]; \
+           endfunction \
+         function automatic int g(); s_t s = '{T[1:0]: '{9, 10}, default: 1}; \
+           return s.p[1] * 10 + s.p[0] + s.q; endfunction \
+         function automatic int k(); pair_t a[2]; a = '{0: '{7, 8}, T[1:0]: '{1, 2}}; \
+           return a[0][1] * 10 + a[1][0]; endfunction \
+         typedef int slot_t; \
+         function automatic int h(); typedef byte slot_t; typedef slot_t [1:0] bpair_t; \
+           typedef struct { bpair_t b; int q; } local_t; \
+           local_t L = '{slot_t[1:0]: '{7, 8}, default: 0}; return L.b[1] * 10 + L.b[0] + L.q; \
+           endfunction \
+         localparam int F = f(); localparam int G = g(); localparam int K = k(); \
+         localparam int H = h();",
+    );
+    assert_eq!(typed_sv(&scope, "V[1]"), typed_sv(&scope, "SV.p"));
+    assert_eq!(typed_sv(&scope, "W[0]"), typed_sv(&scope, "V[0]"));
+    for (expression, expected) in [("F", 56), ("G", 101), ("K", 72), ("H", 78)] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+/// A type key written with dimensions reports what breaks a rule where it
+/// is written (IEEE 1800-2017 §10.9, §6.22.1): a select that is no constant
+/// range at the select, a value that cannot take the type of the key at the
+/// value, and a slot left without a value at the pattern. A data type as the
+/// key of a pattern for an associative array stays unsupported at the key.
+#[test]
+fn type_keys_written_with_dimensions_report_what_breaks_a_rule_where_it_is_written() {
+    let types = "typedef int T; typedef T [1:0] pair_t; typedef struct { pair_t p; int q; } s_t; ";
+    for (declarations, reported, message) in [
+        (
+            "localparam int A[2] = '{T[2]: 1, default: 0};",
+            "[2]",
+            "a range is `[msb:lsb]`",
+        ),
+        (
+            "int n; localparam int A[2] = '{T[n:0]: 1, default: 0};",
+            "n",
+            "`n` is a variable",
+        ),
+        (
+            "typedef real R; localparam int A[2] = '{R[1:0]: 1, default: 0};",
+            "R[1:0]",
+            "has no bits to sign or to repeat in a dimension",
+        ),
+        (
+            "localparam int R[2] = '{5, 6}; localparam pair_t A[2] = '{T[1:0]: R, default: '{0, 0}};",
+            "R",
+            "`R` is a value of type `int $ [0:1]`, and this element of the assignment pattern has \
+             type `int [1:0]`",
+        ),
+        (
+            "localparam pair_t A[2] = '{T[3:0]: '{5, 6}};",
+            "'{T[3:0]: '{5, 6}}",
+            "the assignment pattern gives no value to element `[0][1]` of `int [1:0] $ [0:1]` and \
+             has no `default`",
+        ),
+        (
+            "localparam s_t S = '{T[1:0]: '{5, 6}};",
+            "'{T[1:0]: '{5, 6}}",
+            "the assignment pattern gives no value to member `q` of",
+        ),
+        (
+            "typedef struct { int q; } only_t; localparam only_t S = '{T[1:0]: '{5, 6}};",
+            "'{T[1:0]: '{5, 6}}",
+            "the assignment pattern gives no value to member `q` of",
+        ),
+    ] {
+        let source = format!("module m;\n{types}{declarations}\nendmodule\n");
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains(message),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert_eq!(
+            &source[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()],
+            reported,
+            "{declarations}: {}",
+            errors[0].message
+        );
+    }
+    // In the body of a constant function the same rules hold.
+    let source = format!(
+        "module m;\n{types}\
+         function automatic int f(); pair_t a[2]; a = '{{T[2]: 1}}; return a[0][1]; endfunction\n\
+         localparam P = f();\nendmodule\n"
+    );
+    let (scope, diagnostics) = module_reporting_sv(&source);
+    assert!(scope.get("P").is_none());
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(
+        diagnostics.errors().len(),
+        1,
+        "{:?}",
+        diagnostics.messages()
+    );
+    assert!(
+        diagnostics.errors()[0]
+            .message
+            .contains("a range is `[msb:lsb]`"),
+        "{}",
+        diagnostics.errors()[0].message
+    );
+    // A data type as the key of a pattern for an associative array.
+    let source =
+        "module m;\n typedef int T; localparam int A[string] = '{T[1:0]: 1, \"x\": 2};\nendmodule\n";
+    let (_, diagnostics) = module_reporting_sv(source);
+    assert!(
+        diagnostics.errors().is_empty(),
+        "{:?}",
+        diagnostics.messages()
+    );
+    let unsupported = diagnostics.unsupported_constructs();
+    assert_eq!(unsupported.len(), 1, "{:?}", diagnostics.messages());
+    assert!(
+        unsupported[0]
+            .message
+            .contains("a data type as the key of an entry of an assignment pattern for an"),
+        "{}",
+        unsupported[0].message
+    );
+    assert_eq!(
+        &source[unsupported[0].range.start.as_usize()..unsupported[0].range.end.as_usize()],
+        "T[1:0]"
+    );
 }
 
 #[test]
@@ -7387,13 +8868,7 @@ fn recursive_pattern_defaults_check_distinct_enum_declarations_in_either_order()
              localparam int R = f();
              endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(errors.len(), 1, "{fields}: {:?}", diagnostics.messages());
         let error = &errors[0];
@@ -7562,13 +9037,7 @@ fn keys_that_reach_into_aggregate_slots_report_missing_parts_at_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{types}{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -7616,13 +9085,7 @@ fn keys_that_reach_into_aggregate_slots_report_missing_parts_at_the_pattern() {
         let source = format!(
             "module m;\n{types}{outer}function automatic int f(); {body} endfunction\nlocalparam P = f();\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{body}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{body}");
         assert_eq!(
             diagnostics.errors().len(),
@@ -7719,13 +9182,7 @@ fn keyed_assignment_patterns_report_the_first_entry_that_breaks_a_rule() {
             "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n\
              localparam int Z[2] = '{{1, 2}};\n{declarations}\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -7801,13 +9258,7 @@ fn keyed_assignment_patterns_charge_an_entry_before_the_next_is_read() {
              typedef struct {{ {strings} }} a_t;\nlocalparam a_t Row = '{{default: S}};\n\
              {declarations}\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -7862,13 +9313,7 @@ fn an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct() {
         let source = format!(
             "module m;\nlocalparam int Z[2] = '{{1, 2}};\n{declarations}\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -7897,13 +9342,7 @@ fn an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct() {
                         localparam int Z[2] = '{1, 2};\n\
                         localparam s_t S = '{a: 1, b: 2, c: 3, default: Z};\n\
                         s_t V = '{a: 1, b: 2, c: 3, default: Z};\nendmodule\n";
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(declarations);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(declarations);
     assert!(
         diagnostics.messages().is_empty(),
         "{:?}",
@@ -7996,13 +9435,7 @@ fn the_forms_of_an_assignment_pattern_are_reported_before_its_entries() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert_eq!(
             diagnostics.messages().len(),
             1,
@@ -8417,13 +9850,7 @@ fn nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value() {
     ];
     for (declarations, construct, kind, message) in rows {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let reported = match kind {
             "error" => {
                 assert!(
@@ -8481,17 +9908,12 @@ fn nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value() {
     );
     // In the body of a constant function the same rules hold, and the call
     // that runs it gives no value.
-    let parse = Language::SystemVerilog.parse(
+    let (scope, diagnostics) = module_reporting_sv(
         "module m;\ntypedef struct { int a; int b[2]; } q_t;\n\
          function automatic int f(); int L[2][2] = '{'{1, 2, 3}, '{3, 4}}; return L[0][0]; endfunction\n\
          function automatic int g(); q_t L = '{1, '{2, 3, 4}}; return L.a; endfunction\n\
          localparam P = f(); localparam R = g();\nendmodule\n",
     );
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
     assert!(scope.get("P").is_none() && scope.get("R").is_none());
     assert!(
         diagnostics.unsupported_constructs().is_empty(),
@@ -8584,14 +10006,7 @@ fn nested_assignment_patterns_are_bounded_in_depth() {
 /// The declarations of a module body, and the diagnostics reading them
 /// reports: one error, at `construct`, whose message contains `message`.
 fn one_error_at(declarations: &str, construct: &str, message: &str) {
-    let source = format!("module m;\n{declarations}\nendmodule\n");
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (_, diagnostics, source) = scope_reporting(declarations);
     assert_eq!(
         diagnostics.errors().len(),
         1,
@@ -9187,13 +10602,7 @@ fn positional_assignment_patterns_of_packed_struct_constants() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{declarations}: {:?}",
@@ -9268,13 +10677,7 @@ fn keyed_assignment_patterns_of_packed_struct_constants() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{declarations}: {:?}",
@@ -9382,13 +10785,7 @@ fn positional_assignment_patterns_of_vector_constants() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{declarations}: {:?}",
@@ -9466,13 +10863,7 @@ fn keyed_assignment_patterns_of_vector_constants() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{declarations}: {:?}",
@@ -9552,10 +10943,12 @@ fn packed_patterns_inside_aggregates_variables_and_constant_functions() {
 }
 
 /// The other forms of assignment pattern are not read yet: one that mixes
-/// values with no key and keyed entries, a type key written with a select,
-/// a pattern for a value of a type that has no parts, as a `real`, an enum
-/// or a scalar of one bit, and a pattern with no type from its context.
-/// Each is reported as unsupported where it is written.
+/// values with no key and keyed entries, a keyed pattern for a dynamic
+/// array or a queue, a data type as the key of a pattern for an
+/// associative array, a pattern for a value of a type that
+/// has no parts, as a `real`, an enum or a scalar of one bit, a pattern for
+/// a union, and a pattern with no type from its context. Each is reported
+/// as unsupported where it is written.
 #[test]
 fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
     for (declarations, construct, message) in [
@@ -9590,14 +10983,10 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
             "an assignment pattern that mixes values with no key and entries with a key",
         ),
         (
-            "typedef int T; localparam int A[2] = '{T[1:0]: 1, default: 0};",
-            "T[1:0]",
-            "a type as the key of an assignment pattern, written with a select or a qualifier",
-        ),
-        (
-            "localparam int A[*] = '{1, 2};",
-            "'{1, 2}",
-            "an assignment pattern for an associative array",
+            "localparam int A[string] = '{int: 1, \"x\": 2};",
+            "int",
+            "a data type as the key of an entry of an assignment pattern for an associative \
+             array",
         ),
         (
             "localparam int A[] = '{0: 1, default: 0};",
@@ -9636,13 +11025,7 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.errors().is_empty(),
             "{declarations}: {:?}",
@@ -9669,7 +11052,7 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
     );
     for (text, construct) in [
         ("'{1, 2} == '0", "'{1, 2}"),
-        ("f('{1, 2})", "'{1, 2}"),
+        ("'{1, 2} + a", "'{1, 2}"),
         ("a ? '{1} : a", "'{1}"),
     ] {
         let node = expr_sv(text);
@@ -9799,13 +11182,7 @@ fn assignment_patterns_type_the_initializers_of_variables() {
         ),
     ] {
         let source = format!("module m;\n{declaration}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declaration}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics
                 .messages()
@@ -9875,8 +11252,7 @@ fn array_query_functions_read_the_dimensions() {
         ("$right(st)", 2),
         ("$dimensions(rec)", 1),
         ("$left(q)", 0),
-        ("$right(q)", -1),
-        ("$increment(d)", 1),
+        ("$increment(d)", -1),
         ("$size(8'hFF)", 8),
         ("$size(8'hFF, 1)", 8),
         ("$left(8'hFF)", 7),
@@ -9893,13 +11269,18 @@ fn array_query_functions_read_the_dimensions() {
             "{expression}"
         );
     }
-    for expression in ["$size(q)", "$size(d)"] {
+    // A dimension without bounds has no size where a constant is needed, an
+    // error at the argument, and the type alone where none is, as `size` has.
+    for expression in ["$size(q)", "$size(d)", "$right(q)", "$high(d)"] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
             typed_sv_diags(&scope, expression, &mut diagnostics),
-            DataType::Error,
+            DataType::int(),
             "{expression}"
         );
+        assert!(diagnostics.is_empty(), "{expression}: {diagnostics:?}");
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, expression, &mut diagnostics).is_none());
         assert!(
             diagnostics.messages()[0].contains("not constant"),
             "{expression}: {:?}",
@@ -9917,16 +11298,424 @@ fn array_query_functions_read_the_dimensions() {
     }
 }
 
+/// `$bits` and the array query functions read a type named with packed
+/// dimensions after its name, `T [1:0]` for a type parameter and `[3:0]`
+/// after a typedef, as a packed array of that type (IEEE 1800-2017 A.2.2.1,
+/// §7.4.1), as Verilator 5.054 reads it: `$bits(T [1:0])` is 8 for
+/// `logic [3:0]`, `$size` 2 and `$left` 1. A select of a type that is no
+/// range writes no data type (#523).
+#[test]
+fn a_type_named_with_packed_dimensions_is_a_packed_array_of_it() {
+    let scope =
+        scope_of_sv("parameter type T = logic [3:0]; typedef bit [1:0] pair_t; logic [7:0] V;");
+    for (expression, expected) in [
+        ("$bits(T [1:0])", 8),
+        ("$size(T [1:0])", 2),
+        ("$left(T [1:0])", 1),
+        ("$right(T [1:0])", 0),
+        ("$dimensions(T [1:0])", 2),
+        ("$unpacked_dimensions(T [1:0])", 0),
+        ("$bits(T [1:0][0:3])", 32),
+        ("$bits(pair_t [3:0])", 8),
+        ("$size(pair_t [3:0])", 4),
+        ("$left(pair_t [3:0])", 3),
+        // A type alone, and a value with a select, read as before.
+        ("$bits(T)", 4),
+        ("$size(V[3:0])", 4),
+        ("$bits(V[3:0])", 4),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            DataType::int(),
+            "{expression}"
+        );
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    // A bit select of a type is no data type.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "$bits(T [1])", &mut diagnostics),
+        None
+    );
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("a range is `[msb:lsb]`")),
+        "{:?}",
+        diagnostics.messages()
+    );
+}
+
+/// A string has no dimension of its type (IEEE 1800-2017 §20.7). A string
+/// value stands as the packed constant of its characters, one byte each and
+/// one NUL byte for none (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9),
+/// which is how Icarus Verilog 13.0 reads it in the array query functions:
+/// `$size` 24 and `$left` 23 for `"abc"`, where Verilator 5.054 answers 24
+/// to each. The value gives the dimension, read only where a value is asked
+/// for; a string variable has none, and the call is then of type `int`
+/// with no value, as `$bits` of it is (#523).
+#[test]
+fn array_queries_of_a_string_value_read_its_bytes() {
+    let scope = scope_of_sv(
+        "localparam string S = \"abc\"; localparam string E = \"\"; localparam string A[2] = '{\"ab\", \"cdef\"}; string v;\
+         function automatic int string_size(input string s); return $size(s); endfunction",
+    );
+    for (expression, expected) in [
+        ("$size(S)", 24),
+        ("$left(S)", 23),
+        ("$right(S)", 0),
+        ("$high(S)", 23),
+        ("$low(S)", 0),
+        ("$increment(S)", 1),
+        ("$dimensions(S)", 1),
+        ("$unpacked_dimensions(S)", 0),
+        ("$size(S, 1)", 24),
+        ("$left(S, 1)", 23),
+        // A string of no character is one NUL byte.
+        ("$size(E)", 8),
+        ("$left(E)", 7),
+        ("$dimensions(E)", 1),
+        // A string literal is the packed constant it stands for.
+        ("$size(\"AB\")", 16),
+        ("$left(\"AB\")", 15),
+        // An array of strings keeps its unpacked dimension first, and its
+        // element's bytes after it.
+        ("$size(A)", 2),
+        ("$left(A)", 0),
+        ("$unpacked_dimensions(A)", 1),
+        ("$dimensions(A)", 2),
+        ("$size(A, 2)", 16),
+        ("$left(A, 2)", 15),
+        ("$size(A[1])", 32),
+        ("$left(A[1])", 31),
+        ("$dimensions(A[1])", 1),
+        // A character of a string is a byte.
+        ("$size(S[1])", 8),
+        ("string_size(S)", 24),
+        ("string_size(E)", 8),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            DataType::int(),
+            "{expression}"
+        );
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "$bits(S)").to_i128(), Some(24));
+    assert_eq!(eval_sv(&scope, "$bits(E)").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "$size(S) == $bits(S)").to_i128(), Some(1));
+    // The type `string` alone has no dimension: one element, as `$size`
+    // reads a type with none.
+    assert_eq!(eval_sv(&scope, "$size(string)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "$dimensions(string)").to_i128(), Some(0));
+    // A dimension past the one the string gives is an error.
+    for expression in ["$size(S, 2)", "$size(S, 0)", "$size(S, 4'bx)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        assert!(!diagnostics.messages().is_empty(), "{expression}");
+    }
+    // A string variable has no value to read: the call is typed `int`
+    // without a value, a variable's initializer type-checks, and a constant
+    // expression reports the variable.
+    assert_eq!(typed_sv(&scope, "$size(v)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "$dimensions(v)"), DataType::int());
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "$size(v)", &mut diagnostics).is_none());
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("`v` is a variable")),
+        "{:?}",
+        diagnostics.messages()
+    );
+    // In a branch a known condition leaves, the call is typed and not
+    // evaluated.
+    for expression in ["1 ? 4 : $size(S, 1)", "1 ? 4 : $size(v)"] {
+        let mut diagnostics = Diagnostics::new();
+        let ty = typed_sv_diags(&scope, expression, &mut diagnostics);
+        assert_eq!(ty.bit_width(), Some(32), "{expression}: {ty}");
+        assert!(diagnostics.messages().is_empty(), "{expression}");
+    }
+}
+
+/// The container's own bounds, counts and length of an array of strings are
+/// read from its type, not from the first string: a fixed array that is a
+/// variable and an empty queue still answer, and a skipped arm still checks
+/// the dimension it names without reading the string (#523).
+#[test]
+fn array_queries_of_strings_read_the_container_without_its_contents() {
+    let scope = scope_of_sv(
+        r#"string words[2:4], s;
+           localparam string Q[$] = '{}, R[$] = '{"abc"};
+           localparam string S = "abc";
+           function automatic int f();
+               return $size(words)*100 + $left(words)*10 + $unpacked_dimensions(words);
+           endfunction"#,
+    );
+    for (expression, expected) in [
+        ("$size(Q)", 0),
+        ("$dimensions(Q)", 2),
+        ("$unpacked_dimensions(Q)", 1),
+        ("$size(R)", 1),
+        ("$dimensions(R)", 2),
+        ("$unpacked_dimensions(R)", 1),
+        ("$dimensions(words)", 2),
+        ("$unpacked_dimensions(words)", 1),
+        ("$dimensions(s)", 1),
+        ("$unpacked_dimensions(s)", 0),
+        ("$right(s)", 0),
+        ("$low(words, 2)", 0),
+        ("$increment(Q, 2)", 1),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(321));
+    for expression in ["1 ? 4 : $size(S, 2)", "0 ? 4 : $size(S, 2)"] {
+        let mut diagnostics = Diagnostics::new();
+        let _ = typed_sv_diags(&scope, expression, &mut diagnostics);
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("dimension")),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+/// `$bits`, `$clog2` and the array query functions take positional
+/// arguments, none named and none omitted, and a bare identifier with no
+/// `with` clause (IEEE 1800-2017 Annex A.8.2). Icarus Verilog 13.0 reports
+/// `` The system function `$size` has no argument called `v`. `` and
+/// `` The function $onehot0 has been called with missing/empty parameters.
+/// `` and Verilator 5.054 a syntax error. The typing layer read a named
+/// argument and a trailing comma silently; it refuses each as elaboration
+/// does, the named argument where it is written and the rest at the call
+/// (#523).
+#[test]
+fn size_queries_refuse_a_named_argument_an_omitted_one_and_a_with_clause() {
+    let scope = scope_of_sv("localparam [7:0] V = 8'h12; localparam int A[2] = '{1, 2};");
+    for (expression, named, name) in [
+        ("$clog2(.x(1))", ".x(1)", "clog2"),
+        ("$bits(.x(V))", ".x(V)", "bits"),
+        ("$size(.v(V))", ".v(V)", "size"),
+        ("$size(V, .d(1))", ".d(1)", "size"),
+        ("$dimensions(.x(A))", ".x(A)", "dimensions"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert_eq!(
+            diagnostics
+                .errors()
+                .iter()
+                .map(|e| e.message.as_str())
+                .collect::<Vec<_>>(),
+            [format!("`${name}` takes no named argument")],
+            "{expression}"
+        );
+        // The report is at the named argument alone.
+        let node = expr_sv(expression);
+        let error = &diagnostics.errors()[0];
+        let offset = node.text_range().start.as_usize();
+        let text = node.text()
+            [error.range.start.as_usize() - offset..error.range.end.as_usize() - offset]
+            .to_string();
+        assert_eq!(text, named, "{expression}");
+    }
+    for (expression, message) in [
+        ("$bits(V,)", "`$bits` takes one argument"),
+        ("$bits(,)", "`$bits` takes one argument"),
+        ("$bits(V, V)", "`$bits` takes one argument"),
+        ("$clog2(V,)", "`$clog2` takes one argument"),
+        ("$clog2(V, 2)", "`$clog2` takes one argument"),
+        ("$size(V,)", "`$size` takes one or two arguments"),
+        ("$size(,)", "`$size` takes one or two arguments"),
+        ("$size()", "`$size` takes one or two arguments"),
+        ("$size(V, 1, 2)", "`$size` takes one or two arguments"),
+        ("$dimensions(V, 1)", "`$dimensions` takes one argument"),
+        (
+            "$unpacked_dimensions(V,)",
+            "`$unpacked_dimensions` takes one argument",
+        ),
+        (
+            "$size(V) with (0)",
+            "`$size` does not accept a `with` clause",
+        ),
+        (
+            "$bits(V) with (0)",
+            "`$bits` does not accept a `with` clause",
+        ),
+        (
+            "$clog2(V) with (0)",
+            "`$clog2` does not accept a `with` clause",
+        ),
+        (
+            "$size.extra(V)",
+            "`$size` requires a bare system function identifier",
+        ),
+        (
+            "$bits.extra(V)",
+            "`$bits` requires a bare system function identifier",
+        ),
+        (
+            "$clog2[0](V)",
+            "`$clog2` requires a bare system function identifier",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        let messages: Vec<_> = diagnostics
+            .errors()
+            .iter()
+            .map(|e| e.message.as_str())
+            .collect();
+        assert_eq!(messages, [message], "{expression}");
+    }
+    // A call with no argument list at all takes none it may use.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "$bits", &mut diagnostics), None);
+    assert_eq!(
+        diagnostics.errors()[0].message,
+        "`$bits` takes one argument"
+    );
+    // The forms the functions take.
+    for expression in [
+        "$bits(V)",
+        "$clog2(V)",
+        "$size(V)",
+        "$size(V, 1)",
+        "$size(A, 2)",
+        "$dimensions(A)",
+        "$unpacked_dimensions(A)",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_some(),
+            "{expression}"
+        );
+        assert!(diagnostics.messages().is_empty(), "{expression}");
+    }
+}
+
+/// The array query functions are of IEEE 1800 alone (§20.7): in Verilog-2005
+/// each is an error at the call, as elaboration reports one.
+#[test]
+fn array_queries_require_systemverilog() {
+    let scope = scope_of("reg [7:0] r;");
+    for name in [
+        "$size",
+        "$left",
+        "$right",
+        "$high",
+        "$low",
+        "$increment",
+        "$dimensions",
+        "$unpacked_dimensions",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_diags(&scope, &format!("{name}(r)"), &mut diagnostics),
+            DataType::Error,
+            "{name}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains(&format!("`{name}` requires SystemVerilog"))),
+            "{name}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+/// A dimension that calls a function is read as the shape of the call's
+/// result where no value is asked for, and which dimension it names is then
+/// unknown: it is not dimension 1, the dynamic outer one of `a`, whose size is
+/// no constant (IEEE 1800-2017 §20.7, §11.4.11). The selected and the skipped
+/// arm both type and give their values, and the dimension is checked when a
+/// value is required.
+#[test]
+fn a_deferred_array_query_dimension_is_not_dimension_one() {
+    let scope = scope_of_sv("int a []; function automatic int dim(); return 2; endfunction");
+    for (expression, expected) in [
+        ("1 ? $size(a, dim()) : 0", 32),
+        ("0 ? 0 : $size(a, dim())", 32),
+        ("1 ? 42 : $size(a, dim())", 42),
+        ("0 ? $size(a, dim()) : 42", 42),
+        ("0 + $size(a, dim())", 32),
+        ("$size(a, 2)", 32),
+    ] {
+        assert!(typed_sv(&scope, expression).is_integral(), "{expression}");
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    // A skipped dimension still has to denote an integral value.
+    let scope_with_real = scope_of_sv(
+        "int a []; typedef int T; function automatic real dim(); return 2.0; endfunction",
+    );
+    for expression in ["1 ? 42 : $size(a, dim())", "1 ? 42 : $size(a, T)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope_with_real, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("positive constant")),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+
+    // The dimension is still checked where a value is required.
+    for expression in ["$size(a, 0 * dim())", "$size(a, dim() - 2)", "$size(a, 1)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(!diagnostics.messages().is_empty(), "{expression}");
+    }
+}
+
 /// The bits of an integral value: `$countones`, `$onehot`, `$onehot0` and
 /// `$isunknown` (IEEE 1800-2017 clause 20).
 #[test]
 fn bit_query_functions() {
     let scope = scope_of_sv("");
     assert_eq!(typed_sv(&scope, "$countones(4'hF)"), DataType::int());
-    assert_eq!(
-        typed_sv(&scope, "$onehot(4'h1)"),
-        DataType::vector(1, Sign::Unsigned)
-    );
+    assert_eq!(typed_sv(&scope, "$onehot(4'h1)"), DataType::bit());
     for (expression, expected) in [
         ("$countones(4'b1011)", 3),
         ("$countones(16'h0000)", 0),
@@ -9979,6 +11768,130 @@ fn bit_query_typing_reports_invalid_calls() {
     }
 }
 
+/// A system function has no argument of a name: `list_of_arguments` gives
+/// the named form to a function or a task of the design alone (IEEE 1800-2017
+/// Annex A.8.2), and each bit-vector query takes one positional argument.
+/// Icarus Verilog 13.0 reports `` The system function `$countones` has no
+/// argument called `x`. `` and Verilator 5.050 a syntax error. The typing
+/// layer read a named argument silently; it refuses it as elaboration does,
+/// at the argument (#522).
+#[test]
+fn bit_query_typing_rejects_a_named_argument() {
+    let scope = scope_of_sv("localparam logic [7:0] V = 8'h42;");
+    for (expression, name) in [
+        ("$countones(.x(V))", "countones"),
+        ("$onehot(.x(V))", "onehot"),
+        ("$onehot0(.x(V))", "onehot0"),
+        ("$isunknown(.x(V))", "isunknown"),
+        ("$countbits(V, .mode('1))", "countbits"),
+    ] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{expression}: {:?}",
+            diagnostics.all()
+        );
+        let [unsupported] = diagnostics.unsupported_constructs() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            unsupported.message,
+            format!("a named argument to `${name}` is not supported yet"),
+            "{expression}"
+        );
+        // The range is the named argument alone.
+        let offset = node.text_range().start.as_usize();
+        let (start, end) = unsupported.range.as_usize();
+        let text = &node.text()[start - offset..end - offset];
+        assert!(text.to_string().starts_with('.'), "{expression}: {text}");
+    }
+}
+
+/// A bit-vector query takes one argument, and a written one. The comma of
+/// `(v,)` is an omitted argument beside `v` (IEEE 1800-2017 Annex A.8.2):
+/// Icarus Verilog 13.0 reports `` The function $onehot0 has been called with
+/// missing/empty parameters. `` and Verilator 5.050 a syntax error. A data
+/// type keyword or a lone `null`, of the `chandle` type (§6.14), is no
+/// bit-stream expression: each reference refuses `$countones(int)`, Icarus
+/// Verilog 13.0 with `` Type names are not valid expressions here. ``.
+#[test]
+fn bit_query_typing_takes_one_written_argument() {
+    let scope = scope_of_sv("localparam logic [7:0] V = 8'h42;");
+    for expression in [
+        "$countones()",
+        "$countones(V,)",
+        "$countones(, V)",
+        "$countones(V, V)",
+    ] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        let every = diagnostics.all();
+        let [error] = every.as_slice() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            error.message, "`$countones` takes one argument",
+            "{expression}"
+        );
+        // The range is the whole call.
+        assert_eq!(error.range, node.text_range(), "{expression}");
+    }
+    for (expression, message) in [
+        (
+            "$countones(int)",
+            "`$countones` requires a bit-stream expression",
+        ),
+        (
+            "$isunknown(null)",
+            "`$isunknown` requires a bit-stream expression",
+        ),
+        (
+            "$countbits(int, '1)",
+            "`$countbits` requires a bit-stream expression",
+        ),
+        (
+            "$countbits(V, int)",
+            "`$countbits` requires a control bit: '0, '1, 'x or 'z",
+        ),
+        (
+            "$countbits(V, null)",
+            "`$countbits` requires a control bit: '0, '1, 'x or 'z",
+        ),
+    ] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        let every = diagnostics.all();
+        let [error] = every.as_slice() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(error.message, message, "{expression}");
+        // The range is the argument alone.
+        let offset = node.text_range().start.as_usize();
+        let (start, end) = error.range.as_usize();
+        let text = &node.text()[start - offset..end - offset];
+        assert!(
+            ["int", "null"].contains(&&*text.to_string()),
+            "{expression}: {text}"
+        );
+    }
+}
+
 /// `$countbits` counts the bits of a value that have one of the values its
 /// control bits name, `'0`, `'1`, `'x` and `'z`, and gives an `int` (IEEE
 /// 1800-2017 §20.9).
@@ -10024,7 +11937,7 @@ fn countbits_typing_reports_invalid_calls() {
         ("$countbits()", "takes a value and one or more control bits"),
         ("$countbits(v, , '1)", "takes no empty argument"),
         ("$countbits(v, '1,)", "takes no empty argument"),
-        ("$countbits(v, 0.5)", "needs an integral argument"),
+        ("$countbits(v, 0.5)", "requires a control bit"),
         ("$countbits(0.5, '1)", "requires a bit-stream expression"),
         (
             "$countbits(v, '1) with (item)",
@@ -10054,15 +11967,16 @@ fn countbits_typing_reports_invalid_calls() {
 
 /// Every control of `$countbits` is checked, whatever order the controls
 /// stand in: a control without a constant value leaves the result unknown
-/// and does not end the check of the rest.
+/// and does not end the check of the rest, and a real control is refused
+/// where it is written.
 #[test]
 fn countbits_typing_checks_every_control() {
     let scope = scope_of_sv("localparam logic [7:0] v = 8'h42; int idx;");
     for (expression, reason) in [
         ("$countbits(v, idx, missing)", "missing"),
         ("$countbits(v, missing, idx)", "missing"),
-        ("$countbits(v, idx, 1.5)", "needs an integral argument"),
-        ("$countbits(v, 1.5, idx)", "needs an integral argument"),
+        ("$countbits(v, idx, 1.5)", "requires a control bit"),
+        ("$countbits(v, 1.5, idx)", "requires a control bit"),
     ] {
         let mut diagnostics = Diagnostics::new();
         typed_sv_diags(&scope, expression, &mut diagnostics);
@@ -10076,6 +11990,45 @@ fn countbits_typing_checks_every_control() {
         );
     }
     assert_eq!(typed_sv(&scope, "$countbits(v, idx, '1)"), DataType::int());
+}
+
+/// A control of `$countbits` is one of `'0`, `'1`, `'x` and `'z` (IEEE
+/// 1800-2017 §20.9): a real or a string is none of them, an error at the
+/// control bit where it is written. Icarus Verilog 13.0 refuses the call and
+/// Verilator converts the real, the disagreement
+/// `docs/elaboration-coverage.md` records; the standard is with Icarus
+/// Verilog, so the typing layer reports it as elaboration does.
+#[test]
+fn countbits_typing_rejects_a_control_that_is_no_control_bit_at_the_control() {
+    let scope = scope_of_sv(
+        "localparam logic [7:0] v = 8'h42; localparam real R = 1.5; localparam string S = \"ab\";",
+    );
+    for (expression, control) in [
+        ("$countbits(v, 0.5)", "0.5"),
+        ("$countbits(v, R)", "R"),
+        ("$countbits(v, '1, S)", "S"),
+        ("$countbits(v, 2.5, '1)", "2.5"),
+    ] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        let every = diagnostics.all();
+        let [error] = every.as_slice() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            error.message, "`$countbits` requires a control bit: '0, '1, 'x or 'z",
+            "{expression}"
+        );
+        let offset = node.text_range().start.as_usize();
+        let (start, end) = error.range.as_usize();
+        let text = &node.text()[start - offset..end - offset];
+        assert_eq!(text, control, "{expression}");
+    }
 }
 
 /// A string literal control reads by its low bit with or without
@@ -10171,132 +12124,241 @@ fn constant_system_functions_typing_match_the_name_as_written() {
     assert_eq!(eval_sv(&scope, "$ln(1)"), Value::Real(0.0));
 }
 
-/// An unpacked operand of `$countbits` is a deferred feature, reported at
-/// the operand and not as an invalid design.
+/// The bit-vector queries and `$countbits` read a fixed-size unpacked value
+/// of bit-stream types as one stream: the bits of each element of an array
+/// from the left bound of its outermost range on, and of each member of a
+/// struct as declared, through the aggregates among them (IEEE 1800-2017
+/// §20.9, §6.24.3). `$countones` counts the bits that are one, `$onehot` and
+/// `$onehot0` ask whether exactly one or at most one bit is, `$isunknown`
+/// whether any bit is `x` or `z`, and a bit that is `x` or `z` is not one.
+/// The result has the type it has of an integral operand.
 #[test]
-fn countbits_typing_reports_an_unpacked_operand_as_unsupported() {
-    let scope = scope_of_sv("localparam int A[2] = '{1, 2};");
-    let mut diagnostics = Diagnostics::new();
-    assert_eq!(
-        eval_sv_diags(&scope, "$countbits(A, '1)", &mut diagnostics),
-        None
+fn bit_vector_queries_read_a_fixed_size_unpacked_value() {
+    let scope = scope_of_sv(
+        "localparam int A[2] = '{1, 2}; \
+         localparam int O[2] = '{0, 4}; localparam int T[2] = '{1, 1}; \
+         localparam logic L[2] = '{1'b0, 1'bx}; localparam logic Z[2] = '{1'b1, 1'bz}; \
+         localparam logic [3:0] V[2] = '{4'b1x01, 4'bz0z1}; \
+         localparam byte B[3] = '{1, 0, 0}; \
+         localparam int M[2][2] = '{'{5, 6}, '{7, 8}}; \
+         typedef struct packed { logic [3:0] x; logic [3:0] y; } cell_t; \
+         localparam cell_t C[2] = '{8'hA5, 8'h3C}; \
+         typedef struct { byte a; bit [3:0] b; } s_t; \
+         localparam s_t S = '{a: 8'd5, b: 4'h3}; \
+         typedef struct { byte a; logic [3:0] b; } w_t; localparam w_t X = '{a: 8'd5, b: 4'bx010}; \
+         localparam s_t R[2] = '{'{0, 4'h1}, '{0, 4'h2}}; \
+         typedef struct { int i; bit b[2]; } u_t; localparam u_t U = '{3, '{1, 0}}; \
+         typedef enum logic [1:0] { e0, e1, e2 } e_t; localparam e_t E[2] = '{e1, e2};",
     );
-    assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
-    let [unsupported] = diagnostics.unsupported_constructs() else {
-        panic!("{:?}", diagnostics.all());
-    };
-    assert_eq!(
-        unsupported.message,
-        "`$countbits` of an unpacked value is not supported yet"
-    );
-    // The range is the operand `A`, one character, and not the whole call.
-    let (start, end) = unsupported.range.as_usize();
-    assert_eq!(end - start, 1);
-}
-
-/// An unpacked operand of each bit-vector query is a form iapyx has yet to
-/// read, reported at the operand and not as an invalid design: as `$countbits`
-/// reads it, and as elaboration reports it.
-#[test]
-fn bit_query_typing_reports_an_unpacked_operand_as_unsupported() {
-    let scope = scope_of_sv("localparam int A[2] = '{1, 2};");
-    for (expression, name) in [
-        ("$countones(A)", "countones"),
-        ("$onehot(A)", "onehot"),
-        ("$onehot0(A)", "onehot0"),
-        ("$isunknown(A)", "isunknown"),
+    for (expression, ty) in [
+        ("$countones(A)", DataType::int()),
+        ("$countbits(A, '1)", DataType::int()),
+        ("$onehot(A)", DataType::bit()),
+        ("$onehot0(A)", DataType::bit()),
+        ("$isunknown(A)", DataType::bit()),
     ] {
-        let mut diagnostics = Diagnostics::new();
-        assert_eq!(
-            eval_sv_diags(&scope, expression, &mut diagnostics),
-            None,
-            "{expression}"
-        );
-        assert!(
-            diagnostics.errors().is_empty(),
-            "{expression}: {:?}",
-            diagnostics.all()
-        );
-        let [unsupported] = diagnostics.unsupported_constructs() else {
-            panic!("{expression}: {:?}", diagnostics.all());
-        };
-        assert_eq!(
-            unsupported.message,
-            format!("`${name}` of an unpacked value is not supported yet"),
-            "{expression}"
-        );
-        // The range is the operand `A`, one character, and not the whole call.
-        let (start, end) = unsupported.range.as_usize();
-        assert_eq!(end - start, 1, "{expression}");
+        assert_eq!(typed_sv(&scope, expression), ty, "{expression}");
+    }
+    for (expression, expected) in [
+        ("$countones(A)", 2),
+        ("$onehot(A)", 0),
+        ("$onehot0(A)", 0),
+        ("$isunknown(A)", 0),
+        ("$countbits(A, '1)", 2),
+        ("$countbits(A, '0)", 62),
+        ("$countbits(A, 'x, 'z)", 0),
+        ("$onehot(O)", 1),
+        ("$onehot0(O)", 1),
+        ("$onehot(T)", 0),
+        ("$onehot0(T)", 0),
+        ("$isunknown(L)", 1),
+        ("$isunknown(Z)", 1),
+        ("$countones(L)", 0),
+        ("$onehot0(L)", 1),
+        ("$countones(V)", 3),
+        ("$countbits(V, 'x)", 1),
+        ("$countbits(V, 'z)", 2),
+        ("$onehot0(V)", 0),
+        ("$onehot(B)", 1),
+        ("$onehot0(B)", 1),
+        ("$countbits(B, '1)", 1),
+        ("$countones(M)", 8),
+        ("$countones(M[1])", 4),
+        ("$countones(C)", 8),
+        ("$onehot0(C)", 0),
+        ("$countones(S)", 4),
+        ("$isunknown(S)", 0),
+        ("$countones(X)", 3),
+        ("$isunknown(X)", 1),
+        ("$countbits(X, 'x)", 1),
+        ("$countones(R)", 2),
+        ("$isunknown(R)", 0),
+        ("$countones(U)", 3),
+        ("$countones(E)", 2),
+        ("$onehot(E[0])", 1),
+        ("{$onehot(O), 1'b1}", 3),
+        ("$countones(A) + $countbits(A, '1)", 4),
+        ("($onehot(O) ? 5 : 6)", 5),
+        ("($isunknown(L) ? 5 : 6)", 5),
+    ] {
+        let value = eval_sv(&scope, expression);
+        assert_eq!(value.to_i128(), Some(expected), "{expression}");
     }
 }
 
-/// An unpacked aggregate may be deferred only when all its elements and
-/// members have fixed-size bit-stream types (IEEE 1800-2017 §6.24.3, §20.9).
+/// In a constant function the queries read a local array, an argument, a
+/// local of two dimensions and a row of it, a struct local, an array of
+/// structs and a member of one of its elements, an array of enum elements,
+/// and a local array an assignment gives a value, as they read a constant
+/// of the scope (IEEE 1800-2017 §20.9, §6.24.3).
+#[test]
+fn bit_vector_queries_read_an_unpacked_value_in_a_constant_function() {
+    let scope = scope_of_sv(
+        "typedef struct { byte a; bit [3:0] b[2]; } s_t; \
+         typedef enum logic [1:0] { e0, e1, e2 } e_t; \
+         function automatic int bq_local(); int L[3] = '{3, 5, 6}; return $countones(L); endfunction \
+         function automatic int bq_arg(input int a[2]); return $countbits(a, '0, '1); endfunction \
+         function automatic int bq_row(); int M[2][2] = '{'{5, 6}, '{7, 8}}; \
+             return $countones(M) * 10 + $countones(M[1]); endfunction \
+         function automatic int bq_struct(); s_t S = '{a: 8'h03, b: '{4'h1, 4'hF}}; \
+             return $countones(S) * 10 + $isunknown(S); endfunction \
+         function automatic int bq_logic(); logic L[2] = '{1'bx, 1'b0}; \
+             return $isunknown(L) * 10 + $onehot0(L); endfunction \
+         function automatic int bq_enum(); e_t E[2] = '{e1, e2}; \
+             return $countones(E) * 10 + $onehot(E); endfunction \
+         function automatic int bq_structs(); s_t R[2] = '{'{0, '{4'h1, 4'h2}}, '{0, '{4'h4, 4'h8}}}; \
+             return $isunknown(R) * 100 + $onehot(R[0].b[0]) * 10 + $countones(R); endfunction \
+         function automatic int bq_loop(); int L[4] = '{0, 0, 0, 0}; int n = 0; \
+             for (int i = 0; i < 4; i++) begin L[i] = i + 1; n = n * 10 + $countones(L); end \
+             return n; endfunction",
+    );
+    for (call, expected) in [
+        ("bq_local()", 6),
+        ("bq_arg('{10, 12})", 64),
+        ("bq_row()", 84),
+        ("bq_struct()", 70),
+        ("bq_logic()", 11),
+        ("bq_enum()", 20),
+        ("bq_structs()", 14),
+        ("bq_loop()", 1245),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+/// The queries are typed where no value is read, as where one is: in a call
+/// a constant does not run and in the initializer of a runtime variable an
+/// unpacked operand gives the type of the result and no diagnostic, and an
+/// aggregate with a member that is of no bit-stream type is an error at the
+/// operand there too (IEEE 1800-2017 §20.9, §6.24.3).
+#[test]
+fn bit_vector_queries_of_an_unpacked_value_are_typed_where_no_value_is_read() {
+    for (item, name, typed) in [
+        ("localparam int R = 1 ? 0 : f();", "R", Some(0)),
+        (
+            "int R = $countones(N) + $onehot0(N) + $isunknown(N) + $countbits(N, '1);",
+            "R",
+            None,
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); int L[2] = '{{1, 2}}; \
+             return $countones(L) + $isunknown(L); endfunction \
+             int N[2] = '{{1, 2}}; {item} endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            scope
+                .get(name)
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+    let source = "module m;\nstruct { real r; } A[2]; int R = $countones(A);\nendmodule\n";
+    let (_, diagnostics) = module_reporting_sv(source);
+    assert_eq!(
+        diagnostics.messages(),
+        ["`$countones` requires a bit-stream expression"]
+    );
+}
+
+/// A bit-stream aggregate, fixed-size or dynamically sized, gives the same
+/// result types as an integral operand. An aggregate containing a
+/// non-bit-stream element or member is an error at the operand (IEEE
+/// 1800-2017 §6.24.3, §20.9).
 #[test]
 fn bit_query_typing_checks_the_types_inside_aggregate_operands() {
     for (declaration, valid) in [
         ("localparam int A[2] = '{1, 2};", true),
         ("localparam real A[2] = '{1.5, 3.0};", false),
-        (r#"localparam string A[2] = '{"a", "bc"};"#, false),
         ("typedef real row_t[2]; row_t A[2];", false),
         ("chandle A[2];", false),
         ("event A[2];", false),
         ("struct { real r; } A;", false),
         ("struct { real r; } A[2];", false),
-        ("struct { string s[2]; int i; } A;", false),
         ("struct { int i; bit b[2]; } A;", true),
         ("struct { int i; bit b[2]; } A[2];", true),
         ("int A[2][2];", true),
         ("union packed { int i; int j; } A[2];", true),
         ("union { int i; int j; } A;", false),
-        ("int A[];", false),
-        ("int A[$];", false),
-        ("int A[int];", false),
-        ("struct { int i[]; } A;", false),
+        ("real A[$];", false),
+        ("real A[];", false),
+        ("real A[int];", false),
+        ("struct { string s; real r; } A;", false),
+        ("int A[$];", true),
+        ("int A[];", true),
+        ("int A[int];", true),
+        ("int A[*];", true),
+        ("localparam string A = \"ab\";", true),
+        ("localparam string A[2] = '{\"a\", \"bc\"};", true),
+        ("struct { string s[2]; int i; } A;", true),
+        ("struct { int q[$]; } A[2];", true),
+        ("typedef int queue_t[$]; queue_t A[2];", true),
     ] {
         let scope = scope_of_sv(declaration);
-        for (expression, name) in [
-            ("$countbits(A, '1)", "countbits"),
-            ("$countones(A)", "countones"),
-            ("$onehot(A)", "onehot"),
-            ("$onehot0(A)", "onehot0"),
-            ("$isunknown(A)", "isunknown"),
+        for (expression, name, read) in [
+            ("$countbits(A, '1)", "countbits", DataType::int()),
+            ("$countones(A)", "countones", DataType::int()),
+            ("$onehot(A)", "onehot", DataType::bit()),
+            ("$onehot0(A)", "onehot0", DataType::bit()),
+            ("$isunknown(A)", "isunknown", DataType::bit()),
         ] {
-            let node = expr_sv(expression);
             let mut diagnostics = Diagnostics::new();
-            assert_eq!(
-                typed_sv_diags(&scope, expression, &mut diagnostics),
-                DataType::Error,
-                "{declaration}: {expression}"
-            );
-            let diagnostic = if valid {
-                assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
-                let [unsupported] = diagnostics.unsupported_constructs() else {
-                    panic!("{declaration}: {expression}: {:?}", diagnostics.all());
-                };
-                assert_eq!(
-                    unsupported.message,
-                    format!("`${name}` of an unpacked value is not supported yet")
-                );
-                unsupported
-            } else {
+            let typed = typed_sv_diags(&scope, expression, &mut diagnostics);
+            if valid {
+                assert_eq!(typed, read, "{declaration}: {expression}");
                 assert!(
-                    diagnostics.unsupported_constructs().is_empty(),
+                    diagnostics.all().is_empty(),
                     "{declaration}: {expression}: {:?}",
                     diagnostics.all()
                 );
-                let [error] = diagnostics.errors() else {
-                    panic!("{declaration}: {expression}: {:?}", diagnostics.all());
-                };
-                assert_eq!(
-                    error.message,
-                    format!("`${name}` requires a bit-stream expression")
-                );
-                error
+                continue;
+            }
+            assert_eq!(typed, DataType::Error, "{declaration}: {expression}");
+            let node = expr_sv(expression);
+            assert!(
+                diagnostics.unsupported_constructs().is_empty(),
+                "{declaration}: {expression}: {:?}",
+                diagnostics.all()
+            );
+            let [error] = diagnostics.errors() else {
+                panic!("{declaration}: {expression}: {:?}", diagnostics.all());
             };
+            assert_eq!(
+                error.message,
+                format!("`${name}` requires a bit-stream expression"),
+                "{declaration}: {expression}"
+            );
+            // The range is the operand `A`, and not the whole call.
             let offset = node.text_range().start.as_usize();
-            let (start, end) = diagnostic.range.as_usize();
+            let (start, end) = error.range.as_usize();
             let text = &node.text()[start - offset..end - offset];
             assert_eq!(text, "A", "{declaration}: {expression}");
         }
@@ -10344,6 +12406,213 @@ fn bit_query_typing_reports_a_real_operand_at_the_operand() {
             [error.range.start.as_usize() - offset..error.range.end.as_usize() - offset];
         assert_eq!(text, operand, "{expression}");
     }
+}
+
+/// `$onehot`, `$onehot0` and `$isunknown` return a `bit` (IEEE 1800-2017
+/// §20.9) of a packed and of an unpacked operand alike.
+#[test]
+fn bit_predicates_return_a_two_state_bit_of_each_operand() {
+    let scope = scope_of_sv("localparam int A[2] = '{1, 2}; localparam logic [3:0] V = 4'b1x01;");
+    for operand in ["A", "V", "4'b0001"] {
+        for name in ["onehot", "onehot0", "isunknown"] {
+            let call = format!("${name}({operand})");
+            assert_eq!(typed_sv(&scope, &call), DataType::bit(), "{call}");
+            assert_eq!(
+                eval_sv(&scope, &format!("type({call}) == type(bit)")),
+                bit_value(true),
+                "{call}"
+            );
+            assert_eq!(
+                eval_sv(&scope, &format!("type({call}) == type(logic)")),
+                bit_value(false),
+                "{call}"
+            );
+        }
+    }
+}
+
+/// The bit-vector queries and `$countbits` read a dynamically sized
+/// bit-stream as one stream, as they read a fixed-size unpacked value (IEEE
+/// 1800-2017 §20.9, §6.24.3): the characters of a value of the string type,
+/// eight bits each and the first the most significant; the elements of a
+/// dynamic array or a queue from index 0 on; the stored values of an
+/// associative array, in any order; and the parts of an aggregate that
+/// holds any of them. An empty one holds no bit: `$onehot0` asks whether at
+/// most one bit is one, and answers 1 of it.
+#[test]
+fn bit_vector_queries_read_a_dynamically_sized_value() {
+    let scope = scope_of_sv(
+        "localparam string S = \"A\"; localparam string E = \"\"; localparam string AB = \"ab\"; \
+         localparam int Q[$] = '{1, 2}; localparam int O[$] = '{0, 4}; localparam int T[$] = '{1, 1}; \
+         localparam int D[] = '{3, 5}; localparam byte D1[] = '{1}; \
+         localparam int A[int] = '{1: 1, 2: 2}; \
+         localparam logic [1:0] W[*] = '{8'shff: 2'b1x, 8'h01: 2'bz0}; \
+         localparam logic LX[$] = '{1'bx, 1'b0}; \
+         localparam string SA[2] = '{\"a\", \"A\"}; \
+         typedef struct { string s; int i; } ss_t; localparam ss_t SS = '{s: \"A\", i: 1}; \
+         typedef struct { byte a; int q[$]; } sq_t; localparam sq_t SQ = '{a: 8'd1, q: '{1, 2}}; \
+         localparam int QD[$][2] = '{'{1, 2}, '{4, 8}}; \
+         localparam int DS[2][] = '{'{1, 2}, '{4, 8}}; \
+         localparam string AS[string] = '{\"k\": \"A\", \"j\": \"B\"}; \
+         localparam int ED[] = '{}; localparam int EQ[$] = '{}; localparam int EA[int] = '{};",
+    );
+    for (expression, ty) in [
+        ("$countones(S)", DataType::int()),
+        ("$countbits(Q, '1)", DataType::int()),
+        ("$onehot(D)", DataType::bit()),
+        ("$onehot0(A)", DataType::bit()),
+        ("$isunknown(AS)", DataType::bit()),
+    ] {
+        assert_eq!(typed_sv(&scope, expression), ty, "{expression}");
+    }
+    for (expression, expected) in [
+        ("$countones(S)", 2),
+        ("$countbits(S, '0)", 6),
+        ("$onehot(S)", 0),
+        ("$onehot0(S)", 0),
+        ("$isunknown(S)", 0),
+        ("$countones(E)", 0),
+        ("$onehot(E)", 0),
+        ("$onehot0(E)", 1),
+        ("$countbits(E, '1)", 0),
+        ("$countbits(E, '0)", 0),
+        ("$isunknown(E)", 0),
+        ("$countones(AB)", 6),
+        ("$countones(Q)", 2),
+        ("$onehot(Q)", 0),
+        ("$onehot0(Q)", 0),
+        ("$countbits(Q, '0)", 62),
+        ("$isunknown(Q)", 0),
+        ("$onehot(O)", 1),
+        ("$onehot0(O)", 1),
+        ("$onehot(T)", 0),
+        ("$onehot0(T)", 0),
+        ("$countones(D)", 4),
+        ("$onehot(D1)", 1),
+        ("$onehot0(D1)", 1),
+        ("$countones(A)", 2),
+        ("$countones(W)", 1),
+        ("$countbits(W, 'x, 'z)", 2),
+        ("$onehot(W)", 1),
+        ("$onehot0(W)", 1),
+        ("$isunknown(W)", 1),
+        ("$isunknown(LX)", 1),
+        ("$countones(LX)", 0),
+        ("$onehot0(LX)", 1),
+        ("$countbits(LX, 'x)", 1),
+        ("$countbits(LX, '0)", 1),
+        ("$countones(SA)", 5),
+        ("$countones(SS)", 3),
+        ("$isunknown(SS)", 0),
+        ("$countones(SQ)", 3),
+        ("$countones(QD)", 4),
+        ("$countones(DS)", 4),
+        ("$countones(AS)", 4),
+        ("$countones(ED)", 0),
+        ("$onehot0(ED)", 1),
+        ("$isunknown(EQ)", 0),
+        ("$countbits(EA, '0)", 0),
+        ("$countones(Q[0])", 1),
+        ("$isunknown(LX[0])", 1),
+        ("$countbits(LX[1], '0)", 1),
+        ("$countones(SA[1])", 2),
+        ("$onehot(SA[1])", 0),
+        ("$countones(SS.s)", 2),
+        ("{$onehot(O), 1'b1}", 3),
+        ("$countones(S) + $countones(Q)", 4),
+        ("($isunknown(LX) ? 5 : 6)", 5),
+    ] {
+        let value = eval_sv(&scope, expression);
+        assert_eq!(value.to_i128(), Some(expected), "{expression}");
+    }
+}
+
+/// In a constant function the queries read a string local and a string
+/// argument, a queue and a dynamic array as a `push_back`, a `pop_front`, a
+/// `pop_back`, a `delete` and a `new` leave them, an associative array whose
+/// entries writes and a `delete` give, and a member of a struct, as they
+/// read a constant of the scope (IEEE 1800-2017 §20.9, §6.24.3).
+#[test]
+fn bit_vector_queries_read_a_dynamically_sized_value_in_a_constant_function() {
+    let scope = scope_of_sv(
+        "typedef struct { string s; int q[$]; } s_t; \
+         function automatic int bq_string(input string s); return $countones(s) * 10 + $onehot0(s); endfunction \
+         function automatic int bq_queue(); int q[$]; q.push_back(1); q.push_back(2); return $countones(q); endfunction \
+         function automatic int bq_pop(); int q[$] = '{3, 7, 9}; q.pop_front(); void'(q.pop_back()); \
+             return $countones(q) * 10 + q.size(); endfunction \
+         function automatic int bq_delete(); int d[] = '{3, 5}; d.delete(); \
+             return $onehot0(d) * 10 + $countones(d) + $isunknown(d); endfunction \
+         function automatic int bq_new(); int d[]; d = new[2]; d[0] = 1; d[1] = 3; \
+             return $countones(d) * 10 + $isunknown(d); endfunction \
+         function automatic int bq_assoc(); int a[string]; a[\"b\"] = 1; a[\"a\"] = 2; a[\"c\"] = 4; a.delete(\"c\"); \
+             return $countones(a) * 10 + a.num(); endfunction \
+         function automatic int bq_struct(); s_t S; S.s = \"A\"; S.q = '{1, 2}; return $countones(S); endfunction \
+         function automatic int bq_loop(); int q[$]; \
+             for (int i = 0; i < 3; i++) q.push_back(i + 1); return $countones(q); endfunction \
+         function automatic int bq_countbits(input int a[string]); \
+             return $countbits(a, '1) * 100 + $countbits(a, '0) * 10 + $isunknown(a); endfunction",
+    );
+    for (call, expected) in [
+        ("bq_string(\"A\")", 20),
+        ("bq_string(\"\")", 1),
+        ("bq_queue()", 2),
+        ("bq_pop()", 31),
+        ("bq_delete()", 10),
+        ("bq_new()", 30),
+        ("bq_assoc()", 22),
+        ("bq_struct()", 4),
+        ("bq_loop()", 4),
+        ("bq_countbits('{\"x\": 1, \"y\": 2})", 820),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+/// The queries are typed where no value is read, as where one is: in a call
+/// a constant does not run and in the initializer of a runtime variable a
+/// dynamically sized operand gives the type of the result and no diagnostic
+/// (IEEE 1800-2017 §20.9, §6.24.3).
+#[test]
+fn bit_vector_queries_of_a_dynamically_sized_value_are_typed_where_no_value_is_read() {
+    for (item, name, typed) in [
+        ("localparam int R = 1 ? 0 : f();", "R", Some(0)),
+        (
+            "int R = $countones(S) + $onehot0(Q) + $isunknown(D) + $countbits(A, '1);",
+            "R",
+            None,
+        ),
+    ] {
+        let source = format!(
+            "module m; typedef struct {{ int q[$]; }} h_t; \
+             function automatic int f(); string s = \"A\"; int q[$]; h_t h; q.push_back(1); h.q = q; \
+             return $countones(s) + $isunknown(h) + $countbits(q, '0); endfunction \
+             localparam string S = \"A\"; localparam int Q[$] = '{{1, 2}}; localparam int D[] = '{{3, 5}}; \
+             localparam int A[int] = '{{1: 1, 2: 2}}; {item} endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            scope
+                .get(name)
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+}
+
+/// A string literal is an unsigned integral constant (§5.9).
+#[test]
+fn bit_queries_read_a_string_literal_as_an_integral_value() {
+    assert_eq!(
+        eval_sv(&MapScope::new(), "$countones(\"ab\")").to_i128(),
+        Some(6)
+    );
 }
 
 // ---- operators of IEEE 1800 (§11.4) -----------------------------------------------
@@ -11165,6 +13434,21 @@ fn method_errors_point_at_the_method_or_its_argument() {
         ("N.next(1,)", "takes 0 or 1 arguments, not 2", 0..10),
         ("N.prev(1,)", "takes 0 or 1 arguments, not 2", 0..10),
         ("N.next(.N(1))", "takes no named argument", 7..12),
+        (
+            "S.len() with (1)",
+            "`len` does not accept a `with` clause",
+            8..16,
+        ),
+        (
+            "S.compare(T) with (S)",
+            "`compare` does not accept a `with` clause",
+            13..21,
+        ),
+        (
+            "N.next() with (1)",
+            "`next` does not accept a `with` clause",
+            9..17,
+        ),
     ] {
         let node = expr_sv(text);
         let mut diagnostics = Diagnostics::new();
@@ -11527,9 +13811,9 @@ fn string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments(
         ),
         (
             "string s = \"abc\";",
-            "nothing();",
-            "nothing();",
-            "a call of `nothing` in a constant function",
+            "missing(s);",
+            "missing",
+            "`missing` is not a function this scope knows",
         ),
     ] {
         for (open, close) in [("", ""), ("begin", "end")] {
@@ -11539,11 +13823,7 @@ fn string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments(
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -11558,17 +13838,13 @@ fn string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments(
         }
     }
 
-    // A statement that is an expression of another kind is still not read,
-    // and a call that gives no value in a context that needs none is typed.
-    let source = "module m; function automatic int f(); string s = \"ab\"; void'(nothing()); return s.len(); endfunction \
+    // A statement that is an expression of any other kind is still not
+    // read: a cast to `void` of what is no call.
+    let source = "module m; function automatic int f(); string s = \"ab\"; void'(s); return s.len(); endfunction \
                   function void nothing(); endfunction localparam int R = f(); endmodule";
     let parse = Language::SystemVerilog.parse(source);
     assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = scope_reporting_of(&parse);
     assert!(scope.get("R").and_then(Binding::value).is_none());
     let [unsupported] = diagnostics.unsupported_constructs() else {
         panic!("{:?}", diagnostics.all());
@@ -11577,7 +13853,672 @@ fn string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments(
         unsupported.message,
         "an expression as a statement of a constant function is not supported yet"
     );
+    assert_eq!(
+        &parse.source()[unsupported.range.start.as_usize()..unsupported.range.end.as_usize()],
+        "void'(s);"
+    );
     assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+}
+
+/// A call of a function is a statement of a constant function (IEEE
+/// 1800-2017 §13.4, A.6.10): `f(x);`, `void'(f(x));` and `f;` run the
+/// function as a call read for a value runs, and the value it gives is done
+/// without. A function declared `void` is called this way alone: read for
+/// a value, its call is an error at the call. The arguments are read in the
+/// types of the ports, and what the callee reports is reported where it
+/// stands.
+#[test]
+fn a_call_of_a_function_is_a_statement_of_a_constant_function() {
+    let scope = scope_of_sv(
+        "function automatic void bump(); endfunction \
+         function automatic void check(input int a); int y = 1 / a; endfunction \
+         function automatic int give(input int a); return a + 1; endfunction \
+         function automatic int twice(input int a = 4); return a * 2; endfunction \
+         function automatic int statements(); \
+           int s = 0; bump(); void'(check(5)); give(1); void'(give(2)); return s + 7; \
+         endfunction \
+         function automatic int named(); bump; twice; return 1; endfunction \
+         function automatic int looped(); \
+           int s = 0; for (int i = 0; i < 3; i++) begin void'(give(i)); s = s + i; end \
+           return s; \
+         endfunction \
+         function automatic int branch(input int c); \
+           if (c) bump(); else void'(give(1)); return 2; \
+         endfunction \
+         function automatic int popped(); \
+           int q[$] = '{3, 7, 9}; q.pop_front(); void'(q.pop_back()); return q.size() * 10 + q[0]; \
+         endfunction \
+         function automatic int nested(input int a[2]); return a[0] * 10 + a[1]; endfunction \
+         function automatic int through(); nested('{1, 2}); return 5; endfunction \
+         localparam int S = statements(); localparam int N = named(); localparam int L = looped(); \
+         localparam int T = twice(); localparam int B1 = branch(1); localparam int B0 = branch(0); \
+         localparam int P = popped(); localparam int R = through();",
+    );
+    for (name, expected) in [
+        ("S", 7),
+        ("N", 1),
+        ("L", 3),
+        ("T", 8),
+        ("B1", 2),
+        ("B0", 2),
+        ("P", 17),
+        ("R", 5),
+    ] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+    // The name of a function declared `void` has the type `void`, and no
+    // value, where a statement calls it; a value read of its call is an
+    // error at the call.
+    assert_eq!(typed_sv(&scope, "void'(bump())"), DataType::Void);
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "bump()", &mut diagnostics),
+        DataType::Void
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+}
+
+#[test]
+fn function_call_statements_require_systemverilog() {
+    let source = "module m;
+        function integer g(input integer x); g = x + 1; endfunction
+        function integer f(input integer x); begin g(x); f = x; end endfunction
+        localparam integer R = f(7); endmodule";
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let (scope, diagnostics) = module_reporting_in(language, source);
+        let result = scope.get("R").and_then(Binding::value);
+        if language.is_systemverilog() {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            assert_eq!(result.and_then(Value::to_i128), Some(7));
+        } else {
+            assert!(result.is_none());
+            let [error] = diagnostics.errors() else {
+                panic!("{diagnostics:?}");
+            };
+            assert!(error
+                .message
+                .contains("a call of `g` in a constant function"));
+            assert_eq!(
+                &source[error.range.start.as_usize()..error.range.end.as_usize()],
+                "g(x);"
+            );
+        }
+    }
+}
+
+fn assert_call_diagnostic(source: &str, at: &str, message: &str) {
+    let (scope, diagnostics) = module_reporting_sv(source);
+    let [error] = diagnostics.errors() else {
+        panic!("{source}: {diagnostics:?}");
+    };
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{diagnostics:?}"
+    );
+    assert!(error.message.contains(message), "{source}: {error:?}");
+    assert_eq!(
+        &source[error.range.start.as_usize()..error.range.end.as_usize()],
+        at
+    );
+    assert!(scope.get("R").and_then(Binding::value).is_none());
+}
+
+#[test]
+fn untaken_call_statements_check_the_callee_body_without_running_it() {
+    for call in ["sink;", "sink();"] {
+        let source = format!(
+            "module m;
+            function automatic int sink(); return absent; endfunction
+            function automatic int f(input int c); if (c) {call} return 7; endfunction
+            localparam int R = f(0); endmodule"
+        );
+        assert_call_diagnostic(&source, "absent", "`absent` is not a name this scope knows");
+        let scope = scope_of_sv(&format!(
+            "function automatic int sink(); return sink(); endfunction
+             function automatic int f(input int c); if (c) {call} return 7; endfunction
+             localparam int R = f(0);"
+        ));
+        assert_eq!(eval_sv(&scope, "R").to_i128(), Some(7));
+    }
+}
+
+/// A comma that ends the list of arguments of a call written as a statement
+/// of a constant function is an argument the call leaves out, as it is in a
+/// call read for a value (IEEE 1800-2017 A.6.10): `f(x,);` and
+/// `void'(f(x,));`, whether the statement runs or not. The argument left
+/// out takes the default of its port. After the last argument the function
+/// takes it is one argument too many, an error at the call, and after a
+/// named argument it is refused at the comma.
+#[test]
+fn a_trailing_comma_in_a_call_statement_of_a_constant_function_is_an_argument_left_out() {
+    const FUNCTIONS: &str = "function automatic int give(input int a); return a + 1; endfunction
+        function automatic int pair(input int a = 1, input int b = 2); return a + b; endfunction";
+    for c in [0, 1] {
+        for call in ["pair(5,)", "pair(,)"] {
+            for statement in [
+                format!("{call};"),
+                format!("void'({call});"),
+                format!("if (c) {call};"),
+                format!("if (c) void'({call});"),
+            ] {
+                let scope = scope_of_sv(&format!(
+                    "{FUNCTIONS}
+                     function automatic int f(input int c); {statement} return 7; endfunction
+                     localparam int R = f({c});"
+                ));
+                assert_eq!(
+                    eval_sv(&scope, "R").to_i128(),
+                    Some(7),
+                    "{statement} with c = {c}"
+                );
+            }
+        }
+        for (call, at, message) in [
+            ("give(1,)", "give(1,)", "`give` takes at most 1 argument"),
+            (
+                "pair(5, 6,)",
+                "pair(5, 6,)",
+                "`pair` takes at most 2 arguments",
+            ),
+            (
+                "pair(.a(5),)",
+                ",",
+                "a positional argument cannot follow a named argument",
+            ),
+        ] {
+            for statement in [
+                format!("{call};"),
+                format!("void'({call});"),
+                format!("if (c) {call};"),
+                format!("if (c) void'({call});"),
+            ] {
+                let source = format!(
+                    "module m;
+                    {FUNCTIONS}
+                    function automatic int f(input int c); {statement} return 7; endfunction
+                    localparam int R = f({c}); endmodule"
+                );
+                assert_call_diagnostic(&source, at, message);
+            }
+        }
+    }
+}
+
+#[test]
+fn unevaluated_call_arguments_report_pattern_errors_at_the_pattern() {
+    for (decl, stmt) in [
+        ("int", "void'(sink('{1}));"),
+        ("int", "if (sink('{1}) + 1) return 8;"),
+        ("localparam int", "if (0) sink('{1});"),
+        ("localparam int", "repeat (0) void'(sink('{1}));"),
+        (
+            "localparam int",
+            "if (0) begin int local_value; return local_value + sink('{1}); end",
+        ),
+    ] {
+        let source = format!(
+            "module m;
+            function automatic int sink(input int a[2]); return a[0]; endfunction
+            function automatic int f(); {stmt} return 7; endfunction
+            {decl} R = f(); endmodule"
+        );
+        assert_call_diagnostic(
+            &source,
+            "'{1}",
+            "the assignment pattern has 1 value, and `int $ [0:1]` has 2 elements",
+        );
+    }
+}
+
+/// What a call of a function as a statement of a constant function reports,
+/// and where (IEEE 1800-2017 §13.4, A.6.10): a task and a system task are
+/// not called from a constant function, the arguments are checked as those
+/// of any call, a function declared `void` gives no value, a statement that
+/// is not a call of a function is not read, and recursion has an end.
+#[test]
+fn call_statements_of_a_constant_function_report_what_breaks_a_rule() {
+    let decls = "task automatic t(input int a); endtask";
+    for (locals, statement, target, kind, message) in [
+        (
+            "string s = \"a\";",
+            "give(s);",
+            "s",
+            "error",
+            "the argument `a` of `give` is a value of type `string`, and the port has type `int`",
+        ),
+        (
+            "string s = \"a\";",
+            "void'(give(s));",
+            "s",
+            "error",
+            "the argument `a` of `give` is a value of type `string`, and the port has type `int`",
+        ),
+        (
+            "int x = 0;",
+            "give(1, 2);",
+            "give(1, 2)",
+            "error",
+            "`give` takes at most 1 argument",
+        ),
+        (
+            "int x = 0;",
+            "t(x);",
+            "t",
+            "error",
+            "`t` is not a function this scope knows",
+        ),
+        (
+            "int x = 0;",
+            "$display(x);",
+            "$display(x);",
+            "error",
+            "a call of `$display` in a constant function",
+        ),
+        (
+            "int x = 0;",
+            "x = bump();",
+            "bump()",
+            "error",
+            "`bump()` is a value of type `void`, and the target has type `int`",
+        ),
+        (
+            "int x = 0;",
+            "void'(x);",
+            "void'(x);",
+            "unsupported",
+            "an expression as a statement of a constant function is not supported yet",
+        ),
+        (
+            "int x = 0;",
+            "void'($clog2(3));",
+            "void'($clog2(3));",
+            "unsupported",
+            "an expression as a statement of a constant function is not supported yet",
+        ),
+        (
+            "int x = 0;",
+            "again();",
+            "again()",
+            "error",
+            "constant functions call one another deeper than",
+        ),
+        (
+            "int x = 0;",
+            "again;",
+            "again()",
+            "error",
+            "constant functions call one another deeper than",
+        ),
+        (
+            "int x = 0;",
+            "check(V);",
+            "V",
+            "error",
+            "`V` is a variable: a constant expression may only read parameters",
+        ),
+    ] {
+        for (open, close) in [("", ""), ("begin", "end")] {
+            let source = format!(
+                "module m; {decls} int V; \
+                 function automatic void bump(); endfunction \
+                 function automatic void check(input int a); endfunction \
+                 function automatic int give(input int a); return a + 1; endfunction \
+                 function automatic void again(); again(); endfunction \
+                 function automatic int f(); {open} {locals} {statement} return 1; {close} endfunction \
+                 localparam int R = f(); endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+            let (scope, diagnostics) = scope_reporting_of(&parse);
+            assert!(
+                scope.get("R").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            let text = |range: &iapyx_syntax::TextRange| {
+                &parse.source()[range.start.as_usize()..range.end.as_usize()]
+            };
+            let reported = match kind {
+                "error" => diagnostics
+                    .errors()
+                    .first()
+                    .unwrap_or_else(|| panic!("{source}: {:?}", diagnostics.all())),
+                _ => diagnostics
+                    .unsupported_constructs()
+                    .first()
+                    .unwrap_or_else(|| panic!("{source}: {:?}", diagnostics.all())),
+            };
+            assert!(
+                reported.message.contains(message),
+                "{source}: {:?}",
+                diagnostics.all()
+            );
+            assert_eq!(text(&reported.range), target, "{source}: {reported:?}");
+            match kind {
+                "error" => assert!(diagnostics.unsupported_constructs().is_empty(), "{source}"),
+                _ => assert!(diagnostics.errors().is_empty(), "{source}"),
+            }
+        }
+    }
+}
+
+/// The rules of the body of a constant function that need neither a type
+/// nor a scope are those of any function and of any loop (IEEE 1800 §12.8,
+/// §13.4, §13.4.1), decided once for this reader and for elaboration: a
+/// `break` and a `continue` outside a loop and a `return` without a value
+/// are errors where they stand, in a statement that does not run and in a
+/// call that is not made too, as both references refuse them. A `break` and
+/// a `continue` in a loop and a `return` with a value are read.
+#[test]
+fn a_constant_function_reports_a_jump_outside_a_loop_and_a_return_without_a_value() {
+    for (statement, reported, message) in [
+        (
+            "break;",
+            "break;",
+            "a `break` outside a loop in a constant function",
+        ),
+        (
+            "continue;",
+            "continue;",
+            "a `continue` outside a loop in a constant function",
+        ),
+        (
+            "if (0) break;",
+            "break;",
+            "a `break` outside a loop in a constant function",
+        ),
+        (
+            "return;",
+            "return;",
+            "a `return` without a value in a constant function",
+        ),
+        (
+            "if (0) return;",
+            "return;",
+            "a `return` without a value in a constant function",
+        ),
+    ] {
+        for (prefix, call) in [("", "f()"), ("if (0)", "f()"), ("", "1 ? 0 : f()")] {
+            let source = format!(
+                "function automatic int f(); {prefix} {statement} return 1; endfunction \
+                 localparam int R = {call};"
+            );
+            let (found, at) = one_diagnostic(&source);
+            assert!(found.contains(message), "{source}: {found}");
+            assert_eq!(at, reported, "{source}: {found}");
+        }
+    }
+    let scope = scope_of_sv(
+        "function automatic int f(input int n); int s = 0; \
+         for (int i = 0; i < 4; i++) begin if (i == 2) continue; if (i == n) break; s = s + i; end \
+         if (n == 1) return s; return -1; endfunction",
+    );
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "f(1)", &mut diagnostics).and_then(|value| value.to_i128()),
+        Some(0)
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "f(9)", &mut diagnostics).and_then(|value| value.to_i128()),
+        Some(-1)
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+}
+
+/// A call of a function as a statement of a constant function is typed
+/// where no value is read (IEEE 1800-2017 §13.4): in the untaken arm of a
+/// branch of a constant call, with its arguments checked in the types of
+/// the ports, and in the initializer of a variable that is not a constant.
+#[test]
+fn call_statements_are_typed_where_no_value_is_read() {
+    // A call statement is checked as a call read for a value is: what the
+    // body declares is reported whether or not the arm runs, and the type of
+    // an argument where the statement runs.
+    for (locals, arms, taken, message) in [
+        (
+            "int x = 0;",
+            "if (c) begin give(1, 2); end",
+            1,
+            "`give` takes at most 1 argument",
+        ),
+        (
+            "int x = 0;",
+            "if (c) begin give(1, 2); end",
+            0,
+            "`give` takes at most 1 argument",
+        ),
+        (
+            "int x = 0; string s = \"a\";",
+            "if (c) begin void'(give(s)); end",
+            1,
+            "the argument `a` of `give` is a value of type `string`, and the port has type `int`",
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int give(input int a); return a + 1; endfunction \
+             function automatic int f(input int c); {locals} {arms} return x + 7; endfunction \
+             localparam int U = f({taken}); endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            scope.get("U").and_then(Binding::value).is_none(),
+            "{source}"
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.all());
+        };
+        assert!(error.message.contains(message), "{source}: {error:?}");
+    }
+    // The initializer of a variable that is not a constant types the
+    // statements of the call without running them.
+    let scope = scope_of_sv(
+        "function automatic void bump(); endfunction \
+         function automatic int give(input int a); return a + 1; endfunction \
+         function automatic int g(); int x = 0; if (x) begin bump(); void'(give(1)); end return 3; endfunction \
+         int uninitialized = g();",
+    );
+    assert!(scope.get("uninitialized").is_some());
+    // A statement of an arm that is not run is read as a call too.
+    let scope = scope_of_sv(
+        "function automatic void bump(); endfunction \
+         function automatic int give(input int a); return a + 1; endfunction \
+         function automatic int f(input int c); int x = 0; \
+           if (c) begin bump(); void'(give(1)); end return 7; endfunction \
+         localparam int T = f(1); localparam int V = f(0);",
+    );
+    assert_eq!(eval_sv(&scope, "T").to_i128(), Some(7));
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "V", &mut diagnostics).and_then(|value| value.to_i128()),
+        Some(7)
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+}
+
+/// An assignment pattern as an actual argument of a call takes the type of
+/// the formal argument it is passed to (IEEE 1800-2017 §10.9, §13.5), as an
+/// initializer takes the type of what it initializes: one value per
+/// element or member, each converted to its type, a keyed, a replicated, a
+/// nested and a `default` pattern, a pattern for a dynamic array, a queue,
+/// an associative array and a packed value, and the default value of an
+/// omitted argument.
+#[test]
+fn an_assignment_pattern_is_read_as_an_argument_of_a_call() {
+    let scope = scope_of_sv(
+        "typedef struct { int x; int y; } pair_t; \
+         function automatic int fixed(input int a[2]); return a[0] * 10 + a[1]; endfunction \
+         function automatic int record(input pair_t p); return p.x * 10 + p.y; endfunction \
+         function automatic int dynamic(input int a[]); \
+           int t = 0; foreach (a[i]) t = t * 10 + a[i]; return t + 1000 * a.size(); \
+         endfunction \
+         function automatic int line(input int q[$]); \
+           int t = 0; foreach (q[i]) t = t * 10 + q[i]; return t + 1000 * q.size(); \
+         endfunction \
+         function automatic int lookup(input int a[string]); return a.num() * 100 + a[\"x\"]; endfunction \
+         function automatic int by_default(input int a[2] = '{3, 4}); return a[0] * 10 + a[1]; endfunction \
+         function automatic int keyed_default(input int a[2] = '{0: 5, default: 1}); return a[0] * 10 + a[1]; endfunction \
+         function automatic int rows(input int a[2][2]); \
+           return a[0][0] * 1000 + a[0][1] * 100 + a[1][0] * 10 + a[1][1]; \
+         endfunction \
+         function automatic int inner(); return fixed('{3, 4}); endfunction \
+         function automatic int twice(input int a[2]); return fixed(a) + 100 * fixed('{7, 8}); endfunction \
+         function automatic int method(); \
+           int q[$][2]; q.push_back('{5, 6}); \
+           return q.size() * 100 + q[0][0] * 10 + q[0][1]; \
+         endfunction \
+         function automatic int nibble(input logic [3:0] v); return v; endfunction \
+         function automatic int bits_of(input bit b[2]); return b[0] * 10 + b[1]; endfunction \
+         localparam int A = fixed('{1, 2}); localparam int B = fixed('{1: 8, default: 7}); \
+         localparam int C = record('{y: 6, x: 5}); localparam int D = dynamic('{1, 2, 3}); \
+         localparam int E = line('{1, 2}); localparam int F = lookup('{\"x\": 5}); \
+         localparam int G = by_default(); localparam int H = keyed_default(); \
+         localparam int I = inner(); localparam int J = twice('{1, 2}); localparam int K = method(); \
+         localparam int L = rows('{'{1, 2}, '{3, 4}}); localparam int M = rows('{default: 0, 1: '{5, 6}}); \
+         localparam int N = nibble('{1'b1, 1'b0, 1'b1, 1'b1}); localparam int O = bits_of('{1, 1}); \
+         localparam int P = fixed('{2{9}}); localparam int Q = fixed('{1.9, 8'h12}); \
+         localparam int R = fixed(.a('{4, 5}));",
+    );
+    for (name, expected) in [
+        ("A", 12),
+        ("B", 78),
+        ("C", 56),
+        ("D", 3123),
+        ("E", 2012),
+        ("F", 105),
+        ("G", 34),
+        ("H", 51),
+        ("I", 34),
+        ("J", 7812),
+        ("K", 156),
+        ("L", 1234),
+        ("M", 56),
+        ("N", 0b1011),
+        ("O", 11),
+        ("P", 99),
+        ("Q", 38),
+        ("R", 45),
+    ] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+}
+
+/// An assignment pattern as an actual argument of a call reports what
+/// breaks a rule where it is written (IEEE 1800-2017 §10.9): a wrong count
+/// at the pattern, an unknown member at the member and a pattern for a type
+/// that has no parts at the pattern.
+#[test]
+fn an_assignment_pattern_as_an_argument_reports_what_breaks_a_rule() {
+    let scope = scope_of_sv(
+        "typedef struct { int x; int y; } pair_t; \
+         function automatic int fixed(input int a[2]); return a[0] * 10 + a[1]; endfunction \
+         function automatic int record(input pair_t p); return p.x * 10 + p.y; endfunction \
+         function automatic int scalar(input int a); return a; endfunction",
+    );
+    for (text, construct, message) in [
+        (
+            "fixed('{1, 2, 3})",
+            "'{1, 2, 3}",
+            "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
+        ),
+        (
+            "fixed('{2: 1})",
+            "2",
+            "the index `2` is outside `[0:1]`, the declared range of `int $ [0:1]`",
+        ),
+        (
+            "record('{x: 1, z: 2})",
+            "z",
+            "`z` does not name a member of",
+        ),
+        (
+            "record('{1, 2, 3})",
+            "'{1, 2, 3}",
+            "the assignment pattern has 3 values, and",
+        ),
+        (
+            "scalar('{1})",
+            "'{1}",
+            "the assignment pattern has 1 value, and `int` has 32 elements",
+        ),
+    ] {
+        let node = expr_sv(text);
+        let mut diagnostics = Diagnostics::new();
+        let value = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+            evaluator.evaluate(&node, None)
+        });
+        assert_eq!(value, None, "{text}");
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{text}: {:?}", diagnostics.all());
+        };
+        assert!(error.message.contains(message), "{text}: {error:?}");
+        let offset = node.text_range().start.as_usize();
+        assert_eq!(
+            &node.text()
+                [error.range.start.as_usize() - offset..error.range.end.as_usize() - offset],
+            construct,
+            "{text}: {error:?}"
+        );
+    }
+    // The default value of an omitted argument is a pattern read in the
+    // type of the port, and what breaks a rule in it is reported there.
+    let source =
+        "module m; function automatic int give(input int a = '{1}); return a; endfunction \
+                  localparam int R = give(); endmodule";
+    let (scope, diagnostics) = module_reporting_sv(source);
+    assert!(scope.get("R").and_then(Binding::value).is_none());
+    let [error] = diagnostics.errors() else {
+        panic!("{:?}", diagnostics.all());
+    };
+    assert!(
+        error
+            .message
+            .contains("the assignment pattern has 1 value, and `int` has 32 elements"),
+        "{error:?}"
+    );
+    assert_eq!(
+        &source[error.range.start.as_usize()..error.range.end.as_usize()],
+        "'{1}"
+    );
+    assert!(diagnostics.unsupported_constructs().is_empty());
+}
+
+/// An assignment pattern as an actual argument of a call is typed where no
+/// value is read (IEEE 1800-2017 §10.9, §13.4): in a call of an untaken arm
+/// of a constant call and in the initializer of a variable that is not a
+/// constant, each value in the type of its element or member.
+#[test]
+fn an_assignment_pattern_as_an_argument_is_typed_where_no_value_is_read() {
+    let source = "module m; typedef struct { int x; int y; } pair_t; \
+                  function automatic int fixed(input int a[2]); return a[0] * 10 + a[1]; endfunction \
+                  function automatic int member(input pair_t p); return p.y; endfunction \
+                  function automatic int f(input int c); int x = 0; \
+                    if (c) begin x = fixed('{1, 2}); x = x + member('{1, 2}); end \
+                    return x + 7; \
+                  endfunction \
+                  int k; int V = fixed('{1, k}); int Y = member('{k, 2}); \
+                  localparam int U = f(0); endmodule";
+    let (scope, diagnostics) = module_reporting_sv(source);
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+    assert_eq!(
+        scope
+            .get("U")
+            .and_then(Binding::value)
+            .and_then(|value| value.to_i128()),
+        Some(7)
+    );
+    for name in ["V", "Y"] {
+        assert!(scope.get(name).and_then(Binding::value).is_none(), "{name}");
+        assert!(scope.get(name).is_some(), "{name}");
+    }
+    assert_eq!(typed_sv(&scope, "V"), DataType::int());
+    assert_eq!(typed_sv(&scope, "Y"), DataType::int());
 }
 
 /// A method that writes its string gives no value (IEEE 1800-2017 §6.16.2,
@@ -11694,11 +14635,7 @@ fn a_void_cast_has_the_type_and_no_value() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(scope.get("P").and_then(Binding::value).is_none(), "{text}");
         let [error] = diagnostics.errors() else {
             panic!("{text}: {:?}", diagnostics.all());
@@ -12045,19 +14982,29 @@ fn a_string_operand_makes_a_concatenation_a_string() {
     assert_eq!(eval_sv(&scope, "{S, \"c\"} == S"), bit_value(false));
     assert_eq!(eval_sv(&scope, "{S, E} == \"ab\""), bit_value(true));
     assert_eq!(eval_sv(&scope, "{E, \"x\"} != \"x\""), bit_value(false));
-    assert_eq!(hex(&eval_sv(&scope, "24'({S, \"c\"})")), "24'h616263");
     assert_eq!(
         eval_sv(&scope, "int'({S, \"c\"})"),
         Value::int(0x616263, 32, Sign::Signed)
     );
-    assert_eq!(hex(&eval_sv(&scope, "16'({\"\", S})")), "16'h6162");
+    assert_eq!(
+        eval_sv(&scope, "shortint'({\"\", S})"),
+        Value::int(0x6162, 16, Sign::Signed)
+    );
     assert_eq!(
         eval_in_sv(&scope, "{S, \"c\"}", "string s").as_str(),
         Some("abc")
     );
     assert_eq!(
-        eval_in_sv(&scope, "24'({S, \"c\"})", "logic [23:0] v").to_i128(),
+        eval_in_sv(&scope, "int'({S, \"c\"})", "logic [23:0] v").to_i128(),
         Some(0x616263)
+    );
+    // The operand of a size cast shall be an integral expression (IEEE
+    // 1800-2017 §6.24.1): a string is none, as Icarus Verilog 13.0 refuses
+    // `24'({S, "c"})`, and a cast to an integer type converts it.
+    one_error_at(
+        "localparam string S = \"ab\"; localparam V = 24'({S, \"c\"});",
+        "({S, \"c\"})",
+        "the operand of a size cast shall be an integral value, and this is a string",
     );
     // A string literal alone stands for its bytes, and an integral value
     // without a string operand is joined as bits.
@@ -12195,7 +15142,7 @@ fn a_string_concatenation_in_a_constant_function() {
          return t.len(); endfunction \
          function automatic int sc_compare(input string a); string t; t = {a, \"c\"}; \
          return (t == \"abc\") * 10 + (t == a); endfunction \
-         function automatic int sc_cast(input string a); return 24'({a, \"c\"}); endfunction \
+         function automatic int sc_cast(input string a); return shortint'({a, \"c\"}); endfunction \
          function automatic int sc_named_cast(input string a); return int'({a, \"c\"}); endfunction \
          function automatic int sc_literal(input string a); string t; t = {\"x\", a}; return t.getc(0); endfunction \
          function automatic int sc_whole(input string a); string t; t = {a, \"cd\"}; t = {t}; \
@@ -12219,7 +15166,7 @@ fn a_string_concatenation_in_a_constant_function() {
         ("sc_member()", 3),
         ("sc_element()", 3),
         ("sc_compare(S)", 10),
-        ("sc_cast(S)", 0x616263),
+        ("sc_cast(S)", 0x6263),
         ("sc_named_cast(S)", 6382179),
         ("sc_literal(S)", 120),
         ("sc_whole(S)", 41),
@@ -12614,6 +15561,214 @@ fn clog2_reads_a_real_operand() {
     }
 }
 
+/// An `x` or a `z` bit of an integral argument reads 0 where a mathematical
+/// function or a conversion makes the value a real (IEEE 1364-2005 §4.8.2,
+/// §17.11, §17.4; IEEE 1800-2017 §6.12.2, §20.8, §20.4). Icarus
+/// Verilog 13.0 and Verilator 5.054 print `$ln(8'hx1)` as 0, `$ln(X)` for
+/// `localparam X = 4'bx010` as 0.693147, `$itor(8'hx1)` as 1 and `$itor(X)`
+/// as 2; Verilator 5.054 prints the bits of 2.0 for `$realtobits(X)`, where
+/// Icarus Verilog 13.0 refuses to evaluate it. The same conversion is read
+/// by a real operator and by a cast to `real` (IEEE 1800-2017 §6.24.1),
+/// which print 1.5 for `8'hx1 + 0.5` and 2 for `real'(X)`. Measured with
+/// `tools/oracle` on 2026-12-19; `docs/elaboration-coverage.md` records the
+/// one disagreement.
+#[test]
+fn mathematical_functions_and_conversions_read_an_unknown_bit_as_zero() {
+    let scope = scope_of_sv("localparam X = 4'bx010;");
+    for (call, expected) in [
+        ("$ln(8'hx1)", 0.0),
+        ("$ln(X)", 2f64.ln()),
+        ("$itor(8'hx1)", 1.0),
+        ("$itor(X)", 2.0),
+        ("$pow(X, 3)", 8.0),
+        ("8'hx1 + 0.5", 1.5),
+        ("real'(X)", 2.0),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, call, &mut diagnostics);
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(value, Some(Value::Real(expected)), "{call}");
+    }
+    let mut diagnostics = Diagnostics::new();
+    let value = eval_sv_diags(&scope, "$realtobits(X)", &mut diagnostics);
+    assert!(
+        diagnostics.messages().is_empty(),
+        "{:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(
+        value,
+        Some(Value::int(2.0f64.to_bits() as i128, 64, Sign::Unsigned))
+    );
+}
+
+/// A string parameter is no number (IEEE 1800-2017 §20.4, §20.8 take a
+/// numeric argument, and §6.16 a string is not an integral value): each
+/// mathematical function and each conversion reports the argument and gives
+/// no value. Verilator 5.054 refuses each with an internal error; Icarus
+/// Verilog 13.0 reads the bytes of the string for `$ln`, `$itor` and
+/// `$rtoi` and refuses the two conversions of the bits, which
+/// `docs/elaboration-coverage.md` records. A string literal stands for the
+/// unsigned constant of its bytes (IEEE 1364-2005 §2.6.1), which both
+/// references read.
+#[test]
+fn a_string_parameter_is_no_argument_of_a_mathematical_function_or_a_conversion() {
+    let scope = scope_of_sv("localparam string S = \"abc\";");
+    for (call, need) in [
+        ("$ln(S)", "needs an integral or a real argument"),
+        ("$itor(S)", "needs an integral argument"),
+        ("$rtoi(S)", "needs an integral or a real argument"),
+        ("$realtobits(S)", "needs an integral or a real argument"),
+        ("$bitstoreal(S)", "needs an integral argument"),
+    ] {
+        let function = call.split('(').next().unwrap();
+        let expected = [format!("`{function}` {need}, and this is a string")];
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        assert_eq!(diagnostics.messages(), expected, "{call}");
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::Error,
+            "{call}"
+        );
+        assert_eq!(diagnostics.messages(), expected, "{call}");
+    }
+    assert_eq!(
+        eval_sv(&scope, "$ln(\"abc\")"),
+        Value::Real(6382179f64.ln())
+    );
+    assert_eq!(eval_sv(&scope, "$itor(\"abc\")"), Value::Real(6382179.0));
+}
+
+/// `$itor` takes an integer (IEEE 1364-2005 §17.4; IEEE 1800-2017 §20.4): a
+/// real argument is an error at the argument, and the call gives no value
+/// in a value read and in a type read alike. Icarus Verilog 13.0 rounds the
+/// argument to the nearest integer, 3 for `$itor(R)` with `localparam real
+/// R = 2.5`, and Verilator 5.054 stops with an internal error; the standard
+/// is followed, and `docs/elaboration-coverage.md` records the
+/// disagreement. `$rtoi` and `$realtobits` take the real.
+#[test]
+fn itor_takes_an_integer_and_reports_a_real_argument() {
+    let scope = scope_of_sv("localparam real R = 2.5;");
+    for call in ["$itor(R)", "$itor(2.5)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        assert_eq!(
+            diagnostics.messages(),
+            ["`$itor` needs an integral argument, and this is a real"],
+            "{call}"
+        );
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::Error,
+            "{call}"
+        );
+        assert_eq!(
+            diagnostics.messages(),
+            ["`$itor` needs an integral argument, and this is a real"],
+            "{call}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "$rtoi(R)").to_i128(), Some(2));
+    assert_eq!(
+        eval_sv(&scope, "$realtobits(R)").to_u128(),
+        Some(2.5f64.to_bits() as u128)
+    );
+    assert_eq!(eval_sv(&scope, "$itor(3)"), Value::Real(3.0));
+}
+
+/// A type parameter is a type, not a value (IEEE 1800-2017 §6.20.3), and a
+/// data type written as an argument is one too: each mathematical function
+/// and each conversion reports the argument and gives no value, where a
+/// value is asked for and where only the type is. Both references refuse
+/// it, Icarus Verilog 13.0 with `Type names are not valid expressions here`
+/// and Verilator 5.054 with `Data type used where a non-data type is
+/// expected`.
+#[test]
+fn a_type_is_no_argument_of_a_mathematical_function_or_a_conversion() {
+    let scope = scope_of_sv("parameter type T = logic [3:0];");
+    for (call, need) in [
+        ("$ln(T)", "needs an integral or a real argument"),
+        ("$itor(T)", "needs an integral argument"),
+        ("$rtoi(T)", "needs an integral or a real argument"),
+        ("$realtobits(T)", "needs an integral or a real argument"),
+        ("$bitstoreal(T)", "needs an integral argument"),
+        ("$ln(int)", "needs an integral or a real argument"),
+        ("$itor(int)", "needs an integral argument"),
+    ] {
+        let function = call.split('(').next().unwrap();
+        let expected = [format!("`{function}` {need}, and this is a type")];
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        assert_eq!(diagnostics.messages(), expected, "{call}");
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::Error,
+            "{call}"
+        );
+        assert_eq!(diagnostics.messages(), expected, "{call}");
+    }
+}
+
+/// A mathematical function and a conversion take positional arguments and
+/// a bare identifier (IEEE 1800-2017 Annex A.8.2): a named argument is an
+/// error at the argument, an omitted argument, a trailing comma and another
+/// count at the call, and the call gives no value. Icarus Verilog 13.0 and
+/// Verilator 5.054 refuse each, the first with `The system function $ln has
+/// no argument called x`.
+#[test]
+fn a_mathematical_function_and_a_conversion_refuse_a_malformed_call() {
+    let scope = scope_of_sv("localparam real R = 2.5;");
+    for (call, message) in [
+        ("$ln(.x(1.0))", "`$ln` takes no named argument"),
+        ("$itor(.x(1))", "`$itor` takes no named argument"),
+        ("$rtoi(.r(R))", "`$rtoi` takes no named argument"),
+        ("$ln(1,)", "`$ln` takes one argument"),
+        ("$ln(,)", "`$ln` takes one argument"),
+        ("$ln()", "`$ln` takes one argument"),
+        ("$ln(1, 2)", "`$ln` takes one argument"),
+        ("$pow(2)", "`$pow` takes two arguments"),
+        ("$pow(2, 3, 4)", "`$pow` takes two arguments"),
+        ("$pow(2,)", "`$pow` takes two arguments"),
+        ("$itor(1, 2)", "`$itor` takes one argument"),
+        ("$ln(1.0) with (1)", "`$ln` does not accept a `with` clause"),
+        (
+            "$ln.extra(1.0)",
+            "`$ln` requires a bare system function identifier",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        assert_eq!(diagnostics.messages(), [message], "{call}");
+    }
+    // The parser rejects the reserved method name after a dot (#547).
+    let parsed = Language::SystemVerilog.parse("module m; localparam X = $ln.with(1.0); endmodule");
+    assert!(!parsed.is_ok(), "{}", parsed.render("expr.sv"));
+}
+
 /// A constant function returns from inside a loop, runs the `else` of an
 /// `if` whose condition is unknown, reads only the branch of `?:` that the
 /// condition selects, and reads its free names where it was declared.
@@ -12762,6 +15917,49 @@ fn a_call_in_a_local_initializer_counts_toward_the_call_depth() {
         .any(|message| message.contains("deeper than 1")));
 }
 
+#[test]
+fn unused_defaults_preserve_the_callers_evaluation_budget() {
+    let scope = scope_of_sv(
+        "function automatic int count(input int n);
+             int k = 0; repeat (n) k++; return k;
+         endfunction
+         function automatic int g(input int n);
+             if (n == 0) return 0; return 1 + g(n-1);
+         endfunction
+         function automatic int f(input int x=count(200), input int y={count(20){1'b0}}, input int z=g(10));
+             return x;
+         endfunction",
+    );
+    // count(200) exceeds the budget. count(20) fits once, and typing the
+    // replication also needs its count. The last default calls a helper
+    // whose value would exceed the recursion limit.
+    let options = Options {
+        max_steps: 70,
+        max_call_depth: 4,
+        ..Options::default()
+    };
+    for (call, expected) in [("f(count(20), 8, 9)", 20), ("0 && f(1, 8, 9)", 0)] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::with_options(&scope, &mut diagnostics, options)
+            .evaluate(&expr_sv(call), None);
+        assert!(diagnostics.is_empty(), "{call}: {:?}", diagnostics.all());
+        assert_eq!(value.and_then(|v| v.to_i128()), Some(expected), "{call}");
+    }
+    for (call, limit) in [
+        ("f(, 8, 9)", "did not finish within 70 statements"),
+        ("f(1, 8)", "deeper than 4 levels"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::with_options(&scope, &mut diagnostics, options)
+            .evaluate(&expr_sv(call), None);
+        assert!(value.is_none(), "{call}");
+        assert!(
+            diagnostics.messages().iter().any(|m| m.contains(limit)),
+            "{call}: {:?}",
+            diagnostics.all()
+        );
+    }
+}
 #[test]
 fn constant_function_blocks_and_for_loops_restore_shadowed_locals() {
     let scope = scope_of_sv(
@@ -13128,7 +16326,7 @@ fn inside_beside_a_string_reports_what_cannot_compare() {
         one_error_at(source, operand, beside);
     }
     one_error_at(
-        "localparam string S = \"ab\"; localparam int A[2] = '{1, 2}; localparam R = S inside {\"c\", A};",
+        "localparam string S = \"ab\"; localparam real A[2] = '{1.0, 2.0}; localparam R = S inside {\"c\", A};",
         "A",
         beside,
     );
@@ -13342,13 +16540,7 @@ fn enums_diagnose_invalid_encodings() {
         ("logic [1:0] { A=1.0 }", "integral constant"),
     ] {
         let source = format!("module m; typedef enum {declaration} e; endmodule");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("enum.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics
                 .messages()
@@ -13357,6 +16549,3191 @@ fn enums_diagnose_invalid_encodings() {
             "{declaration}: {:?}",
             diagnostics.messages()
         );
+    }
+}
+
+/// A range after a name of an enum declares a sequence of names, each the
+/// identifier with its number appended (IEEE 1800-2017 §6.19, Annex
+/// A.2.2.1): `[n]` gives `0` to `n - 1`, `[n:m]` gives `n` to `m`, in the
+/// order written, a descending range as well as an ascending one. A written
+/// value is that of the first name of the sequence and each next one is one
+/// more than the name before it; the last name is the one the next
+/// declaration continues from. Every name is a constant of the enum's type.
+#[test]
+fn enum_names_with_a_range_declare_sequences_of_names() {
+    let scope = scope_of_sv(
+        "typedef enum logic [3:0] { A[3] = 1, B, C[2:4] = 8 } seq_t; \
+         typedef enum { Z = 5, D[2], E } after_t; \
+         typedef enum { F[4:2] = 8 } down_t; \
+         typedef enum logic [1:0] { G[2'd2] = 1 } sized_t; \
+         typedef enum { H[3:3] = 4, I } one_t;",
+    );
+    let seq = DataType::Enum(EnumType {
+        base: Box::new(DataType::vector(4, Sign::Unsigned)),
+        names: vec![
+            ("A0", 1),
+            ("A1", 2),
+            ("A2", 3),
+            ("B", 4),
+            ("C2", 8),
+            ("C3", 9),
+            ("C4", 10),
+        ]
+        .into_iter()
+        .map(|(name, value)| EnumName {
+            name: name.to_owned(),
+            value: Vec4::from_u128(4, value),
+        })
+        .collect::<Vec<_>>()
+        .into(),
+    });
+    assert_eq!(scope.get("seq_t"), Some(&Binding::Type(seq.clone())));
+    assert_eq!(typed_sv(&scope, "A1"), seq);
+    assert_eq!(typed_sv(&scope, "C4"), seq);
+    assert_eq!(
+        seq.to_string(),
+        "enum logic [3:0] { A0, A1, A2, B, C2, C3, C4 }"
+    );
+    for (expression, expected) in [
+        ("A0", 1),
+        ("A2", 3),
+        ("B", 4),
+        ("C2", 8),
+        ("C4", 10),
+        ("seq_t::A2", 3),
+        ("seq_t::C3", 9),
+        ("D0", 6),
+        ("D1", 7),
+        ("E", 8),
+        ("F4", 8),
+        ("F3", 9),
+        ("F2", 10),
+        ("G0", 1),
+        ("G1", 2),
+        ("H3", 4),
+        ("I", 5),
+        ("$bits(A1)", 4),
+        ("A2 + C3", 12),
+        ("C4.next()", 1),
+        ("C2.prev()", 4),
+        ("A0.first()", 1),
+        ("C4.last()", 10),
+        ("A2.num()", 7),
+        ("I.num()", 2),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "A2.name()").as_str(), Some("A2"));
+    assert_eq!(eval_sv(&scope, "C4.name()").as_str(), Some("C4"));
+    assert_eq!(
+        typed_sv(&scope, "F3 + F2"),
+        vector(ElementType::Bit, Sign::Signed, &[Range::new(31, 0)])
+    );
+    // A local enum of a constant function declares its names the same way.
+    let scope = scope_of_sv(
+        "function automatic int f(); typedef enum { K[3] = 2 } k_t; k_t v = K2; \
+         return int'(v) + K1 + K0.num(); endfunction \
+         localparam int P = f();",
+    );
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(4 + 3 + 3));
+}
+
+#[test]
+fn enum_name_initializers_see_earlier_generated_members_in_both_scopes() {
+    let declaration = "typedef enum { K[2], J = K1 + 1 } t;";
+    for body in [
+        format!("{declaration} localparam int P = J;"),
+        format!("function automatic int f(); {declaration} return J; endfunction localparam int P = f();"),
+    ] {
+        let scope = scope_of_sv(&body);
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(2));
+    }
+}
+
+#[test]
+fn enum_name_bounds_have_the_same_diagnostics_in_both_scopes() {
+    for (bounds, at, message) in [
+        ("'1", "'1", "shall be written with integral numbers"),
+        ("2'sb11:0", "2'sb11", "shall be nonnegative"),
+        ("1:2'sb11", "2'sb11", "shall be nonnegative"),
+        ("2'sb11", "2'sb11", "shall be nonnegative"),
+        ("1'bx", "1'bx", "shall be known"),
+        ("1ns", "1ns", "shall be written with integral numbers"),
+        (
+            "0:127'h7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff",
+            "[0:127'h7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff]",
+            "declares at most 65536 names",
+        ),
+    ] {
+        let declaration = format!("typedef enum {{ A[{bounds}] }} t;");
+        one_error_at(&declaration, at, message);
+        one_error_at(
+            &format!("function automatic int f(); {declaration} return A0; endfunction localparam int P = f();"),
+            at,
+            message,
+        );
+    }
+}
+
+#[test]
+fn enum_name_ranges_accept_the_full_name_limit() {
+    let scope = scope_of_sv("typedef enum { A[65536] } t;");
+    assert_eq!(eval_sv(&scope, "A65535").to_i128(), Some(65535));
+}
+
+/// What breaks a rule in a range of an enum name is an error at the bound
+/// or at the range, as both references refuse it: a bound that is no
+/// integral number (Annex A.2.2.1 asks for `integral_number`), one that is
+/// not known, a range that names no name, one that names more names than
+/// this tool reads; a name of the sequence whose inferred value overflows
+/// the base type or follows one with unknown bits, as for a name without a
+/// range; and a name the enum declares twice, by a range or by hand.
+#[test]
+fn enum_name_ranges_report_what_breaks_a_rule_where_it_is_written() {
+    for (declaration, construct, message) in [
+        (
+            "parameter N = 2; typedef enum { A[N] = 1 } e;",
+            "N",
+            "the range of an enum name shall be written with integral numbers",
+        ),
+        (
+            "typedef enum { A[1 + 2] = 1 } e;",
+            "1 + 2",
+            "the range of an enum name shall be written with integral numbers",
+        ),
+        (
+            "typedef enum { A[-1] = 1 } e;",
+            "-1",
+            "the range of an enum name shall be written with integral numbers",
+        ),
+        (
+            "typedef enum { A[1.5] = 1 } e;",
+            "1.5",
+            "the range of an enum name shall be written with integral numbers",
+        ),
+        (
+            "typedef enum { A[2'bx] = 1 } e;",
+            "2'bx",
+            "a number of the range of an enum name shall be known",
+        ),
+        (
+            "typedef enum { A[2:1'bx] = 1 } e;",
+            "1'bx",
+            "a number of the range of an enum name shall be known",
+        ),
+        (
+            "typedef enum { A[0] = 1 } e;",
+            "[0]",
+            "the range of an enum name names no name",
+        ),
+        (
+            "typedef enum { A[65537] = 1 } e;",
+            "[65537]",
+            "the range of an enum name declares at most 65536 names",
+        ),
+        (
+            "typedef enum { A[2:65538] = 1 } e;",
+            "[2:65538]",
+            "the range of an enum name declares at most 65536 names",
+        ),
+        (
+            "typedef enum logic [1:0] { A[3] = 3 } e;",
+            "A[3] = 3",
+            "the inferred enum value overflows its base type",
+        ),
+        (
+            "typedef enum logic [1:0] { A[2] = 2'b1x } e;",
+            "A[2] = 2'b1x",
+            "cannot infer an enum value after a value with unknown bits",
+        ),
+        (
+            "typedef enum logic [1:0] { A[3] = 1, B } e;",
+            "B",
+            "the inferred enum value overflows its base type",
+        ),
+        (
+            "typedef enum logic [1:0] { A[2] = 1, B[2] = 3 } e;",
+            "B[2] = 3",
+            "the inferred enum value overflows its base type",
+        ),
+        (
+            "typedef enum { A[2] = 1, A0 = 7 } e;",
+            "A0 = 7",
+            "enum name `A0` is declared twice",
+        ),
+        (
+            r"typedef enum { \A [2], A1 = 7 } e;",
+            "A1 = 7",
+            "enum name `A1` is declared twice",
+        ),
+    ] {
+        let source = format!("module m; {declaration} endmodule");
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert_eq!(
+            diagnostics.all().len(),
+            1,
+            "{declaration}: {:?}",
+            diagnostics.messages()
+        );
+        let reported = diagnostics.all()[0].clone();
+        assert!(
+            reported.message.contains(message),
+            "{declaration}: {}",
+            reported.message
+        );
+        let range = reported.range;
+        assert_eq!(
+            &source[range.start.as_usize()..range.end.as_usize()],
+            construct,
+            "{declaration}: the range is not `{construct}`: {}",
+            reported.message
+        );
+    }
+}
+
+/// An enum with the `int` base and the names `names`, each with its value.
+fn int_enum(names: &[(&str, u128)]) -> DataType {
+    DataType::Enum(EnumType {
+        base: Box::new(DataType::int()),
+        names: names
+            .iter()
+            .map(|(name, value)| EnumName {
+                name: (*name).to_owned(),
+                value: Vec4::from_u128(32, *value),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    })
+}
+
+/// Builds the scope of a module whose header lists `ports`, with what
+/// reading the header and the body `declarations` reports.
+fn ports_reporting(ports: &str, declarations: &str) -> (MapScope, Diagnostics, String) {
+    ports_reporting_in(Language::SystemVerilog, ports, declarations)
+}
+
+fn ports_reporting_in(
+    language: Language,
+    ports: &str,
+    declarations: &str,
+) -> (MapScope, Diagnostics, String) {
+    header_reporting_in(language, &format!("({ports})"), declarations)
+}
+
+/// Builds the scope of a module whose header ends with `header`, the
+/// `#( ... )` and the `( ... )` of it, with what reading the header and the
+/// body `declarations` reports.
+fn header_reporting_in(
+    language: Language,
+    header: &str,
+    declarations: &str,
+) -> (MapScope, Diagnostics, String) {
+    let source = format!("module m{header};\n{declarations}\nendmodule\n");
+    let parse = language.parse(&source);
+    assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+    let (scope, diagnostics) = header_reporting_of(&parse);
+    (scope, diagnostics, source)
+}
+
+/// [`header_reporting_in`] for a header read as IEEE 1800.
+fn header_reporting(header: &str, declarations: &str) -> (MapScope, Diagnostics, String) {
+    header_reporting_in(Language::SystemVerilog, header, declarations)
+}
+
+/// The ports of a module's header are declared in its scope (IEEE 1364-2005
+/// §12.3.3; IEEE 1800-2017 §23.2.2.2, §23.2.2.3): each by its name, with the
+/// type it declares, its packed and unpacked dimensions, as a net or as a
+/// variable. A port is a variable when its kind is `var`, when its
+/// direction is `ref`, or when it is an output with an explicit data type
+/// and no net kind. Other ports use the default net kind. A bare name
+/// inherits the preceding declaration. A port's type answers query functions
+/// in constant expressions, where its signal value cannot be read.
+#[test]
+fn ports_of_a_module_header_are_declared_in_the_scope() {
+    let scope = scope_of_sv_ports(
+        "input logic [7:0] d, output logic [3:0] y, input a, b, c, output [15:0] z, \
+         output wire [7:0] w, output reg [7:0] r, output var logic v, inout wire io, \
+         input bit [1:0][3:0] n, input int i, input byte q [0:3], input signed [7:0] s, \
+         output int unsigned u, input wire logic [3:0] t, input logic [0:7] up, \
+         input int di = 5, output logic [7:0] dy = 8'hAB, ref int x",
+        "localparam int W = $bits(d), L = $left(d), R = $right(d), N = $bits(n), \
+         Q = $size(q), T = $bits(t), U = $left(up), V = $right(up);",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    let net = |name: &str| iapyx::typing::Resolver::is_net(&scope, name);
+    assert_eq!(ty("d"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("y"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(ty("a"), DataType::logic());
+    assert_eq!(ty("b"), DataType::logic());
+    assert_eq!(ty("c"), DataType::logic());
+    assert_eq!(ty("z"), DataType::vector(16, Sign::Unsigned));
+    assert_eq!(ty("w"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("r"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("v"), DataType::logic());
+    assert_eq!(ty("io"), DataType::logic());
+    assert_eq!(
+        ty("n"),
+        vector(
+            ElementType::Bit,
+            Sign::Unsigned,
+            &[Range::new(1, 0), Range::new(3, 0)]
+        )
+    );
+    assert_eq!(ty("i"), DataType::int());
+    assert_eq!(
+        ty("q"),
+        DataType::Array(ArrayType {
+            element: Box::new(vector(ElementType::Byte, Sign::Signed, &[])),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 3))],
+        })
+    );
+    assert_eq!(ty("s"), DataType::vector(8, Sign::Signed));
+    assert_eq!(ty("u"), vector(ElementType::Int, Sign::Unsigned, &[]));
+    assert_eq!(ty("t"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(
+        ty("up"),
+        vector(ElementType::Logic, Sign::Unsigned, &[Range::new(0, 7)])
+    );
+    assert_eq!(ty("di"), DataType::int());
+    assert_eq!(ty("dy"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("x"), DataType::int());
+    // A net is an input, an inout or an output without a data type; the rest
+    // are variables.
+    for name in [
+        "d", "y", "a", "b", "c", "z", "w", "r", "v", "io", "n", "i", "q", "s", "u", "t", "up",
+        "di", "dy", "x",
+    ] {
+        assert_eq!(
+            net(name),
+            !matches!(name, "y" | "r" | "v" | "u" | "dy" | "x"),
+            "{name}"
+        );
+    }
+    // The type of a port answers the query functions where a value is read.
+    for (name, expected) in [
+        ("W", 8),
+        ("L", 7),
+        ("R", 0),
+        ("N", 8),
+        ("Q", 4),
+        ("T", 4),
+        ("U", 0),
+        ("V", 7),
+    ] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+    assert_eq!(typed_sv(&scope, "d"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(typed_sv(&scope, "$bits(q)"), DataType::int());
+    assert_eq!(eval_sv(&scope, "$bits(q)").to_i128(), Some(32));
+    assert_eq!(eval_sv(&scope, "$high(z)").to_i128(), Some(15));
+    // A port has no value for a constant expression to read.
+    for (expression, name) in [("d", "d"), ("q[0] + 1", "q"), ("a ? 1 : 0", "a")] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, expression, &mut diagnostics).is_none());
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains(&format!(
+                    "`{name}` is a variable: a constant expression may only read parameters"
+                ))),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+#[test]
+fn port_ranges_and_input_defaults_can_call_module_functions() {
+    let scope = scope_of_sv_ports(
+        "input wire [width()-1:0] data, input logic [7:0] d = initial_value()",
+        "function automatic int width(); return initial_value() + 1; endfunction
+         function automatic int initial_value(); return 7; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "$bits(data)").to_i128(), Some(8));
+    assert_eq!(
+        scope.get("d"),
+        Some(&Binding::variable(DataType::vector(8, Sign::Unsigned)))
+    );
+}
+
+#[test]
+fn port_header_calls_read_constants_at_the_callee_declaration() {
+    let scope = scope_of_sv_ports(
+        "input logic [3:0] a, input wire [width()-1:0] d = seven()",
+        "localparam int W = 2 * $bits(a);
+         function automatic int width(); return W; endfunction
+         localparam int V = W - 1;
+         function automatic logic [7:0] seven(); return V; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "$bits(d)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "seven()").to_i128(), Some(7));
+}
+
+#[test]
+fn a_port_header_call_resolves_nested_calls_at_their_own_declarations() {
+    let scope = scope_of_sv_ports(
+        "input wire [width()-1:0] d",
+        "function automatic int width(); return nested(); endfunction
+         localparam int W = 8;
+         function automatic int nested(); return W; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "$bits(d)").to_i128(), Some(8));
+
+    for ports in ["input wire [width()-1:0] d", "input wire [7:0] d = width()"] {
+        let (_, diagnostics, source) = ports_reporting(
+            ports,
+            "function automatic int nested(); return LATE; endfunction
+             localparam int LATE = 8;
+             function automatic int width(); return nested(); endfunction",
+        );
+        assert!(
+            diagnostics.errors().iter().any(|error| {
+                error.range.start.as_usize() == source.find("LATE").unwrap()
+                    && error.message.contains("LATE")
+            }),
+            "{ports}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+#[test]
+fn port_header_functions_can_query_later_port_types() {
+    let scope = scope_of_sv_ports(
+        "input wire [first()-1:0] a, input wire [second()-1:0] b, input wire [7:0] c",
+        "localparam int W = $bits(b);
+         function automatic int first(); return W; endfunction
+         function automatic int second(); return $bits(c); endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "$bits(a)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "$bits(b)").to_i128(), Some(8));
+
+    let (_, diagnostics, _) = ports_reporting(
+        "input wire [width()-1:0] d",
+        "function automatic int width(); return $bits(d); endfunction",
+    );
+    assert!(diagnostics.has_errors(), "circular width was accepted");
+}
+
+#[test]
+fn verilog_output_port_initializers_require_constants() {
+    let ports = "input a, output reg b = a, c = a, d = 1";
+    let (_, diagnostics, source) = ports_reporting_in(Language::Verilog2005, ports, "");
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 2, "{:?}", diagnostics.messages());
+    for (error, (offset, _)) in errors.iter().zip(source.match_indices("= a")) {
+        assert_eq!(error.range.start.as_usize(), offset + 2);
+        assert_eq!(error.range.end.as_usize(), offset + 3);
+        assert!(
+            error.message.contains("constant expression"),
+            "{}",
+            error.message
+        );
+    }
+    let (_, diagnostics, _) = ports_reporting(ports, "");
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+}
+
+#[test]
+fn a_port_precedes_a_module_function_of_the_same_name() {
+    let (scope, diagnostics, source) = ports_reporting(
+        "input logic f",
+        "function automatic int f(); return 5; endfunction",
+    );
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
+    assert!(errors[0].message.contains("`f` is declared twice"));
+    assert_eq!(
+        errors[0].range.start.as_usize(),
+        source.find("f()").unwrap()
+    );
+    assert_eq!(scope.get("f"), Some(&Binding::variable(DataType::logic())));
+}
+
+#[test]
+fn a_written_net_kind_starts_a_new_port_declaration() {
+    let scope = scope_of_sv_ports(
+        "output logic [7:0] a, wire b, c, output bit [3:0] d, tri e, f",
+        "",
+    );
+    for (name, width, is_net) in [
+        ("a", 8, false),
+        ("b", 1, true),
+        ("c", 1, true),
+        ("d", 4, false),
+        ("e", 1, true),
+        ("f", 1, true),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(width),
+            "{name}"
+        );
+        assert_eq!(
+            iapyx::typing::Resolver::is_net(&scope, name),
+            is_net,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn port_direction_and_written_kind_determine_whether_a_typed_port_is_a_net() {
+    let scope = scope_of_sv_ports(
+        "input reg a, input var logic b, output event ev, next_ev",
+        "",
+    );
+    for (name, ty, is_net) in [
+        ("a", DataType::logic(), true),
+        ("b", DataType::logic(), false),
+        ("ev", DataType::Event, false),
+        ("next_ev", DataType::Event, false),
+    ] {
+        assert_eq!(scope.get(name), Some(&Binding::variable(ty)), "{name}");
+        assert_eq!(
+            iapyx::typing::Resolver::is_net(&scope, name),
+            is_net,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_typedef_can_start_a_new_port_declaration_with_an_inherited_direction() {
+    let mut scope = scope_of_sv("typedef logic [15:0] word_t;");
+    let source = "module m(output logic a, word_t b, c, var word_t d, wire word_t e, f); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut diagnostics = Diagnostics::new();
+    scope.add_ports(&common::module_decl(&parse), &mut diagnostics);
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    for (name, is_net) in [
+        ("b", false),
+        ("c", false),
+        ("d", false),
+        ("e", true),
+        ("f", true),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(16),
+            "{name}"
+        );
+        assert_eq!(
+            iapyx::typing::Resolver::is_net(&scope, name),
+            is_net,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_input_default_is_constant_and_an_output_initializer_can_read_a_signal() {
+    let scope = scope_of_sv_ports(
+        "input logic [7:0] a, b = $bits(a) == 8, output logic q = a[0]",
+        "",
+    );
+    assert!(scope.get("b").is_some());
+    assert!(scope.get("q").is_some());
+}
+
+/// The ports of a Verilog-2005 header are declared alike (IEEE 1364-2005
+/// §12.3.3): `output reg q` and `output integer n` are variables, a port
+/// written with a net type or with a range alone is a net, and a name alone
+/// is the declaration before it over again.
+#[test]
+fn ports_of_a_verilog_header_are_declared_in_the_scope() {
+    let scope = common::scope_of_ports(
+        "input [7:0] a, b, output reg [7:0] y, output [15:0] z, output integer n, \
+         input wire [3:0] w, output wire [3:0] v, input c",
+        "localparam W = $bits(a), B = $bits(b), Y = $bits(y), Z = $bits(z), N = $bits(n);",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    let net = |name: &str| iapyx::typing::Resolver::is_net(&scope, name);
+    assert_eq!(ty("a"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("b"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("y"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("z"), DataType::vector(16, Sign::Unsigned));
+    assert_eq!(ty("n"), DataType::integer());
+    assert_eq!(ty("w"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(ty("v"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(ty("c"), DataType::logic());
+    for name in ["a", "b", "z", "w", "v", "c"] {
+        assert!(net(name), "{name}");
+    }
+    for name in ["y", "n"] {
+        assert!(!net(name), "{name}");
+    }
+    for (name, expected) in [("W", 8), ("B", 8), ("Y", 8), ("Z", 16), ("N", 32)] {
+        assert_eq!(eval(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+}
+
+/// The names of an enum a module's port declaration writes as its type are
+/// constants of the enum's type in the module's scope, as a variable's are
+/// (IEEE 1800-2017 §6.19, §23.2.2): bound before a default value reads them,
+/// through an array of them and a name alone after the declaration, in a
+/// parameter and in a constant function. A port whose type is a typedef
+/// known to the scope has the typedef's type, and the typedef's names are
+/// bound once.
+#[test]
+fn enums_written_as_the_type_of_a_port_bind_their_names_in_the_scope() {
+    let scope = scope_of_sv_ports(
+        "input enum { A, B = 5, C } p, output enum logic [3:0] { D[2] = 6, F } fd[2], q, \
+         input logic [7:0] d, output enum { G = 3, H } g = H, e, \
+         input enum { K[2] } k = K1",
+        "localparam int N = B + C, M = $bits(p), K = $bits(D1), Q = $bits(fd), S = $size(fd); \
+         function automatic int f(); return B * 10 + H; endfunction \
+         localparam int FB = f();",
+    );
+    let abc = int_enum(&[("A", 0), ("B", 5), ("C", 6)]);
+    let four = DataType::Enum(EnumType {
+        base: Box::new(DataType::vector(4, Sign::Unsigned)),
+        names: [("D0", 6), ("D1", 7), ("F", 8)]
+            .into_iter()
+            .map(|(name, value)| EnumName {
+                name: name.to_owned(),
+                value: Vec4::from_u128(4, value),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    });
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(
+        scope.get("p"),
+        Some(&Binding::variable(abc.clone())),
+        "the port has the enum's type"
+    );
+    assert_eq!(
+        scope.get("B"),
+        Some(&Binding::constant(
+            abc.clone(),
+            Value::Int(Vec4::from_u128(32, 5), Sign::Signed)
+        )),
+        "a name is a constant of the enum's type"
+    );
+    assert_eq!(
+        ty("fd"),
+        DataType::Array(ArrayType {
+            element: Box::new(four.clone()),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+        })
+    );
+    assert_eq!(ty("q"), four);
+    assert_eq!(ty("g"), int_enum(&[("G", 3), ("H", 4)]));
+    assert_eq!(ty("e"), ty("g"));
+    assert_eq!(ty("k"), int_enum(&[("K0", 0), ("K1", 1)]));
+    assert_eq!(typed_sv(&scope, "d"), DataType::vector(8, Sign::Unsigned));
+    for (expression, expected) in [
+        ("A", 0),
+        ("B", 5),
+        ("C", 6),
+        ("N", 11),
+        ("M", 32),
+        ("D0", 6),
+        ("D1", 7),
+        ("F", 8),
+        ("K", 4),
+        ("Q", 8),
+        ("S", 2),
+        ("$bits(D1)", 4),
+        ("A.next()", 5),
+        ("C.prev()", 5),
+        ("p.num()", 3),
+        ("q.num()", 3),
+        ("G", 3),
+        ("H", 4),
+        ("K1", 1),
+        ("FB", 54),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert!(iapyx::typing::Resolver::is_net(&scope, "p"));
+    assert!(!iapyx::typing::Resolver::is_net(&scope, "q"));
+    // A port whose type is a typedef the scope knows before the ports are
+    // read has the typedef's type.
+    let mut scope = scope_of_sv("typedef enum { X = 3, Y } e_t;");
+    let parse = Language::SystemVerilog.parse("module m(output e_t o, input e_t i[2]);");
+    let mut diagnostics = Diagnostics::new();
+    scope.add_ports(&common::module_decl(&parse), &mut diagnostics);
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    let xy = int_enum(&[("X", 3), ("Y", 4)]);
+    assert_eq!(scope.get("o"), Some(&Binding::variable(xy.clone())));
+    assert_eq!(
+        scope.get("i"),
+        Some(&Binding::variable(DataType::Array(ArrayType {
+            element: Box::new(xy),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+        })))
+    );
+    assert_eq!(eval_sv(&scope, "Y").to_i128(), Some(4));
+}
+
+/// What breaks a rule of a port is reported where it is written: a name
+/// two ports declare, a name a port and a declaration of the body declare,
+/// the name of an enum written as a port's type and a port, a default value
+/// that is not a constant or that cannot take the port's type. A `.name`
+/// port binds nothing, a header of names declares no port, and an interface
+/// port is reported as unsupported, its names bound to no type.
+#[test]
+fn ports_of_a_module_header_report_what_breaks_a_rule_where_it_is_written() {
+    for (ports, declarations, construct, message) in [
+        (
+            "input int a, output a",
+            "",
+            "a",
+            "`a` is declared twice in this scope",
+        ),
+        (
+            "input int a",
+            "int a;",
+            "a",
+            "`a` is declared twice in this scope",
+        ),
+        (
+            "input enum { A, B } p",
+            "int A;",
+            "A",
+            "`A` is declared twice in this scope",
+        ),
+        (
+            "input enum { A, B } p, output logic A",
+            "",
+            "A",
+            "`A` is declared twice in this scope",
+        ),
+        ("inout wire q = 7", "", "7", "an inout port cannot have a default value"),
+        ("inout wire q, r = 1 + 2", "", "1 + 2", "an inout port cannot have a default value"),
+        ("wire q = 3", "", "3", "an inout port cannot have a default value"),
+        ("ref int q = 4", "", "4", "a ref port cannot have a default value"),
+        (
+            "input int a = b",
+            "",
+            "b",
+            "`b` is not a name this scope knows",
+        ),
+        (
+            "input logic a, input logic b = a",
+            "",
+            "a",
+            "`a` is a variable: a constant expression may only read",
+        ),
+        (
+            "input logic a, b = a",
+            "",
+            "a",
+            "`a` is a variable: a constant expression may only read",
+        ),
+        (
+            "input enum { A, B } s = 3",
+            "",
+            "3",
+            "`3` is a value of type `logic signed [31:0]`, and the target has type `enum int { A, B }`",
+        ),
+        (
+            "output enum { A, B } s = 3",
+            "",
+            "3",
+            "`3` is a value of type `logic signed [31:0]`, and the target has type `enum int { A, B }`",
+        ),
+    ] {
+        let (scope, diagnostics, source) = ports_reporting(ports, declarations);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0].message.contains(message),
+            "{source}: {}",
+            errors[0].message
+        );
+        let (start, end) = (
+            errors[0].range.start.as_usize(),
+            errors[0].range.end.as_usize(),
+        );
+        assert_eq!(&source[start..end], construct, "{source}");
+        match ports {
+            "input int a, output a" => {
+                assert_eq!(scope.get("a"), Some(&Binding::variable(DataType::int())));
+                assert!(iapyx::typing::Resolver::is_net(&scope, "a"));
+            }
+            "input enum { A, B } p, output logic A" => {
+                assert_eq!(eval_sv(&scope, "A").to_i128(), Some(0));
+            }
+            _ => {}
+        }
+    }
+    // A `.name` port binds nothing, and a header of names declares no port.
+    let (scope, diagnostics, _) = ports_reporting("input .x(y), input int y", "");
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    assert!(scope.get("x").is_none());
+    assert_eq!(scope.get("y"), Some(&Binding::variable(DataType::int())));
+    let (scope, diagnostics, _) = ports_reporting("a, b", "");
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    assert!(scope.get("a").is_none());
+    assert!(scope.get("b").is_none());
+    // An interface port is reported as unsupported where it is written, and
+    // its names are bound to no type, so a use of one reports no unknown name.
+    for (ports, construct, name) in [
+        ("interface b, input int x", "interface b", "b"),
+        ("bus.slave s, input int x", "bus.slave s", "s"),
+        ("interface.slave s, input int x", "interface.slave s", "s"),
+        ("bus s, input int x", "bus s", "s"),
+    ] {
+        let (scope, diagnostics, source) = ports_reporting(ports, "");
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        let unsupported = diagnostics.unsupported_constructs();
+        assert_eq!(
+            unsupported.len(),
+            1,
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            &source[unsupported[0].range.start.as_usize()..unsupported[0].range.end.as_usize()],
+            construct,
+            "{source}"
+        );
+        assert_eq!(
+            scope.get(name),
+            Some(&Binding::variable(DataType::Error)),
+            "{source}"
+        );
+        let mut read = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, name, &mut read).is_none());
+        assert_eq!(
+            read.messages(),
+            [format!(
+                "`{name}` is a variable: a constant expression may only read parameters, \
+                 localparams, specparams, genvars and the members of enums"
+            )],
+            "{source}: the port is no unknown name"
+        );
+    }
+}
+
+#[test]
+fn bare_ports_inherit_the_error_type_of_an_unsupported_interface() {
+    let (scope, diagnostics, source) = ports_reporting(
+        "input logic [7:0] a, bus.master x, b[2], c, input logic d",
+        "",
+    );
+    assert!(
+        diagnostics.errors().is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(diagnostics.unsupported_constructs().len(), 1, "{source}");
+    for name in ["x", "b", "c"] {
+        assert_eq!(
+            scope.get(name),
+            Some(&Binding::variable(DataType::Error)),
+            "{name}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "$bits(a)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "$bits(d)").to_i128(), Some(1));
+}
+
+/// The parameters of a module's `#( ... )` list are constants of its scope
+/// (IEEE 1364-2005 §12.2.1, §3.11; IEEE 1800-2017 §A.1.3.1, §6.20.2,
+/// §6.20.3), declared before its ports and the items of its body: each by
+/// its name, with the type it writes and its default value, as a
+/// `parameter` or a `localparam` of the body is. `parameter` is written once
+/// for the elements that follow it. A type parameter binds a type, and a
+/// name alone after a type parameter binds a type too. An untyped parameter
+/// has the type of its value. A default reads the parameters before it, the
+/// ranges of the ports and the declarations of the body read every one, and
+/// so does a constant function.
+#[test]
+fn parameter_ports_of_a_module_header_are_declared_in_the_scope() {
+    let scope = scope_of_sv_params(
+        "parameter W = 8, N = W + 1, localparam L = W * 2, parameter type T = logic [3:0], \
+         parameter int K = 3, parameter logic [7:0] V = 8'hA5, parameter real R = 1.5, \
+         parameter integer I = -7, parameter signed [3:0] S = -1, parameter bit [3:0] B = 3, \
+         parameter logic [7:0] A [2] = '{8'h01, 8'h23}",
+        "input logic [W-1:0] a, output T y, input logic [N-1:0] b",
+        "localparam int K2 = W + N + L + K + I; \
+         function automatic int f(); return W * 1000 + N * 100 + L; endfunction \
+         localparam int FK = f();",
+    );
+    let thirty_two = DataType::vector(32, Sign::Signed);
+    for (name, value) in [("W", 8), ("N", 9), ("L", 16)] {
+        assert_eq!(
+            scope.get(name),
+            Some(&Binding::constant(
+                thirty_two.clone(),
+                Value::int(value, 32, Sign::Signed)
+            )),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        scope.get("T"),
+        Some(&Binding::Type(DataType::vector(4, Sign::Unsigned))),
+        "a type parameter binds a type"
+    );
+    assert_eq!(
+        scope.get("K"),
+        Some(&Binding::constant(
+            DataType::int(),
+            Value::int(3, 32, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("V"),
+        Some(&Binding::constant(
+            DataType::vector(8, Sign::Unsigned),
+            Value::int(0xA5, 8, Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("R"),
+        Some(&Binding::constant(DataType::real(), Value::Real(1.5)))
+    );
+    assert_eq!(
+        scope.get("I"),
+        Some(&Binding::constant(
+            DataType::integer(),
+            Value::int(-7, 32, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("S"),
+        Some(&Binding::constant(
+            DataType::vector(4, Sign::Signed),
+            Value::int(-1, 4, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("B"),
+        Some(&Binding::constant(
+            vector(ElementType::Bit, Sign::Unsigned, &[Range::new(3, 0)]),
+            Value::int(3, 4, Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("A"),
+        Some(&Binding::constant(
+            DataType::Array(ArrayType {
+                element: Box::new(DataType::vector(8, Sign::Unsigned)),
+                dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+            }),
+            Value::Array(vec![
+                Value::int(0x01, 8, Sign::Unsigned),
+                Value::int(0x23, 8, Sign::Unsigned)
+            ])
+        ))
+    );
+    // The ports read the parameters before them.
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(ty("a"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("y"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(ty("b"), DataType::vector(9, Sign::Unsigned));
+    // The items of the body and a constant function read them alike.
+    assert_eq!(eval_sv(&scope, "K2").to_i128(), Some(29));
+    assert_eq!(eval_sv(&scope, "FK").to_i128(), Some(8916));
+    assert_eq!(eval_sv(&scope, "$bits(V)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "A[1] + A[0]").to_i128(), Some(0x24));
+    assert_eq!(eval_sv(&scope, "$bits(B)").to_i128(), Some(4));
+    assert_eq!(typed_sv(&scope, "S"), DataType::vector(4, Sign::Signed));
+    assert_eq!(eval_sv(&scope, "S < 0").to_i128(), Some(1));
+}
+
+/// The parameters of a Verilog-2005 header are declared alike (IEEE
+/// 1364-2005 §12.2.1, §3.11): `parameter` with an optional `integer`, a
+/// range and `signed`, and a name alone continuing the declaration.
+#[test]
+fn parameter_ports_of_a_verilog_header_are_declared_in_the_scope() {
+    let scope = common::scope_of_params(
+        "parameter W = 8, N = W + 1, parameter integer I = -3, parameter signed [7:0] S = -1, \
+         parameter [3:0] V = 4'hB",
+        "input [W-1:0] a, output [N-1:0] y",
+        "localparam K = W + N + I + S + V; \
+         function f; input integer x; f = W * 10 + N; endfunction \
+         localparam FK = f(0);",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(ty("W"), DataType::vector(32, Sign::Signed));
+    assert_eq!(ty("N"), DataType::vector(32, Sign::Signed));
+    assert_eq!(ty("I"), DataType::integer());
+    assert_eq!(ty("S"), DataType::vector(8, Sign::Signed));
+    assert_eq!(ty("V"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(eval(&scope, "W").to_i128(), Some(8));
+    assert_eq!(eval(&scope, "N").to_i128(), Some(9));
+    assert_eq!(eval(&scope, "I").to_i128(), Some(-3));
+    assert_eq!(eval(&scope, "S").to_i128(), Some(-1));
+    assert_eq!(eval(&scope, "V").to_i128(), Some(0xB));
+    assert_eq!(ty("a"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("y"), DataType::vector(9, Sign::Unsigned));
+    assert_eq!(eval(&scope, "$bits(y)").to_i128(), Some(9));
+    // An unsigned operand makes the sum unsigned, so `S` and `I` add their
+    // bits (IEEE 1364-2005 §5.5.1).
+    assert_eq!(eval(&scope, "K").to_i128(), Some(280));
+    assert_eq!(eval(&scope, "FK").to_i128(), Some(1));
+}
+
+/// A name alone in the list continues the declaration before it and has
+/// its type (IEEE 1364-2005 §12.2.1; IEEE 1800-2017 §A.1.3.1):
+/// `parameter int W = 8'd7, N = W + 32'd1` makes `N` an `int`, and
+/// `parameter signed [7:0] S = -4'd3, T = 8'd9` an eight-bit signed `T`. A
+/// `data_type` alone declares for the names after it too. A keyword, a type
+/// or a signing starts a declaration anew, and an untyped one continues
+/// untyped.
+#[test]
+fn a_name_alone_in_a_parameter_port_list_continues_the_declaration_before_it() {
+    let scope = scope_of_sv_params(
+        "parameter int W = 8'd7, N = W + 32'd1, parameter signed [7:0] S = -4'd3, T = 8'd9, \
+         parameter [3:0] V = 1, U = 9, parameter logic [7:0] P = 8'h0F, Q = P + 32'd1, \
+         parameter real R = 1.5, R2 = 3, parameter unsigned X = -8'sd1, Y = 7, \
+         parameter type TY = logic [3:0], T2 = int, localparam L = 1, M = 2, \
+         parameter K = 5, (* keep *) parameter J = 6, I = 7",
+        "input logic [N-1:0] a",
+        "",
+    );
+    assert_eq!(
+        scope.get("N"),
+        Some(&Binding::constant(
+            DataType::int(),
+            Value::int(8, 32, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("T"),
+        Some(&Binding::constant(
+            DataType::vector(8, Sign::Signed),
+            Value::int(9, 8, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("U"),
+        Some(&Binding::constant(
+            DataType::vector(4, Sign::Unsigned),
+            Value::int(9, 4, Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("Q"),
+        Some(&Binding::constant(
+            DataType::vector(8, Sign::Unsigned),
+            Value::int(16, 8, Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("R2"),
+        Some(&Binding::constant(DataType::real(), Value::Real(3.0)))
+    );
+    assert_eq!(scope.get("T2"), Some(&Binding::Type(DataType::int())));
+    for (name, value) in [("M", 2), ("K", 5), ("J", 6), ("I", 7)] {
+        assert_eq!(
+            scope.get(name),
+            Some(&Binding::constant(
+                DataType::vector(32, Sign::Signed),
+                Value::int(value, 32, Sign::Signed)
+            )),
+            "{name}"
+        );
+    }
+    for (name, bits) in [
+        ("W", 32),
+        ("N", 32),
+        ("S", 8),
+        ("T", 8),
+        ("V", 4),
+        ("U", 4),
+        ("P", 8),
+        ("Q", 8),
+        ("X", 8),
+        ("Y", 32),
+        ("K", 32),
+        ("J", 32),
+        ("I", 32),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(bits),
+            "{name}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "Q").to_i128(), Some(16));
+    assert_eq!(eval_sv(&scope, "$bits(a)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "X").to_i128(), Some(255));
+    assert_eq!(eval_sv(&scope, "Y < 0").to_i128(), Some(0));
+
+    // A `data_type` with no keyword declares for the names after it.
+    let scope = scope_of_sv_params(
+        "int W = 8'd7, N = W + 32'd1, logic [7:0] P = 8'h0F, Q = P + 32'd1",
+        "",
+        "",
+    );
+    assert_eq!(
+        scope.get("N"),
+        Some(&Binding::constant(
+            DataType::int(),
+            Value::int(8, 32, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("Q"),
+        Some(&Binding::constant(
+            DataType::vector(8, Sign::Unsigned),
+            Value::int(16, 8, Sign::Unsigned)
+        ))
+    );
+
+    // Read as Verilog-2005, a range and a signing continue alike.
+    let scope = common::scope_of_params(
+        "parameter signed [7:0] S = -4'd3, T = 8'd9, parameter [3:0] V = 1, W = 9, \
+         parameter integer I = -3, J = 4",
+        "",
+        "",
+    );
+    assert_eq!(
+        scope.get("T"),
+        Some(&Binding::constant(
+            DataType::vector(8, Sign::Signed),
+            Value::int(9, 8, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("W"),
+        Some(&Binding::constant(
+            DataType::vector(4, Sign::Unsigned),
+            Value::int(9, 4, Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("J"),
+        Some(&Binding::constant(
+            DataType::integer(),
+            Value::int(4, 32, Sign::Signed)
+        ))
+    );
+}
+
+/// A default value of a parameter port calls a constant function declared
+/// in the body of the module, as the range of a port does (IEEE 1800-2017
+/// §6.20.2, §13.4): each callee reads the constants visible at its own
+/// declaration, and the type of a port declared after the parameter
+/// through what the header has resolved. A callee that reads a constant
+/// declared after it is an error at that name, and a default whose callee
+/// reads the parameter it gives a value is an error too.
+#[test]
+fn defaults_of_parameter_ports_call_module_functions() {
+    let scope = scope_of_sv_params(
+        "parameter W = width(), N = nbytes(), M = N + W",
+        "input wire [W-1:0] a, input wire [7:0] d = seven()",
+        "localparam int V = 4;
+         function automatic int width(); return V * 2; endfunction
+         function automatic int nbytes(); return $bits(d); endfunction
+         function automatic logic [7:0] seven(); return W - 1; endfunction",
+    );
+    for (expression, expected) in [("$bits(a)", 8), ("N", 8), ("M", 16)] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(
+        scope.get("d"),
+        Some(&Binding::variable(DataType::vector(8, Sign::Unsigned)))
+    );
+
+    for (header, declarations, at, name) in [
+        (
+            "#(parameter W = width())",
+            "function automatic int width(); return LATE; endfunction \
+             localparam int LATE = 8;",
+            "LATE",
+            "LATE",
+        ),
+        (
+            "#(parameter W = f())",
+            "function automatic int f(); return W + 1; endfunction",
+            "W + 1",
+            "W",
+        ),
+    ] {
+        let (_, diagnostics, source) = header_reporting(header, declarations);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(errors[0].range.start.as_usize(), source.find(at).unwrap());
+        assert!(
+            errors[0].message.contains(&format!("`{name}`")),
+            "{}",
+            errors[0].message
+        );
+    }
+}
+
+/// A name that a parameter port and another parameter of the list, a port
+/// or an item of the body both declare is reported at the second
+/// declaration, and the first binding stands, as for any name a scope
+/// declares twice. Both references refuse each of these programs at the
+/// second declaration.
+#[test]
+fn a_name_a_parameter_port_and_a_port_or_the_body_declare_is_reported_at_the_second() {
+    for (header, declarations, second, stands) in [
+        ("#(parameter W = 1, W = 2)", "", "W = 2", ("W", 1)),
+        (
+            "#(parameter W = 1, localparam L = 2, W = 3)",
+            "",
+            "W = 3",
+            ("W", 1),
+        ),
+        (
+            "#(parameter W = 1, parameter type W = logic)",
+            "",
+            "W = logic",
+            ("W", 1),
+        ),
+        (r"#(parameter \W = 1, W = 2)", "", "W = 2", ("W", 1)),
+        ("#(parameter W = 1)(input W)", "", "W)", ("W", 1)),
+        (
+            "#(parameter W = 1)(input logic [7:0] a)",
+            "parameter W = 2;",
+            "W = 2;",
+            ("W", 1),
+        ),
+        (
+            "#(parameter W = 1)",
+            "localparam W = 2;",
+            "W = 2;",
+            ("W", 1),
+        ),
+        ("#(parameter W = 1)", "int W;", "W;", ("W", 1)),
+        ("#(parameter W = 1)", "wire W;", "W;", ("W", 1)),
+        ("#(parameter W = 1)", "typedef logic W;", "W;", ("W", 1)),
+        (
+            "#(parameter f = 1)",
+            "function automatic int f(); return 5; endfunction",
+            "f()",
+            ("f", 1),
+        ),
+        (
+            "#(parameter enum { A, B = 5 } E = A)(input int A)",
+            "",
+            "A);",
+            ("A", 0),
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, declarations);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0]
+                .message
+                .contains("is declared twice in this scope"),
+            "{source}: {}",
+            errors[0].message
+        );
+        // The report starts at the name of the second declaration.
+        assert_eq!(
+            errors[0].range.start.as_usize(),
+            source.find(second).unwrap(),
+            "{source}"
+        );
+        assert_eq!(
+            eval_sv(&scope, stands.0).to_i128(),
+            Some(stands.1),
+            "{source}"
+        );
+    }
+}
+
+/// The names of an enum a parameter port writes as its type are constants
+/// of the enum's type in the module's scope (IEEE 1800-2017 §6.19), bound
+/// before the default reads them, for a parameter declared after it, for a
+/// name alone that continues the declaration, for an item of the body and
+/// for a constant function. A parameter port whose type is a typedef the
+/// scope knows has the typedef's type.
+#[test]
+fn enums_written_as_the_type_of_a_parameter_port_bind_their_names_in_the_scope() {
+    let scope = scope_of_sv_params(
+        "parameter enum { A, B = 5, C } E = B, F = C, \
+         parameter enum logic [3:0] { D[2] = 6, G } H = D1, parameter int N = B + C, \
+         parameter int O = int'(F)",
+        "input logic [7:0] p",
+        "localparam int X = B + C + int'(F), Y = int'(E), Z = A, DB = $bits(D1), HB = $bits(H); \
+         function automatic int f(); return B * 10 + C + int'(F) + G; endfunction \
+         localparam int FX = f();",
+    );
+    let abc = int_enum(&[("A", 0), ("B", 5), ("C", 6)]);
+    let name = |value: u128| Value::Int(Vec4::from_u128(32, value), Sign::Signed);
+    for (binding, value) in [("E", 5), ("F", 6), ("B", 5), ("C", 6), ("A", 0)] {
+        assert_eq!(
+            scope.get(binding),
+            Some(&Binding::constant(abc.clone(), name(value))),
+            "{binding}"
+        );
+    }
+    let four = DataType::Enum(EnumType {
+        base: Box::new(DataType::vector(4, Sign::Unsigned)),
+        names: [("D0", 6), ("D1", 7), ("G", 8)]
+            .into_iter()
+            .map(|(name, value)| EnumName {
+                name: name.to_owned(),
+                value: Vec4::from_u128(4, value),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    });
+    assert_eq!(
+        scope.get("H"),
+        Some(&Binding::constant(
+            four.clone(),
+            Value::Int(Vec4::from_u128(4, 7), Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("D1"),
+        Some(&Binding::constant(
+            four,
+            Value::Int(Vec4::from_u128(4, 7), Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("N"),
+        Some(&Binding::constant(
+            DataType::int(),
+            Value::int(11, 32, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("O"),
+        Some(&Binding::constant(
+            DataType::int(),
+            Value::int(6, 32, Sign::Signed)
+        ))
+    );
+    for (expression, expected) in [
+        ("X", 17),
+        ("Y", 5),
+        ("Z", 0),
+        ("DB", 4),
+        ("HB", 4),
+        ("FX", 70),
+        ("$bits(E)", 32),
+        ("$bits(F)", 32),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+
+    // A typedef the scope knows gives its type.
+    let mut scope = scope_of_sv("typedef enum { X = 3, Y } e_t;");
+    let (header, _) = ("#(parameter e_t P = Y, Q = X)", ());
+    let source = format!("module m{header};\nendmodule\n");
+    let parse = Language::SystemVerilog.parse(&source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut diagnostics = Diagnostics::new();
+    scope.add_ports(&common::module_decl(&parse), &mut diagnostics);
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    let xy = int_enum(&[("X", 3), ("Y", 4)]);
+    assert_eq!(
+        scope.get("P"),
+        Some(&Binding::constant(xy.clone(), name(4)))
+    );
+    assert_eq!(scope.get("Q"), Some(&Binding::constant(xy, name(3))));
+}
+
+/// An enum written as a type parameter's default introduces its enumerators
+/// in the parameter's scope, even when later type parameters name that type.
+#[test]
+fn enum_defaults_of_type_parameter_ports_bind_their_names() {
+    let scope = scope_of_sv_params(
+        "parameter type T = enum { A = 3, B }, U = T, parameter int W = B",
+        "",
+        "localparam U V = A; localparam int N = B;",
+    );
+    let ty = int_enum(&[("A", 3), ("B", 4)]);
+    assert_eq!(scope.get("T"), Some(&Binding::Type(ty.clone())));
+    assert_eq!(scope.get("U"), Some(&Binding::Type(ty.clone())));
+    assert_eq!(
+        scope.get("B"),
+        Some(&Binding::constant(ty, Value::int(4, 32, Sign::Signed)))
+    );
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "V").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "N").to_i128(), Some(4));
+
+    let (scope, diagnostics, source) = header_reporting(
+        "#(parameter int A = 9, parameter type T = enum { A = 3, B })",
+        "",
+    );
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
+    assert_eq!(
+        errors[0].range.start.as_usize(),
+        source.find("A = 3").unwrap()
+    );
+    assert_eq!(eval_sv(&scope, "A").to_i128(), Some(9));
+    assert_eq!(eval_sv(&scope, "B").to_i128(), Some(4));
+}
+
+/// Header and body time literals use the same module time scale, including
+/// when a default must be retried after resolving a later type parameter.
+#[test]
+fn parameter_port_defaults_use_the_module_time_scale() {
+    let scope = scope_of_sv_params(
+        "parameter time W = 2ns",
+        "",
+        "timeunit 1ps; timeprecision 1ps; localparam time V = 2ns;",
+    );
+    assert_eq!(eval_sv(&scope, "W").to_u128(), Some(2000));
+    assert_eq!(eval_sv(&scope, "V").to_u128(), Some(2000));
+
+    let scope = scope_of_sv_params(
+        "parameter time W = 2ns + f(), parameter type T = logic [7:0]",
+        "",
+        "timeunit 1ps / 1ps; function automatic int f(); return $bits(T); endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "W").to_u128(), Some(2008));
+}
+
+/// A localparam cannot obtain a missing default from an instance. This
+/// applies to value and type parameters until an explicit parameter keyword
+/// changes the declaration, including when a different data type is written.
+#[test]
+fn localparam_ports_require_defaults() {
+    for header in [
+        "#(localparam int K)",
+        "#(localparam int P = 1, K)",
+        "#(localparam int P = 1, int K)",
+        "#(localparam int P = 1, type K)",
+        "#(localparam type P = int, byte K)",
+        "#(localparam int P = 1, bit Q = 0, K)",
+        "#(localparam int P = 1, (* keep = 1 *) type K)",
+        "#(localparam K)",
+        "#(localparam type K)",
+        "#(localparam type P = int, K)",
+    ] {
+        let (_, diagnostics, source) = header_reporting(header, "");
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(errors[0].range.start.as_usize(), source.find("K").unwrap());
+        assert!(
+            errors[0].message.contains("localparam"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains("default"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+    }
+
+    let (scope, diagnostics, source) = header_reporting(
+        "#(localparam int P = 1, parameter int K, L, type T, logic [7:0] B)",
+        "",
+    );
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    for name in ["K", "L"] {
+        assert_eq!(scope.get(name), Some(&Binding::variable(DataType::int())));
+    }
+    assert!(scope.get("T").unwrap().value().is_none());
+    assert_eq!(
+        scope.get("B"),
+        Some(&Binding::variable(DataType::vector(8, Sign::Unsigned)))
+    );
+}
+
+/// Only a type parameter can take a data type as its default.
+#[test]
+fn parameter_defaults_must_match_the_declaration_kind() {
+    for (header, body, at) in [
+        ("#(parameter int P = int)", "", "int)"),
+        ("#(parameter int Q = 1, P = int)", "", "int)"),
+        ("#(parameter P = int)", "", "int)"),
+        ("#(parameter type T = int, int P = int)", "", "int)"),
+        ("#(parameter int Q = 1, (* keep = 1 *) P = int)", "", "int)"),
+        ("", "localparam int P = int;", "int;"),
+        ("", "localparam int Q = 1, P = int;", "int;"),
+        ("", "localparam P = int;", "int;"),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, body);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(errors[0].range.start.as_usize(), source.find(at).unwrap());
+        assert!(
+            errors[0].message.contains("value parameter"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(scope.get("P").is_none(), "{source}");
+    }
+
+    let (_, diagnostics, source) = header_reporting(
+        "",
+        "function automatic int f(); localparam int P = int; return 0; endfunction \
+         localparam int R = f();",
+    );
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+    assert_eq!(
+        errors[0].range.start.as_usize(),
+        source.find("int;").unwrap()
+    );
+    assert!(errors[0].message.contains("value parameter"));
+
+    let scope = scope_of_sv_params(
+        "parameter type T = int, U = logic [3:0], type(7) P = 7",
+        "output U y",
+        "localparam type C = int, D = logic; localparam type(P) Q = 8; \
+         function automatic int f(); localparam type X = int; localparam type(P) Y = 9; return X'(Y); endfunction \
+         localparam int R = f();",
+    );
+    assert_eq!(scope.get("T"), Some(&Binding::Type(DataType::int())));
+    assert_eq!(scope.get("C"), Some(&Binding::Type(DataType::int())));
+    assert_eq!(scope.get("D"), Some(&Binding::Type(DataType::logic())));
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(7));
+    assert_eq!(eval_sv(&scope, "Q").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(9));
+}
+
+/// A signing or packed dimension with an implicit base requires an
+/// explicit parameter or localparam keyword (IEEE 1800 Annex A.1.3.1).
+#[test]
+fn implicit_types_of_parameter_ports_require_a_keyword() {
+    for implicit in [
+        "signed",
+        "unsigned",
+        "[3:0]",
+        "signed [3:0]",
+        "unsigned [3:0]",
+    ] {
+        for prefix in [
+            "",
+            "parameter int P = 1, ",
+            "localparam int P = 1, (* keep = 1 *) ",
+        ] {
+            let header = format!("#({prefix}{implicit} K = 2)");
+            let (_, diagnostics, source) = header_reporting(&header, "");
+            let errors = diagnostics.errors();
+            assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+            assert_eq!(
+                errors[0].range.start.as_usize(),
+                source.find(implicit).unwrap()
+            );
+            assert!(
+                errors[0].message.contains("requires"),
+                "{source}: {:?}",
+                diagnostics.messages()
+            );
+            assert!(
+                errors[0].message.contains("keyword"),
+                "{source}: {:?}",
+                diagnostics.messages()
+            );
+        }
+    }
+
+    let scope = scope_of_sv_params(
+        "parameter int P = 1, parameter signed [3:0] K = 2, L = 3, \
+         logic signed [3:0] M = 2, N = 3, localparam [3:0] O = 2, R = 3",
+        "",
+        "",
+    );
+    for name in ["K", "L", "M", "N", "O", "R"] {
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(4)
+        );
+    }
+}
+
+/// A type parameter is a `type_assignment`, a name and an optional data
+/// type (IEEE 1800-2017 §A.2.4, §6.20.3): only the `param_assignment` of a
+/// value parameter writes unpacked dimensions after its name. A dimension
+/// after the name of a type parameter is reported where it is written, in
+/// a header, in a body and in a constant function, and the name is bound
+/// to no type that a later declaration could read.
+#[test]
+fn type_parameters_take_no_unpacked_dimensions() {
+    for (header, body) in [
+        (
+            "#(parameter type A[2] = int, parameter int W = $bits(A))",
+            "",
+        ),
+        ("#(parameter type T = int, A[2] = int)", ""),
+        ("#(type A[2] = int)", ""),
+        ("#(parameter int P = 1, type A[2] = int)", ""),
+        ("#((* keep = 1 *) parameter type A[2] = int)", ""),
+        ("#(parameter type T = int, (* keep = 1 *) A[2] = int)", ""),
+        ("#(localparam type A[2][3] = int)", ""),
+        ("#(parameter type A[] = int)", ""),
+        ("#(parameter type A[$] = int)", ""),
+        ("#(parameter type A[int] = int)", ""),
+        ("#(parameter type A[2] = enum { X, Y })", ""),
+        ("#(parameter type A[2])", ""),
+        ("#(parameter type T, A[2])", ""),
+        (
+            "#(parameter type A[2] = int)",
+            "localparam int W = $bits(A);",
+        ),
+        ("#(parameter type A[2] = int)", "A v;"),
+        (
+            "",
+            "localparam type A[2] = int; localparam int W = $bits(A);",
+        ),
+        ("", "parameter type T = int, A[2] = int;"),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, body);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(
+            errors[0].range.start.as_usize(),
+            source.find("A[").unwrap() + 1,
+            "{source}"
+        );
+        assert!(
+            errors[0].message.contains("type parameter"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains("dimension"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+        assert_eq!(
+            scope.get("A"),
+            Some(&Binding::Type(DataType::Error)),
+            "{source}"
+        );
+        assert!(scope.get("W").is_none(), "{source}");
+        for name in ["X", "Y"] {
+            assert!(scope.get(name).is_none(), "{source}: {name}");
+        }
+    }
+
+    // A localparam still requires its default, reported at the name.
+    let (_, diagnostics, source) = header_reporting("#(localparam type A[2])", "");
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 2, "{source}: {:?}", diagnostics.messages());
+    assert!(errors[0].message.contains("default"), "{source}");
+    assert_eq!(errors[0].range.start.as_usize(), source.find("A[").unwrap());
+    assert!(errors[1].message.contains("dimension"), "{source}");
+    assert_eq!(
+        errors[1].range.start.as_usize(),
+        source.find("A[").unwrap() + 1
+    );
+
+    let (_, diagnostics, source) = header_reporting(
+        "",
+        "function automatic int f(); localparam type X[2] = int; return 0; endfunction \
+         localparam int R = f();",
+    );
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+    assert_eq!(
+        errors[0].range.start.as_usize(),
+        source.find("X[").unwrap() + 1
+    );
+    assert!(errors[0].message.contains("type parameter"));
+    assert!(errors[0].message.contains("dimension"));
+
+    // The dimensions of a value parameter are its own, after a type
+    // parameter too: one of the type the type parameter names, and one that
+    // writes a data type without a keyword.
+    let scope = scope_of_sv_params(
+        "parameter type T = byte, U = int, parameter T A[2] = '{1, 2}, B[3] = '{3, 4, 5}, \
+         shortint C[2] = '{6, 7}, parameter int W = $bits(A) + $bits(B) + $bits(C)",
+        "",
+        "localparam type L = logic [3:0]; localparam L D[2] = '{8, 9}; \
+         localparam int V = $bits(D);",
+    );
+    assert_eq!(
+        scope.get("T"),
+        Some(&Binding::Type(vector(ElementType::Byte, Sign::Signed, &[])))
+    );
+    assert_eq!(scope.get("U"), Some(&Binding::Type(DataType::int())));
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(16 + 24 + 32));
+    assert_eq!(eval_sv(&scope, "$size(B)").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "C[1]").to_i128(), Some(7));
+    assert_eq!(eval_sv(&scope, "V").to_i128(), Some(8));
+}
+
+/// The parameter port list of a Verilog-2005 module is a list of
+/// `parameter_declaration`s (IEEE 1364-2005 §12.2.1, §A.1.3), so its first
+/// element writes `parameter`; a name alone after it continues that
+/// declaration. A list that starts with a name is IEEE 1800's
+/// `list_of_param_assignments` (IEEE 1800-2017 §A.1.3), and read as
+/// Verilog-2005 it is reported at that name, once, with the names still
+/// bound.
+#[test]
+fn a_verilog_header_requires_its_first_parameter_keyword() {
+    for (header, body, at) in [
+        ("#(N=2, M=3)()", "", "N=2"),
+        ("#(N=2, parameter M=3)()", "", "N=2"),
+        ("#(N=2, M=3)(input [N-1:0] a, output [M-1:0] y)", "", "N=2"),
+        ("#(N=2, M=3)", "", "N=2"),
+        ("#((* keep *) N=2, M=3)()", "", "N=2"),
+        ("#(\\N =2, M=3)()", "", "\\N "),
+        (
+            "#(N=f(0), M=3)(input [N-1:0] a)",
+            "function integer f; input integer x; f = x + 2; endfunction",
+            "N=f",
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting_in(Language::Verilog2005, header, body);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(
+            errors[0].range.start.as_usize(),
+            source.find(at).unwrap(),
+            "{source}"
+        );
+        assert!(
+            errors[0].message.contains("`parameter`"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains("SystemVerilog"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+        assert_eq!(eval(&scope, "N").to_i128(), Some(2), "{source}");
+        assert_eq!(eval(&scope, "M").to_i128(), Some(3), "{source}");
+
+        // IEEE 1800 reads the same list without a keyword.
+        let (scope, diagnostics, source) =
+            header_reporting_in(Language::SystemVerilog, header, body);
+        assert!(
+            diagnostics.is_empty(),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(eval_sv(&scope, "N").to_i128(), Some(2), "{source}");
+        assert_eq!(eval_sv(&scope, "M").to_i128(), Some(3), "{source}");
+    }
+
+    // With the keyword the list is valid in both, a name alone continuing it.
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        for header in [
+            "#(parameter N=2, M=3)()",
+            "#(parameter N=2, parameter M=3)()",
+            "#((* keep *) parameter N=2, M=3)(input [N-1:0] a)",
+            "#(parameter integer N=2, M=3)",
+            "#(parameter signed [3:0] N=2, M=3)()",
+        ] {
+            let (scope, diagnostics, source) = header_reporting_in(language, header, "");
+            assert!(
+                diagnostics.is_empty(),
+                "{language:?} {source}: {:?}",
+                diagnostics.messages()
+            );
+            assert_eq!(
+                eval(&scope, "N").to_i128(),
+                Some(2),
+                "{language:?} {source}"
+            );
+            assert_eq!(
+                eval(&scope, "M").to_i128(),
+                Some(3),
+                "{language:?} {source}"
+            );
+        }
+    }
+}
+
+/// What breaks a rule of a parameter port is reported where it is written:
+/// a default that reads a parameter declared after it, a port or a
+/// variable, neither of which a constant expression may read where the
+/// default stands, a type that is not known, and a parameter of a header
+/// without a default, which has the type it writes and no value.
+#[test]
+fn parameter_ports_report_what_breaks_a_rule_where_it_is_written() {
+    for (header, declarations, at, message) in [
+        (
+            "#(parameter W = M, M = 4)",
+            "",
+            "M, M = 4",
+            "`M` is not a name this scope knows",
+        ),
+        (
+            "#(parameter W = v + 1)(input logic [7:0] v)",
+            "",
+            "v + 1",
+            "`v` is not a name this scope knows",
+        ),
+        (
+            "#(parameter W = a[0])",
+            "wire [7:0] a;",
+            "a[0]",
+            "`a` is not a name this scope knows",
+        ),
+        (
+            "#(parameter W = $bits(d))(input logic [7:0] d)",
+            "",
+            "d))(input",
+            "`d` is not a name this scope knows",
+        ),
+        (
+            "#(parameter type T = foo_t)",
+            "",
+            "foo_t",
+            "`foo_t` is not a type this scope knows",
+        ),
+        (
+            "#(parameter foo_t P = 1)",
+            "",
+            "foo_t",
+            "`foo_t` is not a type this scope knows",
+        ),
+        (
+            "#(parameter W = f())",
+            "function automatic int f(input int x); return x; endfunction",
+            "f()",
+            "`f` takes 1 argument, not 0",
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, declarations);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(
+            errors[0].range.start.as_usize(),
+            source.find(at).unwrap(),
+            "{source}"
+        );
+        assert!(
+            errors[0].message.contains(message),
+            "{source}: {}",
+            errors[0].message
+        );
+        assert!(scope.get("W").is_none(), "{source}");
+    }
+
+    // A parameter of a header without a default has the type it writes and
+    // no value: a default that reads it is not a constant expression, and
+    // the type still answers a query. A type parameter without a default
+    // is bound by its name as before. A value parameter with no type
+    // either has no type before an instance gives it a value: that is
+    // reported at its name, and its name is still the scope's.
+    let (scope, diagnostics, source) = header_reporting(
+        "#(parameter int N, parameter logic [7:0] V, parameter U, parameter type T, T2, \
+         parameter signed S, parameter U2 = 8)",
+        "",
+    );
+    assert!(
+        diagnostics.errors().is_empty(),
+        "{:?}",
+        diagnostics.messages()
+    );
+    let unsupported = diagnostics.unsupported_constructs();
+    assert_eq!(unsupported.len(), 2, "{:?}", diagnostics.messages());
+    for (report, name) in unsupported.iter().zip(["U, parameter type", "S,"]) {
+        assert_eq!(report.range.start.as_usize(), source.find(name).unwrap());
+        assert!(
+            report
+                .message
+                .contains("a parameter port with neither a type nor a default value"),
+            "{}",
+            report.message
+        );
+    }
+    assert_eq!(scope.get("N"), Some(&Binding::variable(DataType::int())));
+    assert_eq!(
+        scope.get("V"),
+        Some(&Binding::variable(DataType::vector(8, Sign::Unsigned)))
+    );
+    for name in ["U", "S", "T", "T2"] {
+        assert!(scope.get(name).unwrap().value().is_none(), "{name}");
+    }
+    assert_eq!(eval_sv(&scope, "$bits(N)").to_i128(), Some(32));
+    assert_eq!(eval_sv(&scope, "$bits(V)").to_i128(), Some(8));
+    for name in ["N", "V"] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, &format!("{name} + 1"), &mut diagnostics).is_none());
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains(&format!(
+                    "`{name}` is a variable: a constant expression may only read"
+                ))),
+            "{name}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    // A name twice is still reported at the second, with a value or without.
+    let (_, diagnostics, source) = header_reporting("#(parameter U, parameter U = 8)", "");
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
+    assert_eq!(errors[0].range.start.as_usize(), source.rfind("U").unwrap());
+}
+
+/// A module whose header has no port list, a header of names or an empty
+/// parameter list declares its parameters and no port: each list is read
+/// on its own.
+#[test]
+fn a_header_without_a_port_list_declares_its_parameters_alone() {
+    // No port list.
+    let (scope, diagnostics, source) = header_reporting("#(parameter W = 8, N = W + 1)", "");
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(bound_names(&scope), ["N", "W"]);
+    assert_eq!(eval_sv(&scope, "N").to_i128(), Some(9));
+
+    // A header of names.
+    let (scope, diagnostics, source) = header_reporting("#(parameter W = 8)(a, b)", "");
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(bound_names(&scope), ["W"]);
+
+    // An empty parameter list.
+    let (scope, diagnostics, source) = header_reporting("#()(input logic [7:0] a)", "");
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(bound_names(&scope), ["a"]);
+    assert_eq!(eval_sv(&scope, "$bits(a)").to_i128(), Some(8));
+}
+
+/// An attribute instance before a declaration of a header's list is no
+/// part of its type (IEEE 1800-2017 §A.9.1): the type, the signing and the
+/// word `type` are read past it, and a name alone continues the declared
+/// type.
+#[test]
+fn an_attribute_before_a_parameter_port_leaves_its_type_as_written() {
+    for attribute in ["(* keep *)", "(* keep = 1 *)"] {
+        let header = format!(
+            "#({attribute} parameter logic [3:0] P = 31, Q = P, \
+             {attribute} parameter signed S = 4'hF, \
+             {attribute} parameter type T = logic [7:0])"
+        );
+        let (scope, diagnostics, source) = header_reporting(&header, "");
+        assert!(
+            diagnostics.is_empty(),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        for name in ["P", "Q"] {
+            assert_eq!(
+                scope.get(name),
+                Some(&Binding::constant(
+                    DataType::vector(4, Sign::Unsigned),
+                    Value::int(15, 4, Sign::Unsigned)
+                )),
+                "{source}: {name}"
+            );
+        }
+        assert_eq!(eval_sv(&scope, "S").to_i128(), Some(-1), "{source}");
+        assert_eq!(
+            scope.get("T"),
+            Some(&Binding::Type(DataType::vector(8, Sign::Unsigned))),
+            "{source}"
+        );
+    }
+}
+
+/// The unpacked dimensions after the name of a parameter with no default
+/// are part of its type (IEEE 1800-2017 §A.2.1.1, §6.20.1): a later
+/// default that queries it reads the array.
+#[test]
+fn a_parameter_port_without_a_default_keeps_its_unpacked_dimensions() {
+    let (scope, diagnostics, source) =
+        header_reporting("#(parameter byte A[2], parameter W = $bits(A))", "");
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(16));
+    assert_eq!(eval_sv(&scope, "$size(A)").to_i128(), Some(2));
+
+    let (scope, diagnostics, source) = header_reporting(
+        "#(parameter A[2], B[3], parameter signed C[2][3], parameter int W = $bits(A))",
+        "",
+    );
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    for (name, width) in [("A", 2), ("B", 3), ("C", 6)] {
+        assert_eq!(
+            scope.get(name).unwrap().ty().unwrap().value_bits(),
+            Some(width)
+        );
+        assert!(scope.get(name).unwrap().value().is_none());
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(width as i128)
+        );
+    }
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "$size(A)").to_i128(), Some(2));
+    assert_eq!(
+        typed_sv(&scope, "C[0][0]"),
+        DataType::logic().with_sign(Sign::Signed)
+    );
+}
+
+/// A constant function of the body reads a type parameter the header
+/// declares after the default that calls it, as it reads the type of a
+/// later port.
+#[test]
+fn a_default_calls_a_function_that_reads_a_later_type_parameter() {
+    let (scope, diagnostics, source) = header_reporting(
+        "#(parameter W = f(), parameter type T = logic [7:0])",
+        "function automatic int f(); return $bits(T); endfunction",
+    );
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(8));
+}
+
+/// The names a scope binds, in its order.
+fn bound_names(scope: &MapScope) -> Vec<&str> {
+    scope.bindings().map(|(name, _)| name.as_str()).collect()
+}
+
+/// The names of an enum a declaration writes as its type are constants of
+/// the enum's type in the scope of the declaration, as a typedef's are
+/// (IEEE 1800-2017 §6.19): a variable, an array of them, a `const`
+/// variable, a net, a parameter and a function's return type. They are
+/// bound before the declaration's own initializer is read, the declared
+/// name has their type, and each declaration is a type of its own.
+#[test]
+fn enums_written_as_the_type_of_a_declaration_bind_their_names_in_the_scope() {
+    let scope = scope_of_sv(
+        "enum { A, B = 5, C } e; \
+         enum logic [3:0] { D[2] = 6, F } fd[2]; \
+         enum { G, H } g = H, h = G; \
+         const enum { K0 = 4, K1 } k = K1; \
+         wire enum logic [1:0] { N0, N1 = 2'b01 } w = N0; \
+         parameter enum { U = 3, V } pu = U; \
+         localparam enum { X1 = 8, Y1 } lu = Y1; \
+         parameter W = 7; enum { R = W, S = R + 1 } r; \
+         enum { \\Q0 , Q1 } q; \
+         function automatic enum { RA = 7, RB } ret(); return RA; endfunction",
+    );
+    let abc = int_enum(&[("A", 0), ("B", 5), ("C", 6)]);
+    let four = DataType::Enum(EnumType {
+        base: Box::new(DataType::vector(4, Sign::Unsigned)),
+        names: [("D0", 6), ("D1", 7), ("F", 8)]
+            .into_iter()
+            .map(|(name, value)| EnumName {
+                name: name.to_owned(),
+                value: Vec4::from_u128(4, value),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    });
+    let pair = |first: &str, second: &str| int_enum(&[(first, 0), (second, 1)]);
+    let ret_t = int_enum(&[("RA", 7), ("RB", 8)]);
+    assert_eq!(
+        scope.get("e"),
+        Some(&Binding::variable(abc.clone())),
+        "the variable has the enum's type"
+    );
+    assert_eq!(
+        scope.get("B"),
+        Some(&Binding::constant(
+            abc.clone(),
+            Value::Int(Vec4::from_u128(32, 5), Sign::Signed)
+        )),
+        "a name is a constant of the enum's type"
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(
+        ty("fd"),
+        DataType::Array(ArrayType {
+            element: Box::new(four.clone()),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+        })
+    );
+    assert_eq!(ty("D1"), four);
+    assert_eq!(ty("g"), pair("G", "H"));
+    assert_eq!(ty("k"), int_enum(&[("K0", 4), ("K1", 5)]));
+    assert_eq!(ty("w"), ty("N1"));
+    assert_eq!(ty("pu"), int_enum(&[("U", 3), ("V", 4)]));
+    assert_eq!(ty("lu"), int_enum(&[("X1", 8), ("Y1", 9)]));
+    assert_eq!(ty("r"), int_enum(&[("R", 7), ("S", 8)]));
+    // An escaped name keeps its spelling in the enum and is bound unqualified.
+    assert_eq!(ty("q"), int_enum(&[("\\Q0", 0), ("Q1", 1)]));
+    assert_eq!(typed_sv(&scope, "ret()"), ret_t);
+    for (expression, expected) in [
+        ("A", 0),
+        ("B", 5),
+        ("C", 6),
+        ("$bits(A)", 32),
+        ("C.prev()", 5),
+        ("A.next()", 5),
+        ("A.num()", 3),
+        ("D0", 6),
+        ("D1", 7),
+        ("F", 8),
+        ("$bits(D1)", 4),
+        ("D1.next()", 8),
+        ("$size(fd)", 2),
+        ("G", 0),
+        ("H", 1),
+        ("K0", 4),
+        ("K1", 5),
+        ("N0", 0),
+        ("N1", 1),
+        ("$bits(N1)", 2),
+        ("U", 3),
+        ("V", 4),
+        ("int'(pu)", 3),
+        ("$bits(pu)", 32),
+        ("X1", 8),
+        ("Y1", 9),
+        ("R", 7),
+        ("S", 8),
+        ("Q0", 0),
+        ("Q1", 1),
+        ("RA", 7),
+        ("RB", 8),
+        ("int'(ret())", 7),
+        ("RB.first()", 7),
+        ("$bits(ret())", 32),
+        ("B + C", 11),
+        ("S == 8", 1),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "S.name()").as_str(), Some("S"));
+    // The names and the declared name have one type, and each enum
+    // declaration is a type of its own, whatever its names and values.
+    for (expression, expected) in [
+        ("type(e) == type(A)", 1),
+        ("type(e) == type(C)", 1),
+        ("type(fd[0]) == type(D1)", 1),
+        ("type(k) == type(K1)", 1),
+        ("type(w) == type(N1)", 1),
+        ("type(pu) == type(V)", 1),
+        ("type(ret()) == type(RB)", 1),
+        ("type(A) == type(RA)", 0),
+        ("type(g) == type(q)", 0),
+        ("type(A) == type(int)", 0),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+/// In a constant function, an enum written as the type of a local, of a
+/// `const` local or of a local parameter declares its names after the
+/// declaration and in the block that holds it (IEEE 1800-2017 §6.19). A
+/// local's names hide a name of the scope the function was declared in and
+/// give it back at the end of the block; a callee's names are its own.
+#[test]
+fn a_local_enum_of_a_constant_function_declares_its_names_after_its_declaration() {
+    let scope = scope_of_sv(
+        "parameter X = 9; \
+         function automatic int top(); enum { X = 3, Y = 4 } l; l = Y; \
+           return X + int'(l) + Y.num(); endfunction \
+         function automatic int block(); int n = 0; \
+           begin enum { X = 5, Y } l; n = X + Y; end return n + X; endfunction \
+         function automatic int inner(int q); enum { X = 1 } l; return X + q; endfunction \
+         function automatic int outer(); enum { X = 6, Y } l; return inner(Y) + X; endfunction \
+         function automatic int konst(); const enum { K0 = 4, K1 } c = K1; return K0 + int'(c); endfunction \
+         function automatic int local_param(int q); localparam enum { U = 3, V } p = U; \
+           return U + V + int'(p) + q; endfunction \
+         function automatic int cached(int q); localparam enum { U = 3, V } p = U; int a[2]; \
+           foreach (a[i]) a[i] = i; return U + V + int'(p) + q + a[1]; endfunction \
+         function automatic enum { RA = 7, RB } ret(); return RB; endfunction \
+         localparam int A = top(), B = block(), C = inner(1), D = outer(), E = konst(); \
+         localparam int F = local_param(0), G = local_param(1), H = cached(0), I = cached(1); \
+         localparam J = ret();",
+    );
+    for (name, expected) in [
+        ("A", 3 + 4 + 2),
+        ("B", 11 + 9),
+        ("C", 1 + 1),
+        ("D", 8 + 6),
+        ("E", 4 + 5),
+        ("F", 3 + 4 + 3),
+        ("G", 3 + 4 + 3 + 1),
+        ("H", 3 + 4 + 3 + 1),
+        ("I", 3 + 4 + 3 + 1 + 1),
+        ("J", 8),
+    ] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+    // A name of a local enum is not the scope's.
+    assert_eq!(eval_sv(&scope, "X").to_i128(), Some(9));
+    for unknown in ["Y", "K0", "U", "V"] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, unknown, &mut diagnostics).is_none(),
+            "`{unknown}` is not a name of the scope"
+        );
+        assert_eq!(
+            diagnostics.messages()[0],
+            format!("`{unknown}` is not a name this scope knows")
+        );
+    }
+    assert_eq!(eval_sv(&scope, "RB").to_i128(), Some(8));
+}
+
+/// What breaks a rule in an enum a declaration writes as its type is an
+/// error where it is written, as a typedef's is: a name the enum declares
+/// twice, and an inferred value outside its base type, in a variable and in
+/// a function's return type. In a constant function a name of a local enum
+/// is read after its declaration and in its block alone, and is no target
+/// of an assignment.
+#[test]
+fn enum_names_of_declarations_report_what_breaks_a_rule_where_it_is_written() {
+    for (declaration, construct, message) in [
+        (
+            "enum { A[2] = 1, A0 = 7 } e;",
+            "A0 = 7",
+            "enum name `A0` is declared twice",
+        ),
+        (
+            "enum logic [1:0] { A[3] = 3 } e;",
+            "A[3] = 3",
+            "the inferred enum value overflows its base type",
+        ),
+        (
+            "parameter enum logic [1:0] { A[2] = 2, B } p = A0;",
+            "B",
+            "the inferred enum value overflows its base type",
+        ),
+        (
+            "function automatic enum logic [1:0] { A[3] = 3 } h(); return A0; endfunction",
+            "A[3] = 3",
+            "the inferred enum value overflows its base type",
+        ),
+        (
+            "enum { A, B } e = C;",
+            "C",
+            "`C` is not a name this scope knows",
+        ),
+        (
+            "function automatic int f(); int a = X; enum { X, Y } l; return a; endfunction \
+             localparam P = f();",
+            "X",
+            "`X` is not a name this scope knows",
+        ),
+        (
+            "function automatic int f(); int n; begin enum { X = 3 } l; n = X; end return n + X; endfunction \
+             localparam P = f();",
+            "X",
+            "`X` is not a name this scope knows",
+        ),
+        (
+            "function automatic int f(); enum { X = 3 } l; X = 4; return X; endfunction \
+             localparam P = f();",
+            "X",
+            "a constant function shall only assign its own variables, its arguments and its name, and `X` is none of them",
+        ),
+    ] {
+        one_error_at(declaration, construct, message);
+    }
+}
+
+/// Builds the scope of a module body with what it reports, and the source
+/// the reported ranges index.
+fn scope_reporting(declarations: &str) -> (MapScope, Diagnostics, String) {
+    let source = format!("module m;\n{declarations}\nendmodule\n");
+    let (scope, diagnostics) = module_reporting_sv(&source);
+    (scope, diagnostics, source)
+}
+
+/// That `diagnostics` reports `name` declared twice, once, at the name as
+/// it is written the second time in `source`.
+fn declared_twice_at_second(diagnostics: &Diagnostics, source: &str, name: &str) {
+    let first = source.find(name).expect("the first declaration");
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+    assert_eq!(
+        errors[0].message,
+        format!("`{name}` is declared twice in this scope")
+    );
+    let (start, end) = (
+        errors[0].range.start.as_usize(),
+        errors[0].range.end.as_usize(),
+    );
+    assert_eq!(&source[start..end], name, "{source}");
+    assert!(start > first, "{source}: the first declaration is reported");
+}
+
+/// A flat scope reports a name it declares twice, at the second
+/// declaration, and the first declaration stands, as elaboration and name
+/// resolution report it: two variables, two nets, a parameter and a
+/// localparam, a specparam and a parameter, a typedef and a net, the names
+/// of two enums and of a variable and an enum, a function and a variable,
+/// two genvars and two events. An escaped identifier is the simple
+/// identifier it spells (IEEE 1364-2005 §2.7.1). The name of a function's
+/// argument is the function's own, and a port is no item of a flat scope.
+#[test]
+fn a_scope_reports_a_name_declared_twice_and_keeps_the_first() {
+    for (declarations, name) in [
+        ("int a; int a;", "a"),
+        ("wire a; wire a;", "a"),
+        ("wire a; int a;", "a"),
+        ("wire \\a ; int a;", "a"),
+        ("parameter T = 1; localparam T = 2;", "T"),
+        ("localparam int U = 1; parameter U = 2;", "U"),
+        ("specparam S = 1; parameter S = 2;", "S"),
+        ("typedef int T; wire T = 1;", "T"),
+        ("wire W; typedef logic W;", "W"),
+        ("int A; enum { A, B } e;", "A"),
+        ("enum { A, B } e; int A;", "A"),
+        (
+            "function automatic int f(); return 1; endfunction int f;",
+            "f",
+        ),
+        (
+            "int g; function automatic int g(); return 1; endfunction",
+            "g",
+        ),
+        ("genvar i; genvar i;", "i"),
+        ("event e; event e;", "e"),
+        ("const int c = 1; int c;", "c"),
+    ] {
+        let (scope, diagnostics, source) = scope_reporting(declarations);
+        declared_twice_at_second(&diagnostics, &source, name);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}"
+        );
+        match declarations {
+            "parameter T = 1; localparam T = 2;" => {
+                assert_eq!(eval_sv(&scope, "T").to_i128(), Some(1))
+            }
+            "localparam int U = 1; parameter U = 2;" => {
+                assert_eq!(eval_sv(&scope, "U").to_i128(), Some(1))
+            }
+            "wire W; typedef logic W;" => {
+                assert_eq!(scope.get("W"), Some(&Binding::variable(DataType::logic())))
+            }
+            "enum { A, B } e; int A;" => assert_eq!(eval_sv(&scope, "A").to_i128(), Some(0)),
+            "int A; enum { A, B } e;" => {
+                assert_eq!(scope.get("A"), Some(&Binding::variable(DataType::int())))
+            }
+            _ => {}
+        }
+    }
+    // The names of the second of two enums are each reported.
+    let (_, diagnostics, source) = scope_reporting("enum { A, B } e1; enum { A, B } e2;");
+    assert_eq!(
+        diagnostics
+            .errors()
+            .iter()
+            .map(|error| (error.message.as_str(), error.range.start.as_usize()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "`A` is declared twice in this scope",
+                source.rfind("A").unwrap()
+            ),
+            (
+                "`B` is declared twice in this scope",
+                source.rfind("B").unwrap()
+            ),
+        ]
+    );
+    // A name the scope does not declare twice is one of another scope, a
+    // port completed by a net, or the name a forward typedef defines.
+    for (declarations, read, value) in [
+        (
+            "int x; function automatic int f(int x); return x + 1; endfunction \
+             localparam int R = f(1);",
+            "R",
+            Some(2),
+        ),
+        (
+            "typedef t; typedef int t; t v; localparam int B = $bits(v);",
+            "B",
+            Some(32),
+        ),
+    ] {
+        let (scope, diagnostics, _) = scope_reporting(declarations);
+        assert!(
+            diagnostics.is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(eval_sv(&scope, read).to_i128(), value, "{declarations}");
+    }
+    let (_, diagnostics, _) = scope_reporting("input a; wire a;");
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+}
+
+/// Expanded enum members point to their written identifier. A declarator
+/// following an inline enum has its own range even when it repeats a member.
+#[test]
+fn duplicate_enum_bindings_point_to_the_second_identifier() {
+    for (declaration, name, site) in [
+        ("int A0; typedef enum { A[2] } e;", "A0", "A[2]"),
+        ("int A1; enum { B, A[2:1] } e;", "A1", "A[2:1]"),
+        ("int A0; wire enum { A[2] } e;", "A0", "A[2]"),
+        ("int A0; parameter enum { A[2] } P = A1;", "A0", "A[2]"),
+        (
+            "int A0; function automatic enum { A[2] } f(); return A1; endfunction",
+            "A0",
+            "A[2]",
+        ),
+        ("typedef enum { T } T;", "T", "T;"),
+        (
+            "function automatic enum { X } X(); return X; endfunction",
+            "X",
+            "X()",
+        ),
+    ] {
+        let (scope, diagnostics, source) = scope_reporting(declaration);
+        let [error] = diagnostics.errors() else {
+            panic!("{declaration}: {:?}", diagnostics.messages());
+        };
+        assert_eq!(
+            error.message,
+            format!("`{name}` is declared twice in this scope")
+        );
+        let start = source.find(site).unwrap();
+        let written = site.split(['[', ';', '(']).next().unwrap();
+        assert_eq!(
+            error.range.as_usize(),
+            (start, start + written.len()),
+            "{declaration}"
+        );
+        if name == "T" || name == "X" {
+            assert_eq!(eval_sv(&scope, name).to_i128(), Some(0), "{declaration}");
+        }
+    }
+}
+
+/// The body of a constant function reports a name declared twice in one
+/// scope, where it is written, when the function is first read, and in a
+/// call no value is read from alike: two locals, a local parameter and a
+/// local, a typedef and a local, two typedefs, the names of two enums and
+/// of a variable and an enum, an argument and a local, two arguments, and a
+/// declaration that gives a type to an argument the header declares. A
+/// block of its own declares its names afresh, as each arm of a branch, a
+/// loop variable and the variable of a `foreach` do; the name of the
+/// function is no declaration for a local; and a port the body declares
+/// without a type takes its type from a declaration of the same name (IEEE
+/// 1364-2005 §10.3.1).
+#[test]
+fn a_constant_function_reports_a_name_declared_twice_in_one_scope() {
+    for (body, name) in [
+        ("int x; int x; return x;", "x"),
+        ("localparam P = 1; int P = 2; return P;", "P"),
+        ("typedef int t; int t = 4; return t;", "t"),
+        ("typedef int t; typedef byte t; return 1;", "t"),
+        ("enum { A, B } e1; enum { A, B } e2; return int'(e1);", "A"),
+        ("int A; enum { A, B } e; return A;", "A"),
+        ("enum { A, B } e1; int A; return A;", "A"),
+    ] {
+        let (_, diagnostics, source) = scope_reporting(&format!(
+            "function automatic int f(); {body} endfunction localparam int R = f();"
+        ));
+        declared_twice_at_second(&diagnostics, &source, name);
+    }
+    for (function, call, name) in [
+        (
+            "function automatic int f(input int x); int x; return x; endfunction",
+            "f(1)",
+            "x",
+        ),
+        (
+            "function automatic int f(input int x, input int x); return x; endfunction",
+            "f(1, 2)",
+            "x",
+        ),
+        (
+            "function automatic int f(input n); integer n; return n; endfunction",
+            "f(1)",
+            "n",
+        ),
+        (
+            "function automatic int f; input [7:0] n; int n; return n; endfunction",
+            "f(1)",
+            "n",
+        ),
+    ] {
+        let (_, diagnostics, source) =
+            scope_reporting(&format!("{function} localparam int R = {call};"));
+        declared_twice_at_second(&diagnostics, &source, name);
+    }
+    for (ports, declarations, call, site) in [
+        ("", "input integer a, b; integer b;", "f(1, 2)", "b; return"),
+        ("", "input reg [7:0] n; reg [7:0] n;", "f(1)", "n; return"),
+        ("", "input [7:0] a, b; reg [0:7] b;", "f(1, 2)", "b; return"),
+        ("", "input n; enum { n } e;", "f(1)", "n }"),
+        ("", "input n; typedef int n;", "f(1)", "n; return"),
+        ("", "input n; integer n; integer n;", "f(1)", "n; return"),
+        ("(input int f)", "int f;", "f(1)", "f; return"),
+        ("()", "int x; begin : x end", "f()", "x end"),
+        ("()", "begin : L end begin : L end", "f()", "L end return"),
+    ] {
+        for value in [call.to_owned(), format!("0 ? {call} : 1")] {
+            let (_, diagnostics, source) = scope_reporting(&format!(
+                "function automatic int f{ports}; {declarations} return 1; endfunction localparam int R = {value};"
+            ));
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {:?}", diagnostics.messages());
+            };
+            let at = source.find(site).unwrap();
+            assert_eq!(error.range.as_usize(), (at, at + 1), "{source}");
+            assert_eq!(
+                error.message,
+                format!("`{}` is declared twice in this scope", &site[..1])
+            );
+        }
+    }
+    let (_, diagnostics, source) = scope_reporting(
+        "function automatic int f(); enum { A, A } e; return 1; endfunction localparam R = f();",
+    );
+    let [error] = diagnostics.errors() else {
+        panic!("{:?}", diagnostics.messages())
+    };
+    assert_eq!(error.message, "enum name `A` is declared twice");
+    assert_eq!(error.range.as_usize().0, source.find("A }").unwrap());
+    let (_, diagnostics, _) = scope_reporting(
+        "function automatic int f(); begin : L end disable L; return 0; endfunction localparam R = f();"
+    );
+    assert_eq!(
+        diagnostics.messages(),
+        ["`disable` in a constant function must target an enclosing named block"]
+    );
+    // The untaken arm of a conditional reads no value, and the body is
+    // checked as where one is read.
+    let (_, diagnostics, source) = scope_reporting(
+        "function automatic int f(); int x; int x; return x; endfunction \
+         localparam int R = 0 ? f() : 1;",
+    );
+    declared_twice_at_second(&diagnostics, &source, "x");
+    // What one scope does not declare twice.
+    for (declarations, value) in [
+        (
+            "function automatic int f(); begin : outer begin : sibling end begin : inner \
+             disable outer.inner; return 0; end end return 1; endfunction localparam R = f();",
+            1,
+        ),
+        (
+            "function automatic integer f; input [7:0] n; reg [7:0] n; f = n; endfunction localparam R = f(7);",
+            7,
+        ),
+        (
+            "function automatic integer f; input signed n; reg signed n; f = n; endfunction localparam R = f(1);",
+            -1,
+        ),
+        (
+            "function automatic int f; input [2+5:0] a, b; reg [7:0] b; return b; endfunction localparam R = f(1, 7);",
+            7,
+        ),
+        (
+            "function automatic int f; input signed n; integer n; return n; endfunction localparam R = f(7);",
+            7,
+        ),
+        (
+            "function automatic int f(); int x = 1; begin int x = 2; x = x + 1; end return x; \
+             endfunction localparam int R = f();",
+            1,
+        ),
+        (
+            "function automatic int f(); int x; if (1) begin int x; x = 2; end else begin int x; \
+             x = 3; end return x; endfunction localparam int R = f();",
+            0,
+        ),
+        (
+            "function automatic int f(); int i = 5; for (int i = 0; i < 2; i++) i = 1; return i; \
+             endfunction localparam int R = f();",
+            5,
+        ),
+        (
+            "function automatic int f(); int s = 3; int q[$] = '{1, 2}; foreach (q[s]) s += q[s]; \
+             return s; endfunction localparam int R = f();",
+            3,
+        ),
+        (
+            "function automatic int f(); int f = 2; return f; endfunction localparam int R = f();",
+            2,
+        ),
+        (
+            "function automatic int f; input n, m; integer n; integer m; return n + m; \
+             endfunction localparam int R = f(1, 2);",
+            3,
+        ),
+        (
+            "function automatic int f; input n; integer n; return n; endfunction \
+             localparam int R = f(1);",
+            1,
+        ),
+    ] {
+        let scope = scope_of_sv(declarations);
+        assert_eq!(
+            eval_sv(&scope, "R").to_i128(),
+            Some(value),
+            "{declarations}"
+        );
+    }
+}
+
+/// An argument of a constant function is entered before its body whatever
+/// its place in it, and a parameter of the body with the name of the
+/// argument is a name declared twice (IEEE 1800-2017 §13.3, §13.4, §6.16):
+/// of the two declarations the later in the text is the error's, the
+/// parameter where the argument is written first and the port where the
+/// parameter is, as elaboration reports it.
+#[test]
+fn a_parameter_and_an_argument_of_one_name_are_reported_at_the_later_one() {
+    for (function, later) in [
+        (
+            "function automatic int f(input int a); parameter a = 4; return a; endfunction",
+            "parameter a",
+        ),
+        (
+            "function automatic int f; input int a; parameter a = 4; return a; endfunction",
+            "parameter a",
+        ),
+        (
+            "function automatic int f; parameter a = 4; input int a; return a; endfunction",
+            "input int a",
+        ),
+        (
+            "function automatic int f; localparam a = 4; input int a; return a; endfunction",
+            "input int a",
+        ),
+    ] {
+        let (_, diagnostics, source) =
+            scope_reporting(&format!("{function} localparam int R = f(1);"));
+        let [error] = diagnostics.errors() else {
+            panic!("{function}: {:?}", diagnostics.messages())
+        };
+        assert_eq!(
+            error.message, "`a` is declared twice in this scope",
+            "{function}"
+        );
+        let (start, end) = (error.range.start.as_usize(), error.range.end.as_usize());
+        assert_eq!(&source[start..end], "a", "{function}");
+        assert_eq!(
+            start,
+            source.find(later).unwrap() + later.len() - 1,
+            "{function}"
+        );
+        assert!(diagnostics.is_declared_twice(error), "{function}");
+    }
+}
+
+/// A label before a statement names a block around it, and a `disable` of
+/// that name ends the statement, whatever its kind: the statement after it
+/// runs next (IEEE 1800-2017 §9.3.5, §9.6.2). A block inside a `begin ...
+/// end` that declares nothing is found by its own name, as the `begin` opens
+/// no scope (§9.3.4). The values are those Verilator 5.054 gives, for a
+/// constant and at run time alike.
+#[test]
+fn a_disable_in_a_constant_function_ends_the_statement_its_label_names() {
+    for (body, argument, value) in [
+        ("r = 1; x: begin if (n == 3) disable x; r = 2; end", 3, 1),
+        (
+            "x: for (int i = 0; i < 5; i++) begin r = i; if (i == n) disable x; end",
+            3,
+            3,
+        ),
+        (
+            "x: foreach (a[i]) begin r = i; if (i == n) disable x; end",
+            2,
+            2,
+        ),
+        ("r = 1; x: if (n == 3) begin disable x; r = 2; end", 3, 1),
+        (
+            "r = 1; x: case (n) 3: begin disable x; r = 2; end default: r = 5; endcase",
+            3,
+            1,
+        ),
+        ("x: repeat (5) begin r++; if (r == n) disable x; end", 3, 3),
+        (
+            "x: while (r < 9) begin r++; if (r == n) disable x; end",
+            3,
+            3,
+        ),
+        (
+            "x: do begin r++; if (r == n) disable x; end while (r < 9);",
+            3,
+            3,
+        ),
+        ("x: forever begin r++; if (r == n) disable x; end", 3, 3),
+        ("r = n; x: disable x; r++;", 3, 4),
+        // The label of the inner loop, and that of the outer one.
+        (
+            "x: for (int i = 0; i < 5; i++) begin y: for (int j = 0; j < 5; j++) begin \
+             r++; if (j == n) disable y; end end",
+            2,
+            15,
+        ),
+        (
+            "x: for (int i = 0; i < 5; i++) begin y: for (int j = 0; j < 5; j++) begin \
+             r++; if (j == n) disable x; end end",
+            2,
+            3,
+        ),
+        // One pass of a loop, and a block reached through the one around it.
+        (
+            "for (int i = 0; i < 5; i++) x: begin if (i == n) disable x; r += i; end",
+            3,
+            7,
+        ),
+        (
+            "x: begin y: begin r = 1; if (n == 3) disable x.y; r = 2; end r += 10; end",
+            3,
+            11,
+        ),
+        // A `begin` that declares nothing around the block.
+        (
+            "begin begin : W r = 1; if (n == 3) disable W; r = 2; end r += 10; end",
+            3,
+            11,
+        ),
+        // Two loops with a variable of their own each hold one label.
+        (
+            "for (int i = 0; i < 2; i++) x: r += n; for (int i = 0; i < 2; i++) x: r += n;",
+            3,
+            12,
+        ),
+    ] {
+        let declarations = format!(
+            "function automatic int f(input int n); int a[4]; int r; {body} return r; \
+             endfunction localparam int R = f({argument});"
+        );
+        let scope = scope_of_sv(&declarations);
+        assert_eq!(
+            eval_sv(&scope, "R").to_i128(),
+            Some(value),
+            "{declarations}"
+        );
+    }
+}
+
+/// The name of a block is declared in the scope the block stands in, and a
+/// `begin ... end` without a name opens one only where it declares something
+/// (IEEE 1800-2017 §9.3.4): neither it nor a loop without a declaration hides
+/// the name of a block inside it. The name is that of the label before a
+/// statement too (§9.3.5). It hides a name of the scope around the function,
+/// and is declared twice beside another block, a local variable or an
+/// argument of that name.
+#[test]
+fn a_label_in_a_constant_function_declares_its_name_in_the_scope_it_stands_in() {
+    const BLOCK: &str = "`W` names a block, not a value";
+    const TWICE: &str = "`x` is declared twice in this scope";
+    for (body, site, message) in [
+        ("begin begin : W r = 1; end end r = W;", "W; return", BLOCK),
+        (
+            "begin begin begin : W r = 1; end end end r = W;",
+            "W; return",
+            BLOCK,
+        ),
+        ("W: r = 1; r = W;", "W; return", BLOCK),
+        ("if (n == 3) W: r = 1; r = W;", "W; return", BLOCK),
+        (
+            "begin begin : x r = 1; end end begin : x r = 2; end",
+            "x r = 2",
+            TWICE,
+        ),
+        ("x: r = 1; x: r = 2;", "x: r = 2", TWICE),
+        ("begin x: r = 1; end x: r = 2;", "x: r = 2", TWICE),
+        (
+            "repeat (2) begin begin : x r = 1; end end begin : x r = 2; end",
+            "x r = 2",
+            TWICE,
+        ),
+        (
+            "for (r = 0; r < 2; r++) begin x: ; end x: r = 2;",
+            "x: r = 2",
+            TWICE,
+        ),
+        ("begin int x; x: x = 1; end", "x: x = 1", TWICE),
+        (
+            "begin int x; begin begin : x end end end",
+            "x end end",
+            TWICE,
+        ),
+        ("m: r = 1;", "m: r", "`m` is declared twice in this scope"),
+        (
+            "begin begin : m r = 1; end end",
+            "m r = 1",
+            "`m` is declared twice in this scope",
+        ),
+    ] {
+        let (_, diagnostics, source) = scope_reporting(&format!(
+            "localparam int W = 9; function automatic int f(input int n, input int m = 0); int r; \
+             {body} return r; endfunction localparam int R = f(3);"
+        ));
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.messages());
+        };
+        assert_eq!(error.message, message, "{source}");
+        let at = source.find(site).expect("the site");
+        assert_eq!(error.range.as_usize(), (at, at + 1), "{source}");
+    }
+    // A block that declares something is a scope, and keeps the name.
+    let scope = scope_of_sv(
+        "localparam int W = 9; function automatic int f(); int r; \
+         begin int z; begin : W r = 1; end end r += W; return r; endfunction \
+         localparam int R = f();",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(10));
+}
+
+/// The name of a block is declared for the whole of the scope the block
+/// stands in, before the block as after it (IEEE 1800-2017 §3.13 f), §23.9):
+/// a name the scope declares is the one used, wherever the statement stands.
+/// In a constant function a read of the name as a value is an error at the
+/// read: in the body of the function before the block, in an arm that is not
+/// taken, in the body of a loop that opens a scope, in a block the name
+/// reaches through, as the index of a select, as the value of an
+/// initializer, of a range and of a local parameter, and as the argument of a
+/// type query; a function of the module whose name a block of the body takes
+/// is not called through it either. Both references refuse each read, and
+/// Icarus Verilog 13.0 alone reads `$bits(W)`. A name the scope declares
+/// beside a block of that name is still reported once, at the label of the
+/// block. The parameter of the module is read before a block of an inner
+/// scope and after one of the scope itself, a type is still declared with
+/// the name of a block of its scope, as Verilator 5.054 reads it where
+/// Icarus Verilog 13.0 reports a syntax error, and a `disable` of a block
+/// that does not enclose the statement is refused, where it ended the block
+/// around it.
+#[test]
+fn a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function() {
+    const BLOCK: &str = "`W` names a block, not a value";
+    for (body, site) in [
+        ("r = W; begin : W r = r + 1; end", "W; begin"),
+        ("r = W; W: r = 1;", "W; W:"),
+        (
+            "begin : a r = W; end begin : W r = r + 1; end",
+            "W; end begin",
+        ),
+        ("if (n == 0) r = W; begin : W r = r + 1; end", "W; begin"),
+        (
+            "for (int i = 0; i < 1; i++) begin r = W; begin : W r = r + 1; end end",
+            "W; begin",
+        ),
+        (
+            "int a[2]; foreach (a[i]) begin r = W; begin : W r = r + 1; end end",
+            "W; begin",
+        ),
+        ("r = n[W]; begin : W r = 1; end", "W]; begin"),
+        (
+            "begin int z = W; r = z; begin : W r = r + 1; end end",
+            "W; r = z",
+        ),
+        (
+            "begin logic [W-1:0] z; r = $bits(z); begin : W r = r + 1; end end",
+            "W-1:0",
+        ),
+        (
+            "begin localparam int M = W; r = M; begin : W r = r + 1; end end",
+            "W; r = M",
+        ),
+        ("r = $bits(W); begin : W r = r + 1; end", "W); begin"),
+    ] {
+        let (_, diagnostics, source) = scope_reporting(&format!(
+            "localparam int W = 9; function automatic int f(input int n); int r; \
+             {body} return r; endfunction localparam int R = f(3);"
+        ));
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.messages());
+        };
+        assert_eq!(error.message, BLOCK, "{source}");
+        let at = source.find(site).expect("the site");
+        assert_eq!(error.range.as_usize(), (at, at + 1), "{source}");
+    }
+    // A function of the module that a block of the body is named after.
+    let (_, diagnostics, source) = scope_reporting(
+        "function automatic int G(input int k); return k; endfunction \
+         function automatic int f(); int r; r = G(4); begin : G r = r + 1; end return r; \
+         endfunction localparam int R = f();",
+    );
+    let [error] = diagnostics.errors() else {
+        panic!("{source}: {:?}", diagnostics.messages());
+    };
+    assert_eq!(
+        error.message,
+        "`G` names a declaration that is not a function"
+    );
+    let at = source.find("G(4)").expect("the call");
+    assert_eq!(error.range.as_usize(), (at, at + 1));
+    // A type query and a cast of a type a block of the scope is named after.
+    for (body, site) in [
+        ("r = $bits(T); begin : T r = r + 1; end", "T); begin"),
+        ("r = T'(n); begin : T r = r + 1; end", "T'(n)"),
+    ] {
+        let (_, diagnostics, source) = scope_reporting(&format!(
+            "typedef logic [3:0] T; function automatic int f(input int n); int r; \
+             {body} return r; endfunction localparam int R = f(3);"
+        ));
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.messages());
+        };
+        assert_eq!(error.message, "`T` names a block, not a value", "{source}");
+        let at = source.find(site).expect("the site");
+        assert_eq!(error.range.as_usize(), (at, at + 1), "{source}");
+    }
+    // A local and a block of one name in the scope of the function, and two
+    // blocks, are declared twice at the label of the block.
+    for (body, site) in [
+        ("int x; begin begin : x end end", "x end end"),
+        ("int x; x: x = 1;", "x: x = 1"),
+        ("x: x = 1; x: x = 2;", "x: x = 2"),
+    ] {
+        let (_, diagnostics, source) = scope_reporting(&format!(
+            "function automatic int f(); int r; {body} return r; endfunction \
+             localparam int R = f();"
+        ));
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.messages());
+        };
+        assert_eq!(
+            error.message, "`x` is declared twice in this scope",
+            "{source}"
+        );
+        let at = source.find(site).expect("the site");
+        assert_eq!(error.range.as_usize(), (at, at + 1), "{source}");
+    }
+    for (body, value) in [
+        ("r = W; begin : a begin : W r = r + 1; end end", 10),
+        ("begin : a begin : W r = 1; end end r = r + W;", 10),
+        ("r = W; begin : a int W; W = 2; r = r + W; end", 11),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "localparam int W = 9; function automatic int f(); int r; {body} return r; \
+             endfunction localparam int R = f();"
+        ));
+        assert_eq!(eval_sv(&scope, "R").to_i128(), Some(value), "{body}");
+    }
+    // A declaration of a type a block of the scope is named after.
+    let scope = scope_of_sv(
+        "typedef logic [3:0] T; function automatic int f(); int r; \
+         begin T z; r = $bits(z); begin : T r = r + 1; end end return r; endfunction \
+         localparam int R = f();",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(5));
+    // `W` names the block inside the one the `disable` stands in, which is
+    // not running there.
+    let (_, diagnostics, _) = scope_reporting(
+        "function automatic int f(input int n); int r; \
+         begin : W r = 1; if (n == 3) disable W; begin : W r = 2; end r = r + 5; end \
+         return r; endfunction localparam int R = f(3);",
+    );
+    assert_eq!(
+        diagnostics.messages(),
+        ["`disable` in a constant function must target an enclosing named block"]
+    );
+}
+
+/// A header of a function reads the names the scope of its body declares as
+/// a statement of the body does. The name of a block is declared for the
+/// whole of the scope the block stands in, before the block as after it
+/// (IEEE 1800-2017 §3.13 f), §23.9), so the default of an argument, the
+/// range of an argument the header writes, the range of a port the body
+/// declares and the range of the type the function returns each read the
+/// block, and not a parameter of the module of the same name: the read is
+/// an error at the name, whether the call supplies the argument or takes
+/// the default, and through a `begin ... end` without a name as well. A
+/// function of the module that a block of the body is named after is not
+/// called through the name in a default either.
+/// Icarus Verilog 13.0 and Verilator 5.054 refuse each program, the range
+/// of the return type alone excepted, which Icarus Verilog 13.0 reads. A
+/// block nested in a named block is a name of that block, so the header
+/// reads the parameter of the module, and the name of a type is read as a
+/// type where a block of the body has the name, as Verilator 5.054 reads
+/// it where Icarus Verilog 13.0 reports a syntax error.
+#[test]
+fn a_header_of_a_constant_function_reads_the_name_of_a_block_of_its_body_as_the_body_does() {
+    const BLOCK: &str = "`W` names a block, not a value";
+    const NAMED: &str = "begin : W r = 1; end";
+    const UNNAMED: &str = "begin begin : W r = 1; end end";
+    for (header, body, call, site) in [
+        (
+            "function automatic int f(input int k = W);",
+            NAMED,
+            "f()",
+            "W)",
+        ),
+        (
+            "function automatic int f(input int k = W);",
+            NAMED,
+            "f(3)",
+            "W)",
+        ),
+        (
+            "function automatic int f(input logic [W-1:0] n);",
+            NAMED,
+            "f(1)",
+            "W-1:0] n",
+        ),
+        (
+            "function automatic int f; input logic [W-1:0] n;",
+            NAMED,
+            "f(1)",
+            "W-1:0] n",
+        ),
+        (
+            "function automatic logic [W-1:0] f(input int n);",
+            NAMED,
+            "f(1)",
+            "W-1:0] f",
+        ),
+        (
+            "function automatic int f(input logic [W-1:0] n);",
+            UNNAMED,
+            "f(1)",
+            "W-1:0] n",
+        ),
+        // The index of a select is a name the header reads too.
+        (
+            "function automatic int f(input int k = V[W]);",
+            NAMED,
+            "f()",
+            "W])",
+        ),
+        (
+            "function automatic int f(input logic [V[W]:0] n);",
+            NAMED,
+            "f(1)",
+            "W]:0] n",
+        ),
+        (
+            "function automatic int f; input logic [V[W]:0] n;",
+            NAMED,
+            "f(1)",
+            "W]:0] n",
+        ),
+        (
+            "function automatic logic [V[W]:0] f(input int n);",
+            NAMED,
+            "f(1)",
+            "W]:0] f",
+        ),
+    ] {
+        let (_, diagnostics, source) = scope_reporting(&format!(
+            "localparam int W = 9; localparam logic [15:0] V = 16'h1234; \
+             {header} int r; {body} return 0; \
+             endfunction localparam int R = {call};"
+        ));
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.messages());
+        };
+        assert_eq!(error.message, BLOCK, "{source}");
+        let at = source.find(site).expect("the site");
+        assert_eq!(error.range.as_usize(), (at, at + 1), "{source}");
+    }
+    // A function of the module that a block of the body is named after is
+    // not called through the name in a default either.
+    let (_, diagnostics, source) = scope_reporting(
+        "function automatic int G(input int k); return k; endfunction \
+         function automatic int f(input int k = G(4)); int r; begin : G r = 1; end return k; \
+         endfunction localparam int R = f();",
+    );
+    let [error] = diagnostics.errors() else {
+        panic!("{source}: {:?}", diagnostics.messages());
+    };
+    assert_eq!(
+        error.message,
+        "`G` names a declaration that is not a function"
+    );
+    let at = source.find("G(4)").expect("the call");
+    assert_eq!(error.range.as_usize(), (at, at + 1));
+    // A block nested in a named block is a name of that block: the default
+    // and the ranges of the header read the parameter of the module.
+    let scope = scope_of_sv(
+        "localparam int W = 9; \
+         function automatic int f(input logic [W-1:0] n, input int k = W); int r; \
+         begin : a begin : W r = 1; end end return $bits(n) + k; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f(0)").to_i128(), Some(18));
+    let scope = scope_of_sv(
+        "localparam int W = 9; \
+         function automatic logic [W-1:0] f(input logic [W-1:0] n); int r; \
+         begin : a begin : W r = 1; end end return n; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "$bits(f(1))").to_i128(), Some(9));
+    // A bare key of a pattern that names a struct member reads no block.
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] W; } S; \
+         function automatic int f(input S s = '{W: 4'd5}); int r; \
+         begin : W r = 1; end return s.W; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(5));
+    // The name of a type is read as a type where a block of the body has it.
+    let scope = scope_of_sv(
+        "typedef logic [3:0] T; function automatic T f(input T n); int r; \
+         begin : T r = 1; end return n; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f(4'h9)").to_i128(), Some(9));
+}
+
+/// A port the body of a function declares when the header lists its ports in
+/// parentheses is no argument of the function, and an empty list is a list
+/// (IEEE 1800-2017 A.2.6). A constant call that fits the header's list has
+/// its value, and one that gives the body port a value gives more arguments
+/// than the function takes, whether the list is empty or not and whether or
+/// not the call is evaluated. Elaboration reports the declaration itself.
+#[test]
+fn a_port_of_the_body_beside_a_port_list_is_no_argument_of_a_constant_call() {
+    for (function, fits, exceeds, count) in [
+        (
+            "function automatic int f(); input [7:0] n; return 5; endfunction",
+            "f()",
+            "f(1)",
+            "0 arguments",
+        ),
+        (
+            "function automatic int f(input int a); input [7:0] n; return a; endfunction",
+            "f(5)",
+            "f(5, 1)",
+            "1 argument",
+        ),
+    ] {
+        let scope = scope_of_sv(&format!("{function} localparam int R = {fits};"));
+        assert_eq!(eval_sv(&scope, "R").to_i128(), Some(5), "{function}");
+        for value in [exceeds.to_owned(), format!("0 ? {exceeds} : 1")] {
+            let (_, diagnostics, source) =
+                scope_reporting(&format!("{function} localparam int R = {value};"));
+            assert_eq!(
+                diagnostics.messages(),
+                [format!("`f` takes at most {count}")],
+                "{source}"
+            );
+        }
     }
 }
 
@@ -13377,6 +19754,132 @@ fn ambiguous_real_conditionals_keep_equal_values_and_zero_unequal_values() {
     }
 }
 
+/// `!` reads the truth of any operand a condition may read (IEEE 1364-2005
+/// Table 5-22; IEEE 1800-2017 §11.4.9, Table 11-21): of a real it is 0
+/// unless the real is zero, a NaN and an infinity included (#553); of a
+/// string it is 0 unless the string is empty (§6.16, Table 6-9). A string
+/// literal is the packed constant of its characters (§5.9), an integral
+/// operand of `-` and `~`, and beside an unsized decimal a sum is 32 bits
+/// wide (IEEE 1364-2005 Table 5-22). A bitwise or a shift operator needs
+/// integral operands (IEEE 1800-2017 §11.4.5, §11.4.10, Table 11-21), and
+/// `-` and `~` read no string. Elaboration reads the unary and the binary
+/// operators through this evaluator wherever it reads a constant (#517), so
+/// a parameter initializer gives the same values.
+#[test]
+fn logical_negation_reads_reals_and_strings_and_a_string_literal_is_a_packed_constant() {
+    let scope = scope_of_sv(
+        "localparam real R = 2.5, NAN = $sqrt(-1.0), INF = 1e308 * 10.0; \
+         localparam string S = \"abc\", E = \"\";",
+    );
+    for (expression, expected) in [
+        ("!R", "1'b0"),
+        ("!NAN", "1'b0"),
+        ("!INF", "1'b0"),
+        ("!(R - R)", "1'b1"),
+        ("!(R * 0.0)", "1'b1"),
+        ("!S", "1'b0"),
+        ("!E", "1'b1"),
+        ("!\"abc\"", "1'b0"),
+        ("!\"\"", "1'b1"),
+        ("!\"abc\" && 1", "1'b0"),
+        ("!\"\" || 0", "1'b1"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    for (expression, expected) in [
+        ("-R", -2.5),
+        ("+R", 2.5),
+        ("-INF", f64::NEG_INFINITY),
+        ("!R + 0.0", 0.0),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).as_real(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert!(eval_sv(&scope, "NAN - NAN")
+        .as_real()
+        .is_some_and(f64::is_nan));
+    let unsigned =
+        |width: u32, value: u128| Value::Int(Vec4::from_u128(width, value), Sign::Unsigned);
+    assert_eq!(eval_sv(&scope, "-\"abc\""), unsigned(24, 0x9e9d9d));
+    assert_eq!(eval_sv(&scope, "~\"a\""), unsigned(8, 0x9e));
+    assert_eq!(eval_sv(&scope, "\"a\" + 1"), unsigned(32, 98));
+    assert_eq!(eval_sv(&scope, "\"a\" + 8'd1"), unsigned(8, 98));
+    assert_eq!(
+        eval_sv(&scope, "\"a\" < \"b\""),
+        Value::from_bit(iapyx_value::Bit::One)
+    );
+    assert_eq!(
+        typed_sv(&scope, "\"a\" + 8'd1"),
+        vector(ElementType::Logic, Sign::Unsigned, &[Range::new(7, 0)])
+    );
+    for expression in ["~R", "&R", "R & 1.0", "R << 1", "~S", "-S", "S & \"a\""] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_none(),
+            "{expression}"
+        );
+        assert!(!diagnostics.is_empty(), "{expression}");
+    }
+}
+
+/// A conditional gives one type whether or not a value is read (IEEE
+/// 1800-2017 §11.4.11): the wider branch, of a two-state element when the
+/// condition and each branch give a two-state type to the operator they
+/// stand in (§6.11.2, §11.3.4), as a known number literal does inside an
+/// operator (§5.7), and not when a branch is of a four-state type. The arm
+/// a known condition selects is evaluated and the other is typed and not
+/// run, so an unknown bit only the other would produce is not seen.
+/// `tests/elaboration.rs::an_untyped_parameter_takes_the_state_of_its_value_in_elaboration`
+/// holds the type a parameter takes from the value the read gives.
+#[test]
+fn a_conditional_gives_one_type_with_and_without_a_value() {
+    let scope = scope_of_sv(
+        "localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 8'd0; \
+         localparam bit Y = 1'b1; localparam logic [7:0] C = 8'h5a, X = 8'hx0;",
+    );
+    let eight = |element| vector(element, Sign::Unsigned, &[Range::new(7, 0)]);
+    for expression in [
+        "Y ? A : (A / ZERO)",
+        "Y ? A : (A / 8'd0)",
+        "Y ? A + 8'd0 : B",
+        "Y ? (A / ZERO) & ZERO : B",
+        "A ? B : A",
+        "Y ? ~A : -B",
+        "Y ? (A == B) : (A & B)",
+        "Y ? 8'h5a : A",
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            eight(ElementType::Bit),
+            "{expression}"
+        );
+    }
+    for expression in ["Y ? A : C", "Y ? A + C : B", "Y ? X : A", "Y ? A : 8'hx5"] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            eight(ElementType::Logic),
+            "{expression}"
+        );
+    }
+    // Only the selected arm is evaluated: the other may be a division by
+    // zero that would give `x`.
+    assert_eq!(
+        eval_sv(&scope, "Y ? A : (A / ZERO)").to_string(),
+        "8'b01011010"
+    );
+    assert_eq!(
+        eval_sv(&scope, "Y ? A + 8'd0 : (A / ZERO)").to_string(),
+        "8'b01011010"
+    );
+}
+
 #[test]
 fn calls_bind_actuals_to_formals_in_both_typing_modes() {
     let scope = scope_of_sv(
@@ -13390,11 +19893,17 @@ fn calls_bind_actuals_to_formals_in_both_typing_modes() {
         ("pick(4, .b(8))", 48),
         ("pick(,8)", 28),
         ("pick(.b())", 23),
-        ("from_default(7)", 6),
     ] {
         assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
         assert_eq!(eval_sv(&scope, call).to_i128(), Some(result), "{call}");
     }
+    assert_eq!(typed_sv(&scope, "from_default(7)"), DataType::int());
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "from_default(7)", &mut diagnostics).is_none());
+    assert!(
+        matches!(diagnostics.messages().as_slice(), [message] if message.starts_with("`P` is a variable:")),
+        "{diagnostics:?}"
+    );
     assert_eq!(typed_sv(&scope, "pick(.b(v))"), DataType::int());
     for call in [
         "need(3)",
@@ -13421,6 +19930,409 @@ fn calls_bind_actuals_to_formals_in_both_typing_modes() {
     }
 }
 
+/// A name in a default value that an argument declared before the default
+/// and the declaring scope both know is the argument: a default is written
+/// in the function, where the local item is the one used (IEEE 1800-2017
+/// §23.9), whatever the scope declares by the name: a parameter, a variable,
+/// an array, a type or a function. The other names are read where the
+/// function was declared (§13.5.3). An argument declared after the default
+/// is not declared yet where the default stands (§6.5), so there the name is
+/// the scope's. In a constant call a default may query the type of the
+/// argument, but reading its value is an error (§13.4.3).
+#[test]
+fn a_default_reads_an_earlier_argument_before_a_name_of_the_declaring_scope() {
+    let scope = scope_of_sv(
+        "localparam P = 6; int V; int A [0:7]; typedef byte T; localparam L = 9; \
+         function automatic int G(input int x); return x + 1; endfunction \
+         function automatic int over_parameter(input int P=2, input int b=P); return b; endfunction \
+         function automatic int over_variable(input int V=2, input int b=V); return b; endfunction \
+         function automatic int over_array(input int A=2, input int b=A); return b; endfunction \
+         function automatic int over_type(input int T=2, input int b=$bits(T)); return b; endfunction \
+         function automatic int over_function(input int G=2, input int b=G(1)); return b; endfunction \
+         function automatic int later(input int a=L, input int L=1); return a; endfunction",
+    );
+    for (call, formal) in [
+        ("over_parameter(7)", "P"),
+        ("over_parameter()", "P"),
+        ("over_parameter(.P(7))", "P"),
+        ("over_variable(7)", "V"),
+        ("over_array(7)", "A"),
+        // A call that gives the argument waives nothing (§13.4.3).
+        ("over_parameter(7, 3)", "P"),
+    ] {
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, call, &mut diagnostics).is_none());
+        let messages = diagnostics.messages();
+        assert!(
+            matches!(messages.as_slice(), [message] if message.starts_with(&format!("`{formal}` is a variable:"))),
+            "{call}: {messages:?}"
+        );
+    }
+    for (call, result) in [
+        // The type of the scope is a byte, and the argument an `int`.
+        ("over_type(7)", 32),
+        ("later()", 9),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::int(),
+            "{call}"
+        );
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(result), "{call}");
+    }
+    // An argument hides a function of its name, so the default calls no
+    // function, as in the body of `over_function`.
+    let not_a_function = "`G` is a value of type `int`, not a function";
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "over_function()", &mut diagnostics),
+        DataType::Error
+    );
+    assert_eq!(diagnostics.messages(), [not_a_function]);
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "over_function()", &mut diagnostics).is_none());
+    assert_eq!(diagnostics.messages(), [not_a_function]);
+    // A call that gives the argument checks the default as well (§13.4.3).
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "over_function(3, 4)", &mut diagnostics).is_none());
+    assert_eq!(diagnostics.messages(), [not_a_function]);
+}
+
+#[test]
+fn enum_queries_in_a_default_use_the_type_of_the_earlier_argument() {
+    for outer in ["int a;", "e_t a[2];"] {
+        for (method, result) in [
+            ("first", 2),
+            ("first()", 2),
+            ("last", 7),
+            ("last()", 7),
+            ("num", 3),
+            ("num()", 3),
+        ] {
+            let scope = scope_of_sv(&format!(
+                "typedef enum {{ A=2, B=4, C=7 }} e_t; int i; {outer} \
+                 localparam e_t aa[2] = '{{A, B}}; \
+                 function automatic int f(input e_t a[2], input int b=a[i].{method}, c=$bits(b)); \
+                   return b; endfunction"
+            ));
+            for (call, expected) in [("f(aa)", result), ("0 && f(aa)", 0)] {
+                let mut diagnostics = Diagnostics::new();
+                let value = eval_sv_diags(&scope, call, &mut diagnostics);
+                assert!(
+                    diagnostics.is_empty(),
+                    "{outer} {method} {call}: {diagnostics:?}"
+                );
+                assert_eq!(value.and_then(|v| v.to_i128()), Some(expected), "{call}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_struct_member_in_a_default_requires_a_constant_index_of_the_earlier_argument() {
+    for outer in ["s_t a[2];", "e_t a[2];"] {
+        let scope = scope_of_sv(&format!(
+            "typedef enum {{ A, B }} e_t; typedef struct packed {{ int num; }} s_t; \
+             int i; {outer} localparam s_t aa[2] = '{{32'd1, 32'd2}}; \
+             function automatic int f(input s_t a[2], input int b=a[i].num, input int i=0); \
+               return b; endfunction"
+        ));
+        for (call, variable) in [("f(aa)", "a"), ("0 && f(aa)", "a")] {
+            let mut diagnostics = Diagnostics::new();
+            assert!(
+                eval_sv_diags(&scope, call, &mut diagnostics).is_none(),
+                "{outer} {call}"
+            );
+            assert!(
+                diagnostics
+                    .messages()
+                    .iter()
+                    .any(|message| message.contains(&format!("`{variable}` is a variable"))),
+                "{outer} {call}: {diagnostics:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn validating_a_default_reuses_the_resolved_argument_type() {
+    let scope = scope_of_sv(
+        "function automatic int size(); return 2; endfunction \
+         function automatic int f(input int a[size()], input int b=1); return b; endfunction \
+         localparam int aa[2] = '{1, 2};",
+    );
+    // The supplied call resolves its signature within three statements.
+    // Checking a literal default must fit the same budget.
+    for call in ["0 && f(aa, 1)", "0 && f(aa)"] {
+        let mut diagnostics = Diagnostics::new();
+        let options = Options {
+            max_steps: 3,
+            ..Options::default()
+        };
+        let value = Evaluator::with_options(&scope, &mut diagnostics, options)
+            .evaluate(&expr_sv(call), None);
+        assert!(diagnostics.is_empty(), "{call}: {diagnostics:?}");
+        assert_eq!(value.and_then(|v| v.to_i128()), Some(0), "{call}");
+    }
+}
+
+/// Two calls of one function share the syntax of its defaults, and each
+/// binds the arguments before a default to its own values. In an operand
+/// that is typed but not run, what the arguments of one call leave unread in
+/// a default those of another may read, so each call is checked for itself,
+/// whichever comes first (IEEE 1800-2017 §11.4.7, §11.4.11, §13.5.3): the
+/// arm a conditional leaves, a query that needs a value, the default of a
+/// call the default makes, the body of a call it makes and a query whose
+/// dimension an argument selects. A function that forwards its argument to
+/// the call reads the default as the call itself does. The module's `a` is
+/// 1, and each default reads the argument (§23.9).
+#[test]
+fn each_call_in_an_operand_that_is_not_run_reads_a_default_for_itself() {
+    let scope = scope_of_sv(
+        "localparam int a = 1; int signal; string s; int q [$][4]; \
+         function automatic int by_arm(input int a, input int b = a ? signal : 1); \
+           return b; endfunction \
+         function automatic int by_query(input int a, input int b = a ? $bits(s) : 1); \
+           return b; endfunction \
+         function automatic int by_default(input int a, input int b = by_arm(a)); \
+           return b; endfunction \
+         function automatic int size_of(input int a); return $size(q, a); endfunction \
+         function automatic int by_body(input int a, input int b = size_of(a)); \
+           return b; endfunction \
+         function automatic int via_arm(input int x); return by_arm(x); endfunction \
+         function automatic int via_default(input int x); return by_default(x); endfunction \
+         function automatic int constant(input int b = signal); return b; endfunction \
+         function automatic int reaches(input int a); return a ? constant() : 1; endfunction \
+         function automatic int queries(input int a); return a ? $bits(s) : 1; endfunction \
+         function automatic int via_reaches(input int x); return reaches(x); endfunction \
+         function automatic int via_queries(input int x); return queries(x); endfunction \
+         function automatic int via_size(input int x); return size_of(x); endfunction",
+    );
+    // A default that reads an argument is no constant expression, whatever
+    // the call binds to the argument (§13.4.3, §11.2.1). A call in an arm
+    // the operand leaves reads no default.
+    for (f, other) in [
+        ("by_arm", 0),
+        ("by_query", 0),
+        ("by_default", 0),
+        ("by_body", 2),
+        ("via_arm", 0),
+        ("via_default", 0),
+    ] {
+        for (call, legal) in [
+            (format!("0 && {f}({other})"), false),
+            (format!("0 && {f}(1)"), false),
+            (format!("1 || ({f}({other}) + {f}(1))"), false),
+            (format!("0 -> (1 ? {f}({other}) : 1)"), false),
+            (format!("0 && (0 ? {f}(1) : 1)"), true),
+            (format!("0 && (1 ? 1 : {f}(1))"), true),
+        ] {
+            let mut diagnostics = Diagnostics::new();
+            let value = eval_sv_diags(&scope, &call, &mut diagnostics);
+            assert_eq!(value.is_some(), legal, "{call}: {diagnostics:?}");
+            assert_eq!(diagnostics.is_empty(), legal, "{call}: {diagnostics:?}");
+            assert!(
+                diagnostics
+                    .messages()
+                    .iter()
+                    .all(|message| message.contains("`a` is a variable")),
+                "{call}: {diagnostics:?}"
+            );
+        }
+    }
+    // The argument that leaves the read out, the one that makes it, and the
+    // read that is no constant.
+    for (f, legal, illegal, reported) in [
+        ("reaches", 0, 1, "`signal` is a variable"),
+        ("queries", 0, 1, "`s` is a variable"),
+        ("size_of", 2, 1, "is not constant"),
+        ("via_reaches", 0, 1, "`signal` is a variable"),
+        ("via_queries", 0, 1, "`s` is a variable"),
+        ("via_size", 2, 1, "is not constant"),
+    ] {
+        let (ok, bad) = (format!("{f}({legal})"), format!("{f}({illegal})"));
+        let mut legal_calls = vec![
+            format!("0 && {ok}"),
+            format!("0 && ({ok} + {ok})"),
+            // A call in an arm the operand leaves reads nothing, and takes
+            // no read from the call in the other arm.
+            format!("0 && (0 ? {bad} : {ok})"),
+            format!("0 && (1 ? {ok} : {bad})"),
+        ];
+        let mut illegal_calls = vec![
+            format!("0 && {bad}"),
+            format!("0 && ({ok} + {bad})"),
+            format!("0 && ({bad} + {ok})"),
+            format!("1 || ({ok} + {bad})"),
+            format!("0 -> ({bad} + {ok})"),
+            format!("0 && (1 ? {bad} : {ok})"),
+        ];
+        let (ok, bad) = (format!("{f}({legal} + 0)"), format!("{f}({illegal} + 0)"));
+        legal_calls.push(format!("0 && ({ok} + {ok})"));
+        illegal_calls.push(format!("0 && ({ok} + {bad})"));
+        illegal_calls.push(format!("0 && ({bad} + {ok})"));
+        for call in legal_calls {
+            let mut diagnostics = Diagnostics::new();
+            let value = eval_sv_diags(&scope, &call, &mut diagnostics);
+            assert!(diagnostics.is_empty(), "{call}: {diagnostics:?}");
+            assert_eq!(value.and_then(|v| v.to_i128()), Some(0), "{call}");
+        }
+        for call in illegal_calls {
+            let mut diagnostics = Diagnostics::new();
+            assert!(
+                eval_sv_diags(&scope, &call, &mut diagnostics).is_none(),
+                "{call}"
+            );
+            assert!(
+                diagnostics
+                    .messages()
+                    .iter()
+                    .any(|message| message.contains(reported)),
+                "{call}: {diagnostics:?}"
+            );
+        }
+    }
+    // The value one call returns is the argument of another, whose body
+    // reaches the default with that value.
+    for (call, legal) in [
+        ("0 && reaches(reaches(0) - 1)", true),
+        ("0 && reaches(reaches(0))", false),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, call, &mut diagnostics);
+        assert_eq!(diagnostics.is_empty(), legal, "{call}: {diagnostics:?}");
+        assert_eq!(value.is_some(), legal, "{call}");
+    }
+}
+
+#[test]
+fn typing_defaults_folds_an_actual_only_when_a_value_is_needed() {
+    use iapyx::typing::Resolver;
+    use iapyx_syntax::ast::FunctionDecl;
+    use std::cell::Cell;
+
+    struct Scope {
+        declarations: MapScope,
+        selector_calls: Cell<usize>,
+    }
+    impl Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            self.declarations.lookup(path)
+        }
+        fn enter_constant_function(&self, function: &FunctionDecl) -> Result<(), &'static str> {
+            if function.name() == Some("selector") {
+                self.selector_calls.set(self.selector_calls.get() + 1);
+            }
+            Ok(())
+        }
+    }
+    let scope = Scope {
+        declarations: scope_of_sv(
+            "int q[3][4];
+             function automatic int selector(); return 2; endfunction
+             function automatic int f(input int dim, input int w = $bits(dim),
+                                      input int n = $size(q, dim) + $left(q, dim));
+               return n;
+             endfunction
+             function automatic int in_body(input int dim, input int w = $bits(dim));
+               return $size(q, dim) + $left(q, dim);
+             endfunction",
+        ),
+        selector_calls: Cell::new(0),
+    };
+    // The type of the call needs no dimension. A skipped operand does, to
+    // decide what the queries in the body would read. A default may not read
+    // the argument at all (§13.4.3).
+    for call in ["f(selector(), .n(4))", "f(selector())"] {
+        let mut diagnostics = Diagnostics::new();
+        let ty = Evaluator::new(&scope, &mut diagnostics).type_of(&expr_sv(call));
+        assert!(diagnostics.is_empty(), "{call}: {diagnostics:?}");
+        assert_eq!(ty, DataType::int());
+        assert_eq!(scope.selector_calls.get(), 0, "{call}");
+    }
+    let mut diagnostics = Diagnostics::new();
+    let value =
+        Evaluator::new(&scope, &mut diagnostics).evaluate(&expr_sv("0 && f(selector())"), None);
+    assert!(value.is_none());
+    assert!(
+        diagnostics.messages()[0].starts_with("`dim` is a variable"),
+        "{diagnostics:?}"
+    );
+    scope.selector_calls.set(0);
+    let mut diagnostics = Diagnostics::new();
+    let value = Evaluator::new(&scope, &mut diagnostics)
+        .evaluate(&expr_sv("0 && in_body(selector())"), None);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(value.and_then(|v| v.to_i128()), Some(0));
+    assert!(scope.selector_calls.get() > 0);
+}
+
+#[test]
+fn a_computed_dimension_uses_the_converted_argument_and_the_scope_of_each_default() {
+    let scope = scope_of_sv(
+        "localparam int offset = 1; int q[$][4];
+         function automatic int f(input bit [1:0] a, input int dim = offset + 1,
+                                  input int offset = 3);
+           return $size(q, a + 1) + $size(q, dim);
+         endfunction",
+    );
+    // 4 + offset is 5 at the call site and becomes 1 at the two-bit port.
+    // The default for dim sees the module's offset. Both give fixed
+    // dimension 2.
+    let call = "f(.offset(3), .a(4 + offset))";
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, call, &mut diagnostics),
+        DataType::int()
+    );
+    let value = eval_sv_diags(&scope, &format!("0 && {call}"), &mut diagnostics);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(value.and_then(|v| v.to_i128()), Some(0));
+}
+
+#[test]
+fn repeated_calls_validate_an_unused_default_once() {
+    let scope = scope_of_sv(
+        "function automatic int sum_first(input int n);
+             int acc = 0;
+             for (int i = 1; i <= n; i++) acc += i;
+             return acc;
+         endfunction
+         function automatic int identity(input int x = sum_first(16));
+             return x;
+         endfunction
+         function automatic int total();
+             int acc = 0;
+             for (int i = 0; i < 16; i++) acc += identity(i);
+             return acc;
+         endfunction",
+    );
+    // Both loops fit once. Running sum_first on every call to identity does not.
+    let mut diagnostics = Diagnostics::new();
+    let value = Evaluator::with_options(
+        &scope,
+        &mut diagnostics,
+        Options {
+            max_steps: 200,
+            ..Options::default()
+        },
+    )
+    .evaluate(&expr_sv("total()"), None);
+    assert_eq!(
+        value.and_then(|v| v.to_i128()),
+        Some(120),
+        "{diagnostics:?}"
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 #[test]
 fn function_defaults_follow_the_declared_type() {
     let scope = scope_of_sv(
@@ -13435,6 +20347,37 @@ fn function_defaults_follow_the_declared_type() {
     assert_eq!(eval_sv(&scope, "bare()").to_i128(), Some(0));
     assert!(eval_sv(&scope, "nested()").is_unknown());
     assert_eq!(eval_sv(&scope, "textval()").to_u128(), Some(1));
+}
+
+#[test]
+fn shortreal_assignments_read_unknown_bits_as_zero() {
+    let scope = scope_of_sv(
+        "function automatic real assigned(input logic [63:0] v);
+           shortreal s; s = v; return s; endfunction
+         function automatic real initialized(input logic [3:0] v);
+           shortreal s = v; return s; endfunction
+         function automatic shortreal returned(input logic [3:0] v); return v; endfunction
+         function automatic real argument(input shortreal s); return s; endfunction
+         function automatic real signed_value(input logic signed [3:0] v);
+           shortreal s; s = v; return s; endfunction",
+    );
+    for call in ["assigned", "initialized", "returned", "argument"] {
+        for literal in ["4'b1x01", "4'b1z01"] {
+            let expr = format!("{call}({literal})");
+            assert_eq!(eval_sv(&scope, &expr).as_real(), Some(9.0), "{expr}");
+        }
+    }
+    for (expr, expected) in [
+        ("signed_value(4'sb1x01)", -7.0),
+        ("signed_value(4'sbz101)", 5.0),
+        // The low 1 is just above the binary32 midpoint and is lost in binary64.
+        (
+            "assigned(64'h0080_0000_8000_00x1)",
+            ((1u64 << 55) + (1u64 << 32)) as f64,
+        ),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).as_real(), Some(expected), "{expr}");
+    }
 }
 
 #[test]
@@ -13500,11 +20443,7 @@ fn bits_of_a_net_or_a_variable_reads_the_declared_type() {
         ("$bits(t)", 64),
         ("$bits(l)", 64),
     ] {
-        assert_eq!(
-            typed_sv(&scope, expression),
-            DataType::int(),
-            "{expression}"
-        );
+        assert!(typed_sv(&scope, expression).is_integral(), "{expression}");
         assert_eq!(
             eval_sv(&scope, expression).to_i128(),
             Some(bits),
@@ -13669,14 +20608,7 @@ fn bits_and_array_queries_take_a_type_keyword() {
 
 /// The errors that declaring `declarations` in a module reports.
 fn declaration_errors(declarations: &str) -> Vec<String> {
-    let source = format!("module m; {declarations} endmodule");
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for node in common::module_items(&parse) {
-        scope.add_item(&node, &mut diagnostics);
-    }
+    let (_, diagnostics) = module_reporting_sv(&format!("module m; {declarations} endmodule"));
     diagnostics.messages().to_vec()
 }
 
@@ -13727,11 +20659,7 @@ fn positional_patterns_diagnose_implicit_real_to_string_conversion() {
     ] {
         let parse = Language::SystemVerilog.parse(&format!("module m; {declarations} endmodule"));
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         let [error] = diagnostics.errors() else {
             panic!("{declarations}: {:?}", diagnostics.all());
         };
@@ -14268,6 +21196,39 @@ fn a_string_case_reports_the_arm_that_cannot_compare() {
     );
 }
 
+/// `casez` and `casex` pass over the `z` bits, and `casex` the `x` bits, of
+/// each integral expression (IEEE 1800-2017 §12.5.1), beside a string too: a
+/// string has no such bit, and an integral expression compared with one may.
+/// Two reals have none, and an unknown bit read as a real is 0.
+#[test]
+fn a_case_with_dont_cares_passes_over_the_bits_of_each_integral_expression() {
+    for (selector, items, case, casez, casex) in [
+        ("8'h15", "8'hz5: return 1;", 0, 1, 1),
+        ("8'h15", "8'hx5: return 1;", 0, 0, 1),
+        ("SB", "16'hzz42: return 1;", 0, 1, 1),
+        ("SB", "16'hxx42: return 1;", 0, 0, 1),
+        ("16'h4z42", "S: return 1;", 0, 1, 1),
+        ("16'h4z43", "S: return 1;", 0, 0, 0),
+        ("8'h15", "S: return 1; 8'hz5: return 2;", 0, 2, 2),
+        ("R", "5.0: return 1;", 1, 1, 1),
+        ("8'h15", "2.5: return 1; 8'hz5: return 2;", 0, 0, 0),
+        ("R", "8'b0000z101: return 1;", 1, 1, 1),
+    ] {
+        for (keyword, expected) in [("case", case), ("casez", casez), ("casex", casex)] {
+            let body = format!("{keyword} ({selector}) {items} default: return 0; endcase");
+            let functions = format!(
+                "localparam string S = \"AB\"; localparam string SB = \"B\"; localparam real R = 5.0; \
+                 function automatic int f(); {body} endfunction"
+            );
+            assert_eq!(
+                eval_sv(&scope_of_sv(&functions), "f()").to_i128(),
+                Some(expected),
+                "{body}"
+            );
+        }
+    }
+}
+
 #[test]
 fn case_rejects_a_type_name_before_selecting_an_arm() {
     for argument in [r#""ok""#, r#""other""#] {
@@ -14410,7 +21371,7 @@ fn a_case_inside_reports_what_cannot_compare() {
         "an operand of `inside` shall be integral",
     );
     one_error_at(
-        "localparam string S = \"ab\"; localparam int A[2] = '{1, 2}; \
+        "localparam string S = \"ab\"; localparam real A[2] = '{1.0, 2.0}; \
          function automatic int f(input string s); case (s) inside \"a\": return 1; A: return 2; default: return 0; endcase endfunction \
          localparam P = f(\"a\");",
         "A",
@@ -14450,13 +21411,7 @@ fn case_matches_in_a_constant_function_is_reported_at_the_keyword() {
 }
 
 fn one_unsupported_at(source: &str, construct: &str, message: &str) {
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (_, diagnostics) = module_reporting_sv(source);
     assert!(
         diagnostics.errors().is_empty(),
         "{source}: {:?}",
@@ -14519,9 +21474,9 @@ fn a_string_concatenation_or_replication_can_be_indexed_by_character() {
 /// byte. Verilator 5.054 reads every spelling unsigned, which
 /// `tests/typing_differential.rs::a_byte_of_a_string_is_signed_here_and_unsigned_in_verilator`
 /// and `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
-/// record. The elaborator's own evaluator reads an index of a named string
-/// through the same function:
-/// `tests/elaboration.rs::elaboration_and_typing_agree_on_the_sign_of_a_byte_read_from_a_string`.
+/// record. Elaboration reads an index of a named string in a parameter
+/// initializer through this layer's evaluator:
+/// `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`.
 #[test]
 fn a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index() {
     let scope = scope_of_sv(
@@ -14687,19 +21642,14 @@ fn dynamic_arrays_and_queues_have_values() {
     assert_eq!(typed_sv(&scope, "v[i].foo()"), DataType::Error);
 
     // A keyed pattern is reported where it is written.
-    for (declarations, construct, message) in [(
-        "localparam int A[] = '{0: 1, default: 0};",
-        "'{0: 1, default: 0}",
-        "a keyed assignment pattern for a dynamic array or a queue",
-    )] {
+    {
+        let (declarations, construct, message) = (
+            "localparam int A[] = '{0: 1, default: 0};",
+            "'{0: 1, default: 0}",
+            "a keyed assignment pattern for a dynamic array or a queue",
+        );
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         let reported = diagnostics.all();
         assert_eq!(
             reported.len(),
@@ -14724,12 +21674,7 @@ fn dynamic_arrays_and_queues_have_values() {
     // `size` is no method of a fixed-size array: an error at its name.
     let source = "module m; function automatic int f(); int a[2]; return a.size(); endfunction \
                    localparam int R = f(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(scope.get("R").is_none());
     let [error] = diagnostics.errors() else {
         panic!("{:?}", diagnostics.all());
@@ -14865,13 +21810,7 @@ fn a_statement_method_that_does_not_write_a_queue_is_not_reported_as_writing() {
             "module m; function automatic int f(); int q[$]; {statement} return 1; endfunction \
              localparam int R = f(); endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics
                 .unsupported_constructs()
@@ -14895,13 +21834,7 @@ fn a_queue_append_counts_against_the_width_limit() {
          for (int i = 0; i < 3000; i++) q[i] = w; return q.size(); endfunction",
     ] {
         let source = format!("module m; {declarations} localparam int R = f(); endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("R").and_then(Binding::value).is_none(), "{source}");
         assert!(
             diagnostics
@@ -14947,13 +21880,465 @@ fn a_foreach_iterates_the_elements_of_a_dynamic_array_and_a_queue() {
     }
 }
 
+/// A `foreach` over a dynamic array nested in another dimension whose body
+/// names a name the function does not declare, on a branch a call may leave
+/// untaken.
+const MISWRITTEN_ROW: &str = "function automatic int miswritten(input int c);
+           int d[][]; int n = 0;
+           d = new[2];
+           foreach (d[i]) d[i] = new[2];
+           if (c) foreach (d[i, j]) n = d[i][j] + missing;
+           return n;
+           endfunction";
+
+/// A `foreach` whose loop variable takes the elements of a dynamic array or
+/// a queue nested in another dimension of its array (IEEE 1800-2017
+/// §12.7.5, §7.5.1, §7.10.1): the inner loop runs its body once for each
+/// element the array holds when that loop starts, at the element the loop
+/// variables before it select, whatever the dimension before it is, and for
+/// as many levels as the array has. The body writes the elements, reads
+/// them, and `break`, `continue`, `return` and an assigned loop variable
+/// act as in any `foreach`. A row that holds none runs no pass, and so does
+/// an array that holds none. The bound of a nested loop is taken when that
+/// loop starts, at each pass of the loop before it: a row resized before its
+/// loop starts is read at its new size, and one resized by the loop over it
+/// keeps the size it had when that loop started, as the standard leaves the
+/// results of a size that changes during a loop undefined (§12.7.5) and as
+/// the first dimension is read.
+#[test]
+fn a_foreach_iterates_a_dynamic_array_or_a_queue_nested_in_another_dimension() {
+    let scope = scope_of_sv(common::NESTED_ROWS);
+    for (text, expected) in [
+        ("passes()", 6),
+        ("written()", 3084),
+        ("fixed_outer()", 6084),
+        ("fixed_offset()", 566),
+        ("fixed_negative()", 122),
+        ("fixed_descending()", 211),
+        ("fixed_middle()", 211555),
+        ("queue_rows()", 5034),
+        ("fixed_queue()", 406),
+        ("dyn_queue()", 534),
+        ("fixed_inner()", 636),
+        ("three_levels()", 6342),
+        ("of_member()", 534),
+        ("packed_after()", 12),
+        ("over_argument(A)", 311),
+        ("of_constant()", 423),
+        ("keyed_outer()", 205351),
+        ("none()", 7),
+        ("empty_rows()", 7),
+        ("resized_before()", 8),
+        ("bound_at_start()", 6),
+        ("outer_replaced()", 2),
+        ("assigned_variable()", 9),
+        ("leaves()", 2),
+        ("leaves_with_return()", 108),
+        ("untaken(0)", 0),
+        ("untaken(1)", 0),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The loop is typed where no value is read: a name the body of an
+    // untaken loop does not declare is an error at the name, in a call that
+    // takes the other branch.
+    let (found, at) = one_diagnostic(&format!(
+        "{MISWRITTEN_ROW} localparam int R = miswritten(0);"
+    ));
+    assert!(found.contains("`missing`"), "{found}");
+    assert_eq!(at, "missing");
+}
+
+/// A `foreach` over an associative array nested in another dimension whose
+/// body names a name the function does not declare, on a branch a call may
+/// leave untaken.
+const MISWRITTEN_KEYS: &str = "function automatic int miswritten(input int c);
+           int a[2][string]; int n = 0;
+           a[0][\"k\"] = 1;
+           if (c) foreach (a[i, j]) n = a[i][j] + missing;
+           return n;
+           endfunction";
+
+/// A `foreach` whose loop variable takes the keys of an associative array
+/// in a dimension after the first the loop variables of its array name
+/// (IEEE 1800-2017 §12.7.5, §7.8): the inner loop runs its body once for
+/// each key the array holds when that loop starts, at the element the loop
+/// variables before it select, in the order of the index type, and the
+/// loop variable has that type and belongs to the loop alone, whatever the
+/// dimension before it is, above it and for as many levels as the array
+/// has. The body writes and reads the entries; `break`, `continue`,
+/// `return` and an assigned loop variable act as in any `foreach`, and an
+/// array that holds no entry runs no pass. The keys are taken when the loop
+/// starts: an entry the loop before gives a later element is visited, one
+/// the loop over it gives its own array is not, and an entry the body
+/// deletes is still visited, where Verilator ends the loop.
+#[test]
+fn a_foreach_iterates_an_associative_array_nested_in_another_dimension() {
+    let scope = scope_of_sv(common::NESTED_KEYS);
+    for (text, expected) in [
+        ("passes()", 3),
+        ("read()", 123),
+        ("written()", 10_213),
+        ("fixed_offset()", 4251),
+        ("queue_rows()", 123),
+        ("dynamic_rows()", 129),
+        ("keyed_outer()", 123),
+        ("three_levels()", 129),
+        ("middle()", 527),
+        ("packed_after()", 1010),
+        ("string_keys()", 123),
+        ("int_keys()", 1375),
+        ("byte_keys()", 275),
+        ("enum_keys()", 13),
+        ("negative_keys()", 109_170_510),
+        ("negative_bytes()", 527),
+        ("of_member()", 12),
+        ("through_call()", 131),
+        ("of_element()", 912),
+        ("through_typedef()", 123),
+        ("none()", 7),
+        ("some_empty()", 31),
+        ("leaves()", 13),
+        ("leaves_with_return()", 103),
+        ("assigned_variable()", 123),
+        ("shadowed()", 127),
+        ("shadowed_selector(0)", 10),
+        ("shadowed_selector(1)", 11),
+        ("shadowed_selector_rows()", 33),
+        ("selector_without_outer()", 1),
+        ("string_selector()", 25),
+        ("deleted()", 11_223_044),
+        ("added_before()", 19),
+        ("added_inside()", 12),
+        ("untaken(0)", 0),
+        ("untaken(1)", 0),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    // The loop is typed where no value is read: a name the body of an
+    // untaken loop does not declare is an error at the name, in a call that
+    // takes the other branch.
+    let (found, at) = one_diagnostic(&format!(
+        "{MISWRITTEN_KEYS} localparam int R = miswritten(0);"
+    ));
+    assert!(found.contains("`missing`"), "{found}");
+    assert_eq!(at, "missing");
+}
+
+#[test]
+fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
+    // The header must be valid even when the loop or the whole call is
+    // untaken. Report the first excess variable or the nested variable
+    // whose enclosing dimension is skipped, where it is written.
+    for (declaration, header, message, expected_at) in [
+        (
+            "int d[2][];",
+            "d[i, j, k, l]",
+            "`d` has 3, and this one names 4 loop variables",
+            "l",
+        ),
+        (
+            "int d[2][];",
+            "d[, j]",
+            "nested after an empty loop variable",
+            "j",
+        ),
+        (
+            "int q[2][3][$];",
+            "q[i, , k]",
+            "nested after an empty loop variable",
+            "k",
+        ),
+        ("int a[2][int];", "a[i, a]", "hides the array name", "a"),
+        ("int a[2][];", "a[i, a]", "hides the array name", "a"),
+        ("int a[2];", "a[a]", "hides the array name", "a"),
+        (
+            "typedef struct { int a[2][int]; } row_t; row_t s;",
+            "s.a[i, s]",
+            "hides the array name",
+            "s",
+        ),
+        (
+            "int a[2][*];",
+            "a[i, j]",
+            "shall not iterate an associative array with the wildcard index type `*`",
+            "j",
+        ),
+        (
+            "int a[*];",
+            "a[i]",
+            "shall not iterate an associative array with the wildcard index type `*`",
+            "i",
+        ),
+    ] {
+        for (prefix, call) in [("", "bad()"), ("if (0)", "bad()"), ("", "1 ? 0 : bad()")] {
+            let (_, diagnostics, source) = scope_reporting(&format!(
+                "function automatic int bad(); {declaration} {prefix} foreach ({header}) return 1; \
+                 return 0; endfunction localparam int R = {call};"
+            ));
+            let every = diagnostics.all();
+            let [one] = every.as_slice() else {
+                panic!("{source}: {every:?}");
+            };
+            assert!(one.message.contains(message), "{}", one.message);
+            let header_start =
+                source.find(&format!("foreach ({header})")).unwrap() + "foreach (".len();
+            let expected_start = header_start + header.rfind(expected_at).unwrap();
+            assert_eq!(
+                one.range.as_usize(),
+                (expected_start, expected_start + expected_at.len())
+            );
+        }
+    }
+
+    // A block declaration's type is visible in the header even if the
+    // block never runs.
+    let (found, at) = one_diagnostic(
+        "function automatic int bad(); if (0) begin int d[2][]; \
+         foreach (d[, j]) return 1; end return 0; endfunction localparam int R = bad();",
+    );
+    assert!(
+        found.contains("nested after an empty loop variable"),
+        "{found}"
+    );
+    assert_eq!(at, "j");
+
+    // A valid header in an untaken block needs only the selected array's
+    // type. Even an index with no constant value may select that type.
+    let scope = scope_of_sv(
+        "int index; function automatic int valid(); if (0) begin int d[2][4:5][]; \
+         foreach (d[index][j, k]) return j + k; end return 9; endfunction",
+    );
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "valid()", &mut diagnostics).and_then(|value| value.to_i128()),
+        Some(9)
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+}
+
+#[test]
+fn foreach_header_check_reuses_local_parameters_within_the_statement_budget() {
+    // The budget covers one evaluation of the initializer, with one extra
+    // statement when the declarations and loop are inside a block.
+    for (open, close, max_steps) in [("", "", 44), ("begin", "end", 45)] {
+        let scope = scope_of_sv(&format!(
+            "function automatic int size_of_row();
+                 int v = 0;
+                 repeat (10) v++;
+                 return v;
+             endfunction
+             function automatic int f();
+                 {open}
+                 localparam int N = size_of_row();
+                 int row[N];
+                 int count = 0;
+                 foreach (row[i]) count++;
+                 return count;
+                 {close}
+             endfunction"
+        ));
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::with_options(
+            &scope,
+            &mut diagnostics,
+            Options {
+                max_steps,
+                ..Options::default()
+            },
+        );
+        let value = evaluator.evaluate(&expr_sv("f()"), None);
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(10),
+            "{open} {close} within {max_steps} statements: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+    }
+}
+
+#[test]
+fn foreach_headers_are_checked_once_per_function_declaration() {
+    use iapyx::typing::Resolver;
+    use iapyx_syntax::ast::FunctionDecl;
+    use std::cell::Cell;
+
+    struct Scope {
+        declarations: MapScope,
+        width_calls: Cell<usize>,
+    }
+    impl Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            self.declarations.lookup(path)
+        }
+        fn enter_constant_function(&self, function: &FunctionDecl) -> Result<(), &'static str> {
+            if function.name() == Some("width_of_row") {
+                self.width_calls.set(self.width_calls.get() + 1);
+            }
+            Ok(())
+        }
+    }
+    let scope = Scope {
+        declarations: scope_of_sv(
+            "function automatic int width_of_row(); return 2; endfunction
+             function automatic int count(input int start);
+                 localparam int N = width_of_row();
+                 int rows[N];
+                 foreach (rows[i]) start++;
+                 return start;
+             endfunction
+             function automatic int twice(input int n); return count(count(n)); endfunction",
+        ),
+        width_calls: Cell::new(0),
+    };
+    let mut diagnostics = Diagnostics::new();
+    let value =
+        Evaluator::new(&scope, &mut diagnostics).evaluate(&expr_sv("twice(1) + twice(2)"), None);
+    assert_eq!(value.and_then(|v| v.to_i128()), Some(11), "{diagnostics:?}");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(scope.width_calls.get(), 1);
+}
+
+#[test]
+fn nested_foreach_header_checks_share_one_statement_budget() {
+    let scope = scope_of_sv(
+        "function automatic int width_of_row();
+             int n = 0;
+             repeat (2) n++;
+             return n;
+         endfunction
+         function automatic int inner_width();
+             localparam int N = width_of_row();
+             int row[N];
+             foreach (row[i]) return N;
+             return 0;
+         endfunction
+         function automatic int outer_width();
+             localparam int N = inner_width() + width_of_row();
+             int row[N];
+             foreach (row[i]) return N;
+             return 0;
+         endfunction",
+    );
+    // Checking outer_width spends six steps in each width_of_row call
+    // and three executing inner_width. Executing outer_width spends three.
+    for (max_steps, expected) in [(15, Some(4)), (14, None)] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::with_options(
+            &scope,
+            &mut diagnostics,
+            Options {
+                max_steps,
+                ..Options::default()
+            },
+        )
+        .evaluate(&expr_sv("outer_width()"), None);
+        assert_eq!(value.and_then(|v| v.to_i128()), expected, "{diagnostics:?}");
+        if expected.is_some() {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        } else {
+            assert!(
+                diagnostics.errors().iter().any(|error| error
+                    .message
+                    .contains("did not finish within 14 statements")),
+                "{diagnostics:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn foreach_header_check_keeps_the_execution_statement_budget() {
+    // The header pass reads declarations the call may never execute. It
+    // shall not charge the budget that execution alone met before.
+    const HELPER: &str = "function automatic int size_of_row();
+             int v = 0;
+             repeat (10) v++;
+             return v;
+         endfunction";
+    for (name, body, max_steps) in [
+        (
+            "array dimension called directly",
+            "int row[size_of_row()]; int count = 0; foreach (row[i]) count++; return count;",
+            44,
+        ),
+        (
+            "block-local array dimension",
+            "begin int row[size_of_row()]; int count = 0; foreach (row[i]) count++; return count; end",
+            45,
+        ),
+        (
+            "typedef dimension",
+            "typedef int row_t[size_of_row()]; row_t row; int count = 0; \
+             foreach (row[i]) count++; return count;",
+            44,
+        ),
+        (
+            "untaken local parameter",
+            "int row[10]; int count = 0; if (0) begin localparam int N = size_of_row(); end \
+             foreach (row[i]) count++; return count;",
+            23,
+        ),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "{HELPER} function automatic int f(); {body} endfunction"
+        ));
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::with_options(
+            &scope,
+            &mut diagnostics,
+            Options {
+                max_steps,
+                ..Options::default()
+            },
+        );
+        let value = evaluator.evaluate(&expr_sv("f()"), None);
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(10),
+            "{name} within {max_steps} statements: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{name}: {:?}", diagnostics.all());
+    }
+
+    // Input port and return widths are typed by the header pass as well.
+    let scope = scope_of_sv(&format!(
+        "{HELPER} function automatic int f(input bit [size_of_row()-1:0] w);
+             int row[10]; int count = 0; foreach (row[i]) count++; return count;
+         endfunction"
+    ));
+    let mut diagnostics = Diagnostics::new();
+    let mut evaluator = Evaluator::with_options(
+        &scope,
+        &mut diagnostics,
+        Options {
+            max_steps: 44,
+            ..Options::default()
+        },
+    );
+    let value = evaluator.evaluate(&expr_sv("f(0)"), None);
+    assert_eq!(
+        value.and_then(|value| value.to_i128()),
+        Some(10),
+        "{:?}",
+        diagnostics.all()
+    );
+}
+
 /// A queue bounded `[$:1]` holds two elements, the bound being its last
 /// index, and one given more keeps the first two (IEEE 1800-2017 §7.10.3); a
 /// write at the index just past a queue's last element appends, and one past
-/// a dynamic array's is dropped (§7.10.2, §7.5.1). A `foreach` over an empty
-/// array still checks its header, a pop that is an operand of a larger
-/// expression is unsupported, and an aggregate of a dynamic size counts
-/// what it stores against the width limit.
+/// a dynamic array's is dropped (§7.10.2, §7.5.1). An aggregate of a dynamic
+/// size counts what it stores against the width limit.
 #[test]
 fn queues_append_and_keep_their_bound_in_constant_functions() {
     let scope = scope_of_sv(
@@ -14984,39 +22369,25 @@ fn queues_append_and_keep_their_bound_in_constant_functions() {
 }
 
 #[test]
-fn empty_foreach_checks_its_header_and_queue_methods_are_unsupported_in_expressions() {
-    for (body, needle, unsupported) in [
-        (
-            "int d[]; foreach (d[i, j, k]) return 1; return 0;",
-            "loop variables",
-            false,
-        ),
-        ("int q[$]; return q.pop_front() + 1;", "pop_front", true),
-    ] {
-        let source = format!(
-            "module m; function automatic int f(); {body} endfunction \
-             localparam int R = f(); endmodule"
-        );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
-        let reported = if unsupported {
-            diagnostics.unsupported_constructs().len() == 1 && diagnostics.errors().is_empty()
-        } else {
-            diagnostics.errors().len() == 1
-        };
-        assert!(reported, "{body}: {:?}", diagnostics.messages());
-        assert!(
-            diagnostics.messages().iter().any(|m| m.contains(needle)),
-            "{body}: {:?}",
-            diagnostics.messages()
-        );
-        assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
-    }
+fn an_empty_foreach_checks_its_header() {
+    let body = "int d[]; foreach (d[i, j, k]) return 1; return 0;";
+    let needle = "loop variables";
+    let source = format!(
+        "module m; function automatic int f(); {body} endfunction \
+         localparam int R = f(); endmodule"
+    );
+    let (scope, diagnostics) = module_reporting_sv(&source);
+    assert!(
+        diagnostics.errors().len() == 1,
+        "{body}: {:?}",
+        diagnostics.messages()
+    );
+    assert!(
+        diagnostics.messages().iter().any(|m| m.contains(needle)),
+        "{body}: {:?}",
+        diagnostics.messages()
+    );
+    assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
 }
 
 /// An aggregate of a dynamic size counts the bits it stores against the
@@ -15024,24 +22395,15 @@ fn empty_foreach_checks_its_header_and_queue_methods_are_unsupported_in_expressi
 /// allocate past it is not allocated.
 #[test]
 fn variable_size_aggregates_count_against_the_width_limit() {
-    for (declarations, name) in [
-        (
-            "function automatic int f(); int d[] = '{1, 2}; int e[2][]; return e[0].size() + d.size(); endfunction \
-             function automatic int g(); int e[2000000][]; return e.size(); endfunction \
-             localparam int R = f(); localparam int S = g();",
-            "S",
-        ),
-    ] {
-        let source = format!("module m; {declarations} endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
-        assert!(scope.get(name).and_then(Binding::value).is_none(), "{name}");
-    }
+    let (declarations, name) = (
+        "function automatic int f(); int d[] = '{1, 2}; int e[2][]; return e[0].size() + d.size(); endfunction \
+         function automatic int g(); int e[2000000][]; return e.size(); endfunction \
+         localparam int R = f(); localparam int S = g();",
+        "S",
+    );
+    let source = format!("module m; {declarations} endmodule");
+    let (scope, _) = module_reporting_sv(&source);
+    assert!(scope.get(name).and_then(Binding::value).is_none(), "{name}");
 }
 
 /// A read of the next queue slot for a compound assignment or increment
@@ -15105,13 +22467,7 @@ fn replacement_of_a_nested_queue_updates_the_width_budget() {
            s.q[0] = w; s.q = '{16{w}}; s.q[16] = w;
            return s.q.size(); endfunction";
     let source = format!("module m; {declarations} localparam int R = f(); endmodule");
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(&source);
     assert!(scope.get("R").and_then(Binding::value).is_none());
     assert!(
         diagnostics
@@ -15142,13 +22498,7 @@ fn keyed_patterns_charge_variable_size_children() {
              {declaration} return 1; endfunction
              localparam int R = f(); endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{declaration}"
@@ -15170,13 +22520,7 @@ fn default_values_charge_fixed_parts_of_variable_size_aggregates() {
          function automatic int f(); s_t a[17]; return a[0].w[0]; endfunction
          function automatic int g(); s_t a[16]; return a[0].w[0]; endfunction
          localparam int R = f(); localparam int S = g(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, _) = module_reporting_sv(source);
     assert!(scope.get("R").and_then(Binding::value).is_none());
     assert_eq!(
         scope
@@ -15210,11 +22554,7 @@ fn array_method_diagnostics_depend_on_the_receiver_and_name() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         let diagnostic = if unsupported {
             assert!(
                 diagnostics.errors().is_empty(),
@@ -15254,13 +22594,7 @@ fn a_pop_read_as_a_condition_is_checked_in_its_element_type() {
          function automatic int f(); rec_t q[$]; rec_t r; r.x = 1; q.push_back(r);
          if (q.pop_front()) return 1; return 0; endfunction
          localparam int R = f(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     let [diagnostic] = diagnostics.errors() else {
         panic!("{:?}", diagnostics.all());
     };
@@ -15275,69 +22609,12 @@ fn a_pop_read_as_a_condition_is_checked_in_its_element_type() {
 
 // ---- the methods that write a dynamic array and a queue (IEEE 1800-2017 §7.5, §7.10.2, §7.10.3) ----
 
-/// The functions whose bodies call a method that writes a dynamic array or
-/// a queue. `fold` folds what a queue holds into one number, its size
-/// first: 41234 is four elements 1, 2, 3 and 4.
-const ARRAY_METHODS: &str = r#"localparam int THREE[$] = '{4, 5, 6};
-           typedef struct { int x; int y; } rec_t;
-           typedef struct { int q[$]; int z; } holder_t;
-           typedef struct { holder_t s; } outer_t;
-           function automatic int fold(input int q[$]);
-             int n = 0;
-             foreach (q[i]) n = n * 10 + q[i];
-             return q.size() * 10000 + n;
-           endfunction
-           function automatic int push_back();
-             int q[$] = '{1, 2};
-             q.push_back(3); q.push_back(4);
-             return fold(q);
-           endfunction
-           function automatic int push_front();
-             int q[$] = '{1, 2};
-             q.push_front(3);
-             return fold(q);
-           endfunction
-           function automatic int pop_front_value();
-             int q[$] = '{1, 2, 3};
-             int x = q.pop_front();
-             return x * 100000 + fold(q);
-           endfunction
-           function automatic int pop_back_value();
-             int q[$] = '{1, 2, 3};
-             int x = q.pop_back();
-             return x * 100000 + fold(q);
-           endfunction
-           function automatic int pop_empty();
-             int q[$];
-             int x = q.pop_front();
-             int y = q.pop_back();
-             return fold(q) * 100 + x * 10 + y;
-           endfunction
+const ARRAY_METHODS_RULE_ONLY: &str = r#"localparam int THREE[$] = '{4, 5, 6};
            function automatic int pop_empty_four_state();
              logic [7:0] q[$];
              logic [7:0] x = q.pop_front();
              logic [7:0] y = q.pop_back();
              return q.size() * 100 + $isunknown(x) * 10 + $isunknown(y);
-           endfunction
-           function automatic int insert_middle();
-             int q[$] = '{1, 2, 3};
-             q.insert(1, 9);
-             return fold(q);
-           endfunction
-           function automatic int insert_end();
-             int q[$] = '{1, 2, 3};
-             q.insert(3, 9);
-             return fold(q);
-           endfunction
-           function automatic int insert_out_of_range();
-             int q[$] = '{1, 2, 3};
-             q.insert(7, 9);
-             return fold(q);
-           endfunction
-           function automatic int insert_negative();
-             int q[$] = '{1, 2, 3};
-             q.insert(-1, 9);
-             return fold(q);
            endfunction
            function automatic int insert_unknown();
              int q[$] = '{1, 2, 3};
@@ -15374,186 +22651,6 @@ const ARRAY_METHODS: &str = r#"localparam int THREE[$] = '{4, 5, 6};
              int q[$] = '{10, 20, 30};
              q[2] = q.pop_front();
              return fold(q);
-           endfunction
-           function automatic int pop_into_stale_append();
-             int q[$] = '{1, 2};
-             q[2] = q.pop_back();
-             return fold(q);
-           endfunction
-           function automatic int pop_into_stale_member_append();
-             holder_t s;
-             s.q.push_back(1); s.q.push_back(2);
-             s.q[2] = s.q.pop_back();
-             return fold(s.q);
-           endfunction
-           function automatic int pop_into_stale_bounded_append();
-             int q[$:3] = '{1, 2};
-             q[2] = q.pop_back();
-             return fold(q);
-           endfunction
-           function automatic int pop_into_stale_compound_append();
-             int q[$] = '{1, 2};
-             q[2] += q.pop_back();
-             return fold(q);
-           endfunction
-           function automatic int pop_into_other_queue_append();
-             int q[$] = '{1, 2};
-             int other[$] = '{3};
-             q[2] = other.pop_back();
-             return fold(q) * 10 + other.size();
-           endfunction
-           function automatic int delete_all();
-             int q[$] = '{1, 2};
-             q.delete();
-             return fold(q);
-           endfunction
-           function automatic int delete_index();
-             int q[$] = '{1, 2, 3};
-             q.delete(1);
-             return fold(q);
-           endfunction
-           function automatic int delete_out_of_range();
-             int q[$] = '{1, 2, 3};
-             q.delete(9);
-             return fold(q);
-           endfunction
-           function automatic int delete_negative();
-             int q[$] = '{1, 2, 3};
-             q.delete(-1);
-             return fold(q);
-           endfunction
-           function automatic int dynamic_delete();
-             int d[] = '{1, 2};
-             d.delete();
-             return d.size() * 10 + d[0];
-           endfunction
-           function automatic int bounded_push_back_full();
-             int q[$:1] = '{1, 2};
-             q.push_back(3);
-             return fold(q);
-           endfunction
-           function automatic int bounded_push_front_full();
-             int q[$:1] = '{1, 2};
-             q.push_front(3);
-             return fold(q);
-           endfunction
-           function automatic int bounded_insert_front_full();
-             int q[$:1] = '{1, 2};
-             q.insert(0, 3);
-             return fold(q);
-           endfunction
-           function automatic int bounded_insert_middle_full();
-             int q[$:1] = '{1, 2};
-             q.insert(1, 3);
-             return fold(q);
-           endfunction
-           function automatic int bounded_insert_end_full();
-             int q[$:1] = '{1, 2};
-             q.insert(2, 3);
-             return fold(q);
-           endfunction
-           function automatic int bounded_pop_push();
-             int q[$:1] = '{1, 2};
-             int x = q.pop_front();
-             q.push_back(3);
-             return x * 100000 + fold(q);
-           endfunction
-           function automatic int conversions();
-             byte q[$];
-             q.push_back(300); q.push_back(-1);
-             return q.size() * 10000 + q[0] * 100 + (q[1] + 100);
-           endfunction
-           function automatic int compound_pop();
-             int q[$] = '{1, 2, 3};
-             int s = 5;
-             s += q.pop_back();
-             return s * 100000 + fold(q);
-           endfunction
-           function automatic int string_pop();
-             string q[$] = '{"a", "bc"};
-             string s = q.pop_front();
-             return s.len() * 100 + q.size() * 10 + q[0].len();
-           endfunction
-           function automatic int rec_pop();
-             rec_t q[$];
-             rec_t r;
-             r = '{3, 4};
-             q.push_back(r);
-             r = '{1, 2};
-             q.push_front(r);
-             r = q.pop_front();
-             return r.x * 1000 + r.y * 100 + q.size() * 10 + q[0].x;
-           endfunction
-           function automatic int foreach_after_push();
-             int q[$];
-             int n = 0;
-             q.push_back(3); q.push_front(2); q.push_back(4);
-             foreach (q[i]) n = n * 10 + q[i];
-             return n;
-           endfunction
-           function automatic int insert_index_expr();
-             int q[$] = '{1, 2, 3};
-             int i = 1;
-             q.insert(i + 1, 9);
-             return q.size() * 10000 + q[0] * 1000 + q[1] * 100 + q[2] * 10 + q[3];
-           endfunction
-           function automatic int push_expr_arg();
-             int q[$] = '{1, 2};
-             q.push_back(q[0] + q[1]);
-             return q.size() * 100 + q[0] * 10 + q[2];
-           endfunction
-           function automatic int push_self_element();
-             int q[$] = '{1, 2};
-             q.push_back(q[0]);
-             return q.size() * 100 + q[2];
-           endfunction
-           function automatic int pop_statement();
-             int q[$] = '{1, 2};
-             q.pop_front();
-             return q.size() * 10 + q[0];
-           endfunction
-           function automatic int void_cast();
-             int q[$] = '{1, 2};
-             void'(q.push_back(3));
-             return q.size() * 100 + q[2];
-           endfunction
-           function automatic int sum_loop();
-             int q[$] = '{1, 2, 3, 4};
-             int s = 0;
-             int x;
-             while (q.size() > 0) begin x = q.pop_front(); s = s * 10 + x; end
-             return s;
-           endfunction
-           function automatic int pop_condition();
-             int q[$] = '{0, 5};
-             int n = 0;
-             int x;
-             while (q.size() > 0) begin if (q.pop_front()) n++; end
-             x = q.pop_front();
-             return n * 10 + x;
-           endfunction
-           function automatic int pop_return(input int q[$]);
-             return q.pop_back();
-           endfunction
-           function automatic int arg_queue(input int q[$]);
-             q.push_back(9);
-             return q.size() * 10 + q[3];
-           endfunction
-           function automatic int nested_member();
-             outer_t o;
-             int x;
-             o.s.q.push_back(1); o.s.q.push_back(2);
-             x = o.s.q.pop_front();
-             return x * 100000 + fold(o.s.q);
-           endfunction
-           function automatic int nested_fixed();
-             int a[2][$];
-             int r = 0;
-             a[0].push_back(4);
-             a[1].push_back(5); a[1].push_front(6);
-             r = a[0].size() * 1000 + a[0][0] * 100 + a[1].size() * 10 + a[1][0];
-             a[1].delete(0);
-             return r * 100 + a[1][0];
            endfunction"#;
 
 /// The methods that write a queue add and remove its elements in a
@@ -15571,7 +22668,7 @@ const ARRAY_METHODS: &str = r#"localparam int THREE[$] = '{4, 5, 6};
 /// an element of an array of the function.
 #[test]
 fn methods_write_a_queue_and_a_dynamic_array_in_a_constant_function() {
-    let scope = scope_of_sv(ARRAY_METHODS);
+    let scope = scope_of_sv(&format!("{ARRAY_METHODS}\n{ARRAY_METHODS_RULE_ONLY}"));
     for (text, expected) in [
         ("push_back()", 41234),
         ("push_front()", 30312),
@@ -15636,13 +22733,7 @@ fn methods_write_a_queue_and_a_dynamic_array_in_a_constant_function() {
 #[test]
 fn type_query_operand_and_unevaluable_argument_of_array_methods() {
     fn value(source: &str) -> (Option<i128>, usize) {
-        let parse = Language::SystemVerilog.parse(source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(source);
         let r = scope
             .get("R")
             .and_then(Binding::value)
@@ -15671,9 +22762,24 @@ fn type_query_operand_and_unevaluable_argument_of_array_methods() {
         ),
         (Some(32), 0)
     );
+    assert_eq!(
+        value(
+            "module m; function automatic int f(); const int q[$] = '{0}; int a[1]; \
+             return $bits(a[q.pop_front()]); endfunction int R = f(); endmodule"
+        ),
+        (None, 0)
+    );
+    // A pop as an operand of a larger expression gives an argument its value.
+    assert_eq!(
+        value(
+            "module m; function automatic int idx(); int t[$] = '{0}; return t.pop_back() + 0; \
+             endfunction function automatic int f(); int q[$] = '{4, 7}; q.delete(idx()); \
+             return q.size(); endfunction localparam int R = f(); endmodule",
+        ),
+        (Some(1), 0)
+    );
     let (r, errors) = value(
-        "module m; function automatic int idx(); int t[$] = '{0}; return t.pop_back() + 0; \
-         endfunction function automatic int f(); int q[$] = '{4, 7}; q.delete(idx()); \
+        "module m; int w; function automatic int f(); int q[$] = '{4, 7}; q.delete(w); \
          return q.size(); endfunction localparam int R = f(); endmodule",
     );
     assert_eq!(r, None);
@@ -15724,11 +22830,7 @@ fn methods_that_write_an_array_do_not_write_a_const_variable() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{source}"
@@ -15749,31 +22851,21 @@ fn methods_that_write_an_array_do_not_write_a_const_variable() {
     // A method that only reads a const queue stays valid.
     let source = "module m; function automatic int f(); const int q[$] = '{1}; return q.size(); \
                   endfunction localparam int R = f(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(diagnostics.all().is_empty(), "{:?}", diagnostics.all());
     assert!(scope.get("R").and_then(Binding::value).is_some());
 }
 
+/// What is not read of a method that writes an array is reported where it
+/// is written: a method that gives no value where a value is read, a wrong
+/// number of arguments and an argument of another type, a method of the
+/// other kind of array, a call without parentheses, and the methods of an
+/// associative array and the other methods of a queue, which stay
+/// unsupported. A pop as an operand of a larger expression is read
+/// (`a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written`).
 #[test]
 fn methods_that_write_an_array_report_what_is_not_read() {
     for (body, message, unsupported) in [
-        (
-            "int x; x = q.pop_front() + 1;",
-            "the `pop_front` method of a queue as an operand of a larger expression in a \
-             constant function is not supported yet",
-            true,
-        ),
-        (
-            "int x; x = 2 * q.pop_back();",
-            "the `pop_back` method of a queue as an operand of a larger expression",
-            true,
-        ),
         (
             "int x; x = q.push_back(1);",
             "the `push_back` method of a queue gives no value: it writes the array it is \
@@ -15812,13 +22904,13 @@ fn methods_that_write_an_array_report_what_is_not_read() {
             false,
         ),
         (
-            "string s = \"a\"; q.push_back(s);",
+            "string t = \"a\"; q.push_back(t);",
             "the argument of `push_back` is a value of type `string`, and the method takes an \
              element of its type `int`",
             false,
         ),
         (
-            "string s = \"a\"; q.insert(0, s);",
+            "string t = \"a\"; q.insert(0, t);",
             "the argument of `insert` is a value of type `string`, and the method takes an \
              element of its type `int`",
             false,
@@ -15846,9 +22938,9 @@ fn methods_that_write_an_array_report_what_is_not_read() {
             true,
         ),
         (
-            "a.delete();",
-            "the `delete` method of an associative array, which writes it, in a constant \
-             function is not supported yet",
+            "a.delete;",
+            "the `delete` method of an associative array called without parentheses in a \
+             constant function is not supported yet",
             true,
         ),
         (
@@ -15858,8 +22950,9 @@ fn methods_that_write_an_array_report_what_is_not_read() {
             true,
         ),
         (
-            "int x; x = d[q.pop_front()];",
-            "the `pop_front` method of a queue as an operand of a larger expression",
+            "int x; x = qq[qq.size()].pop_back() + 1;",
+            "a method that writes an array through a select that appends an element to a \
+             queue in a constant function is not supported yet",
             true,
         ),
         (
@@ -15877,11 +22970,7 @@ fn methods_that_write_an_array_report_what_is_not_read() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
         let reported = diagnostics.all();
         assert_eq!(reported.len(), 1, "{body}: {:?}", diagnostics.all());
@@ -15910,8 +22999,10 @@ fn methods_that_write_an_array_report_what_is_not_read() {
         .find(|method| body.contains(&format!(".{method}")))
         .copied()
         .unwrap_or("");
-        if body.starts_with("qq[") {
-            assert_eq!(construct, "qq[qq.size()].push_back", "{body}");
+        // A method through a select that appends is reported at its callee.
+        if let Some(at) = source.find("qq[qq.size()].") {
+            let construct = &source[at..at + "qq[qq.size()].".len() + method.len()];
+            assert_eq!(&parse.source()[start..end], construct, "{body}");
         } else if !method.is_empty() && !at_call {
             assert_eq!(construct, method, "{body}: the range is `{construct}`");
         }
@@ -15926,11 +23017,7 @@ fn a_pop_outside_a_constant_function_is_reported_as_unsupported() {
     let source = "module m; localparam int Q[$] = '{1}; localparam int R = Q.pop_front(); \
                   localparam int S = Q.size(); endmodule";
     let parse = Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = scope_reporting_of(&parse);
     assert!(scope.get("R").is_none());
     assert_eq!(
         scope
@@ -15952,6 +23039,155 @@ fn a_pop_outside_a_constant_function_is_reported_as_unsupported() {
     assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
 }
 
+/// `pop_front` and `pop_back` written as an operand of a larger expression
+/// in a constant function give the element they remove, in its type, and
+/// the queue loses it where the call is written: before the operands after
+/// it are read and before the element of the same queue they select is
+/// (IEEE 1800-2017 §7.10.2). The queue is a local, an argument, a member of
+/// a struct, an element of an array and a queue inside a queue; the pop is
+/// an operand of an arithmetic operator, of a comparison and of a
+/// concatenation, an argument of a call, an index, the value of a taken
+/// branch of a conditional and of a condition, and it is read in the
+/// initializer of a local, in an assignment and in a `return`. A queue
+/// that holds none gives the default value of the element type, `x` for a
+/// four-state one, where Verilator 5.054 reads 0.
+#[test]
+fn a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written() {
+    let scope = scope_of_sv(common::POP_OPERANDS);
+    for (text, expected) in [
+        ("sum()", 410007),
+        ("product()", 1410003),
+        ("return_sum()", 10),
+        ("both_ends()", 1610003),
+        ("with_size()", 922037),
+        ("then_element()", 3720079),
+        ("compared()", 11),
+        ("empty()", 0),
+        ("empty_four_state()", 1),
+        ("narrowed()", 43),
+        ("condition()", 2),
+        ("taken_branch()", 920037),
+        ("untaken_branch()", 30379),
+        ("as_argument()", 1820037),
+        ("through_argument()", 3102),
+        ("as_index()", 65),
+        ("in_loop()", 1234),
+        ("member()", 810003),
+        ("element()", 39170),
+        ("queue_of_queues()", 7213),
+        ("string_element()", 30),
+        ("bits_operand()", 1795),
+        ("into_stale_slot()", 30124),
+        ("into_stale_compound()", 30127),
+        ("compound_destination()", 1620012),
+        ("or_skips_the_pop()", 12),
+        ("and_skips_the_pop()", 2),
+        ("or_reads_the_pop()", 11),
+        ("and_reads_the_pop()", 11),
+        ("index_of_the_same_queue()", 72),
+        ("index_of_member_queue()", 72),
+        ("index_of_inner_queue()", 72),
+        ("pop_in_both_indices()", 172),
+        ("last_inner_queue()", 11),
+        ("slice_after_pop()", 172),
+        ("const_queue_in_a_query()", 241),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// A string width query reads the selected queue element, preserving the
+/// const aggregate that contains it.
+#[test]
+fn bits_of_a_pop_from_a_const_aggregate() {
+    let scope = scope_of_sv(
+        r#"function automatic int const_inner_queue_in_a_query();
+          const string a[2][$] = '{'{"a"}, '{"xyz", "longer"}};
+          int n = $bits(a[1].pop_front());
+          return n * 10 + a[1].size();
+        endfunction
+        function automatic int const_member_queue_in_a_query();
+          typedef struct { string q[$]; } strings_t;
+          const strings_t s = '{q: '{"a", "xyz"}};
+          int n = $bits(s.q.pop_back());
+          return n * 10 + s.q.size();
+        endfunction"#,
+    );
+    for text in [
+        "const_inner_queue_in_a_query()",
+        "const_member_queue_in_a_query()",
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(242), "{text}");
+    }
+}
+
+/// A pop as an operand of a larger expression is typed where no value is
+/// read: in an untaken call and in the initializer of a variable, without
+/// the diagnostic it had where it was not read. A `const` queue is not
+/// popped, and a pop through a select that appends an element to a queue
+/// is reported at the callee, as the other methods that write are.
+#[test]
+fn a_pop_as_an_operand_is_typed_where_no_value_is_read() {
+    for (item, name, typed) in [
+        ("localparam int R = 1 ? 0 : f();", "R", Some(0)),
+        ("int R = f();", "R", None),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); int q[$] = '{{3, 7}}; \
+             return q.pop_back() + 1; endfunction {item} endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            scope
+                .get(name)
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+    for (locals, statement, target) in [
+        (
+            "const int q[$] = '{1}; int x;",
+            "x = q.pop_front() + 1;",
+            "q.pop_front",
+        ),
+        (
+            "const int q[$] = '{1};",
+            "int x = 2 * q.pop_back();",
+            "q.pop_back",
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); {locals} {statement} return x; endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let (scope, diagnostics) = scope_reporting_of(&parse);
+        assert!(
+            scope.get("R").and_then(Binding::value).is_none(),
+            "{source}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.all());
+        };
+        assert!(
+            error
+                .message
+                .contains("cannot assign to const variable `q`"),
+            "{source}: {error:?}"
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&parse.source()[start..end], target, "{source}: {error:?}");
+    }
+}
+
 /// An element a method adds to a dynamic array or a queue counts against
 /// the constant width limit, as an element an assignment appends does, over
 /// a local, a member of a struct and a four-state element, and a `delete`
@@ -15968,13 +23204,7 @@ fn methods_that_write_an_array_count_against_the_width_limit() {
          for (int i = 0; i < 3000; i++) q.push_back(w); return q.size(); endfunction",
     ] {
         let source = format!("module m; {declarations} localparam int R = f(); endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{source}"
@@ -16215,22 +23445,9 @@ fn the_value_in_parentheses_of_new_gives_the_elements_their_values() {
     }
 }
 
-/// The diagnostics a module body reports, with its source.
-fn reported(body: &str) -> (String, Diagnostics) {
-    let source = format!("module m;\n{body}\nendmodule\n");
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{body}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
-    (source, diagnostics)
-}
-
 /// The one diagnostic of `body`: its message and the text it is about.
 fn one_diagnostic(body: &str) -> (String, String) {
-    let (source, diagnostics) = reported(body);
+    let (_, diagnostics, source) = scope_reporting(body);
     let every = diagnostics.all();
     let [one] = every.as_slice() else {
         panic!("{body}: {:?}", diagnostics.messages())
@@ -16333,11 +23550,6 @@ fn new_reports_what_breaks_a_rule_where_it_is_written() {
             // The low 64 bits are all ones: the `longint` is -1.
             "the size of `new` shall not be negative",
         ),
-        (
-            "int d[][string]; d = new[2];",
-            "new[2]",
-            "`new` gives no value to an element of type `int $ [string]`",
-        ),
     ] {
         let (found, at) = one_diagnostic(&format!(
             "function automatic int f(); {statements} return 1; endfunction \
@@ -16369,7 +23581,7 @@ fn new_reports_what_breaks_a_rule_where_it_is_written() {
     );
     assert_eq!(found, unsupported);
     assert_eq!(at, "new[3]");
-    let (source, diagnostics) = reported(
+    let (_, diagnostics, source) = scope_reporting(
         "function automatic int g(input int d[]); return d.size(); endfunction \
          function automatic int f(); return g(new[2]); endfunction localparam int R = f();",
     );
@@ -16646,8 +23858,7 @@ fn the_last_element_of_a_queue_is_written_through_a_dollar() {
 
 /// `$` is the last-element index of a queue alone (IEEE 1800-2017 §7.10.1):
 /// on a dynamic array and on a fixed-size array it is an error at the `$`,
-/// and Verilator 5.054 rejects it there too. A slice of a queue, `q[msb:lsb]`,
-/// is not read yet and is unsupported at the select.
+/// and Verilator 5.054 rejects it there too.
 #[test]
 fn a_dollar_names_no_element_of_another_array() {
     for (statements, ty) in [
@@ -16672,26 +23883,4264 @@ fn a_dollar_names_no_element_of_another_array() {
         )
     );
     // The `$` reported is the one in the select, after the `[`.
-    let (source, diagnostics) = reported("localparam int D[] = '{3, 7}; localparam int R = D[$];");
+    let (_, diagnostics, source) =
+        scope_reporting("localparam int D[] = '{3, 7}; localparam int R = D[$];");
     let (start, end) = diagnostics.all()[0].range.as_usize();
     assert_eq!(&source[start - 1..end], "[$");
-    for (statements, construct) in [
-        (
-            "int q[$] = '{3, 7, 9}; int b[$]; b = q[0:1]; return b.size();",
-            "[0:1]",
-        ),
-        (
-            "int q[$] = '{3, 7, 9}; int b[$]; b = q[1:$]; return b.size();",
-            "[1:$]",
-        ),
+}
+
+const SLICES: &str = r#"localparam int Q[$] = '{3, 7, 9};
+           typedef struct { int x; int y; } slice_rec_t;
+           typedef struct { slice_rec_t r[$]; int z; } slice_holder_t;
+           int w[$];
+           int lo, hi;
+           function automatic int arg(input int q[$]);
+             int b[$];
+             b = q[0:1];
+             return 1000 * b.size() + 100 * b[0] + 10 * b[1] + b[2];
+           endfunction
+           function automatic int passed();
+             int q[$] = '{4, 5, 6};
+             return arg(q);
+           endfunction
+           function automatic int member();
+             slice_holder_t s;
+             slice_rec_t b[$];
+             s.r = '{'{1, 2}, '{3, 4}, '{5, 6}};
+             b = s.r[1:$];
+             return 1000 * b.size() + 10 * b[1].x + b[0].y;
+           endfunction
+           function automatic int element_of_array();
+             int a[2][$];
+             int b[$];
+             a[0] = '{7, 8, 9};
+             a[1] = '{1, 2};
+             b = a[1][$:$];
+             return 100 * b.size() + 10 * b[0] + b[9];
+           endfunction
+           function automatic int nested();
+             int qq[$][$];
+             int b[$][$];
+             qq = '{'{1, 2}, '{3, 4, 5}};
+             b = qq[0:0];
+             return 1000 * b.size() + 100 * b[0].size() + 10 * b[0][1] + b[1].size();
+           endfunction
+           function automatic int bytes();
+             bit [7:0] q[$] = '{8'h12, 8'h34};
+             bit [7:0] b[$];
+             b = q[1:$];
+             return 100 * b.size() + int'(b[0]) + int'(b[1]);
+           endfunction
+           function automatic int texts();
+             string s[$] = '{"ab", "cde", "f"};
+             string t[$];
+             t = s[1:$];
+             return 100 * t.size() + 10 * t[0].len() + t[1].len() + t[2].len();
+           endfunction
+           function automatic int reals();
+             real r[$] = '{1.5, 2.5, 3.5};
+             real u[$];
+             u = r[0:1];
+             return 100 * u.size() + (u[1] == 2.5) + (u[2] == 0.0);
+           endfunction
+           function automatic int records();
+             slice_rec_t r[$] = '{'{1, 2}, '{3, 4}, '{5, 6}};
+             slice_rec_t s[$];
+             s = r[1:$];
+             return 100 * s.size() + 10 * s[1].x + s[0].y;
+           endfunction
+           function automatic int to_dynamic();
+             int q[$] = '{3, 7, 9};
+             int d[];
+             d = q[1:$];
+             return 100 * d.size() + 10 * d[0] + d[1];
+           endfunction
+           function automatic int to_bounded();
+             int q[$] = '{3, 7, 9};
+             int b[$:1];
+             b = q[0:$];
+             return 100 * b.size() + 10 * b[0] + b[1];
+           endfunction
+           function automatic int copied();
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             b = q[0:1];
+             b[0] = 5;
+             return 1000 * q.size() + 100 * q[0] + 10 * b.size() + b[0];
+           endfunction
+           function automatic int initialized();
+             int q[$] = '{3, 7, 9};
+             int b[$] = q[1:$];
+             return 100 * b.size() + 10 * b[0] + b[1];
+           endfunction
+           function automatic int selected();
+             int q[$] = '{3, 7, 9};
+             return 1000 * q[1:$][1] + 100 * q[0:1][0] + 10 * q[2:1][0] + q[$:$][0];
+           endfunction
+           function automatic int grown();
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             q.push_back(4);
+             b = q[2:$];
+             return 100 * b.size() + 10 * b[0] + b[1];
+           endfunction
+           function automatic int popped();
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             int x = q.pop_back();
+             b = q[1:$];
+             return 1000 * x + 100 * b.size() + 10 * b[0] + b[9];
+           endfunction
+           function automatic int bounds(input int n);
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             int m = n + 1;
+             b = q[n:m];
+             return 100 * b.size() + 10 * b[0] + b[1];
+           endfunction
+           function automatic int computed();
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             b = q[1 + 1:2 * 2];
+             return 100 * b.size() + 10 * b[0] + b[9];
+           endfunction
+           function automatic int empty();
+             int e[$];
+             int b[$];
+             b = e[0:$];
+             return 100 * b.size() + b[0];
+           endfunction
+           function automatic int empty_last();
+             int e[$];
+             int b[$];
+             b = e[$:$];
+             return 100 * b.size() + b[0];
+           endfunction
+           function automatic int left_of_range();
+             int q[$] = '{3, 7, 9};
+             int b[$];
+             b = q[-1:$];
+             return 1000 * b.size() + 100 * b[0] + 10 * b[1] + b[2];
+           endfunction"#;
+
+/// A slice `q[lo:hi]` of a queue gives a queue of the same type with the
+/// elements at the indices from `lo` to `hi` (IEEE 1800-2017 §7.10.1): `$`
+/// in a bound is the index of the last element, a range that names no
+/// element the queue holds gives a queue that holds none, and one that
+/// reaches past the first or the last element gives those it holds. It is
+/// read in a constant function on a local, an argument, a member of a
+/// struct, an element of an array and a queue inside a queue, for integral,
+/// two-state, real, string and struct elements, with computed bounds and
+/// bounds that are locals, after the queue has grown and shrunk, in the
+/// initializer of a declaration and assigned to a queue, to a bounded queue
+/// and to a dynamic array; the slice shares nothing with its queue, and a
+/// select or a method after it reads the slice.
+#[test]
+fn a_slice_of_a_queue_gives_the_elements_a_range_names() {
+    for (statements, expected) in [
+        ("b = q[0:1];", 2370),
+        ("b = q[1:$];", 2790),
+        ("b = q[2:1];", 0),
+        ("b = q[5:9];", 0),
+        ("b = q[-2:1];", 2370),
+        ("b = q[1:9];", 2790),
+        ("b = q[$:$];", 1900),
+        ("b = q[0:$];", 3379),
+        ("b = q[9:1];", 0),
+        ("b = q[-9:-1];", 0),
+        ("b = q[$:1];", 0),
+        ("b = q[1:1];", 1700),
+        ("b = q[1:0];", 0),
+        ("b = q[-1:$];", 3379),
+        ("b = q[0:9];", 3379),
+        ("b = q[2:2];", 1900),
+        ("b = q[3:3];", 0),
+        ("b = q[0:1]; b = q[$:$];", 1900),
     ] {
-        let (found, at) = one_diagnostic(&format!(
-            "function automatic int f(); {statements} endfunction localparam int R = f();"
-        ));
+        let body = format!(
+            "function automatic int f(); int q[$] = '{{3, 7, 9}}; int b[$]; {statements} \
+             return 1000 * b.size() + 100 * b[0] + 10 * b[1] + b[2]; endfunction"
+        );
+        let scope = scope_of_sv(&body);
         assert_eq!(
-            found, "a slice of a queue is not supported yet",
+            eval_sv(&scope, "f()").to_i128(),
+            Some(expected),
             "{statements}"
         );
+    }
+    let scope = scope_of_sv(SLICES);
+    for (text, expected) in [
+        ("passed()", 2450),
+        ("member()", 2054),
+        ("element_of_array()", 120),
+        ("nested()", 1220),
+        ("bytes()", 152),
+        ("texts()", 231),
+        ("reals()", 202),
+        ("records()", 254),
+        ("to_dynamic()", 279),
+        ("to_bounded()", 237),
+        ("copied()", 3325),
+        ("initialized()", 279),
+        ("selected()", 9309),
+        ("grown()", 294),
+        ("popped()", 9170),
+        ("bounds(0)", 237),
+        ("bounds(1)", 279),
+        ("bounds(2)", 190),
+        ("bounds(3)", 0),
+        ("computed()", 190),
+        ("empty()", 0),
+        ("empty_last()", 0),
+        ("left_of_range()", 3379),
+        ("Q[1:$].size()", 2),
+        ("Q[1:$][1]", 9),
+        ("Q[0:1][1]", 7),
+        ("Q[2:1][0]", 0),
+        ("Q[5:9][0]", 0),
+        ("Q[$:$][0]", 9),
+        ("Q[-1:$][0]", 3),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The type of a slice is the type of its queue, and the bounds are
+    // typed where no value is read.
+    let queue = scope.get("w").unwrap().ty().unwrap().clone();
+    for (text, ty) in [
+        ("w[0:1]", queue.clone()),
+        ("w[$:$]", queue.clone()),
+        ("w[lo:hi]", queue.clone()),
+        ("w[lo:hi][0]", DataType::int()),
+        ("w[0:1][lo]", DataType::int()),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(typed_sv_diags(&scope, text, &mut diagnostics), ty, "{text}");
+        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn dollar_in_a_nested_select_reads_its_own_queue() {
+    let scope = scope_of_sv(
+        "localparam int Q[$] = '{3, 7, 9}; localparam int I[$] = '{0, 1}; \
+         localparam int A[0:2] = '{10, 20, 30};",
+    );
+    for (text, expected) in [
+        ("Q[I[$]]", 7),
+        ("A[I[$] + 1]", 30),
+        ("Q[I[$]:$][0]", 7),
+        ("Q[0:I[$]].size()", 2),
+        ("Q[I[$:$][0]]", 7),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+#[test]
+fn a_slice_of_a_queue_clips_known_bounds_outside_i128() {
+    let scope = scope_of_sv("localparam int Q[$] = '{3, 7, 9};");
+    let high = "129'h1_00000000_00000000_00000000_00000000";
+    let low = "-130'sh1_00000000_00000000_00000000_00000000";
+    for (bounds, expected) in [
+        (format!("0:{high}"), 3),
+        (format!("{high}:$"), 0),
+        (format!("{low}:$"), 3),
+        (format!("0:{low}"), 0),
+        (format!("{low}:{high}"), 3),
+    ] {
+        let text = format!("Q[{bounds}].size()");
+        assert_eq!(eval_sv(&scope, &text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// What breaks the rule of a slice is reported where it is written (IEEE
+/// 1800-2017 §7.10.1, §11.5.1): a bound that is not a known integer at the
+/// bound, the first of the two being read first; a slice of a dynamic array
+/// and an indexed part-select of a queue as errors at the select, as they
+/// were; `$` inside an index that is more than `$`, of a slice or of an
+/// element, as unsupported at the `$`, where the binary operator over it
+/// reported no operands before; a slice on the left-hand side of an
+/// assignment that reaches past the elements the queue holds, whose bounds
+/// are reversed or that takes a right-hand side of another number of
+/// elements than it names, as unsupported at the slice. Compound assignments,
+/// `++`, a further select and mutating method calls also report the slice
+/// as unsupported. A right-hand side that is no array is an error at the value.
+#[test]
+fn a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written() {
+    let function = |statements: &str| {
+        format!(
+            "function automatic int f(); int q[$] = '{{3, 7, 9}}; int d[] = '{{3, 7, 9}}; \
+             int e[]; int b[$]; int bounded[$:1] = '{{1, 2}}; \
+             {statements} return 1; endfunction localparam int R = f();"
+        )
+    };
+    let written = "a slice of a queue as what a method is called on, as a select of the \
+                   left-hand side that another follows, or as what a compound assignment or an \
+                   increment writes is not supported yet";
+    let outside = "a slice of a queue on the left-hand side of an assignment that reaches \
+                   past the elements the queue holds, whose bounds are reversed, or that takes \
+                   a right-hand side of another number of elements than it names is not \
+                   supported yet";
+    for (statements, construct, message) in [
+        (
+            "b = q[1'bx:2];",
+            "1'bx",
+            "a bound of a slice of a queue shall be a known integer",
+        ),
+        (
+            "b = q[1:2'bx];",
+            "2'bx",
+            "a bound of a slice of a queue shall be a known integer",
+        ),
+        (
+            "b = q[1'bz:$];",
+            "1'bz",
+            "a bound of a slice of a queue shall be a known integer",
+        ),
+        ("b = q[1.5:2];", "1.5", "`real` is not an integer"),
+        ("b = q[1:2.5];", "2.5", "`real` is not an integer"),
+        (
+            "b = q[$ - 1:$];",
+            "$",
+            "`$` as an expression is not supported yet",
+        ),
+        (
+            "b = q[$ - 1];",
+            "$",
+            "`$` as an expression is not supported yet",
+        ),
+        (
+            "b = q[q[$ - 1]:$];",
+            "$",
+            "`$` as an expression is not supported yet",
+        ),
+        (
+            "return q[$ - 1];",
+            "$",
+            "`$` as an expression is not supported yet",
+        ),
+        (
+            "e = d[0:1];",
+            "[0:1]",
+            "an element of an array is selected by one index",
+        ),
+        (
+            "b = q[0+:2];",
+            "[0+:2]",
+            "an element of an array is selected by one index",
+        ),
+        ("q[0:1] = q;", "[0:1]", outside),
+        ("q[3:3] = '{7};", "[3:3]", outside),
+        ("q[2:1] = '{7};", "[2:1]", outside),
+        ("q[0:2] = '{7};", "[0:2]", outside),
+        ("q[0:1] = '{7, 8, 9};", "[0:1]", outside),
+        ("bounded[0:1] = q;", "[0:1]", outside),
+        ("bounded[0:1] = '{7, 8, 9};", "[0:1]", outside),
+        ("b[0:1] = q;", "[0:1]", outside),
+        ("b[$:$] = '{7};", "[$:$]", outside),
+        ("q[0:1] += q;", "[0:1]", written),
+        ("q[0:1]++;", "[0:1]", written),
+        ("q[0:1][0] = 5;", "[0:1]", written),
+        ("q[0:1].push_back(4);", "[0:1]", written),
+        ("q[0:1].delete();", "[0:1]", written),
+    ] {
+        let (found, at) = one_diagnostic(&function(statements));
+        assert_eq!(found, message, "{statements}");
         assert_eq!(at, construct, "{statements}");
+    }
+    // A right-hand side that is no array is an error at the value.
+    let (found, at) = one_diagnostic(&function("q[0:1] = 5;"));
+    assert!(found.contains("`5`"), "{found}");
+    assert_eq!(at, "5");
+    // The bounds are read in order, so the first that breaks a rule is the
+    // one reported.
+    let (_, diagnostics, source) = scope_reporting(&function("b = q[1'bx:2'bx];"));
+    let every = diagnostics.all();
+    let [first] = every.as_slice() else {
+        panic!("{:?}", diagnostics.messages())
+    };
+    let (start, end) = first.range.as_usize();
+    assert_eq!(&source[start..end], "1'bx");
+}
+
+/// The functions that write a slice of a queue in a constant function.
+const SLICE_WRITES: &str = r#"typedef struct { int x; int y; } slice_write_rec_t;
+           typedef struct { int q[$]; int z; } slice_write_holder_t;
+           function automatic int fold(input int q[$]);
+             int n = 0;
+             foreach (q[i]) n = n * 10 + q[i];
+             return q.size() * 100000 + n;
+           endfunction
+           function automatic int written();
+             int q[$] = '{3, 7, 9};
+             q[1:2] = '{7, 8};
+             return fold(q);
+           endfunction
+           function automatic int one();
+             int q[$] = '{3, 7, 9};
+             q[1:1] = '{5};
+             return fold(q);
+           endfunction
+           function automatic int to_last();
+             int q[$] = '{3, 7, 9};
+             q[1:$] = '{7, 8};
+             return fold(q);
+           endfunction
+           function automatic int last_to_last();
+             int q[$] = '{3, 7, 9};
+             q[$:$] = '{1};
+             return fold(q);
+           endfunction
+           function automatic int whole();
+             int q[$] = '{3, 7, 9};
+             q[0:$] = '{1, 2, 3};
+             return fold(q);
+           endfunction
+           function automatic int from_slice();
+             int q[$] = '{3, 7, 9};
+             int p[$] = '{4, 5, 6};
+             q[0:1] = p[1:2];
+             return fold(q);
+           endfunction
+           function automatic int from_itself();
+             int q[$] = '{3, 7, 9};
+             q[1:2] = q[0:1];
+             return fold(q);
+           endfunction
+           function automatic int from_itself_up();
+             int q[$] = '{3, 7, 9};
+             q[0:1] = q[1:2];
+             return fold(q);
+           endfunction
+           function automatic int computed();
+             int q[$] = '{3, 7, 9};
+             int lo = 1;
+             int hi = 2;
+             q[lo:hi] = '{7, 8};
+             return fold(q);
+           endfunction
+           function automatic int from_fixed();
+             int q[$] = '{3, 7, 9};
+             int a[2] = '{7, 8};
+             q[1:2] = a;
+             return fold(q);
+           endfunction
+           function automatic int from_dynamic();
+             int q[$] = '{3, 7, 9};
+             int d[] = '{7, 8};
+             q[1:2] = d;
+             return fold(q);
+           endfunction
+           function automatic int from_queue();
+             int q[$] = '{3, 7, 9};
+             int p[$] = '{7, 8};
+             q[1:2] = p;
+             return fold(q);
+           endfunction
+           function automatic int after_growth();
+             int q[$] = '{3};
+             q.push_back(7);
+             q.push_back(9);
+             q[1:2] = '{7, 8};
+             return fold(q);
+           endfunction
+           function automatic int after_pop();
+             int q[$] = '{3, 7, 9, 11};
+             int x = q.pop_back();
+             q[1:$] = '{7, 8};
+             return 10 * fold(q) + x;
+           endfunction
+           function automatic int argument(input int q[$]);
+             q[0:1] = '{7, 8};
+             return fold(q);
+           endfunction
+           function automatic int passed();
+             int q[$] = '{3, 7, 9};
+             return argument(q);
+           endfunction
+           function automatic int member();
+             slice_write_holder_t s;
+             s.q = '{3, 7, 9};
+             s.z = 5;
+             s.q[0:1] = '{7, 8};
+             return 10 * fold(s.q) + s.z;
+           endfunction
+           function automatic int element();
+             int a[2][$];
+             a[0] = '{3, 7, 9};
+             a[1] = '{1, 2, 3};
+             a[1][0:1] = '{7, 8};
+             return fold(a[0]) + fold(a[1]);
+           endfunction
+           function automatic int nested();
+             int qq[$][$];
+             int row[$];
+             row = '{3, 7, 9};
+             qq = '{row};
+             qq[0][1:2] = '{7, 8};
+             return fold(qq[0]);
+           endfunction
+           function automatic int bounded();
+             int b[$:1] = '{3, 7};
+             int q[$] = '{7, 8};
+             b[0:1] = q;
+             return 100 * b.size() + 10 * b[0] + b[1];
+           endfunction
+           function automatic int converted();
+             byte q[$] = '{3, 7, 9};
+             q[0:1] = '{300, -1};
+             return 10000 * q.size() + 100 * (q[0] + 100) + (q[1] + 100);
+           endfunction
+           function automatic int records();
+             slice_write_rec_t q[$];
+             q = '{'{1, 2}, '{3, 4}, '{5, 6}};
+             q[0:1] = '{'{7, 8}, '{9, 10}};
+             return 100 * q.size() + 10 * q[1].x + (q[0].y == 8);
+           endfunction
+           function automatic int strings();
+             string q[$] = '{"a", "bc"};
+             q[0:0] = '{"xyz"};
+             return 100 * q.size() + q[0].len() + q[1].len();
+           endfunction
+           function automatic int looped();
+             int q[$] = '{0, 0, 0, 0};
+             for (int i = 0; i < 3; i++) q[i:i + 1] = '{i, i};
+             return fold(q);
+           endfunction
+           function automatic int untaken(input int s);
+             int q[$] = '{3, 7, 9};
+             if (s) return 1;
+             q[0:1] = '{7, 8};
+             return fold(q);
+           endfunction
+           localparam int UNTAKEN = untaken(1);"#;
+
+/// A slice of a queue on the left-hand side of an assignment gives the
+/// elements at the indices it names, from its low to its high bound, those
+/// of the right-hand side (IEEE 1800-2017 §7.10.1, §10.4.1): as many as it
+/// names, from a pattern, a queue, a slice, a fixed-size array or a dynamic
+/// array, each converted to the element type. The slice lies within the
+/// queue, whose elements it replaces and whose size it keeps. A `$` in a
+/// bound is the last element the queue holds when the write happens. It is
+/// written on a local, an argument, a member of a struct, an element of an
+/// array and a queue inside a queue, after the queue has grown or shrunk,
+/// and the right-hand side is read first, so that a slice of the same queue
+/// gives what the queue held. The form is typed where no value is read.
+#[test]
+fn a_slice_of_a_queue_is_written_by_an_assignment() {
+    let scope = scope_of_sv(SLICE_WRITES);
+    for (text, expected) in [
+        ("written()", 300378),
+        ("one()", 300359),
+        ("to_last()", 300378),
+        ("last_to_last()", 300371),
+        ("whole()", 300123),
+        ("from_slice()", 300569),
+        ("from_itself()", 300337),
+        ("from_itself_up()", 300799),
+        ("computed()", 300378),
+        ("from_fixed()", 300378),
+        ("from_dynamic()", 300378),
+        ("from_queue()", 300378),
+        ("after_growth()", 300378),
+        ("after_pop()", 3003791),
+        ("passed()", 300789),
+        ("member()", 3007895),
+        ("element()", 601162),
+        ("nested()", 300378),
+        ("bounded()", 278),
+        ("converted()", 44499),
+        ("records()", 391),
+        ("strings()", 205),
+        ("looped()", 400122),
+        ("UNTAKEN", 1),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    for text in [
+        "untaken(1)",
+        "written()",
+        "member()",
+        "records()",
+        "strings()",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::int(),
+            "{text}"
+        );
+        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+    }
+    // A local declared `const` is not written through a slice, and a
+    // constant of the scope is not the function's to assign.
+    assert_eq!(
+        one_diagnostic(
+            "localparam int P[$] = '{1}; function automatic int f(); \
+             const int q[$] = '{1}; q[0:0] = '{5}; return 1; endfunction \
+             localparam int R = f();"
+        ),
+        (
+            "cannot assign to const variable `q`".to_owned(),
+            "q[0:0]".to_owned()
+        )
+    );
+    assert_eq!(
+        one_diagnostic(
+            "localparam int P[$] = '{1}; function automatic int f(); \
+             P[0:0] = '{5}; return 1; endfunction localparam int R = f();"
+        ),
+        (
+            "a constant function shall only assign its own variables, its arguments and its name, and `P` is none of them".to_owned(),
+            "P[0:0]".to_owned()
+        )
+    );
+}
+
+/// A slice of a queue written by an assignment charges the net width of
+/// its replacement elements. A narrower one gives the difference back
+/// and can offset a wider one in the same write. A write past the
+/// constant value limit is an error at the slice.
+#[test]
+fn a_written_slice_of_a_queue_updates_the_width_budget() {
+    let declarations = "typedef logic [65535:0] word_t;
+         typedef word_t row_t[$];";
+    let scope = scope_of_sv(&format!(
+        "{declarations}
+         function automatic int shrink(); row_t q[$]; row_t none; row_t half; word_t w = '0;
+           half = '{{8{{w}}}}; q = '{{half, half}}; q[0:0] = '{{none}}; q[0:0] = '{{half}};
+           return 10 * q.size() + q[0].size(); endfunction
+         function automatic int swap(); row_t q[$]; row_t none; row_t full; word_t w = '0;
+           full = '{{16{{w}}}}; q = '{{none, full}}; q[0:1] = '{{full, none}};
+           return 100 * q.size() + 10 * q[0].size() + q[1].size(); endfunction"
+    ));
+    assert_eq!(eval_sv(&scope, "shrink()").to_i128(), Some(28));
+    assert_eq!(eval_sv(&scope, "swap()").to_i128(), Some(360));
+
+    let source = format!(
+        "module m; {declarations}
+         function automatic int f(); row_t q[$]; row_t none; row_t full; word_t w = '0;
+           full = '{{16{{w}}}}; q = '{{none, none}}; q[0:0] = '{{full}}; q[1:1] = '{{full}};
+           return q.size(); endfunction localparam int R = f(); endmodule"
+    );
+    let (scope, diagnostics) = module_reporting_sv(&source);
+    assert!(scope.get("R").and_then(Binding::value).is_none());
+    let unsupported = diagnostics
+        .unsupported_constructs()
+        .iter()
+        .map(|diagnostic| diagnostic.range)
+        .collect::<Vec<_>>();
+    assert!(unsupported.is_empty(), "the slice lies within the queue");
+    let (start, end) = diagnostics.errors()[0].range.as_usize();
+    assert!(
+        diagnostics.errors()[0]
+            .message
+            .contains("the widest a value may be"),
+        "{:?}",
+        diagnostics.all()
+    );
+    assert_eq!(&source[start..end], "[1:1]");
+}
+
+/// The arrays the array query functions read by the elements they hold, and
+/// the constant functions that query arrays of their own.
+const QUERIED: &str = r#"localparam int D[] = '{10, 20, 30};
+           localparam int Q[$] = '{3, 7, 9, 11};
+           localparam int E[] = '{};
+           localparam int F[$] = '{};
+           localparam int O[] = '{42};
+           localparam int U[$] = '{42};
+           localparam int B[$:1] = '{4, 5, 6};
+           localparam int G[0:2] = '{1, 2, 3};
+           localparam int M[][2] = '{'{1, 2}, '{3, 4}, '{5, 6}};
+           localparam int N[2][] = '{'{5}, '{6, 7}};
+           localparam string S[$] = '{"a", "bc"};
+           typedef struct packed { logic [3:0] a; logic [1:0] b; } ps_t;
+           localparam ps_t P[] = '{'{4'h1, 2'h2}, '{4'h3, 2'h0}};
+           int v[]; int w[$];
+           int runtime = $size(v) + $right(w) + $high(v) + $low(w) + $increment(v);
+           typedef struct { int q[$]; int z; } query_holder_t;
+           function automatic int own();
+             int d[] = '{10, 20, 30};
+             int q[$] = '{3, 7, 9};
+             return 100000 * $size(d) + 10000 * $left(d) + 1000 * $right(d)
+                  + 100 * $high(q) + 10 * $low(q) + ($increment(d) == -1);
+           endfunction
+           function automatic int grown();
+             int q[$] = '{3};
+             int n = $size(q);
+             q.push_back(4);
+             q.push_back(5);
+             return 100 * n + 10 * $size(q) + $right(q);
+           endfunction
+           function automatic int shrunk();
+             int q[$] = '{3, 7, 9};
+             int d[] = '{1, 2};
+             int x = q.pop_back();
+             d.delete();
+             return 1000 * $size(q) + 100 * $right(q) + 10 * $size(d) + ($high(d) == -1) + x;
+           endfunction
+           function automatic int renewed();
+             int d[];
+             int n;
+             d = new[7];
+             n = $right(d);
+             d = new[0];
+             return 100 * n + $size(d);
+           endfunction
+           function automatic int argument(input int a[]);
+             return 100 * $size(a) + 10 * $left(a) + ($low(a) == 0);
+           endfunction
+           function automatic int passed();
+             int a[] = '{5, 6};
+             return argument(a);
+           endfunction
+           function automatic int queue_argument(input int a[$]);
+             return 10 * $size(a) + $high(a);
+           endfunction
+           function automatic int queue_passed();
+             int a[$] = '{1, 2, 3};
+             return queue_argument(a);
+           endfunction
+           function automatic int member();
+             query_holder_t s;
+             s.q = '{4, 5, 6, 7};
+             return 100 * $size(s.q) + 10 * $right(s.q) + $low(s.q);
+           endfunction
+           function automatic int element();
+             int m[2][];
+             m[0] = '{1};
+             m[1] = '{2, 3, 4};
+             return 100 * $size(m[1]) + 10 * $size(m[0]) + $high(m[0]);
+           endfunction
+           function automatic int sliced();
+             int q[$] = '{3, 7, 9, 11};
+             int b[$];
+             b = q[1:$];
+             return 100 * $size(b) + 10 * $left(b) + $high(b);
+           endfunction
+           function automatic int bounded();
+             int b[$:1] = '{4, 5, 6};
+             return 10 * $size(b) + $right(b);
+           endfunction
+           function automatic int looped();
+             int d[] = '{5, 6, 7};
+             int n = 0;
+             for (int i = $low(d); i <= $high(d); i++) n = n * 10 + d[i];
+             return 1000 * n + $size(d);
+           endfunction
+           function automatic int emptied();
+             int q[$] = '{1, 2};
+             int b[$:1] = '{1, 2, 3};
+             q.delete();
+             b.delete(0);
+             return 100 * ($size(q) + 1) + 10 * ($high(q) + 2) + ($right(b) + 1);
+           endfunction
+           function automatic int conditional();
+             int d[] = '{1, 2, 3};
+             if ($size(d) == 3 && $right(d) == 2) return 10 * $low(d) + 1;
+             return 0;
+           endfunction
+           function automatic int written();
+             int d[] = '{1, 2};
+             int q[$] = '{3, 7, 9};
+             int x = q.pop_back();
+             return 100 * $size(q) + 10 * $size(d) + $right(q);
+           endfunction
+           function automatic int rows();
+             int m[][];
+             m = new[3];
+             m[0] = '{1};
+             m[1] = '{2, 3};
+             m[2] = '{4, 5, 6};
+             return 10000 * $size(m) + 1000 * $right(m) + 100 * $size(m[2]) + 10 * $right(m[1]) + $size(m[0]);
+           endfunction
+           function automatic int untaken(input int s);
+             int d[] = '{1, 2};
+             int q[$];
+             if (s) return 1;
+             return $size(d) + $left(q) + $right(d) + $high(q) + $low(d) + $increment(q);
+           endfunction
+           localparam int UNTAKEN = untaken(1);"#;
+
+/// The array query functions read the outermost dimension of a dynamic
+/// array and of a queue from the elements it holds (IEEE 1800-2017 §20.7,
+/// §7.5.1, §7.10.1): the dimension is `[0:size-1]`, so `$size` gives the
+/// number of elements, `$left` and `$low` give 0, `$right` and `$high` the
+/// index of the last element, and `$increment` gives -1 at every length.
+/// An array that holds none gives 0, 0, -1, -1 and 0. The elements are those
+/// of a constant of the scope and, in a constant function, of a local, an
+/// argument, a member of a struct, an element of an array and a slice,
+/// after the methods that write the array and after a `new`; a bounded queue
+/// reads by what it kept. A fixed dimension after it, and a fixed-size
+/// array, read as before. Where no value is read, as in the initializer of
+/// a variable of the module and in a branch a constant function does not
+/// take, `$size` of an array with no value is typed alone, as `size` is, and
+/// where one is, it is one error at the argument. Verilator 5.054 reads the
+/// same at run time.
+#[test]
+fn array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds() {
+    let scope = scope_of_sv(QUERIED);
+    for (text, expected) in [
+        ("$size(D)", 3),
+        ("$size(D, 1)", 3),
+        ("$left(D)", 0),
+        ("$right(D)", 2),
+        ("$high(D)", 2),
+        ("$low(D)", 0),
+        ("$increment(D)", -1),
+        ("$dimensions(D)", 2),
+        ("$unpacked_dimensions(D)", 1),
+        ("$size(D, 2)", 32),
+        ("$left(D, 2)", 31),
+        ("$size(Q)", 4),
+        ("$left(Q)", 0),
+        ("$right(Q)", 3),
+        ("$high(Q)", 3),
+        ("$low(Q)", 0),
+        ("$increment(Q)", -1),
+        ("$size(Q, 2)", 32),
+        ("$size(E)", 0),
+        ("$left(E)", 0),
+        ("$right(E)", -1),
+        ("$high(E)", -1),
+        ("$low(E)", 0),
+        ("$increment(E)", -1),
+        ("$size(F)", 0),
+        ("$right(F)", -1),
+        ("$high(F)", -1),
+        ("$increment(F)", -1),
+        ("$size(O)", 1),
+        ("$left(O)", 0),
+        ("$right(O)", 0),
+        ("$high(O)", 0),
+        ("$low(O)", 0),
+        ("$increment(O)", -1),
+        ("$increment(U)", -1),
+        ("$increment(B)", -1),
+        ("$size(B)", 2),
+        ("$left(B)", 0),
+        ("$right(B)", 1),
+        ("$high(B)", 1),
+        ("$size(G)", 3),
+        ("$left(G)", 0),
+        ("$right(G)", 2),
+        ("$increment(G)", -1),
+        ("$size(M)", 3),
+        ("$right(M)", 2),
+        ("$size(M, 2)", 2),
+        ("$left(M, 2)", 0),
+        ("$right(M, 2)", 1),
+        ("$size(N)", 2),
+        ("$size(N[1])", 2),
+        ("$right(N[1])", 1),
+        ("$size(N[0])", 1),
+        ("$left(N[0])", 0),
+        ("$right(N[0])", 0),
+        ("$size(S)", 2),
+        ("$size(P)", 2),
+        ("$size(Q[1:$])", 3),
+        ("$left(Q[1:$])", 0),
+        ("$right(Q[1:$])", 2),
+        ("$high(Q[1:$])", 2),
+        ("$low(Q[1:$])", 0),
+        ("$size(D) == D.size()", 1),
+        ("$size(Q[2:2])", 1),
+        ("$right(Q[2:2])", 0),
+        ("$size(Q[3:2])", 0),
+        ("$right(Q[3:2])", -1),
+        ("$high(Q[3:2])", -1),
+        ("$low(Q[3:2])", 0),
+        (
+            "1000 * $size(D) + 100 * $high(Q) + 10 * $right(D) + $low(F)",
+            3320,
+        ),
+        ("own()", 302201),
+        ("grown()", 132),
+        ("shrunk()", 2110),
+        ("renewed()", 600),
+        ("passed()", 201),
+        ("queue_passed()", 32),
+        ("member()", 430),
+        ("element()", 310),
+        ("sliced()", 302),
+        ("bounded()", 21),
+        ("looped()", 567003),
+        ("emptied()", 111),
+        ("conditional()", 1),
+        ("written()", 221),
+        ("rows()", 32311),
+        ("untaken(1)", 1),
+        ("UNTAKEN", 1),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The type is read without a value, and a variable of the module still
+    // has no size a constant expression may read: the type alone where no
+    // value is asked for, as `size` has, and one diagnostic where one is.
+    for text in ["$size(D)", "$right(Q[1:$])", "$increment(E)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::int()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+    }
+    for text in ["$size(v)", "$size(w, 1)", "$high(v)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::int(),
+            "{text}"
+        );
+        assert!(diagnostics.is_empty(), "{text}");
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, text, &mut diagnostics).is_none(),
+            "{text}"
+        );
+        assert_eq!(diagnostics.messages().len(), 1, "{text}");
+        assert!(
+            diagnostics.messages()[0].contains("is not constant"),
+            "{text}"
+        );
+    }
+    // A variable of the module has a left bound, a right bound and an order
+    // to read without a value, as a type has, and nothing else is reported.
+    for (text, expected) in [("$left(w)", 0), ("$increment(w)", -1)] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}"
+        );
+        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+    }
+}
+
+/// What breaks the rule of an array query is reported where it is written,
+/// as one diagnostic (IEEE 1800-2017 §20.6.2, §20.7): a dynamic array, a
+/// queue or a dimension nested in another whose size is asked for and that
+/// holds no value a constant expression may read, at the argument; a
+/// dimension past those of the type, at the argument, as before; a dimension
+/// number that is not positive, at the number; and `$bits` of an array of no
+/// fixed size, at the argument.
+#[test]
+fn array_queries_report_what_breaks_a_rule_where_it_is_written() {
+    let prefix = "localparam int D[] = '{1, 2}; localparam int N[2][] = '{'{1}, '{2, 3}}; \
+                  localparam int Q[$] = '{1}; int v[]; int w[$]; int a[int]; ";
+    for (statement, construct, message) in [
+        (
+            "localparam int R = $size(v);",
+            "v",
+            "the size of a dimension of `int $ []` is not constant",
+        ),
+        (
+            "localparam int R = $size(w, 1);",
+            "w",
+            "the size of a dimension of `int $ [$]` is not constant",
+        ),
+        (
+            "localparam int R = $size(N, 2);",
+            "N",
+            "the size of a dimension of `int $ [0:1] []` is not constant",
+        ),
+        (
+            "localparam int R = $size(Q, 2) + $size(v);",
+            "v",
+            "the size of a dimension of `int $ []` is not constant",
+        ),
+        (
+            "localparam int R = $size(D, 3);",
+            "D",
+            "`int $ []` has 2 dimensions, not 3",
+        ),
+        (
+            "localparam int R = $size(D, 0);",
+            "0",
+            "the dimension shall be a positive constant",
+        ),
+        (
+            "localparam int R = $size(D, 127'sh7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF);",
+            "127'sh7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            "the dimension shall be a positive constant",
+        ),
+        (
+            "localparam int R = $bits(D);",
+            "D",
+            "`$bits` requires a fixed-size bit-stream type at elaboration, and this is a int $ []",
+        ),
+        (
+            "localparam int R = $size(a);",
+            "a",
+            "the size of a dimension of `int $ [int]` is not constant",
+        ),
+    ] {
+        let (found, at) = one_diagnostic(&format!("{}{statement}", prefix));
+        assert_eq!(found, message, "{statement}");
+        assert_eq!(at, construct, "{statement}");
+    }
+}
+
+/// Only an expression with a dynamically sized first dimension supports a
+/// runtime-dependent size query (§20.7–20.7.1).
+#[test]
+fn array_queries_type_check_runtime_size_arguments() {
+    let declarations =
+        "int a[3][]; typedef int dyn_t[]; typedef int queue_t[$]; int q[$]; int assoc[int];";
+    let scope = scope_of_sv(&format!("{declarations} int n = $size(q);"));
+    for text in ["$size(q)", "$size(q, 1)", "$size(a[0])", "$size(a, 3)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::int(),
+            "{text}"
+        );
+        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+    }
+    for (text, argument, reason) in [
+        ("$size(a, 2)", "a", "not constant"),
+        ("$size(dyn_t)", "dyn_t", "dynamically sized array type"),
+        ("$size(dyn_t, 2)", "dyn_t", "dynamically sized array type"),
+        ("$size(queue_t)", "queue_t", "dynamically sized array type"),
+        ("$size(type(q))", "type(q)", "dynamically sized array type"),
+        ("$size(assoc)", "assoc", "not constant"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::Error,
+            "{text}"
+        );
+        assert_eq!(diagnostics.messages().len(), 1, "{text}: {diagnostics:?}");
+        let (message, at) = one_diagnostic(&format!("{declarations} int n = {text};"));
+        assert!(message.contains(reason), "{text}: {message}");
+        assert_eq!(at, argument, "{text}");
+    }
+}
+
+/// A known empty array still reads -1 for `$right` and `$high`; an unknown
+/// length leaves the bound unknown (§20.7).
+#[test]
+fn array_query_upper_bound_stays_unknown_without_a_length() {
+    let scope = scope_of_sv("int q[$]; int d[]; localparam int E[] = '{};");
+    assert_eq!(
+        eval_sv(&scope, "$right(E)").to_i128(),
+        Some(-1),
+        "a known empty array"
+    );
+    for text in ["$right(q)", "$high(d)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::int(),
+            "{text}"
+        );
+        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, text, &mut diagnostics).is_none(),
+            "{text}"
+        );
+        assert_eq!(diagnostics.messages().len(), 1, "{text}");
+    }
+    // An unknown count makes the replication a string, never a vector.
+    let scope = scope_of_sv("int d[]; string s = {($high(d) + 2){\"x\"}};");
+    assert_eq!(typed_sv(&scope, "s"), DataType::String);
+}
+
+/// A legal runtime query stands where a constant is only optional.
+#[test]
+fn array_queries_fall_back_where_a_constant_is_optional() {
+    let scope = scope_of_sv(
+        "int q[$]; string s = {$size(q){\"x\"}}; \
+         typedef struct packed { logic [3:0] x; } S; typedef S [5:2] T; \
+         localparam T p = 16'h1234;",
+    );
+    assert_eq!(typed_sv(&scope, "s"), DataType::String);
+    let mut diagnostics = Diagnostics::new();
+    let ty = typed_sv_diags(&scope, "p[$size(q) +: 2]", &mut diagnostics);
+    assert_ne!(ty, DataType::Error, "{diagnostics:?}");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let (message, _) = one_diagnostic("int q[$]; localparam int N = $size(q);");
+    assert!(message.contains("not constant"), "{message}");
+}
+
+/// Every dimension function rejects a dynamically sized type identifier, a
+/// `type` reference to one, and a nested variable-sized dimension, whether
+/// or not the answer needs the length (§20.7–20.7.1).
+#[test]
+fn array_queries_reject_invalid_dynamic_arguments_for_every_function() {
+    let scope = scope_of_sv(
+        "int a[3][]; typedef int dyn_t[]; typedef int queue_t[$]; int q[$]; \
+         typedef int rows_t[3][]; typedef int assoc_t[int]; typedef int fixed_t[3];",
+    );
+    let dynamic_types = ["dyn_t", "queue_t", "type(q)", "rows_t", "assoc_t"];
+    let reject = |text: &str| {
+        let mut typing = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut typing),
+            DataType::Error,
+            "{text}"
+        );
+        assert_eq!(typing.errors().len(), 1, "{text}: {typing:?}");
+        let mut evaluation = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, text, &mut evaluation).is_none(),
+            "{text}"
+        );
+        assert_eq!(evaluation, typing, "{text}");
+    };
+    for function in ["size", "left", "right", "high", "low", "increment"] {
+        for ty in dynamic_types {
+            reject(&format!("${function}({ty})"));
+            reject(&format!("${function}({ty}, 2)"));
+        }
+        reject(&format!("${function}(a, 2)"));
+        for arguments in ["a[0]", "a, 3", "q", "q, 2", "fixed_t, 2"] {
+            let text = format!("${function}({arguments})");
+            let mut diagnostics = Diagnostics::new();
+            assert_eq!(
+                typed_sv_diags(&scope, &text, &mut diagnostics),
+                DataType::int(),
+                "{text}"
+            );
+            assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+        }
+    }
+    for function in ["dimensions", "unpacked_dimensions"] {
+        for ty in dynamic_types {
+            reject(&format!("${function}({ty})"));
+        }
+    }
+    for (text, expected) in [
+        ("$size(q, 2)", 32),
+        ("$dimensions(q)", 2),
+        ("$unpacked_dimensions(q)", 1),
+        ("$dimensions(a)", 3),
+        ("$size(fixed_t)", 3),
+        ("$dimensions(type(fixed_t))", 2),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// Type-determined array queries do not evaluate the argument's value,
+/// even when the expression has a dynamically sized first dimension.
+#[test]
+fn array_queries_read_values_only_for_length_dependent_results() {
+    let scope = scope_of_sv(
+        "localparam int M[1][] = '{'{7}};
+         function automatic int row_index();
+           int scratch[];
+           scratch = new[40000];
+           return 0;
+         endfunction",
+    );
+    for (text, expected) in [
+        ("$dimensions(M[row_index()])", 2),
+        ("$unpacked_dimensions(M[row_index()])", 1),
+        ("$size(M[row_index()], 2)", 32),
+        ("$left(M[row_index()])", 0),
+        ("$low(M[row_index()], 1)", 0),
+        ("$increment(M[row_index()])", -1),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {diagnostics:?}"
+        );
+        assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+    }
+    // A query that needs the actual length still evaluates the index and
+    // reports the evaluation limit.
+    for text in [
+        "$size(M[row_index()])",
+        "$right(M[row_index()], 1)",
+        "$high(M[row_index()])",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, text, &mut diagnostics).is_none(),
+            "{text}"
+        );
+        assert_eq!(diagnostics.messages().len(), 1, "{text}: {diagnostics:?}");
+        assert!(
+            diagnostics.messages()[0].contains("the widest a value may be"),
+            "{text}: {diagnostics:?}"
+        );
+    }
+}
+
+/// A type named with packed dimensions meets the use-site checks of the
+/// name, and a qualified name reads as the type it names (IEEE 1800-2017
+/// A.2.2.1, §7.4.1, §26.3): `T [1:0]` is the error `T` is, and `p::T [1:0]`
+/// the packed array `type(p::T [1:0])` is (#523).
+#[test]
+fn a_type_with_packed_dimensions_keeps_the_checks_of_its_name() {
+    struct Scope;
+    impl iapyx::typing::Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            matches!(path, ["T"] | ["p", "T"])
+                .then(|| Binding::Type(DataType::vector(4, Sign::Unsigned)))
+        }
+        fn reference_error(&self, name: &str, _: iapyx_syntax::TextRange) -> Option<String> {
+            (name == "T").then(|| "`T` used before its declaration".to_owned())
+        }
+    }
+    for expression in [
+        "$bits(T)",
+        "$bits(T [1:0])",
+        "$size(T [1:0])",
+        "$left(T [1:0])",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&Scope, &mut diagnostics).evaluate(&expr_sv(expression), None);
+        assert_eq!(value, None, "{expression}");
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("used before its declaration")),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    for (expression, expected) in [
+        ("$bits(p::T [1:0])", 8),
+        ("$bits(type(p::T [1:0]))", 8),
+        ("$size(p::T [1:0])", 2),
+        ("$left(p::T [1:0])", 1),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&Scope, &mut diagnostics).evaluate(&expr_sv(expression), None);
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(expected),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+/// A named type in a size query follows ordinary path resolution, so
+/// a hierarchical receiver cannot be hidden by a packed dimension
+/// (IEEE 1800-2017 §6.20.2, §11.2.1).
+#[test]
+fn a_size_query_rejects_a_hierarchical_named_type_with_packed_dimensions() {
+    struct Scope;
+    impl iapyx::typing::Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            matches!(path, ["inst", "T"] | ["T"] | ["T", "member"])
+                .then(|| Binding::Type(DataType::vector(4, Sign::Unsigned)))
+        }
+
+        fn is_hierarchical_receiver(&self, name: &str) -> bool {
+            name == "inst"
+        }
+    }
+
+    for query in [
+        "$bits",
+        "$size",
+        "$left",
+        "$right",
+        "$high",
+        "$low",
+        "$increment",
+        "$dimensions",
+        "$unpacked_dimensions",
+    ] {
+        for operand in ["inst.T", "inst.T [1:0]", "inst[1:0].T"] {
+            let expression = format!("{query}({operand})");
+            let mut diagnostics = Diagnostics::new();
+            let value =
+                Evaluator::new(&Scope, &mut diagnostics).evaluate(&expr_sv(&expression), None);
+            assert_eq!(value, None, "{expression}");
+            assert_eq!(
+                diagnostics.errors().len(),
+                1,
+                "{expression}: {diagnostics:?}"
+            );
+            assert!(
+                diagnostics.messages()[0].contains("hierarchical name"),
+                "{expression}: {diagnostics:?}"
+            );
+        }
+    }
+
+    let mut diagnostics = Diagnostics::new();
+    let value =
+        Evaluator::new(&Scope, &mut diagnostics).evaluate(&expr_sv("$bits(T[1:0].member)"), None);
+    assert_eq!(value, None);
+    assert!(diagnostics.messages()[0].contains("complete type name"));
+
+    let mut diagnostics = Diagnostics::new();
+    let value =
+        Evaluator::new(&Scope, &mut diagnostics).evaluate(&expr_sv("$bits(inst::T [1:0])"), None);
+    assert_eq!(value.and_then(|value| value.to_i128()), Some(8));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+// ---- associative arrays (IEEE 1800-2017 §7.8) --------------------------------------
+
+/// The functions that give an associative array of a constant function its
+/// entries by their keys and read them back.
+const ASSOCIATIVE: &str = r#"typedef struct { int x; int y; } rec_t;
+  typedef struct { int a[string]; int z; } holder_t;
+  typedef enum int { E0, E1, E2 } e_t;
+  function automatic int strings();
+    int a[string];
+    int n = a.num();
+    a["x"] = 1; a["y"] = 2; a["x"] = 5;
+    return n * 1000 + a.num() * 100 + a["x"] * 10 + a["y"];
+  endfunction
+  function automatic int by_int();
+    int a[int];
+    a[5] = 50; a[-3] = 7; a[5] += 5;
+    return a.num() * 1000 + a[5] * 10 + a[-3];
+  endfunction
+  function automatic int any_key();
+    int a[*];
+    int r = 0;
+    a[8'd200] = 5;
+    r = a[200];
+    a[-1] = 7;
+    r = r * 100 + a[32'd4294967295];
+    a[3] = 3;
+    r = r * 10 + a[8'd3];
+    return r * 10 + a.num();
+  endfunction
+  function automatic int any_key_widths();
+    int a[*];
+    int r;
+    a[64'd1] = 1;
+    r = a[1];
+    a[8'sd255] = 2;
+    r = r * 100 + a[-1];
+    return r * 10 + a.num();
+  endfunction
+  function automatic int byte_key();
+    int a[byte];
+    a[200] = 5;
+    return a[-56] * 10 + a.num();
+  endfunction
+  function automatic int wide_keys();
+    int a[shortint]; int b[longint]; int c[time];
+    int r = 0;
+    a[70000] = 4464; b[8686834585868686868] = 7; c[8686834585868686868] = 9;
+    r = a[4464] * 100 + b[8686834585868686868] * 10 + c[8686834585868686868];
+    return r * 100 + a.num() * 10 + b.num() + c.num();
+  endfunction
+  function automatic int enum_key();
+    int a[e_t];
+    a[E1] = 5;
+    return a[E1] * 10 + a[E0] + a.num() * 100;
+  endfunction
+  function automatic int integral_key_of_a_string_index();
+    int a[string];
+    a[65] = 1;
+    return a["A"] * 10 + a.num();
+  endfunction
+  function automatic int missing();
+    int a[string];
+    return a["none"] * 10 + a.num();
+  endfunction
+  function automatic int defaults();
+    bit b[string]; logic l[string]; real r[string]; string s[string]; rec_t c[string];
+    int n = b["k"];
+    n = n * 10 + (l["k"] === 'x);
+    n = n * 10 + (r["k"] == 0.0);
+    n = n * 10 + s["k"].len();
+    n = n * 10 + c["k"].x + c["k"].y;
+    return n * 10 + b.num() + l.num() + r.num() + s.num() + c.num();
+  endfunction
+  function automatic int converted();
+    byte a[string];
+    a["k"] = 300;
+    return a["k"] * 10 + a.num();
+  endfunction
+  function automatic int real_value();
+    real a[string];
+    a["x"] = 1.5; a["x"] += 0.25;
+    return int'(a["x"] * 10) * 10 + a.num();
+  endfunction
+  function automatic int string_value();
+    string a[string];
+    a["k"] = "val"; a["k"] = {a["k"], "ue"};
+    return a["k"].len() * 10 + a["none"].len();
+  endfunction
+  function automatic int struct_value();
+    rec_t a[string];
+    a["k"].y = 7;
+    return a["k"].x * 100 + a["k"].y * 10 + a.num();
+  endfunction
+  function automatic int part_select();
+    logic [7:0] a[string];
+    a["k"][3:0] = 4'h5;
+    return a.num() * 100 + (a["k"] & 8'h0F) * 10 + (a["k"] === 8'hx5);
+  endfunction
+  function automatic int array_value();
+    int a[string][2];
+    a["k"][1] = 7;
+    return a.num() * 100 + a["k"][0] * 10 + a["k"][1];
+  endfunction
+  function automatic int queue_value();
+    int q[string][$];
+    q["x"].push_back(3);
+    return q["x"].size() * 10 + q["x"][0];
+  endfunction
+  function automatic int dynamic_value();
+    int d[string][];
+    d["x"] = new[2];
+    d["x"][1] = 4;
+    return d["x"].size() * 10 + d["x"][1];
+  endfunction
+  function automatic int nested();
+    int a[2][string];
+    a[0]["x"] = 1; a[1]["y"] = 2;
+    return a[0].num() * 100 + a[1].num() * 10 + a[0]["x"] + a[1]["y"];
+  endfunction
+  function automatic int member();
+    holder_t h;
+    h.a["x"] = 3;
+    return h.a["x"] * 10 + h.a.num();
+  endfunction
+  function automatic int copied();
+    int a[string]; int b[string];
+    a["x"] = 1; b = a; b["x"] = 2; b["y"] = 3;
+    return a.num() * 100 + a["x"] * 10 + b["x"] + b.num();
+  endfunction
+  function automatic int in_loop();
+    int a[int]; int n = 0;
+    for (int i = 0; i < 5; i++) a[i] = i * i;
+    for (int i = 0; i < 5; i++) n = n * 10 + a[i];
+    return a.num() * 100000 + n;
+  endfunction
+  function automatic int built_key(input string p);
+    int a[string];
+    a[{p, "b"}] = 1; a[{p, "c"}] = 2;
+    return a.num() * 100 + a[{p, "b"}] * 10 + a[{p, "c"}];
+  endfunction
+  function automatic int compound();
+    int a[string];
+    a["x"] = 1; a["x"] += 5; a["y"]++;
+    return a["x"] * 100 + a["y"] * 10 + a.num();
+  endfunction
+  function automatic int decremented();
+    int a[string];
+    a["x"] = 5; a["x"]--; --a["x"]; a["y"]--;
+    return a["x"] * 100 + a["y"] * 10 + a.num();
+  endfunction
+  function automatic int in_branch(input int k);
+    int a[string];
+    if (k) a["x"] = 1; else a["y"] = 2;
+    return a.num() * 10 + a["x"] + a["y"] * 5;
+  endfunction
+  function automatic int through(input int a[string], input string k);
+    return a.num() * 100 + a[k] * 10 + a["z"];
+  endfunction
+  function automatic int writes(input int a[string]);
+    a["w"] = 9;
+    return a.num();
+  endfunction
+  function automatic int through_argument();
+    int a[string];
+    a["x"] = 4;
+    return through(a, "x") * 100 + writes(a) * 10 + a.num();
+  endfunction
+  function automatic int unknown_key();
+    int a[integer];
+    a['x] = 5; a[2] = 2;
+    return a.num() * 100 + a[0] * 10 + a.exists('x);
+  endfunction
+  function automatic int unknown_key_of_two_states();
+    int a[int];
+    a['x] = 5;
+    return a.num() * 10 + a[0];
+  endfunction
+  function automatic int new_of_assoc();
+    int d[][string];
+    d = new[2]; d[1]["k"] = 3;
+    return d.size() * 100 + d[0].num() * 10 + d[1]["k"];
+  endfunction
+  function automatic int unknown_four_state();
+    logic a[string];
+    a["k"] = 'x;
+    return (a["k"] === 'x) * 10 + a.num();
+  endfunction
+  function automatic int in_expression();
+    int a[string];
+    a["x"] = 7;
+    return (a["x"] + 1) * 10 + a["x"] % 3;
+  endfunction
+  function automatic int string_element_method();
+    string a[string];
+    a["k"] = "ab";
+    a["k"].putc(0, "X");
+    void'(a["k"].itoa(5));
+    return a["k"].len() * 10 + a["k"][0];
+  endfunction
+  function automatic int queue_element_from_a_pattern();
+    int a[string][$];
+    a["k"] = '{7, 8};
+    a["k"].push_back(9);
+    return a.num() * 100 + a["k"].size() * 10 + a["k"][2];
+  endfunction"#;
+
+/// An associative array of a constant function holds the entries a write
+/// gives it by key, each converted to the element type, and starts with
+/// none (IEEE 1800-2017 §7.8): a local, an argument, a member of a struct
+/// and an element of an array, indexed by a string, by an integral type
+/// and by the wildcard `*`; a key is read in the index type, and two
+/// integral keys of a wildcard array name one entry when their unsigned
+/// bit patterns agree after zero extension. A missing key reads the default
+/// value of the element type and adds no entry. A write replaces the element of its
+/// key; a compound assignment and `++` read the element first, the default
+/// where the array holds none for the key; a select inside the element and
+/// a member of a struct element give the entry its element, the rest of it
+/// the default, and an array an entry holds takes a pattern, the methods
+/// that write it and a `new`; a string element takes the methods that
+/// write it. A whole array assigned to another is a copy that shares
+/// nothing, and so is an argument a function receives. A key that is not
+/// known names no element: a read takes the default and a write gives none
+/// a value; a key converted to a two-state index type takes its `x` as 0,
+/// as any conversion to a two-state type does (§6.3.2).
+#[test]
+fn associative_arrays_hold_the_entries_written_by_key() {
+    let scope = scope_of_sv(&format!(
+        "{ASSOCIATIVE} \
+         int v[string]; int w[*]; int z[byte]; int i; string s; byte k;"
+    ));
+    for (text, expected) in [
+        ("strings()", 252),
+        ("by_int()", 2557),
+        ("any_key()", 50733),
+        ("any_key_widths()", 1002),
+        ("byte_key()", 51),
+        ("wide_keys()", 44647912),
+        ("enum_key()", 150),
+        ("integral_key_of_a_string_index()", 11),
+        ("missing()", 0),
+        ("defaults()", 11000),
+        ("converted()", 441),
+        ("real_value()", 181),
+        ("string_value()", 50),
+        ("struct_value()", 71),
+        ("part_select()", 151),
+        ("array_value()", 107),
+        ("queue_value()", 13),
+        ("dynamic_value()", 24),
+        ("nested()", 113),
+        ("member()", 31),
+        ("copied()", 114),
+        ("in_loop()", 501506),
+        ("built_key(\"a\")", 212),
+        ("compound()", 612),
+        ("decremented()", 292),
+        ("in_branch(1)", 11),
+        ("in_branch(0)", 20),
+        ("through_argument()", 14021),
+        ("unknown_key()", 100),
+        ("unknown_key_of_two_states()", 15),
+        ("new_of_assoc()", 203),
+        ("unknown_four_state()", 11),
+        ("in_expression()", 81),
+        ("string_element_method()", 63),
+        ("queue_element_from_a_pattern()", 139),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The type of an element and of the methods is read without a value.
+    assert_eq!(typed_sv(&scope, "v[s]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "v[\"k\"]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "v.num()"), DataType::int());
+    assert_eq!(typed_sv(&scope, "v.exists(s)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "w[i]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "z[k]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "v[s].foo()"), DataType::Error);
+}
+
+/// The functions that call `num`, `exists` and `delete` of an associative
+/// array of a constant function.
+const ASSOCIATIVE_METHODS: &str = r#"typedef struct { int x; int y; } rec_t;
+  function automatic int nums();
+    int a[string];
+    int r = a.num;
+    a["x"] = 1; r = r * 10 + a.num();
+    a["y"] = 2; r = r * 10 + a.num();
+    a["x"] = 3; r = r * 10 + a.num();
+    return r * 10 + a.num();
+  endfunction
+  function automatic int exists_strings();
+    int a[string];
+    int r;
+    a["x"] = 1;
+    r = a.exists("x") * 100 + a.exists("y") * 10;
+    a["y"] = 2;
+    return r + a.exists("y");
+  endfunction
+  function automatic int exists_ints();
+    int a[int];
+    a[200] = 1;
+    return a.exists(8'd200) * 100 + a.exists(8'd201) * 10 + a.exists(64'sd200);
+  endfunction
+  function automatic int exists_wildcard();
+    int a[*];
+    a[8'd3] = 1;
+    return a.exists(3) * 100 + a.exists(8'd4) * 10 + a.exists(-1);
+  endfunction
+  function automatic int deleted();
+    int a[string];
+    a["x"] = 1; a["y"] = 2; a.delete("x");
+    return a.num() * 100 + a.exists("x") * 10 + a["y"];
+  endfunction
+  function automatic int deleted_all();
+    int a[string];
+    a["x"] = 1; a["y"] = 2; a.delete();
+    return a.num() * 10 + a["y"];
+  endfunction
+  function automatic int delete_missing();
+    int a[string];
+    a["x"] = 1; a.delete("y"); a.delete("x"); a.delete("x");
+    return a.num();
+  endfunction
+  function automatic int cast_to_void();
+    int a[string];
+    a["x"] = 1;
+    void'(a.delete("x"));
+    return a.num();
+  endfunction
+  function automatic int deleted_then_written();
+    int a[string];
+    a["x"] = 1; a.delete(); a["y"] = 4;
+    return a.num() * 10 + a["y"];
+  endfunction
+  function automatic int deleted_entry();
+    rec_t a[string];
+    a["k"].y = 7; a.delete("k");
+    return a.num() * 10 + a["k"].y;
+  endfunction
+  function automatic int deleted_whole_struct_entry();
+    rec_t a[string];
+    a["k"].y = 7; a.delete();
+    a["k"].x = 2;
+    return a.num() * 100 + a["k"].x * 10 + a["k"].y;
+  endfunction
+  function automatic int deleted_key_of_another_width();
+    int a[byte];
+    a[200] = 5; a.delete(200);
+    return a.num();
+  endfunction
+  function automatic int nested_entry();
+    int a[2][string];
+    a[0]["x"] = 1; a[0]["y"] = 2; a[1]["z"] = 3;
+    a[0].delete("x"); a[1].delete();
+    return a[0].num() * 100 + a[0]["y"] * 10 + a[1].num();
+  endfunction
+  function automatic int unknown_key();
+    int a[int];
+    a['x] = 1; a[1] = 2;
+    a.delete('x);
+    return a.num() * 10 + a.exists('x);
+  endfunction"#;
+
+/// `num` gives the number of entries an associative array holds, with and
+/// without its parentheses, `exists` whether a key names an entry, the key
+/// read in the index type as an index is, and `delete` removes the entry
+/// its key names or, without one, every entry (IEEE 1800-2017 §7.8): as a
+/// statement and as `void'( ... )`, on a local, a member of a struct and
+/// an element of an array. A key that is not known names no entry.
+#[test]
+fn num_exists_and_delete_read_and_write_an_associative_array() {
+    let scope = scope_of_sv(&format!(
+        "{ASSOCIATIVE_METHODS} \
+         typedef struct {{ int a[string]; int z; }} holder_t; \
+         function automatic int member_deleted(); \
+           holder_t h; h.a[\"x\"] = 1; h.a.delete(); return h.a.num(); \
+         endfunction"
+    ));
+    for (text, expected) in [
+        ("nums()", 1222),
+        ("exists_strings()", 101),
+        ("exists_ints()", 101),
+        ("exists_wildcard()", 100),
+        ("deleted()", 102),
+        ("deleted_all()", 0),
+        ("delete_missing()", 0),
+        ("cast_to_void()", 0),
+        ("deleted_then_written()", 14),
+        ("deleted_entry()", 0),
+        ("deleted_whole_struct_entry()", 120),
+        ("deleted_key_of_another_width()", 0),
+        ("member_deleted()", 0),
+        ("nested_entry()", 120),
+        ("unknown_key()", 10),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+const ASSOCIATIVE_ITERATORS_RULE_ONLY: &str = r#"function automatic int from_an_index_that_is_no_key();
+    int a[int]; int k = 100; int r;
+    a[9] = 90; a[1] = 10; a[5] = 50;
+    r = a.next(k);
+    r = r * 100 + k;
+    k = 3;
+    r = r * 100 + a.next(k) * 10 + k;
+    k = 6;
+    r = r * 100 + a.prev(k) * 10 + k;
+    k = 100;
+    r = r * 100 + a.last(k) * 10 + k;
+    k = 0;
+    return r * 10 + a.prev(k);
+  endfunction
+  function automatic int negative_bytes();
+    int a[byte]; byte k; int r;
+    a[-56] = 5; a[3] = 7; a[100] = 1;
+    a.first(k); r = k;
+    void'(a.next(k)); r = r * 100 + k;
+    a.last(k); r = r * 100 + k;
+    return r * 100 + a.prev(k) * 10 + k;
+  endfunction
+  function automatic int element();
+    int a[2][string]; string k; int r;
+    a[0]["y"] = 2; a[0]["x"] = 1; a[1]["a"] = 5;
+    r = a[0].first(k);
+    r = r * 100 + a[0][k] * 10 + k.len();
+    r = r * 10 + a[1].first(k);
+    r = r * 100 + a[1][k] * 10 + k.len();
+    return r * 10 + a[0].next(k);
+  endfunction
+  function automatic int element_argument();
+    int a[string]; string keys[2]; int r;
+    a["y"] = 2; a["x"] = 1;
+    r = a.first(keys[0]);
+    r = r * 100 + a[keys[0]] * 10 + keys[0].len();
+    r = r * 10 + a.next(keys[0]);
+    r = r * 100 + a[keys[0]] * 10 + keys[0].len();
+    return r * 10 + keys[1].len();
+  endfunction
+  function automatic int wider();
+    int a[int]; longint k; int r;
+    a[5] = 5;
+    r = a.first(k);
+    return r * 10 + int'(k);
+  endfunction
+  function automatic int wide_signed_keys();
+    int a[logic signed [255:0]]; logic signed [255:0] k; int r;
+    a[256'd1 << 200] = 3; a[-1] = 1; a[0] = 2;
+    if (!a.first(k)) return -1;
+    r = a[k];
+    if (!a.next(k)) return -1;
+    r = r * 10 + a[k];
+    if (!a.last(k)) return -1;
+    r = r * 10 + a[k];
+    if (!a.prev(k)) return -1;
+    return r * 10 + a[k];
+  endfunction
+  function automatic int unknown_from();
+    int a[integer]; integer k = 'x; int r;
+    a[1] = 1; a[5] = 5;
+    r = a.next(k);
+    r = r * 10 + a.prev(k);
+    return r * 10 + a.exists(k);
+  endfunction
+  function automatic int typed_only(input int run);
+    int a[string]; string s; int r = 0;
+    a["k"] = 1;
+    if (run) r = a.first(s) * 10 + s.len();
+    return r;
+  endfunction
+  function automatic int fe_unsigned_128();
+    int a[logic [127:0]]; int n = 0;
+    a[128'd1 << 127] = 3; a[1] = 2; a[0] = 1;
+    foreach (a[i]) n = n * 10 + a[i];
+    return n;
+  endfunction
+  function automatic int fe_deleted();
+    int a[int]; int n = 0;
+    a[1] = 1; a[2] = 2; a[3] = 3; a[4] = 4;
+    foreach (a[i]) begin if (i == 2) a.delete(3); n = n * 100 + i * 10 + a[i]; end
+    return n;
+  endfunction
+  function automatic int fe_negative_bytes();
+    int a[byte]; int n = 0;
+    a[-56] = 5; a[7] = 7; a[2] = 2;
+    foreach (a[i]) n = n * 10 + a[i];
+    return n;
+  endfunction"#;
+
+/// `first`, `last`, `next` and `prev` of an associative array find a key
+/// in the order of the index type and write it into the variable that is
+/// their argument, giving 1, or give 0 and leave the variable as it is
+/// when there is none (IEEE 1800-2017 §7.8): `first` the smallest key and
+/// `last` the largest, and `next` and `prev` the smallest key greater than,
+/// or the largest key smaller than, the value their argument reads, which
+/// need not be a key. Strings come in the order of their characters and
+/// integral values in the order of their size, with the signedness of the
+/// index type, an enum by its base type. The array is a local, an argument,
+/// a member of a struct or an element of an array, and the variable a local,
+/// an argument, a member or an element, of a type the key converts to. The
+/// call is read as a statement, as `void'( ... )`, as the value of an
+/// assignment, a `return` or a condition, and a key that is not known names
+/// none.
+#[test]
+fn first_last_next_and_prev_find_the_keys_of_an_associative_array() {
+    let scope = scope_of_sv(&format!(
+        "{ASSOCIATIVE_ITERATORS}\n{ASSOCIATIVE_ITERATORS_RULE_ONLY}\nint v[string]; string s;"
+    ));
+    for (text, expected) in [
+        ("first_last_strings()", 2_132_121),
+        ("next_prev_strings()", 1_011_132_023),
+        ("ints()", 1_115_190_110),
+        ("from_an_index_that_is_no_key()", 1_001_515_190),
+        ("bytes()", 1_733_101_173),
+        ("negative_bytes()", -55_959_987),
+        ("enums()", 111_011_011),
+        ("member()", 1_111_331),
+        ("element()", 1_111_511),
+        ("element_argument()", 1_111_210),
+        ("wider()", 15),
+        ("wide_signed_keys()", 1232),
+        ("unknown_from()", 0),
+        ("through_call()", 11),
+        ("walked()", 331),
+        ("typed_only(1)", 11),
+        ("typed_only(0)", 0),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    // The calls are typed where no value is read.
+    assert_eq!(typed_sv(&scope, "v.first(s)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "v.last(s)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "v.next(s)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "v.prev(s)"), DataType::int());
+}
+
+/// A key iterator resolves its argument's selectors once, then searches
+/// the current entries of the receiver, including entries a selector creates.
+#[test]
+fn associative_array_iterators_resolve_argument_selectors_once() {
+    for (method, from, other) in [
+        ("first", 3, 9),
+        ("last", 3, 9),
+        ("next", 3, 9),
+        ("prev", 9, 3),
+    ] {
+        for (populate, expected) in [("a[7] = 1;", 1170 + other), ("", 100 + 10 * from + other)] {
+            let source = format!(
+                "function automatic int f(); int a[int]; int q[$] = '{{0, 1}}; \
+                 int keys[2] = '{{{from}, {other}}}; int r; {populate} \
+                 r = a.{method}(keys[q.pop_front()]); \
+                 return 1000*r + 100*q.size() + 10*keys[0] + keys[1]; endfunction"
+            );
+            let scope = scope_of_sv(&source);
+            let mut diagnostics = Diagnostics::new();
+            assert_eq!(
+                eval_sv_diags(&scope, "f()", &mut diagnostics).and_then(|value| value.to_i128()),
+                Some(expected),
+                "{method}: {diagnostics:?}"
+            );
+            assert!(diagnostics.is_empty(), "{method}: {diagnostics:?}");
+        }
+    }
+    // A pop from a missing associative entry creates it before the search.
+    // The receiver may itself be a selected array, with a selector to evaluate once.
+    for (method, from) in [("first", 1), ("last", 1), ("next", 1), ("prev", 9)] {
+        let source = format!(
+            "function automatic int f(); int a[2][int][$]; int keys[1] = '{{{from}}}; \
+             int q[$] = '{{0, 1}}; int r; \
+             r = a[q.pop_front()].{method}(keys[a[0][7].pop_back()]); \
+             return 1000*r + 100*q.size() + 10*a[0].num() + keys[0]; endfunction"
+        );
+        let scope = scope_of_sv(&source);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, "f()", &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(1117),
+            "{method}: {diagnostics:?}"
+        );
+        assert!(diagnostics.is_empty(), "{method}: {diagnostics:?}");
+    }
+}
+
+/// Direct runtime initializers also check the key iterator's write target.
+#[test]
+fn associative_array_iterators_check_runtime_initializer_targets() {
+    for method in ["first", "last", "next", "prev"] {
+        for (argument, valid) in [
+            ("7", false),
+            ("K", false),
+            ("P", false),
+            ("k + 1", false),
+            ("a.num", false),
+            ("q[0:1][0]", false),
+            ("k[31:0]", false),
+            ("k[7]", false),
+            ("keys[0][7:0]", false),
+            ("k", true),
+            ("keys[0]", true),
+            ("locked[0]", false),
+            ("w", false),
+            ("ws[0]", false),
+        ] {
+            let source = format!(
+                "module m; int a[int]; const int K = 5; localparam int P = 5; \
+                 int k; int keys[1]; const int locked[1] = '{{5}}; int q[$]; \
+                 wire signed [31:0] w; wire signed [31:0] ws[2]; \
+                 int r = a.{method}({argument}); endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+            let (_, diagnostics) = scope_reporting_of(&parse);
+            if valid {
+                assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+            } else {
+                let [reported] = diagnostics.all()[..] else {
+                    panic!("{source}: {diagnostics:?}");
+                };
+                let (start, end) = reported.range.as_usize();
+                assert_eq!(&parse.source()[start..end], argument, "{source}");
+                assert!(
+                    reported.message.contains("shall be a variable")
+                        || reported.message.contains("cannot assign to const variable"),
+                    "{source}: {reported:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A bit-select or a part-select of a packed variable is no argument a
+/// key iterator writes its key into: §7.8.2 declares each of `first`,
+/// `last`, `next` and `prev` with a `ref` formal, which takes a variable,
+/// a member or an element of one and no selection of bits (IEEE 1800-2017
+/// §13.5.2), as Verilator refuses them: the pinned 5.054 the part-select, the host build 5.050 each
+/// form here. A dimension of a packed array and a member of a packed
+/// struct select bits too. Each is an error at the argument, in a constant
+/// function that runs and in one whose body is typed where no value is
+/// read, as in the initializer of a runtime variable; a variable, a member
+/// of a struct and an element of an array take the key as before.
+#[test]
+fn associative_array_iterators_report_a_packed_select_as_their_argument() {
+    const TYPES: &str = "typedef struct packed { int x; shortint y; } p_t; \
+                         typedef struct { int x; shortint y; } u_t;";
+    const LOCALS: &str = "int a[int]; logic [63:0] k; p_t p; u_t s; int keys[1]; u_t us[1]; \
+                          logic [3:0][7:0] m;";
+    // The diagnostics of a module and the value its `R` takes.
+    let check = |source: &str| {
+        let parse = Language::SystemVerilog.parse(source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let (scope, diagnostics) = scope_reporting_of(&parse);
+        let value = scope.get("R").and_then(Binding::value).cloned();
+        (parse, diagnostics, value)
+    };
+    for method in ["first", "last", "next", "prev"] {
+        let body = |argument: &str| {
+            format!(
+                "function automatic int f(); {LOCALS} int r; a[5] = 5; \
+                 r = a.{method}({argument}); return r; endfunction"
+            )
+        };
+        for argument in [
+            "k[31:0]",
+            "k[7]",
+            "p.x",
+            "p.x[15:8]",
+            "keys[0][7:0]",
+            "us[0].y[7:0]",
+            "m[1]",
+            "m[1][3:0]",
+        ] {
+            for source in [
+                format!(
+                    "module m; {TYPES} {} localparam int R = f(); endmodule",
+                    body(argument)
+                ),
+                format!(
+                    "module m; {TYPES} {} int R = f(); endmodule",
+                    body(argument)
+                ),
+                format!("module m; {TYPES} {LOCALS} int r = a.{method}({argument}); endmodule"),
+            ] {
+                let (parse, diagnostics, value) = check(&source);
+                assert!(value.is_none(), "{source}");
+                let [reported] = diagnostics.all()[..] else {
+                    panic!("{source}: {:?}", diagnostics.all());
+                };
+                assert!(
+                    reported
+                        .message
+                        .contains("not a bit select or a part select"),
+                    "{source}: {}",
+                    reported.message
+                );
+                let (start, end) = reported.range.as_usize();
+                assert_eq!(
+                    &parse.source()[start..end],
+                    argument,
+                    "{source}: the range is not `{argument}`"
+                );
+            }
+        }
+        for argument in ["k", "s.x", "keys[0]", "us[0].x"] {
+            for source in [
+                format!(
+                    "module m; {TYPES} {} localparam int R = f(); int Q = f(); endmodule",
+                    body(argument)
+                ),
+                format!("module m; {TYPES} {LOCALS} int r = a.{method}({argument}); endmodule"),
+            ] {
+                let (_, diagnostics, _) = check(&source);
+                assert!(diagnostics.is_empty(), "{source}: {:?}", diagnostics.all());
+            }
+        }
+    }
+}
+
+/// A qualified variable's binding can span more than one path segment.
+/// Only selects after that binding select from its value (§7.8.2, §13.5.2).
+#[test]
+fn associative_array_iterators_report_packed_selects_of_qualified_variables() {
+    struct Scope(MapScope);
+    impl iapyx::typing::Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            match path {
+                ["p", name] | ["shadow", name] | [name] => self.0.lookup(&[name]),
+                _ => None,
+            }
+        }
+    }
+    // A full binding of `shadow.k` takes precedence over the packed member of `shadow`.
+    let scope = Scope(scope_of_sv(
+        "int a[int]; int k; int keys[2]; struct { int x; } s; struct packed { int x; } packed_s; \
+         struct packed { int k; } shadow;",
+    ));
+    for method in ["first", "last", "next", "prev"] {
+        for (argument, valid) in [
+            ("k", true),
+            ("k[7:0]", false),
+            ("p::k", true),
+            ("p::k[7:0]", false),
+            ("p::k[7]", false),
+            ("p::keys[0]", true),
+            ("p::keys[0][7:0]", false),
+            ("p::s.x", true),
+            ("p::s.x[7:0]", false),
+            ("p::packed_s.x", false),
+            ("p.k", true),
+            ("p.k[7:0]", false),
+            ("shadow.k", true),
+            ("shadow.k[7:0]", false),
+        ] {
+            let expr = expr_sv(&format!("a.{method}({argument})"));
+            let mut diagnostics = Diagnostics::new();
+            Evaluator::new(&scope, &mut diagnostics).check_assignment(&expr, &DataType::int());
+            if valid {
+                assert!(
+                    diagnostics.is_empty(),
+                    "{method}({argument}): {diagnostics:?}"
+                );
+            } else {
+                let [reported] = diagnostics.all()[..] else {
+                    panic!("{method}({argument}): {diagnostics:?}");
+                };
+                assert_eq!(expr.text_at(reported.range), argument);
+                assert!(
+                    reported
+                        .message
+                        .contains("not a bit select or a part select"),
+                    "{method}({argument}): {reported:?}"
+                );
+            }
+        }
+    }
+}
+
+/// An associative array with the wildcard index type shall not be used
+/// with a method that gives an index (IEEE 1800-2017 §7.8.1): a key iterator
+/// in a runtime initializer is an error at the method name, as it is in a
+/// constant function.
+#[test]
+fn associative_array_iterators_report_a_wildcard_receiver_in_a_runtime_initializer() {
+    for method in ["first", "last", "next", "prev"] {
+        let source = format!("module m; int a[*]; int k; int r = a.{method}(k); endmodule");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let (_, diagnostics) = scope_reporting_of(&parse);
+        let [reported] = diagnostics.errors() else {
+            panic!("{source}: {diagnostics:?}");
+        };
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{source}: {diagnostics:?}"
+        );
+        let (start, end) = reported.range.as_usize();
+        assert_eq!(&parse.source()[start..end], method, "{source}");
+        assert!(
+            reported.message.contains("index type `*`"),
+            "{source}: {reported:?}"
+        );
+    }
+}
+
+/// The wildcard index type takes no method that gives an index and no
+/// `foreach` (IEEE 1800-2017 §7.8.1): `first`, `last`, `next` and `prev`
+/// are errors at the method name and a `foreach` at the loop variable of
+/// the dimension, each a rule of the language and no gap of this crate,
+/// so no construct is reported as unsupported. The array is a local, an
+/// argument, a member of a struct or an element of an array; the call is a
+/// statement, `void'( ... )`, an operand or a condition, in a function a
+/// constant reads, in one a conditional does not take and in one the
+/// initializer of a runtime variable calls. The error comes before any
+/// check of the arguments, as for a name that is no method of its
+/// receiver. The other methods of the array, and its elements, are read.
+#[test]
+fn the_wildcard_index_type_takes_no_key_iterator_and_no_foreach() {
+    const WILDCARD: &str = "the wildcard index type `*`";
+    let method = |name: &str| {
+        format!(
+            "the `{name}` method gives an index, and shall not be used with an associative \
+             array with {WILDCARD}"
+        )
+    };
+    let foreach = format!("a `foreach` shall not iterate an associative array with {WILDCARD}");
+    for (locals, body, construct, message) in [
+        (
+            "int a[*]; int k;",
+            "return a.first(k);",
+            "first",
+            method("first"),
+        ),
+        (
+            "int a[*]; int k;",
+            "return a.last(k);",
+            "last",
+            method("last"),
+        ),
+        (
+            "int a[*]; int k;",
+            "return a.next(k);",
+            "next",
+            method("next"),
+        ),
+        (
+            "int a[*]; int k;",
+            "return a.prev(k);",
+            "prev",
+            method("prev"),
+        ),
+        ("int a[*]; int k;", "a.first(k);", "first", method("first")),
+        (
+            "int a[*]; int k;",
+            "void'(a.next(k));",
+            "next",
+            method("next"),
+        ),
+        (
+            "int a[*]; int k;",
+            "if (a.last(k)) return 2;",
+            "last",
+            method("last"),
+        ),
+        (
+            "int a[*]; int k; int r;",
+            "r = 1 + a.prev(k);",
+            "prev",
+            method("prev"),
+        ),
+        // Before the arguments are counted or read, and without parentheses.
+        ("int a[*];", "return a.first();", "first", method("first")),
+        ("int a[*];", "return a.first;", "first", method("first")),
+        ("int a[*];", "return a.next(1, 2);", "next", method("next")),
+        ("int a[*];", "return a.last(7);", "last", method("last")),
+        (
+            "int a[*]; string s;",
+            "return a.prev(s);",
+            "prev",
+            method("prev"),
+        ),
+        // Whatever holds the array.
+        (
+            "int a[2][*]; int k;",
+            "return a[1].first(k);",
+            "first",
+            method("first"),
+        ),
+        (
+            "typedef struct { int a[*]; } h_t; h_t h; int k;",
+            "return h.a.next(k);",
+            "next",
+            method("next"),
+        ),
+        (
+            "typedef int w_t[*]; w_t a; int k;",
+            "return a.last(k);",
+            "last",
+            method("last"),
+        ),
+        (
+            "int a[string][*]; int k;",
+            "return a[\"x\"].prev(k);",
+            "prev",
+            method("prev"),
+        ),
+        // A `foreach`, in the first dimension and in one nested in another.
+        (
+            "int a[*]; int n = 0;",
+            "foreach (a[i]) n++;",
+            "i",
+            foreach.clone(),
+        ),
+        (
+            "int a[2][*]; int n = 0;",
+            "foreach (a[i, j]) n++;",
+            "j",
+            foreach.clone(),
+        ),
+        (
+            "int a[*][2]; int n = 0;",
+            "foreach (a[i, j]) n++;",
+            "i",
+            foreach.clone(),
+        ),
+        (
+            "int a[string][*]; int n = 0;",
+            "foreach (a[i, j]) n++;",
+            "j",
+            foreach.clone(),
+        ),
+        (
+            "typedef struct { int a[*]; } h_t; h_t h; int n = 0;",
+            "foreach (h.a[i]) n++;",
+            "i",
+            foreach.clone(),
+        ),
+    ] {
+        for item in [
+            "localparam int R = f();",
+            "localparam int R = 1 ? 0 : f();",
+            "int R = f();",
+        ] {
+            let source = format!(
+                "module m; function automatic int f(); {locals} {body} return 1; endfunction \
+                 {item} endmodule"
+            );
+            let (_, diagnostics) = module_reporting_sv(&source);
+            // The rule is an error, and nothing is a gap of this crate.
+            assert!(
+                diagnostics.unsupported_constructs().is_empty(),
+                "{source}: {diagnostics:?}"
+            );
+            let every = diagnostics.errors();
+            // A condition is read for its type and again for its value.
+            let condition = body.starts_with("if ");
+            assert!(
+                if condition {
+                    !every.is_empty()
+                } else {
+                    every.len() == 1
+                },
+                "{source}: {every:?}"
+            );
+            let start = source.find(body).unwrap()
+                + body
+                    .find(&format!(".{construct}"))
+                    .map_or_else(|| body.rfind(construct).unwrap(), |dot| dot + 1);
+            for reported in every {
+                assert!(
+                    reported.message.contains(&message),
+                    "{source}: {}",
+                    reported.message
+                );
+                assert_eq!(
+                    reported.range.as_usize(),
+                    (start, start + construct.len()),
+                    "{source}"
+                );
+            }
+        }
+    }
+    // A function of an argument that is a wildcard array is checked alike.
+    let (message, at) = one_diagnostic(
+        "function automatic int g(input int a[*]); int k; return a.first(k); endfunction \
+         function automatic int f(); int a[*]; a[1] = 1; return g(a); endfunction \
+         localparam int R = f();",
+    );
+    assert!(message.contains(&method("first")), "{message}");
+    assert_eq!(at, "first");
+
+    // What gives no index is read: an element by its key, `num`, `size`,
+    // `exists` and `delete`, and a `foreach` over the dimensions of an
+    // element of the array.
+    let scope = scope_of_sv(
+        "function automatic int read();
+           int a[*][2]; int n = 0;
+           a[8'd3][0] = 1; a[3][1] = 2; a[100][0] = 4;
+           foreach (a[3][j]) n = n * 10 + a[3][j];
+           a.delete(100);
+           return n * 1000 + a.num() * 100 + a.size() * 10 + a.exists(8'd3);
+         endfunction",
+    );
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "read()", &mut diagnostics).and_then(|value| value.to_i128()),
+        Some(12_111),
+        "{:?}",
+        diagnostics.all()
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+}
+
+/// `size` gives the number of entries an associative array holds, as `num`
+/// does (IEEE 1800-2017 §7.9.1): an `int`, with or without its parentheses,
+/// of an array that holds none and after each write, `delete` and pattern,
+/// of every index type, over a local, an argument, a member of a struct, an
+/// element of an array and a local parameter, where the function runs and
+/// where no value is read. It takes no argument.
+#[test]
+fn size_counts_the_entries_of_an_associative_array() {
+    let scope = scope_of_sv(&format!(
+        "{}\nint v[string]; int w[*];\n\
+         localparam int A[string] = '{{\"x\": 5, \"y\": 6, default: 7}};\n\
+         localparam int E[int] = '{{}};\n\
+         localparam int N = A.size();",
+        common::ASSOCIATIVE_SIZES
+    ));
+    for (text, expected) in common::ASSOCIATIVE_SIZE_RESULTS {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    // A local parameter holds its entries, which neither reference reads.
+    for (text, expected) in [
+        ("A.size()", 2),
+        ("A.size", 2),
+        ("A.size() == A.num()", 1),
+        ("E.size()", 0),
+        ("N", 2),
+        ("$bits(A.size())", 32),
+        // An `int` is signed: three less than two entries is negative.
+        ("A.size() - 3 < 0", 1),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    // The call is an `int` where no value is read, of a variable too.
+    for text in ["v.size()", "v.size", "w.size()", "A.size()"] {
+        assert_eq!(typed_sv(&scope, text), DataType::int(), "{text}");
+    }
+
+    // In a call a conditional does not take and in the initializer of a
+    // runtime variable, the call is checked and gives no diagnostic.
+    for (item, typed) in [
+        ("localparam int R = 1 ? 0 : f();", Some(0)),
+        ("localparam int R = f();", Some(20)),
+        ("int R = f();", None),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); int a[string]; int w[*]; \
+             a[\"k\"] = 1; a[\"l\"] = 2; return a.size() * 10 + w.size; endfunction {item} endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.is_empty(), "{source}: {:?}", diagnostics.all());
+        assert_eq!(
+            scope
+                .get("R")
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+
+    // `size` takes no argument and no `with` clause: the errors stand where
+    // they are written.
+    for (body, construct, message) in [
+        (
+            "return a.size(1);",
+            "a.size(1)",
+            "the `size` method of an associative array takes no arguments, not 1",
+        ),
+        (
+            "return w.size(1, 2);",
+            "w.size(1, 2)",
+            "the `size` method of an associative array takes no arguments, not 2",
+        ),
+        (
+            "return a.size() with (item > 0);",
+            "with (item > 0)",
+            "`size` does not accept a `with` clause",
+        ),
+    ] {
+        for item in ["localparam int R = f();", "int R = f();"] {
+            let source = format!(
+                "module m; function automatic int f(); int a[string]; int w[*]; {body} \
+                 return 1; endfunction {item} endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+            let (_, diagnostics) = scope_reporting_of(&parse);
+            let every = diagnostics.all();
+            let [reported] = every.as_slice() else {
+                panic!("{source}: {every:?}");
+            };
+            assert!(
+                reported.message.contains(message),
+                "{source}: {}",
+                reported.message
+            );
+            let (start, end) = reported.range.as_usize();
+            assert_eq!(&parse.source()[start..end], construct, "{source}");
+        }
+    }
+}
+
+/// A key iterator whose argument is of an integral type smaller than the
+/// index type gives -1 where it finds a key, and the argument takes the
+/// low bits of the key (IEEE 1800-2017 §7.9.8, whose example is the first
+/// case: `status` -1 and `ix` the low eight bits of 1000, 232). An argument
+/// as wide as the index type or wider gives 1, a call that finds no key
+/// gives 0 and leaves its argument, and `next` and `prev` start from the
+/// value the argument reads, extended to the index type.
+#[test]
+fn a_key_iterator_gives_minus_one_for_an_argument_narrower_than_the_index_type() {
+    let scope = scope_of_sv(
+        r#"typedef enum int { NE0, NE1 = 300 } ne_t;
+           typedef struct { byte b; int i; } pair_t;
+           function automatic int example();
+             string aa[int]; byte ix; int status;
+             aa[1000] = "a";
+             status = aa.first(ix);
+             return status * 1000 - (ix & 8'hff);
+           endfunction
+           function automatic int fits();
+             int a[int]; byte ix; int status;
+             a[5] = 1;
+             status = a.first(ix);
+             return status * 1000 - ix;
+           endfunction
+           function automatic int each();
+             int a[int]; byte ix = 0; int r;
+             a[5] = 1; a[1000] = 2;
+             r = a.last(ix);
+             r = r * 10 + a.prev(ix);
+             r = r * 10 + a.first(ix);
+             r = r * 10 + a.next(ix);
+             return r;
+           endfunction
+           function automatic int none();
+             int a[int]; byte ix = 9; int r;
+             r = a.first(ix);
+             r = r * 10 + a.last(ix);
+             a[3] = 1; ix = 3;
+             r = r * 10 + a.next(ix);
+             r = r * 10 + a.prev(ix);
+             return r * 100 + ix;
+           endfunction
+           function automatic int wide_enough();
+             int a[int]; int same; longint wider; int unsigned other_sign; int r;
+             a[7] = 1;
+             r = a.first(same);
+             r = r * 10 + a.first(wider);
+             r = r * 10 + a.last(other_sign);
+             return r * 10 + int'(wider);
+           endfunction
+           function automatic int from_narrow();
+             int a[int]; byte ix = -1; int r;
+             a[-5] = 1; a[200] = 2; a[255] = 3;
+             r = a.next(ix);
+             return r * 1000 - (ix & 8'hff);
+           endfunction
+           function automatic int bits_and_longs();
+             int a[longint]; int k; shortint s; int r;
+             a[64'h1_0000_0005] = 1;
+             r = a.first(k);
+             r = r * 10 + k;
+             r = r * 10 + a.last(s);
+             return r * 10 - s;
+           endfunction
+           function automatic int packed_key();
+             int a[logic [11:0]]; logic [7:0] k; logic [11:0] full; int r;
+             a[12'hABC] = 1;
+             r = a.first(k);
+             r = r * 1000 - k;
+             return r * 10 + a.first(full);
+           endfunction
+           function automatic int enum_key();
+             int a[ne_t]; ne_t e; int r;
+             a[NE1] = 1;
+             r = a.first(e);
+             return r * 1000 + int'(e);
+           endfunction
+           function automatic int in_a_condition();
+             int a[int]; byte ix; int n = 0;
+             a[1] = 1; a[2] = 2; a[3] = 3;
+             if (a.first(ix)) do n++; while (a.next(ix));
+             return n;
+           endfunction
+           function automatic int strings();
+             int a[string]; string k;
+             a["x"] = 1;
+             return a.first(k);
+           endfunction
+           function automatic int member_and_element();
+             int a[int]; pair_t p; byte ks[2]; int r;
+             a[4] = 1;
+             r = a.first(p.b);
+             r = r * 10 + a.first(p.i);
+             return r * 10 + a.first(ks[1]);
+           endfunction"#,
+    );
+    for (text, expected) in [
+        // -1 and 232, as the example of §7.9.8 gives.
+        ("example()", -1232),
+        // The type decides, whether or not this key fits.
+        ("fits()", -1005),
+        // `last` 1000 -> -1; `prev` from -24 finds none -> 0; `first` 5 ->
+        // -1; `next` from 5 -> 1000 -> -1.
+        ("each()", -1011),
+        ("none()", 3),
+        ("wide_enough()", 1117),
+        // From -1, the next key is 200, whose low byte is 200.
+        ("from_narrow()", -1200),
+        ("bits_and_longs()", -515),
+        ("packed_key()", -11_879),
+        // An enum variable has the width of the index type.
+        ("enum_key()", 1300),
+        ("in_a_condition()", 3),
+        ("strings()", 1),
+        ("member_and_element()", -91),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+}
+
+/// A `foreach` over an associative array of a constant function runs its
+/// body once for each key the array holds when the loop starts, in the
+/// order of the index type (IEEE 1800-2017 §12.7.5, §7.8). The loop
+/// variable has the index type, belongs to the loop alone, and takes each
+/// key in turn whatever the body assigns it; `break` and `continue` leave
+/// the loop as they leave any other. A second loop variable iterates the
+/// dimensions of the element, and an array that holds no entry runs no
+/// pass. The keys are read when the loop starts, so an entry the body
+/// deletes is still visited, where Verilator ends the loop.
+#[test]
+fn foreach_over_an_associative_array_takes_its_keys_in_order() {
+    let scope = scope_of_sv(&format!(
+        "{ASSOCIATIVE_ITERATORS}\n{ASSOCIATIVE_ITERATORS_RULE_ONLY}"
+    ));
+    for (text, expected) in [
+        ("fe_strings()", 1_231_113),
+        ("fe_ints()", 132),
+        ("fe_unsigned_128()", 123),
+        ("fe_assigned()", 1_234),
+        ("fe_deleted()", 11_223_044),
+        ("fe_break()", 12_134),
+        ("fe_nested()", 1_234),
+        ("fe_member()", 12),
+        ("fe_bytes()", 275),
+        ("fe_negative_bytes()", 527),
+        ("fe_enums()", 13),
+        ("fe_call()", 672),
+        ("fe_shadow()", 15),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+}
+
+/// A call that finds a key and a `foreach` over an associative array are
+/// checked where no value is read: in a call a conditional does not take
+/// and in the initializer of a runtime variable, an argument that is no
+/// variable of the function, one of another type and a `const` one are
+/// errors where they are written.
+#[test]
+fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
+    for (item, typed) in [
+        ("localparam int R = 1 ? 0 : f();", Some(0)),
+        ("int R = f();", None),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); int a[string]; string s; int r = 0; \
+             a.first(s); r = a.next(s); if (a.last(s)) r++; foreach (a[i]) r += a[i]; \
+             return r; endfunction {item} endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            scope
+                .get("R")
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+    for (locals, body, construct, message) in [
+        (
+            "int a[string]; string s;",
+            "a.first(\"k\");",
+            "\"k\"",
+            "the argument of `first` shall be a variable of the function, which takes the key \
+             the method finds",
+        ),
+        (
+            "int a[string]; int k;",
+            "return a.last(k);",
+            "k",
+            "the argument of `last` is a variable of type `int`, and the method writes into it \
+             an index of type `string`",
+        ),
+        (
+            "int a[string]; int k;",
+            "return a.next(k);",
+            "k",
+            "the argument of `next` is a variable of type `int`, and the method writes into it an \
+             index of type `string`",
+        ),
+        (
+            "int a[string]; const string k = \"k\";",
+            "return a.prev(k);",
+            "k",
+            "cannot assign to const variable `k`",
+        ),
+        (
+            "int a[*]; int k;",
+            "return a.first(k);",
+            "first",
+            "the `first` method gives an index, and shall not be used with an associative \
+             array with the wildcard index type `*`",
+        ),
+    ] {
+        for item in ["localparam int R = f();", "int R = f();"] {
+            let source = format!(
+                "module m; function automatic int f(); {locals} {body} return 1; endfunction \
+                 {item} endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+            let (scope, diagnostics) = scope_reporting_of(&parse);
+            assert!(
+                scope.get("R").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            let reported = diagnostics.all();
+            assert_eq!(reported.len(), 1, "{body}: {:?}", reported);
+            assert!(
+                reported[0].message.contains(message),
+                "{body}: {}",
+                reported[0].message
+            );
+            let (start, end) = reported[0].range.as_usize();
+            assert_eq!(
+                &parse.source()[start..end],
+                construct,
+                "{body}: the range is not `{construct}`"
+            );
+        }
+    }
+    // The loop variable over the keys of an array indexed by strings is a
+    // string where the body is typed without being run.
+    let source = "module m; function automatic int f(); int a[string]; int n = 0; \
+                  foreach (a[i]) n = n + i; return 1; endfunction int R = f(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    let (_, diagnostics) = scope_reporting_of(&parse);
+    let [reported] = diagnostics.all()[..] else {
+        panic!("{:?}", diagnostics.all());
+    };
+    assert!(
+        reported
+            .message
+            .contains("`+` needs integral or real operands"),
+        "{}",
+        reported.message
+    );
+    let (start, end) = reported.range.as_usize();
+    assert_eq!(&parse.source()[start..end], "n + i");
+    // So is the loop variable over the keys of an associative array nested
+    // in another dimension, through a typedef as through a dimension.
+    for (locals, header) in [
+        (
+            "int a[2][string]; int n = 0;",
+            "foreach (a[i, j]) n = n + j;",
+        ),
+        (
+            "typedef int row_t[string]; row_t a[2]; int n = 0;",
+            "foreach (a[i, j]) n = n + j;",
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); {locals} {header} return 1; endfunction \
+             int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        let (_, diagnostics) = scope_reporting_of(&parse);
+        let [reported] = diagnostics.all()[..] else {
+            panic!("{source}: {:?}", diagnostics.all())
+        };
+        assert!(
+            reported
+                .message
+                .contains("`+` needs integral or real operands"),
+            "{}",
+            reported.message
+        );
+        let (start, end) = reported.range.as_usize();
+        assert_eq!(&parse.source()[start..end], "n + j", "{source}");
+    }
+}
+
+/// A call of a method of an associative array that breaks a rule is an
+/// error where it is written (IEEE 1800-2017 §7.8): a method that gives no
+/// value where a value is read, a wrong number of arguments, an empty or a
+/// named argument, a key of another type than the index type, a key that is
+/// not integral for the wildcard `*`, an index of another type, a method of
+/// another kind of array, a write to a `const` array, and `first`, `last`,
+/// `next` and `prev` and a `foreach` for the wildcard index type `*`
+/// (§7.8.1). What is not read is unsupported where it is written: a
+/// `delete` without parentheses.
+#[test]
+fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
+    for (body, construct, message, unsupported) in [
+        (
+            "int x; x = a.delete(\"k\");",
+            "delete",
+            "the `delete` method of an associative array gives no value: it writes the array \
+             it is called on, and is called as a statement",
+            false,
+        ),
+        (
+            "int x; x = a.delete();",
+            "delete",
+            "the `delete` method of an associative array gives no value: it writes the array \
+             it is called on, and is called as a statement",
+            false,
+        ),
+        (
+            "return a.exists();",
+            "a.exists()",
+            "the `exists` method of an associative array takes 1 argument, not 0",
+            false,
+        ),
+        (
+            "return a.exists;",
+            "exists",
+            "`exists` is a method of an associative array: call it with parentheses and its required arguments",
+            false,
+        ),
+        (
+            "return a.exists(\"a\", \"b\");",
+            "a.exists(\"a\", \"b\")",
+            "the `exists` method of an associative array takes 1 argument, not 2",
+            false,
+        ),
+        (
+            "return a.num(1);",
+            "a.num(1)",
+            "the `num` method of an associative array takes no arguments, not 1",
+            false,
+        ),
+        (
+            "a.delete(\"k\", \"l\");",
+            "a.delete(\"k\", \"l\")",
+            "the `delete` method of an associative array takes 0 or 1 arguments, not 2",
+            false,
+        ),
+        (
+            "return a.exists(.k(\"a\"));",
+            ".k(\"a\")",
+            "the `exists` method takes no named argument",
+            false,
+        ),
+        (
+            "string s = \"a\"; return b.exists(s);",
+            "s",
+            "the argument of `exists` is a value of type `string`, and the method takes an \
+             index of type `int`",
+            false,
+        ),
+        (
+            "string s = \"a\"; int x; x = b[s];",
+            "s",
+            "`s` is a value of type `string`, and the target has type `int`",
+            false,
+        ),
+        (
+            "string s = \"a\"; b.delete(s);",
+            "s",
+            "the argument of `delete` is a value of type `string`, and the method takes an \
+             index of type `int`",
+            false,
+        ),
+        (
+            "string s = \"a\"; return w.exists(s);",
+            "s",
+            "the argument of `exists` is a value of type `string`, and the method takes an \
+             integral index",
+            false,
+        ),
+        (
+            "return w.exists(1.5);",
+            "1.5",
+            "the argument of `exists` is a value of type `real`, and the method takes an \
+             integral index",
+            false,
+        ),
+        (
+            "string s = \"a\"; return w[s];",
+            "s",
+            "the index of an associative array with the index type `*` shall be an integral \
+             value, not a `string`",
+            false,
+        ),
+        (
+            "w[2.5] = 1;",
+            "2.5",
+            "the index of an associative array with the index type `*` shall be an integral \
+             value, not a `real`",
+            false,
+        ),
+        (
+            "q.num();",
+            "num",
+            "`num` is not a method of a value of type `int $ [$]`",
+            false,
+        ),
+        (
+            "void'(q.num());",
+            "num",
+            "`num` is not a method of a value of type `int $ [$]`",
+            false,
+        ),
+        (
+            "d.exists(0);",
+            "exists",
+            "`exists` is not a method of a value of type `int $ []`",
+            false,
+        ),
+        (
+            "a.push_back(1);",
+            "push_back",
+            "`push_back` is not a method of a value of type `int $ [string]`",
+            false,
+        ),
+        (
+            "int x; x = b[1:2];",
+            "[1:2]",
+            "an element of an array is selected by one index",
+            false,
+        ),
+        (
+            "int x; x = b[$];",
+            "$",
+            "`$` selects the last element of a queue, and `int $ [int]` is not a queue",
+            false,
+        ),
+        (
+            "c[\"k\"] = 1;",
+            "c[\"k\"]",
+            "cannot assign to const variable `c`",
+            false,
+        ),
+        (
+            "c.delete();",
+            "c.delete",
+            "cannot assign to const variable `c`",
+            false,
+        ),
+        (
+            "string s; a.first;",
+            "first",
+            "`first` is a method of an associative array: call it with parentheses and its \
+             required arguments",
+            false,
+        ),
+        (
+            "string s; return a.first();",
+            "a.first()",
+            "the `first` method of an associative array takes 1 argument, not 0",
+            false,
+        ),
+        (
+            "string s; return a.first(s, s);",
+            "a.first(s, s)",
+            "the `first` method of an associative array takes 1 argument, not 2",
+            false,
+        ),
+        (
+            "string s; return a.first(.key(s));",
+            ".key(s)",
+            "the `first` method takes no named argument",
+            false,
+        ),
+        (
+            "string s; a.first(\"k\");",
+            "\"k\"",
+            "the argument of `first` shall be a variable of the function, which takes the key \
+             the method finds",
+            false,
+        ),
+        (
+            "string s; a.last({s, \"k\"});",
+            "{s, \"k\"}",
+            "the argument of `last` shall be a variable of the function, which takes the key \
+             the method finds",
+            false,
+        ),
+        (
+            "string s; int x; a.next(x);",
+            "x",
+            "the argument of `next` is a variable of type `int`, and the method writes into it \
+             an index of type `string`",
+            false,
+        ),
+        (
+            "string s; a.prev(s); b.next(s);",
+            "s",
+            "the argument of `next` is a value of type `string`, and the method takes an \
+             index of type `int`",
+            false,
+        ),
+        (
+            "const string k = \"k\"; a.first(k);",
+            "k",
+            "cannot assign to const variable `k`",
+            false,
+        ),
+        (
+            "int x; x = a.first(W);",
+            "W",
+            "a constant function shall only assign its own variables, its arguments and its \
+             name, and `W` is none of them",
+            false,
+        ),
+        (
+            "int i; return w.first(i);",
+            "first",
+            "the `first` method gives an index, and shall not be used with an associative \
+             array with the wildcard index type `*`",
+            false,
+        ),
+        (
+            "int n = 0; foreach (w[i]) n++;",
+            "i",
+            "a `foreach` shall not iterate an associative array with the wildcard index type `*`",
+            false,
+        ),
+        (
+            "return a.size(1);",
+            "a.size(1)",
+            "the `size` method of an associative array takes no arguments, not 1",
+            false,
+        ),
+        (
+            "a.delete;",
+            "delete",
+            "the `delete` method of an associative array called without parentheses in a \
+             constant function is not supported yet",
+            true,
+        ),
+        (
+            "int i; return q.first(i);",
+            "first",
+            "`first` is not a method of a value of type `int $ [$]`",
+            false,
+        ),
+    ] {
+        let source = format!(
+            "module m; localparam int W = 3; function automatic int f(); int a[string]; \
+             int b[int]; int w[*]; int q[$]; int d[]; const int c[string]; {body} return 1; \
+             endfunction localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let (scope, diagnostics) = scope_reporting_of(&parse);
+        assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
+        let reported = diagnostics.all();
+        assert_eq!(reported.len(), 1, "{body}: {:?}", reported);
+        assert!(
+            reported[0].message.contains(message),
+            "{body}: {}",
+            reported[0].message
+        );
+        assert_eq!(
+            diagnostics.unsupported_constructs().len() == 1,
+            unsupported,
+            "{body}: {:?}",
+            reported
+        );
+        let (start, end) = reported[0].range.as_usize();
+        assert_eq!(
+            &parse.source()[start..end],
+            construct,
+            "{body}: the range is not `{construct}`"
+        );
+    }
+}
+
+/// A write to an element of an associative array is typed where no value is
+/// read: in an untaken call and in the initializer of a variable, its index
+/// is read in the index type, and one of another type is an error at the
+/// index, as where the function runs.
+#[test]
+fn associative_array_writes_are_typed_where_no_value_is_read() {
+    for (item, name, typed) in [
+        ("localparam int R = 1 ? 0 : f();", "R", Some(0)),
+        ("int R = f();", "R", None),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); int a[string]; a[\"x\"] = 1; a[\"x\"]++; \
+             a[\"y\"] += a[\"x\"]; a.delete(\"y\"); return a.num() + a.exists(\"x\"); endfunction \
+             {item} endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            scope
+                .get(name)
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+    for (locals, statement, construct, message) in [
+        (
+            "int a[string];",
+            "a[1.5] = 1;",
+            "1.5",
+            "`1.5` is a value of type `real`, and the target has type `string`",
+        ),
+        (
+            "int a[int]; string s = \"a\";",
+            "a[s] = 1;",
+            "s",
+            "`s` is a value of type `string`, and the target has type `int`",
+        ),
+        (
+            "int a[int]; string s = \"bad\";",
+            "a[1] = s;",
+            "s",
+            "`s` is a value of type `string`, and the target has type `int`",
+        ),
+        (
+            "typedef struct { int k; } row_t; row_t a[int];",
+            "a[1] += a[2];",
+            "a[1] += a[2]",
+            "`+` needs integral or real operands",
+        ),
+        (
+            "typedef struct { int k; } row_t; row_t a[int];",
+            "++a[1];",
+            "++a[1];",
+            "`+` needs integral or real operands",
+        ),
+        (
+            "typedef struct { int k; } row_t; row_t a[int];",
+            "a[1]--;",
+            "a[1]--;",
+            "`-` needs integral or real operands",
+        ),
+        (
+            "typedef struct { int k; } row_t; row_t a[int];",
+            "for (int i = 0; i == 0; a[1]++) ;",
+            "a[1]++",
+            "`+` needs integral or real operands",
+        ),
+        (
+            "int a[*];",
+            "int x = a[2.5];",
+            "2.5",
+            "the index of an associative array with the index type `*` shall be an integral \
+             value, not a `real`",
+        ),
+    ] {
+        for item in [
+            "localparam int R = 1 ? 0 : f();",
+            "localparam int R = f();",
+            "int R = f();",
+        ] {
+            let source = format!(
+                "module m; function automatic int f(); {locals} {statement} return 1; endfunction \
+                 {item} endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+            let (_, diagnostics) = scope_reporting_of(&parse);
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {:?}", diagnostics.all())
+            };
+            assert!(
+                error.message.contains(message),
+                "{source}: {}",
+                error.message
+            );
+            let (start, end) = error.range.as_usize();
+            assert_eq!(
+                &parse.source()[start..end],
+                construct,
+                "{source}: the range is not `{construct}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_runtime_initializer_can_call_a_function_with_hierarchical_reads() {
+    let source = "module m; int state = 3; \
+                  function automatic int f(); return m.state; endfunction \
+                  int R = f(); endmodule";
+    let (scope, diagnostics) = module_reporting_sv(source);
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+    assert_eq!(scope.get("R").and_then(Binding::ty), Some(&DataType::int()));
+}
+
+#[test]
+fn a_runtime_initializer_rejects_writes_to_a_const_associative_array() {
+    for (statement, target) in [
+        ("a[1] = 7;", "a[1]"),
+        ("a[1] += 2;", "a[1]"),
+        ("++a[1];", "a[1]"),
+        ("a[1]--;", "a[1]"),
+        ("a.delete();", "a.delete"),
+        ("void'(a.delete(1));", "a.delete"),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); const int a[int]; {statement} \
+             return 0; endfunction int R = f(); endmodule"
+        );
+        let (_, diagnostics) = module_reporting_sv(&source);
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.all());
+        };
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+        assert_eq!(error.message, "cannot assign to const variable `a`");
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], target, "{source}");
+    }
+}
+
+/// A `return` of a value that is not an `int` is an error where the function
+/// runs, in an untaken call and in the initializer of a variable alike: a
+/// `delete` gives no value, and a `string` is no `int`.
+#[test]
+fn a_returned_associative_array_value_is_typed_where_no_value_is_read() {
+    for (body, construct) in [
+        ("int a[int]; return a.delete(0);", "a.delete(0)"),
+        ("int a[int]; string s = \"bad\"; return s;", "s"),
+    ] {
+        for item in [
+            "localparam int R = f();",
+            "localparam int R = 1 ? 17 : f();",
+            "int R = f();",
+        ] {
+            let source = format!(
+                "module m; function automatic int f(); {body} endfunction {item} endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+            let (_, diagnostics) = scope_reporting_of(&parse);
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {:?}", diagnostics.all())
+            };
+            let (start, end) = error.range.as_usize();
+            let found = &parse.source()[start..end];
+            // The running call reports a `delete` at its method name.
+            assert!(
+                found == construct || (construct == "a.delete(0)" && found == "delete"),
+                "{source}: `{found}`: {}",
+                error.message
+            );
+        }
+    }
+}
+
+#[test]
+fn variable_initializers_check_reachable_function_bodies_once() {
+    let declarations = r#"
+        int n;
+        function automatic int leaf();
+            int a[int];
+            string s = "bad";
+            a[0] = s;
+            return 0;
+        endfunction
+        function automatic int recur(input int i);
+            begin : done
+                if (i == 0) disable done;
+                return recur(i - 1);
+            end
+            return n + leaf() + leaf();
+        endfunction
+    "#;
+    for (initializer, errors) in [("type(leaf()) == type(int)", 0), ("recur(n)", 1)] {
+        let source = format!("module m; {declarations} int v = {initializer}; endmodule");
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{diagnostics:?}"
+        );
+        assert_eq!(diagnostics.errors().len(), errors, "{diagnostics:?}");
+        if let Some(error) = diagnostics.errors().first() {
+            let (start, end) = error.range.as_usize();
+            assert_eq!(&source[start..end], "s");
+            assert!(error.message.contains("the target has type `int`"));
+        }
+    }
+}
+
+/// Each entry an associative array holds counts against the constant width
+/// limit by the bits of its key and of its element, as an element appended
+/// to a queue does, and a `delete` gives them back: 8192 entries of a
+/// `longint` key and a `longint` element, 128 bits each, fill the limit, and
+/// one more is reported.
+#[test]
+fn associative_arrays_count_their_entries_against_the_width_limit() {
+    let source = "module m; function automatic int f(); longint a[longint]; \
+                  for (longint i = 0; i < 8193; i++) a[i] = i; return a.num(); endfunction \
+                  localparam int R = f(); endmodule";
+    let (scope, diagnostics) = module_reporting_sv(source);
+    assert!(
+        scope.get("R").and_then(Binding::value).is_none(),
+        "{source}"
+    );
+    assert!(
+        diagnostics
+            .errors()
+            .iter()
+            .any(|d| d.message.contains("the widest a value may be")),
+        "{:?}",
+        diagnostics.all()
+    );
+    let scope = scope_of_sv(
+        "function automatic int again();
+           longint a[longint];
+           for (longint i = 0; i < 8192; i++) a[i] = i;
+           a.delete(5);
+           a[16383] = 7;
+           return a.num();
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "again()").to_i128(), Some(8192));
+}
+
+#[test]
+fn associative_array_missing_row_reports_its_width_at_the_select() {
+    for (body, expected) in [
+        ("return KEY;", 0),
+        ("return present.exists(KEY);", 1),
+        ("return present[KEY];", 7),
+        ("present[KEY] = 9; return present[0];", 9),
+        ("present.delete(KEY); return present.num();", 0),
+    ] {
+        for length in [32768, 32769] {
+            // A failed function call still has its declared return type.
+            for (key, select) in [
+                ("rows[5][0]", "[5]"),
+                ("read_key()", "[5]"),
+                ("queues[5][2][0]", "[2]"),
+                ("queues[5][$][0]", "[$]"),
+            ] {
+                let source = format!(
+                    "module m;
+                       function automatic int read_key();
+                         bit [31:0] rows[int][{length}]; return rows[5][0];
+                       endfunction
+                       function automatic int f();
+                         bit [31:0] rows[int][{length}];
+                         bit [31:0] queues[int][$][{length}];
+                         int present[int];
+                         present[0] = 7; {}
+                       endfunction
+                       localparam int R = f();
+                     endmodule",
+                    body.replace("KEY", key)
+                );
+                let (scope, diagnostics) = module_reporting_sv(&source);
+                let result = scope.get("R").and_then(Binding::value);
+                if length == 32768 {
+                    assert!(diagnostics.is_empty(), "{source}: {:?}", diagnostics.all());
+                    assert_eq!(result.and_then(Value::to_i128), Some(expected), "{source}");
+                } else {
+                    assert!(result.is_none(), "{source}: {result:?}");
+                    let errors = diagnostics.all();
+                    let [error] = errors.as_slice() else {
+                        panic!("{source}: {errors:?}");
+                    };
+                    assert_eq!(error.message, "the default value would be 1048608 bits wide: the widest a value may be is 1048576", "{source}");
+                    let (start, end) = error.range.as_usize();
+                    assert_eq!(&source[start..end], select, "{source}");
+                }
+            }
+        }
+    }
+}
+
+/// The index type an associative array declares is the keyword or the
+/// typedef name in brackets (IEEE 1800-2017 §7.8), and shall be an integral
+/// type or `string`: another is an error at the dimension.
+#[test]
+fn associative_array_index_types_are_integral_or_a_string() {
+    let scope = scope_of_sv(
+        "typedef int key_t; typedef enum int { E0, E1 } e_t; \
+         int a[key_t]; int b[e_t]; int c[byte]; int d[*]; int e[string]; byte f[time];",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(ty("a").to_string(), "int $ [int]");
+    assert_eq!(ty("b").to_string(), "int $ [enum int { E0, E1 }]");
+    assert_eq!(ty("c").to_string(), "int $ [byte]");
+    assert_eq!(ty("d").to_string(), "int $ [*]");
+    assert_eq!(ty("e").to_string(), "int $ [string]");
+    assert_eq!(ty("f").to_string(), "byte $ [time]");
+    for (declarations, construct, message) in [
+        (
+            "int a[real];",
+            "[real]",
+            "the index type of an associative array shall be an integral type or `string`, not \
+             `real`",
+        ),
+        (
+            "typedef struct { int x; } s_t; int a[s_t];",
+            "[s_t]",
+            "the index type of an associative array shall be an integral type or `string`, not \
+             `struct { int x }`",
+        ),
+    ] {
+        assert_eq!(
+            one_diagnostic(declarations),
+            (message.to_owned(), construct.to_owned())
+        );
+    }
+}
+
+#[test]
+fn associative_array_packed_keys_use_the_declared_width_and_sign() {
+    let scope = scope_of_sv(
+        "typedef bit signed [1:0][3:0] key_t;
+         int a[bit signed [1:0][3:0]]; int b[key_t];
+         typedef bit [3:0] nibble_t; int c[nibble_t [1:0]]; int d[bit [1:0][3:0]];
+         function automatic int packed_keys();
+           int a[bit [7:0]]; a[2] = 4; a[4] = 7;
+           return 100*a.num() + 10*a[2] + a[4];
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "packed_keys()").to_i128(), Some(247));
+    assert_eq!(scope.get("a").unwrap().ty(), scope.get("b").unwrap().ty());
+    assert_eq!(scope.get("c").unwrap().ty(), scope.get("d").unwrap().ty());
+}
+
+#[test]
+fn associative_array_queue_entries_append_at_the_first_index() {
+    let scope = scope_of_sv(
+        r#"function automatic int first_write();
+             int a[string][$]; a["k"][0] = 5;
+             return 10*a["k"].size() + a["k"][0];
+           endfunction
+           function automatic int indexed_writes();
+             int a[string][$]; a["k"][0]++; a["k"][1] = 3;
+             a["k"][0] += 1;
+             return 100*a["k"].size() + 10*a["k"][0] + a["k"][1];
+           endfunction
+           function automatic int past_end();
+             int a[string][$]; a["k"][2] = 9;
+             return 10*a.num() + a["k"].size();
+           endfunction"#,
+    );
+    assert_eq!(eval_sv(&scope, "first_write()").to_i128(), Some(15));
+    assert_eq!(eval_sv(&scope, "indexed_writes()").to_i128(), Some(223));
+    assert_eq!(eval_sv(&scope, "past_end()").to_i128(), Some(10));
+}
+
+#[test]
+fn associative_array_methods_create_missing_entries_along_the_receiver() {
+    let scope = scope_of_sv(
+        r#"function automatic int nested_push();
+             int a[string][string][$]; a["x"]["y"].push_back(3);
+             return 10*a.num() + a["x"]["y"].size();
+           endfunction
+           typedef struct { int q[$]; } record_t;
+           function automatic int member_push();
+             record_t a[string]; a["k"].q.push_back(4);
+             return 10*a.num() + a["k"].q[0];
+           endfunction
+           function automatic int nested_delete();
+             int a[string][string]; a["x"].delete("y");
+             return 10*a.num() + a["x"].num();
+           endfunction
+           function automatic int missing_queue();
+             int a[string][$][$][$]; a["k"][3][0].push_back(5);
+             return 10*a.num() + a["k"].size();
+           endfunction"#,
+    );
+    assert_eq!(eval_sv(&scope, "nested_push()").to_i128(), Some(11));
+    assert_eq!(eval_sv(&scope, "member_push()").to_i128(), Some(14));
+    assert_eq!(eval_sv(&scope, "nested_delete()").to_i128(), Some(10));
+    assert_eq!(eval_sv(&scope, "missing_queue()").to_i128(), Some(10));
+}
+
+#[test]
+fn associative_array_methods_reach_the_last_queue_element() {
+    let scope = scope_of_sv(
+        r#"typedef int assoc_t[string];
+           function automatic int last_delete();
+             assoc_t q[$]; assoc_t a; a["k"] = 5;
+             q.push_back(a); q.push_back(a); q[$].delete("k");
+             return 10*q[0].exists("k") + q[$].exists("k");
+           endfunction
+           typedef int queues_t[string][$];
+           function automatic int last_push();
+             queues_t q[$]; queues_t a; q.push_back(a);
+             q[$]["k"].push_back(4);
+             return 10*q[$].num() + q[$]["k"][0];
+           endfunction"#,
+    );
+    assert_eq!(eval_sv(&scope, "last_delete()").to_i128(), Some(10));
+    assert_eq!(eval_sv(&scope, "last_push()").to_i128(), Some(14));
+}
+
+#[test]
+fn associative_array_delete_refunds_the_declared_element_width() {
+    let scope = scope_of_sv(
+        "function automatic int delete_one();
+           shortreal a[int]; a[1] = 1.0; a.delete(1); return a.num();
+         endfunction
+         function automatic int delete_all();
+           shortreal a[int]; a[1] = 1.0; a[2] = 2.0; a.delete(); return a.num();
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "delete_one()").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "delete_all()").to_i128(), Some(0));
+}
+
+#[test]
+fn associative_array_wildcard_keys_have_one_identity_in_either_write_order() {
+    let scope = scope_of_sv(common::ASSOCIATIVE_KEYS);
+    for call in ["wildcard_key(0)", "wildcard_key(1)"] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(1), "{call}");
+    }
+}
+
+#[test]
+fn associative_array_num_evaluates_its_receiver_once() {
+    for method in ["num()", "num"] {
+        for (index, expected) in [("keys.pop_front()", 11), ("pick()", 12)] {
+            let scope = scope_of_sv(&format!(
+                "function automatic int pick(); return 1; endfunction
+                 function automatic int count();
+                   int a[2][int]; int keys[$] = '{{1, 0}}; int n;
+                   a[1][3] = 7;
+                   n = a[{index}].{method};
+                   return 10*n + keys.size();
+                 endfunction"
+            ));
+            assert_eq!(
+                eval_sv(&scope, "count()").to_i128(),
+                Some(expected),
+                "a[{index}].{method}"
+            );
+        }
+    }
+}
+
+#[test]
+fn associative_array_exists_observes_its_argument_side_effects() {
+    let scope = scope_of_sv(
+        &[
+            common::ASSOCIATIVE_KEYS,
+            "function automatic int selected_receiver();
+           int a[2][int][$]; int receivers[$] = '{1, 0}; int keys[$] = '{0, 7}; int found;
+           found = a[receivers.pop_front()].exists(a[1][keys.pop_front()].pop_back());
+           return 1000*found + 100*a[1].num() + 10*receivers.size() + keys.size();
+         endfunction",
+        ]
+        .concat(),
+    );
+    for (call, expected) in [
+        ("temporary_key()", 11),
+        ("inline_key()", 11),
+        ("selected_receiver()", 1111),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+// ---- assignment patterns for an associative array (IEEE 1800-2017 §10.9.2, §7.8) ----
+
+/// An assignment pattern gives an associative array its entries (IEEE
+/// 1800-2017 §10.9.2, §7.8): each `key: value` entry gives its key an
+/// entry, in the order the entries are written, the key read as an index of
+/// the array is, in the index type of a declared one and integral for the
+/// wildcard `*`, and the value in the element type, by an assignment and in
+/// the initializer of a local, over a member of a struct and an element of
+/// an array, for `int`, string and struct elements, and an empty pattern
+/// gives none. A later write, `delete`, `first`, `next`, `foreach` and an
+/// `input` argument read the entries as they read the entries of a write.
+/// Verilator 5.050 reads the same function bodies at run time, as
+/// `typing_differential.rs::assignment_patterns_for_associative_arrays_match_verilator_at_runtime`
+/// compares.
+#[test]
+fn assignment_patterns_give_an_associative_array_its_entries() {
+    let scope = scope_of_sv(common::ASSOCIATIVE_PATTERNS);
+    for (call, expected) in [
+        ("ap_strings()", 212),
+        ("ap_initialized()", 212),
+        ("ap_ints()", 257),
+        ("ap_bytes()", 256),
+        ("ap_enums()", 51),
+        ("ap_wildcard()", 257),
+        ("ap_empty()", 0),
+        ("ap_structs()", 41),
+        ("ap_member()", 22),
+        ("ap_through_call()", 272),
+        ("ap_then_written()", 123),
+        ("ap_looped()", 12),
+        ("ap_converted()", 38),
+        ("ap_replaced()", 19),
+        ("ap_in_a_branch(1)", 21),
+        ("ap_in_a_branch(0)", 19),
+        ("ap_in_a_loop()", 31),
+        ("ap_element()", 223),
+        ("ap_string_elements()", 221),
+        ("ap_deleted()", 213),
+        ("ap_parameter_key()", 256),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+/// What an assignment pattern for an associative array reads that Verilator
+/// 5.050 does not read (IEEE 1800-2017 §10.9.2, §7.8), checked against the
+/// standard alone: an entry that is an array of a fixed size, keys of the
+/// wildcard index type that keep the width they are written with, an
+/// element of `real`, `shortint` and `bit` that takes its conversion, and a
+/// local parameter of the type, which holds the entries a pattern gives it,
+/// read by key, the default value of the element type where no entry is,
+/// alone, inside a struct and inside an array.
+#[test]
+fn assignment_patterns_for_an_associative_array_read_what_verilator_does_not() {
+    let scope = scope_of_sv(
+        r#"typedef struct { int a[string]; int z; } lp_rec_t;
+           localparam int A[string] = '{"x": 5, "y": 6};
+           localparam int B = A["x"] * 10 + A["y"] + A["z"];
+           localparam lp_rec_t R = '{a: '{"x": 3}, z: 7};
+           localparam int C = R.a["x"] * 10 + R.z;
+           localparam int D[2][string] = '{'{"x": 1, "y": 2}, '{"z": 3}};
+           localparam int E = D[0]["y"] * 10 + D[1]["z"] + D[1]["x"];
+           localparam int F[string] = '{}; localparam int G = F["x"];
+           function automatic int rows_of_a_fixed_size();
+             int a[string][2];
+             a = '{"x": '{1, 2}, "y": '{3, 4}};
+             return a.num() * 100 + a["y"][1] * 10 + a["x"][0];
+           endfunction
+           function automatic int wildcard_widths();
+             int a[*];
+             a = '{8'd3: 30, 8'shFF: 40, 16'd9: 50};
+             return a.num() * 1000 + a[3] * 10 + a[9];
+           endfunction
+           function automatic int real_elements();
+             real a[string];
+             a = '{"x": 1.5, "y": 2};
+             return int'(a["x"] * 10 + a["y"]);
+           endfunction
+           function automatic int shortint_elements();
+             shortint a[string];
+             a = '{"x": 70000, "y": -1};
+             return a["x"] + a["y"];
+           endfunction
+           function automatic int bit_elements();
+             bit a[string];
+             a = '{"x": 1'b1, "y": 'x};
+             return a["x"] * 10 + a["y"];
+           endfunction"#,
+    );
+    for (constant, expected) in [("B", 56), ("C", 37), ("E", 23), ("G", 0)] {
+        assert_eq!(
+            scope.get(constant).and_then(Binding::value),
+            Some(&Value::int(expected, 32, Sign::Signed)),
+            "{constant}"
+        );
+    }
+    for (call, expected) in [
+        ("rows_of_a_fixed_size()", 241),
+        ("wildcard_widths()", 3350),
+        ("real_elements()", 17),
+        ("shortint_elements()", 4463),
+        ("bit_elements()", 10),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+/// A `default: value` entry of an assignment pattern for an associative
+/// array gives no key an entry (IEEE 1800-2017 §10.9, §7.8): its value,
+/// read in the element type, is what a read of a key without an entry takes
+/// from then on, in place of the default value of the element type, written
+/// alone, after the entries and before them. `num`, `exists`, `first` and
+/// `foreach` see the entries alone. `++`, a compound assignment and a write
+/// to a member, to bits and through a method of an element the key has none
+/// of start from it; `delete` leaves it; a copy of the array and an `input`
+/// argument take it; a pattern without one ends it. `==` compares the
+/// entries alone. Verilator 5.050 reads the same function bodies at run
+/// time, as
+/// `typing_differential.rs::defaults_of_associative_array_patterns_match_verilator_at_runtime`
+/// compares.
+#[test]
+fn a_default_entry_gives_an_associative_array_what_a_key_without_an_entry_reads() {
+    let scope = scope_of_sv(common::ASSOCIATIVE_DEFAULTS);
+    for (call, expected) in common::ASSOCIATIVE_DEFAULT_RESULTS {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+#[test]
+fn associative_defaults_fill_the_parts_of_aggregate_elements() {
+    let scope = scope_of_sv(
+        "typedef struct { int x; int y; } pair_t;
+         localparam int A[int][2] = '{default: 7};
+         localparam pair_t S[int] = '{default: 7};
+         localparam int ROW = A[1][0] * 10 + A[1][1];
+         localparam int RECORD = S[1].x * 10 + S[1].y;",
+    );
+    for name in ["ROW", "RECORD"] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(77), "{name}");
+    }
+}
+
+#[test]
+fn associative_defaults_charge_the_completed_write_to_a_missing_key() {
+    let scope = scope_of_sv(
+        r#"localparam string BIG = {65536{"x"}};
+           typedef struct { string s; int n; } record_t;
+           function automatic int write_whole();
+             string a[int] = '{default: BIG};
+             a[0] = "y";
+             return a[0].len();
+           endfunction
+           function automatic int pop_default();
+             string a[int][$] = '{default: '{BIG, "y"}};
+             string removed = a[0].pop_front();
+             return removed.len() + a[0][0].len();
+           endfunction
+           function automatic int shorten_member();
+             record_t a[int] = '{default: '{BIG, 7}};
+             a[0].s = "y";
+             return a[0].n;
+           endfunction
+           function automatic int pop_small_element();
+             string a[int][$] = '{default: '{BIG, "y"}};
+             string removed = a[0].pop_back();
+             return removed.len();
+           endfunction"#,
+    );
+    for (call, expected) in [
+        ("write_whole()", 1),
+        ("pop_default()", 65537),
+        ("shorten_member()", 7),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+    // Removing the one-byte string still leaves BIG in both the default
+    // and the new entry. Count the key and the retained default queue too.
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "pop_small_element()", &mut diagnostics).is_none());
+    assert_eq!(
+        diagnostics.messages(),
+        ["the constant would be 1048616 bits wide: the widest a value may be is 1048576"]
+    );
+}
+
+/// What the `default` of an assignment pattern for an associative array
+/// reads that Verilator 5.050 does not read as this crate does (IEEE
+/// 1800-2017 §10.9, §7.8), checked against the standard alone: a local
+/// parameter of the type, alone, inside a struct and inside an array, whose
+/// keys without an entry read the value of its `default`; a read of such a
+/// key, which gives the key no entry, where Verilator gives it one; an
+/// entry that is an array of a fixed size; a key that is not known, which
+/// names no entry and reads the `default`; a `default` with an `x` and a
+/// `z`, read as it is written; and a bit-vector query and `inside`, which
+/// read the elements of the entries and not the `default`. The value counts
+/// against the width limit as an element without a key does: 8191 entries
+/// of a `longint` key and a `longint` element fit beside it, and one more
+/// is reported.
+#[test]
+fn a_default_of_an_associative_array_reads_what_verilator_does_not() {
+    let scope = scope_of_sv(
+        r#"typedef struct { int a[string]; int z; } ld_rec_t;
+           localparam int A[string] = '{"x": 5, default: 7};
+           localparam int B = A["x"] * 10 + A["q"];
+           localparam ld_rec_t R = '{a: '{default: 3}, z: 7};
+           localparam int C = R.a["k"] * 10 + R.z;
+           localparam int D[2][string] = '{'{"x": 1, default: 2}, '{default: 4}};
+           localparam int E = D[0]["x"] * 100 + D[0]["y"] * 10 + D[1]["x"];
+           localparam logic [3:0] F[int] = '{default: 4'b1x0z};
+           localparam bit G = F[0] === 4'b1x0z;
+           localparam int H = $countones(A) * 10 + (7 inside {A});
+           function automatic int read_gives_no_entry();
+             int a[string] = '{"x": 1, default: 9};
+             int r = a["q"];
+             return r * 10 + a.num();
+           endfunction
+           function automatic int rows_of_a_fixed_size();
+             int a[int][2] = '{default: '{3, 4}};
+             a[7][0] = 1;
+             return a.num() * 1000 + a[7][0] * 100 + a[7][1] * 10 + a[8][0];
+           endfunction
+           function automatic int key_not_known();
+             int a[integer] = '{1: 1, default: 9};
+             integer k = 'x;
+             a[k] = 5;
+             return a[k] * 10 + a.num();
+           endfunction
+           function automatic int fits_the_limit();
+             longint a[longint] = '{default: 1};
+             for (longint i = 0; i < 8191; i++) a[i] = i;
+             return a.num();
+           endfunction"#,
+    );
+    for (constant, expected) in [("B", 57), ("C", 37), ("E", 124), ("H", 20)] {
+        assert_eq!(
+            scope.get(constant).and_then(Binding::value),
+            Some(&Value::int(expected, 32, Sign::Signed)),
+            "{constant}"
+        );
+    }
+    assert_eq!(
+        scope.get("G").and_then(Binding::value),
+        Some(&Value::bit(true))
+    );
+    for (call, expected) in [
+        ("read_gives_no_entry()", 91),
+        ("rows_of_a_fixed_size()", 1143),
+        ("key_not_known()", 91),
+        ("fits_the_limit()", 8191),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+    let source = "module m; function automatic int f(); longint a[longint] = '{default: 1}; \
+                  for (longint i = 0; i < 8192; i++) a[i] = i; return a.num(); endfunction \
+                  localparam int R = f(); endmodule";
+    let (scope, diagnostics) = module_reporting_sv(source);
+    assert!(
+        scope.get("R").and_then(Binding::value).is_none(),
+        "{source}"
+    );
+    assert!(
+        diagnostics
+            .errors()
+            .iter()
+            .any(|d| d.message.contains("the widest a value may be")),
+        "{:?}",
+        diagnostics.all()
+    );
+}
+
+/// An assignment pattern for an associative array reports where it is
+/// written what breaks a rule (IEEE 1800-2017 §10.9.2, §7.8): a pattern
+/// with a value that has no key, a key that is not known, a key two entries
+/// give a value, a key of another type than the index type, a key that is
+/// not integral for the wildcard `*`, a value that cannot take the element
+/// type, the value of a `default` that cannot, and a second `default`. A
+/// data type as a key is not read yet, and a pattern that mixes values
+/// without a key and entries with one is unsupported, as it is for any
+/// array.
+#[test]
+fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_it_is_written() {
+    for (locals, body, construct, message, unsupported) in [
+        (
+            "int a[string];",
+            "a = '{1, 2};",
+            "'{1, 2}",
+            "an assignment pattern for an associative array gives each entry its key, as \
+             `key: value`",
+            false,
+        ),
+        (
+            "int a[string];",
+            "int b[string]; b = '{}; a = '{3}; a = b;",
+            "'{3}",
+            "an assignment pattern for an associative array gives each entry its key, as \
+             `key: value`",
+            false,
+        ),
+        (
+            "int a[string];",
+            "a = '{\"x\": 1, 2};",
+            "2",
+            "an assignment pattern that mixes values with no key and entries with a key",
+            true,
+        ),
+        (
+            "int a[integer];",
+            "a = '{5: 1, 'x: 2};",
+            "'x",
+            "the key `'x` of an entry of an assignment pattern has an `x` or a `z`",
+            false,
+        ),
+        (
+            "int a[integer];",
+            "a = '{5: 1, 4'bz100: 2};",
+            "4'bz100",
+            "the key `4'bz100` of an entry of an assignment pattern has an `x` or a `z`",
+            false,
+        ),
+        (
+            "int a[string];",
+            "a = '{\"x\": 1, \"x\": 2};",
+            "\"x\"",
+            "two entries of the assignment pattern give a value to the key `\"x\"` of \
+             `int $ [string]`",
+            false,
+        ),
+        (
+            "int a[byte];",
+            "a = '{200: 1, -56: 2};",
+            "-56",
+            "two entries of the assignment pattern give a value to the key `-56` of \
+             `int $ [byte]`",
+            false,
+        ),
+        (
+            "int a[string];",
+            "a = '{default: 1, \"x\": 1, default: 2};",
+            "default: 2",
+            "the assignment pattern has a `default` entry already",
+            false,
+        ),
+        (
+            "parameter string S = \"s\"; int a[string];",
+            "a = '{\"x\": 1, default: S};",
+            "S",
+            "`S` is a value of type `string`, and this element of the assignment pattern has \
+             type `int`",
+            false,
+        ),
+        (
+            "int a[string];",
+            "a = '{default: '{1, 2}};",
+            "'{1, 2}",
+            "the assignment pattern has 2 values, and `int` has 32 elements",
+            false,
+        ),
+        (
+            "int a[string];",
+            "a = '{int: 5, \"x\": 1};",
+            "int",
+            "a data type as the key of an entry of an assignment pattern for an associative \
+             array",
+            true,
+        ),
+        (
+            "typedef int t_t; int a[string];",
+            "a = '{t_t: 5, \"x\": 1};",
+            "t_t",
+            "a data type as the key of an entry of an assignment pattern for an associative \
+             array",
+            true,
+        ),
+        (
+            "parameter string S = \"k\"; int a[int];",
+            "a = '{S: 1};",
+            "S",
+            "`S` is a value of type `string`, and the target has type `int`",
+            false,
+        ),
+        (
+            "parameter string S = \"k\"; int w[*];",
+            "w = '{S: 1};",
+            "S",
+            "the index of an associative array with the index type `*` shall be an integral \
+             value, not a `string`",
+            false,
+        ),
+        (
+            "int w[*];",
+            "w = '{1.5: 1};",
+            "1.5",
+            "the index of an associative array with the index type `*` shall be an integral \
+             value, not a `real`",
+            false,
+        ),
+        (
+            "parameter string S = \"s\"; int a[string];",
+            "a = '{\"x\": 1, \"y\": S};",
+            "S",
+            "`S` is a value of type `string`, and this element of the assignment pattern has \
+             type `int`",
+            false,
+        ),
+        (
+            "int a[string];",
+            "a = '{\"x\": '{1, 2}};",
+            "'{1, 2}",
+            "the assignment pattern has 2 values, and `int` has 32 elements",
+            false,
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); {locals} {body} return 1; endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{body}: {}", parse.render("m.sv"));
+        let (scope, diagnostics) = scope_reporting_of(&parse);
+        assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
+        let reported = diagnostics.all();
+        assert_eq!(reported.len(), 1, "{body}: {:?}", reported);
+        assert!(
+            reported[0].message.contains(message),
+            "{body}: {}",
+            reported[0].message
+        );
+        assert_eq!(
+            diagnostics.unsupported_constructs().len() == 1,
+            unsupported,
+            "{body}: {:?}",
+            reported
+        );
+        let (start, end) = reported[0].range.as_usize();
+        assert_eq!(
+            &parse.source()[start..end],
+            construct,
+            "{body}: the range is not `{construct}`"
+        );
+    }
+}
+
+/// An assignment pattern for an associative array is typed where no value is
+/// read: in an untaken call and in the initializer of a runtime variable,
+/// each key in the index type and each value in the element type, the value
+/// of a `default` among them, and a key or a value of another type and a
+/// second `default` are errors where they are written, as where the
+/// function runs.
+#[test]
+fn assignment_patterns_for_an_associative_array_are_typed_where_no_value_is_read() {
+    for (item, name, typed) in [
+        ("localparam int R = 1 ? 0 : f();", "R", Some(0)),
+        ("int R = f();", "R", None),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); int a[string]; int b[string] = '{{\"z\": 3}}; \
+             int c[string] = '{{default: 4}}; \
+             a = '{{\"x\": 1, \"y\": 2}}; c = '{{\"w\": 1, default: 5}}; \
+             return a.num() + b.num() + c[\"v\"]; endfunction \
+             {item} endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            scope
+                .get(name)
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+    for (declaration, construct, message) in [
+        ("int a[string] = '{\"x\": 1, \"y\": 2};", "", ""),
+        ("int a[string] = '{};", "", ""),
+        ("int a[string] = '{\"x\": 1, default: 2};", "", ""),
+        ("byte a[*] = '{default: 300};", "", ""),
+        (
+            "string a[string] = '{default: 1.5};",
+            "1.5",
+            "`1.5` is a value of type `real`, and this element of the assignment pattern has \
+             type `string`",
+        ),
+        (
+            "int a[string] = '{default: 1, default: 2};",
+            "default: 2",
+            "the assignment pattern has a `default` entry already",
+        ),
+        (
+            "parameter string S = \"k\"; int a[int] = '{S: 1};",
+            "S",
+            "`S` is a value of type `string`, and the target has type `int`",
+        ),
+        (
+            "string a[string] = '{\"x\": 1.5};",
+            "1.5",
+            "`1.5` is a value of type `real`, and this element of the assignment pattern has \
+             type `string`",
+        ),
+        (
+            "parameter string S = \"k\"; int w[*] = '{S: 1};",
+            "S",
+            "the index of an associative array with the index type `*` shall be an integral \
+             value, not a `string`",
+        ),
+        (
+            "int a[string] = '{1, 2};",
+            "'{1, 2}",
+            "an assignment pattern for an associative array gives each entry its key, as \
+             `key: value`",
+        ),
+    ] {
+        let source = format!("module m;\n{declaration}\nendmodule\n");
+        let (_, diagnostics) = module_reporting_sv(&source);
+        let reported = diagnostics.all();
+        if message.is_empty() {
+            assert!(reported.is_empty(), "{declaration}: {:?}", reported);
+            continue;
+        }
+        let [reported] = reported[..] else {
+            panic!("{declaration}: {:?}", reported);
+        };
+        assert!(
+            reported.message.contains(message),
+            "{declaration}: {}",
+            reported.message
+        );
+        let (start, end) = reported.range.as_usize();
+        assert_eq!(
+            &source[start..end],
+            construct,
+            "{declaration}: the range is not `{construct}`"
+        );
+    }
+}
+
+#[test]
+fn assignment_patterns_report_duplicate_assoc_keys_where_no_value_is_read() {
+    for (index_type, pattern, second_key) in [
+        ("string", "'{\"x\": 1, \"x\": 2}", "\"x\""),
+        ("byte", "'{200: 1, -56: 2}", "-56"),
+    ] {
+        for source in [
+            format!("module m; int a[{index_type}] = {pattern}; endmodule"),
+            format!(
+                "module m; function automatic int f(); int a[{index_type}]; \
+                 a = {pattern}; return 1; endfunction \
+                 localparam int R = 1 ? 0 : f(); endmodule"
+            ),
+        ] {
+            let (_, diagnostics) = module_reporting_sv(&source);
+            let [reported] = diagnostics.all()[..] else {
+                panic!("{source}: {:?}", diagnostics.all());
+            };
+            let message = format!(
+                "two entries of the assignment pattern give a value to the key `{second_key}`"
+            );
+            assert!(
+                reported.message.contains(&message),
+                "{source}: {reported:?}"
+            );
+            let start = source.rfind(second_key).unwrap();
+            assert_eq!(
+                reported.range.as_usize(),
+                (start, start + second_key.len()),
+                "{source}: expected the diagnostic at the second key"
+            );
+        }
+    }
+}
+
+/// `inside` takes a singular operand (IEEE 1800-2017 §11.4.13, §6.4): an
+/// unpacked array or struct is an error at the operand. A member that is an
+/// unpacked array is traversed down to its singular elements, and the
+/// operand is inside it when it is inside one of them.
+#[test]
+fn inside_traverses_an_unpacked_array_member_and_rejects_an_aggregate_operand() {
+    let scope = scope_of_sv(
+        "localparam int D[2] = '{5, 6}; localparam int F[2] = '{5, 6}; \
+         localparam int M[2][2] = '{'{1, 2}, '{3, 4}}; localparam int Q[$] = '{8, 9}; \
+         localparam string SS[2] = '{\"ab\", \"cd\"}; localparam string S = \"cd\"; \
+         localparam int A[int] = '{10: 5, 20: 6}; localparam int EMPTY[int] = '{}; \
+         localparam int N[2][string] = '{'{\"a\": 11}, '{\"b\": 12}};",
+    );
+    let one = || Value::int(1, 1, Sign::Unsigned);
+    let zero = || Value::int(0, 1, Sign::Unsigned);
+    for expression in [
+        "5 inside {D}",
+        "6 inside {D}",
+        "4 inside {M}",
+        "1 inside {7, M}",
+        "9 inside {Q}",
+        "S inside {SS}",
+        "6 inside {A}",
+        "12 inside {N}",
+    ] {
+        assert_eq!(eval_sv(&scope, expression), one(), "{expression}");
+    }
+    for expression in [
+        "7 inside {D}",
+        "5 inside {M}",
+        "7 inside {Q}",
+        "\"zz\" inside {SS}",
+        "20 inside {A}",
+        "13 inside {N}",
+        "0 inside {EMPTY}",
+    ] {
+        assert_eq!(eval_sv(&scope, expression), zero(), "{expression}");
+    }
+    one_error_at(
+        "localparam int D[2] = '{5, 6}; localparam int F[2] = '{5, 6}; localparam R = D inside {F};",
+        "D",
+        "an operand of `inside` shall be integral",
+    );
+    one_error_at(
+        "localparam int D[2] = '{5, 6}; localparam R = 5 inside {[D:7]};",
+        "D",
+        "an operand of `inside` shall be integral",
+    );
+}
+
+/// `case ... inside` follows the same rule (§12.5.4): an aggregate selector
+/// is an error at the selector, and an array item is traversed.
+#[test]
+fn a_case_inside_traverses_an_array_item_and_rejects_an_aggregate_selector() {
+    let scope = scope_of_sv(
+        "function automatic int pick(input int x); int a[2] = '{5, 6}; \
+         int keyed[int] = '{10: 15, 20: 16}; \
+         int rows[string][2] = '{\"row\": '{25, 26}}; \
+         case (x) inside a: return 1; keyed: return 2; rows: return 3; \
+           default: return 0; endcase endfunction \
+         localparam int HIT = pick(6), MISS = pick(7);",
+    );
+    assert_eq!(eval_sv(&scope, "HIT").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "MISS").to_i128(), Some(0));
+    for (call, expected) in [("pick(16)", 2), ("pick(20)", 0), ("pick(26)", 3)] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+    one_error_at(
+        "localparam int A[2] = '{1, 2}; \
+         function automatic int f(); case (A) inside 1: return 1; default: return 0; endcase endfunction \
+         localparam P = f();",
+        "A",
+        "the selector of `case ... inside` shall be integral or a string",
+    );
+}
+
+/// A declaration of the body that is no argument is read on the way to the
+/// one that completes `a`. The argument has its type all the same, and each
+/// call reports the declaration that has none.
+#[test]
+fn each_call_reports_a_bad_declaration_above_a_completed_argument() {
+    let scope = scope_of_sv(
+        "function automatic int f; input a; reg x [missing:0]; \
+         localparam N = 8; reg [N-1:0] a; f = 1; endfunction",
+    );
+    let missing = "`missing` is not a name this scope knows";
+    for (text, count) in [("$bits(f(1))", 1), ("$bits(f(1)) + $bits(f(2))", 2)] {
+        let mut diagnostics = Diagnostics::new();
+        let _ = typed_diags(&scope, text, &mut diagnostics);
+        assert_eq!(diagnostics.messages(), vec![missing; count], "{text}");
+    }
+}
+
+/// The flat scope and elaboration read the `timeunit` and `timeprecision`
+/// declarations of a module by one rule (IEEE 1800-2017 §3.14.2): each gives
+/// one scale and one value of `250ns` for the same text. Elaboration reports
+/// a declaration the rule refuses, which the flat scope passes over.
+#[test]
+fn a_flat_scope_and_elaboration_read_one_scale_of_time() {
+    for (declarations, scale, value, refused) in [
+        ("timeunit 1us; timeprecision 1ps;", "1us/1ps", 0.25, None),
+        ("timeprecision 1ps; timeunit 1us;", "1us/1ps", 0.25, None),
+        ("timeprecision 1ps;", "1ns/1ps", 249.99999999999997, None),
+        ("timeprecision 10ns;", "10ns/10ns", 25.0, None),
+        ("timeunit 1us;", "1us/1us", 0.0, None),
+        (
+            "timeunit 1.0ns; timeprecision 1ps;",
+            "1ns/1ps",
+            249.99999999999997,
+            None,
+        ),
+        ("timeunit 10.0ns / 1.0ps;", "10ns/1ps", 25.0, None),
+        (
+            "timeunit 1ns; timeprecision 10ns;",
+            "1ns/1ns",
+            250.00000000000003,
+            None,
+        ),
+        (
+            "timeunit 1ns / 10ns;",
+            "1ns/1ps",
+            249.99999999999997,
+            Some("`1ns / 10ns` gives a precision longer than its unit"),
+        ),
+        (
+            "timeunit 2ns;",
+            "1ns/1ps",
+            249.99999999999997,
+            Some("`2ns` does not read as a time unit"),
+        ),
+    ] {
+        let decls = format!("{declarations} localparam real P = 250ns;");
+        let flat = scope_of_sv(&decls);
+        assert_eq!(flat.time_scale().to_string(), scale, "{declarations}");
+        assert_eq!(eval_sv(&flat, "P"), Value::Real(value), "{declarations}");
+
+        let text = format!("module m; {decls} endmodule\n");
+        let unit = SourceUnit::file("top.sv", text.as_str().into());
+        let parse = Language::SystemVerilog.parse(&text);
+        let found = elaborate(vec![SourceFile::with_source(parse, unit)], None);
+        let errors: Vec<&str> = found
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(errors, Vec::from_iter(refused), "{declarations}");
+        let design = &found.design;
+        let instance = design.instance(design.roots()[0]);
+        // A module no declaration gives a scale holds none, and is read in
+        // the default one.
+        let elaborated = instance.time_scale.unwrap_or(TimeScale::DEFAULT);
+        assert_eq!(elaborated.to_string(), scale, "{declarations}");
+        let parameter = design
+            .objects()
+            .iter()
+            .find_map(|object| match &object.kind {
+                ObjKind::Param { value, .. } if object.name == "P" => value.clone(),
+                _ => None,
+            })
+            .expect("the parameter has a value");
+        assert_eq!(parameter, Const::Real(value), "{declarations}");
     }
 }

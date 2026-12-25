@@ -61,7 +61,11 @@ fn table_rows_are_registered_constructs() {
                 "cell `{c}` in `{line}` is a count with an optional file count"
             );
         }
-        if row[1] != "-" && !row[1].starts_with("Liberty") && !row[1].starts_with("SDF 3.0") {
+        if row[1] != "-"
+            && !row[1].starts_with("Liberty")
+            && !row[1].starts_with("SDF 3.0")
+            && !row[1].starts_with("SDF 2.1")
+        {
             assert!(
                 row[1].starts_with("1364-2001 §"),
                 "reference `{}` in `{line}` cites IEEE 1364-2001 by clause",

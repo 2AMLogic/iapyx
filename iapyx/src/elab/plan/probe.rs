@@ -12,19 +12,21 @@
 //! constant expression written in a scope the plan elaborates, so the plan
 //! gives it, per instance.
 
+use crate::design::{Design, ObjectId};
 use crate::elab::{Elaborated, ProceduralBlocks};
 use iapyx_syntax::ast::AstNode;
 use iapyx_syntax::SyntaxKind::{
-    BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOR_SPEC, FOR_STMT, NAME, PARAM_ASSIGN, PARAM_DECL,
-    PATH_EXPR, PATH_NAME, SELECT, UNPACKED_DIMENSION, VAR_DECL,
+    BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOREACH_STMT, FOR_SPEC, FOR_STMT, NAME, PARAM_ASSIGN,
+    PARAM_DECL, VAR_DECL,
 };
 use iapyx_syntax::{SyntaxNode, TextRange};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 
-use super::eval::{self, Constant, Constants, Dimensions};
-use super::hierarchy::const_fn::Declaration;
+use super::hierarchy::const_fn::{Declaration, ExpressionResult};
 use super::value::Value;
-use super::{render_path, Parameter, Plan, ScopeId};
+use super::{expression_resolved, render_path, token_resolved, Plan, ScopeId, Site};
+use crate::typing::data_type::DataType;
 
 impl Plan {
     /// Every probe of the design, one line each, in the order of the scopes.
@@ -70,6 +72,7 @@ impl Plan {
                         }
                     }
                     let mut locals = Vec::new();
+                    let mut loop_variables = HashSet::new();
                     for (block, _) in around.into_iter().rev() {
                         let decls = if block.kind() == FOR_STMT {
                             block
@@ -77,10 +80,16 @@ impl Plan {
                                 .into_iter()
                                 .flat_map(|spec| spec.child_nodes(VAR_DECL))
                                 .collect::<Vec<_>>()
+                        } else if block.kind() == FOREACH_STMT {
+                            // The loop variables of a `foreach` are names of
+                            // the loop (IEEE 1800 §12.7.3).
+                            let names: Vec<_> = block.child_nodes(NAME).collect();
+                            loop_variables.extend(names.iter().map(SyntaxNode::text_range));
+                            names
                         } else {
                             block
                                 .child_nodes(BLOCK_ITEM)
-                                .filter_map(|item| item.children().next())
+                                .filter_map(|item| item.child_after_attributes())
                                 .filter(|decl| {
                                     matches!(decl.kind(), VAR_DECL | EVENT_DECL | PARAM_DECL)
                                 })
@@ -98,12 +107,14 @@ impl Plan {
                         scope,
                         blocks,
                         locals,
+                        loop_variables,
                         reference: super::loc(self.scopes[scope].file, at),
                         lowered: &lowered,
+                        variable_types: RefCell::default(),
                         errors: Vec::new(),
                     };
                     let Some(format) = arguments.next().and_then(|argument| {
-                        argument.string().map(|token| cx.string(token.text()))
+                        argument.string().map(|token| cx.format(token.text()))
                     }) else {
                         continue;
                     };
@@ -174,14 +185,22 @@ struct Probe<'a> {
     /// Variables, events and block labels of the blocks and `for` headers
     /// that enclose the call, innermost first.
     locals: Vec<(TextRange, SyntaxNode)>,
+    /// The names among `locals` that are loop variables of a `foreach`,
+    /// where every other name is a block label.
+    loop_variables: HashSet<TextRange>,
     /// Source order applies in a procedural scope, as in expression lowering.
     reference: crate::design::Loc,
     lowered: &'a OnceCell<(Elaborated, ProceduralBlocks)>,
+    /// A syntax-only variable's bounds can refer to earlier block variables.
+    /// Resolve each declaration once during this probe.
+    variable_types: RefCell<HashMap<TextRange, DataType>>,
     errors: Vec<String>,
 }
 
 enum Local {
     Block,
+    /// A loop variable of a `foreach`: an `int` of the loop.
+    LoopVariable,
     Object {
         block: TextRange,
         decl: SyntaxNode,
@@ -192,20 +211,31 @@ enum Local {
 impl Probe<'_> {
     /// The declaration of `name` in the blocks around the call, when one
     /// declares it.
-    fn local(&self, name: &str) -> Option<Local> {
+    fn local(&self, name: &str, at: usize) -> Option<Local> {
         let name = super::simple_name(name);
         self.locals.iter().find_map(|(block, decl)| {
+            if block.start.as_usize() > at {
+                return None;
+            }
             if decl.kind() == NAME {
                 return decl
                     .first_token_text()
                     .filter(|text| super::simple_name(text) == name)
-                    .map(|_| Local::Block);
+                    .map(|_| {
+                        if self.loop_variables.contains(&decl.text_range()) {
+                            Local::LoopVariable
+                        } else {
+                            Local::Block
+                        }
+                    });
             }
             decl.child_nodes(DECL_ITEM)
                 .chain(decl.child_nodes(PARAM_ASSIGN))
                 .find(|item| {
-                    item.child_text(NAME)
-                        .is_some_and(|declared| super::simple_name(declared) == name)
+                    item.text_range().end.as_usize() <= at
+                        && item
+                            .child_text(NAME)
+                            .is_some_and(|declared| super::simple_name(declared) == name)
                 })
                 .map(|item| Local::Object {
                     block: *block,
@@ -215,162 +245,81 @@ impl Probe<'_> {
         })
     }
 
-    /// The value of a parameter a block around the call declares, from the
-    /// elaborated design that lowered the block once per instance (IEEE
-    /// 1364-2005 §9.8.1). A design with an error reads none here.
-    fn lowered_constant(&self, block: TextRange, name: &str) -> Option<Constant> {
+    /// The object lowered for a block declaration in this instance.
+    fn lowered_object(&self, block: TextRange, name: &str) -> Option<(&Design, ObjectId)> {
         let (elaborated, blocks) = self
             .lowered
             .get_or_init(|| super::super::lower(self.design));
-        if elaborated.has_errors() {
+        // Lowering resolves block declarations before it reports unsupported
+        // procedural expressions, such as casts, string method calls and
+        // process calls.
+        if elaborated.diagnostics.iter().any(|diagnostic| {
+            diagnostic.severity == crate::elab::Severity::Error
+                && !(diagnostic.code == crate::elab::Code::Unsupported
+                    && matches!(
+                        diagnostic.section,
+                        Some(
+                            crate::elab::Section::SvExpressions
+                                | crate::elab::Section::TasksFunctions
+                        )
+                    ))
+        }) {
             return None;
         }
         let scope = blocks.get(&(self.scope, block))?.scope?;
         let design = &elaborated.design;
-        crate::elab::decl::constant_of(design, design.lookup(scope, name)?)
+        Some((design, design.lookup(scope, name)?))
     }
 
-    /// The width of a `$bits` operand that names a variable of a block
-    /// around the call, from its declaration.
-    fn local_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        let path = std::iter::once(node.clone())
-            .chain(node.descendants())
-            .find(|path| path.kind() == PATH_EXPR)?;
-        let name = {
-            let mut names = path.child_nodes(PATH_NAME);
-            let name = names.next()?;
-            names
-                .next()
-                .is_none()
-                .then(|| name.first_token_text().map(str::to_owned))
-                .flatten()?
+    /// Preserve the nearest block declaration for both value and type queries.
+    fn local_declaration(&self, name: &str, at: usize) -> Option<Declaration> {
+        let (block, decl, item) = match self.local(name, at)? {
+            Local::Object { block, decl, item } => (block, decl, item),
+            Local::LoopVariable => return Some(Declaration::LoweredVariable(DataType::int())),
+            Local::Block => {
+                return Some(Declaration::NoValue(format!(
+                    "`{name}` names a block and cannot be used as a value"
+                )))
+            }
         };
-        let Local::Object { block, decl, item } = self.local(&name)? else {
-            return Some(Err(iapyx_syntax::Diagnostic::error(
-                path.text_range(),
-                super::super::block_value_error(&name),
-            )));
-        };
-        // A parameter of a block is a constant: the evaluator reads its
-        // value and type, so a select of it has the width of the select
-        // (IEEE 1800 §20.6.2).
-        if decl.kind() == PARAM_DECL {
-            return None;
-        }
-        let alone =
-            node.kind() == PATH_EXPR && node.children().all(|child| child.kind() == PATH_NAME);
-        if !alone {
-            let message = format!(
-                "`$bits` of the block variable `{name}`: only the bare name of a variable \
-                 is read in a probe, not a select or an expression of it"
-            );
-            return Some(Err(iapyx_syntax::Diagnostic::error(
-                node.text_range(),
-                message,
-            )));
-        }
-        if let Some(bits) = self.lowered_bits(block, item.child_text(NAME)?) {
-            return Some(Ok(bits));
-        }
-        // A hierarchy-only probe can still read a declaration in a statement
-        // the full design cannot lower.
-        // The bounds of a declaration are read where it is declared (IEEE
-        // 1800 §6.20, §23.9): the names a block nested inside it declares,
-        // which the call may stand in, do not hide the ones it was written
-        // with.
-        // Declarations come before the statements of their block, so those
-        // of a block nested inside it start after the declaration.
-        let start = decl.text_range().start;
-        let all = self.locals.clone();
-        self.locals.retain(|(scope, local)| {
-            scope.start <= start && (local.kind() == NAME || local.text_range().start <= start)
-        });
-        let bits = self.declared_bits(node, &name, &decl, &item);
-        self.locals = all;
-        Some(bits)
-    }
-
-    /// Read the type already elaborated at the declaration, including bounds
-    /// that call constant functions. Partial designs use the syntax probe.
-    fn lowered_bits(&self, block: TextRange, name: &str) -> Option<u32> {
-        let (elaborated, blocks) = self
-            .lowered
-            .get_or_init(|| super::super::lower(self.design));
-        if elaborated.has_errors() {
-            return None;
-        }
-        let scope = blocks.get(&(self.scope, block))?.scope?;
-        let design = &elaborated.design;
-        let object = design.object(design.lookup(scope, name)?);
-        let ty = design.r#type(object.ty);
-        u32::try_from(ty.width()?.checked_mul(ty.elements()?)?).ok()
-    }
-
-    /// The width of the variable `item` of the declaration `decl`, with the
-    /// names in scope where it is declared.
-    fn declared_bits(
-        &mut self,
-        node: &SyntaxNode,
-        name: &str,
-        decl: &SyntaxNode,
-        item: &SyntaxNode,
-    ) -> Result<u32, iapyx_syntax::Diagnostic> {
-        let fail = |what: &str| {
-            Err(iapyx_syntax::Diagnostic::error(
-                node.text_range(),
-                format!("`$bits` of the block variable `{name}`: {what}"),
+        let unread = || {
+            Declaration::NoValue(format!(
+                "`{name}` does not name a parameter or a specparam of `{}`",
+                self.design.path(self.scope)
             ))
         };
-        let element = match decl.kind() {
-            VAR_DECL => {
-                let declaration = iapyx_syntax::ast::VarDecl::from_syntax(decl.clone());
-                match declaration.type_keyword() {
-                    Some("reg" | "logic" | "bit") => Some(1u64),
-                    Some("integer" | "int") => Some(32),
-                    Some("byte") => Some(8),
-                    Some("shortint") => Some(16),
-                    Some("longint" | "time" | "real" | "realtime") => Some(64),
-                    _ => None,
-                }
-                .map(|bits| (bits, declaration.ranges().collect::<Vec<_>>()))
-            }
-            _ => None,
-        };
-        let Some((mut bits, packed)) = element else {
-            return fail("the type is not read in a probe");
-        };
-        let unpacked: Vec<SyntaxNode> = item
-            .children()
-            .filter(|child| matches!(child.kind(), UNPACKED_DIMENSION | SELECT))
-            .collect();
-        for dimension in packed.iter().chain(unpacked.iter()) {
-            let bounds: Vec<SyntaxNode> = iapyx_syntax::ast::exprs(dimension).collect();
-            let size = match bounds.as_slice() {
-                [left, right] => {
-                    match (
-                        eval::eval(self, left).to_i128(),
-                        eval::eval(self, right).to_i128(),
-                    ) {
-                        (Some(left), Some(right)) => (left - right).unsigned_abs() + 1,
-                        _ => return fail("a bound is not constant"),
-                    }
-                }
-                [count] => match eval::eval(self, count).to_i128() {
-                    Some(count) if count > 0 => count.unsigned_abs(),
-                    _ => return fail("a size is not constant"),
-                },
-                _ => return fail("a dimension is not read in a probe"),
-            };
-            bits = match u64::try_from(size)
-                .ok()
-                .and_then(|size| bits.checked_mul(size))
-            {
-                Some(bits) => bits,
-                None => return fail("the width overflows"),
-            };
+        if let Some((design, id)) = self.lowered_object(block, name) {
+            let ty = super::data_type(design.r#type(design.object(id).ty));
+            return Some(match crate::elab::decl::constant_of(design, id) {
+                Some(value) => Declaration::LoweredConstant { ty, value },
+                None if decl.kind() == PARAM_DECL => unread(),
+                None => Declaration::LoweredVariable(ty),
+            });
         }
-        u32::try_from(bits).map_err(|_| {
-            iapyx_syntax::Diagnostic::error(node.text_range(), "`$bits` overflows".to_owned())
+        // Restrict lookup to declarations in scope at the variable, even
+        // when the display that reads it is in a nested block.
+        if decl.kind() == VAR_DECL {
+            let key = item.text_range();
+            if let Some(ty) = self.variable_types.borrow().get(&key) {
+                return Some(Declaration::LoweredVariable(ty.clone()));
+            }
+            let item = iapyx_syntax::ast::DeclItem::from_syntax(item);
+            let ty = super::hierarchy::const_fn::probe_variable_type(
+                self.design,
+                self.scope,
+                &decl,
+                &item,
+                &|name, at| self.local_declaration(name, at),
+            );
+            self.variable_types.borrow_mut().insert(key, ty.clone());
+            return Some(Declaration::LoweredVariable(ty));
+        }
+        Some(match iapyx_syntax::ast::DeclItem::cast(item) {
+            Some(declarator) => Declaration::Object {
+                base: decl,
+                declarator,
+            },
+            None => unread(),
         })
     }
 
@@ -399,191 +348,84 @@ impl Probe<'_> {
         path
     }
 
-    fn string(&mut self, literal: &str) -> Vec<u8> {
+    /// The bytes of a `$display` format, which is text and not a constant
+    /// expression; an escape it does not define is an error of the probe.
+    fn format(&mut self, literal: &str) -> Vec<u8> {
         let read = iapyx_syntax::string::unescape(literal);
         self.errors
             .extend(read.undefined.iter().map(|escape| escape.message()));
         read.bytes
     }
 
+    /// A `%0d` argument has its own type, so a string literal supplies the
+    /// packed value of its bytes (IEEE 1800-2017 §5.9).
     fn value(&mut self, argument: iapyx_syntax::ast::Expr) -> Option<Value> {
-        if let Some(token) = argument.string() {
-            return Some(Value::Str(self.string(token.text())));
+        let read = match (argument.string(), argument.node()) {
+            (Some(token), _) => probe_expression(self, |site| {
+                token_resolved(self.design, self.scope, token, site)
+            }),
+            (None, Some(node)) => probe_expression(self, |site| {
+                expression_resolved(self.design, self.scope, node, None, site)
+            }),
+            (None, None) => return None,
+        };
+        for diagnostic in &read.diagnostics {
+            self.errors.push(diagnostic.message.clone());
         }
-        let node = argument.node()?;
-        let value = eval::eval(self, node);
-        if matches!(value, Value::Error) {
-            None
-        } else {
-            Some(value)
-        }
+        (!matches!(read.value, Value::Error)).then_some(read.value)
     }
 }
 
-impl Plan {
-    fn has_value_name(&self, scope: ScopeId, name: &str) -> bool {
-        self.declaration(scope, name)
-            .is_some_and(|(_, declaration)| declaration.is_value_name())
-    }
+/// Where a `%0d` argument of a probe stands: source order applies in a
+/// procedural scope, the blocks around the call declare what it names, and
+/// a specparam gives its value, as a process expression reads one (IEEE
+/// 1364-2005 §17.1.1.2; IEEE 1800 §6.20.5). The read goes through the typing
+/// layer over the finished plan.
+fn probe_expression(
+    probe: &Probe<'_>,
+    read: impl FnOnce(Site<'_>) -> ExpressionResult,
+) -> ExpressionResult {
+    read(Site {
+        reference: Some(probe.reference),
+        in_specparam: true,
+        declaration: &|name| probe.site_declaration(name),
+    })
+}
 
+impl Plan {
     /// The value of the constant expression `node` as the scope `scope` of
     /// the plan reads it, which is as a range bound or a generate condition
     /// reads one (IEEE 1364-2005 §3.12, §12.2.2): a parameter or a loop index
-    /// gives it, a specparam does not. `None` when the scope gives it none or
+    /// gives it, a specparam does not. The read's reports are dropped, as the
+    /// caller asks only for a value. `None` when the scope gives it none or
     /// the value is not an integer.
     pub(crate) fn constant(&self, scope: ScopeId, node: &SyntaxNode) -> Option<i128> {
-        let mut cx = Reader {
-            design: self,
+        match expression_resolved(
+            self,
             scope,
-        };
-        match eval::eval(&mut cx, node) {
+            node,
+            None,
+            Site {
+                reference: None,
+                in_specparam: false,
+                declaration: &|_| None,
+            },
+        )
+        .value
+        {
             Value::Error => None,
             value => value.to_i128(),
         }
     }
 }
 
-/// A scope of a finished plan, asked for the constants written in it.
-struct Reader<'a> {
-    design: &'a Plan,
-    scope: ScopeId,
-}
-
-/// A parameter of a finished plan, as a constant expression reads it.
-fn parameter(parameter: &Parameter) -> Constant {
-    Constant {
-        value: parameter.value.clone(),
-        range: parameter.packed_range,
-        two_state: parameter.ty.two_state(),
-        dimensions: parameter.ty.dimensions(&parameter.value),
-    }
-}
-
-impl Reader<'_> {
-    fn find(&self, name: &str) -> Option<Constant> {
-        let (scope, declared) = self
-            .design
-            .declaration(self.scope, &super::simple_name(name))?;
-        match declared {
-            Declaration::Index(value) => Some(Constant::index(value)),
-            Declaration::Parameter(index) => {
-                Some(parameter(&self.design.scopes[scope].params[index]))
-            }
-            _ => None,
-        }
-    }
-}
-
-impl Constants for Reader<'_> {
-    fn constant(&mut self, name: &str, _at: &SyntaxNode) -> Option<Constant> {
-        self.find(name)
-    }
-
-    fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.find(name).map(|constant| constant.value)
-    }
-
-    fn has_value_name(&self, name: &str) -> bool {
-        self.design.has_value_name(self.scope, name)
-    }
-
-    fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
-}
-
 impl Probe<'_> {
-    /// The constant a name denotes in the scope, or in the generate blocks
-    /// that enclose it: a loop index at its iteration, a parameter, or a
-    /// specparam, which a process expression may read.
-    fn find(&mut self, name: &str, at: Option<&SyntaxNode>) -> Option<Constant> {
-        match self.local(name) {
-            Some(Local::Block) => return None,
-            // A parameter of a block hides a parameter of the module, and
-            // its value is the one of the instance the process stands in.
-            Some(Local::Object { block, decl, .. }) => {
-                return if decl.kind() == PARAM_DECL {
-                    self.lowered_constant(block, &super::simple_name(name))
-                } else {
-                    None
-                };
-            }
-            None => {}
-        }
-        let name = super::simple_name(name);
-        let reference = at.map_or(self.reference, |node| {
-            super::loc(self.design.scopes[self.scope].file, node.text_range())
-        });
-        let (scope, declaration) =
-            self.design
-                .declaration_at(self.scope, &name, Some(reference))?;
-        let scope = &self.design.scopes[scope];
-        match declaration {
-            Declaration::Index(value) => Some(Constant::index(value)),
-            Declaration::Parameter(index) => Some(parameter(&scope.params[index])),
-            Declaration::Specparam { index, declared } => {
-                let specparam = &scope.specparams[index];
-                if let Some(at) = at {
-                    let file = self.design.scopes[self.scope].file;
-                    if let Some(error) = super::specparam_order_error(
-                        &name,
-                        declared,
-                        super::loc(file, at.text_range()),
-                    ) {
-                        self.errors.push(error);
-                        return Some(Constant {
-                            value: Value::Error,
-                            range: None,
-                            two_state: false,
-                            dimensions: Dimensions::default(),
-                        });
-                    }
-                }
-                Some(Constant {
-                    value: specparam.value.clone(),
-                    range: specparam.ty.range(),
-                    two_state: specparam.ty.two_state(),
-                    dimensions: specparam.ty.dimensions(&specparam.value),
-                })
-            }
-            _ => None,
-        }
-    }
-}
-
-impl Constants for Probe<'_> {
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Constant> {
-        let found = self.find(name, Some(at));
-        if found.is_none() {
-            self.report(
-                at,
-                format!(
-                    "`{name}` does not name a parameter or a specparam of `{}`",
-                    self.design.path(self.scope)
-                ),
-            );
-        }
-        found
-    }
-
-    fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.find(name, None).map(|constant| constant.value)
-    }
-
-    fn has_value_name(&self, name: &str) -> bool {
-        match self.local(name) {
-            Some(Local::Object { .. }) => true,
-            Some(Local::Block) => false,
-            None => self
-                .design
-                .declaration_at(self.scope, &super::simple_name(name), Some(self.reference))
-                .is_some_and(|(_, declaration)| declaration.is_value_name()),
-        }
-    }
-
-    fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        self.local_bits(node)
-    }
-
-    fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {
-        self.errors.push(message);
+    /// What the blocks and `for` headers around the call declare under a
+    /// name, for the resolver (IEEE 1800 §6.20, §23.9). A block label names
+    /// no value. A parameter of a block hides a parameter of the module and
+    /// gives the value of the instance the process stands in; a variable or
+    /// an event gives its declared type.
+    fn site_declaration(&self, name: &str) -> Option<Declaration> {
+        self.local_declaration(name, self.reference.start as usize)
     }
 }

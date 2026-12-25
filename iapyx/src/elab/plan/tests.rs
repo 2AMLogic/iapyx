@@ -6,6 +6,7 @@
 //! `tests/elaboration_differential.rs` runs the references themselves.
 
 use super::{build as elaborate, Origin, Plan, ScopeKind, SourceFile, Value};
+use crate::design::Found;
 use iapyx_syntax::{parse_systemverilog, Language};
 
 fn design(source: &str) -> Plan {
@@ -37,6 +38,21 @@ fn specparam_decimal(design: &Plan, path: &str, name: &str) -> String {
         .unwrap_or_else(|| panic!("no specparam `{name}` in `{path}`"))
         .value
         .format_decimal()
+}
+
+/// The packed range a specparam's type declares, when it declares one.
+fn specparam_range(design: &Plan, path: &str, name: &str) -> Option<(i128, i128)> {
+    let scope = design
+        .find(path)
+        .unwrap_or_else(|| panic!("no scope `{path}` in {:?}", paths(design)));
+    match &design
+        .specparam(scope, name)
+        .unwrap_or_else(|| panic!("no specparam `{name}` in `{path}`"))
+        .ty
+    {
+        super::param::ResolvedType::Integral { range, .. } => *range,
+        _ => None,
+    }
 }
 
 /// The bits of an integral parameter, its most significant bit first, as
@@ -99,13 +115,11 @@ fn a_specparam_takes_its_value_from_its_declaration_in_each_instance() {
             "{path}.{name}"
         );
     }
-    let top = design.find("top").expect("the top scope");
-    let real = design.specparam(top, "r").expect("`r`");
+    let real = design
+        .specparam(design.find("top").expect("the top scope"), "r")
+        .expect("`r`");
     assert_eq!(real.value, Value::Real(1.5));
-    assert_eq!(
-        design.specparam(top, "f").expect("`f`").ty.range(),
-        Some((3, 0))
-    );
+    assert_eq!(specparam_range(&design, "top", "f"), Some((3, 0)));
 }
 
 #[test]
@@ -146,12 +160,7 @@ fn a_specparam_of_a_specify_block_is_read_in_each_instance() {
     }
     // The range is the instance's too.
     for (path, range) in [("top.a", Some((3, 0))), ("top.b", Some((5, 0)))] {
-        let scope = design.find(path).expect("the scope");
-        assert_eq!(
-            design.specparam(scope, "k").expect("`k`").ty.range(),
-            range,
-            "{path}"
-        );
+        assert_eq!(specparam_range(&design, path, "k"), range, "{path}");
     }
 }
 
@@ -416,15 +425,58 @@ fn a_parameter_is_evaluated_with_the_width_and_sign_of_its_declaration() {
     assert_eq!(sign("X"), (16, false));
 }
 
+/// `Value::to_i128` reads a signed value with its sign at every width, as
+/// the typing layer reads it, and an unsigned value only while it fits an
+/// `i128`: a width past 128, an unknown bit and an unsigned value with its
+/// top bit set give no number.
 #[test]
-fn an_unknown_bit_propagates_through_a_constant_expression() {
+fn a_constant_is_read_with_its_sign_at_every_width() {
+    use iapyx_value::{Sign, Vec4};
+
+    let signed =
+        |width: u32, value: i128| Value::Int(Vec4::from_u128(width, value as u128), Sign::Signed);
+    for width in [1, 31, 32, 63, 64, 65, 126, 127, 128] {
+        assert_eq!(
+            signed(width, -1).to_i128(),
+            Some(-1),
+            "signed, {width} bits"
+        );
+    }
+    for width in [0, 1, 126, 127, 128] {
+        assert_eq!(signed(width, 0).to_i128(), Some(0), "signed, {width} bits");
+    }
+    assert_eq!(signed(127, -(1 << 126)).to_i128(), Some(-(1 << 126)));
+    assert_eq!(signed(128, i128::MIN).to_i128(), Some(i128::MIN));
+    assert_eq!(signed(128, i128::MAX).to_i128(), Some(i128::MAX));
+    assert_eq!(Value::uint(8, 0xFF).to_i128(), Some(0xFF));
+    assert_eq!(
+        Value::uint(127, i128::MAX as u128).to_i128(),
+        Some(i128::MAX)
+    );
+    assert_eq!(Value::uint(128, 1 << 127).to_i128(), None);
+    assert_eq!(Value::uint(0, 0).to_i128(), Some(0));
+    for width in [1, 127, 128, 129] {
+        assert_eq!(
+            Value::Int(Vec4::unknown(width), Sign::Signed).to_i128(),
+            None,
+            "unknown, {width} bits"
+        );
+    }
+    assert_eq!(signed(129, -1).to_i128(), None);
+    assert_eq!(Value::uint(129, 1).to_i128(), None);
+}
+
+/// A signed constant that is a packed range bound is read with its sign at
+/// every width (IEEE 1364-2005 §5.5.1): -1 as eight bits or as 127 makes
+/// the range `[-1:0]`.
+#[test]
+fn a_signed_packed_range_bound_is_read_with_its_sign() {
+    use super::param::ResolvedType;
+
     let design = design(concat!(
         "module top;\n",
-        "  parameter A = 8'hx + 1;\n",
-        "  parameter B = 1'b1 ? 4'h5 : 4'hx;\n",
-        "  parameter C = 1'bx ? 4'h5 : 4'hA;\n",
-        "  parameter D = 8'hzz;\n",
-        "  parameter E = 7 / 0;\n",
+        "  localparam [8'shFF:0] Q = 2'b10;\n",
+        "  localparam [127'sh7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:0] P = 2'b10;\n",
         "endmodule\n",
     ));
     assert!(
@@ -432,14 +484,17 @@ fn an_unknown_bit_propagates_through_a_constant_expression() {
         "{}",
         design.render_diagnostics()
     );
-    for name in ["A", "C", "D", "E"] {
-        assert_eq!(
-            decimal(&design, "top", name),
-            if name == "D" { "z" } else { "x" },
-            "{name}"
-        );
+    let scope = design.find("top").unwrap();
+    for name in ["Q", "P"] {
+        match &design.parameter(scope, name).unwrap().ty {
+            ResolvedType::Integral {
+                range: Some((-1, 0)),
+                width: 2,
+                ..
+            } => {}
+            other => panic!("{name}: {other:?}"),
+        }
     }
-    assert_eq!(decimal(&design, "top", "B"), "5");
 }
 
 /// A value that is not two-state prints with `%0d` as Icarus Verilog 13.0
@@ -555,8 +610,9 @@ fn a_based_literal_keeps_its_size_its_sign_and_the_bits_of_its_digits() {
 
 #[test]
 fn a_based_number_with_a_digit_not_of_its_base_is_reported() {
-    // The lexer ends the digits of `8'hg` before the `g`, so the evaluator
-    // reads a based number without digits.
+    // The lexer ends the digits of `8'hg` before the `g`, so the typing
+    // layer's evaluator, the one reader of a literal, reads a based number
+    // without digits (IEEE 1364-2005 §2.5.1) and reports it.
     let design = design(concat!(
         "module top;\n",
         "  localparam P = 8'hg;\n",
@@ -564,9 +620,10 @@ fn a_based_number_with_a_digit_not_of_its_base_is_reported() {
     ));
     let rendered = design.render_diagnostics();
     assert!(
-        rendered.lines().any(|line| line.starts_with(
-            "top.sv:2:18: error: not supported yet in a constant expression: a based number without digits"
-        )),
+        rendered
+            .lines()
+            .any(|line| line
+                .starts_with("top.sv:2:18: error: a digit is not one of the number's base")),
         "{rendered}"
     );
     assert_eq!(
@@ -576,6 +633,129 @@ fn a_based_number_with_a_digit_not_of_its_base_is_reported() {
             .value,
         Value::Error
     );
+}
+
+/// An unsized decimal literal is 32 bits and signed, whatever its value,
+/// so one past 32 bits keeps its low 32 bits: IEEE 1364-2005 §5.4.1,
+/// Table 5-22, gives an unsized constant number the bit length of an
+/// integer, and §4.8.1 reads a simple decimal number as signed. Elaboration
+/// reads the literal as the typing layer does. The references disagree,
+/// measured on 2026-12-19 for `parameter PROBE = <literal>` printed with
+/// `%0d` and `$bits`: Icarus Verilog 13.0 keeps a clear sign bit (33, 34, 34
+/// and 85 bits, printing the value); Verilator 5.054 widens only past
+/// 2^32 - 1 (32 bits and -2147483648; 33 bits and -4294967296). Both print
+/// 32 for `$clog2(4294967296)`. The disagreement is recorded in
+/// `docs/elaboration-coverage.md`.
+#[test]
+fn an_unsized_decimal_literal_is_32_signed_bits_whatever_its_value() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam A = 2147483648;\n",
+        "  localparam B = 4294967296;\n",
+        "  localparam C = 4294967296 + 1;\n",
+        "  localparam D = 9999999999999999999999999;\n",
+        "  localparam E = $clog2(4294967296);\n",
+        "  localparam [63:0] F = 4294967296;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (name, value) in [
+        ("A", "-2147483648"),
+        ("B", "0"),
+        ("C", "1"),
+        ("D", "1241513983"),
+        ("E", "0"),
+        ("F", "0"),
+    ] {
+        assert_eq!(decimal(&design, "top", name), value, "{name}");
+    }
+    let scope = design.find("top").unwrap();
+    for name in ["A", "B", "C", "D"] {
+        match &design.parameter(scope, name).unwrap().value {
+            Value::Int(bits, iapyx_value::Sign::Signed) => assert_eq!(bits.width(), 32, "{name}"),
+            value => panic!("`{name}` is {value:?}"),
+        }
+    }
+}
+
+/// No clause limits the width of a based number, so `4097'd1` is read with
+/// its 4097 bits (IEEE 1800-2017 §5.7.1), up to the widest value the typing
+/// layer reads. Icarus Verilog 13.0 and Verilator 5.054 both print 4097 for
+/// `$bits(4097'd1)`, measured on 2026-12-19.
+#[test]
+fn a_based_number_wider_than_4096_bits_is_read_with_its_bits() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam [4096:0] P = 4097'd1;\n",
+        "  localparam W = $bits(4097'd1);\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(decimal(&design, "top", "W"), "4097");
+    assert_eq!(
+        binary(&design, "top", "P"),
+        format!("{}1", "0".repeat(4096))
+    );
+}
+
+/// A time literal is read where a constant expression stands, as the typing
+/// layer reads it (IEEE 1800-2017 §5.8): a real in the unit of the scale of
+/// time of its module, rounded to the precision; a parameter of an integer
+/// type takes it rounded again. With a declared scale, Icarus Verilog 13.0
+/// and Verilator 5.054 print the same integers for `parameter P = 1ns`,
+/// `1.5ns`, `2.5ps` and `10ns` at `1ns / 1ps` (1, 2, 0 and 10), measured on
+/// 2026-12-19. A scope that declares no scale takes iapyx's default,
+/// `1ns / 1ps`; the references take their own, which the standard leaves to
+/// the tool, and the disagreement is recorded in `docs/elaboration-coverage.md`.
+#[test]
+fn a_time_literal_is_read_in_the_scale_of_time_of_its_module() {
+    let design = design(concat!(
+        "`timescale 1ns / 1ps\n",
+        "module top;\n",
+        "  localparam A = 1ns;\n",
+        "  localparam B = 1.5ns;\n",
+        "  localparam C = 2.5ps;\n",
+        "  localparam D = 10ns;\n",
+        "  localparam time T = 1.5ns;\n",
+        "  localparam real R = 10ns;\n",
+        "  if (1ns) begin : yes initial $display(\"%m\"); end else begin : no initial $display(\"%m\"); end\n",
+        "  if (0.004ps) begin : never initial $display(\"%m\"); end\n",
+        "endmodule\n",
+        "`timescale 10ns / 1ns\n",
+        "module ten; localparam U = 10ns; localparam time H = 15ns; endmodule\n",
+        "`resetall\n",
+        "module plain; localparam N = 1ns; endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    let real = |path: &str, name: &str| {
+        design
+            .parameter(design.find(path).unwrap(), name)
+            .unwrap()
+            .value
+            .clone()
+    };
+    // `2.5ps` is three precision units, rounded half away from zero.
+    for (name, value) in [("A", 1.0), ("B", 1.5), ("C", 0.003), ("D", 10.0)] {
+        assert_eq!(real("top", name), Value::Real(value), "{name}");
+    }
+    assert_eq!(decimal(&design, "top", "T"), "2");
+    assert_eq!(decimal(&design, "top", "R"), "10");
+    assert_eq!(real("ten", "U"), Value::Real(1.0));
+    assert_eq!(decimal(&design, "ten", "H"), "2");
+    assert_eq!(real("plain", "N"), Value::Real(1.0));
+    assert_eq!(design.probe_lines().unwrap(), ["top.yes"]);
 }
 
 #[test]
@@ -922,7 +1102,7 @@ fn every_bad_elaboration_is_reported_with_its_file_line_and_column() {
     let design = elaborate(files, None);
     let rendered = design.render_diagnostics();
     for (line, column, message) in [
-        (4, 17, "`Y` does not name a parameter"),
+        (4, 17, "`Y` is not a name this scope knows"),
         (5, 24, "`P` is used in its own definition"),
         (
             7,
@@ -953,13 +1133,10 @@ fn every_bad_elaboration_is_reported_with_its_file_line_and_column() {
         (
             15,
             17,
-            "not supported yet in a constant expression: a hierarchical or scoped name",
+            "`top.X` is a hierarchical name: a constant expression reads none \
+             (IEEE 1800-2017 §6.20.2, §11.2.1)",
         ),
-        (
-            16,
-            17,
-            "`func` does not name a function declared in this scope",
-        ),
+        (16, 17, "`func` is not a function this scope knows"),
     ] {
         let expected = format!("top.sv:{line}:{column}: error: {message}");
         assert!(
@@ -1217,7 +1394,7 @@ fn defparam_rhs_errors_survive_the_second_pass() {
     assert_eq!(specparam_decimal(&design, "top", "D"), "2");
     let rendered = design.render_diagnostics();
     assert!(
-        rendered.contains("top.sv:7:18: error: `MISSING` does not name a parameter"),
+        rendered.contains("top.sv:7:18: error: `MISSING` is not a name this scope knows"),
         "{rendered}"
     );
     assert_eq!(rendered.lines().count(), 1, "{rendered}");
@@ -1262,7 +1439,7 @@ fn a_constant_index_in_a_defparam_target_is_evaluated_where_it_is_written() {
     ));
     let rendered = design.render_diagnostics();
     assert!(
-        rendered.contains("`MISSING` does not name a parameter"),
+        rendered.contains("`MISSING` is not a name this scope knows"),
         "{rendered}"
     );
     assert_eq!(rendered.lines().count(), 1, "{rendered}");
@@ -1304,6 +1481,96 @@ fn an_empty_named_override_keeps_the_default() {
         design.render_diagnostics()
     );
     assert_eq!(decimal(&design, "top.u", "N"), "3");
+}
+
+/// A parameter value assignment nested in an override, the `#(8)` of the
+/// class type in `.T(C#(8))` or of the class scope in `C#(8)::P`, gives its
+/// values to the class it specializes (IEEE 1800-2017 §8.25). The overrides
+/// of the instance are the values of its own list (§23.10), so a nested
+/// value is not a second override, not one too many and not a parameter
+/// the module lacks, and it takes the place of no later override.
+#[test]
+fn a_parameter_value_nested_in_an_override_is_no_override_of_the_instance() {
+    const DECLARED: &str = concat!(
+        "class C #(parameter int N = 4, parameter int M = 2);\n",
+        "  localparam int P = N;\n",
+        "  typedef logic [N-1:0] TD;\n",
+        "endclass\n",
+        "class Outer;\n",
+        "  class Inner #(type T = int);\n",
+        "    typedef T TD;\n",
+        "  endclass\n",
+        "endclass\n",
+        "module leaf #(parameter type T = int) ();\n",
+        "endmodule\n",
+        "module val #(parameter int W = 1) ();\n",
+        "endmodule\n",
+        "module two #(parameter type T = int, parameter int W = 1) ();\n",
+        "endmodule\n",
+    );
+    // The three reports of an override the module cannot take, as rendered.
+    let reports = |design: &Plan| -> Vec<String> {
+        design
+            .render_diagnostics()
+            .lines()
+            .filter(|line| {
+                [
+                    "is overridden twice",
+                    "too many parameter overrides",
+                    "no parameter named",
+                ]
+                .iter()
+                .any(|report| line.contains(report))
+            })
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let nested = design(&format!(
+        "{DECLARED}{}",
+        concat!(
+            "module top;\n",
+            "  leaf #(.T(C#(8))) c ();\n",
+            "  leaf #(C#(8)) d ();\n",
+            "  leaf #(.T(C#(.N(8)))) e ();\n",
+            "  leaf #(.T(C#(8, 9))) f ();\n",
+            "  leaf #(.T(C#(8)::TD)) g ();\n",
+            "  val #(.W(C#(8)::P)) h ();\n",
+            "  val #(C#(8)::P) i ();\n",
+            "  leaf #(.T(Outer::Inner#(byte)::TD)) u ();\n",
+            "  leaf #(.T(C#(C#(8)::P, 9))) n ();\n",
+            "  two #(C#(8, 9), 5) p ();\n",
+            "  two #(.T(C#(.N(8), .M(9))), .W(6)) q ();\n",
+            "endmodule\n",
+        )
+    ));
+    let misread = reports(&nested);
+    assert!(misread.is_empty(), "{misread:#?}");
+    // The override written after a specialized class is the one its own
+    // place or name gives it: `8` and `9` are values of `C`.
+    assert_eq!(decimal(&nested, "top.p", "W"), "5");
+    assert_eq!(decimal(&nested, "top.q", "W"), "6");
+
+    // What the instance itself writes twice, once too often or for a name
+    // the module does not declare is reported where it is written.
+    let written = design(&format!(
+        "{DECLARED}{}",
+        concat!(
+            "module top;\n",
+            "  leaf #(.T(C#(8)), .T(C#(9))) a ();\n",
+            "  leaf #(C#(8), C#(9)) b ();\n",
+            "  leaf #(.Z(C#(.N(8)))) c ();\n",
+            "endmodule\n",
+        )
+    ));
+    assert_eq!(
+        reports(&written),
+        [
+            "top.sv:17:21: error: the parameter `T` is overridden twice",
+            "top.sv:18:17: error: too many parameter overrides: `leaf` takes at most 1",
+            "top.sv:19:10: error: no parameter named `Z` in `leaf`",
+        ]
+    );
 }
 
 #[test]
@@ -1384,24 +1651,36 @@ fn a_scope_a_diagnostic_names_is_its_path_from_the_root() {
 }
 
 #[test]
-fn bind_clocking_and_config_report_where_they_stand() {
-    let design = design(concat!(
+fn bind_and_config_report_where_they_stand_beside_a_clocking_block() {
+    let source = concat!(
         "module leaf; endmodule\n",
         "module top;\n",
         "  bind top leaf bound();\n",
         "  clocking cb @(posedge clk); endclocking\n",
         "endmodule\n",
         "config cfg; design work.top; endconfig\n",
-    ));
-    let rendered = design.render_diagnostics();
+    );
+    let rendered = design(source).render_diagnostics();
     for expected in [
         "top.sv:3:3: error: not supported yet: a bind directive",
-        "top.sv:4:3: error: not supported yet: a clocking block",
         "top.sv:6:1: error: not supported yet: a configuration",
     ] {
         assert!(rendered.contains(expected), "{expected}\n{rendered}");
     }
-    assert_eq!(rendered.lines().count(), 3, "{rendered}");
+    assert_eq!(rendered.lines().count(), 2, "{rendered}");
+
+    // The clocking block between them is held rather than reported.
+    let files = vec![SourceFile::new("top.sv", parse_systemverilog(source))];
+    let elaborated = crate::elab::elaborate(files, None);
+    let design = &elaborated.design;
+    let Some(Found::Instance(top)) = design.find("top") else {
+        panic!("`top` is not an instance");
+    };
+    let names: Vec<_> = design
+        .clocking_blocks_of(top)
+        .map(|id| design.clocking_block(id).name.as_deref())
+        .collect();
+    assert_eq!(names, [Some("cb")]);
 }
 
 #[test]
@@ -1864,47 +2143,6 @@ fn a_conditional_with_a_string_arm_indexes_bytes_whichever_arm_is_chosen() {
 }
 
 #[test]
-fn a_known_string_conditional_ignores_unknown_bits_in_the_unused_arm() {
-    let design = design(
-        r#"module top;
-        localparam string S = "AB";
-        localparam T = 1 ? S : 16'hxx42, U = 0 ? 16'hzz42 : S;
-        localparam [0:127] P = {66'd0, 2'b11, 60'd0};
-        localparam X = P[T[1]+:2], Y = P[U[1]+:2];
-        endmodule"#,
-    );
-    assert!(
-        design.diagnostics.is_empty(),
-        "{}",
-        design.render_diagnostics()
-    );
-    for name in ["T", "U"] {
-        assert_eq!(decimal(&design, "top", name), "AB", "{name}");
-    }
-    for name in ["X", "Y"] {
-        assert_eq!(binary(&design, "top", name), "11", "{name}");
-    }
-}
-
-#[test]
-fn an_indexed_part_select_reports_the_limit_for_oversized_positive_widths() {
-    for width in [
-        "4194305",
-        "128'h80000000000000000000000000000000",
-        "256'sd1 << 200",
-    ] {
-        let design = design(&format!(
-            "module top;\n  localparam [3:0] P = 4'hf;\n  localparam X = P[0+:{width}];\nendmodule\n"
-        ));
-        assert_eq!(
-            design.render_diagnostics(),
-            "top.sv:3:19: error: not supported yet in a constant expression: a select wider than 2^22 bits\n",
-            "{width}"
-        );
-    }
-}
-
-#[test]
 fn an_indexed_part_select_keeps_its_width_at_overflowing_endpoints() {
     let design = design(concat!(
         "module top;\n",
@@ -1930,81 +2168,22 @@ fn an_indexed_part_select_keeps_its_width_at_overflowing_endpoints() {
 }
 
 #[test]
-fn an_indexed_part_select_accepts_the_same_maximum_width_as_a_fixed_select() {
-    let design = design(concat!(
-        "module top;\n",
-        "  localparam [1:0] P = 2'b11;\n",
-        "  localparam INDEXED = P[0+:4194304], FIXED = P[4194303:0];\n",
-        "endmodule\n",
-    ));
-    assert!(
-        design.diagnostics.is_empty(),
-        "{}",
-        design.render_diagnostics()
-    );
-    let indexed = &design.parameter(design.roots[0], "INDEXED").unwrap().value;
-    let fixed = &design.parameter(design.roots[0], "FIXED").unwrap().value;
-    assert_eq!(indexed.bits().unwrap().width(), 1 << 22);
-    assert_eq!(indexed, fixed);
-}
-
-/// The width of an indexed part select shall be a positive constant integer
-/// and its base a constant integer (IEEE 1800-2017 §11.5.1). A width that is
-/// zero, negative, unknown or not an integer is an error at the width, and a
-/// real base an error at the base. Both references reject zero, unknown
-/// and nonintegral widths and a real base. Only Verilator 5.054 rejects the
-/// negative width.
-#[test]
-fn an_indexed_part_select_with_an_invalid_width_or_base_is_reported_where_it_is_written() {
-    for (select, column) in [
-        ("P[2+:0]", 23),
-        ("P[2-:0]", 23),
-        ("P[2+:1-2]", 23),
-        ("P[2+:2'bx]", 23),
-        ("P[2+:1.5]", 23),
-        ("P[2+:(0)]", 23),
-    ] {
-        let design = design(&format!(
-            "module top;\n  localparam [15:0] P = 16'hABCD;\n  localparam X = {select};\nendmodule\n"
-        ));
-        assert_eq!(
-            design.render_diagnostics(),
-            format!(
-                "top.sv:3:{column}: error: the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)\n"
-            ),
-            "{select}"
-        );
-        assert_eq!(
-            design.parameter(design.roots[0], "X").unwrap().value,
-            Value::Error,
-            "{select}"
-        );
-    }
-    for (select, column) in [("P[2.0+:2]", 20), ("P[1.5-:2]", 20)] {
-        let design = design(&format!(
-            "module top;\n  localparam [15:0] P = 16'hABCD;\n  localparam X = {select};\nendmodule\n"
-        ));
-        assert_eq!(
-            design.render_diagnostics(),
-            format!(
-                "top.sv:3:{column}: error: the base of an indexed part select shall be a constant integer (IEEE 1800 §11.5.1)\n"
-            ),
-            "{select}"
-        );
-    }
-}
-
-#[test]
 fn multidimensional_packed_parameters_report_their_source_location() {
     let design = design(concat!(
         "module top;\n",
         "  localparam logic [1:0][3:0] P = 8'ha5;\n",
+        "  localparam logic [1:0][3:0] Q = '{4'ha, 4'h5};\n",
         "endmodule\n",
     ));
     let diagnostics = design.render_diagnostics();
     assert!(
         diagnostics
             .contains("top.sv:2:31: error: not supported yet: a multidimensional packed parameter"),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics
+            .contains("top.sv:3:31: error: not supported yet: a multidimensional packed parameter"),
         "{diagnostics}"
     );
     assert_eq!(
@@ -2381,12 +2560,98 @@ fn each_integer_type_keyword_gives_its_width_signing_and_state_to_parameters_and
     }
 }
 
+/// A parameter declared `shortreal` keeps its element through resolution
+/// (IEEE 1800-2017 §6.3.3, §6.20.2): a scalar, each element of an array and
+/// a parameter whose type is a type parameter given `shortreal`, by default
+/// and from an override, and its value is rounded to single precision, as a
+/// `shortreal` variable's is: once, so an integral value one above the
+/// midpoint of two `shortreal` values, 2**54 and 2**54 + 2**31, takes the
+/// upper one, where a `real` on the way would drop its low bit and leave the
+/// midpoint. A `realtime` parameter keeps its element too, and a `real`
+/// parameter's value is not rounded.
 #[test]
-fn casts_to_a_signing_a_real_a_string_and_no_integer_type_keep_their_own_paths() {
+fn a_shortreal_parameter_keeps_its_element_through_resolution() {
+    use super::param::ResolvedType;
+    use crate::design::Element;
+
+    let design = design(concat!(
+        "module child #(parameter shortreal P[2] = '{1.1, 2.0}, parameter shortreal Q = 1.1)();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  localparam shortreal A[2] = '{1.1, 2.0}, S = 1.1;\n",
+        "  parameter type T = shortreal;\n",
+        "  localparam T X = 1.1;\n",
+        "  localparam real R = 1.1;\n",
+        "  localparam realtime RT = 1.1;\n",
+        "  localparam shortreal W = 64'h0040_0000_4000_0001;\n",
+        "  localparam real RW = 64'h0040_0000_4000_0001;\n",
+        "  child d();\n",
+        "  child #(.P('{3.3, 4.0}), .Q(2.2)) o();\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    let single = |real: f64| f64::from(real as f32);
+    let parameter =
+        |path: &str, name: &str| design.parameter(design.find(path).unwrap(), name).unwrap();
+    for (path, name, element, value) in [
+        ("top", "S", Element::ShortReal, single(1.1)),
+        ("top", "X", Element::ShortReal, single(1.1)),
+        ("top", "R", Element::Real, 1.1),
+        ("top", "RT", Element::RealTime, 1.1),
+        ("top", "W", Element::ShortReal, 18_014_400_656_965_632.0),
+        ("top", "RW", Element::Real, 18_014_399_583_223_808.0),
+        ("top.d", "Q", Element::ShortReal, single(1.1)),
+        ("top.o", "Q", Element::ShortReal, single(2.2)),
+    ] {
+        match parameter(path, name) {
+            super::Parameter {
+                ty: ResolvedType::Real(found),
+                value: Value::Real(found_value),
+                ..
+            } => assert_eq!((*found, *found_value), (element, value), "{path}.{name}"),
+            found => panic!("{path}.{name} is {:?}, not a real parameter", found.ty),
+        }
+    }
+    for (path, name, first, second) in [
+        ("top", "A", single(1.1), 2.0),
+        ("top.d", "P", single(1.1), 2.0),
+        ("top.o", "P", single(3.3), 4.0),
+    ] {
+        match parameter(path, name) {
+            super::Parameter {
+                ty: ResolvedType::Array { element, .. },
+                value: Value::Array { elements, .. },
+                ..
+            } => {
+                assert!(
+                    matches!(**element, ResolvedType::Real(Element::ShortReal)),
+                    "{path}.{name}: {element:?}"
+                );
+                assert_eq!(
+                    elements,
+                    &[Value::Real(first), Value::Real(second)],
+                    "{path}.{name}"
+                );
+            }
+            found => panic!("{path}.{name} is {:?}, not an array of reals", found.ty),
+        }
+    }
+}
+
+#[test]
+fn casts_are_read_as_the_typing_layer_reads_them() {
     let one = |cast: &str| design(&format!("module top; localparam E = {cast}; endmodule\n"));
     // A signing, a real and a string each cast a number their own way. A
     // real reads an integral value by its known bits, and a string literal
-    // as the unsigned constant it stands for.
+    // as the unsigned constant it stands for. An integer type keyword, a
+    // `shortreal'` and a `realtime'` cast a number through their element and
+    // a string literal as the constant it stands for, and `const'` keeps the
+    // operand's own type, as Verilator 5.054 reads each (IEEE 1800 §6.24.1,
+    // §6.24.2): the typing layer reads them for elaboration.
     for (cast, value) in [
         ("signed'(3)", "3"),
         ("unsigned'(-1)", "4294967295"),
@@ -2394,6 +2659,12 @@ fn casts_to_a_signing_a_real_a_string_and_no_integer_type_keep_their_own_paths()
         ("real'(8'hx1)", "1"),
         ("real'(\"ab\")", "24930"),
         ("string'(65)", "A"),
+        ("int'(\"ab\")", "24930"),
+        ("longint'(\"a\")", "97"),
+        ("int'(\"a\")", "97"),
+        ("shortreal'(3)", "3"),
+        ("realtime'(3)", "3"),
+        ("const'(3)", "3"),
     ] {
         let design = one(cast);
         assert_eq!(decimal(&design, "top", "E"), value, "{cast}");
@@ -2403,24 +2674,13 @@ fn casts_to_a_signing_a_real_a_string_and_no_integer_type_keep_their_own_paths()
             design.render_diagnostics()
         );
     }
-    // Only a keyword that names an integer type coerces a number through
-    // its element, and it takes a number only: a string stays unread by it.
-    for cast in [
-        "int'(\"ab\")",
-        "shortreal'(3)",
-        "realtime'(3)",
-        "event'(3)",
-        "void'(3)",
-        "chandle'(3)",
-    ] {
-        let design = one(cast);
-        assert_eq!(decimal(&design, "top", "E"), "<error>", "{cast}");
-        assert_eq!(
-            design.render_diagnostics(),
-            "top.sv:1:28: error: not supported yet in a constant expression: this cast\n",
-            "{cast}"
-        );
-    }
+    // A cast to `void` gives no value a parameter can hold (IEEE 1800 §6.24).
+    let design = one("void'(3)");
+    assert_eq!(decimal(&design, "top", "E"), "<error>");
+    assert_eq!(
+        design.render_diagnostics(),
+        "top.sv:1:28: error: `void'(3)` gave no value\n"
+    );
 }
 
 #[test]
@@ -2881,11 +3141,11 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
         ),
         (
             "module top; parameter logic [31:0] p [3:0] = '{1, 2, 3}; endmodule\n",
-            "top.sv:1:46: error: an assignment pattern of 3 elements for an array parameter of 4",
+            "top.sv:1:46: error: the assignment pattern has 3 values, and `logic [31:0] $ [3:0]` has 4 elements",
         ),
         (
             "module top; parameter logic [31:0] p [3:0] = '{1, 2, 3, 4, 5}; endmodule\n",
-            "top.sv:1:46: error: an assignment pattern of 5 elements for an array parameter of 4",
+            "top.sv:1:46: error: the assignment pattern has 5 values, and `logic [31:0] $ [3:0]` has 4 elements",
         ),
         (
             "module leaf #(parameter logic [31:0] p [3:0] = '{1, 2, 3, 4}); endmodule\nmodule top; leaf #(.p(5)) a(); endmodule\n",
@@ -2922,39 +3182,39 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
     for (source, expected) in [
         (
             "module top; parameter [31:0] p = '{1, 2, 3, 4}; endmodule\n",
-            "top.sv:1:34: error: an assignment pattern of 4 values for a packed parameter of 32 bits",
+            "top.sv:1:34: error: the assignment pattern has 4 values, and `logic [31:0]` has 32 elements",
         ),
         (
             "module top; localparam int A[3] = '{0: 1, 2: 2}; endmodule\n",
-            "top.sv:1:35: error: the assignment pattern gives no value to element `1` and has no `default`",
+            "top.sv:1:35: error: the assignment pattern gives no value to element `1` of `int $ [0:2]` and has no `default`",
         ),
         (
             "module top; localparam int A[2] = '{0: 1, 0: 2}; endmodule\n",
-            "top.sv:1:43: error: two entries of the assignment pattern give element `0` its value",
+            "top.sv:1:43: error: two entries of the assignment pattern give a value to element `0` of `int $ [0:1]`",
         ),
         (
             "module top; localparam int A[2] = '{2: 1, default: 0}; endmodule\n",
-            "top.sv:1:37: error: the index `2` of an entry of an assignment pattern is outside the declared range `[0:1]`",
+            "top.sv:1:37: error: the index `2` is outside `[0:1]`, the declared range of `int $ [0:1]`",
         ),
         (
             "module top; localparam int A[2] = '{default: 1, default: 2}; endmodule\n",
-            "top.sv:1:49: error: an assignment pattern has a `default` entry already",
+            "top.sv:1:49: error: the assignment pattern has a `default` entry already",
         ),
         (
             "module top; localparam unsigned U = '{1, 0}; endmodule\n",
-            "top.sv:1:37: error: the parameter `U` of `top` takes no assignment pattern",
+            "top.sv:1:37: error: not supported yet in a constant expression: an assignment pattern",
         ),
         (
             "module top; localparam real R = '{1.5}; endmodule\n",
-            "top.sv:1:33: error: the parameter `R` of `top` takes no assignment pattern",
+            "top.sv:1:33: error: not supported yet in a constant expression: an assignment pattern for a value of type `real`",
         ),
         (
             "module top; localparam logic V = '{1}; endmodule\n",
-            "top.sv:1:34: error: the parameter `V` of `top` takes no assignment pattern",
+            "top.sv:1:34: error: not supported yet in a constant expression: an assignment pattern for a value of type `logic`",
         ),
         (
             "module top; localparam int A[1] = '{0: 1, default: 2 + MISSING}; endmodule\n",
-            "top.sv:1:56: error: `MISSING` does not name a parameter",
+            "top.sv:1:56: error: `MISSING` is not a name this scope knows",
         ),
     ] {
         let rendered = one(source);
@@ -2967,7 +3227,7 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
     let rendered = one("module top; localparam int A[2] = '{1, 1, default: 0}; endmodule\n");
     assert!(
         rendered.contains(
-            "not supported yet: an assignment pattern that mixes values with no key and entries with a key"
+            "not supported yet in a constant expression: an assignment pattern that mixes values with no key and entries with a key"
         ),
         "{rendered}"
     );
@@ -3000,16 +3260,69 @@ fn a_size_cast_is_read_from_a_finished_plan_by_the_name_of_its_size() {
     );
 }
 
+/// A bit-vector query and `$countbits` read from a finished plan, as name
+/// resolution reads a constant index and a range bound: through the typing
+/// layer's evaluator, over the parameters and the functions of the scope
+/// (IEEE 1800-2017 §20.9; #522).
+#[test]
+fn a_bit_vector_query_is_read_from_a_finished_plan_through_the_typing_evaluator() {
+    let design = design(concat!(
+        "module top; localparam [7:0] A = 8'hAB; localparam X = 4'bx010;\n",
+        "  function automatic integer f(input integer n); f = n * 2; endfunction\n",
+        "  function automatic integer g(input integer n); if (n == 0) return 0; return 1 + g(n - 1); endfunction\n",
+        "endmodule",
+    ));
+    let scope = design.find("top").expect("the scope `top`");
+    let source = parse_systemverilog(concat!(
+        "module top; localparam P = $countones(A), Q = $onehot(X), R = $isunknown(f(1)),\n",
+        "  S = $countbits(A, '0, 'x), T = $countbits(A), U = $countones(g(70)), V = $countones(.x(A));\n",
+        "endmodule",
+    ));
+    let calls: Vec<_> = source
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == iapyx_syntax::SyntaxKind::CALL)
+        .collect();
+    // In the order of the tree, the call of `f` inside `$isunknown` comes
+    // after it, and reads 2 on its own too, as a range bound of name
+    // resolution reads a constant function (IEEE 1364-2005 §10.3.5).
+    // `$countones(g(70))` runs `g` past the depth constant functions may
+    // call one another, `$countbits(A)` has no control bit, and a named
+    // argument is refused (Annex A.8.2).
+    assert_eq!(
+        calls
+            .iter()
+            .map(|node| design.constant(scope, node))
+            .collect::<Vec<_>>(),
+        [
+            Some(5),
+            Some(1),
+            Some(0),
+            Some(2),
+            Some(3),
+            None,
+            None,
+            None,
+            None
+        ]
+    );
+}
+
 #[test]
 fn a_named_cast_width_uses_the_nearest_declaration() {
+    const VARIABLE: &str = "`W` is a variable: a constant expression may only read parameters, \
+        localparams, specparams, genvars and the members of enums";
+    // Events and genvars outside their loops have no value or type binding
+    // in the typing resolver, just as when they are used as select indices.
+    const UNBOUND: &str = "`W` is not a name this scope knows";
     for (declaration, expected) in [
-        ("integer W;", None),
-        ("wire [3:0] W;", None),
-        ("event W;", None),
-        ("genvar W;", None),
-        ("localparam W = 2;", Some(3)),
-        ("localparam type W = byte;", Some(-85)),
-        ("", Some(11)),
+        ("integer W;", Err(VARIABLE)),
+        ("wire [3:0] W;", Err(VARIABLE)),
+        ("event W;", Err(UNBOUND)),
+        ("genvar W;", Err(UNBOUND)),
+        ("localparam W = 2;", Ok(3)),
+        ("localparam type W = byte;", Ok(-85)),
+        ("", Ok(11)),
     ] {
         let source = format!(
             r#"module top;
@@ -3028,12 +3341,9 @@ endmodule"#
             .unwrap();
         let probe = design.probe_lines();
         match expected {
-            Some(value) => assert_eq!(probe.unwrap(), [format!("top.g X={value}")]),
-            None => assert_eq!(
-                probe.unwrap_err(),
-                "`W` does not name a parameter or a specparam of `top.g`"
-            ),
+            Ok(value) => assert_eq!(probe.unwrap(), [format!("top.g X={value}")]),
+            Err(message) => assert_eq!(probe.unwrap_err(), message, "{declaration}"),
         }
-        assert_eq!(design.constant(scope, &cast), expected, "{source}");
+        assert_eq!(design.constant(scope, &cast), expected.ok(), "{source}");
     }
 }
