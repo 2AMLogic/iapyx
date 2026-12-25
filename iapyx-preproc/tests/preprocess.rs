@@ -287,8 +287,8 @@ fn conditionals_keep_one_branch_and_track_nesting_through_skipped_text() {
         "`ifdef MISSING\n",
         "/* a comment with `else inside */\n",
         "wire dropped;\n",
-        "`elsif OTHER == 0 && !FEATURE_D\n",
-        "wire kept1; // kept: OTHER is undefined, so 0\n",
+        "`elsif FEATURE\n",
+        "wire kept1;\n",
         "`else\n",
         "wire dropped2;\n",
         "`endif\n",
@@ -343,113 +343,64 @@ fn an_unterminated_ifdef_warns_and_a_stray_endif_is_an_error() {
         .errors("`ifdef A\n`else\n`else\n`endif\n")
         .iter()
         .any(|e| e.contains("after `else`")));
-    assert!(memory
-        .errors("`ifdef A\n`elsif 1 +\n`endif\n")
-        .iter()
-        .any(|e| e.contains("`elsif`")));
-    assert!(memory
-        .errors("`ifdef A\n`elsif (1\n`endif\n")
-        .iter()
-        .any(|e| e.contains("`elsif`")));
 }
 
 #[test]
-fn elsif_takes_a_constant_expression_with_macros_expanded() {
-    let text = concat!(
-        "`define W 8\n",
+fn elsif_tests_only_the_name_and_maps_the_rest_of_the_line_as_source() {
+    let out = Memory::default().one(concat!(
+        "`define W 0\n",
         "`ifdef MISSING\n",
-        "`elsif `W > 4 && 8'h1F == 31 && \"a\" == \"a\"\n",
-        "wire taken;\n",
+        "`elsif OTHER wire dropped;\n",
+        "`elsif W > 4\n",
+        "`elsif W wire dropped;\n",
+        "`else wire dropped;\n",
         "`endif\n",
-        "`ifdef MISSING\n",
-        "`elsif W\n",
-        "wire a_bare_name_is_true_when_defined;\n",
-        "`endif\n",
-        "`ifdef MISSING\n",
-        "`elsif OTHER\n",
-        "wire dropped;\n",
-        "`elsif 2 + 2\n",
-        "wire number;\n",
-        "`endif\n",
-    );
-    let out = Memory::new(&[("top.v", text)]).one(text);
+    ));
     assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(squeezed(&out.text), "> 4");
+    let operator = out.text.find('>').unwrap();
     assert_eq!(
-        squeezed(&out.text),
-        "wire taken;\nwire a_bare_name_is_true_when_defined;\nwire number;"
+        out.map.position(operator).unwrap().to_string(),
+        "top.v:4:10"
     );
-    let bad = Memory::default().one("`ifdef A\n`elsif 1 / 0\n`endif\n");
-    assert!(bad.has_errors());
-    assert!(bad.diagnostics[0].message.contains("division by zero"));
 }
 
 #[test]
-fn a_string_in_an_elsif_condition_reads_the_escape_sequences_of_the_language() {
-    // The same reader as every other stage (IEEE 1364-2005 §2.6.1; IEEE
-    // 1800-2017 §5.9.2): `"\101"` and `"\x41"` are `A`, and `"\377"` and
-    // `"\xff"` are the same byte.
-    let text = concat!(
-        "`ifdef MISSING\n",
-        "`elsif \"\\101\" == \"A\" && \"\\x41\" == \"A\" && \"\\377\" == \"\\xff\"\n",
-        "wire taken;\n",
-        "`endif\n",
-        "`ifdef MISSING\n",
-        "`elsif \"\\101\" != \"A\" || \"\\x41\" != \"A\" || \"\\377\" != \"\\xff\"\n",
-        "wire dropped;\n",
-        "`endif\n",
-    );
-    let out = Memory::new(&[("top.v", text)]).one(text);
-    assert!(!out.has_errors(), "{:?}", out.diagnostics);
-    assert_eq!(squeezed(&out.text), "wire taken;");
+fn elsif_needs_a_macro_name() {
+    let memory = Memory::default();
+    for condition in [
+        "",
+        "1 +",
+        "(1",
+        "1 + 1 == 2",
+        "\"A\" == \"A\"",
+        "!B",
+        "(B && C)",
+        "`W",
+        "/* a\nb */ B",
+    ] {
+        assert_eq!(
+            memory.errors(&format!("`ifdef A\n`elsif {condition}\n`endif\n")),
+            ["top.v:2:1: error: `elsif` needs a macro name"],
+            "{condition}"
+        );
+    }
 }
 
 #[test]
-fn a_continued_string_in_an_elsif_compares_equal_to_its_joined_bytes() {
+fn elsif_keeps_a_continued_string_in_a_macro_use_on_its_line() {
     let program = concat!(
         "`define ID(x) x\n",
         "`ifdef MISSING\n",
-        "`elsif \"a\\\nb\" == \"ab\" && `ID(`ID(\"c\\\nd\")) == \"cd\"\n",
-        "wire taken;\n",
-        "`else\nwire dropped;\n`endif\n",
+        "`elsif ID `ID(`ID(\"a\\\nb\"))\n",
+        "`endif\n",
     );
     for newline in ["\n", "\r\n"] {
         let out = Memory::default().one(&program.replace('\n', newline));
         assert!(!out.has_errors(), "{:?}", out.diagnostics);
-        assert_eq!(squeezed(&out.text), "wire taken;");
+        assert_eq!(out.text.trim(), format!("\"a\\{newline}b\""));
+        assert!(out.map.check().is_ok());
     }
-}
-
-#[test]
-fn an_unsized_integer_or_real_above_32_bits_is_not_read_as_a_width() {
-    let memory = Memory::default();
-    for condition in [
-        "5000000000 > 1",
-        "5000000000 - 1 == 4999999999",
-        "5000000000.0 > 1",
-        "4294967295 > 1",
-        "33'd5000000000 > 1",
-    ] {
-        let out = memory.one(&format!(
-            "`ifdef NOPE\n`elsif ({condition})\nwire taken;\n`endif\n"
-        ));
-        assert!(!out.has_errors(), "{condition}: {:?}", out.diagnostics);
-        assert_eq!(squeezed(&out.text), "wire taken;", "{condition}");
-    }
-    assert_eq!(
-        memory.errors("`ifdef NOPE\n`elsif (5000000000'd1 > 0)\n`endif\n"),
-        ["top.v:2:1: error: in this `elsif`: a literal is too wide"]
-    );
-    assert_eq!(
-        memory.errors(concat!(
-            "`ifdef NOPE\n",
-            "`elsif (170141183460469231731687303715884105728 > 1)\n",
-            "`endif\n"
-        )),
-        [concat!(
-            "top.v:2:1: error: in this `elsif`: integer literal ",
-            "`170141183460469231731687303715884105728` is too large"
-        )]
-    );
 }
 
 #[test]
@@ -1445,26 +1396,18 @@ fn source_that_is_not_utf8_is_reported_by_name() {
 }
 
 #[test]
-fn deeply_nested_expressions_are_an_error_not_a_stack_overflow() {
+fn deeply_nested_pragma_expressions_are_an_error_not_a_stack_overflow() {
     let memory = Memory::default();
-    let depth = 100_000;
-    let parens = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
-    let bangs = format!("{}1", "!".repeat(depth));
-    for text in [
-        format!("`ifdef NOPE\n`elsif {parens}\n`endif\n"),
-        format!("`ifdef NOPE\n`elsif {bangs}\n`endif\n"),
-        format!("`pragma p {}\n", "(".repeat(depth)),
-    ] {
-        let out = memory.one(&text);
-        assert!(out.has_errors());
-        assert!(
-            out.diagnostics
-                .iter()
-                .any(|d| d.message.contains("nests deeper")),
-            "{:?}",
-            out.diagnostics
-        );
-    }
+    let text = format!("`pragma p {}\n", "(".repeat(100_000));
+    let out = memory.one(&text);
+    assert!(out.has_errors());
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.message.contains("nests deeper")),
+        "{:?}",
+        out.diagnostics
+    );
     let fine = format!("`pragma p {}1{}\n", "(".repeat(50), ")".repeat(50));
     assert!(!memory.one(&fine).has_errors());
 }
@@ -1480,7 +1423,7 @@ fn nested_macro_uses_are_an_error_not_a_stack_overflow() {
     for text in [
         format!("`define A(x) x\nmodule t; wire w = {open}1{close}; endmodule\n"),
         format!("`define S(x) `\"x`\"\nmodule t; wire w = {open_s}1{close}; endmodule\n"),
-        format!("`define A(x) x\n`ifdef NOPE\n`elsif {open}1{close}\n`endif\n"),
+        format!("`define A(x) x\n`ifdef NOPE\n`elsif A {open}1{close}\n`endif\n"),
     ] {
         let out = memory.one(&text);
         assert!(out.has_errors());

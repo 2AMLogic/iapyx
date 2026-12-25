@@ -250,6 +250,23 @@ const PROGRAMS: &[&str] = &[
         "module m; wire \\a`FOO ; endmodule\n",
         "`resetall\n",
     ),
+    concat!(
+        "`define B\n",
+        "module m;\n",
+        "`ifdef A wire x; `elsif B wire y; `endif\n",
+        "endmodule\n",
+    ),
+    concat!(
+        "`define B\n",
+        "module m;\n",
+        "parameter P = 3\n",
+        "`ifdef A\n",
+        "+ 1\n",
+        "`elsif B - 1\n",
+        "`endif\n",
+        ";\n",
+        "endmodule\n",
+    ),
     // An include of a path that is not a regular file: `/dev/null`, a
     // character device, is the empty file to both references.
     #[cfg(unix)]
