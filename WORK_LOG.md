@@ -12,6 +12,10 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-25
 
+- **PR #1121**: SDF reader: read NETDELAY and LABEL from the editions that define them
+- **PR #1120**: elab: read a parameter override once, so #( ) accepts what a localparam does
+- **Issue #1112** (closed): SDF reader: read NETDELAY and LABEL from the editions that define them
+- **Issue #966** (closed): Remove the second reading of a parameter override in lowering: it refuses `$bits(int)`, `inside`, `type(...)` and `S.len` written in `#( )`
 - **PR #1117**: Read SDF 3.0 files into typed delay and timing-check tables
 - **PR #1115**: Take non-ANSI argument types from the typing layer and remove elaboration's look-ahead
 - **Issue #1100** (closed): Read SDF 3.0 files into typed delay and timing-check tables
