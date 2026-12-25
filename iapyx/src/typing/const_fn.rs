@@ -2612,11 +2612,12 @@ impl Frame<'_> {
     /// (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.9, §7.10.2), and a name
     /// that is no method of the value it is written after, an error of the
     /// language as where the call is typed. The receiver is a variable of
-    /// the function or a constant of its scope; only it is typed, and
-    /// quietly, no argument being read: a receiver the names of the body
-    /// report is left to them. `statement` tells that `expression` is a
-    /// path that is a statement of its own, a method without its
-    /// parentheses. `false` when something was reported.
+    /// the function or a constant of its scope; only it is typed, no
+    /// argument being read, and each error in it is reported here: the
+    /// names of the body are checked before this walk, and one they refuse
+    /// ends the call. `statement` tells that `expression` is a path that is
+    /// a statement of its own, a method without its parentheses. `false`
+    /// when something was reported.
     fn check_method_arguments(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -2627,6 +2628,9 @@ impl Frame<'_> {
         let mut pending = vec![expression.clone()];
         // The paths that name what a call calls: read with the call.
         let mut callees = Vec::new();
+        // The receivers that reported. What is written in one was typed
+        // with it, so nothing in one is reported again.
+        let mut reported: Vec<TextRange> = Vec::new();
         while let Some(node) = pending.pop() {
             // The operand of a type query is not evaluated, as for
             // [`bare_writes`].
@@ -2654,6 +2658,13 @@ impl Frame<'_> {
             if call.is_some() {
                 callees.push(callee.syntax().clone());
             }
+            let at = callee.syntax().text_range();
+            if reported
+                .iter()
+                .any(|receiver| receiver.start <= at.start && at.end <= receiver.end)
+            {
+                continue;
+            }
             // A `with` clause is reported where the call is typed.
             if node.child_node(SyntaxKind::WITH_CLAUSE).is_some() {
                 continue;
@@ -2664,14 +2675,16 @@ impl Frame<'_> {
             if !self.method_receiver_named(&callee) {
                 continue;
             }
-            let (receiver, quiet) = self.read_declarations(evaluator, |inner| {
-                unreported(inner, |probe| {
-                    probe.path_before(&callee, SELF, false, Some(&name))
-                })
+            let errors = evaluator.diags.error_count();
+            let receiver = self.read_declarations(evaluator, |inner| {
+                inner.path_before(&callee, SELF, false, Some(&name))
             });
-            // A type has no method, and a value of another type has members;
-            // a receiver that reported is reported by the names of the body.
-            if !quiet || receiver.ty == DataType::Error || receiver.is_type {
+            if evaluator.diags.error_count() != errors {
+                reported.push(TextRange::new(at.start, name.text_range().start));
+                valid = false;
+            }
+            // A value of another type has members.
+            if receiver.ty == DataType::Error || receiver.is_type {
                 continue;
             }
             if !matches!(
@@ -2723,15 +2736,18 @@ impl Frame<'_> {
     }
 
     /// Whether a method is looked for on what the first name of `callee`
-    /// holds, in a statement that does not run: a variable of the function,
-    /// or a constant or a type of its scope. Any other name is the names of
-    /// the body's to report, and they report it once.
+    /// holds, in a statement that does not run: a variable of the function
+    /// or a constant of its scope. A type has no method, and any other name
+    /// is the names of the body's to report.
     fn method_receiver_named(&self, callee: &ast::PathExpr) -> bool {
         callee.segments().next().is_some_and(|base| {
             let base = identifier_key(&base);
-            self.declared(base).is_some()
-                || self.declaring_scope.resolver().constant_name(base)
-                    == ConstantName::ConstantOrType
+            if let Some(local) = self.bindings.borrow().get(base) {
+                return !matches!(local.binding(), Binding::Type(_));
+            }
+            let scope = self.declaring_scope.resolver();
+            scope.constant_name(base) == ConstantName::ConstantOrType
+                && !matches!(scope.lookup_type(&[base]), Some(Binding::Type(_)))
         })
     }
 
@@ -5790,18 +5806,6 @@ fn queries_a_type(call: &ast::Call) -> bool {
                 .and_then(|name| name.strip_prefix('$'))
                 .is_some_and(|name| name == "bits" || crate::typing::system::is_array_query(name))
     })
-}
-
-/// Reads with `evaluator` and drops what the read reports, with whether
-/// it reported nothing: a name the body reports is left to the body.
-fn unreported<T>(
-    evaluator: &mut Evaluator<'_>,
-    read: impl FnOnce(&mut Evaluator<'_>) -> T,
-) -> (T, bool) {
-    let kept = std::mem::take(&mut *evaluator.diags);
-    let read = read(evaluator);
-    let discarded = std::mem::replace(&mut *evaluator.diags, kept);
-    (read, discarded.is_empty())
 }
 
 /// Reports and fails.

@@ -23897,6 +23897,26 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
         "{messages:?}"
     );
 
+    // An error in the receiver is an error of the language, reported once
+    // whether or not the statement runs, whatever is written after it.
+    let real = "`real` is not an integer";
+    let member = "`int` has no member `y`";
+    for (body, message) in [
+        ("if (0) x = q[r].size(1);", real),
+        ("x = q[r].size(1);", real),
+        ("if (0) x = x.y.size(1);", member),
+        ("if (0) x = x.y.bogus;", member),
+        ("if (0) x = P[x.y].len();", member),
+        ("if (0) x = qq[r].bogus();", real),
+        ("if (0) x = qq[qq[r].size()].size();", real),
+        ("if (0) x = qq[r].delete;", real),
+        ("qq[r].delete;", real),
+    ] {
+        let source = source(&format!("begin real r; {body} end"));
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        assert_eq!(diagnostics.messages(), [message], "{body}");
+    }
+
     // Members of a struct, a method this crate does not read yet, a type
     // as the receiver, a value of another type, the operand of a type query
     // and a `with` clause are left to where the statement is typed.

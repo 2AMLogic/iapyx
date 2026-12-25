@@ -793,7 +793,8 @@ impl<'a> Evaluator<'a> {
     /// on its own: what [`Self::evaluate`] reads with no target, keeping the
     /// type. A reader that asks for both reports no error twice.
     pub(crate) fn evaluate_whole(&mut self, expr: &SyntaxNode) -> Evaluated {
-        self.read_whole(expr, None, PatternOrigin::Expression)
+        self.pattern_or_new(expr, None, PatternOrigin::Expression)
+            .unwrap_or_else(|| self.eval(expr, SELF, true))
     }
 
     /// Read a parameter initializer against its resolved declaration. The
@@ -814,7 +815,11 @@ impl<'a> Evaluator<'a> {
         target: Option<&DataType>,
         origin: PatternOrigin,
     ) -> Option<Value> {
-        let result = self.read_whole(expr, target, origin);
+        if let Some(evaluated) = self.pattern_or_new(expr, target, origin) {
+            return evaluated.value;
+        }
+        let context = target.map_or(SELF, Context::of_target);
+        let result = self.eval(expr, context, true);
         let Some(target) = target else {
             return result.value;
         };
@@ -825,23 +830,17 @@ impl<'a> Evaluator<'a> {
         result.value.map(|value| value.convert_to(target))
     }
 
-    /// The type and the value of `expr` as an assignment reads it: an
-    /// assignment pattern or a `new` at its top takes `target` for its type
-    /// (IEEE 1800-2017 §10.9, §7.5.1); otherwise the expression is read in
-    /// the width of the target, or on its own.
-    fn read_whole(
+    /// An assignment pattern or a `new` at the top of `expr`, which takes
+    /// `target` for its type (IEEE 1800-2017 §10.9, §7.5.1), or `None` for
+    /// any other expression.
+    fn pattern_or_new(
         &mut self,
         expr: &SyntaxNode,
         target: Option<&DataType>,
         origin: PatternOrigin,
-    ) -> Evaluated {
-        if let Some(evaluated) = self.assignment_pattern_in(expr, target, true, origin) {
-            return evaluated;
-        }
-        if let Some(evaluated) = self.new_array(expr, target, true) {
-            return evaluated;
-        }
-        self.eval(expr, target.map_or(SELF, Context::of_target), true)
+    ) -> Option<Evaluated> {
+        self.assignment_pattern_in(expr, target, true, origin)
+            .or_else(|| self.new_array(expr, target, true))
     }
 
     /// Keep elaboration's constant-read and function checks active while reading an operand.
