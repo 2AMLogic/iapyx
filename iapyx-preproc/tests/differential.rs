@@ -267,6 +267,15 @@ const PROGRAMS: &[&str] = &[
         ";\n",
         "endmodule\n",
     ),
+    // The line break after the branch must not join it to the token
+    // before the group.
+    concat!(
+        "`define B\n",
+        "module m;\n",
+        "wire`ifdef A x; `elsif B y;\n",
+        "`endif\n",
+        "endmodule\n",
+    ),
     // An include of a path that is not a regular file: `/dev/null`, a
     // character device, is the empty file to both references.
     #[cfg(unix)]

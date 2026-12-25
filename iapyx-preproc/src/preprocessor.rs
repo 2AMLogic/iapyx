@@ -504,11 +504,9 @@ impl<'a> Engine<'a> {
     fn emit_verbatim(&mut self, text: &str, origin: Origin) {
         if self.string_depth == 0 {
             // White space would end the escaped identifier the text
-            // continues.
-            if self.escaped
-                || text.bytes().any(|byte| byte == b'\n')
-                || text.bytes().all(scan::is_space_or_newline)
-            {
+            // continues. Text that begins with white space separates itself;
+            // a line break further on does not separate its first token.
+            if self.escaped || text.bytes().next().is_some_and(scan::is_space_or_newline) {
                 self.pending = None;
             } else if let Some(origin) = self.pending.take() {
                 self.push_raw(" ", origin);
@@ -1157,6 +1155,15 @@ impl<'a> Engine<'a> {
                 };
                 if top.in_else && active_before {
                     self.error(origin, "`elsif` after `else`");
+                }
+                // A sibling of a branch already taken still needs its name.
+                // Only peek: the line belongs to the skipped branch.
+                if top.parent_active && top.taken {
+                    let mut peek = Cursor::new(cursor.text, cursor.pos);
+                    peek.skip_blank();
+                    if peek.identifier().is_none() {
+                        self.error(origin, "`elsif` needs a macro name");
+                    }
                 }
                 let on = if top.parent_active && !top.taken {
                     let defined = self.read_condition(name, cursor, origin, true);

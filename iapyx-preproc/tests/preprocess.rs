@@ -270,7 +270,7 @@ fn macros_may_expand_to_directives_and_undefineall_clears_them() {
     );
     assert_eq!(
         squeezed(&out.text),
-        "module m;\ninitial $display(42, 7);\ninitial $display();\nendmodule"
+        "module m;\ninitial $display(42, 7);\ninitial $display( );\nendmodule"
     );
     assert_eq!(out.macros, Vec::<String>::new());
     assert!(out
@@ -384,6 +384,37 @@ fn elsif_needs_a_macro_name() {
             ["top.v:2:1: error: `elsif` needs a macro name"],
             "{condition}"
         );
+        // The same after an earlier branch was taken, and nothing of the
+        // later branch is kept.
+        let out = memory.one(&format!(
+            "`define A\n`ifdef A\n`elsif {condition}\nwire skipped;\n`endif\n"
+        ));
+        let rendered: Vec<String> = out.diagnostics.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            rendered,
+            ["top.v:3:1: error: `elsif` needs a macro name"],
+            "{condition}"
+        );
+        assert_eq!(out.text.trim(), "", "{condition}");
+    }
+}
+
+#[test]
+fn a_selected_branch_stays_apart_from_the_token_before_its_group() {
+    for (program, expected) in [
+        ("`define B\n1 &`ifdef A 0 `elsif B &2;\n`endif\n", "1 & &2;"),
+        (
+            "`define B\nwire`ifdef A x; `elsif B y;\n`endif\n",
+            "wire y;",
+        ),
+        ("`define A\nwire`ifdef A x;\n`endif\n", "wire x;"),
+        ("`define E\n1 &`E&2;\n", "1 & &2;"),
+    ] {
+        let out = Memory::default().one(program);
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        let words: Vec<&str> = out.text.split_whitespace().collect();
+        assert_eq!(words.join(" "), expected, "{program}");
+        assert!(out.map.check().is_ok());
     }
 }
 
