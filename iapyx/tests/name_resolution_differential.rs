@@ -8317,6 +8317,12 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
         ),
         ("module_forwards_same", leaf, "leaf #(2) u();", true),
         ("module_forwards_other", leaf, "leaf #(1) u();", false),
+        (
+            "module_forwards_escaped_parameter",
+            r"module leaf #(int \W+ = 1); initial $display(C#(\W+ )::f()); endmodule",
+            "leaf #(3) u();",
+            false,
+        ),
     ] {
         let program = format!(
             "class C #(int P); local static int s; static function int f(); return C#(2)::s; endfunction endclass\n{caller}\nmodule top; {top} endmodule"

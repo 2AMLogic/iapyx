@@ -248,10 +248,8 @@ impl Builder {
         })
     }
 
-    /// The top-level element a definition of the plan elaborates: its name
-    /// without the escape marker.
+    /// The top-level element the plan elaborates under this name.
     fn root_named(&self, roots: &BTreeSet<ElementId>, name: &str) -> Option<ElementId> {
-        let name = name.strip_prefix('\\').unwrap_or(name);
         roots
             .iter()
             .copied()

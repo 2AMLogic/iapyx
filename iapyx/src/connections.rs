@@ -389,9 +389,7 @@ mod tests {
         let ports = [Some("a")];
         let exact = match_connections(&list, &ports, |written| written);
         assert_eq!(exact.connections[0].refusal(), Some(Refusal::Unnamed));
-        let keyed = match_connections(&list, &ports, |written| {
-            written.strip_prefix('\\').unwrap_or(written)
-        });
+        let keyed = match_connections(&list, &ports, crate::typing::scope::identifier_key);
         assert_eq!(keyed.connections[0].target, Reached::Port(0));
         assert_eq!(keyed.connections[0].refusal(), None);
     }
