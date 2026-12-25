@@ -101,7 +101,7 @@ above.
 | `%v` | Four characters, without the strength of the net |
 | `%c` of a negative value | Does not extend the sign |
 | `%t` of a negative or unknown value, or one wider than 64 bits | Reads it as 64 unsigned known bits |
-| `%012t`, or a `%t` width under that of `$timeformat` | Pads on the right |
+| `%012t` | Pads on the right |
 | A width on `%c` | Ignores it |
 | `%-d` | No padding |
 | A width or `-` on `%b`, `%o`, `%h` | Pads the shortest digits with zeros |
@@ -118,6 +118,8 @@ width before `%m`; those cases run in Icarus Verilog alone.
 
 - A negated real zero. Icarus Verilog computes `-0.0` as `0.0`; iapyx writes
   `-0`, as C does.
+- A `%t` after a `%-12t` in one format: Verilator carries the `-` on to it.
+  The table keeps them apart.
 - What one reference refuses or only warns about: the rows of the table of
   arguments that do not match, `%p` and `%l`. `iapyx/tests/display_format.rs`
   holds their behaviour.

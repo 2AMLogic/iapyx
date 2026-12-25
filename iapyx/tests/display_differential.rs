@@ -279,11 +279,6 @@ const RECORDS: &[Record] = &[
         c.converts("t") && c.vector(|bits, _| bits.width() > 64)
     }),
     record("verilator", "`%012t`", |c| c.formats.contains("%012t")),
-    record(
-        "verilator",
-        "a `%t` width under that of `$timeformat`",
-        |c| c.formats.contains("%5t"),
-    ),
     record("verilator", "a width on `%c`", |c| {
         c.formats.contains("%3c")
     }),
