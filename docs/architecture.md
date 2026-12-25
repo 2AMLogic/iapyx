@@ -57,7 +57,8 @@ stage's input.
 | Preprocessing | Source text | Directives resolved: macros expanded, files included, conditionals decided. Every position still maps to its original file, line and column. | `iapyx-preproc` | built |
 | Parsing | Preprocessed text | A lossless syntax tree that keeps every token, and a typed view over it. | `iapyx-syntax` | built |
 | Elaboration | Parsed compilation units with source maps | Design tables for instances, scopes, objects and processes, with parameters and generate constructs resolved. See [coverage](elaboration-coverage.md). | `iapyx` | built |
-| Annotation | An elaborated gate-level design and an SDF file | The same design with delays attached. | `iapyx` | planned |
+| SDF reading | An SDF file | Typed delay and timing-check tables, times in femtoseconds, one diagnostic per bad construct. See [coverage](gate-level.md#sdf-reader-coverage). | `iapyx` | built |
+| Annotation | An elaborated gate-level design and the SDF tables | The same design with delays attached. | `iapyx` | planned |
 | Compilation | An elaborated design, annotated where it has an SDF file | The kernel's intermediate representation. | `iapyx` | planned |
 | Simulation | The intermediate representation and the run options | Value changes over simulated time, under the standard's scheduling semantics, until the design finishes. | `iapyx`, `iapyx-value` | planned |
 | Results | Value changes and process output | The log, the waveform dump and an exit status. | `iapyx` | planned |
