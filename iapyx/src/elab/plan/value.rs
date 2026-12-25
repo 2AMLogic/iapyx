@@ -2,7 +2,7 @@
 //! genvar at one iteration of a loop, and of a range bound (IEEE 1364-2005
 //! §12.2.2; IEEE 1800 §6.20.2).
 
-use iapyx_value::{Bit, Sign, Vec4};
+use iapyx_value::{Sign, Vec4};
 
 use crate::design::Element;
 
@@ -162,48 +162,11 @@ impl Value {
     }
 
     /// The value as `$display` writes it with `%0d`: an integer in decimal,
-    /// with its sign (IEEE 1364-2005 §17.1.1.2), and, for a value that is
-    /// not two-state, [`unknown_letter`].
+    /// with its sign (IEEE 1364-2005 §17.1.1.2), and one letter for a value
+    /// that is not two-state; [`crate::format`] writes it.
     pub fn format_decimal(&self) -> String {
         match self {
-            Value::Int(bits, sign) => {
-                if !bits.is_two_state() {
-                    return unknown_letter(&bits.to_bits()).to_owned();
-                }
-                let negative = *sign == Sign::Signed
-                    && bits.width() > 0
-                    && bits.bit(bits.width() - 1) == Bit::One;
-                let magnitude = if negative {
-                    bits.neg(bits.width(), Sign::Unsigned)
-                } else {
-                    bits.clone()
-                };
-                let mut digits = Vec::new();
-                let mut limbs: Vec<u64> = magnitude.one_plane().to_owned();
-                loop {
-                    let mut remainder = 0u128;
-                    let mut all_zero = true;
-                    for lane in limbs.iter_mut().rev() {
-                        let current = remainder << 64 | u128::from(*lane);
-                        *lane = u64::try_from(current / 10).unwrap_or(u64::MAX);
-                        remainder = current % 10;
-                        if *lane != 0 {
-                            all_zero = false;
-                        }
-                    }
-                    digits.push(b'0' + remainder as u8);
-                    if all_zero {
-                        break;
-                    }
-                }
-                digits.reverse();
-                let digits = String::from_utf8(digits).expect("decimal digits");
-                if negative {
-                    format!("-{digits}")
-                } else {
-                    digits
-                }
-            }
+            Value::Int(bits, sign) => crate::format::decimal(bits, *sign),
             Value::Real(real) => format!("{}", real.round()),
             Value::Str(bytes) => String::from_utf8_lossy(bytes).into_owned(),
             Value::Type(ty) => ty.to_string(),
@@ -213,26 +176,5 @@ impl Value {
             }
             Value::Error => "<error>".to_owned(),
         }
-    }
-}
-
-/// The letter `$display` writes with `%0d` for the bits of a value that is
-/// not two-state, as Icarus Verilog 13.0 and Verilator 5.054 write it: `x`
-/// when every bit is `x`, `X` when some are, `z` when every bit is `z` and
-/// `Z` when some are and none is `x`, so that a value with `x` and `z`
-/// prints `X`.
-fn unknown_letter(bits: &[Bit]) -> &'static str {
-    let x_bits = bits.iter().filter(|&&bit| bit == Bit::X).count();
-    let z_bits = bits.iter().filter(|&&bit| bit == Bit::Z).count();
-    if x_bits > 0 {
-        if x_bits == bits.len() {
-            "x"
-        } else {
-            "X"
-        }
-    } else if z_bits == bits.len() {
-        "z"
-    } else {
-        "Z"
     }
 }
