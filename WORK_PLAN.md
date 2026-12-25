@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T15:34:28Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T17:22:49Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -53,16 +53,12 @@ Issues currently being built (`loom:building`).
 - **#18**: [Epic #17] Architecture note: the kernel
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
-- **#1101**: Format $display-family text from four-state values
-- **#1118**: A primitive instance with a delay written `#(5)` is refused as a parameter override
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#794**: feat(typing): read array-writing methods called without parentheses
-- **#796**: feat(names): require the methods of an implemented interface class
-- **#1124**: Format $display-family text from four-state values
+- **#1126**: chore(loom): resync installed Loom to v0.20.184
 
 ## Approved (Awaiting Merge)
 
@@ -79,14 +75,12 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#1101**: Format $display-family text from four-state values *(curated)*
 - **#1102**: Write four-state VCD files and round-trip them through the result comparator's reader *(curated)*
 - **#1103**: Read and write $readmemh and $readmemb memory files *(curated)*
-- **#1118**: A primitive instance with a delay written `#(5)` is refused as a parameter override *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#1106**: Remove the one-off coverage-table layout converter once PRs #794 and #796 are merged or closed *(hermit)* *(held)*
+- **#1106**: Remove the one-off coverage-table layout converter once PRs #794 and #796 are merged or closed *(hermit)*
 
 ## Epics
 
@@ -104,11 +98,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 4 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 5 |
-| In Progress (`loom:building`) | 6 |
+| In Progress (`loom:building`) | 4 |
 | Held, no other bucket | 3 |
-| PRs awaiting review | 3 |
+| PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 3 |
-| Curated | 7 |
+| Curated | 5 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 5 |
 <!-- guide:plan-body:end -->
