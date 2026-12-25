@@ -20,6 +20,7 @@ mod connections;
 
 pub mod design;
 pub mod elab;
+pub mod format;
 pub mod names;
 pub mod sdf;
 mod time_rules;
