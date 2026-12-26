@@ -270,7 +270,7 @@ fn macros_may_expand_to_directives_and_undefineall_clears_them() {
     );
     assert_eq!(
         squeezed(&out.text),
-        "module m;\ninitial $display(42, 7);\ninitial $display( );\nendmodule"
+        "module m;\ninitial $display(42, 7);\ninitial $display();\nendmodule"
     );
     assert_eq!(out.macros, Vec::<String>::new());
     assert!(out
@@ -408,7 +408,14 @@ fn a_selected_branch_stays_apart_from_the_token_before_its_group() {
             "wire y;",
         ),
         ("`define A\nwire`ifdef A x;\n`endif\n", "wire x;"),
-        ("`define E\n1 &`E&2;\n", "1 & &2;"),
+        // An empty expansion owes no space, with or without a line break.
+        ("`define E\n1 &`E&2;\n", "1 &&2;"),
+        ("`define E\n1 &`E&2;", "1 &&2;"),
+        ("`define F(x) x\n1 &`F()&2;\n", "1 &&2;"),
+        ("`define E `ifdef NO `endif\n1 &`E&2;\n", "1 &&2;"),
+        // Nor does a group with no branch selected.
+        ("1 &`ifdef A `endif&2;\n", "1 &&2;"),
+        ("1 &`ifdef A 0 `else&2;\n`endif\n", "1 & &2;"),
     ] {
         let out = Memory::default().one(program);
         assert!(!out.has_errors(), "{:?}", out.diagnostics);

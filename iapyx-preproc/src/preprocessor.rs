@@ -192,9 +192,6 @@ struct Level {
     own: bool,
     /// The origins of the text, for anything that is not a file.
     traced: Option<Traced>,
-    /// The output length when the level was entered, to see whether it
-    /// produced anything.
-    mark: usize,
     /// The whole macro use that produced the level.
     site: Origin,
 }
@@ -226,9 +223,10 @@ struct Engine<'a> {
     segments: Vec<(usize, Origin)>,
     stack: Vec<Level>,
     conds: Vec<Cond>,
-    /// A space to put before the next thing written, where a directive or an
-    /// empty expansion was removed.
-    pending: Option<Origin>,
+    /// A space to put before the next thing written, where a directive was
+    /// removed, and whether a selected conditional branch starts there. An
+    /// empty expansion owes none: both references join its neighbours.
+    pending: Option<(Origin, bool)>,
     /// How many macro strings `" are open.
     string_depth: u32,
     string_open: Origin,
@@ -329,7 +327,6 @@ impl<'a> Engine<'a> {
             expansion: None,
             own: false,
             traced: None,
-            mark: self.out.len(),
             site: Origin {
                 span: Span::new(file, 0, 0),
                 expansion: None,
@@ -504,12 +501,16 @@ impl<'a> Engine<'a> {
     fn emit_verbatim(&mut self, text: &str, origin: Origin) {
         if self.string_depth == 0 {
             // White space would end the escaped identifier the text
-            // continues. Text that begins with white space separates itself;
-            // a line break further on does not separate its first token.
+            // continues. Text that begins with white space separates itself.
+            // A line break further on does not separate the first token of a
+            // selected branch from the one before its group; elsewhere it
+            // cancels the space.
             if self.escaped || text.bytes().next().is_some_and(scan::is_space_or_newline) {
                 self.pending = None;
-            } else if let Some(origin) = self.pending.take() {
-                self.push_raw(" ", origin);
+            } else if let Some((origin, branch)) = self.pending.take() {
+                if branch || !text.contains('\n') {
+                    self.push_raw(" ", origin);
+                }
             }
         }
         self.push_raw(text, origin);
@@ -588,11 +589,7 @@ impl<'a> Engine<'a> {
     }
 
     fn pop_level(&mut self) {
-        if let Some(level) = self.stack.pop() {
-            if level.expansion.is_some() && self.out.len() == level.mark && !self.skipping() {
-                self.pending = Some(level.site);
-            }
-        }
+        self.stack.pop();
     }
 
     fn skip_step(&mut self) {
@@ -787,7 +784,7 @@ impl<'a> Engine<'a> {
     fn finish(&mut self, cursor: &mut Cursor, origin: Origin) {
         self.end_directive(cursor);
         self.emit_newlines(cursor.lines, origin);
-        self.pending = Some(origin);
+        self.pending = Some((origin, false));
         self.set_pos(cursor);
     }
 
@@ -1135,7 +1132,7 @@ impl<'a> Engine<'a> {
                         tick: origin,
                     });
                     if active_before {
-                        self.pending = Some(origin);
+                        self.pending = Some((origin, true));
                     }
                 }
                 self.end_directive(cursor);
@@ -1178,7 +1175,7 @@ impl<'a> Engine<'a> {
                 top.active = on;
                 top.taken |= on;
                 if on {
-                    self.pending = Some(origin);
+                    self.pending = Some((origin, true));
                 }
             }
             "else" => {
@@ -1198,7 +1195,7 @@ impl<'a> Engine<'a> {
                     self.error(origin, "`else` after `else`");
                 }
                 if !self.skipping() {
-                    self.pending = Some(origin);
+                    self.pending = Some((origin, true));
                 }
             }
             _ => {
@@ -1206,7 +1203,7 @@ impl<'a> Engine<'a> {
                     self.error(origin, "`endif` without a matching `ifdef` or `ifndef`");
                 }
                 if !self.skipping() {
-                    self.pending = Some(origin);
+                    self.pending = Some((origin, false));
                 }
             }
         }
@@ -1373,7 +1370,6 @@ impl<'a> Engine<'a> {
             expansion: Some(enclosing),
             own: false,
             traced: Some(argument.clone()),
-            mark: self.out.len(),
             site: argument.origin_at(0),
         };
         let mut expanded = self.capture(level, true);
@@ -1515,7 +1511,6 @@ impl<'a> Engine<'a> {
             expansion: Some(expansion),
             own: true,
             traced: Some(traced),
-            mark: self.out.len(),
             site,
         }
     }
@@ -1541,12 +1536,11 @@ impl<'a> Engine<'a> {
         let mut cursor = Cursor::new(&text, self.top_pos());
         let Some((traced, site, expansion)) = self.expand_use(name, &mut cursor, origin) else {
             self.set_pos(&cursor);
-            self.pending = Some(origin);
+            self.pending = Some((origin, false));
             return;
         };
         self.set_pos(&cursor);
         if traced.text.is_empty() {
-            self.pending = Some(site);
             return;
         }
         self.push_level(self.expansion_level(traced, site, expansion));
@@ -1645,7 +1639,6 @@ impl<'a> Engine<'a> {
                 expansion: None,
                 own: false,
                 traced: None,
-                mark: self.out.len(),
                 site: origin,
             });
         }
