@@ -334,16 +334,18 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         (
             "tasks_functions",
             // The tasks and functions of the design are held with their calls,
-            // a call through a hierarchy among them; a default value of an
-            // `output` argument is not read.
+            // a call through a hierarchy among them, and a default value of an
+            // `output`, an `inout` or a `ref` argument; an unpacked array
+            // concatenation as an initializer of a variable a function declares
+            // is not read.
             SV_UNREAD(concat!(
                 "module child; function f; input a; f = a; endfunction endmodule\n",
                 "module top; reg r;\n",
                 "  function f; input a; f = a; endfunction\n",
                 "  task t; input a; $display(a); endtask\n",
-                "  task d(output q = 1); begin end endtask\n",
+                "  function automatic int d; int c[2] = {1, 2}; return c[0]; endfunction\n",
                 "  child u();\n",
-                "  initial begin r = f(1); t(2); r = u.f(1); d(r); end\n",
+                "  initial begin r = f(1); t(2); r = u.f(1); r = d(); end\n",
                 "endmodule\n",
             )),
         ),

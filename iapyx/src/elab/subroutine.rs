@@ -82,8 +82,8 @@ struct Formal {
     /// A direction declaration with an implicit type can be completed by
     /// a separate variable declaration.
     can_complete: bool,
-    /// The default value the header writes for an input (IEEE 1800
-    /// §13.5.4), read as IEEE 1800.
+    /// The default value the header writes for the argument, whatever its
+    /// direction (IEEE 1800 §13.5.3), read as IEEE 1800.
     default: Option<SyntaxNode>,
     /// Whether the argument is `const ref` (IEEE 1800 §13.5.2).
     constant: bool,
@@ -408,8 +408,8 @@ impl Elaborator<'_> {
     /// arguments are the ones the header lists, or the declarations of the
     /// body; a function's return variable takes the type its header
     /// writes, a bit when it writes none, and a function declared `void`
-    /// has none. The default value of an input is lowered in the scope of
-    /// the subroutine, as the body is.
+    /// has none. The default value of an argument is lowered in the scope
+    /// of the subroutine, as the body is.
     fn declare_subroutine_declaration(
         &mut self,
         ctx: Ctx,
@@ -564,7 +564,9 @@ impl Elaborator<'_> {
         // read where it is declared (§13.5.3). The constant evaluator reads
         // a default by the same rule (`SignatureScope` in
         // `typing/const_fn.rs`). A call that leaves the argument out
-        // passes it.
+        // passes it, whatever the direction of the argument (§13.5.3);
+        // the checks of an actual of an `output`, an `inout` or a `ref`
+        // argument are made where the call passes it (`bind_arguments`).
         for (index, default) in defaults {
             arguments[index].default = Some(self.lower_expr(inner, &default));
         }
@@ -1003,9 +1005,11 @@ impl Elaborator<'_> {
     /// that of the argument before it, and `input` for the first. A bare
     /// name inherits the whole declaration before it, and is of type `logic`
     /// when it is the first (IEEE 1800 §13.3, §13.4). The default value of
-    /// an input is read (IEEE 1800 §13.5.4); one on an `output`, an
-    /// `inout` or a `ref` argument is reported where it stands. Read as
-    /// Verilog-2005, a default is refused with the declaration.
+    /// an argument is read, of an `input`, an `output`, an `inout` or a
+    /// `ref` one alike (IEEE 1800 §13.5.3); a call that passes the default
+    /// checks it as an actual of its direction
+    /// ([`Self::bind_arguments`]). Read as Verilog-2005, a default is
+    /// refused with the declaration.
     fn header_arguments(&mut self, ctx: Ctx, list: &ast::ArgList, formals: &mut Formals) {
         let mut previous: Option<(Direction, View)> = None;
         let mut constant = false;
@@ -1018,7 +1022,7 @@ impl Elaborator<'_> {
                 .and_then(|item| item.child_node(NAME))
                 .or_else(|| node.child_node(NAME))
                 .map_or_else(|| self.loc(node), |name| self.loc(&name));
-            let mut default = port.default_value();
+            let default = port.default_value();
             let Some(name) = port.name().map(str::to_owned) else {
                 self.unsupported(
                     Section::TasksFunctions,
@@ -1035,16 +1039,6 @@ impl Elaborator<'_> {
             // A name without a direction inherits `const` with it.
             if port.direction().is_some() {
                 constant = port.is_const();
-            }
-            if let Some(written) = &default {
-                if direction != Direction::Input {
-                    self.unsupported(
-                        Section::TasksFunctions,
-                        self.loc(written),
-                        "a default value of an `output`, an `inout` or a `ref` argument",
-                    );
-                    default = None;
-                }
             }
             let base = match &previous {
                 Some((_, view)) if port.inherits_type() => view.clone(),
@@ -1999,28 +1993,15 @@ impl Elaborator<'_> {
                 ),
             );
         }
-        let formals: Vec<(String, Direction, ObjectId, Option<ExprId>)> = self
-            .design()
-            .subroutine(id)
-            .arguments
-            .iter()
-            .map(|formal| {
-                let Argument {
-                    name,
-                    direction,
-                    object,
-                    default,
-                    ..
-                } = formal;
-                (name.clone(), *direction, *object, *default)
-            })
-            .collect();
+        // The arguments are read before the checks, which report.
+        let arguments: Vec<Argument> = self.design().subroutine(id).arguments.clone();
         let mut ordered = Vec::with_capacity(count);
-        for ((formal, direction, object, default), actual) in formals.into_iter().zip(bound) {
+        for (argument, actual) in arguments.iter().zip(bound) {
             // An argument the call leaves out takes the default of its
-            // declaration (IEEE 1800 §13.5.4), and is missing without one.
+            // declaration (IEEE 1800 §13.5.3), and is missing without one.
+            let formal = &argument.name;
             let supplied = actual.and_then(|actual| actual.expr);
-            let Some(expr) = supplied.or(default) else {
+            let Some(expr) = supplied.or(argument.default) else {
                 valid = false;
                 self.error(
                     Code::Call,
@@ -2031,53 +2012,89 @@ impl Elaborator<'_> {
                 );
                 continue;
             };
-            if supplied.is_some() {
-                let takes = match direction {
-                    Direction::Output => "an output argument",
-                    Direction::Inout => "an inout argument",
-                    Direction::Ref => "a `ref` argument",
-                    Direction::Input => "",
-                };
-                match direction {
-                    // The actual is an expression a procedural assignment
-                    // can write (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5):
-                    // a name it cannot write is the assignment's error, and
-                    // the only one of the actual.
-                    Direction::Output | Direction::Inout => {
-                        if !self.check_writable_target(expr) {
-                            valid = false;
-                        } else if !self.is_lvalue(expr) {
-                            valid = false;
-                            self.actual_error(
-                                expr,
-                                Code::Call,
-                                format!(
-                                    "the actual of {takes} `{formal}` of the {the} `{name}` shall \
-                                     be an lvalue (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5.2)"
-                                ),
-                            );
-                        }
-                    }
-                    Direction::Ref if !self.names_object(expr) => {
-                        valid = false;
-                        self.actual_error(
-                            expr,
-                            Code::Call,
-                            format!(
-                                "the actual of {takes} `{formal}` of the {the} `{name}` shall be a \
-                                 variable (IEEE 1800 §13.5.2)"
-                            ),
-                        );
-                    }
-                    Direction::Ref if !self.const_ref_formals.contains(&object) => {
-                        self.pass_by_ref(expr);
-                    }
-                    _ => {}
-                }
+            // The actual of an `output`, an `inout` or a `ref` argument is
+            // checked as §13.5 gives it, the one the call writes and the
+            // default the call passes alike: the compiler inserts the
+            // default where the call leaves the argument out (§13.5.3).
+            if !self.check_driven_actual(argument, expr, supplied.is_some(), the, name) {
+                valid = false;
             }
             ordered.push(expr);
         }
         valid.then_some(ordered)
+    }
+
+    /// Checks the actual of an argument of an `output`, an `inout` or a
+    /// `ref` direction as IEEE 1800 §13.5 gives it, and returns whether it
+    /// stands. `written` says whether the call writes the actual or passes
+    /// the default of the declaration in its place, as it does when it
+    /// leaves the argument out (§13.5.3); a default no call passes is not
+    /// read. The actual of an output or an inout is an expression a
+    /// procedural assignment can write (IEEE 1364-2005 §10.2.2; IEEE 1800
+    /// §13.5.1): a name it cannot write is the assignment's error, and the
+    /// only one of the actual. The actual of a `ref` is a variable (IEEE
+    /// 1800 §13.5.2). `called` is how the call writes the subroutine.
+    fn check_driven_actual(
+        &mut self,
+        argument: &Argument,
+        expr: ExprId,
+        written: bool,
+        the: &str,
+        called: &str,
+    ) -> bool {
+        let takes = match argument.direction {
+            Direction::Output => "an output argument",
+            Direction::Inout => "an inout argument",
+            Direction::Ref => "a `ref` argument",
+            Direction::Input => return true,
+        };
+        let formal = &argument.name;
+        // A default stands in the header of the subroutine, not at the call.
+        let which = if written { "the actual" } else { "the default" };
+        let of = format!("{which} of {takes} `{formal}` of the {the} `{called}`");
+        match argument.direction {
+            Direction::Output | Direction::Inout => {
+                if !self.check_writable_target(expr) {
+                    return false;
+                }
+                if self.is_lvalue(expr) {
+                    return true;
+                }
+                let clause = if written {
+                    "IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5.2"
+                } else {
+                    "IEEE 1800 §13.5.1, §13.5.3"
+                };
+                self.actual_error(
+                    expr,
+                    Code::Call,
+                    format!("{of} shall be an lvalue ({clause})"),
+                );
+                false
+            }
+            // The actual of a `ref` is a variable; a select of bits of one
+            // is no whole object.
+            Direction::Ref if !self.names_object(expr) => {
+                let clause = if written {
+                    "IEEE 1800 §13.5.2"
+                } else {
+                    "IEEE 1800 §13.5.2, §13.5.3"
+                };
+                self.actual_error(
+                    expr,
+                    Code::Call,
+                    format!("{of} shall be a variable ({clause})"),
+                );
+                false
+            }
+            Direction::Ref => {
+                if !self.const_ref_formals.contains(&argument.object) {
+                    self.pass_by_ref(expr);
+                }
+                true
+            }
+            Direction::Input => true,
+        }
     }
 
     /// A `return` statement (IEEE 1800 §12.8, §9.3.2): it ends the

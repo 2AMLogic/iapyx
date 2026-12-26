@@ -37107,39 +37107,279 @@ fn a_trailing_comma_in_a_constant_function_call_is_an_argument_the_call_leaves_o
     }
 }
 
-/// A default value of an `output`, an `inout` or a `ref` argument is
-/// reported where it is written as not elaborated yet, and the argument is
-/// declared. Read as Verilog-2005, a default value is a syntax error at
-/// the default, as Icarus Verilog 13.0 refuses it. A default that names
-/// nothing is an error at the name when a call reaches the subroutine, and
-/// is not reported when none does; one that names a variable declared
-/// after it is an error at the name, as a statement of the body is.
+/// A default value of an `output`, an `inout` or a `ref` argument (IEEE
+/// 1800 §13.5.3) is lowered once per declaration in the scope of the
+/// subroutine, as the default of an input is, where each was reported as
+/// not elaborated yet: `Argument::default` holds it, and a call that
+/// leaves the argument out passes it, by position, `t1()`, with an empty
+/// argument, `t1(, 2)`, with an empty named one, `t1(.o())`, and when the
+/// call names its other arguments, `t1(.n(3))`, in a process, in the body
+/// of a task a call reaches, in a function and through a hierarchy. A call
+/// that gives the argument passes what it writes. What the call then does
+/// with the actual is for the kernel.
 #[test]
-fn a_default_value_that_is_not_read_or_names_nothing_is_reported_where_it_is_written() {
-    for declaration in [
-        "task automatic t(output int q = 5, input int n); q = n; endtask",
-        "task automatic t(inout int q = 5); q = q + 1; endtask",
-        "task automatic t(ref int q = 5); q = q + 1; endtask",
+fn a_default_value_of_an_output_an_inout_or_a_ref_argument_is_passed_by_a_call_that_omits_it() {
+    let found = systemverilog(concat!(
+        "module child;\n",
+        "  logic a;\n",
+        "  task automatic t (output o = a);\n",
+        "    #1 o = 1'b1;\n",
+        "  endtask\n",
+        "endmodule\n",
+        "module top;\n",
+        "  logic a, w;\n",
+        "  int m, q1, q2, q3, q4;\n",
+        "  child u();\n",
+        "  task automatic t1 (output o = a, input int n = 1);\n",
+        "    #1 o = 1'b1;\n",
+        "  endtask :t1\n",
+        "  task automatic t3 (inout io = w);\n",
+        "    #1 io = ~io;\n",
+        "  endtask :t3\n",
+        "  task automatic r (ref int q = m);\n",
+        "    q = q + 1;\n",
+        "  endtask\n",
+        "  task automatic k (output int q = m, input int n = 7);\n",
+        "    q = n;\n",
+        "  endtask\n",
+        "  task automatic nested ();\n",
+        "    k();\n",
+        "    k(q1, 2);\n",
+        "  endtask\n",
+        "  function automatic int f(input int n = 1, output int o = m);\n",
+        "    return n;\n",
+        "  endfunction\n",
+        "  initial begin\n",
+        "    t1();\n",
+        "    t1(, 2);\n",
+        "    t1(.n(3));\n",
+        "    t1(.o());\n",
+        "    t3();\n",
+        "    r();\n",
+        "    k();\n",
+        "    k(q2, 2);\n",
+        "    q3 = f();\n",
+        "    q4 = f(.n(2));\n",
+        "    u.t();\n",
+        "    nested();\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let design = &found.design;
+    // The declaration holds its default, lowered in the scope of the
+    // subroutine: it names the object of the instance that declares it.
+    for (name, direction, text, path) in [
+        ("t1", Direction::Output, "a", "top.a"),
+        ("t3", Direction::Inout, "w", "top.w"),
+        ("r", Direction::Ref, "m", "top.m"),
     ] {
-        let found = systemverilog(&format!(
-            "module top;\n  int q;\n  {declaration}\n  initial t(q);\nendmodule\n"
-        ));
-        let reported: Vec<Section> = found.unsupported().collect();
-        assert_eq!(
-            reported,
-            [Section::TasksFunctions],
-            "{declaration}\n{}",
-            found.render()
-        );
-        assert!(
-            found
-                .render()
-                .contains("a default value of an `output`, an `inout` or a `ref` argument"),
-            "{declaration}\n{}",
-            found.render()
-        );
-        assert!(!found.design.is_complete());
+        let (declared, _) = subroutine(&found, name);
+        assert_eq!(declared.arguments[0].direction, direction, "{name}");
+        let default = declared.arguments[0]
+            .default
+            .unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(design.expr_text(default), text, "{name}");
+        assert_eq!(path_of(&found, default), path, "{name}");
     }
+    let (t1, _) = subroutine(&found, "t1");
+    let defaults = [
+        t1.arguments[0].default.expect("the default of `o`"),
+        t1.arguments[1].default.expect("the default of `n`"),
+    ];
+    let (_, body) = procedural(&found, "top", 0);
+    let calls = calls_in(&found, body);
+    let wanted: Vec<(&str, Vec<&str>)> = [
+        ("t1", vec!["a", "1"]),
+        ("t1", vec!["a", "2"]),
+        ("t1", vec!["a", "3"]),
+        ("t1", vec!["a", "1"]),
+        ("t3", vec!["w"]),
+        ("r", vec!["m"]),
+        ("k", vec!["m", "7"]),
+        ("k", vec!["q2", "2"]),
+        ("f", vec!["1", "m"]),
+        ("f", vec!["2", "m"]),
+        ("t", vec!["a"]),
+        ("nested", vec![]),
+    ]
+    .into_iter()
+    .collect();
+    let printed: Vec<(&str, Vec<&str>)> = calls
+        .iter()
+        .map(|(name, actuals)| (name.as_str(), actuals.iter().map(String::as_str).collect()))
+        .collect();
+    assert_eq!(printed, wanted, "{}", found.render());
+    // A call that omits the argument passes the default the declaration
+    // holds, and its text prints the default.
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("the process is a block");
+    };
+    let (called, actuals) = callee_of(&found, call_of(&found, stmts[0]));
+    assert_eq!(design.subroutine(called).name, "t1");
+    assert_eq!(actuals, defaults);
+    let (called, actuals) = callee_of(&found, call_of(&found, stmts[1]));
+    assert_eq!(design.subroutine(called).name, "t1");
+    assert_eq!(actuals[0], defaults[0]);
+    assert_eq!(design.expr_text(actuals[1]), "2");
+    assert_eq!(design.stmt_text(stmts[0]), "t1(a, 1);");
+    assert_eq!(design.stmt_text(stmts[1]), "t1(a, 2);");
+    assert_eq!(design.stmt_text(stmts[3]), "t1(a, 1);");
+    assert_eq!(design.stmt_text(stmts[6]), "k(m, 7);");
+    assert_eq!(design.stmt_text(stmts[8]), "q3 = f(1, m);");
+    // Through a hierarchy, the default names the object of the instance
+    // its path leads to, the one the task is declared in.
+    let (called, actuals) = callee_of(&found, call_of(&found, stmts[10]));
+    assert_eq!(design.subroutine(called).name, "t");
+    assert_eq!(path_of(&found, actuals[0]), "top.u.a");
+    // In the body of a task a call reaches, the calls are lowered as they
+    // are in a process.
+    let (nested, nested_id) = subroutine(&found, "nested");
+    let inner = calls_in(&found, nested.body.expect("`nested` is reached"));
+    assert_eq!(design.subroutine(nested_id).name, "nested");
+    assert_eq!(
+        inner,
+        [
+            ("k".to_owned(), vec!["m".to_owned(), "7".to_owned()]),
+            ("k".to_owned(), vec!["q1".to_owned(), "2".to_owned()])
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// The call a statement makes, as a statement or as the right side of an
+/// assignment.
+fn call_of(found: &Elaborated, id: StmtId) -> ExprId {
+    match &stmt(found, id).kind {
+        StmtKind::Assign { rhs, .. } => *rhs,
+        StmtKind::Call { call } => *call,
+        kind => panic!("{kind:?} is no call"),
+    }
+}
+
+/// A default of an `output`, an `inout` or a `ref` argument is checked as
+/// an actual of its direction is where a call passes it (IEEE 1800 §13.5.1,
+/// §13.5.2, §13.5.3): the default of an output or an inout shall be an
+/// lvalue and the default of a `ref` a variable, and a constant is an
+/// error at the default, with the name the call writes in the words. A
+/// name it cannot write is the assignment's error. A default no call
+/// passes is not read (§13.5.3): a call that gives the argument reports
+/// nothing, and a subroutine no call reaches neither.
+#[test]
+fn a_default_of_an_output_an_inout_or_a_ref_argument_is_checked_where_a_call_passes_it() {
+    // The declaration, the call that passes the default, and the column and
+    // the message of the error at the default. Each declaration stands on
+    // line 4, after the parameter the last one reads.
+    type Case<'a> = (&'a str, &'a str, u32, &'a str);
+    let cases: [Case<'_>; 4] = [
+        (
+            "task automatic bad (output int q = 5, input int n = 7); q = n; endtask",
+            "bad(, 1);",
+            38,
+            "the default of an output argument `q` of the task `bad` shall be an lvalue \
+             (IEEE 1800 §13.5.1, §13.5.3)",
+        ),
+        (
+            "task automatic u (inout int q = 5); q = q + 1; endtask",
+            "u();",
+            35,
+            "the default of an inout argument `q` of the task `u` shall be an lvalue \
+             (IEEE 1800 §13.5.1, §13.5.3)",
+        ),
+        (
+            "task automatic r (ref int q = 5); q = q + 1; endtask",
+            "r();",
+            33,
+            "the default of a `ref` argument `q` of the task `r` shall be a variable \
+             (IEEE 1800 §13.5.2, §13.5.3)",
+        ),
+        (
+            "task automatic p (output int q = P); q = 1; endtask",
+            "p();",
+            36,
+            "`P` is a parameter and cannot be written",
+        ),
+    ];
+    for (declaration, call, column, message) in cases {
+        let program = format!(
+            "module top;\n  parameter P = 1;\n  int q2;\n  {declaration}\n  initial {call}\n\
+             endmodule\n"
+        );
+        let found = systemverilog(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:4:{column}: {message}")],
+            "{call}: {}",
+            found.render()
+        );
+        assert!(found.has_errors(), "{call}");
+        // No call reaches the subroutine: the default is not read.
+        let program =
+            format!("module top;\n  parameter P = 1;\n  int q2;\n  {declaration}\nendmodule\n");
+        let found = systemverilog(&program);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+    }
+    // A call that gives the argument passes what it writes, and the default
+    // no call passes is not read.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int q2;\n",
+        "  task automatic bad (output int q = 5, input int n = 7); q = n; endtask\n",
+        "  task automatic u (inout int q = 5); q = q + 1; endtask\n",
+        "  task automatic r (ref int q = 5); q = q + 1; endtask\n",
+        "  initial begin bad(q2, 1); u(q2); r(q2); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    // Through a hierarchy, the words name the path the call writes.
+    let found = systemverilog(concat!(
+        "module child;\n",
+        "  task automatic bad (output int q = 5, input int n = 7); q = n; endtask\n",
+        "endmodule\n",
+        "module top; child u(); initial u.bad(, 1); endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:2:38: the default of an output argument `q` of the task `u.bad` shall be \
+          an lvalue (IEEE 1800 §13.5.1, §13.5.3)"
+        ],
+        "{}",
+        found.render()
+    );
+    // An argument a call leaves out and that has no default is missing,
+    // whatever the directions of the others.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int q2;\n",
+        "  task automatic t (output int q = q2, input int n);\n",
+        "    q = n;\n",
+        "  endtask\n",
+        "  initial t();\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:6:11: the argument `n` of the task `t` is not given by the call"],
+        "{}",
+        found.render()
+    );
+}
+
+/// A default value of an argument is read for every direction, an
+/// `output`, an `inout` and a `ref` included
+/// ([`a_default_value_of_an_output_an_inout_or_a_ref_argument_is_passed_by_a_call_that_omits_it`]).
+/// Read as Verilog-2005, a default value is a syntax error at the default,
+/// as Icarus Verilog 13.0 refuses it. A default that names nothing is an
+/// error at the name when a call reaches the subroutine, and is not
+/// reported when none does; one that names a variable declared after it is
+/// an error at the name, as a statement of the body is.
+#[test]
+fn a_default_value_that_names_nothing_is_reported_when_a_call_reaches_the_subroutine() {
     let requires = "a default value of an argument requires SystemVerilog (IEEE 1364-2005 \
                     A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5)";
     // A function a call reaches, a task none reaches and a port of a body.
@@ -37161,6 +37401,19 @@ fn a_default_value_that_is_not_read_or_names_nothing_is_reported_where_it_is_wri
                 "  endtask\n",
             ),
             vec![(4, 15, "1")],
+        ),
+        // The default of an `output` or of an `inout` argument alike.
+        (
+            concat!(
+                "  task automatic t (output q = 1, input n = 2);\n",
+                "    q = n;\n",
+                "  endtask\n",
+                "  task automatic u (inout q = 3);\n",
+                "    q = q + 1;\n",
+                "  endtask\n",
+                "  initial u();\n",
+            ),
+            vec![(3, 32, "1"), (3, 45, "2"), (6, 31, "3")],
         ),
     ] {
         let found = plain(&format!("module top;\n  reg [7:0] r;\n{items}endmodule\n"));
@@ -37197,6 +37450,39 @@ fn a_default_value_that_is_not_read_or_names_nothing_is_reported_where_it_is_wri
     let uncalled = systemverilog(&format!("{declarations}endmodule\n"));
     assert!(uncalled.diagnostics.is_empty(), "{}", uncalled.render());
     assert!(uncalled.design.is_complete());
+    // So is the default of an `output`, of an `inout` or of a `ref`
+    // argument: when a call passes it, the name is reported, with the
+    // direction's error on the unread default.
+    for (declaration, column, direction) in [
+        ("output q = nosuch", 31, "an output argument"),
+        ("inout q = nosuch", 30, "an inout argument"),
+        ("ref int q = nosuch", 32, "a `ref` argument"),
+    ] {
+        let declarations =
+            format!("module top;\n  task automatic t({declaration}); q = 1; endtask\n");
+        let called = systemverilog(&format!("{declarations}  initial t();\nendmodule\n"));
+        let rule = if direction == "a `ref` argument" {
+            "shall be a variable (IEEE 1800 §13.5.2, §13.5.3)"
+        } else {
+            "shall be an lvalue (IEEE 1800 §13.5.1, §13.5.3)"
+        };
+        assert_eq!(
+            problems(&called, Severity::Error),
+            [
+                format!("top.sv:2:{column}: the default of {direction} `q` of the task `t` {rule}"),
+                format!("top.sv:2:{column}: nothing declares `nosuch`"),
+            ],
+            "{declaration}: {}",
+            called.render()
+        );
+        let uncalled = systemverilog(&format!("{declarations}endmodule\n"));
+        assert!(
+            uncalled.diagnostics.is_empty(),
+            "{declaration}: {}",
+            uncalled.render()
+        );
+        assert!(uncalled.design.is_complete(), "{declaration}");
+    }
     // A default names nothing before its declaration, as a statement of
     // the body does: a variable of the body and one of the module declared
     // after the default are errors at the name.
