@@ -137,14 +137,13 @@ fn body_ports(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
         .flat_map(|item| item.child_nodes(TF_PORT))
 }
 
-/// The default value a port of the body of a task or a function writes,
-/// `input a = 1;`: the expression after its `=`. The parser of IEEE 1800
-/// keeps the name and the value in an item of the declaration, and the one
-/// of Verilog-2005 writes the expression after the name.
-fn written_default(port: &SyntaxNode) -> Option<SyntaxNode> {
-    ast::TfPort::cast(port.clone())
-        .and_then(|port| port.default_value())
-        .or_else(|| ast::exprs(port).last())
+/// The parser keeps a rejected default inside the SystemVerilog declarator
+/// or directly on the Verilog-2005 port.
+fn rejected_port_default(port: &SyntaxNode) -> Option<SyntaxNode> {
+    port.child_node(DECL_ITEM)
+        .as_ref()
+        .unwrap_or(port)
+        .child_node(REJECTED_PORT_DEFAULT)
 }
 
 /// What the body declares its ports in: a task, a function or a
@@ -349,10 +348,8 @@ impl Elaborator<'_> {
     /// expression (IEEE 1800-2017 A.2.3, A.2.7), allows a default in a
     /// declaration of the ANSI style alone (§13.5.3). Icarus
     /// Verilog refuses it where Verilator reads the declaration and takes
-    /// no default from it. The parser reads the value as an expression
-    /// after the name of the port, and lowering read none of it: the
-    /// argument stood without a default, and a call that left it out was
-    /// refused at the call. Each port is reported once. As for a default of
+    /// no default from it. The rejected expression supplies the location
+    /// of the diagnostic. Each port is reported once. As for a default of
     /// Verilog-2005 ([`Self::refuse_verilog_2005_defaults`]), the error is
     /// of the text and not of the design, so each task and function a file
     /// writes is checked, once: in a generate branch the design does not
@@ -361,7 +358,7 @@ impl Elaborator<'_> {
     pub(super) fn refuse_body_port_defaults(&mut self, node: &SyntaxNode) {
         let (what, _) = body_kind(node);
         for port in body_ports(node) {
-            if let Some(written) = written_default(&port) {
+            if let Some(written) = rejected_port_default(&port) {
                 let at = self.loc(&written);
                 self.error(
                     Code::Syntax,
@@ -396,7 +393,7 @@ impl Elaborator<'_> {
             .child_nodes(ARG_LIST)
             .flat_map(|list| list.child_nodes(TF_PORT))
         {
-            if let Some(written) = ast::exprs(&port).last() {
+            if let Some(written) = rejected_port_default(&port) {
                 let at = self.loc(&written);
                 self.error(
                     Code::Syntax,
@@ -1218,7 +1215,9 @@ impl Elaborator<'_> {
             },
             None => {
                 let scan = self.scan(&syntax);
-                let written = syntax.children().filter(|part| part.kind() != DECL_ITEM);
+                let written = syntax
+                    .children()
+                    .filter(|part| !matches!(part.kind(), DECL_ITEM | REJECTED_PORT_DEFAULT));
                 let evaluated =
                     !(scan.takes_type_from_typing() && self.names_undeclared(ctx, written, body));
                 let view = if evaluated {

@@ -38249,8 +38249,80 @@ fn a_default_value_of_a_port_of_the_body_is_a_syntax_error_at_the_default() {
     );
 }
 
-/// A default value after a port of the body is a rule of the grammar,
-/// which applies to a declaration elaboration never reaches: in a generate
+#[test]
+fn a_constant_call_cannot_use_a_default_written_on_a_body_port() {
+    for (language, file) in [
+        (Language::SystemVerilog, "top.sv"),
+        (Language::Verilog2005, "top.v"),
+    ] {
+        for (written, call, expected) in [
+            ("7", "f()", None),
+            ("MISSING", "f(5)", Some(Const::int(5, 32, true))),
+            // The constant function's named block must not be resolved in the
+            // rejected initializer, including when the call is short-circuited.
+            ("work", "0 && f(5)", Some(Const::int(0, 1, false))),
+        ] {
+            let source = format!(
+                "module top;\n  function integer f;\n    input integer a = {written};\n    \
+                 begin : work f = a; end\n  endfunction\n  localparam P = {call};\nendmodule\n"
+            );
+            let found = match language {
+                Language::SystemVerilog => systemverilog(&source),
+                Language::Verilog2005 => plain(&source),
+            };
+            let mut errors = vec![format!(
+                "{file}:3:23: a port the body of a function declares takes no default value \
+                 (IEEE 1364-2005 A.2.4, A.2.5; IEEE 1800-2017 §13.5.3)"
+            )];
+            if expected.is_none() {
+                errors.push(format!("{file}:6:18: `f` takes 1 argument, not 0"));
+            }
+            assert_eq!(problems(&found, Severity::Error), errors, "{source}");
+            let ObjKind::Param { value, .. } = &found.design.object(object(&found, "top.P")).kind
+            else {
+                panic!("expected a parameter");
+            };
+            assert_eq!(*value, expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn a_verilog_port_type_is_not_a_default_value() {
+    // In 1364-2005 mode, the parser records the type name as a PATH_EXPR.
+    for (ports, default) in [
+        ("input logic [3:0] a", None),
+        ("input logic [3:0] a = 3", Some("3")),
+        ("input logic [3:0] a, b = \"str\"", Some("\"str\"")),
+    ] {
+        for (task, message) in [
+            (
+                format!("task t; {ports};"),
+                "a port the body of a task declares takes no default value",
+            ),
+            (
+                format!("task t({ports});"),
+                "a default value of an argument requires SystemVerilog",
+            ),
+        ] {
+            let source = format!("module top; {task} ; endtask endmodule");
+            let found = plain(&source);
+            let reported = found
+                .diagnostics
+                .iter()
+                .filter(|d| d.message.contains("default value"))
+                .map(|d| {
+                    assert!(d.message.starts_with(message), "{}", found.render());
+                    found.design.sources().text(d.loc.unwrap()).unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(reported.as_slice(), default.as_slice(), "{source}");
+        }
+    }
+}
+
+/// The restriction on body-port defaults also applies to a declaration
+/// elaboration never reaches (IEEE 1800-2017 §13.5.3): in a generate
 /// branch the design does not take, in a loop that runs no iteration, in
 /// a definition no instance reaches, and in a class, a package or a
 /// checker. The default is reported once, at the value, wherever the
@@ -38657,8 +38729,8 @@ fn an_initializer_that_names_nothing_or_a_later_variable_is_reported_at_the_name
 /// is reported once in a branch of a generate construct the design takes or
 /// not, in a module no instance reaches, in one two instances share, and
 /// whether or not a call reaches the subroutine. Icarus Verilog 13.0 refuses
-/// each. IEEE 1800 reads every one of them but a default after a port of the
-/// body, which its grammar refuses as well.
+/// each. IEEE 1800-2017 §13.5.3 restricts port defaults to ANSI-style
+/// declarations. The other forms here are legal in SystemVerilog.
 #[test]
 fn verilog_2005_defaults_and_initializers_are_reported_wherever_they_are_written() {
     const DEFAULT: &str = "a default value of an argument requires SystemVerilog (IEEE 1364-2005 \
@@ -38780,8 +38852,7 @@ fn verilog_2005_defaults_and_initializers_are_reported_wherever_they_are_written
             for subroutine in found.design.subroutines() {
                 assert!(subroutine.initializers.is_empty(), "{place}\n{program}");
             }
-            // IEEE 1800 reads each but a default after a port of the body,
-            // which its grammar refuses as well.
+            // Only the body-port default is still an error under §13.5.3.
             let found = systemverilog(&program);
             let kept: Vec<String> = at
                 .iter()
