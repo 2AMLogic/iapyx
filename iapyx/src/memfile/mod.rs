@@ -7,7 +7,7 @@
 //! the task makes, in order, with one diagnostic for each rule the file or
 //! the call breaks. A diagnostic that is a warning leaves the words already
 //! read where they are; one that is an error ends the load where it stands.
-//! [`write`] takes the words of a memory and returns the text
+//! [`write()`] takes the words of a memory and returns the text
 //! `$writememb` or `$writememh` writes for them, which [`read`] loads back
 //! into the same words.
 //!

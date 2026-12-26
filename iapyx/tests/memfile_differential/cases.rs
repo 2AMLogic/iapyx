@@ -3,16 +3,22 @@
 //! both references and `iapyx::memfile`.
 //!
 //! A case whose `differs` is set loads something else in the reference it
-//! names, for the reason it gives: the differential test accepts the
-//! difference only under that reason, and fails when no case needs a reason.
+//! names. Each record gives the address and both expected values.
 //! A case whose `stops` is set ends the run of the reference it names with an
 //! error; the differential test runs each of them alone and checks that it
 //! does.
 
 use std::path::{Path, PathBuf};
 
-use iapyx::memfile::{read, write, Base, Diagnostic, Memory};
+use iapyx::memfile::{read, write, Base, Memory};
 use iapyx_value::Vec4;
+
+struct Difference {
+    simulator: &'static str,
+    reason: &'static str,
+    /// (address, iapyx word, reference word), with words in hexadecimal.
+    words: &'static [(i64, u128, u128)],
+}
 
 pub struct Case {
     pub name: &'static str,
@@ -25,7 +31,7 @@ pub struct Case {
     pub start: Option<i64>,
     pub finish: Option<i64>,
     /// The reference that loads something else here, and why.
-    pub differs: Option<(&'static str, &'static str)>,
+    differs: Option<Difference>,
     /// The reference that stops its run here, and why.
     pub stops: Option<(&'static str, &'static str)>,
 }
@@ -46,7 +52,7 @@ fn case(name: &'static str, range: (i64, i64), width: u32, base: Base, text: Str
 }
 
 /// A file of hexadecimal digits for eight bits at `[0:3]`.
-fn hex(name: &'static str, text: &str) -> Case {
+pub(super) fn hex(name: &'static str, text: &str) -> Case {
     case(name, (0, 3), 8, Base::Hex, text.to_owned())
 }
 
@@ -72,8 +78,17 @@ impl Case {
         self
     }
 
-    fn differs(mut self, simulator: &'static str, why: &'static str) -> Case {
-        self.differs = Some((simulator, why));
+    fn differs(
+        mut self,
+        simulator: &'static str,
+        reason: &'static str,
+        words: &'static [(i64, u128, u128)],
+    ) -> Case {
+        self.differs = Some(Difference {
+            simulator,
+            reason,
+            words,
+        });
         self
     }
 
@@ -84,7 +99,7 @@ impl Case {
 
     /// The memory of the case for the reader. Verilator's elements hold two
     /// states whatever their type (IEEE 1800-2017 §21.4.2, applied to all).
-    pub fn memory(&self, simulator: &str) -> Memory {
+    fn memory(&self, simulator: &str) -> Memory {
         Memory {
             range: self.range,
             width: self.width,
@@ -105,9 +120,9 @@ impl Case {
         dir.join(format!("case{index}.dat"))
     }
 
-    /// The file the reference writes the memory to, in `dir`.
-    pub fn output(&self, dir: &Path, index: usize) -> PathBuf {
-        dir.join(format!("out{index}.dat"))
+    /// The output filename relative to each simulator's working directory.
+    pub fn output(index: usize) -> PathBuf {
+        PathBuf::from(format!("out{index}.dat"))
     }
 
     /// The element type as the declaration writes it.
@@ -148,28 +163,45 @@ impl Case {
         )
     }
 
-    /// The words of the memory after the load, from the lowest address up,
-    /// and the diagnostics of the load.
-    pub fn loaded(&self, memory: &Memory) -> (Vec<Vec4>, Vec<Diagnostic>) {
+    /// The reference's expected memory. Check iapyx's side of each recorded
+    /// disagreement before substituting the reference's word at that address.
+    pub fn expected_words(&self, simulator: &str) -> Vec<Vec4> {
         let (low, high) = self.addresses();
         let mut words: Vec<Vec4> = (low..=high).map(|a| self.preload(a)).collect();
-        let load = read(&self.text, memory, self.base, self.start, self.finish);
-        for (address, value) in &load.writes {
-            if let Some(word) = words.get_mut((address - low) as usize) {
-                *word = value.clone();
+        let load = read(
+            &self.text,
+            &self.memory(simulator),
+            self.base,
+            self.start,
+            self.finish,
+        );
+        for (address, value) in load.writes {
+            words[(address - low) as usize] = value;
+        }
+        if let Some(record) = self.differs.as_ref().filter(|r| r.simulator == simulator) {
+            for &(address, ours, theirs) in record.words {
+                let word = &mut words[(address - low) as usize];
+                assert_eq!(
+                    *word,
+                    Vec4::from_u128(self.width, ours),
+                    "{} at {address}: expected iapyx's recorded word for {}",
+                    self.name,
+                    record.reason
+                );
+                assert_ne!(
+                    ours, theirs,
+                    "redundant difference at {address} in {}",
+                    self.name
+                );
+                *word = Vec4::from_u128(self.width, theirs);
             }
         }
-        (words, load.diagnostics)
+        words
     }
 
     /// The text `$writememh` or `$writememb` writes for `words`.
     pub fn written(&self, words: &[Vec4]) -> String {
-        write(words, self.addresses().0, self.base, None, None)
-            .0
-            .lines()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-            .join("\n")
+        write(words, self.addresses().0, self.base, None, None).0
     }
 
     /// The path as a Verilog string literal.
@@ -226,7 +258,7 @@ impl Case {
         }
         out.push_str(&format!(
             "{indent}{}\n",
-            self.writer(&self.output(dir, index), name)
+            self.writer(&Self::output(index), name)
         ));
         out
     }
@@ -258,6 +290,16 @@ pub mod stops {
     pub const DIGIT: &str = "a character that is not a digit of the base";
     pub const NEGATIVE: &str = "a range with a negative address";
     pub const UNKNOWN_ADDRESS: &str = "an unknown digit in an address";
+}
+
+pub(super) fn outside_call_range() -> Case {
+    hex("an address outside the range of the call", "@0 11 @3 22")
+        .call(Some(1), Some(2))
+        .differs(
+            "verilator",
+            differs::CALL_RANGE,
+            &[(0, 0x5a, 0x11), (3, 0x59, 0x22)],
+        )
 }
 
 /// Every case, in the order the testbench numbers them.
@@ -364,24 +406,37 @@ pub fn cases() -> Vec<Case> {
         )
         .call(Some(5), Some(6)),
         // Where Verilator loads something else.
-        hex("an address outside the range of the call", "@0 11 @3 22")
-            .call(Some(1), Some(2))
-            .differs("verilator", differs::CALL_RANGE),
+        outside_call_range(),
         hex("an address below the start of the call", "@0 11")
             .call(Some(1), None)
-            .differs("verilator", differs::CALL_RANGE),
+            .differs("verilator", differs::CALL_RANGE, &[(0, 0x5a, 0x11)]),
         hex("a word past the finish of the call", "@2 11 22")
             .call(Some(1), Some(2))
-            .differs("verilator", differs::PAST_FINISH),
-        hex("an address that nothing follows", "@ 2 11 22").differs("verilator", differs::BARE_AT),
+            .differs("verilator", differs::PAST_FINISH, &[(3, 0x59, 0x22)]),
+        hex("an address that nothing follows", "@ 2 11 22").differs(
+            "verilator",
+            differs::BARE_AT,
+            &[(0, 0x5a, 0x02), (1, 0x5b, 0x11), (2, 0x58, 0x22)],
+        ),
         hex(
             "a comment after an address sign",
             "11 @/*a*/2 22 @3/*b*/\n33",
         )
-        .differs("verilator", differs::BARE_AT),
-        hex("an underscore in an address", "@_2 11 @1_ 22")
-            .differs("verilator", differs::UNDERSCORE),
-        hex("a slash", "11/1 22").differs("verilator", differs::SLASH),
+        .differs(
+            "verilator",
+            differs::BARE_AT,
+            &[(0, 0x11, 0x02), (1, 0x5b, 0x22), (3, 0x59, 0x33)],
+        ),
+        hex("an underscore in an address", "@_2 11 @1_ 22").differs(
+            "verilator",
+            differs::UNDERSCORE,
+            &[(1, 0x5b, 0x22), (2, 0x58, 0x11)],
+        ),
+        hex("a slash", "11/1 22").differs(
+            "verilator",
+            differs::SLASH,
+            &[(1, 0x5b, 0x01), (2, 0x58, 0x22)],
+        ),
         // Where Verilator stops its run.
         hex("more words than addresses", "11 22 33 44 55").stops("verilator", stops::PAST_END),
         hex("more words than the call holds", "11 22 33 44")
@@ -418,7 +473,7 @@ pub fn cases() -> Vec<Case> {
             "@fffffffffffffffe 11",
         )
         .with_range((-2, 1))
-        .differs("iverilog", icarus::WRAPPED_ADDRESS)
+        .differs("iverilog", icarus::WRAPPED_ADDRESS, &[(-2, 0xa4, 0x11)])
         .stops("verilator", stops::NEGATIVE),
     ]
 }

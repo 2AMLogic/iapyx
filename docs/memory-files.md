@@ -89,10 +89,11 @@ Icarus Verilog writes the same text. A binary file keeps every bit.
 ## Where the references part
 
 The rows of loaded words and of stopped runs were read from the pinned
-references on 2026-12-25, and the differential test holds them: it fails
-when a case differs without a row and when a row excuses no case. The rows
-of diagnostics, and of the writer where its testbench does not go, were read
-the same day and nothing holds them but this table.
+references on 2026-12-25. For each loaded word that differs, the test pins
+the address and the expected values for both iapyx and the reference. It
+compares all other words directly, including those left at their preload.
+The rows of diagnostics, and of the writer where its testbench does not go,
+were read the same day and nothing holds them but this table.
 
 ### iapyx does not load what Icarus Verilog 13.0 loads
 
@@ -154,5 +155,6 @@ descending call, which is complete.
 | `x` and `z` | Written as `%h` and `%b` write them | The model is two-state and cannot hold them | Written as `%h` and `%b` write them |
 | An address of the call outside the memory | An error; writes no file | Clamps the range to the memory and writes what it can | An error; writes nothing |
 
-The differential test compares the writer's text with the file each reference
-writes, the comment lines of Icarus Verilog dropped.
+Each reference writes to its own directory. The test passes its expected
+memory to the iapyx writer and compares the resulting text with the file
+from that reference, dropping Icarus Verilog's address comments.

@@ -8,10 +8,9 @@
 //! the writer's text.
 //!
 //! Verilator holds two states in every element, so its expected words are
-//! the reader's with `x` and `z` read as 0. A case the table says makes
-//! Verilator load something else is accepted under that reason alone, and a
-//! reason no case needs fails the test. A case the table says ends Verilator's
-//! run is left out of the testbench and run alone, where the run has to fail.
+//! the reader's with `x` and `z` read as 0. Where a reference differs from
+//! iapyx, the case records both expected words at each affected address. A
+//! case that stops Verilator runs alone and must exit with a failure.
 //!
 //! A range declared `[N:0]` with no address in the call loads from address 0
 //! upwards, as IEEE 1364-2005 §17.2.1 decides. Reversed, the cases of a
@@ -26,7 +25,7 @@ mod differential_common;
 #[path = "../../tools/oracle/scratch.rs"]
 mod scratch;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -39,7 +38,7 @@ use scratch::Scratch;
 /// loaded, printed and written back. With `one`, a `+case=N` plus argument
 /// picks the one case to run, so that a run one case ends takes none of the
 /// others with it.
-fn module(table: &[Case], indices: &[usize], dir: &Path, one: bool) -> String {
+fn module(table: &[Case], indices: &[usize], inputs: &Path, one: bool) -> String {
     let mut source = String::from("`timescale 1ns/1ps\nmodule top;\n");
     for &index in indices {
         source.push_str(&table[index].declaration(&format!("m{index}")));
@@ -56,13 +55,13 @@ fn module(table: &[Case], indices: &[usize], dir: &Path, one: bool) -> String {
         source.push_str("    case (c)\n");
         for &index in indices {
             source.push_str(&format!("      {index}: begin\n"));
-            source.push_str(&table[index].body(index, &format!("m{index}"), dir, "        "));
+            source.push_str(&table[index].body(index, &format!("m{index}"), inputs, "        "));
             source.push_str("      end\n");
         }
         source.push_str("    endcase\n");
     } else {
         for &index in indices {
-            source.push_str(&table[index].body(index, &format!("m{index}"), dir, "    "));
+            source.push_str(&table[index].body(index, &format!("m{index}"), inputs, "    "));
         }
     }
     source.push_str("    $finish;\n  end\nendmodule\n");
@@ -135,10 +134,9 @@ fn run(simulator: &str, program: &Path, dir: &Path, case: Option<usize>) -> Outp
         command.arg("-n").arg(program);
         command
     } else {
-        let mut command = Command::new(program);
-        command.current_dir(dir);
-        command
+        Command::new(program)
     };
+    command.current_dir(dir);
     if let Some(case) = case {
         command.arg(format!("+case={case}"));
     }
@@ -168,34 +166,77 @@ fn printed(stdout: &[u8]) -> BTreeMap<(usize, i64), Vec4> {
     found
 }
 
-/// The file a reference wrote, its comment lines dropped: Icarus Verilog
-/// opens the file with the address of its first word as a comment.
-fn written(path: &Path) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    Some(
-        text.lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .map(|line| line.trim_end().to_owned())
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
+/// Write-back paths in the testbench are relative to this fresh directory.
+fn simulator_dir(root: &Path, simulator: &str) -> PathBuf {
+    let dir = root.join(simulator);
+    fs::create_dir(&dir).expect("a fresh simulator directory");
+    dir
+}
+
+fn compare_case(
+    simulator: &str,
+    dir: &Path,
+    index: usize,
+    case: &Case,
+    found: &BTreeMap<(usize, i64), Vec4>,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let words = case.expected_words(simulator);
+    let (low, high) = case.addresses();
+    for (address, expected) in (low..=high).zip(&words) {
+        match found.get(&(index, address)) {
+            Some(actual) if actual == expected => {}
+            Some(actual) => failures.push(format!(
+                "address {address}: expected {expected}, printed {actual}"
+            )),
+            None => failures.push(format!("no word printed for address {address}")),
+        }
+    }
+
+    let path = dir.join(Case::output(index));
+    match fs::read_to_string(&path) {
+        Ok(text) => {
+            // Icarus adds address comments. Keep every byte of the word lines.
+            let actual = if simulator == "iverilog" {
+                text.split_inclusive('\n')
+                    .filter(|line| !line.starts_with("//"))
+                    .collect()
+            } else {
+                text
+            };
+            let expected = case.written(&words);
+            if actual != expected {
+                failures.push(format!(
+                    "write-back: expected {expected:?}, read {actual:?}"
+                ));
+            }
+        }
+        Err(error) => failures.push(format!("could not read {}: {error}", path.display())),
+    }
+    failures
 }
 
 #[test]
 fn the_reader_loads_what_the_references_load() {
     let table = cases();
     let work = Scratch::new("iapyx-memfile", "differential");
-    let dir = work.path().to_path_buf();
+    let inputs = work.path();
     for (index, case) in table.iter().enumerate() {
-        fs::write(case.file(&dir, index), &case.text).expect("the memory file");
+        fs::write(case.file(inputs, index), &case.text).expect("the memory file");
     }
     let mut failures = Vec::new();
     for (simulator, _, version) in differential_common::references() {
         eprintln!("{simulator}: {version}");
+        let dir = simulator_dir(work.path(), simulator);
         let stops = |index: usize| table[index].stops.is_some_and(|(s, _)| s == simulator);
         let runs: Vec<usize> = (0..table.len()).filter(|&index| !stops(index)).collect();
         let halted: Vec<usize> = (0..table.len()).filter(|&index| stops(index)).collect();
-        let program = build(simulator, &dir, "runs", &module(&table, &runs, &dir, false));
+        let program = build(
+            simulator,
+            &dir,
+            "runs",
+            &module(&table, &runs, inputs, false),
+        );
         let out = run(simulator, &program, &dir, None);
         assert!(
             out.status.success(),
@@ -203,65 +244,18 @@ fn the_reader_loads_what_the_references_load() {
             text(&out)
         );
         let found = printed(&out.stdout);
-        let mut used: BTreeSet<&'static str> = BTreeSet::new();
-        let (mut compared, mut differed) = (0, 0);
         for &index in &runs {
             let case = &table[index];
-            let low = case.addresses().0;
-            let (ours, _) = case.loaded(&case.memory(simulator));
-            let mut difference = Vec::new();
-            for (offset, value) in ours.iter().enumerate() {
-                let address = low + offset as i64;
-                match found.get(&(index, address)) {
-                    None => failures.push(format!(
-                        "{simulator} case {index} `{}` prints nothing for the address {address}",
-                        case.name
-                    )),
-                    Some(theirs) if theirs == value => compared += 1,
-                    Some(theirs) => {
-                        difference.push(format!("{address}: iapyx {value}, {simulator} {theirs}"))
-                    }
-                }
+            for error in compare_case(simulator, &dir, index, case, &found) {
+                failures.push(format!("{simulator} case {index} `{}`: {error}", case.name));
             }
-            let expected = case.written(&ours);
-            match written(&case.output(&dir, index)) {
-                Some(back) if back == expected => {}
-                Some(back) => difference.push(format!(
-                    "written back: iapyx {expected:?}, {simulator} {back:?}"
-                )),
-                None => difference.push(format!("{simulator} wrote the memory to no file")),
-            }
-            if difference.is_empty() {
-                continue;
-            }
-            match case.differs.filter(|(s, _)| *s == simulator) {
-                Some((_, why)) => {
-                    used.insert(why);
-                    differed += 1;
-                    eprintln!("{simulator} case {index} `{}` differs: {why}", case.name);
-                }
-                None => failures.push(format!(
-                    "{simulator} case {index} `{}`: {}",
-                    case.name,
-                    difference.join("; ")
-                )),
-            }
-        }
-        let reasons: BTreeSet<&'static str> = table
-            .iter()
-            .filter_map(|case| case.differs)
-            .filter(|(s, _)| *s == simulator)
-            .map(|(_, why)| why)
-            .collect();
-        for stale in reasons.difference(&used) {
-            failures.push(format!("{simulator}: no case needs the record of {stale}"));
         }
         if !halted.is_empty() {
             let bench = build(
                 simulator,
                 &dir,
                 "halts",
-                &module(&table, &halted, &dir, true),
+                &module(&table, &halted, inputs, true),
             );
             for &index in &halted {
                 let out = run(simulator, &bench, &dir, Some(index));
@@ -276,10 +270,8 @@ fn the_reader_loads_what_the_references_load() {
             }
         }
         eprintln!(
-            "{simulator}: {} cases run, {compared} words the same, {differed} cases under {} \
-             records, {} cases stop the run",
+            "{simulator}: {} cases compared, {} cases stop the run",
             runs.len(),
-            used.len(),
             halted.len()
         );
     }
@@ -289,4 +281,57 @@ fn the_reader_loads_what_the_references_load() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+#[test]
+fn each_simulator_must_write_its_own_file() {
+    let case = cases::hex("four words", "11 22 33 44");
+    let work = Scratch::new("iapyx-memfile", "missing-writeback");
+    let icarus = simulator_dir(work.path(), "iverilog");
+    let found = printed(b"R 0 0 00010001\nR 0 1 00100010\nR 0 2 00110011\nR 0 3 01000100\n");
+    fs::write(
+        icarus.join(Case::output(0)),
+        "// 0x00000000\n11\n22\n33\n44\n",
+    )
+    .unwrap();
+    assert!(compare_case("iverilog", &icarus, 0, &case, &found).is_empty());
+
+    let verilator = simulator_dir(work.path(), "verilator");
+    let errors = compare_case("verilator", &verilator, 0, &case, &found);
+    assert!(
+        matches!(&errors[..], [error] if error.contains("out0.dat")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn a_recorded_difference_checks_printed_words_and_writeback_independently() {
+    let case = cases::outside_call_range();
+    let work = Scratch::new("iapyx-memfile", "recorded-difference");
+    let dir = work.path();
+    let path = dir.join(Case::output(0));
+    // Verilator writes 11 and 22 at addresses 0 and 3. 1 and 2 keep their preloads.
+    let mut found = printed(b"R 0 0 00010001\nR 0 1 01011011\nR 0 2 01011000\nR 0 3 00100010\n");
+    fs::write(&path, "11\n5b\n58\n22\n").unwrap();
+    assert!(compare_case("verilator", dir, 0, &case, &found).is_empty());
+
+    fs::write(&path, "11\nde\n58\n22\n").unwrap();
+    let errors = compare_case("verilator", dir, 0, &case, &found);
+    assert!(
+        matches!(&errors[..], [error] if error.contains("write-back")),
+        "{errors:?}"
+    );
+
+    fs::write(&path, "11\n5b\n58\n22\n").unwrap();
+    for address in [0, 1] {
+        let original = found
+            .insert((0, address), Vec4::from_u128(8, 0xde))
+            .unwrap();
+        let errors = compare_case("verilator", dir, 0, &case, &found);
+        assert!(
+            matches!(&errors[..], [error] if error.contains(&format!("address {address}"))),
+            "{errors:?}"
+        );
+        found.insert((0, address), original);
+    }
 }
