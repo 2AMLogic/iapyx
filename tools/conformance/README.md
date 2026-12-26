@@ -206,7 +206,10 @@ tools/conformance/conformance run --type preprocessing --name iapyx-preproc --st
 
 At the pinned revision all 100 pass; the `pinned-oracles` CI job runs this
 after fetching the suite. The same selection through `iverilog -E` and
-`verilator -E` passes 98 and 96.
+`verilator -E` passes 98 and 96. The pass rate of iapyx by clause, and its
+change from report to report, is kept in
+[`docs/status.md`](../../docs/status.md) by
+[`tools/status`](../status/README.md).
 
 ### The front end's tests
 
@@ -230,7 +233,10 @@ run takes an `--unsupported-regex`. A test the suite expects to be accepted
 is then `unsupported` when it waits on such a construct and a `fail` when
 iapyx rejects it. Neither run is `--strict`: elaboration does not read every
 construct yet, and what it reads is tracked by language section in
-[`docs/elaboration-coverage.md`](../../docs/elaboration-coverage.md).
+[`docs/elaboration-coverage.md`](../../docs/elaboration-coverage.md). The
+pass rate of iapyx by clause for both stages, and its change from report to
+report, is kept in [`docs/status.md`](../../docs/status.md) by
+[`tools/status`](../status/README.md).
 
 ### Elaboration's tests
 

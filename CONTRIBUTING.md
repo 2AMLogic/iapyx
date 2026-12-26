@@ -99,6 +99,13 @@ conformance suite, and
 preprocessor for one minute on each platform
 ([`tools/preproc-fuzz`](tools/preproc-fuzz/README.md)).
 
+One workflow runs only on `main` and by hand:
+[`.github/workflows/status.yml`](.github/workflows/status.yml) regenerates
+[`docs/status.md`](docs/status.md), the pass-rate report, after every push
+and offers a moved report as a pull request
+([`tools/status`](tools/status/README.md)); its tests run with the tools'
+tests in `oracles.yml`.
+
 A newer push to an open pull request cancels the run it supersedes. The
 vendored tool trees `.loom/`, `.claude/`, `.codex/` and `.agents/` are
 outside the Cargo workspace (`workspace.exclude` in `Cargo.toml`), so the
