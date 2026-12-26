@@ -578,7 +578,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   read at `P` in all three.
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records how the pinned references handle each call.
-  A default on an `output`, an `inout` or a `ref` argument is not read. A
+  A default on an `output`, an `inout` or a `ref` argument is read as the
+  default of an input is (IEEE 1800 §13.5.3), and a call that leaves the
+  argument out passes it as its actual; where a call passes it, the
+  default is checked as an actual of its direction is (§13.5.1, §13.5.2),
+  so a constant in place of an lvalue or of a variable is an error at the
+  default, and a default no call passes is not read. A
   variable or an event the body declares is an object of the scope of the
   subroutine, `top.f.c` for a `c` declared in `f`. An initializer of a
   variable the body declares, `int c = 0`, is the blocking assignment the
@@ -645,7 +650,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   a call with no arguments. A named argument binds to the argument of its
   name, and the call holds its actuals in the order the declaration lists
   its arguments. An argument a call leaves out takes the default of its
-  declaration (IEEE 1800 §13.5.4): by position, `f(5)`, by name,
+  declaration (IEEE 1800 §13.5.3), for an `output`, an `inout` or a `ref`
+  argument as for an `input`: by position, `f(5)`, by name,
   `f(.c(7))`, with an empty argument, `f(, 6)`, an empty named argument,
   `f(1, .b())`, or a comma that ends the list, `f(5, 6,)`, which both
   references read as an argument left out; the call holds the default as
