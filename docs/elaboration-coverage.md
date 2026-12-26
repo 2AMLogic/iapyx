@@ -546,6 +546,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - An index of a string parameter in an initializer is the `int` argument of `getc` (IEEE 1800 §6.16, Table 6-9; §6.16.3): cut to 32 signed bits, so a bit at or above the 32nd is dropped, known or not, with an unbased literal as wide as that `int` (§5.7.1) and any other index self-determined (§11.6.1), read through the typing layer's evaluator, so both layers give one value;
 - an index that is not known or outside the string reads 0.
 - A parameter of a named or an aggregate type, a pattern mixing positional and keyed entries, and defparam dependencies that would need another elaboration pass remain open.
+- A `defparam` target can use a declared generate block label. The generated label of an unnamed block is for external interfaces (IEEE 1800 §23.6, §27.6). If the first component matches an external name, lookup continues outward for a declared name. A target that uses the external name reports a parameter error at that component. A `defparam` inside the block can name a child directly.
 - A `defparam` whose target starts at `$root` (IEEE 1364-2005 §12.2.1; IEEE 1800 §23.3.1, §23.10.2, A.9.3) names its parameter from the root of the instance tree, whatever module the defparam is written in: the first name after `$root` is a top-level instance and no scope is searched upward, and a name that is not found is an error at the name.
 - A `parameter` or a `localparam` declared in a block is an object of the scope of the block, with its value read as a constant expression in that scope for each instance (IEEE 1364-2005 §9.8.1; IEEE 1800 §9.8.1, §6.20.1): a parameter of an enclosing block, of a generate block or of the instance gives a name, a variable of the block gives none, the name hides a parameter of an enclosing scope and is no name after the block, no instance override reaches it, and a procedural assignment to it is an error.
 - A hierarchical name in a constant expression is an error of the design at the name, not an unread construct: a value parameter takes none, in a declaration, an instance override and a defparam value, and neither does a call of a function through one (IEEE 1800-2017 §6.20.2);
@@ -582,6 +583,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_defparam_does_not_reach_a_parameter_of_a_block`
 - `tests/elaboration.rs::a_defparam_target_that_starts_at_root_is_resolved_from_the_root_of_the_instance_tree`
 - `tests/elaboration.rs::a_defparam_target_from_root_that_leads_nowhere_is_an_error_at_the_name`
+- `tests/elaboration.rs::defparam_targets_cannot_use_the_external_name_of_an_unnamed_generate_block`
+- `tests/elaboration_differential/defparam_generate_names.rs::defparam_generate_names_select_the_recorded_instances`
 - `tests/elaboration.rs::block_parameters_cannot_be_written_through_assignment_targets`
 - `tests/elaboration.rs::a_shortreal_parameter_keeps_its_element_type`
 - `tests/elaboration.rs::a_shortreal_parameter_rounds_an_integral_value_once`
