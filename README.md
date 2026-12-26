@@ -119,6 +119,9 @@ with the change since the previous report.
 - [`docs/benchmarks.md`](docs/benchmarks.md): the rules every published
   performance number follows, the three benchmarks and the reference
   baselines, run by [`tools/bench`](tools/bench/README.md).
+- [`docs/kernel.md`](docs/kernel.md): the simulation kernel's values,
+  strengths, event regions and execution strategy, with the measured
+  prototype behind it.
 - [`docs/sources.md`](docs/sources.md): the register of external sources,
   their licences and what may be opened from each.
 - [`CHANGELOG.md`](CHANGELOG.md): the notable changes of each release,
