@@ -5,9 +5,10 @@
 //! [`elab`] reads parsed compilation units directly and builds the [`design`]
 //! tables for the planned simulation kernel. [`sdf`] reads delay files; nothing
 //! annotates a design with them yet. [`memfile`] reads and writes the memory
-//! files of `$readmemh` and `$writememh`; nothing executes the tasks yet.
-//! Coverage by language section is in `docs/name-resolution-coverage.md`,
-//! `docs/typing-coverage.md` and
+//! files of `$readmemb`, `$readmemh`, `$writememb` and `$writememh`. These
+//! tasks await execution support. [`vcd`] writes a waveform from a stream of
+//! changes. Coverage by language section is in
+//! `docs/name-resolution-coverage.md`, `docs/typing-coverage.md` and
 //! `docs/elaboration-coverage.md`. See `docs/elaborated-design.md` for the
 //! design representation. The connections of an instantiation are matched
 //! to the ports of its definition once, for name resolution and for
@@ -28,3 +29,4 @@ pub mod names;
 pub mod sdf;
 mod time_rules;
 pub mod typing;
+pub mod vcd;

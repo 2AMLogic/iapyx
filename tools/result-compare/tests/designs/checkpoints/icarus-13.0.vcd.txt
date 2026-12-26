@@ -1,0 +1,40 @@
+$version
+	Icarus Verilog
+$end
+$timescale
+	1ns
+$end
+$scope module top $end
+$var event 1 ! pulse $end
+$var parameter 4 " W $end
+$var reg 1 # flag $end
+$upscope $end
+$enddefinitions $end
+$comment Show the parameter values. $end
+$dumpall
+b1010 "
+$end
+#0
+$dumpvars
+0#
+1!
+$end
+#1
+1!
+#2
+$dumpoff
+x#
+$end
+#4
+$dumpon
+1#
+1!
+$end
+#5
+$dumpall
+1#
+1!
+$end
+#6
+1!
+#7

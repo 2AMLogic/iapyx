@@ -13,5 +13,9 @@ publish = false
 
 [dependencies]
 
+[dev-dependencies]
+iapyx.workspace = true
+iapyx-value.workspace = true
+
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["fs"] }
