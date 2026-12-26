@@ -92,6 +92,9 @@ keeps both references' baselines.
 
 - [`docs/display-formatting.md`](docs/display-formatting.md): what the display
   tasks write, and where the two references part.
+- [`docs/memory-files.md`](docs/memory-files.md): how `$readmemb`, `$readmemh`,
+  `$writememb` and `$writememh` read and write a memory file, and where the
+  two references part.
 - [`docs/architecture.md`](docs/architecture.md): the crate layout and the
   path from source text to results.
 - [`docs/syntax.md`](docs/syntax.md): the syntax tree, how it is built,

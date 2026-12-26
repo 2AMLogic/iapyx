@@ -364,14 +364,10 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "udps",
-            Probe {
-                language: Language::Verilog2005,
-                text: concat!(
-                    "module top; wire [1:0] y, a; udp1 u (y[0], a[0]); udp1 v[1:0] (y, a); endmodule\n",
-                    "primitive udp1(out, a); output out; input a; table 0 : 0; 1 : 1; endtable endprimitive\n",
-                ),
-                shown: Shown::Reported(Some(Section::InstanceArrays)),
-            },
+            VERILOG(concat!(
+                "module top; wire [1:0] y, a; udp1 u (y[0], a[0]); udp1 v[1:0] (y, a); endmodule\n",
+                "primitive udp1(out, a); output out; input a; table 0 : 0; 1 : 1; endtable endprimitive\n",
+            )),
         ),
         (
             "specify",

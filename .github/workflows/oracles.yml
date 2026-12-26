@@ -93,6 +93,11 @@ jobs:
         env:
           IAPYX_REQUIRE_ORACLES: "1"
 
+      - name: Run the memory file differential test against the pinned references
+        run: cargo test -p iapyx --test memfile_differential -- --nocapture
+        env:
+          IAPYX_REQUIRE_ORACLES: "1"
+
       - name: Test the conformance runner
         run: python3 -m unittest discover -s tools/conformance/tests -v
 
