@@ -415,12 +415,37 @@ fn a_selected_branch_stays_apart_from_the_token_before_its_group() {
         ("`define E `ifdef NO `endif\n1 &`E&2;\n", "1 &&2;"),
         // Nor does a group with no branch selected.
         ("1 &`ifdef A `endif&2;\n", "1 &&2;"),
+        // A selected branch with no text or whitespace adds none either.
+        ("`define A\n1 &`ifdef A`endif&2;\n", "1 &&2;"),
         ("1 &`ifdef A 0 `else&2;\n`endif\n", "1 & &2;"),
     ] {
         let out = Memory::default().one(program);
         assert!(!out.has_errors(), "{:?}", out.diagnostics);
         let words: Vec<&str> = out.text.split_whitespace().collect();
         assert_eq!(words.join(" "), expected, "{program}");
+        assert!(out.map.check().is_ok());
+    }
+}
+
+#[test]
+fn selected_branch_whitespace_survives_removed_directives() {
+    for branch in [
+        "`ifdef A 0 `elsif B `endif",
+        "`ifdef A 0 `elsif B `ifdef C 0 `endif`endif",
+        "`ifdef A 0 `elsif B `E`endif",
+        "`ifdef A 0 `elsif B/* gap */`endif",
+        "`ifdef B `elsif A 0 `endif",
+    ] {
+        let program = format!(
+            "`define B\n`define E\nmodule top;\n  localparam P = 1 &{branch}&2;\nendmodule\n"
+        );
+        let out = Memory::default().one(&program);
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert!(
+            out.text.contains("localparam P = 1 & &2;"),
+            "{branch}: {:?}",
+            out.text
+        );
         assert!(out.map.check().is_ok());
     }
 }

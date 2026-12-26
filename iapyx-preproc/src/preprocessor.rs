@@ -1089,8 +1089,8 @@ impl<'a> Engine<'a> {
         self.finish(cursor, origin);
     }
 
-    /// IEEE 1800-2017 §22.6 gives each condition one macro name. Anything
-    /// after it, even on the same line, belongs to the branch.
+    /// Reads the macro name of an `ifdef, `ifndef or `elsif and returns
+    /// whether the condition holds (IEEE 1800-2017 §22.6).
     fn read_condition(
         &mut self,
         name: &str,
@@ -1109,21 +1109,36 @@ impl<'a> Engine<'a> {
             }
         };
         skip(cursor);
-        let defined = cursor.identifier().map(|id| self.defined(id));
-        if active && defined.is_none() {
+        let selected = cursor
+            .identifier()
+            .map(|id| self.defined(id) != (name == "ifndef"));
+        if active && selected.is_none() {
             self.error(origin, format!("`{name}` needs a macro name"));
             Self::to_line_end(cursor);
         }
+        let after_name = cursor.pos;
         skip(cursor);
-        defined
+        let has_separator = cursor.pos > after_name;
+        self.end_directive(cursor);
+        self.emit_newlines(cursor.lines, origin);
+        self.set_pos(cursor);
+        if active && selected == Some(true) && cursor.lines == 0 && cursor.peek() != Some(b'\n') {
+            if has_separator {
+                // This space belongs to the selected branch. Write it before
+                // another directive can replace the pending separator.
+                self.emit(" ", self.tick_origin(after_name));
+            } else {
+                self.pending = Some((origin, true));
+            }
+        }
+        selected
     }
 
     fn conditional(&mut self, name: &str, cursor: &mut Cursor, origin: Origin) {
         let active_before = !self.skipping();
         match name {
             "ifdef" | "ifndef" => {
-                if let Some(defined) = self.read_condition(name, cursor, origin, active_before) {
-                    let on = defined != (name == "ifndef");
+                if let Some(on) = self.read_condition(name, cursor, origin, active_before) {
                     self.conds.push(Cond {
                         parent_active: active_before,
                         active: active_before && on,
@@ -1131,13 +1146,7 @@ impl<'a> Engine<'a> {
                         in_else: false,
                         tick: origin,
                     });
-                    if active_before {
-                        self.pending = Some((origin, true));
-                    }
                 }
-                self.end_directive(cursor);
-                self.emit_newlines(cursor.lines, origin);
-                self.set_pos(cursor);
             }
             "elsif" => {
                 let Some(top) = self.conds.last().copied() else {
@@ -1162,21 +1171,12 @@ impl<'a> Engine<'a> {
                         self.error(origin, "`elsif` needs a macro name");
                     }
                 }
-                let on = if top.parent_active && !top.taken {
-                    let defined = self.read_condition(name, cursor, origin, true);
-                    self.end_directive(cursor);
-                    self.emit_newlines(cursor.lines, origin);
-                    self.set_pos(cursor);
-                    defined.unwrap_or(false)
-                } else {
-                    false
-                };
+                let on = top.parent_active
+                    && !top.taken
+                    && self.read_condition(name, cursor, origin, true) == Some(true);
                 let top = self.conds.last_mut().expect("a condition");
                 top.active = on;
                 top.taken |= on;
-                if on {
-                    self.pending = Some((origin, true));
-                }
             }
             "else" => {
                 let repeated = match self.conds.last_mut() {
