@@ -678,7 +678,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   task of the design, a function declared `void` and a system task are
   read, and so are they in the step of a `for` header, alone or in a list,
   in SystemVerilog (IEEE 1800 §12.7.1 and A.6.8), which Verilator 5.054
-  runs and Icarus Verilog 13.0 refuses with a syntax error. A function
+  runs and Icarus Verilog 13.0 refuses with a syntax error. A system
+  timing check called as a statement, `initial $setup(a, b, 1);` or
+  `$setup;`, is an error at its name with the code `timing_check`, in each
+  of those places: a specify block alone holds it (IEEE 1364-2005
+  clause 15; IEEE 1800 §31.2, A.7.5.1), and both references refuse it
+  with a syntax error. A function
   calls no task (§13.4), so in the body of a function a task of the design,
   called as a statement or in that step, is one error at the call, in
   Verilog-2005 and in SystemVerilog, but for a call in a
@@ -1052,7 +1057,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `v[(0:1:2)]` is held as `v[1]`, and the design keeps no other corner of
   it, where a limit keeps its three. Anything else is an error at the argument,
   under the code `timing_check`, and a check that is reported is held by no
-  instance, one the parser reports among them.
+  instance, one the parser reports among them. A timing check is written in
+  a specify block alone: called as a statement elsewhere, `initial
+  $setup(a, b, 1);`, it is an error at its name under the same code, as the
+  rule for calls gives it.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over

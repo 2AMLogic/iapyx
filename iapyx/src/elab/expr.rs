@@ -593,7 +593,9 @@ impl Elaborator<'_> {
             }
             if let Callee::System(name) = &callee {
                 self.check_bit_query_operand(ctx, name, &args);
-                if !statement {
+                if statement {
+                    self.timing_check_as_a_statement(name, loc);
+                } else {
                     self.system_task_in_an_expression(name, loc);
                 }
             }
@@ -653,6 +655,26 @@ impl Elaborator<'_> {
             self.refuse_call(
                 loc,
                 format!("`${name}` is a {what} and cannot be called in an expression"),
+            );
+        }
+    }
+
+    /// A system timing check called as a statement, `initial $setup(a, b,
+    /// 1);` or `$setup;`: a specify block alone holds a timing check (IEEE
+    /// 1364-2005 clause 15; IEEE 1800 §31.2, A.7.5.1), so the call is one
+    /// error at its name, with the code of the rules of a timing check, as
+    /// both references refuse it with a syntax error, wherever a statement
+    /// stands: in a process, in a task, in a function and in the step of a
+    /// `for` header.
+    pub(super) fn timing_check_as_a_statement(&mut self, name: &str, loc: Loc) {
+        if is_timing_check(name) {
+            self.error(
+                Code::TimingCheck,
+                loc,
+                format!(
+                    "`${name}` is a system timing check and is written in a specify block alone, \
+                     not as a statement (IEEE 1364-2005 clause 15; IEEE 1800 §31.2, A.7.5.1)"
+                ),
             );
         }
     }
@@ -1123,13 +1145,19 @@ pub(crate) fn simple_name(node: &SyntaxNode) -> Option<&str> {
         .flatten()
 }
 
+/// Whether a system name, without its `$`, is one of the twelve system
+/// timing checks (IEEE 1364-2005 clause 15; IEEE 1800 clause 31).
+pub(super) fn is_timing_check(name: &str) -> bool {
+    TimingCheckKind::from_name(&format!("${name}")).is_some()
+}
+
 /// Whether a system name, without its `$`, names a call that returns no
 /// value: a system task (IEEE 1364-2005 clause 17; IEEE 1800 clauses 20
 /// and 21), or a system timing check, which a specify block alone holds
 /// (IEEE 1364-2005 clause 15; IEEE 1800 clause 31). Each is a statement.
 /// A name the standard does not have may be a function of the user's.
 pub(super) fn returns_no_value(name: &str) -> bool {
-    is_system_task(name) || TimingCheckKind::from_name(&format!("${name}")).is_some()
+    is_system_task(name) || is_timing_check(name)
 }
 
 /// Whether the argument of a system task at `position` can name a scope of
