@@ -61,7 +61,15 @@ stage's input.
 | Annotation | An elaborated gate-level design and the SDF tables | The same design with delays attached. | `iapyx` | planned |
 | Compilation | An elaborated design, annotated where it has an SDF file | The kernel's intermediate representation. | `iapyx` | planned |
 | Simulation | The intermediate representation and the run options | Value changes over simulated time, under the standard's scheduling semantics, until the design finishes. | `iapyx`, `iapyx-value` | planned |
+| VCD writing | A time scale, signal declarations, selected scopes and a stream of changes | A four-state [value change dump](comparison.md#the-waveform-rule-the-end-of-each-time-step) on any Rust writer. | `iapyx`, `iapyx-value` | built |
 | Results | Value changes and process output | The log, the waveform dump and an exit status. | `iapyx` | planned |
+
+[`iapyx::vcd`](../iapyx/src/vcd.rs) takes a `design::Scale` and declarations
+with scope paths. Names for the same signal share one identifier code.
+Selection follows `$dumpvars(levels, scope)`, counting the named scope as
+level one and taking the whole subtree for zero. The writer accepts
+`iapyx_value::Vec4` and real values directly. Running the dump system tasks
+and connecting the writer to the kernel are still planned.
 
 Two things cross these stages rather than sit in one:
 
@@ -94,7 +102,8 @@ piece of behaviour implements is cited where it is implemented. By stage:
 - Annotation: IEEE 1497, Standard Delay Format.
 - Simulation: the scheduling semantics (IEEE 1800, clause 4), four-state
   logic and strengths.
-- Results: the value change dump format, and the system tasks that print.
+- Results: the four-state value change dump format (IEEE 1364-2005 §18.2)
+  and the system tasks that print.
 - VPI: the VPI chapters of IEEE 1800.
 
 ## Rules that hold across every stage
