@@ -50,6 +50,7 @@ use super::{
 };
 use crate::connections::{match_connections, Matches, Reached, Wildcard};
 use crate::typing::methods::{EnumMethod, Method, StringMethod};
+use crate::typing::scope::identifier_key;
 
 /// Why an argument of a class parameter assignment is given to no parameter
 /// of the class (IEEE 1800 §8.25).
@@ -1602,7 +1603,7 @@ const WORK: &str = "work";
 /// One name of a cell reference of a configuration (A.1.5): an identifier,
 /// or the `*` the parser reads in its place.
 struct CellName {
-    /// The identifier, without its backslash.
+    /// The identifier key or `*`.
     text: String,
     /// The `NAME` node; `None` for `*`.
     node: Option<SyntaxNode>,
@@ -1839,7 +1840,7 @@ fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
             }
             if let Some(name) = port.name() {
                 arguments.push(MethodArgument {
-                    name: path::identifier_text(name).to_owned(),
+                    name: identifier_key(name).to_owned(),
                     direction,
                     default: port.default_value(),
                 });
@@ -1862,7 +1863,7 @@ fn method_argument_mismatch(
             .map(|token| {
                 let text = node.text_at(token.text_range());
                 match token.kind() {
-                    ESCAPED_IDENT => (IDENT, path::identifier_text(text)),
+                    ESCAPED_IDENT => (IDENT, identifier_key(text)),
                     kind => (kind, text),
                 }
             })
@@ -1976,7 +1977,7 @@ fn array_iterator(filter: &SyntaxNode, arguments: Option<&SyntaxNode>) -> Option
     (path.kind() == PATH_EXPR
         && name.kind() == PATH_NAME
         && matches!(token.kind(), IDENT | ESCAPED_IDENT))
-    .then(|| path::identifier_text(token.text()).to_owned())
+    .then(|| identifier_key(token.text()).to_owned())
 }
 
 /// A dotted array manipulation call with an iterator expression (§7.12).
@@ -2014,7 +2015,7 @@ fn constraint_list(filter: &SyntaxNode) -> Option<Vec<(SyntaxNode, String)>> {
                 .filter_map(|name| {
                     let token = name.first_token()?;
                     matches!(token.kind(), IDENT | ESCAPED_IDENT)
-                        .then(|| (name, path::identifier_text(token.text()).to_owned()))
+                        .then(|| (name, identifier_key(token.text()).to_owned()))
                 })
                 .collect()
         })
@@ -2032,7 +2033,7 @@ fn item_filter(node: &SyntaxNode) -> Option<(SyntaxNode, String, Option<SyntaxNo
     (matches!(token.kind(), IDENT | ESCAPED_IDENT) && path.children().count() == 1).then(|| {
         (
             path.clone(),
-            path::identifier_text(token.text()).to_owned(),
+            identifier_key(token.text()).to_owned(),
             filter.child_node(EXPR),
         )
     })
@@ -4712,7 +4713,7 @@ impl Builder {
             let at = instance
                 .child_node(NAME)
                 .map_or_else(|| instance.text_range(), |node| node.text_range());
-            let name = path::identifier_text(name);
+            let name = identifier_key(name);
             let first = self.scopes[body].symbols.get(name).copied();
             let mut available = Vec::new();
             let mut clash = None;
@@ -8097,7 +8098,7 @@ impl Builder {
             .filter(|_| {
                 call.child_node(PATH_EXPR)
                     .and_then(|path| path.child_nodes(PATH_NAME).last())
-                    .is_some_and(|name| path::identifier_text(name.text()) == "randomize")
+                    .is_some_and(|name| identifier_key(name.text()) == "randomize")
             });
         let parsed_callee = call.child_node(PATH_EXPR).map(|path| path::parse(&path));
         let mut object = Vec::new();
@@ -8552,7 +8553,7 @@ impl Builder {
             let constraint = rest
                 .iter()
                 .find(|part| part.kind() == PATH_NAME)
-                .filter(|name| path::identifier_text(name.text()) == "randomize")
+                .filter(|name| identifier_key(name.text()) == "randomize")
                 .and(filter)
                 .filter(|_| iterator.is_none())
                 .filter(|filter| constraint_block(filter).is_some())
@@ -8561,7 +8562,7 @@ impl Builder {
                 // The member read, with what is written after it, is the
                 // receiver of the member that follows it.
                 let receiver = format!("{}{written}", selects.written);
-                let name_text = path::identifier_text(name.text());
+                let name_text = identifier_key(name.text());
                 randomize = name_text == "randomize";
                 let index_dimension = selects.iterator_index(name_text);
                 steps.push(ResultStep {
@@ -10386,7 +10387,7 @@ impl Builder {
             let option = node
                 .first_token()
                 .map_or(String::new(), |token| token.text().to_owned());
-            let name = path::identifier_text(member.text());
+            let name = identifier_key(member.text());
             let spelled = format!("{option}.{name}");
             let allowed = option_levels(&option, name);
             if allowed.is_empty() {
@@ -11097,11 +11098,7 @@ impl Builder {
                     .map(|&symbol| self.symbols[symbol].name.as_str())
             })
             .collect();
-        let matches = Rc::new(match_connections(
-            &connections,
-            &ports,
-            path::identifier_text,
-        ));
+        let matches = Rc::new(match_connections(&connections, &ports, identifier_key));
         self.connection_matches.insert(key, Rc::clone(&matches));
         Some(matches)
     }
@@ -17696,7 +17693,8 @@ impl Builder {
             Cursor::Builtin => Some(Cursor::Builtin),
             Cursor::CoverageOption(type_option, level) => {
                 let option = if type_option { "type_option" } else { "option" };
-                if option_levels(option, path::identifier_text(&segment.text)).is_empty() {
+                let levels = option_levels(option, &segment.text);
+                if levels.is_empty() {
                     self.error(
                         file,
                         segment.node.text_range(),
@@ -17709,7 +17707,7 @@ impl Builder {
                     );
                     return None;
                 }
-                if !option_levels(option, path::identifier_text(&segment.text)).contains(&level) {
+                if !levels.contains(&level) {
                     self.error(
                         file,
                         segment.node.text_range(),

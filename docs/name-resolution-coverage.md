@@ -73,6 +73,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A simple name is searched a scope at a time: what the scope declares, then its wildcard imports, then the enclosing scope;
 - an explicit import is a symbol of its scope;
 - a name declared twice in a scope is reported
+- An escaped simple identifier such as `\leaf ` names `leaf` (§5.6.1). For other escaped identifiers the resolver keeps the backslash in symbol keys and diagnostics, as elaboration does.
 
 **Read by**
 
@@ -84,7 +85,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_name_is_found_in_its_own_scope_before_an_enclosing_one`
 - `tests/name_resolution.rs::a_name_no_scope_declares_is_reported_with_its_position`
 - `tests/name_resolution.rs::a_declaration_is_found_whatever_the_file_it_is_declared_in`
-- `tests/name_resolution.rs::an_escaped_identifier_is_the_identifier_it_escapes`
+- `tests/name_resolution.rs::only_escaped_simple_identifiers_lose_the_backslash_in_symbol_keys`
 - `tests/name_resolution.rs::a_name_declared_twice_in_a_scope_is_reported`
 - `tests/name_resolution.rs::a_local_declaration_hides_a_wildcard_import`
 - `tests/name_resolution.rs::an_import_of_an_inner_scope_hides_a_declaration_of_an_outer_scope`
@@ -1621,6 +1622,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::hidden_members_require_the_declaring_specialization`
 - `tests/name_resolution.rs::hidden_members_use_the_specialization_forwarded_by_each_caller`
 - `tests/name_resolution.rs::module_type_parameters_forward_the_elaborated_type`
+- `tests/name_resolution.rs::escaped_module_parameters_forward_the_instance_overrides`
 - `tests/name_resolution.rs::recursive_specializations_report_the_member_access_limit`
 - `tests/name_resolution.rs::a_member_of_a_value_whose_type_parameter_is_given_an_aggregate_in_place_is_read`
 - `tests/name_resolution.rs::a_member_an_aggregate_given_to_a_type_parameter_does_not_declare_is_reported_at_the_member`
@@ -3500,6 +3502,7 @@ class qualifier or a handle. A class extending `B#(1)` can read a
 of the same member through `B#(2)`. When a generic class or a module instance
 forwards its parameter `Q` to `C#(Q)::f()`, both tools permit a read of
 `C#(2)::s` inside `f` for `Q = 2` and report the local member for `Q = 1`.
+Both also report it when the module forwards `\W+ ` and the instance gives it 3.
 
 IEEE 1800-2017 Annex A supplies `class_new` in a class-variable initializer
 and on the right-hand side of a blocking assignment. The return value and

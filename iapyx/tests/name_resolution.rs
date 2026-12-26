@@ -260,11 +260,16 @@ fn a_name_declared_twice_in_a_scope_is_reported() {
 }
 
 #[test]
-fn an_escaped_identifier_is_the_identifier_it_escapes() {
-    let design = resolve("module top; wire \\a+b ; assign \\a+b = 1; endmodule");
+fn only_escaped_simple_identifiers_lose_the_backslash_in_symbol_keys() {
+    let design = resolve(r"module \top+ ; wire \a+b , \w ; assign \a+b = w; endmodule");
     clean(&design);
-    let top = element(&design, "top");
-    assert_eq!(declared(&design, top, "a+b"), SymbolKind::Net);
+    let top = element(&design, r"\top+");
+    assert_eq!(declared(&design, top, r"\a+b"), SymbolKind::Net);
+    assert_eq!(declared(&design, top, "w"), SymbolKind::Net);
+    one_error(
+        &resolve(r"module top; wire w; assign w = \q+ ; endmodule"),
+        &[r"`\q+` is not declared"],
+    );
 }
 
 #[test]
@@ -14312,6 +14317,11 @@ fn a_non_ansi_output_can_have_a_separate_net_or_variable_declaration() {
         assert_eq!(target(&design, "y"), Target::Symbol(port));
     }
 
+    clean(&resolve(
+        r"module leaf(\y+ ); reg \y+ ; output \y+ ; endmodule
+module top; wire y; leaf u(.\y+ (y)); endmodule",
+    ));
+
     let design = resolve("module top(y); output y; wire y; wire y; endmodule");
     one_error(&design, &["`y` is already declared in this scope"]);
     let design = resolve("module top(output y); wire y; endmodule");
@@ -21213,6 +21223,43 @@ module top; leaf #({argument}) u(); endmodule"
         "s;",
         &["`s` is `local`", "different specialization"],
     );
+}
+
+#[test]
+fn escaped_module_parameters_forward_the_instance_overrides() {
+    let by_type = "class C #(type T); local static int s;
+  static function int f(); return C#(int)::s; endfunction
+endclass";
+    let by_value = "class C #(int W = 1); local static int s;
+  static function int f(); return C#(2)::s; endfunction
+endclass";
+    let hidden = ["`s` is `local`", "different specialization"];
+    for (q, w, other) in [
+        ("Q", "W", "B"),
+        (r"\Q", r"\W", "B"),
+        (r"\Q+", r"\W+", r"\\Q+"),
+    ] {
+        clean(&resolve(&format!(
+            "{by_type}
+module leaf #(type {q} = bit); initial $display(C#({q} )::f()); endmodule
+module top; leaf #(int) u(); endmodule"
+        )));
+        let value = format!(
+            "{by_value}
+module leaf #(int {w} = 1); initial $display(C#({w} )::f()); endmodule
+module top; leaf #(3) u(); endmodule"
+        );
+        error_at(&value, 2, "s;", &hidden);
+
+        // The override of the first parameter must leave the second at bit,
+        // even when stripping its first backslash would give the first key.
+        let distinct = format!(
+            "{by_type}
+module leaf #(type {q} = bit, type {other} = bit); initial $display(C#({other} )::f()); endmodule
+module top; leaf #(.{q} (int)) u(); endmodule"
+        );
+        error_at(&distinct, 2, "s;", &hidden);
+    }
 }
 
 // A static method has no object of its class, so a property or a method of

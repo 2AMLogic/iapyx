@@ -5,6 +5,8 @@ use std::fmt;
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode};
 use iapyx_syntax::SyntaxKind::*;
 
+use crate::typing::scope::identifier_key;
+
 /// How two names of a path are joined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Link {
@@ -17,7 +19,7 @@ pub(crate) enum Link {
 /// One name of a path, with the selects written after it.
 #[derive(Clone, Debug)]
 pub(crate) struct Segment {
-    /// The name, an escaped identifier without its backslash.
+    /// The identifier key, shared with typing and elaboration.
     pub text: String,
     /// The `PATH_NAME` node.
     pub node: SyntaxNode,
@@ -38,15 +40,10 @@ pub(crate) struct Path {
     pub links: Vec<Link>,
 }
 
-/// The name a `PATH_NAME` node spells: an escaped identifier reads as the
-/// identifier it escapes (IEEE 1364-2005 §2.7.1).
+/// The key of a `PATH_NAME` node or a declaration's `NAME` node.
 pub(crate) fn identifier(node: &SyntaxNode) -> Option<String> {
     let token = node.first_token()?;
-    Some(identifier_text(token.text()).to_owned())
-}
-
-pub(super) fn identifier_text(text: &str) -> &str {
-    text.strip_prefix('\\').unwrap_or(text)
+    Some(identifier_key(token.text()).to_owned())
 }
 
 /// Whether the first token of `node` is one of the keywords a name may
