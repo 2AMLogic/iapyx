@@ -26938,6 +26938,91 @@ fn a_defparam_target_that_starts_at_root_is_resolved_from_the_root_of_the_instan
     }
 }
 
+#[test]
+fn an_escaped_generate_label_reserves_its_name_for_defparam_lookup() {
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        for target in ["genblk1", r"\genblk1 "] {
+            let source = format!(
+                r#"module leaf;
+  parameter P = 1;
+endmodule
+module host;
+  if (1) begin leaf a(); end
+  if (1) begin : \genblk1  leaf b(); end
+endmodule
+module top;
+  host h();
+  defparam h.{target}.b.P = 7;
+endmodule
+"#
+            );
+            let file = SourceFile::new("top.v", language.parse(&source));
+            let found = elaborate(vec![file], None);
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+            for (path, value) in [("top.h.genblk01.a.P", 1), ("top.h.genblk1.b.P", 7)] {
+                assert_eq!(
+                    parameter_value(&found, path),
+                    Const::int(value, 32, true),
+                    "{path}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn defparam_targets_cannot_use_the_external_name_of_an_unnamed_generate_block() {
+    let source = r#"module leaf;
+  parameter P = 1;
+endmodule
+module top;
+  genvar i;
+  if (1) begin
+    leaf u(), v();
+    defparam v.P = 2;
+  end
+  for (i = 0; i < 2; i = i + 1) begin leaf u(); end
+  if (1) begin : genblk3 leaf u(); end
+  if (1) begin : outer
+    if (1) begin leaf u(); end
+  end
+  defparam genblk1.u.P = 11, genblk2[1].u.P = 12;
+  defparam outer.genblk1.u.P = 13, \genblk3 .u.P = 3;
+endmodule
+"#;
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let mut text = source.to_owned();
+        if language == Language::SystemVerilog {
+            text.push_str("module other; defparam $root.top.\\genblk1 .u.P = 14; endmodule\n");
+        }
+        let found = elaborate(vec![SourceFile::new("top.v", language.parse(&text))], None);
+        let mut names = vec!["genblk1", "genblk2", "genblk1"];
+        if language == Language::SystemVerilog {
+            names.push(r"\genblk1");
+        }
+        assert_eq!(found.diagnostics.len(), names.len(), "{}", found.render());
+        for (error, name) in found.diagnostics.iter().zip(names) {
+            assert_eq!(error.code, Code::Parameter);
+            assert_eq!(found.design.sources().text(error.loc.unwrap()), Some(name));
+            assert!(error.message.contains("external name"), "{}", error.message);
+        }
+        for (path, value) in [
+            ("top.genblk1.u.P", 1),
+            ("top.genblk1.v.P", 2),
+            ("top.genblk2[0].u.P", 1),
+            ("top.genblk2[1].u.P", 1),
+            ("top.genblk3.u.P", 3),
+            ("top.outer.genblk1.u.P", 1),
+        ] {
+            assert_eq!(
+                parameter_value(&found, path),
+                Const::int(value, 32, true),
+                "{path}"
+            );
+        }
+    }
+}
+
 /// A target of a `defparam` that starts at `$root` and leads nowhere is an
 /// error at the name that is not found: the first, when no top-level
 /// instance has the name; one after it, when the instance before it has no

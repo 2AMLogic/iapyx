@@ -301,8 +301,7 @@ impl Plan {
                 (name.starts_with("genblk")
                     && scope.children.iter().any(|&child| {
                         let child = &self.scopes[child];
-                        matches!(child.kind, ScopeKind::Generate { named: false, .. })
-                            && child.identifier() == name
+                        child.is_unnamed_generate() && child.identifier() == name
                     }))
                 .then_some(Declaration::Other)
             };

@@ -1580,12 +1580,9 @@ impl Elaborator<'_> {
         let Node::Scope(scope) = node else {
             return false;
         };
-        self.plan_scopes.get(&scope).is_some_and(|&scope| {
-            matches!(
-                self.hierarchy.scopes[scope].kind,
-                plan::ScopeKind::Generate { named: false, .. }
-            )
-        })
+        self.plan_scopes
+            .get(&scope)
+            .is_some_and(|&scope| self.hierarchy.scopes[scope].is_unnamed_generate())
     }
 
     /// Follows the names after the first down from what the first names.

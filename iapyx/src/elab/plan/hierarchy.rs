@@ -1366,7 +1366,7 @@ impl Builder {
                 let mut names = BTreeMap::new();
                 visit_generate_names(node, &mut |name, block| {
                     names
-                        .entry(name.to_owned())
+                        .entry(super::simple_name(name))
                         .or_insert_with(|| block.clone());
                 });
                 for (name, block) in names {
@@ -1616,8 +1616,9 @@ impl Builder {
         name: &str,
         node: &SyntaxNode,
     ) -> bool {
-        if scope_names.insert(name.to_owned()) {
-            self.scopes[scope].declared_names.insert(name.to_owned());
+        let key = super::simple_name(name);
+        if scope_names.insert(key.clone()) {
+            self.scopes[scope].declared_names.insert(key);
             true
         } else {
             self.report(
@@ -2633,7 +2634,7 @@ impl Builder {
         self.roots
             .iter()
             .copied()
-            .find(|&root| self.scopes[root].scope.segment == *segment)
+            .find(|&root| self.scopes[root].scope.segment.matches(segment))
     }
 
     fn children_named(&self, scope: ScopeId, segment: &ScopeSegment) -> Option<ScopeId> {
@@ -2642,7 +2643,79 @@ impl Builder {
             .children
             .iter()
             .copied()
-            .find(|child| self.scopes[*child].scope.segment == *segment)
+            .find(|child| self.scopes[*child].scope.segment.matches(segment))
+    }
+
+    /// Search outward for the first component of a relative target. An
+    /// external name cannot hide a declared name in an enclosing scope.
+    /// Keep it to diagnose the reference if no declaration matches.
+    fn first_defparam_scope(&self, start: ScopeId, first: &ScopeSegment) -> Option<ScopeId> {
+        let mut external = None;
+        for id in std::iter::successors(Some(start), |&id| self.scopes[id].scope.parent) {
+            for &candidate in std::iter::once(&id).chain(&self.scopes[id].scope.children) {
+                let scope = &self.scopes[candidate].scope;
+                if scope.segment.matches(first) {
+                    if !scope.is_unnamed_generate() {
+                        return Some(candidate);
+                    }
+                    external = Some(candidate);
+                }
+            }
+        }
+        external
+    }
+
+    /// Resolve the scope components that the target actually spells. A
+    /// defparam inside an unnamed block can still name its child directly.
+    fn defparam_target_scope(
+        &self,
+        defparam: &Defparam,
+        parents: &[ScopeSegment],
+    ) -> Result<ScopeId, Diagnostic> {
+        let start = usize::from(defparam.from_root);
+        let mut target = defparam.scope;
+        for (position, segment) in parents.iter().enumerate().skip(start) {
+            let candidate = if position != start {
+                self.children_named(target, segment)
+            } else if defparam.from_root {
+                self.top_named(segment)
+            } else {
+                self.first_defparam_scope(target, segment)
+            };
+            let Some(id) = candidate else {
+                let message = if defparam.from_root && position == start {
+                    format!("`$root` has no top-level instance `{segment}`")
+                } else {
+                    let scope = if defparam.from_root {
+                        render_path(&parents[start..position])
+                    } else {
+                        self.path(defparam.scope)
+                    };
+                    format!(
+                        "no instance named `{}` in the scope `{scope}`",
+                        render_path(&defparam.segments)
+                    )
+                };
+                return Err(Diagnostic::error(
+                    Code::Parameter,
+                    defparam.name_loc(position),
+                    message,
+                ));
+            };
+            if self.scopes[id].scope.is_unnamed_generate() {
+                return Err(Diagnostic::error(
+                    Code::Parameter,
+                    loc(defparam.file, defparam.names[position]),
+                    format!(
+                        "a defparam cannot use the external name `{}` of an unnamed generate block \
+                         (IEEE 1800 §23.6, §27.6)",
+                        segment.identifier
+                    ),
+                ));
+            }
+            target = id;
+        }
+        Ok(target)
     }
 
     /// Finds the scope each defparam names and records its value by absolute
@@ -2677,74 +2750,12 @@ impl Builder {
                 ));
                 continue;
             }
-            // The names of instances the target leads through: for a target
-            // from `$root`, the names after it.
-            let instances = if defparam.from_root {
-                &parents[1..]
-            } else {
-                parents
-            };
-            let mut at = instances.is_empty().then_some(defparam.scope);
-            // The position in `instances` of the first name that names no scope.
-            let mut missing = None;
-            if let Some(first) = instances.first() {
-                if defparam.from_root {
-                    // The name after `$root` is a top-level instance (IEEE 1800
-                    // §23.3.1), and no scope is searched upward.
-                    at = self.top_named(first);
-                } else {
-                    // The first name is searched in the scope and upward through the scopes that enclose it (IEEE 1364-2005 §4.9).
-                    let mut current = Some(defparam.scope);
-                    while let Some(id) = current {
-                        if self.scopes[id].scope.segment == *first {
-                            at = Some(id);
-                            break;
-                        }
-                        if let Some(child) = self.children_named(id, first) {
-                            at = Some(child);
-                            break;
-                        }
-                        current = self.scopes[id].scope.parent;
-                    }
+            let target = match self.defparam_target_scope(defparam, parents) {
+                Ok(target) => target,
+                Err(error) => {
+                    diagnostics.push(error);
+                    continue;
                 }
-                if at.is_none() {
-                    missing = Some(0);
-                }
-            }
-            for (position, segment) in instances.iter().enumerate().skip(1) {
-                let child = at.and_then(|id| self.children_named(id, segment));
-                if child.is_none() && missing.is_none() {
-                    missing = Some(position);
-                }
-                at = child;
-            }
-            let Some(target) = at else {
-                let (at, message) = match missing.filter(|_| defparam.from_root) {
-                    // A name of a target from `$root` that is not found is an
-                    // error at the name.
-                    Some(0) => (
-                        defparam.name_loc(1),
-                        format!("`$root` has no top-level instance `{}`", instances[0]),
-                    ),
-                    Some(position) => (
-                        defparam.name_loc(position + 1),
-                        format!(
-                            "no instance named `{}` in the scope `{}`",
-                            render_path(&defparam.segments),
-                            render_path(&instances[..position])
-                        ),
-                    ),
-                    None => (
-                        loc(defparam.file, defparam.node.text_range()),
-                        format!(
-                            "no instance named `{}` in the scope `{}`",
-                            render_path(&defparam.segments),
-                            self.path(defparam.scope)
-                        ),
-                    ),
-                };
-                diagnostics.push(Diagnostic::error(Code::Parameter, at, message));
-                continue;
             };
             let scope = &self.scopes[target].scope;
             let definition = match scope.kind {

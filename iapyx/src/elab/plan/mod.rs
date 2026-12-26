@@ -207,6 +207,12 @@ impl Scope {
         &self.segment.identifier
     }
 
+    /// The generated label of an unnamed block is for external interfaces
+    /// (IEEE 1364-2005 §12.4, IEEE 1800 §27.6).
+    pub(super) fn is_unnamed_generate(&self) -> bool {
+        matches!(self.kind, ScopeKind::Generate { named: false, .. })
+    }
+
     fn lexical_parent(&self) -> Option<ScopeId> {
         match self.kind {
             ScopeKind::Generate { .. } => self.parent,
@@ -245,6 +251,14 @@ impl ScopeSegment {
             identifier: identifier.into(),
             index,
         }
+    }
+
+    /// Match a written scope name without treating brackets in an escaped
+    /// identifier as an array index (IEEE 1364-2005 §2.7.1).
+    fn matches(&self, written: &Self) -> bool {
+        use crate::typing::scope::identifier_key;
+        self.index == written.index
+            && identifier_key(&self.identifier) == identifier_key(&written.identifier)
     }
 
     fn local_name(&self) -> String {
