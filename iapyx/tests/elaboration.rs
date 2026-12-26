@@ -2948,29 +2948,104 @@ fn gates(found: &Elaborated, path: &str) -> Vec<String> {
 }
 
 #[test]
-fn udp_array_terminals_are_reported_and_left_unbound() {
-    let found = plain(concat!(
-        "primitive pass_bit(y, a); output y; input a;\n",
-        "  table 0 : 0; 1 : 1; endtable\n",
-        "endprimitive\n",
-        "module top; wire [1:0] y, a;\n",
-        "  pass_bit u[1:0](y, a);\n",
-        "  pass_bit scalar(y[0], a[0]);\n",
-        "endmodule\n",
-    ));
-    let diagnostics: Vec<_> = found
-        .diagnostics
-        .iter()
-        .filter(|diagnostic| diagnostic.section == Some(Section::InstanceArrays))
-        .collect();
-    assert_eq!(diagnostics.len(), 1, "{}", found.render());
-    let loc = diagnostics[0].loc.unwrap();
-    assert_eq!(found.design.sources().text(loc), Some("[1:0]"));
-    assert!(!found.design.is_complete());
-    for path in ["top.u[1]", "top.u[0]"] {
-        assert!(connected(&found, path).is_empty(), "{path}");
+fn udp_arrays_bind_terminals_in_the_instantiating_scope() {
+    let source = format!(
+        "{PRIMITIVE_UD}
+module bank #(parameter N = 1);
+  wire [N:1] a; wire [0:N-1] y; wire s;
+  if (N > 1) begin : g
+    localparam D = N + 1;
+    ud #(D) u[1:N](y, a);
+  end
+  ud scalar(s, a[1]);
+endmodule
+module top; bank #(2) b(); bank c(); defparam c.N = 3; endmodule"
+    );
+    for found in [plain(&source), systemverilog(&source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        for (bank, n) in [("b", 2), ("c", 3)] {
+            let d = object(&found, &format!("top.{bank}.g.D"));
+            for i in 1..=n {
+                let path = format!("top.{bank}.g.u[{i}]");
+                assert_eq!(
+                    connected(&found, &path),
+                    [format!("y[{}]", i - 1), format!("a[{}]", n + 1 - i)]
+                );
+                let udp = found.design.instance(instance(&found, &path));
+                let delay = udp.delay.as_ref().unwrap();
+                assert_eq!(expr(&found, delay.values[0]).kind, Ref(d));
+            }
+            assert_eq!(
+                connected(&found, &format!("top.{bank}.scalar")),
+                ["s", "a[1]"]
+            );
+        }
     }
-    assert_eq!(connected(&found, "top.scalar"), ["y[0]", "a[0]"]);
+}
+
+#[test]
+fn udp_arrays_bind_named_terminals_before_splitting() {
+    let found = systemverilog(&format!(
+        "{PRIMITIVE_UD}module top; wire [3:2] o; wire i;\n\
+         ud u[2](.i, .o), v[1:0](.i(2'b10), .o(o)); endmodule\n"
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(connected(&found, "top.u[0]"), ["o[3]", "i"]);
+    assert_eq!(connected(&found, "top.u[1]"), ["o[2]", "i"]);
+    assert_eq!(connected(&found, "top.v[1]"), ["o[3]", "1'd1"]);
+    assert_eq!(connected(&found, "top.v[0]"), ["o[2]", "1'd0"]);
+}
+
+#[test]
+fn udp_arrays_leave_only_the_offending_terminal_unconnected() {
+    use Code::{Assignment, Connection, Unsupported};
+    use Direction::{Input, Output};
+    for (terminals, at, code, problem, port) in [
+        ("y, a", "a", Connection, "has 3", Input),
+        (".i(b), .o(a)", ".o(a)", Connection, "has 3", Output),
+        ("2'b01, b", "2'b01", Connection, "cannot take", Output),
+        ("P, b", "P", Assignment, "cannot be written", Output),
+        (
+            "y[k], b",
+            "y[k]",
+            Connection,
+            "known constant index",
+            Output,
+        ),
+        (
+            "y, b & y",
+            "b & y",
+            Unsupported,
+            "not elaborated yet",
+            Input,
+        ),
+    ] {
+        let found = plain(&format!(
+            "{PRIMITIVE_UD}module top; wire [1:0] y, b; wire [2:0] a; reg k;\n\
+             localparam [1:0] P = 0; ud u[1:0]({terminals}); endmodule\n"
+        ));
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{terminals}: {}", found.render());
+        };
+        assert_eq!(found.design.sources().text(error.loc.unwrap()), Some(at));
+        assert_eq!(error.code, code);
+        assert!(error.message.contains(problem), "{}", found.render());
+        if code == Unsupported {
+            assert_eq!(error.section, Some(Section::InstanceArrays));
+            assert!(!found.design.is_complete());
+        } else {
+            assert!(found.design.is_complete());
+        }
+        for i in 0..2 {
+            let actuals = connected(&found, &format!("top.u[{i}]"));
+            if port == Output {
+                assert_eq!(actuals, ["<unconnected>", &format!("b[{i}]")]);
+            } else {
+                assert_eq!(actuals, [&format!("y[{i}]"), "<unconnected>"]);
+            }
+        }
+    }
 }
 
 #[test]
@@ -4502,8 +4577,8 @@ fn an_actual_of_an_instance_array_that_is_not_read_is_reported_once() {
     assert_eq!(
         problems(&found, Severity::Error),
         [
-            "top.v:6:16: an actual of an instance array of another kind, `a & y` (IEEE 1364-2005 clause 7, §12.1; IEEE 1800 clause 23, clause 28) is not elaborated yet".to_owned(),
-            "top.v:7:20: an actual of an instance array of another kind, `a & y` (IEEE 1364-2005 clause 7, §12.1; IEEE 1800 clause 23, clause 28) is not elaborated yet".to_owned(),
+            "top.v:6:16: an actual of an instance array of another kind, `a & y` (IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29) is not elaborated yet".to_owned(),
+            "top.v:7:20: an actual of an instance array of another kind, `a & y` (IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29) is not elaborated yet".to_owned(),
         ]
     );
     assert!(!found.design.is_complete());
