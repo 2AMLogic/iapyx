@@ -1004,30 +1004,22 @@ impl Elaborator<'_> {
                 .index = Some(value);
         }
         let reference = &indexed;
-        let object = match self.find(tree, reference) {
-            Ok(Target::Object(object)) => object,
-            Ok(Target::Node(Node::Clocking(block))) => {
+        let Some(target) = self.find_or_report(tree, reference, loc, "a hierarchical reference")
+        else {
+            return;
+        };
+        let object = match target {
+            Target::Object(object) => object,
+            Target::Node(Node::Clocking(block)) => {
                 self.clocking_block_named(tree, reference, block);
                 return;
             }
-            Ok(Target::Clockvar(var)) => {
+            Target::Clockvar(var) => {
                 self.clocking_var_named(reference, var);
                 return;
             }
-            Ok(Target::Node(node)) => {
+            Target::Node(node) => {
                 self.scope_as_value(tree, reference, node, loc);
-                return;
-            }
-            Err(Miss::Unread) => {
-                self.unsupported(Section::Names, loc, "a hierarchical reference");
-                return;
-            }
-            Err(Miss::Member { object, member }) => {
-                self.member_select(object, &member.name, member.loc, loc);
-                return;
-            }
-            Err(Miss::Fault(diagnostic)) => {
-                self.report_fault(reference, diagnostic);
                 return;
             }
         };
@@ -1060,6 +1052,30 @@ impl Elaborator<'_> {
         }
     }
 
+    fn find_or_report(
+        &mut self,
+        tree: &Tree,
+        reference: &Reference,
+        loc: Loc,
+        unread: &str,
+    ) -> Option<Target> {
+        match self.find(tree, reference) {
+            Ok(target) => Some(target),
+            Err(Miss::Unread) => {
+                self.unsupported(Section::Names, loc, unread);
+                None
+            }
+            Err(Miss::Member { object, member }) => {
+                self.member_select(object, &member.name, member.loc, loc);
+                None
+            }
+            Err(Miss::Fault(diagnostic)) => {
+                self.report_fault(reference, diagnostic);
+                None
+            }
+        }
+    }
+
     /// A call through a hierarchy, once every scope is lowered: its path
     /// names the task or the function it calls, in the instance, the
     /// generate block or the scope around it that it leads to (IEEE
@@ -1072,8 +1088,16 @@ impl Elaborator<'_> {
         let expr = reference.expr;
         let loc = self.design().expr(expr).loc;
         let name = reference_text(reference.root, &reference.segments);
-        let id = match self.find(tree, reference) {
-            Ok(Target::Node(Node::Scope(scope))) => match tree.subroutines.get(&scope) {
+        let Some(target) = self.find_or_report(
+            tree,
+            reference,
+            loc,
+            "a call through what is not elaborated",
+        ) else {
+            return;
+        };
+        let id = match target {
+            Target::Node(Node::Scope(scope)) => match tree.subroutines.get(&scope) {
                 Some(&id) => id,
                 None => {
                     let (what, _) = self.called_node(tree, Node::Scope(scope));
@@ -1085,7 +1109,7 @@ impl Elaborator<'_> {
                     return;
                 }
             },
-            Ok(Target::Node(Node::Instance(_))) => {
+            Target::Node(Node::Instance(_)) => {
                 self.error(
                     Code::Undeclared,
                     loc,
@@ -1093,7 +1117,7 @@ impl Elaborator<'_> {
                 );
                 return;
             }
-            Ok(target @ (Target::Node(Node::Clocking(_)) | Target::Clockvar(_))) => {
+            target @ (Target::Node(Node::Clocking(_)) | Target::Clockvar(_)) => {
                 let what = self.called_target(tree, &target);
                 self.error(
                     Code::Undeclared,
@@ -1102,21 +1126,9 @@ impl Elaborator<'_> {
                 );
                 return;
             }
-            Ok(Target::Object(object)) => {
+            Target::Object(object) => {
                 let message = self.object_not_callable(object, &name);
                 self.error(Code::Undeclared, loc, message);
-                return;
-            }
-            Err(Miss::Unread) => {
-                self.unsupported(Section::Names, loc, "a call through what is not elaborated");
-                return;
-            }
-            Err(Miss::Member { object, member }) => {
-                self.member_select(object, &member.name, member.loc, loc);
-                return;
-            }
-            Err(Miss::Fault(diagnostic)) => {
-                self.report_fault(reference, diagnostic);
                 return;
             }
         };
@@ -1149,8 +1161,16 @@ impl Elaborator<'_> {
         };
         *written = name.clone();
         self.builder.set_stmt(stmt, statement);
-        let found = match self.find(tree, reference) {
-            Ok(Target::Node(Node::Scope(scope))) => {
+        let Some(target) = self.find_or_report(
+            tree,
+            reference,
+            loc,
+            "a disable through what is not elaborated",
+        ) else {
+            return;
+        };
+        let found = match target {
+            Target::Node(Node::Scope(scope)) => {
                 if let Some(&id) = tree.subroutines.get(&scope) {
                     let subroutine = self.design().subroutine(id);
                     if subroutine.kind != SubroutineKind::Task {
@@ -1180,7 +1200,7 @@ impl Elaborator<'_> {
                     return;
                 }
             }
-            Ok(Target::Node(Node::Instance(_))) => {
+            Target::Node(Node::Instance(_)) => {
                 self.error(
                     Code::Undeclared,
                     loc,
@@ -1188,7 +1208,7 @@ impl Elaborator<'_> {
                 );
                 return;
             }
-            Ok(target @ (Target::Node(Node::Clocking(_)) | Target::Clockvar(_))) => {
+            target @ (Target::Node(Node::Clocking(_)) | Target::Clockvar(_)) => {
                 let what = self.called_target(tree, &target);
                 self.error(
                     Code::Undeclared,
@@ -1197,7 +1217,7 @@ impl Elaborator<'_> {
                 );
                 return;
             }
-            Ok(Target::Object(object)) => {
+            Target::Object(object) => {
                 let declared = self.design().object(object).loc;
                 self.report(
                     Diagnostic::error(
@@ -1207,22 +1227,6 @@ impl Elaborator<'_> {
                     )
                     .with_note(declared, "declared here"),
                 );
-                return;
-            }
-            Err(Miss::Unread) => {
-                self.unsupported(
-                    Section::Names,
-                    loc,
-                    "a disable through what is not elaborated",
-                );
-                return;
-            }
-            Err(Miss::Member { object, member }) => {
-                self.member_select(object, &member.name, member.loc, loc);
-                return;
-            }
-            Err(Miss::Fault(diagnostic)) => {
-                self.report_fault(reference, diagnostic);
                 return;
             }
         };
