@@ -10,6 +10,46 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-26
+
+- **PR #1158**: feat(status): report the parsing and elaboration stages
+- **PR #1156**: test(typing): return the scope from the typing fixtures directly
+- **PR #1154**: docs(roadmap): review the roadmap against the measured cocotb profile
+- **PR #1155**: chore(loom): resync installed Loom to v0.20.187
+- **PR #136**: feat(status): add the pass-rate report and regenerate it on main
+- **PR #1151**: fix(elab): reject unnamed generate block labels in defparam targets
+- **PR #1150**: refactor(elab): write the action block of an assertion and a wait_order in one place
+- **PR #1149**: feat(elab): read the default of an output, an inout or a ref argument
+- **PR #1147**: refactor(elab): report hierarchical lookup failures in one place
+- **PR #1144**: feat(elab): refuse a system timing check written as a statement
+- **PR #1146**: Walk grouping parentheses once for patterns and array `new`
+- **PR #1135**: fix(preproc): keep source after the macro name on an `elsif line
+- **PR #1143**: chore(loom): resync installed Loom to v0.20.186
+- **PR #1139**: Read and write the memory files of $readmemb, $readmemh, $writememb and $writememh
+- **PR #1140**: feat(elab): bind user-defined primitive arrays by bit
+- **PR #1137**: feat(vcd): write selected four-state signals at the end of each step
+- **PR #1138**: elab: share the scope setup across the hierarchy's constant readers (#1136)
+- **PR #1134**: fix(names): share escaped identifier keys with elaboration
+- **PR #1131**: Report an unknown method and a doubled condition error in a constant function
+- **PR #1129**: Count a method's arguments where its statement does not run
+- **PR #1130**: Report colliding names inherited by an interface class (§8.26.6.2)
+- **PR #1128**: Remove the one-off coverage-table layout converter
+- **PR #1126**: chore(loom): resync installed Loom to v0.20.184
+- **Issue #1157** (closed): Report the parsing and elaboration stages in the pass-rate report
+- **Issue #1142** (closed): Return MapScope directly from typing test fixtures and drop the unread language field
+- **Issue #7** (closed): Epic: Conformance and differential infrastructure — suites, corpus, comparator, dashboard
+- **Issue #1153** (closed): [Epic #7] Phase 2: Roadmap review against the measured cocotb profile
+- **Issue #11** (closed): [Epic #7] Pass-rate report published on every merge
+- **Issue #1148** (closed): Share action rendering for immediate assertions and wait_order
+- **Issue #1145** (closed): Report hierarchical lookup failures in one place
+- **Issue #1141** (closed): Walk grouping parentheses once for assignment patterns and array allocation
+- **Issue #868** (closed): Read a macro name after `elsif` and remove the preprocessor's expression evaluator, which silently drops legal code on the directive's line
+- **Issue #1103** (closed): Read and write $readmemh and $readmemb memory files
+- **Issue #1102** (closed): Write four-state VCD files and round-trip them through the result comparator's reader
+- **Issue #1136** (closed): Share scope setup across hierarchy constant readers
+- **Issue #760** (closed): Compare identifiers by one key in the iapyx crate: retire name resolution's own escaped-identifier rule in favour of identifier_key
+- **Issue #1106** (closed): Remove the one-off coverage-table layout converter once PRs #794 and #796 are merged or closed
+
 ### 2026-12-25
 
 - **PR #1124**: Format $display-family text from four-state values
