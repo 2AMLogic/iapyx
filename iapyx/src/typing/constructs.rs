@@ -614,47 +614,16 @@ impl Evaluator<'_> {
 
     // ---- assignment patterns (IEEE 1800-2017 §10.9) ------------------------------
 
-    /// A `new [ size ] [ ( source ) ]` at the top of `expr`, through
-    /// grouping parentheses: a dynamic array of `size` elements in the
-    /// type its target gives (IEEE 1800-2017 §7.5.1). An optional
-    /// assignment-compatible array supplies the leading elements in order.
-    /// Each remaining element takes its type's default value. Returns
-    /// `None` when `expr` is no `new` with a size.
-    pub(crate) fn new_array(
-        &mut self,
-        expr: &SyntaxNode,
-        target: Option<&DataType>,
-        want: bool,
-    ) -> Option<Evaluated> {
-        let mut expr = expr.clone();
-        let start_depth = self.spendings.depth.get();
-        for depth in start_depth..self.options.max_depth {
-            let Unwrapped::Node(node) = Self::unwrap(&expr) else {
-                return None;
-            };
-            if node.kind() == SyntaxKind::PAREN_EXPR {
-                expr = ast::ParenExpr::from_syntax(node).inner()?;
-                continue;
-            }
-            let new = ast::NewExpr::cast(node)?;
-            let size = new.size()?;
-            self.spendings.depth.set(depth + 1);
-            let evaluated = self.new_elements(&new, &size, target, want);
-            self.spendings.depth.set(start_depth);
-            return Some(evaluated);
-        }
-        // Let ordinary evaluation report the depth limit.
-        None
-    }
-
-    /// The array `new` of `node` makes with the size in `brackets`, for a
-    /// target of `target` (IEEE 1800-2017 §7.5.1, §7.6): its type is the
-    /// target's, which shall be a dynamic array, and its value is read in
-    /// a constant function alone, `new` giving the array its elements at
-    /// run time. The size is a constant, known, nonnegative integer. The
-    /// value in parentheses is read once, and each element it gives is
-    /// charged.
-    fn new_elements(
+    /// A `new [ size ] [ ( source ) ]` at the top of an expression: a
+    /// dynamic array of `size` elements in the type its target gives
+    /// (IEEE 1800-2017 §7.5.1, §7.6). The target shall be a dynamic array,
+    /// and the value is read in a constant function alone, `new` giving the
+    /// array its elements at run time. The size is a constant, known,
+    /// nonnegative integer. An optional assignment-compatible array
+    /// supplies the leading elements in order and each remaining element
+    /// takes its type's default value; the value in parentheses is read
+    /// once, and each element it gives is charged.
+    pub(super) fn new_elements(
         &mut self,
         node: &ast::NewExpr,
         brackets: &SyntaxNode,
