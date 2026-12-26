@@ -37467,7 +37467,24 @@ fn a_default_of_an_output_an_inout_or_a_ref_argument_is_checked_where_a_call_pas
 fn a_default_value_that_names_nothing_is_reported_when_a_call_reaches_the_subroutine() {
     let requires = "a default value of an argument requires SystemVerilog (IEEE 1364-2005 \
                     A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5)";
-    // A function a call reaches, a task none reaches and a port of a body.
+    // The syntax errors, each with the text at its position.
+    let syntax = |found: &Elaborated| -> Vec<String> {
+        found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == Code::Syntax)
+            .map(|diagnostic| {
+                let loc = diagnostic.loc.unwrap();
+                format!(
+                    "{} `{}`: {}",
+                    found.design.position(loc).unwrap(),
+                    found.design.sources().text(loc).unwrap_or(""),
+                    diagnostic.message
+                )
+            })
+            .collect()
+    };
+    // A function a call reaches and a task none reaches.
     for (items, wanted) in [
         (
             concat!(
@@ -37477,15 +37494,6 @@ fn a_default_value_that_names_nothing_is_reported_when_a_call_reaches_the_subrou
                 "  initial r = f();\n",
             ),
             vec![(3, 36, "8'd1"), (3, 58, "8'd2")],
-        ),
-        (
-            concat!(
-                "  task t;\n",
-                "    input a = 1;\n",
-                "    r = a;\n",
-                "  endtask\n",
-            ),
-            vec![(4, 15, "1")],
         ),
         // The default of an `output` or of an `inout` argument alike.
         (
@@ -37502,27 +37510,31 @@ fn a_default_value_that_names_nothing_is_reported_when_a_call_reaches_the_subrou
         ),
     ] {
         let found = plain(&format!("module top;\n  reg [7:0] r;\n{items}endmodule\n"));
-        let syntax: Vec<String> = found
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.code == Code::Syntax)
-            .map(|diagnostic| {
-                let loc = diagnostic.loc.unwrap();
-                format!(
-                    "{} `{}`: {}",
-                    found.design.position(loc).unwrap(),
-                    found.design.sources().text(loc).unwrap_or(""),
-                    diagnostic.message
-                )
-            })
-            .collect();
         let wanted: Vec<String> = wanted
             .iter()
             .map(|(line, column, text)| format!("top.v:{line}:{column} `{text}`: {requires}"))
             .collect();
-        assert_eq!(syntax, wanted, "{}", found.render());
+        assert_eq!(syntax(&found), wanted, "{}", found.render());
         assert!(found.has_errors(), "{}", found.render());
     }
+    // A default of a port of the body is refused by the rule of the body,
+    // read as Verilog-2005 as read as SystemVerilog, and not as a value
+    // that needs SystemVerilog
+    // ([`a_default_value_of_a_port_of_the_body_is_a_syntax_error_at_the_default`]).
+    let found = plain(concat!(
+        "module top;\n  reg [7:0] r;\n",
+        "  task t;\n    input a = 1;\n    r = a;\n  endtask\n",
+        "endmodule\n"
+    ));
+    assert_eq!(
+        syntax(&found),
+        [
+            "top.v:4:15 `1`: a port the body of a task declares takes no default value (IEEE \
+          1364-2005 A.2.4, A.2.5; IEEE 1800-2017 §13.5.3)"
+        ],
+        "{}",
+        found.render()
+    );
     let declarations = "module top; int r; function automatic int k(input int a = nosuch); \
                         return a; endfunction ";
     let called = systemverilog(&format!("{declarations}initial r = k(); endmodule\n"));
@@ -37981,6 +37993,464 @@ fn a_port_declared_in_the_body_beside_a_port_list_is_reported_where_nothing_elab
     }
 }
 
+/// A default value written after a port the body of a task or a function
+/// declares, `task t; input a = 1;` and `output q = a;` alike, is one
+/// syntax error at the default, in both languages and whether or not a
+/// call reaches the subroutine: the Verilog-2005 grammar of a port
+/// declaration of a body gives no value (IEEE 1364-2005 A.2.4, A.2.5), and
+/// IEEE 1800 allows a default in a declaration of the ANSI style alone
+/// (IEEE 1800-2017 §13.5.3), as Icarus Verilog 13.0 refuses it where
+/// Verilator reads the declaration and takes no default from it. The
+/// argument has no default, so a call that leaves it out is refused at
+/// the call, and a default of the header of the same subroutine is read
+/// as before.
+#[test]
+fn a_default_value_of_a_port_of_the_body_is_a_syntax_error_at_the_default() {
+    const FUNCTION: &str = "a port the body of a function declares takes no default value (IEEE \
+                            1364-2005 A.2.4, A.2.5; IEEE 1800-2017 §13.5.3)";
+    const TASK: &str = "a port the body of a task declares takes no default value (IEEE 1364-2005 \
+                        A.2.4, A.2.5; IEEE 1800-2017 §13.5.3)";
+    const F: &str = concat!(
+        "  function [7:0] f;\n",
+        "    input [3:0] a = 1;\n",
+        "    f = a;\n",
+        "  endfunction\n",
+    );
+    const T: &str = concat!(
+        "  task t;\n",
+        "    input [3:0] a;\n",
+        "    output [7:0] q = 2;\n",
+        "    q = a;\n",
+        "  endtask\n",
+    );
+    const MISSED: &str = "the argument `q` of the task `t` is not given by the call";
+    let both: &[Language] = &[Language::Verilog2005, Language::SystemVerilog];
+    let sv: &[Language] = &[Language::SystemVerilog];
+    let read = |items: &str, language: Language| {
+        let source = format!("module top;\n  reg [7:0] r;\n{items}endmodule\n");
+        match language {
+            Language::Verilog2005 => plain(&source),
+            Language::SystemVerilog => systemverilog(&source),
+        }
+    };
+    // The items of the module, the languages they are read as, and the
+    // line, the column and the message of each report.
+    type Case<'a> = (String, &'a [Language], &'a [(u32, u32, &'a str)]);
+    let cases: Vec<Case<'_>> = vec![
+        // A call gives every argument: the default is reported alone.
+        (
+            format!("{F}  initial r = f(3);\n"),
+            both,
+            &[(4, 21, FUNCTION)],
+        ),
+        (format!("{T}  initial t(3, r);\n"), both, &[(5, 22, TASK)]),
+        // Nothing calls the subroutine.
+        (F.to_owned(), both, &[(4, 21, FUNCTION)]),
+        (T.to_owned(), both, &[(5, 22, TASK)]),
+        // A call leaves the port out, and the argument has no default.
+        (
+            concat!(
+                "  task t;\n",
+                "    input [3:0] a = 1;\n",
+                "    output [7:0] q;\n",
+                "    q = a;\n",
+                "  endtask\n",
+                "  initial t(r);\n",
+            )
+            .to_owned(),
+            both,
+            &[(4, 21, TASK), (8, 11, MISSED)],
+        ),
+        // One declaration of two ports, each with a default, and one with
+        // a default on its second port alone.
+        (
+            concat!(
+                "  task t;\n",
+                "    input [3:0] a = 1, b = 2;\n",
+                "    ;\n",
+                "  endtask\n",
+                "  task u;\n",
+                "    input [3:0] a, b = 2;\n",
+                "    ;\n",
+                "  endtask\n",
+            )
+            .to_owned(),
+            both,
+            &[(4, 21, TASK), (4, 28, TASK), (8, 24, TASK)],
+        ),
+        // An `inout` port alike.
+        (
+            concat!(
+                "  task t;\n",
+                "    inout [3:0] x = 3;\n",
+                "    x = x + 1;\n",
+                "  endtask\n",
+                "  initial t(r);\n",
+            )
+            .to_owned(),
+            both,
+            &[(4, 21, TASK)],
+        ),
+        // After a variable of the body.
+        (
+            concat!(
+                "  function [7:0] f;\n",
+                "    reg [7:0] c;\n",
+                "    input [3:0] a = 1;\n",
+                "    f = a;\n",
+                "  endfunction\n",
+            )
+            .to_owned(),
+            both,
+            &[(5, 21, FUNCTION)],
+        ),
+        // A call in a constant expression.
+        (
+            format!("{F}  localparam P = f(3);\n"),
+            both,
+            &[(4, 21, FUNCTION)],
+        ),
+        // The report stands at the default written, an expression included.
+        (
+            concat!(
+                "  function [7:0] f;\n",
+                "    input [3:0] a = 1 + 2;\n",
+                "    f = a;\n",
+                "  endfunction\n",
+                "  initial r = f(3);\n",
+            )
+            .to_owned(),
+            both,
+            &[(4, 21, FUNCTION)],
+        ),
+        // A `ref` port of IEEE 1800 alike.
+        (
+            concat!(
+                "  task automatic t;\n",
+                "    ref int a = 1;\n",
+                "    ;\n",
+                "  endtask\n",
+            )
+            .to_owned(),
+            sv,
+            &[(4, 17, TASK)],
+        ),
+        // The ports without a default are the arguments of a body whose
+        // header has no list.
+        (
+            concat!(
+                "  function [7:0] f;\n",
+                "    input [3:0] a;\n",
+                "    f = a;\n",
+                "  endfunction\n",
+                "  task t;\n",
+                "    input [3:0] a;\n",
+                "    output [7:0] q;\n",
+                "    q = a;\n",
+                "  endtask\n",
+                "  initial begin r = f(3); t(3, r); end\n",
+            )
+            .to_owned(),
+            both,
+            &[],
+        ),
+        // A default of the header is read as before.
+        (
+            concat!(
+                "  function [7:0] g(input [3:0] a = 4);\n",
+                "    g = a;\n",
+                "  endfunction\n",
+                "  localparam P = g();\n",
+                "  reg [P-1:0] x;\n",
+            )
+            .to_owned(),
+            sv,
+            &[],
+        ),
+    ];
+    for (items, languages, wanted) in &cases {
+        for language in *languages {
+            let found = read(items, *language);
+            let file = match language {
+                Language::Verilog2005 => "top.v",
+                Language::SystemVerilog => "top.sv",
+            };
+            let wanted: Vec<String> = wanted
+                .iter()
+                .map(|(line, column, message)| format!("{file}:{line}:{column}: {message}"))
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                wanted,
+                "{language:?}\n{items}\n{}",
+                found.render()
+            );
+            for diagnostic in &found.diagnostics {
+                if [FUNCTION, TASK].contains(&diagnostic.message.as_str()) {
+                    assert_eq!(diagnostic.code, Code::Syntax, "{}", found.render());
+                }
+            }
+        }
+    }
+    // The rest of the subroutine elaborates, and its arguments are the
+    // ports of the body, with no default: one read as Verilog-2005 reports
+    // each default once, and not as one that needs SystemVerilog too.
+    for language in both {
+        let found = read(
+            &format!("{F}{T}  initial begin r = f(3); t(3, r); end\n"),
+            *language,
+        );
+        let file = match language {
+            Language::Verilog2005 => "top.v",
+            Language::SystemVerilog => "top.sv",
+        };
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                format!("{file}:4:21: {FUNCTION}"),
+                format!("{file}:9:22: {TASK}"),
+            ],
+            "{language:?}\n{}",
+            found.render()
+        );
+        for (name, wanted) in [
+            ("f", ["input logic [3:0] top.f.a"].as_slice()),
+            (
+                "t",
+                ["input logic [3:0] top.t.a", "output logic [7:0] top.t.q"].as_slice(),
+            ),
+        ] {
+            let (declared, id) = subroutine(&found, name);
+            assert!(declared.body.is_some(), "{name}: {}", found.render());
+            assert!(
+                declared
+                    .arguments
+                    .iter()
+                    .all(|argument| argument.default.is_none()),
+                "{name}: {}",
+                found.render()
+            );
+            assert_eq!(arguments(&found, id), wanted, "{name}: {}", found.render());
+        }
+    }
+    // A module elaborated for two instances reports each declaration once.
+    let found = systemverilog(&format!(
+        "module leaf;\n  reg [7:0] r;\n{F}{T}  initial begin r = f(3); t(3, r); end\nendmodule\n\
+         module top; leaf u(); leaf v(); endmodule\n"
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            format!("top.sv:4:21: {FUNCTION}"),
+            format!("top.sv:9:22: {TASK}")
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn a_constant_call_cannot_use_a_default_written_on_a_body_port() {
+    for (language, file) in [
+        (Language::SystemVerilog, "top.sv"),
+        (Language::Verilog2005, "top.v"),
+    ] {
+        for (written, call, expected) in [
+            ("7", "f()", None),
+            ("MISSING", "f(5)", Some(Const::int(5, 32, true))),
+            // The constant function's named block must not be resolved in the
+            // rejected initializer, including when the call is short-circuited.
+            ("work", "0 && f(5)", Some(Const::int(0, 1, false))),
+        ] {
+            let source = format!(
+                "module top;\n  function integer f;\n    input integer a = {written};\n    \
+                 begin : work f = a; end\n  endfunction\n  localparam P = {call};\nendmodule\n"
+            );
+            let found = match language {
+                Language::SystemVerilog => systemverilog(&source),
+                Language::Verilog2005 => plain(&source),
+            };
+            let mut errors = vec![format!(
+                "{file}:3:23: a port the body of a function declares takes no default value \
+                 (IEEE 1364-2005 A.2.4, A.2.5; IEEE 1800-2017 §13.5.3)"
+            )];
+            if expected.is_none() {
+                errors.push(format!("{file}:6:18: `f` takes 1 argument, not 0"));
+            }
+            assert_eq!(problems(&found, Severity::Error), errors, "{source}");
+            let ObjKind::Param { value, .. } = &found.design.object(object(&found, "top.P")).kind
+            else {
+                panic!("expected a parameter");
+            };
+            assert_eq!(*value, expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn a_verilog_port_type_is_not_a_default_value() {
+    // In 1364-2005 mode, the parser records the type name as a PATH_EXPR.
+    for (ports, default) in [
+        ("input logic [3:0] a", None),
+        ("input logic [3:0] a = 3", Some("3")),
+        ("input logic [3:0] a, b = \"str\"", Some("\"str\"")),
+    ] {
+        for (task, message) in [
+            (
+                format!("task t; {ports};"),
+                "a port the body of a task declares takes no default value",
+            ),
+            (
+                format!("task t({ports});"),
+                "a default value of an argument requires SystemVerilog",
+            ),
+        ] {
+            let source = format!("module top; {task} ; endtask endmodule");
+            let found = plain(&source);
+            let reported = found
+                .diagnostics
+                .iter()
+                .filter(|d| d.message.contains("default value"))
+                .map(|d| {
+                    assert!(d.message.starts_with(message), "{}", found.render());
+                    found.design.sources().text(d.loc.unwrap()).unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(reported.as_slice(), default.as_slice(), "{source}");
+        }
+    }
+}
+
+/// The restriction on body-port defaults also applies to a declaration
+/// elaboration never reaches (IEEE 1800-2017 §13.5.3): in a generate
+/// branch the design does not take, in a loop that runs no iteration, in
+/// a definition no instance reaches, and in a class, a package or a
+/// checker. The default is reported once, at the value, wherever the
+/// declaration stands.
+#[test]
+fn a_default_value_of_a_port_of_the_body_is_reported_where_nothing_elaborates_it() {
+    let message = |what: &str| {
+        format!(
+            "a port the body of a {what} declares takes no default value (IEEE 1364-2005 A.2.4, \
+             A.2.5; IEEE 1800-2017 §13.5.3)"
+        )
+    };
+    // The syntax errors alone: a class and a package are not elaborated yet.
+    let syntax = |source: &str, language: Language| -> Vec<String> {
+        let found = match language {
+            Language::Verilog2005 => plain(source),
+            Language::SystemVerilog => systemverilog(source),
+        };
+        found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == Code::Syntax)
+            .map(|diagnostic| {
+                let position = found.design.position(diagnostic.loc.unwrap()).unwrap();
+                format!("{position}: {}", diagnostic.message)
+            })
+            .collect()
+    };
+    let both: &[Language] = &[Language::Verilog2005, Language::SystemVerilog];
+    let sv: &[Language] = &[Language::SystemVerilog];
+    const F: &str = "function f;\n    input a = 1;\n    f = a;\n  endfunction\n";
+    const T: &str = "task t;\n    input a = 1;\n    ;\n  endtask\n";
+    const NEW: &str = "function new;\n    input a = 1;\n    ;\n  endfunction\n";
+    // What stands before and after the declaration, and the languages the
+    // program is read as.
+    let around: [(&str, &str, &[Language]); 11] = [
+        (
+            "module top; generate if (0) begin : g\n  ",
+            "end endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module top; generate if (1) begin : g\n  ",
+            "end endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module top; generate if (1) begin : h end else begin : g\n  ",
+            "end endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module top; generate case (1) 0: begin : g\n  ",
+            "end endcase endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module top; genvar i; generate for (i = 0; i < 0; i = i + 1) begin : g\n  ",
+            "end endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module top; genvar i; generate for (i = 0; i < 2; i = i + 1) begin : g\n  ",
+            "end endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module leaf;\n  ",
+            "endmodule\nmodule top; generate if (0) begin : g leaf u(); end endgenerate \
+             endmodule\n",
+            both,
+        ),
+        (
+            "interface i;\n  ",
+            "endinterface\nmodule top; endmodule\n",
+            sv,
+        ),
+        ("package p;\n  ", "endpackage\nmodule top; endmodule\n", sv),
+        ("", "module top; endmodule\n", sv),
+        ("module top; class c;\n  ", "endclass endmodule\n", sv),
+    ];
+    let mut cases = Vec::new();
+    for (before, after, languages) in around {
+        for (declaration, what) in [(F, "function"), (T, "task")] {
+            cases.push((before, declaration, after, languages, message(what)));
+        }
+    }
+    // A constructor has a production of its own.
+    cases.push((
+        "module top; class c;\n  ",
+        NEW,
+        "endclass endmodule\n",
+        sv,
+        message("function"),
+    ));
+    // A checker declares functions and no task (A.1.8).
+    cases.push((
+        "checker k;\n  ",
+        F,
+        "endchecker\nmodule top; endmodule\n",
+        sv,
+        message("function"),
+    ));
+    for (before, declaration, after, languages, message) in &cases {
+        for language in *languages {
+            let source = format!("{before}{declaration}{after}");
+            let file = match language {
+                Language::Verilog2005 => "top.v",
+                Language::SystemVerilog => "top.sv",
+            };
+            // The body port is on the line after the header's, and its
+            // default after its name.
+            let line = before.matches('\n').count() + 2;
+            assert_eq!(
+                syntax(&source, *language),
+                [format!("{file}:{line}:15: {message}")],
+                "{language:?}\n{source}"
+            );
+            let without = source.replacen("    input a = 1;\n", "    input a;\n", 1);
+            assert_eq!(
+                syntax(&without, *language),
+                Vec::<String>::new(),
+                "{language:?}\n{without}"
+            );
+        }
+    }
+}
+
 /// An initializer of a variable a task or a function declares, `int c = 0`,
 /// is the blocking assignment the declaration stands for, lowered once per
 /// declaration in the scope of the subroutine and as the body is: it names
@@ -38259,11 +38729,16 @@ fn an_initializer_that_names_nothing_or_a_later_variable_is_reported_at_the_name
 /// is reported once in a branch of a generate construct the design takes or
 /// not, in a module no instance reaches, in one two instances share, and
 /// whether or not a call reaches the subroutine. Icarus Verilog 13.0 refuses
-/// each. IEEE 1800 reads every one of them.
+/// each. IEEE 1800-2017 §13.5.3 restricts port defaults to ANSI-style
+/// declarations. The other forms here are legal in SystemVerilog.
 #[test]
 fn verilog_2005_defaults_and_initializers_are_reported_wherever_they_are_written() {
     const DEFAULT: &str = "a default value of an argument requires SystemVerilog (IEEE 1364-2005 \
                            A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5)";
+    // A default after a port of the body is refused by the rule of the
+    // body, in either language.
+    const BODY_DEFAULT: &str = "a port the body of a task declares takes no default value (IEEE \
+                                1364-2005 A.2.4, A.2.5; IEEE 1800-2017 §13.5.3)";
     const BODY: &str = "a variable declaration assignment inside a task or a function requires \
                         SystemVerilog (IEEE 1364-2005 A.2.4)";
     const BLOCK: &str = "a variable declaration assignment inside a block requires SystemVerilog";
@@ -38294,7 +38769,7 @@ fn verilog_2005_defaults_and_initializers_are_reported_wherever_they_are_written
             "task t(input a = @1, input b = @0); ; endtask",
             &[DEFAULT, DEFAULT],
         ),
-        ("task t; input a = @1; ; endtask", &[DEFAULT]),
+        ("task t; input a = @1; ; endtask", &[BODY_DEFAULT]),
         (
             "task t; input a; integer c @= 1, d @= 2; ; endtask",
             &[BODY, BODY],
@@ -38320,7 +38795,7 @@ fn verilog_2005_defaults_and_initializers_are_reported_wherever_they_are_written
         // One declaration of each kind.
         (
             "task t; input a = @1; reg c @= 0; begin : k reg d @= 0; d = c; end endtask",
-            &[DEFAULT, BODY, BLOCK],
+            &[BODY_DEFAULT, BODY, BLOCK],
         ),
     ];
     let places = [
@@ -38377,9 +38852,17 @@ fn verilog_2005_defaults_and_initializers_are_reported_wherever_they_are_written
             for subroutine in found.design.subroutines() {
                 assert!(subroutine.initializers.is_empty(), "{place}\n{program}");
             }
+            // Only the body-port default is still an error under §13.5.3.
             let found = systemverilog(&program);
-            assert!(
-                !found.has_errors(),
+            let kept: Vec<String> = at
+                .iter()
+                .zip(messages)
+                .filter(|(_, message)| **message == BODY_DEFAULT)
+                .map(|(at, message)| format!("top.sv:{at}: {message}"))
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                kept,
                 "{place}, read as IEEE 1800\n{program}\n{}",
                 found.render()
             );

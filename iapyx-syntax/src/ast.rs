@@ -2000,6 +2000,8 @@ impl TfPort {
     }
 
     /// The default value of the port, when it has one (IEEE 1800).
+    /// A task or function body port has no default (§13.5.3). A written
+    /// initializer there is a [`REJECTED_PORT_DEFAULT`] for diagnostics.
     pub fn default_value(&self) -> Option<SyntaxNode> {
         self.0
             .child_node(DECL_ITEM)
