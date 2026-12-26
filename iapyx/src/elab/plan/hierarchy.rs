@@ -1366,7 +1366,7 @@ impl Builder {
                 let mut names = BTreeMap::new();
                 visit_generate_names(node, &mut |name, block| {
                     names
-                        .entry(name.to_owned())
+                        .entry(super::simple_name(name))
                         .or_insert_with(|| block.clone());
                 });
                 for (name, block) in names {
@@ -1616,8 +1616,9 @@ impl Builder {
         name: &str,
         node: &SyntaxNode,
     ) -> bool {
-        if scope_names.insert(name.to_owned()) {
-            self.scopes[scope].declared_names.insert(name.to_owned());
+        let key = super::simple_name(name);
+        if scope_names.insert(key.clone()) {
+            self.scopes[scope].declared_names.insert(key);
             true
         } else {
             self.report(

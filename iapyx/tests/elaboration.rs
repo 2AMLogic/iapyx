@@ -26939,6 +26939,38 @@ fn a_defparam_target_that_starts_at_root_is_resolved_from_the_root_of_the_instan
 }
 
 #[test]
+fn an_escaped_generate_label_reserves_its_name_for_defparam_lookup() {
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        for target in ["genblk1", r"\genblk1 "] {
+            let source = format!(
+                r#"module leaf;
+  parameter P = 1;
+endmodule
+module host;
+  if (1) begin leaf a(); end
+  if (1) begin : \genblk1  leaf b(); end
+endmodule
+module top;
+  host h();
+  defparam h.{target}.b.P = 7;
+endmodule
+"#
+            );
+            let file = SourceFile::new("top.v", language.parse(&source));
+            let found = elaborate(vec![file], None);
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+            for (path, value) in [("top.h.genblk01.a.P", 1), ("top.h.genblk1.b.P", 7)] {
+                assert_eq!(
+                    parameter_value(&found, path),
+                    Const::int(value, 32, true),
+                    "{path}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn defparam_targets_cannot_use_the_external_name_of_an_unnamed_generate_block() {
     let source = r#"module leaf;
   parameter P = 1;
