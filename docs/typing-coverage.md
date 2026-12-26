@@ -4823,17 +4823,16 @@ A `primary` ends in a member, a method call or a select after any other
 `primary` (IEEE 1800-2017 Annex A.8.1): after a call, `f().m` and
 `f(1).g()`, after a parenthesized expression, `(v).a`, and after a cast,
 `s_t'(y).a` (§6.24). This crate reads such a member, method or select in
-`member_of_value` and `select_of_value`: the value of what stands before
-is read first, on its own, and the method is called on it as it is on what
-a path names, with the same count of arguments, the same types and the same
-errors. The value is what no variable holds, so a method that writes the
-string or the array it is called on is not read on it, and a name that is
-no method, a member a struct does not have and a wrong count of arguments
-are reported in a statement that does not run too
-(`check_expression_method`).
+`member_of_value` and `select_of_value`. Enum `first`, `last` and `num`
+query the receiver's type and can be written without parentheses. A key
+iterator can update a variable as part of a selector or method argument.
+The evaluator then rereads the variable through its already resolved
+selectors, including a grouped array such as `(b)`. Methods that write the
+receiver require a directly named path. The declaration walk checks the
+receiver, member and argument count, along with nested method calls in the
+arguments. A standalone subroutine call requires a callable member.
 
-Verilator 5.054, measured on 2026-12-25, reads at run time the 26
-functions of
+Verilator 5.054 reads at run time the 31 functions of
 `methods_on_the_value_of_an_expression_match_verilator_at_runtime`: a
 chain of string methods, `s.substr(0, 1).len()` and
 `s.toupper().tolower().len()`, a parenthesized receiver, `(s).len()`, a
@@ -4842,26 +4841,27 @@ select of the value, `s.substr(0, 1)[0]`, a cast to an enum type,
 function that gives an enum value, `size`, `num` and `exists` on a
 parenthesized queue, dynamic array and associative array, a key iterator
 on one, and the call as a statement, under `void'`, as a step of a `for`
-and in a condition, with no mismatch. It refuses a string cast as the
+and in a condition. The comparisons include an enum query on a queue pop,
+a select of a packed-struct return value and three cases where a key
+iterator changes an array during evaluation. Verilator refuses a string cast as the
 receiver, `string'(s).toupper()` (`Not expecting CVTPACKSTRING under a
 DOT in dotted expression`), a select after a parenthesized expression,
 `(q)[0]`, a string literal, `"abc".len()`, a concatenation, `{s, "g"}.len()`,
 and a system function call, `$sformatf("%0d", 1).len()`
 (`verilator_refuses_receivers_of_a_method`); the parser here refuses the
-last four as it does, and reads the cast, which the grammar gives. A
-function whose return type is a string, a struct or a queue is refused by
-Verilator 5.054, `Illegal assignment: types are not assignment compatible`,
-and this crate reports such a return type as not read yet, so `make(1).len()`
-stands in no differential case. Icarus Verilog 13.0 parses none of these
-forms, `s.substr(0, 1).len()` being a syntax error to it, and is not asked.
+last four as it does, and reads the cast, which the grammar gives.
+Verilator 5.054 accepts functions returning strings, packed structs and
+queues as receivers at run time. `iapyx::typing` supports packed-struct
+returns such as `mk(7).a`. String and unpacked aggregate returns remain open
+in the constant-function evaluator. Icarus Verilog 13.0 reports a syntax
+error for `s.substr(0, 1).len()`.
 
 ## How the table is kept true
 
-- On 2026-12-25, the 26 calls of
-  `methods_on_the_value_of_an_expression_match_verilator_at_runtime`, a
-  method called on the value of an expression in a constant function, made
-  26 comparisons with zero mismatches, with Verilator 5.054 alone: Icarus
-  Verilog 13.0 parses none of the forms.
+- On 2026-12-26,
+  `methods_on_the_value_of_an_expression_match_verilator_at_runtime` made
+  31 comparisons with zero mismatches against Verilator 5.054. Icarus
+  Verilog 13.0 rejects the string method chain.
 - A row that becomes done adds its test to the `Tests` of its block under
   the table in the same change and removes its `What is not done`.
 - A construct a row lists as not done is written in backticks and has a

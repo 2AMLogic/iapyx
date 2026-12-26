@@ -29162,7 +29162,10 @@ const EXPRESSION_RECEIVERS: &str = concat!(
     "typedef enum { A, B, C } e_t; ",
     "localparam string S = \"abcdef\"; ",
     "localparam st_t T = '{a: 3, s: \"x\", b: '{4, 5}}; ",
-    "localparam e_t E = B; ",
+    "localparam e_t E = B; e_t ev; ",
+    "function automatic int fi(); return 3; endfunction ",
+    "typedef struct packed { int a; } packed_t; ",
+    "function automatic packed_t mk(input int n); return packed_t'(n); endfunction ",
     "function automatic e_t ek(input int n); return e_t'(n); endfunction ",
 );
 
@@ -29198,6 +29201,12 @@ fn a_method_is_called_on_the_value_of_an_expression() {
         ("e_t'(B).first()", 0),
         ("e_t'(A).last()", 2),
         ("(ek(2)).num()", 3),
+        ("(ev).num()", 3),
+        ("((ev)).first", 0),
+        ("(ev).last.name().len()", 1),
+        ("fi()[2:0][0]", 1),
+        ("S.substr(0, 1)[0][0]", 1),
+        ("mk(7).a", 7),
         ("string'(S).len()", 6),
         ("string'(\"abc\").toupper().len()", 3),
         ("(T).a", 3),
@@ -29278,6 +29287,23 @@ fn a_method_is_called_on_the_value_of_an_expression() {
 fn the_errors_of_a_method_on_the_value_of_an_expression_are_reported_where_it_is_written() {
     let scope = scope_of_sv(EXPRESSION_RECEIVERS);
     for (text, at, message) in [
+        ("(e_t).num()", "(e_t)", "is a type, not a value"),
+        ("(e_t).num", "(e_t)", "is a type, not a value"),
+        (
+            "fi()[0][0]",
+            "[0]",
+            "a bit select reads one bit, which no select reads again",
+        ),
+        (
+            "(S).len with (1)",
+            "with (1)",
+            "`len` does not accept a `with` clause",
+        ),
+        (
+            "(S).len() with (1)",
+            "with (1)",
+            "`len` does not accept a `with` clause",
+        ),
         (
             "S.substr(0, 1).bogus()",
             "bogus",
@@ -29401,7 +29427,9 @@ fn a_method_is_called_on_the_value_of_an_expression_in_a_constant_function() {
         ("r = 1; void'(s.substr(0, 1).len());", 1),
         ("r = 1; void'((s).toupper());", 1),
         ("r = 1; s.substr(0, 1).len();", 1),
-        ("r = 1; (t).a;", 1),
+        ("r = 1; (s).len;", 1),
+        ("r = 1; void'((s).len);", 1),
+        ("for (int i = 0; i < 1; (s).len(), i++) r = r + 1;", 1),
         (
             "for (int i = 0; i < 1; i = s.substr(0, 1).len()) begin r = (q).size(); break; end",
             2,
@@ -29435,6 +29463,16 @@ fn a_method_is_called_on_the_value_of_an_expression_in_a_constant_function() {
         assert_eq!(value, Some(expected), "{body}");
     }
     for (body, at, unsupported) in [
+        (
+            "x = $bits((q).pop_front);",
+            "pop_front",
+            "the `pop_front` method of a dynamic array or a queue, which writes it, called on the value of an expression",
+        ),
+        (
+            "x = $bits((q).pop_front());",
+            "pop_front",
+            "the `pop_front` method of a dynamic array or a queue, which writes it, called on the value of an expression",
+        ),
         (
             "x = (q).pop_front();",
             "pop_front",
@@ -29480,6 +29518,13 @@ fn a_method_is_called_on_the_value_of_an_expression_in_a_constant_function() {
         assert_eq!(&source[start..end], at, "{body}");
     }
     for (body, at, message) in [
+        ("r = 1; (t).a;", "a", "is not a method of a value"),
+        ("r = 1; void'((t).a);", "a", "is not a method of a value"),
+        (
+            "for (int i = 0; i < 1; (t).a, i++) r = 1;",
+            "a",
+            "is not a method of a value",
+        ),
         (
             "x = (s).putc(0, \"z\");",
             "putc",
@@ -29549,6 +29594,29 @@ fn a_method_on_the_value_of_an_expression_is_checked_where_its_statement_does_no
         )
     };
     for (body, at, message) in [
+        ("if (0) (t).a;", "a", "is not a method of a value"),
+        ("if (0) void'((t).a);", "a", "is not a method of a value"),
+        (
+            "for (int i = 0; i < 0; (t).a, i++) x = 1;",
+            "a",
+            "is not a method of a value",
+        ),
+        ("if (0) x = (e_t).num();", "(e_t)", "is a type, not a value"),
+        (
+            "if (0) x = (s).len with (1);",
+            "with (1)",
+            "`len` does not accept a `with` clause",
+        ),
+        (
+            "if (0) x = (s).getc((s).bogus());",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) x = (s).getc(s.len(1));",
+            "s.len(1)",
+            "takes no arguments, not 1",
+        ),
         (
             "if (0) x = s.substr(0, 1).bogus();",
             "bogus",
@@ -29668,7 +29736,7 @@ fn a_method_on_the_value_of_an_expression_is_checked_where_its_statement_does_no
         (
             "if (0) if (x) x = (s).bogus;",
             "bogus",
-            "is not a method of a value",
+            "a value of type `string` has no method `bogus`",
         ),
     ] {
         let source = source(body);
@@ -29691,10 +29759,43 @@ fn a_method_on_the_value_of_an_expression_is_checked_where_its_statement_does_no
     for body in [
         "if (0) x = s.substr(0, 1).len() + (s).toupper().len() + (t).a + (q).size() + (E).name().len() + (s).len;",
         "if (0) x = $bits(s.substr(0, 1).bogus()) + $bits((s).len(1));",
+        "if (0) x = (s).getc($bits((s).bogus()));",
         "if (0) x = (s).putc(0, \"z\");",
         "if (0) x = (q).pop_front();",
     ] {
         let (_, diagnostics) = common::module_reporting_sv(&source(body));
         assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+    }
+}
+
+/// Iterators can write a selector or method receiver before it is read.
+/// The enum queries use the declared type without executing a queue pop.
+#[test]
+fn a_method_on_the_value_of_an_expression_preserves_side_effects() {
+    for (body, expected) in [
+        ("a[9] = 1; return q[(a).first(q[1])];", 9),
+        ("a[3] = 1; return b.exists((a).first(b[1]));", 1),
+        ("a[3] = 1; return ((b)).exists(a.first(b[1]));", 1),
+        ("a[3] = 1; return (b).exists((a).first(b[1]));", 1),
+        (
+            "a[3] = 1; return (b).first(q[(a).first(b[1])]) * 10 + q[1];",
+            11,
+        ),
+        ("n = eq.pop_front().num(); return 10*n + eq.size();", 21),
+        ("n = eq.pop_front().num; return 10*n + eq.size();", 21),
+        ("n = (eq.pop_front).num(); return 10*n + eq.size();", 21),
+        ("n = eq.pop_back().last; return 10*n + eq.size();", 11),
+        ("n = eq.pop_front().first(); return 10*n + eq.size();", 1),
+        ("n = eq.pop_front().next(); return 10*n + eq.size();", 10),
+    ] {
+        let source = format!(
+            "module m; typedef enum {{ A, B }} e_t;              function automatic int f(); int q[$] = '{{1, 2}}; int a[int]; int b[int];              e_t eq[$] = '{{A}}; int n; {body} endfunction localparam int R = f(); endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+        let value = scope
+            .lookup(&["R"])
+            .and_then(|binding| binding.value().and_then(|value| value.to_i128()));
+        assert_eq!(value, Some(expected), "{body}");
     }
 }

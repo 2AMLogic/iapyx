@@ -4,9 +4,9 @@
   `s.substr(0, 1).len()`, a parenthesized expression, `(s).len()`,
   `(q).size()`, a cast, `e_t'(2).name()`, or a call of a function that
   gives an enum value, `ek(0).next()`, and a member or a select of such a
-  value, `(T).b[1]` and `s.substr(0, 1)[0]`. The value is read first and
-  the method is called on it as on what a path names; a method that writes
-  what it is called on is not read on it. The name, a member of a struct
-  and the count of the arguments are checked in a statement that does not
-  run too. Verilator 5.054 reads the forms at run time; Icarus Verilog 13.0
-  parses none of them.
+  value, `(T).b[1]` and `s.substr(0, 1)[0]`. Enum type queries leave the
+  receiver unevaluated, and selectors and methods see writes made by key
+  iterator arguments. A writing method requires a directly named receiver.
+  The declaration pass checks nested method calls in untaken branches.
+  Verilator 5.054 reads the forms at run time. Icarus Verilog 13.0 rejects
+  the string method chain.

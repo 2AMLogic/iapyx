@@ -7703,6 +7703,17 @@ fn assignment_patterns_as_call_arguments_match_verilator_at_runtime() {
 /// type `int`.
 const EXPRESSION_METHODS: &str = "typedef enum { A, B, C } e_t; \
     function automatic e_t em_ek(input int n); return e_t'(n); endfunction \
+    typedef struct packed { int a; } em_packed_t; \
+    function automatic em_packed_t em_mk(input int n); return em_packed_t'(n); endfunction \
+    function automatic int em_packed_member(); return em_mk(7).a; endfunction \
+    function automatic int em_enum_query(); e_t q[$] = '{A}; int n; \
+      n = q.pop_front().num(); return 10*n + q.size(); endfunction \
+    function automatic int em_iterator_select(); int q[$] = '{1, 2}; int a[int]; \
+      a[9] = 1; return q[(a).first(q[1])]; endfunction \
+    function automatic int em_iterator_argument(); int a[int]; int b[int]; \
+      a[3] = 1; return b.exists((a).first(b[1])); endfunction \
+    function automatic int em_iterator_grouped_receiver(); int a[int]; int b[int]; \
+      a[3] = 1; return (b).exists(a.first(b[1])); endfunction \
     function automatic int em_chain(); string s = \"abcdef\"; return s.substr(0, 1).len(); endfunction \
     function automatic int em_paren(); string s = \"abcdef\"; return (s).len(); endfunction \
     function automatic int em_twice(); string s = \"abcdef\"; return ((s)).len(); endfunction \
@@ -7738,11 +7749,10 @@ const EXPRESSION_METHODS: &str = "typedef enum { A, B, C } e_t; \
 /// a call as a statement, under `void'`, as a step of a `for` and in a
 /// condition; the methods of a string, of an enum value, of a queue, of a
 /// dynamic array and of an associative array, a key iterator included.
-/// Verilator 5.054 does not read a function whose return type is a string,
-/// a struct or a queue, a string cast as the receiver, a select after a
-/// parenthesized expression, a literal, a concatenation or a system
-/// function as the receiver (`verilator_refuses_receivers_of_a_method`);
-/// those are checked against the standard in `tests/typing_sv.rs` alone.
+/// This includes a packed-struct return value, a type-only enum query,
+/// and selectors or arguments that write through an associative iterator.
+/// Verilator's parser and receiver restrictions have their own cases in
+/// `verilator_refuses_receivers_of_a_method`.
 /// Icarus Verilog 13.0 does not parse a method called on the value of an
 /// expression, so it is not asked.
 #[test]
@@ -7759,6 +7769,11 @@ fn methods_on_the_value_of_an_expression_match_verilator_at_runtime() {
         functions: EXPRESSION_METHODS,
     };
     let cases = cases_of(&[
+        "em_packed_member()",
+        "em_enum_query()",
+        "em_iterator_select()",
+        "em_iterator_argument()",
+        "em_iterator_grouped_receiver()",
         "em_chain()",
         "em_paren()",
         "em_twice()",

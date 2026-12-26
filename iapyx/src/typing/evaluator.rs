@@ -174,6 +174,8 @@ pub(crate) struct Evaluated {
     /// Whether the expression is a type used where the standard takes one,
     /// as the argument of `$bits`.
     pub is_type: bool,
+    /// Whether the value was obtained by a final packed bit select.
+    pub bit_selected: bool,
     /// How the state of the type reads where the expression stands as an
     /// operand.
     pub state: OperandState,
@@ -185,6 +187,7 @@ impl Evaluated {
             ty,
             value,
             is_type: false,
+            bit_selected: false,
             state: OperandState::Typed,
         }
     }

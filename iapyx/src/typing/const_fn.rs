@@ -30,7 +30,9 @@ use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_total, Context, Evaluated, Evaluator, Options, Spendings, Unwrapped, ValueProbe, SELF,
 };
-use crate::typing::expr::{value_selections, variable_read, Bound, ReadPath, Selected, Selection};
+use crate::typing::expr::{
+    value_selections, variable_read, whole_expression, Bound, ReadPath, Selected, Selection,
+};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
     array_receiver, array_written, bare_write_name, deferred_array_method, dotted_method_name,
@@ -2415,6 +2417,7 @@ impl Frame<'_> {
         use SyntaxKind::*;
         enum Visit {
             Node(SyntaxNode),
+            MemberStatement(SyntaxNode),
             LeaveScope,
         }
         let mut pending: Vec<_> = function
@@ -2423,9 +2426,16 @@ impl Frame<'_> {
             .collect();
         pending.reverse();
         while let Some(visit) = pending.pop() {
-            let Visit::Node(node) = visit else {
-                self.leave_scope();
-                continue;
+            let node = match visit {
+                Visit::Node(node) => node,
+                Visit::MemberStatement(member) => {
+                    self.check_expression_type(evaluator, mode, &member, true);
+                    continue;
+                }
+                Visit::LeaveScope => {
+                    self.leave_scope();
+                    continue;
+                }
             };
             if matches!(
                 node.kind(),
@@ -2466,7 +2476,27 @@ impl Frame<'_> {
                     self.declare(evaluator, &node, mode)?;
                     continue;
                 }
+                FOR_SPEC if mode == FrameMode::CheckDeclarations => {
+                    // The condition is wrapped in EXPR. A direct member
+                    // child of the header is a standalone step.
+                    let start = pending.len();
+                    pending.extend(node.children().map(|child| {
+                        if child.kind() == MEMBER_EXPR {
+                            Visit::MemberStatement(child)
+                        } else {
+                            Visit::Node(child)
+                        }
+                    }));
+                    pending[start..].reverse();
+                    continue;
+                }
                 TASK_ENABLE => {
+                    if mode == FrameMode::CheckDeclarations {
+                        if let Some(member) = node.child_node(MEMBER_EXPR) {
+                            self.check_expression_type(evaluator, mode, &member, true);
+                            continue;
+                        }
+                    }
                     // A call of a function as a statement is checked as a
                     // call read for a value is, each argument in the type of
                     // its port; any other call has its arguments typed one by
@@ -2498,9 +2528,17 @@ impl Frame<'_> {
                     }
                 }
                 EXPR_STMT if mode == FrameMode::CheckDeclarations => {
-                    if let Some(call) = void_call(&ast::ExprStmt::from_syntax(node.clone())) {
-                        self.read_declarations(evaluator, |inner| inner.call(&call, false));
-                        continue;
+                    let statement = ast::ExprStmt::from_syntax(node.clone());
+                    match void_operand(&statement).and_then(ast::expr_kind) {
+                        Some(ast::ExprKind::Call(call)) => {
+                            self.read_declarations(evaluator, |inner| inner.call(&call, false));
+                            continue;
+                        }
+                        Some(ast::ExprKind::Member(member)) => {
+                            self.check_expression_type(evaluator, mode, member.syntax(), true);
+                            continue;
+                        }
+                        _ => {}
                     }
                 }
                 // A disable target names a block and is not a value expression.
@@ -2618,9 +2656,8 @@ impl Frame<'_> {
     /// names of the body are checked before this walk, and one they refuse
     /// ends the call. A method called on the value of an expression, whose
     /// receiver is no path, is checked by [`Self::check_expression_method`].
-    /// `statement` tells that `expression` is a path that is a statement of
-    /// its own, a method without its parentheses. `false` when something
-    /// was reported.
+    /// `statement` means the expression stands on its own as a subroutine
+    /// call. Returns `false` after reporting an error.
     fn check_method_arguments(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -2640,10 +2677,19 @@ impl Frame<'_> {
             if node.kind() == SyntaxKind::TYPE_EXPR {
                 continue;
             }
-            // A method called on the value of an expression, whose receiver
-            // is no path (`check_expression_method`).
             if let Some(member) = ast::MemberExpr::cast(node.clone()) {
-                valid &= self.check_expression_method(evaluator, &member, &mut reported);
+                // Checking the receiver also checks its descendants. Walk
+                // only the arguments, under the usual type-query exclusions.
+                if let Some(args) = member.args() {
+                    let start = pending.len();
+                    pending.extend(args.args().map(|arg| arg.syntax().clone()));
+                    pending[start..].reverse();
+                }
+                valid &= self.check_expression_method(
+                    evaluator,
+                    &member,
+                    statement && node == *expression,
+                );
                 continue;
             }
             let query = ast::Call::cast(node.clone()).filter(queries_a_type);
@@ -2744,82 +2790,55 @@ impl Frame<'_> {
         valid
     }
 
-    /// A member or a method called on the value of an expression in a
-    /// statement that does not run (IEEE 1800-2017 Annex A.8.1): the value
-    /// of a call, a cast or a parenthesized expression written before the
-    /// `.`. The receiver is typed, no value being read, and what it reports
-    /// is reported once: its range is kept in `typed`, so that nothing
-    /// written in it is reported again. A name that is no method of the
-    /// value is an error at the name, and a method with parentheses has its
-    /// arguments counted, as for a receiver a path names. `false` when
-    /// something was reported.
+    /// Check a postfix receiver and the suffix that follows it without
+    /// reading values (IEEE 1800-2017 Annex A.8.1). The walk checks the
+    /// arguments separately.
     fn check_expression_method(
         &self,
         evaluator: &mut Evaluator<'_>,
         member: &ast::MemberExpr,
-        typed: &mut Vec<TextRange>,
+        require_method: bool,
     ) -> bool {
-        let Some(receiver) = member.receiver() else {
+        let (Some(receiver), Some(name)) = (
+            member.receiver(),
+            member.syntax().child_node(SyntaxKind::PATH_NAME),
+        ) else {
             return true;
-        };
-        typed.push(receiver.text_range());
-        let Some(name) = member.syntax().child_node(SyntaxKind::PATH_NAME) else {
-            return true;
-        };
-        let errors = evaluator.diags.error_count();
-        let ty = self.read_declarations(evaluator, |inner| {
-            inner.type_of(receiver.node().unwrap_or(member.syntax()))
-        });
-        if evaluator.diags.error_count() != errors || ty == DataType::Error {
-            return false;
-        }
-        // Without parentheses, a name after a value of another type than
-        // these is a member of a struct (`Evaluator::member_selection`).
-        if member.args().is_none()
-            && !matches!(
-                ty,
-                DataType::String | DataType::Enum(_) | DataType::Array(_)
-            )
-        {
-            let errors = evaluator.diags.error_count();
-            let selected =
-                self.read_declarations(evaluator, |inner| inner.member_selection(&ty, &name));
-            return selected.is_ok() && evaluator.diags.error_count() == errors;
-        }
-        let text = identifier_key(name.first_token_text().unwrap_or_default());
-        let Some(found) = method_of(&ty, text) else {
-            // A method this crate does not read yet is reported where its
-            // statement is typed, as every construct is.
-            if deferred_array_method(&ty, text).is_some() {
-                return true;
-            }
-            evaluator
-                .diags
-                .error(name.text_range(), no_such_method(text, &ty, true));
-            return false;
-        };
-        // The receiver's rule comes before any check of the arguments, as
-        // where the call is typed (§7.8.1).
-        if found.array_iterates().is_some() && wildcard_index(&ty) {
-            return true;
-        }
-        // A method written without its parentheses takes none.
-        let Some(args) = member.args() else {
-            return self.read_declarations(evaluator, |inner| {
-                inner.no_arguments(found, &ty, &name).is_ok()
-            });
         };
         self.read_declarations(evaluator, |inner| {
-            inner
-                .method_argument_count(
-                    found,
-                    &ty,
-                    &MethodCall {
-                        node: member.syntax(),
-                        args: Some(args),
-                    },
-                )
-                .is_ok()
+            let errors = inner.diags.error_count();
+            let ty = inner.value_of_expr(&receiver, false).ty;
+            if inner.diags.error_count() != errors || ty == DataType::Error {
+                return false;
+            }
+            let call = MethodCall::from(member);
+            if !require_method && !call.calls_method(&ty) {
+                return inner.member_selection(&ty, &name).is_ok();
+            }
+            let text = identifier_key(name.first_token_text().unwrap_or_default());
+            let Some(method) = method_of(&ty, text) else {
+                // Unsupported methods are reported if the expression runs.
+                if deferred_array_method(&ty, text).is_some() {
+                    return true;
+                }
+                inner.diags.error(
+                    name.text_range(),
+                    no_such_method(text, &ty, call.args.is_some() || require_method),
+                );
+                return false;
+            };
+            if inner.check_method_clause(method, &call).is_err() {
+                return false;
+            }
+            // The receiver's rule comes first, as in evaluation (§7.8.1).
+            if method.array_iterates().is_some() && wildcard_index(&ty) {
+                return true;
+            }
+            if call.args.is_some() {
+                inner.method_argument_count(method, &ty, &call).is_ok()
+            } else {
+                inner.no_arguments(method, &ty, &name).is_ok()
+            }
         })
     }
 
@@ -3108,12 +3127,12 @@ impl Frame<'_> {
                 "a procedural continuous assignment in a constant function",
             ),
             ast::StmtKind::Task(task) => {
-                // A member or a method called on the value of an expression,
-                // as a statement (IEEE 1800-2017 Annex A.8.1): read for
-                // nothing, as `void'( ... )` reads it.
-                if let Some(member) = task.syntax().child_node(SyntaxKind::MEMBER_EXPR) {
-                    let _ = self.value_of(evaluator, &member, None)?;
-                    return Ok(Flow::Next);
+                if let Some(member) = task
+                    .syntax()
+                    .child_node(SyntaxKind::MEMBER_EXPR)
+                    .and_then(ast::MemberExpr::cast)
+                {
+                    return self.member_statement(evaluator, &member);
                 }
                 if let Some(call) = task.call() {
                     if let Some(flow) = self.discarded_call(evaluator, &call)? {
@@ -3165,20 +3184,21 @@ impl Frame<'_> {
                 // the function as a statement does (IEEE 1800-2017 §6.24,
                 // §13.4): the call runs and the value the cast does without
                 // is not read (A.6.10).
-                if let Some(call) = void_call(statement) {
-                    if let Some(flow) = self.discarded_call(evaluator, &call)? {
-                        return Ok(flow);
+                match void_operand(statement).and_then(ast::expr_kind) {
+                    Some(ast::ExprKind::Call(call)) => {
+                        if let Some(flow) = self.discarded_call(evaluator, &call)? {
+                            return Ok(flow);
+                        }
                     }
-                } else if let Some(callee) = void_path(statement) {
-                    // `void'(q.pop_front);`, the method without parentheses.
-                    if let Some(flow) = self.bare_array_write(evaluator, &callee)? {
-                        return Ok(flow);
+                    Some(ast::ExprKind::Path(callee)) => {
+                        if let Some(flow) = self.bare_array_write(evaluator, &callee)? {
+                            return Ok(flow);
+                        }
                     }
-                } else if let Some(member) = void_member(statement) {
-                    // `void'(s.substr(0, 1).len());`: a method called on the
-                    // value of an expression, which is read for nothing.
-                    let _ = self.value_of(evaluator, member.syntax(), None)?;
-                    return Ok(Flow::Next);
+                    Some(ast::ExprKind::Member(member)) => {
+                        return self.member_statement(evaluator, &member);
+                    }
+                    _ => {}
                 }
                 evaluator
                     .diags
@@ -3256,6 +3276,14 @@ impl Frame<'_> {
         Ok(Flow::Next)
     }
 
+    /// Execute a postfix method call in a statement and discard its result.
+    fn member_statement(&mut self, evaluator: &mut Evaluator<'_>, member: &ast::MemberExpr) -> Ran {
+        let result = self.read(evaluator, |inner| {
+            inner.member_of_value(member, SELF, true, true)
+        });
+        result.value.map(|_| Flow::Next).ok_or(())
+    }
+
     /// A clause of a `for` header. In the step, a function can be called
     /// for its side effects (IEEE 1800-2017 A.6.8).
     fn step_of(&mut self, evaluator: &mut Evaluator<'_>, clause: &SyntaxNode) -> Ran {
@@ -3281,7 +3309,10 @@ impl Frame<'_> {
                 }
             }
             SyntaxKind::VAR_DECL => self.declare(evaluator, clause, FrameMode::Execute),
-            SyntaxKind::CALL | SyntaxKind::MEMBER_EXPR => {
+            SyntaxKind::MEMBER_EXPR => {
+                self.member_statement(evaluator, &ast::MemberExpr::from_syntax(clause.clone()))
+            }
+            SyntaxKind::CALL => {
                 if let Some(call) = ast::Call::cast(clause.clone()) {
                     if let Some(flow) = self.method_statement(evaluator, &call)? {
                         return Ok(flow);
@@ -5807,27 +5838,9 @@ fn invalid_target(name: &str) -> String {
     format!("a constant function shall only assign its own variables, its arguments and its name, and `{name}` is none of them")
 }
 
-/// The whole expression, through its wrapper and grouping parentheses.
-fn whole_expression<T: AstNode>(expression: &SyntaxNode) -> Option<T> {
-    let mut node = expression.clone();
-    // Each pass strips one pair of parentheses, which the parser bounds.
-    for _ in 0..1024 {
-        let Unwrapped::Node(inner) = Evaluator::unwrap(&node) else {
-            return None;
-        };
-        if inner.kind() == SyntaxKind::PAREN_EXPR {
-            node = ast::ParenExpr::from_syntax(inner).inner()?;
-            continue;
-        }
-        return T::cast(inner);
-    }
-    None
-}
-
-/// The call a statement `void'( call );` makes: the expression of the
-/// statement is a cast to `void` of a call, whose value is done without
-/// (IEEE 1800-2017 §6.24, §13.4). `None` for any other expression.
-fn void_call(statement: &ast::ExprStmt) -> Option<ast::Call> {
+/// The operand of a cast to `void` used as a statement (IEEE 1800-2017
+/// §6.24, §13.4).
+fn void_operand(statement: &ast::ExprStmt) -> Option<SyntaxNode> {
     let cast = ast::CastExpr::cast(
         statement
             .syntax()
@@ -5838,51 +5851,10 @@ fn void_call(statement: &ast::ExprStmt) -> Option<ast::Call> {
         return None;
     }
     let paren = cast.expression()?;
-    let Unwrapped::Node(inner) = Evaluator::unwrap(&ast::ParenExpr::cast(paren)?.inner()?) else {
-        return None;
-    };
-    ast::Call::cast(inner)
-}
-
-/// The path a statement `void'( path );` names: the expression of the
-/// statement is a cast to `void` of a path, as a method called without its
-/// parentheses is written (IEEE 1800-2017 §6.24, Annex A.8.2). `None` for
-/// any other expression.
-fn void_path(statement: &ast::ExprStmt) -> Option<ast::PathExpr> {
-    let cast = ast::CastExpr::cast(
-        statement
-            .syntax()
-            .child_node(SyntaxKind::EXPR)?
-            .child_node(SyntaxKind::CAST_EXPR)?,
-    )?;
-    if cast.type_text() != Some("void") {
-        return None;
+    match Evaluator::unwrap(&ast::ParenExpr::cast(paren)?.inner()?) {
+        Unwrapped::Node(inner) => Some(inner),
+        _ => None,
     }
-    let paren = cast.expression()?;
-    let Unwrapped::Node(inner) = Evaluator::unwrap(&ast::ParenExpr::cast(paren)?.inner()?) else {
-        return None;
-    };
-    ast::PathExpr::cast(inner)
-}
-
-/// The member or the method call a statement `void'( ... );` is written
-/// on the value of an expression, whose value is done without (IEEE
-/// 1800-2017 §6.24, Annex A.8.1). `None` for any other expression.
-fn void_member(statement: &ast::ExprStmt) -> Option<ast::MemberExpr> {
-    let cast = ast::CastExpr::cast(
-        statement
-            .syntax()
-            .child_node(SyntaxKind::EXPR)?
-            .child_node(SyntaxKind::CAST_EXPR)?,
-    )?;
-    if cast.type_text() != Some("void") {
-        return None;
-    }
-    let paren = cast.expression()?;
-    let Unwrapped::Node(inner) = Evaluator::unwrap(&ast::ParenExpr::cast(paren)?.inner()?) else {
-        return None;
-    };
-    ast::MemberExpr::cast(inner)
 }
 
 /// The path `node` is when it ends in the name of a method that writes an

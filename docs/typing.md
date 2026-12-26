@@ -358,16 +358,17 @@ expression or a cast (IEEE 1800-2017 Annex A.8.1; §6.24):
 function that gives an enum value, `(T).b[1]` for a struct constant and
 `s.substr(0, 1)[0]`. `Evaluator::member_of_value` and
 `Evaluator::select_of_value` read what stands before the `.` or the `[` on
-its own and call the method on the value as on what a path names, with the
-same arguments, types and errors. The value is what no variable holds: a
-method that writes the string or the array it is called on is not read on
-it, and gives no value where one is read. `check_expression_method`
-checks the name, a member of a struct and the count of the arguments of
-such a call in a statement that does not run as `check_method_arguments`
-does for a path. Verilator 5.054 reads the forms at run time and refuses a
-string cast, a literal, a concatenation and a system function call as the
-receiver, and a select after a parenthesized expression; Icarus Verilog
-13.0 parses none of them.
+its own. Enum `first`, `last` and `num` need only the receiver's type.
+A key iterator can write during evaluation of a selector or method
+argument, so a grouped variable is read again through its resolved
+selectors. Methods that write the receiver require a directly named path.
+The declaration pass checks the receiver and method arguments in untaken
+statements, including nested calls. A standalone statement, a `void'` cast
+used as a statement and a standalone `for` step require a callable member.
+Verilator 5.054 reads the forms at run time and refuses a string cast, a
+literal, a concatenation and a system function call as the receiver, and
+a select after a parenthesized expression. Icarus Verilog 13.0 rejects the
+string method chain.
 A branch of a conditional that is not taken pops nothing. Under an
 ambiguous condition both arms are read, as the arms of a real or a string
 conditional are, and arms of an unpacked type give their common value when
@@ -636,10 +637,11 @@ left-hand side or a slice on which a writing method is called, a
 `foreach` over a dynamic array, a queue or an associative array in a
 dimension that follows an empty loop variable,
 a `case ... matches` statement in a constant function, a statement of a
-constant function that is a cast to `void` of anything but a call, a member
-or a method of the value of an expression, or a call of a system function,
-a function whose return type is a string, a struct or an array, classes, interfaces, tagged unions, randomize, and
-any name or type in another scope.
+constant function that is a cast to `void` of an expression other than a
+subroutine call, a function whose return type is a string, an unpacked
+struct or an unpacked array, classes, interfaces, tagged unions, randomize,
+and any name or type in another scope. A packed struct can be returned and
+selected from directly, as in `mk(7).a`.
 
 ## Tests
 
