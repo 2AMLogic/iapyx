@@ -7,60 +7,54 @@ use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, Sign, Value};
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, SyntaxKind, SyntaxNode};
 
-/// A module body and the scope its top-level declarations make.
-pub struct Fixture {
-    pub scope: MapScope,
-    pub language: Language,
-}
-
 /// The scope of the Verilog-2005 declarations `decls` make, in a module's
 /// body: parameters keep their values, a variable or net with an initial
 /// value is bound with no value (a constant expression may not read it), and
 /// a function, a typedef or an enum is registered under its name.
 pub fn scope_of(decls: &str) -> MapScope {
-    fixture(decls, Language::Verilog2005).scope
+    fixture(decls, Language::Verilog2005)
 }
 
 /// [`scope_of`] for declarations read as IEEE 1800.
 pub fn scope_of_sv(decls: &str) -> MapScope {
-    fixture(decls, Language::SystemVerilog).scope
+    fixture(decls, Language::SystemVerilog)
 }
 
 /// [`scope_of`] for a module whose header lists `ports` (IEEE 1364-2005
 /// §12.3.3): the ports are declared in the scope before the items of the body.
 pub fn scope_of_ports(ports: &str, decls: &str) -> MapScope {
-    fixture_with_ports(ports, decls, Language::Verilog2005).scope
+    fixture_with_ports(ports, decls, Language::Verilog2005)
 }
 
 /// [`scope_of_sv`] for a module whose header lists `ports` (IEEE 1800-2017
 /// §23.2.2): the ports are declared in the scope before the items of the body.
 pub fn scope_of_sv_ports(ports: &str, decls: &str) -> MapScope {
-    fixture_with_ports(ports, decls, Language::SystemVerilog).scope
+    fixture_with_ports(ports, decls, Language::SystemVerilog)
 }
 
 /// [`scope_of`] for a module whose header lists `params` in its `#( ... )`
 /// (IEEE 1364-2005 §12.2.1) and `ports` (§12.3.3): the parameters and the
 /// ports are declared in the scope before the items of the body.
 pub fn scope_of_params(params: &str, ports: &str, decls: &str) -> MapScope {
-    fixture_with_header(params, ports, decls, Language::Verilog2005).scope
+    fixture_with_header(params, ports, decls, Language::Verilog2005)
 }
 
 /// [`scope_of_sv`] for a module whose header lists `params` in its `#( ... )`
 /// (IEEE 1800-2017 §A.1.3.1) and `ports` (§23.2.2): the parameters and the
 /// ports are declared in the scope before the items of the body.
 pub fn scope_of_sv_params(params: &str, ports: &str, decls: &str) -> MapScope {
-    fixture_with_header(params, ports, decls, Language::SystemVerilog).scope
+    fixture_with_header(params, ports, decls, Language::SystemVerilog)
 }
 
-fn fixture(decls: &str, language: Language) -> Fixture {
+fn fixture(decls: &str, language: Language) -> MapScope {
     fixture_with_header("", "", decls, language)
 }
 
-fn fixture_with_ports(ports: &str, decls: &str, language: Language) -> Fixture {
+fn fixture_with_ports(ports: &str, decls: &str, language: Language) -> MapScope {
     fixture_with_header("", ports, decls, language)
 }
 
-fn fixture_with_header(params: &str, ports: &str, decls: &str, language: Language) -> Fixture {
+fn fixture_with_header(params: &str, ports: &str, decls: &str, language: Language) -> MapScope {
     let mut header = String::new();
     if !params.is_empty() {
         header.push_str(&format!("#({params})"));
@@ -81,7 +75,7 @@ fn fixture_with_header(params: &str, ports: &str, decls: &str, language: Languag
         "the declarations do not elaborate:\n{}",
         diagnostics.render("fixture.v", parse.source(), parse.line_index())
     );
-    Fixture { scope, language }
+    scope
 }
 
 /// The scope `source` makes, the whole source of one module read in
