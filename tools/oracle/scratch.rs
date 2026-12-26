@@ -5,7 +5,8 @@
 //! `iapyx-preproc/tests/preprocess.rs`, `iapyx-syntax/tests/conformance.rs`,
 //! `tools/result-compare/tests/common/mod.rs` and, under `iapyx/tests/`,
 //! `typing_differential.rs`, `elaboration_differential.rs`,
-//! `name_resolution_differential.rs`, `elaboration_conformance.rs` and `cli.rs`
+//! `name_resolution_differential.rs`, `display_differential.rs`,
+//! `memfile_differential.rs`, `elaboration_conformance.rs` and `cli.rs`
 //! include this file with `#[path]`.
 
 use std::env;

@@ -264,6 +264,15 @@ fn based(spec: Spec, base: Base, bits: &Vec4, sign: Sign, out: &mut Vec<u8>) {
     }
 }
 
+/// The digits of `bits` in `base` at the size of the value, as `%h` or `%b`
+/// write them without a width: what [`crate::memfile`] puts in a memory
+/// file. `base` is binary or hexadecimal.
+pub(crate) fn digits(base: Base, bits: &Vec4) -> String {
+    let mut out = Vec::new();
+    based(Spec::default(), base, bits, Sign::Unsigned, &mut out);
+    String::from_utf8(out).expect("digits")
+}
+
 /// Read a format string, consuming from `arguments`.
 fn expand(
     format: &[u8],
