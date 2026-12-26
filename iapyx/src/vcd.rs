@@ -98,10 +98,15 @@ impl VarKind {
             Self::Real => "real",
         }
     }
+
+    fn dumps_unknown_when_off(self) -> bool {
+        !matches!(self, Self::Parameter | Self::Event)
+    }
 }
 
 /// One name in the dump. Give aliases the same caller-assigned `signal`
 /// number, even if their declared ranges run in opposite directions.
+/// Aliases must agree on whether `$dumpoff` writes an unknown value.
 /// The width of a real is the size field in the file (1 in Icarus).
 #[derive(Clone, Debug)]
 pub struct Variable<'a> {
@@ -236,12 +241,13 @@ impl From<io::Error> for Error {
 // signals have a slot, shared by every alias, in declaration order.
 struct Declaration {
     width: u32,
-    real: bool,
+    kind: VarKind,
     slot: Option<usize>,
 }
 
 struct Signal {
     code: String,
+    kind: VarKind,
     value: Value,
 }
 
@@ -321,12 +327,13 @@ impl<W: Write> Writer<W> {
             let real = var.kind == VarKind::Real;
             let decl = self.declarations.entry(id).or_insert(Declaration {
                 width: var.width,
-                real,
+                kind: var.kind,
                 slot: None,
             });
             if var.width == 0
                 || var.width != decl.width
-                || real != decl.real
+                || real != (decl.kind == VarKind::Real)
+                || var.kind.dumps_unknown_when_off() != decl.kind.dumps_unknown_when_off()
                 || var
                     .range
                     .is_some_and(|dim| real || dim.size() != u128::from(var.width))
@@ -350,6 +357,7 @@ impl<W: Write> Writer<W> {
                 let index = self.signals.len();
                 self.signals.push(Signal {
                     code: identifier(index),
+                    kind: var.kind,
                     value: if real {
                         Value::Real(0.0)
                     } else {
@@ -390,7 +398,7 @@ impl<W: Write> Writer<W> {
             .declarations
             .get(&signal)
             .ok_or(Error::Undeclared(signal))?;
-        if decl.real != matches!(value, Value::Real(_)) {
+        if (decl.kind == VarKind::Real) != matches!(value, Value::Real(_)) {
             return Err(Error::Kind(signal));
         }
         if let Value::Bits(bits) = &value {
@@ -412,7 +420,8 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    /// Emit an unknown checkpoint and suspend ordinary changes.
+    /// Emit an unknown checkpoint and suspend ordinary changes. Events and
+    /// parameters keep their last dumped values, as in Icarus Verilog 13.0.
     pub fn dump_off(&mut self) {
         if self.enabled {
             self.time.get_or_insert(0);
@@ -429,10 +438,12 @@ impl<W: Write> Writer<W> {
         }
     }
 
-    /// Request a checkpoint of all values while dumping is enabled.
+    /// Request a checkpoint of all values while dumping is enabled. Before
+    /// a step starts, this schedules the initial checkpoint at time zero.
     pub fn dump_all(&mut self) {
-        if self.enabled && self.checkpoint.is_none() {
-            self.checkpoint = Some("$dumpall");
+        if self.enabled {
+            self.time.get_or_insert(0);
+            self.checkpoint.get_or_insert("$dumpall");
         }
     }
 
@@ -446,7 +457,9 @@ impl<W: Write> Writer<W> {
         if let Some(command) = self.checkpoint {
             writeln!(self.output, "{command}")?;
             for signal in &self.signals {
-                signal.write(&mut self.output, self.enabled)?;
+                if self.enabled || signal.kind.dumps_unknown_when_off() {
+                    signal.write(&mut self.output, self.enabled)?;
+                }
             }
             writeln!(self.output, "$end")?;
             self.checkpoint = None;

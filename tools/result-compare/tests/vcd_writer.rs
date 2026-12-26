@@ -362,6 +362,88 @@ $end
 }
 
 #[test]
+fn dump_all_before_first_time_keeps_the_initial_checkpoint_at_zero() {
+    let mut writer = writer(&[wire(0, "flag", 1)]);
+    writer.dump_all();
+    writer.time(10).unwrap();
+    writer.change(0, bits("1")).unwrap();
+    let text = finish(writer);
+    assert!(
+        text.ends_with("#0\n$dumpvars\nx!\n$end\n#10\n1!\n"),
+        "{text}"
+    );
+}
+
+// From tests/designs/checkpoints with Icarus 13.0 (tools/oracle/pins.toml):
+// iverilog -g2012 -s top -o sim.vvp tb.v
+// vvp sim.vvp && sed '1,3d' checkpoints.vcd > icarus-13.0.vcd.txt
+#[test]
+fn pinned_icarus_dump_off_leaves_event_and_parameter_values_alone() {
+    let reference = vcd::parse(include_str!("designs/checkpoints/icarus-13.0.vcd.txt")).unwrap();
+    let variables = [
+        Variable {
+            kind: VarKind::Event,
+            ..wire(0, "pulse", 1)
+        },
+        Variable {
+            kind: VarKind::Parameter,
+            range: None,
+            ..wire(1, "W", 4)
+        },
+        Variable {
+            kind: VarKind::Reg,
+            ..wire(2, "flag", 1)
+        },
+    ];
+    let mut writer =
+        Writer::new(Vec::new(), Scale::parse("1ns").unwrap(), &variables, &[]).unwrap();
+    // Icarus includes a 1 for the named event in its initial snapshot.
+    writer.change(0, bits("1")).unwrap();
+    writer.change(1, bits("1010")).unwrap();
+    writer.change(2, bits("0")).unwrap();
+    writer.time(1).unwrap();
+    writer.change(0, bits("1")).unwrap();
+    writer.time(2).unwrap();
+    writer.dump_off();
+    writer.change(2, bits("1")).unwrap();
+    writer.time(4).unwrap();
+    writer.dump_on();
+    writer.time(5).unwrap();
+    writer.dump_all();
+    writer.time(6).unwrap();
+    writer.change(0, bits("1")).unwrap();
+    writer.time(7).unwrap();
+
+    let text = finish(writer);
+    assert_eq!(compare(&reference, &text).unwrap().signals, 3);
+    assert!(text.contains("#2\n$dumpoff\nx#\n$end\n"));
+}
+
+#[test]
+fn escaped_references_keep_bracketed_suffixes_in_their_names() {
+    let upper = Variable {
+        range: Some(Dim::new(7, 4)),
+        ..wire(1, r"\q[7:4]", 4)
+    };
+    let mut writer = writer(&[wire(0, r"\q[3:0]", 4), upper]);
+    writer.change(0, bits("0101")).unwrap();
+    writer.change(1, bits("1010")).unwrap();
+    let dump = vcd::parse(&finish(writer)).unwrap();
+    let changes: Vec<_> = dump.steps[0]
+        .changes
+        .iter()
+        .map(|(signal, change)| (dump.variables[*signal].path.as_str(), change.display()))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            (r"top.\q[3:0]", String::from("0101")),
+            (r"top.\q[7:4]", String::from("1010")),
+        ]
+    );
+}
+
+#[test]
 fn refuse_conflicting_declarations_and_invalid_scales() {
     let mut scale = Scale::parse("1ns").unwrap();
     let bus = wire(0, "bus", 4);
@@ -372,6 +454,10 @@ fn refuse_conflicting_declarations_and_invalid_scales() {
     for other in [
         wire(1, "bus", 4),
         wire(0, "alias", 3),
+        Variable {
+            kind: VarKind::Parameter,
+            ..wire(0, "alias", 4)
+        },
         wire(1, "bad name", 1),
         Variable {
             range: Some(Dim::new(3, 1)),
