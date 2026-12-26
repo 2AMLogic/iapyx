@@ -7692,3 +7692,190 @@ fn assignment_patterns_as_call_arguments_match_verilator_at_runtime() {
         &cases,
     );
 }
+
+/// Constant functions that call a method on the value of an expression
+/// (IEEE 1800-2017 Annex A.8.1; §6.16, §6.19.5, §6.24, §7.5, §7.8,
+/// §7.10.2): what stands before the `.` is the value of a method call,
+/// `s.substr(0, 1).len()`, of a parenthesized expression, `(s).len()`, of a
+/// cast, `e_t'(2).name()`, or of a member or a select of one of those. The
+/// methods are those of a string, of an enum value, of a queue, of a
+/// dynamic array and of an associative array. All results have the return
+/// type `int`.
+const EXPRESSION_METHODS: &str = "typedef enum { A, B, C } e_t; \
+    function automatic e_t em_ek(input int n); return e_t'(n); endfunction \
+    typedef struct packed { int a; } em_packed_t; \
+    function automatic em_packed_t em_mk(input int n); return em_packed_t'(n); endfunction \
+    function automatic int em_packed_member(); return em_mk(7).a; endfunction \
+    function automatic int em_enum_query(); e_t q[$] = '{A}; int n; \
+      n = q.pop_front().num(); return 10*n + q.size(); endfunction \
+    function automatic int em_iterator_select(); int q[$] = '{1, 2}; int a[int]; \
+      a[9] = 1; return q[(a).first(q[1])]; endfunction \
+    function automatic int em_iterator_argument(); int a[int]; int b[int]; \
+      a[3] = 1; return b.exists((a).first(b[1])); endfunction \
+    function automatic int em_iterator_grouped_receiver(); int a[int]; int b[int]; \
+      a[3] = 1; return (b).exists(a.first(b[1])); endfunction \
+    function automatic int em_chain(); string s = \"abcdef\"; return s.substr(0, 1).len(); endfunction \
+    function automatic int em_paren(); string s = \"abcdef\"; return (s).len(); endfunction \
+    function automatic int em_twice(); string s = \"abcdef\"; return ((s)).len(); endfunction \
+    function automatic int em_paren_call(); string s = \"abcdef\"; return (s.substr(0, 1)).len(); endfunction \
+    function automatic int em_three(); string s = \"abcdef\"; return s.toupper().tolower().len(); endfunction \
+    function automatic int em_chain_value(); string s = \"abcdef\"; return s.toupper().substr(1, 2).len() * 10 + s.substr(1, 3).tolower().compare(\"bcd\"); endfunction \
+    function automatic int em_byte(); string s = \"abcdef\"; return s.substr(0, 1)[0]; endfunction \
+    function automatic int em_byte_outside(); string s = \"abcdef\"; return s.substr(0, 1)[7]; endfunction \
+    function automatic int em_byte_of_chain(); string s = \"abcdef\"; return s.substr(4, 5).toupper()[0]; endfunction \
+    function automatic int em_enum_next(); return em_ek(0).next(); endfunction \
+    function automatic int em_enum_prev(); return em_ek(2).prev(); endfunction \
+    function automatic int em_enum_name(); return em_ek(1).name().len(); endfunction \
+    function automatic int em_enum_cast_name(); return e_t'(2).name().len(); endfunction \
+    function automatic int em_enum_cast_first(); return e_t'(B).first(); endfunction \
+    function automatic int em_enum_cast_chain(); return e_t'(A).next().next().last(); endfunction \
+    function automatic int em_queue_size(); int q[$] = '{1, 2, 3}; return (q).size(); endfunction \
+    function automatic int em_queue_written(); int q[$]; q.push_back(4); q.push_back(5); q.push_back(6); return (q).size(); endfunction \
+    function automatic int em_dynamic_size(); int d[]; d = new[2]; return (d).size(); endfunction \
+    function automatic int em_assoc_num(); int a[string]; a[\"x\"] = 1; a[\"y\"] = 2; return (a).num(); endfunction \
+    function automatic int em_assoc_exists(); int a[string]; a[\"x\"] = 1; return (a).exists(\"x\") * 10 + (a).exists(\"z\"); endfunction \
+    function automatic int em_assoc_iterator(); int a[string]; string k; a[\"x\"] = 1; a[\"y\"] = 2; \
+      if ((a).first(k)) begin if ((a).next(k)) return (k == \"y\") ? 1 : 2; return 3; end return 4; endfunction \
+    function automatic int em_statement(); string s = \"abcdef\"; s.substr(0, 1).len(); return 7; endfunction \
+    function automatic int em_void(); string s = \"abcdef\"; void'(s.substr(0, 1).len()); return 8; endfunction \
+    function automatic int em_step(); string s = \"abcdef\"; int n = 0; for (int i = 0; i < 2; i = s.substr(0, 1).len()) begin n = n + 1; end return n; endfunction \
+    function automatic int em_condition(); string s = \"abcdef\"; if (s.substr(0, 1) == \"ab\" && s.toupper().substr(0, 1) == \"A\") return 1; return 0; endfunction \
+    function automatic int em_compare(); string s = \"abcdef\"; return s.substr(0, 1).compare(\"ab\"); endfunction";
+
+/// A method called on the value of an expression (IEEE 1800-2017 Annex
+/// A.8.1), the functions of [`EXPRESSION_METHODS`] run by Verilator 5.054
+/// at run time: on the value of a method call, of a parenthesized
+/// expression and of a cast, with a chain of calls, a select of the value,
+/// a call as a statement, under `void'`, as a step of a `for` and in a
+/// condition; the methods of a string, of an enum value, of a queue, of a
+/// dynamic array and of an associative array, a key iterator included.
+/// This includes a packed-struct return value, a type-only enum query,
+/// and selectors or arguments that write through an associative iterator.
+/// Verilator's parser and receiver restrictions have their own cases in
+/// `verilator_refuses_receivers_of_a_method`.
+/// Icarus Verilog 13.0 does not parse a method called on the value of an
+/// expression, so it is not asked.
+#[test]
+fn methods_on_the_value_of_an_expression_match_verilator_at_runtime() {
+    if !have_reference(
+        "verilator",
+        "compare a method called on the value of an expression",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: EXPRESSION_METHODS,
+    };
+    let cases = cases_of(&[
+        "em_packed_member()",
+        "em_enum_query()",
+        "em_iterator_select()",
+        "em_iterator_argument()",
+        "em_iterator_grouped_receiver()",
+        "em_chain()",
+        "em_paren()",
+        "em_twice()",
+        "em_paren_call()",
+        "em_three()",
+        "em_chain_value()",
+        "em_byte()",
+        "em_byte_outside()",
+        "em_byte_of_chain()",
+        "em_enum_next()",
+        "em_enum_prev()",
+        "em_enum_name()",
+        "em_enum_cast_name()",
+        "em_enum_cast_first()",
+        "em_enum_cast_chain()",
+        "em_queue_size()",
+        "em_queue_written()",
+        "em_dynamic_size()",
+        "em_assoc_num()",
+        "em_assoc_exists()",
+        "em_assoc_iterator()",
+        "em_statement()",
+        "em_void()",
+        "em_step()",
+        "em_condition()",
+        "em_compare()",
+    ]);
+    compare_at_runtime(
+        &["verilator"],
+        "expression-methods",
+        "calls of a method on the value of an expression",
+        &fixture,
+        &cases,
+    );
+}
+
+/// Receivers of a method that the grammar of a `primary` reads (IEEE
+/// 1800-2017 Annex A.8.1; §6.24) and Verilator 5.054 refuses: a string cast,
+/// a select after a parenthesized expression, a string literal, a
+/// concatenation and a system function call written before the `.` or the
+/// `[`. This crate reads the cast and refuses the others as the parser
+/// does, which Verilator shares.
+#[test]
+fn verilator_refuses_receivers_of_a_method() {
+    if !have_reference("verilator", "compare the receivers of a method") {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "method-receivers");
+    let mut refused = 0;
+    for (name, body, said) in [
+        (
+            "string_cast",
+            "return string'(s).toupper().len();",
+            "CVTPACKSTRING under a DOT",
+        ),
+        (
+            "select_after_paren",
+            "int q[$] = '{1}; return (q)[0];",
+            "syntax error, unexpected '['",
+        ),
+        ("literal", "return \"abc\".len();", "CONST under a DOT"),
+        (
+            "concatenation",
+            "return {s, \"g\"}.toupper().len();",
+            "under a DOT in dotted expression",
+        ),
+        (
+            "system_function",
+            "return $sformatf(\"%0d\", 1).len();",
+            "SFORMATF under a DOT",
+        ),
+    ] {
+        let function =
+            format!("function automatic int f(); string s = \"abc\"; {body} endfunction");
+        let runtime = format!(
+            "module m;\n{function}\ninitial begin $display(\"%0d\", f()); $finish; end\nendmodule\n"
+        );
+        let file = dir.path().join(format!("receiver_{name}.sv"));
+        std::fs::write(&file, runtime).unwrap();
+        let out = std::process::Command::new("verilator")
+            .args([
+                "--lint-only",
+                "-Wno-fatal",
+                "-Wno-lint",
+                "-Wno-style",
+                "--Mdir",
+            ])
+            .arg(dir.path().join(format!("receiver_{name}_obj")))
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run verilator");
+        let output = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{name}: Verilator reads the function:\n{output}"
+        );
+        assert!(
+            output.contains(said),
+            "{name}: Verilator refuses the function for another reason:\n{output}"
+        );
+        refused += 1;
+    }
+    assert_eq!(refused, 5);
+}

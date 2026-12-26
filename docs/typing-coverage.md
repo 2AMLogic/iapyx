@@ -635,6 +635,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - For a string member, the integral selector's arithmetic uses its own width before conversion to a string.
 - Verilator 5.054 widens that arithmetic to 64 bits for `inside`, so the result can differ from its own `==` and `case`.
 - Indexed assignments in a constant function write the converted byte to the selected character (§6.16.2)
+- A method of a string value is called on the value of an expression as it is on what a path names (Annex A.8.1): what stands before the `.` is the value of a method call, `S.substr(0, 1).len()`, of a parenthesized expression, `(S).len()`, of a cast, `string'(S).len()`, or of a member or a select of one of those, read first, on its own; a select of the value reads a byte, `S.substr(0, 1)[0]`, and a name without its parentheses is a method written without them;
+- the value is what no variable holds: a method that writes its string is not called on it, giving no value where one is read and reported as not read otherwise, at the method;
+- a name that is no method, a wrong count of arguments and a method that needs its parentheses are errors once, at the name or at the call, in a statement that runs and in one that does not.
 
 **Implemented by**
 
@@ -647,6 +650,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `repeated`
 - `method_call`
 - `method_arguments`
+- `member_of_value`
+- `select_of_value`
+- `check_expression_method`
 - `string_result`
 - `string_written`
 - `putc`
@@ -698,6 +704,12 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_differential.rs::string_methods_that_write_their_string_match_verilator`
 - `tests/typing_sv.rs::indexed_string_writes_in_constant_functions`
 - `tests/typing_differential.rs::indexed_string_writes_match_verilator_at_runtime`
+- `tests/typing_sv.rs::a_method_is_called_on_the_value_of_an_expression`
+- `tests/typing_sv.rs::the_errors_of_a_method_on_the_value_of_an_expression_are_reported_where_it_is_written`
+- `tests/typing_sv.rs::a_method_is_called_on_the_value_of_an_expression_in_a_constant_function`
+- `tests/typing_sv.rs::a_method_on_the_value_of_an_expression_is_checked_where_its_statement_does_not_run`
+- `tests/typing_differential.rs::methods_on_the_value_of_an_expression_match_verilator_at_runtime`
+- `tests/typing_differential.rs::verilator_refuses_receivers_of_a_method`
 - `tests/typing_sv.rs::an_index_of_a_string_reads_the_byte_that_getc_returns`
 - `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
 - `tests/typing_sv.rs::bits_of_a_string_value_count_its_characters`
@@ -725,7 +737,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - Enums: the base type, the names and their values, a name as a constant.
 - Assigning a value from outside the enum type requires an explicit cast (§6.19.3).
-- The methods of an enum value in a constant expression, `first`, `last`, `next`, `prev`, `num` and `name`, written with or without parentheses.
+- The methods of an enum value in a constant expression, `first`, `last`, `next`, `prev`, `num` and `name`, written with or without parentheses;
+- they are called on the value of an expression too, on a cast, `e_t'(2).name()`, on the value of a function, `ek(0).next()`, and on a parenthesized expression, as the methods of a string are (Annex A.8.1).
 - `first`, `last` and `num` use the receiver’s declared type, including when a constant function queries a variable of its declaring scope.
 - `name` returns the identifier spelling without escape delimiters.
 - `next` and `prev` count names forward and backward and around at the end, one step unless the call gives a number, and give a value of the enum;
@@ -746,6 +759,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `enumeration`
 - `incompatible_assignment`
 - `method_call`
+- `member_of_value`
 - `enum_result`
 - `enum_member_names`
 - `enum_name_number`
@@ -764,6 +778,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`
 - `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`
 - `tests/typing_sv.rs::method_arguments_must_be_values`
+- `tests/typing_sv.rs::a_method_is_called_on_the_value_of_an_expression`
+- `tests/typing_sv.rs::a_method_is_called_on_the_value_of_an_expression_in_a_constant_function`
+- `tests/typing_differential.rs::methods_on_the_value_of_an_expression_match_verilator_at_runtime`
 - `tests/typing_sv.rs::enum_names_with_a_range_declare_sequences_of_names`
 - `tests/typing_sv.rs::enum_name_ranges_report_what_breaks_a_rule_where_it_is_written`
 - `tests/typing_sv.rs::enum_name_initializers_see_earlier_generated_members_in_both_scopes`
@@ -907,7 +924,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a signing, a named type, `const'`;
 - a cast to a real type, which reads an integral value by its known bits and a string by its bytes;
 - a cast to `string`, which takes a string or integral operand with no unknown bit;
-- and `void'`, which reads its operand and gives no value, as a function declared `void` does, so a value of that type gives no other type a value
+- and `void'`, which reads its operand and gives no value, as a function declared `void` does, so a value of that type gives no other type a value;
+- a cast stands before the member, the method call or the select of a `primary`, `e_t'(2).name()` and `string'(S).len()` (Annex A.8.1), which are read as on any other value
 
 **Implemented by**
 
@@ -915,6 +933,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `cast_type`
 - `cast_size_written`
 - `cast_width`
+- `member_of_value`
+- `select_of_value`
 - `Value::cast_to_real`
 
 **Tests**
@@ -1049,7 +1069,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - the bounds are constant integers read in order, the low one first, a bound that is not known is an error at the bound, the slice is a value of its own that shares nothing with its queue, and a select after it reads it;
 - on the left-hand side of an assignment a slice gives the elements at the indices from its low to its high bound, `$` in a bound naming the last element when the write happens, those of a right-hand side of as many elements, from a pattern, a queue, a slice, a fixed-size array or a dynamic array, each converted to the element type without truncating the outer source length, and charged together to the width limit by the net change in width, in a constant function on a local, an argument, a member of a struct, an element of an array and a queue inside a queue;
 - a slice that reaches past the elements the queue holds, whose bounds are reversed or that takes a right-hand side of another number of elements than it names, a slice by a compound assignment, by `++`, with a select after it, and a slice a method that writes the array is called on, are reported as unsupported at the slice;
-- the array query functions read the outermost dimension of either by the elements it holds (§20.7)
+- the array query functions read the outermost dimension of either by the elements it holds (§20.7);
+- `size`, `num`, `exists` and the key iterators `first`, `last`, `next` and `prev` are called on the value of an expression too, of a parenthesized expression, `(q).size()`, or of a method call, as on what a path names (Annex A.8.1), and an iterator writes the key into the variable that is its argument as it does there;
+- a method that writes the array it is called on, a pop included, has no variable to write on such a value, and is reported as not read at its name.
 
 **What is not done**
 
@@ -1064,7 +1086,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `selection`
 - `slice_bound`
 - `select`
+- `select_of_value`
 - `method_call`
+- `check_expression_method`
 - `selection_path`
 - `refit`
 - `store`
@@ -1113,6 +1137,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_differential.rs::queue_slices_written_match_verilator_at_runtime`
 - `tests/typing_sv.rs::array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds`
 - `tests/typing_differential.rs::array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime`
+- `tests/typing_sv.rs::a_method_is_called_on_the_value_of_an_expression_in_a_constant_function`
+- `tests/typing_sv.rs::a_method_on_the_value_of_an_expression_is_checked_where_its_statement_does_not_run`
+- `tests/typing_differential.rs::methods_on_the_value_of_an_expression_match_verilator_at_runtime`
 
 ### 1800-2017 §7.8, §7.9
 
@@ -4441,8 +4468,9 @@ parentheses, `if (0) x = s.bogus;`. The receiver is typed and nothing its
 typing reports is kept, so a name the body reports is reported once, by the
 names (`validate.rs`). A method this crate does not read yet, as `q.sum()`,
 is left to where the statement is typed, as every construct is, and so are
-a type as the receiver, a value of another type and a method called on the
-result of a call. Verilator 5.054 refuses each of the 18 functions of
+a type as the receiver and a value of another type; a method called on the
+result of a call, a cast or a parenthesized expression is checked there too
+(`check_expression_method`). Verilator 5.054 refuses each of the 18 functions of
 `verilator_refuses_a_name_that_is_no_method_in_a_statement_that_does_not_run`,
 naming the method, as `Unknown built-in queue method 'bogus'`, or the
 count. Icarus Verilog 13.0, asked on 2026-12-25 of the bodies that declare
@@ -4791,8 +4819,51 @@ hold the readings, and
 compares the read before the block and `$bits(W)` with both references, for
 a constant call and for a call a process makes. Measured on 2026-12-23.
 
+### A method called on the value of an expression
+
+A `primary` ends in a member, a method call or a select after any other
+`primary` (IEEE 1800-2017 Annex A.8.1): after a call, `f().m` and
+`f(1).g()`, after a parenthesized expression, `(v).a`, and after a cast,
+`s_t'(y).a` (§6.24). This crate reads such a member, method or select in
+`member_of_value` and `select_of_value`. Enum `first`, `last` and `num`
+query the receiver's type and can be written without parentheses. A key
+iterator can update a variable as part of a selector or method argument.
+The evaluator then rereads the variable through its already resolved
+selectors, including a grouped array such as `(b)`. Methods that write the
+receiver require a directly named path. The declaration walk checks the
+receiver, member and argument count, along with nested method calls in the
+arguments. A standalone subroutine call requires a callable member.
+
+Verilator 5.054 reads at run time the 31 functions of
+`methods_on_the_value_of_an_expression_match_verilator_at_runtime`: a
+chain of string methods, `s.substr(0, 1).len()` and
+`s.toupper().tolower().len()`, a parenthesized receiver, `(s).len()`, a
+select of the value, `s.substr(0, 1)[0]`, a cast to an enum type,
+`e_t'(2).name()`, the value a function gives, `ek(0).next()` for a
+function that gives an enum value, `size`, `num` and `exists` on a
+parenthesized queue, dynamic array and associative array, a key iterator
+on one, and the call as a statement, under `void'`, as a step of a `for`
+and in a condition. The comparisons include an enum query on a queue pop,
+a select of a packed-struct return value and three cases where a key
+iterator changes an array during evaluation. Verilator refuses a string cast as the
+receiver, `string'(s).toupper()` (`Not expecting CVTPACKSTRING under a
+DOT in dotted expression`), a select after a parenthesized expression,
+`(q)[0]`, a string literal, `"abc".len()`, a concatenation, `{s, "g"}.len()`,
+and a system function call, `$sformatf("%0d", 1).len()`
+(`verilator_refuses_receivers_of_a_method`); the parser here refuses the
+last four as it does, and reads the cast, which the grammar gives.
+Verilator 5.054 accepts functions returning strings, packed structs and
+queues as receivers at run time. `iapyx::typing` supports packed-struct
+returns such as `mk(7).a`. String and unpacked aggregate returns remain open
+in the constant-function evaluator. Icarus Verilog 13.0 reports a syntax
+error for `s.substr(0, 1).len()`.
+
 ## How the table is kept true
 
+- On 2026-12-26,
+  `methods_on_the_value_of_an_expression_match_verilator_at_runtime` made
+  31 comparisons with zero mismatches against Verilator 5.054. Icarus
+  Verilog 13.0 rejects the string method chain.
 - A row that becomes done adds its test to the `Tests` of its block under
   the table in the same change and removes its `What is not done`.
 - A construct a row lists as not done is written in backticks and has a

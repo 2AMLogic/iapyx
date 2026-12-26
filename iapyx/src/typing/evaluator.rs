@@ -45,7 +45,7 @@ use crate::typing::data_type::{DataType, Range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::expr::ReadPath;
 use crate::typing::literal::MAX_WIDTH;
-use crate::typing::methods::ArrayMethod;
+use crate::typing::methods::{ArrayMethod, MethodCall};
 use crate::typing::scope::{FunctionReturnTypes, Resolver};
 use crate::typing::value::Value;
 
@@ -174,6 +174,8 @@ pub(crate) struct Evaluated {
     /// Whether the expression is a type used where the standard takes one,
     /// as the argument of `$bits`.
     pub is_type: bool,
+    /// Whether the value was obtained by a final packed bit select.
+    pub bit_selected: bool,
     /// How the state of the type reads where the expression stands as an
     /// operand.
     pub state: OperandState,
@@ -185,6 +187,7 @@ impl Evaluated {
             ty,
             value,
             is_type: false,
+            bit_selected: false,
             state: OperandState::Typed,
         }
     }
@@ -296,7 +299,7 @@ pub(super) type QueuePop<'a> = &'a dyn Fn(
 pub(super) type ArrayIterate<'a> = &'a dyn Fn(
     &mut Evaluator<'_>,
     ArrayMethod,
-    &ast::Call,
+    &MethodCall<'_>,
     &SyntaxNode,
     &Evaluated,
     Option<&ReadPath<'_>>,

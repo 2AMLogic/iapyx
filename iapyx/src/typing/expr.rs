@@ -19,7 +19,7 @@ use crate::typing::evaluator::{
 };
 use crate::typing::literal;
 use crate::typing::methods::{
-    bare_pop_name, dotted_method_name, getc_index, string_byte, EnumMethod, Method,
+    bare_pop_name, dotted_method_name, getc_index, string_byte, EnumMethod, Method, MethodCall,
     GETC_INDEX_WIDTH,
 };
 use crate::typing::scope::{identifier_key, Binding, ConstantName};
@@ -159,6 +159,10 @@ pub(super) fn index_number(bits: &Vec4, sign: Sign) -> Result<Option<i128>, i128
         .map(|number| number as i128))
 }
 
+fn selects_one_bit(ty: &DataType) -> bool {
+    ty.bit_width() == Some(1) && ty.packed_dims().is_empty()
+}
+
 /// What a select of a value takes from it.
 pub(crate) enum Selected {
     /// Bits of an integral type, where the selection places them.
@@ -186,10 +190,11 @@ pub(crate) enum Selected {
 }
 
 /// Whether `node` holds a call, which can write a variable of the frame
-/// that reads it: a call with parentheses, or a pop written without them.
+/// that reads it: a call, a postfix member with arguments, or a bare pop.
 pub(super) fn contains_call(node: &SyntaxNode) -> bool {
     node.descendants().any(|child| {
         child.kind() == SyntaxKind::CALL
+            || ast::MemberExpr::cast(child.clone()).is_some_and(|member| member.args().is_some())
             || ast::PathExpr::cast(child).is_some_and(|path| bare_pop_name(&path).is_some())
     })
 }
@@ -451,6 +456,23 @@ impl Selection {
     }
 }
 
+/// The whole expression, through its wrapper and grouping parentheses.
+pub(super) fn whole_expression<T: AstNode>(expression: &SyntaxNode) -> Option<T> {
+    let mut node = expression.clone();
+    // Each pass strips one pair of parentheses, which the parser bounds.
+    for _ in 0..1024 {
+        let Unwrapped::Node(inner) = Evaluator::unwrap(&node) else {
+            return None;
+        };
+        if inner.kind() == SyntaxKind::PAREN_EXPR {
+            node = ast::ParenExpr::from_syntax(inner).inner()?;
+            continue;
+        }
+        return T::cast(inner);
+    }
+    None
+}
+
 pub(super) fn variable_read(name: &str) -> String {
     format!("`{name}` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums")
 }
@@ -555,6 +577,8 @@ impl Evaluator<'_> {
             Some(ExprKind::Concat(concat)) => self.concat(concat.syntax(), ctx, want),
             Some(ExprKind::Replication(replication)) => self.replication(&replication, ctx, want),
             Some(ExprKind::Call(call)) => self.call(&call, want),
+            Some(ExprKind::Member(member)) => self.member_of_value(&member, ctx, want, false),
+            Some(ExprKind::Select(select)) => self.select_of_value(&select, ctx, want),
             Some(ExprKind::Paren(paren)) => match paren.inner() {
                 Some(inner) => self.eval(&inner, ctx, want),
                 None => self.error(paren.syntax().text_range(), "the parentheses are empty"),
@@ -562,10 +586,8 @@ impl Evaluator<'_> {
             Some(ExprKind::MinTypMax(min_typ_max)) => self.min_typ_max(&min_typ_max, ctx, want),
             Some(ExprKind::Cast(cast)) => self.cast(&cast, want),
             Some(ExprKind::Type(reference)) if self.in_type_reference => Evaluated {
-                ty: self.type_reference(reference.syntax()),
-                value: None,
                 is_type: true,
-                state: OperandState::Typed,
+                ..Evaluated::new(self.type_reference(reference.syntax()), None)
             },
             Some(ExprKind::Type(reference)) => {
                 self.error(reference.syntax().text_range(), TYPE_AS_VALUE)
@@ -1010,6 +1032,18 @@ impl Evaluator<'_> {
     /// A path: a name with its scope, its member selects and its bit, part
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
+        self.read_path(path, ctx, want, None)
+    }
+
+    /// Read a path, optionally keeping the resolved variable and selections
+    /// for a later read after a call has changed the frame.
+    pub(super) fn read_path<'p>(
+        &mut self,
+        path: &'p ast::PathExpr,
+        ctx: Context,
+        want: bool,
+        saved: Option<&mut Option<ReadPath<'p>>>,
+    ) -> Evaluated {
         if want {
             if let Some(result) =
                 dotted_method_name(path).and_then(|name| self.enum_query(path, &name, None))
@@ -1022,7 +1056,7 @@ impl Evaluator<'_> {
         if let Some(popped) = self.bare_array_write(path, want) {
             return self.leaf(popped.ty, popped.value, ctx);
         }
-        self.path_before(path, ctx, want, None)
+        self.resolve_path(path, ctx, want, None, saved, false)
     }
 
     /// An enum query can read the type of a receiver without evaluating it.
@@ -1048,7 +1082,14 @@ impl Evaluator<'_> {
         if !matches!(receiver.ty, DataType::Enum(_)) || receiver.is_type {
             return None;
         }
-        Some(self.method_call(receiver, Method::Enum(method), name, call, true, None))
+        Some(self.method_call(
+            receiver,
+            Method::Enum(method),
+            name,
+            call.map_or_else(|| MethodCall::bare(name), MethodCall::from),
+            true,
+            None,
+        ))
     }
 
     /// The name a path starts with, read as a value on its own and without
@@ -1218,10 +1259,8 @@ impl Evaluator<'_> {
                     ty
                 };
                 return Evaluated {
-                    ty,
-                    value: None,
                     is_type: true,
-                    state: OperandState::Typed,
+                    ..Evaluated::new(ty, None)
                 };
             }
             Binding::Type(ty) => {
@@ -1298,10 +1337,7 @@ impl Evaluator<'_> {
                 break;
             }
             if bit && child.kind() == SyntaxKind::SELECT {
-                return self.error(
-                    child.text_range(),
-                    "a bit select reads one bit, which no select reads again",
-                );
+                return self.repeated_bit_select(&child);
             }
             let packed = ty.is_integral();
             let selected = self.select_of(
@@ -1315,17 +1351,16 @@ impl Evaluator<'_> {
             if selected.ty == DataType::Error {
                 return selected;
             }
-            bit = packed
-                && child.kind() == SyntaxKind::SELECT
-                && selected.ty.bit_width() == Some(1)
-                && selected.ty.packed_dims().is_empty();
+            bit = child.kind() == SyntaxKind::SELECT && packed && selects_one_bit(&selected.ty);
             ty = selected.ty;
             value = selected.value;
         }
         if let Some(saved) = saved {
             *saved = holder;
         }
-        self.leaf(ty, value, ctx)
+        let mut result = self.leaf(ty, value, ctx);
+        result.bit_selected = bit;
+        result
     }
 
     /// What a name after a value of type `ty` selects (IEEE 1800-2017 §6.7,
@@ -1402,6 +1437,45 @@ impl Evaluator<'_> {
             Value::Int(_, _) => value,
         });
         Evaluated::new(ty, value)
+    }
+
+    /// A select that follows an expression (IEEE 1800-2017 Annex A.8.1).
+    fn select_of_value(&mut self, select: &ast::SelectExpr, ctx: Context, want: bool) -> Evaluated {
+        let node = select.syntax();
+        let Some(receiver) = select.receiver() else {
+            return self.error(node.text_range(), "the select is written after no value");
+        };
+        let Some(selector) = select.select() else {
+            return self.error(node.text_range(), "the select has no brackets");
+        };
+        let receiver = self.value_of_expr(&receiver, want);
+        if receiver.ty == DataType::Error {
+            return receiver;
+        }
+        if receiver.bit_selected {
+            return self.repeated_bit_select(&selector);
+        }
+        let selected = self.select(&receiver.ty, receiver.value, &selector, want);
+        let bit_selected = receiver.ty.is_integral() && selects_one_bit(&selected.ty);
+        let mut result = self.leaf(selected.ty, selected.value, ctx);
+        result.bit_selected = bit_selected;
+        result
+    }
+
+    fn repeated_bit_select(&mut self, selector: &SyntaxNode) -> Evaluated {
+        self.error(
+            selector.text_range(),
+            "a bit select reads one bit, which no select reads again",
+        )
+    }
+
+    /// Read a postfix receiver as a self-determined value.
+    pub(super) fn value_of_expr(&mut self, expr: &ast::Expr, want: bool) -> Evaluated {
+        match expr {
+            ast::Expr::Node(kind) => self.value_of_node(kind.syntax(), SELF, want),
+            ast::Expr::Str(token) => self.string_literal(token, SELF),
+            ast::Expr::Token(token) => self.token(token, SELF),
+        }
     }
 
     /// One select of a path, of a concatenation or of a replication: `[i]`,
