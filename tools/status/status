@@ -259,6 +259,13 @@ def selected(stage):
     return len([line for line in listed.splitlines() if line.strip()])
 
 
+def clause_key(clause):
+    """The key a clause of the suite's results is recorded under: its own
+    number, or the mark the runner lists a test without one by, since a
+    record's keys are strings."""
+    return NONE if clause is None else clause
+
+
 def measure_suite(config, work):
     """(stages, clauses): what iapyx did with each stage of the suite, and
     with each clause of a stage it ran."""
@@ -280,7 +287,7 @@ def measure_suite(config, work):
         if target.get("unsupported_exit") is not None:
             stages[stage]["unsupported_exit"] = target["unsupported_exit"]
         clauses[stage] = {
-            row["clause"]: {key: row[key] for key in ("title", "tests", *SUITE.OUTCOMES)}
+            clause_key(row["clause"]): {key: row[key] for key in ("title", "tests", *SUITE.OUTCOMES)}
             for row in results["clauses"]
         }
     return stages, clauses

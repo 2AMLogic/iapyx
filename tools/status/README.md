@@ -49,7 +49,9 @@ directory of reference baselines.
   when it names a status), and the report carries its outcome per clause:
   tests, pass, fail, unsupported and timeout, as
   [`tools/conformance`](../conformance/README.md) defines them. A stage
-  without a command is reported as not run, with the size of its selection.
+  without a command is reported as not run, with the size of its selection,
+  and a test that belongs to no clause is kept under `—`, as the runner
+  lists it.
   Today three stages run: the preprocessing stage through `iapyx-preproc`,
   the command the `oracles` workflow gives the same tests, and the parsing
   and elaboration stages through `iapyx --stop-after`, the commands

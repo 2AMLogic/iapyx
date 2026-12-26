@@ -5,7 +5,19 @@ import subprocess
 import tomllib
 import unittest
 
-from support import REPO, REVISION, SUITE, StatusCase, design, fake_suite, record, script, table, write_config
+from support import (
+    REPO,
+    REVISION,
+    SUITE,
+    StatusCase,
+    design,
+    fake_suite,
+    record,
+    script,
+    table,
+    test_file,
+    write_config,
+)
 
 CLAUSES = "| Clause | Title | Tests | Pass | Fail | Unsupported | Timeout | Pass rate | Δ |"
 FIRST = "| Measure | iapyx | Change |"
@@ -133,6 +145,25 @@ class SuiteTest(StatusCase):
         result = self.write()
         self.assertEqual(result.returncode, 10, result.stderr)
         self.assertEqual(self.written(), before)
+
+    def test_a_test_without_a_clause_of_its_own_is_kept_under_the_runners_mark(self):
+        self.pin = fake_suite(
+            self.tmp,
+            {
+                "chapter-9/9.2--blocks.sv": SUITE["chapter-9/9.2--blocks.sv"],
+                "untagged.sv": test_file("untagged", "misc"),
+            },
+        )
+        write_config(self.config, [{"stage": "parsing", "run": f"{self.iapyx} -o {{work}}/pp.v {{file}}"}])
+        result = self.write()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.written()
+        self.assertEqual([row[0] for row in table(text, CLAUSES)], ["9.2", "—"])
+        self.assertEqual(list(record(text)["clauses"]["parsing"]), ["9.2", "—"])
+        self.assertEqual(record(text)["clauses"]["parsing"]["—"]["tests"], 1)
+        self.assertEqual(summary(text)["Suite: parsing stage"], ["2 of 2 tests passed (100.0%)", "—"])
+        result = self.write()
+        self.assertEqual(result.returncode, 10, result.stderr)
 
     def test_a_clause_that_moves_moves_the_report_though_the_total_does_not(self):
         self.write()
