@@ -2227,20 +2227,7 @@ impl Design {
                 out.push_str(" (");
                 out.push_str(&self.expr_text(*cond));
                 out.push(')');
-                match (pass, fail) {
-                    (Some(pass), Some(fail)) => {
-                        out.push(' ');
-                        self.write_stmt(out, *pass);
-                        out.push_str(" else ");
-                        self.write_stmt(out, *fail);
-                    }
-                    (Some(pass), None) => self.write_body(out, Some(*pass)),
-                    (None, Some(fail)) => {
-                        out.push_str(" else ");
-                        self.write_stmt(out, *fail);
-                    }
-                    (None, None) => out.push(';'),
-                }
+                self.write_actions(out, *pass, *fail);
             }
             StmtKind::RandCase { arms } => {
                 out.push_str("randcase");
@@ -2264,20 +2251,7 @@ impl Design {
                     out.push_str(&self.expr_text(*event));
                 }
                 out.push(')');
-                match (pass, fail) {
-                    (Some(pass), Some(fail)) => {
-                        out.push(' ');
-                        self.write_stmt(out, *pass);
-                        out.push_str(" else ");
-                        self.write_stmt(out, *fail);
-                    }
-                    (Some(pass), None) => self.write_body(out, Some(*pass)),
-                    (None, Some(fail)) => {
-                        out.push_str(" else ");
-                        self.write_stmt(out, *fail);
-                    }
-                    (None, None) => out.push(';'),
-                }
+                self.write_actions(out, *pass, *fail);
             }
             StmtKind::CycleDelay { count, body } => {
                 out.push_str("##");
@@ -2303,6 +2277,20 @@ impl Design {
                 self.write_stmt(out, body);
             }
             None => out.push(';'),
+        }
+    }
+
+    fn write_actions(&self, out: &mut String, pass: Option<StmtId>, fail: Option<StmtId>) {
+        match fail {
+            None => self.write_body(out, pass),
+            Some(fail) => {
+                if let Some(pass) = pass {
+                    out.push(' ');
+                    self.write_stmt(out, pass);
+                }
+                out.push_str(" else ");
+                self.write_stmt(out, fail);
+            }
         }
     }
 

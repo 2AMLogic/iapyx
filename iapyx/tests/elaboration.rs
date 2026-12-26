@@ -45614,6 +45614,13 @@ fn a_wait_order_is_held_with_its_events_and_its_action_block() {
         found.design.stmt_text(fail.expect("the fail statement")),
         "x = 2;"
     );
+    assert_eq!(
+        stmt(&found, stmts[0]).children(),
+        [
+            pass.expect("the pass statement"),
+            fail.expect("the fail statement")
+        ]
+    );
     // A block an action opens declares in its own scope, `k`, and the
     // loop's index is a name in it.
     assert!(
