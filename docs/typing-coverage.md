@@ -1059,7 +1059,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - `assign_pattern`
 - `positional_pattern`
-- `new_array`
+- `pattern_or_new`
 - `new_elements`
 - `selection`
 - `slice_bound`
@@ -1099,6 +1099,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::the_value_in_parentheses_of_new_gives_the_elements_their_values`
 - `tests/typing_sv.rs::new_reports_what_breaks_a_rule_where_it_is_written`
 - `tests/typing_sv.rs::new_is_typed_where_a_runtime_variable_is_initialized`
+- `tests/typing_sv.rs::a_grouped_pattern_and_a_grouped_new_are_bounded_in_depth_alike`
 - `tests/typing_differential.rs::new_gives_a_dynamic_array_its_elements_as_both_references_do_at_runtime`
 - `tests/typing_differential.rs::the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_runtime`
 - `tests/typing_sv.rs::the_last_element_of_a_queue_is_read_through_a_dollar`
@@ -1307,6 +1308,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::nested_assignment_patterns_of_struct_constants`
 - `tests/typing_sv.rs::nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value`
 - `tests/typing_sv.rs::nested_assignment_patterns_are_bounded_in_depth`
+- `tests/typing_sv.rs::a_grouped_pattern_and_a_grouped_new_are_bounded_in_depth_alike`
 - `tests/typing_sv.rs::dynamic_arrays_and_queues_have_values`
 - `tests/typing_differential.rs::known_expressions_match_both_references`
 - `tests/typing_sv.rs::positional_assignment_patterns_of_packed_struct_constants`

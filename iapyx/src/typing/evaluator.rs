@@ -644,6 +644,14 @@ impl PatternOrigin {
     }
 }
 
+/// What the grouping parentheses of an expression enclose, of the constructs
+/// that take the type of what they are assigned to: an assignment pattern,
+/// or a `new` with the brackets of its size.
+enum Top {
+    Pattern(ast::AssignPattern),
+    New(ast::NewExpr, SyntaxNode),
+}
+
 /// Types and evaluates expressions in a scope.
 pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
@@ -793,7 +801,7 @@ impl<'a> Evaluator<'a> {
     /// on its own: what [`Self::evaluate`] reads with no target, keeping the
     /// type. A reader that asks for both reports no error twice.
     pub(crate) fn evaluate_whole(&mut self, expr: &SyntaxNode) -> Evaluated {
-        self.pattern_or_new(expr, None, PatternOrigin::Expression)
+        self.pattern_or_new(expr, None, true)
             .unwrap_or_else(|| self.eval(expr, SELF, true))
     }
 
@@ -815,7 +823,7 @@ impl<'a> Evaluator<'a> {
         target: Option<&DataType>,
         origin: PatternOrigin,
     ) -> Option<Value> {
-        if let Some(evaluated) = self.pattern_or_new(expr, target, origin) {
+        if let Some(evaluated) = self.recognized(expr, target, true, origin, true) {
             return evaluated.value;
         }
         let context = target.map_or(SELF, Context::of_target);
@@ -830,17 +838,17 @@ impl<'a> Evaluator<'a> {
         result.value.map(|value| value.convert_to(target))
     }
 
-    /// An assignment pattern or a `new` at the top of `expr`, which takes
-    /// `target` for its type (IEEE 1800-2017 §10.9, §7.5.1), or `None` for
-    /// any other expression.
-    fn pattern_or_new(
+    /// An assignment pattern or a `new` with a size at the top of `expr`,
+    /// through any grouping parentheses, which takes `target` for its type
+    /// (IEEE 1800-2017 §10.9, §7.5.1): typed, and evaluated when `want` is
+    /// set. `None` for any other expression.
+    pub(crate) fn pattern_or_new(
         &mut self,
         expr: &SyntaxNode,
         target: Option<&DataType>,
-        origin: PatternOrigin,
+        want: bool,
     ) -> Option<Evaluated> {
-        self.assignment_pattern_in(expr, target, true, origin)
-            .or_else(|| self.new_array(expr, target, true))
+        self.recognized(expr, target, want, PatternOrigin::Expression, true)
     }
 
     /// Keep elaboration's constant-read and function checks active while reading an operand.
@@ -858,10 +866,7 @@ impl<'a> Evaluator<'a> {
     /// the target declares for them, and a `new` with a size at its top
     /// has its size and its value in parentheses typed.
     pub fn check_assignment(&mut self, expr: &SyntaxNode, target: &DataType) {
-        if self.assignment_pattern(expr, Some(target), false).is_some() {
-            return;
-        }
-        if self.new_array(expr, Some(target), false).is_some() {
+        if self.pattern_or_new(expr, Some(target), false).is_some() {
             return;
         }
         let result = self.eval(expr, Context::of_target(target), false);
@@ -897,12 +902,34 @@ impl<'a> Evaluator<'a> {
         self.assignment_pattern_in(expr, target, want, PatternOrigin::Expression)
     }
 
+    /// [`Self::assignment_pattern`] under the conversion rules of `origin`.
     pub(super) fn assignment_pattern_in(
         &mut self,
         expr: &SyntaxNode,
         target: Option<&DataType>,
         want: bool,
         origin: PatternOrigin,
+    ) -> Option<Evaluated> {
+        self.recognized(expr, target, want, origin, false)
+    }
+
+    /// The one walk that opens the grouping parentheses of `expr` for the
+    /// readers of an assignment pattern and of a sized `new`. What they
+    /// enclose is read in the type `target` gives and under the conversion
+    /// rules of `origin`: an assignment pattern always, and a `new` with a
+    /// size when `with_new` is set. Each pair of parentheses and the
+    /// construct charge one level of the depth budget, which is given back
+    /// once the construct is read. `None`, and the depth as it was, for a
+    /// lone token, an empty expression, a missing operand, an unsized
+    /// `new`, any other construct and more parentheses than the budget
+    /// holds: the ordinary evaluation of `expr` reports the last.
+    fn recognized(
+        &mut self,
+        expr: &SyntaxNode,
+        target: Option<&DataType>,
+        want: bool,
+        origin: PatternOrigin,
+        with_new: bool,
     ) -> Option<Evaluated> {
         let mut expr = expr.clone();
         let start_depth = self.spendings.depth.get();
@@ -914,11 +941,22 @@ impl<'a> Evaluator<'a> {
                 expr = ast::ParenExpr::from_syntax(node).inner()?;
                 continue;
             }
-            let pattern = ast::AssignPattern::cast(node)?;
+            let top = match node.kind() {
+                SyntaxKind::ASSIGN_PATTERN => ast::AssignPattern::cast(node).map(Top::Pattern),
+                SyntaxKind::NEW_EXPR if with_new => ast::NewExpr::cast(node)
+                    .and_then(|new| new.size().map(|size| Top::New(new, size))),
+                _ => None,
+            }?;
             self.spendings.depth.set(depth + 1);
-            let previous = std::mem::replace(&mut self.pattern_origin, origin);
-            let evaluated = self.assign_pattern(&pattern, target, want);
-            self.pattern_origin = previous;
+            let evaluated = match top {
+                Top::Pattern(pattern) => {
+                    let previous = std::mem::replace(&mut self.pattern_origin, origin);
+                    let evaluated = self.assign_pattern(&pattern, target, want);
+                    self.pattern_origin = previous;
+                    evaluated
+                }
+                Top::New(new, size) => self.new_elements(&new, &size, target, want),
+            };
             self.spendings.depth.set(start_depth);
             return Some(evaluated);
         }

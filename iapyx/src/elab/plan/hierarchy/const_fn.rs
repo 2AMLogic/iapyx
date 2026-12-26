@@ -1898,8 +1898,7 @@ fn read_typed(
                     evaluator
                         .with_elaboration_constant(|evaluator| {
                             evaluator
-                                .assignment_pattern(node, None, true)
-                                .or_else(|| evaluator.new_array(node, None, true))
+                                .pattern_or_new(node, None, true)
                                 .unwrap_or_else(|| evaluator.eval(node, context, true))
                         })
                         .value
