@@ -270,12 +270,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   than 1048576 bits in its own words, holds a zero for a literal it
   refuses, of no bits and of 1048576 bits for those two and of 32
   otherwise, and warns of a literal with more digits than its size keeps,
-  which the constant evaluator does not. A
-  string's escape
-  sequences are read by one reader, `iapyx_syntax::string::unescape`,
-  which the typing layer, expression elaboration, the plan's constant
-  evaluation and the preprocessor's `` `elsif `` expression all use, so no
-  two stages disagree on what a literal holds. `\n`, `\t`, `\\`, `\"` and
+  which the constant evaluator does not. The typing layer, expression
+  elaboration and the plan's constant evaluation all read a string's
+  escape sequences through `iapyx_syntax::string::unescape`, so they
+  agree on what a literal holds. `\n`, `\t`, `\\`, `\"` and
   the octal `\ddd` are IEEE 1364-2005 §2.6.1; `\v`, `\f`, `\a` and `\xhh`,
   one or two hexadecimal digits, are IEEE 1800-2017 §5.9.2, as is a
   backslash that ends a line and continues the string on the next. Every

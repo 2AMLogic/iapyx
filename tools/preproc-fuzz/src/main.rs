@@ -23,7 +23,7 @@ const FRAGMENTS: &[&str] = &[
     "`undefineall\n",
     "`ifdef A\n",
     "`ifndef B\n",
-    "`elsif `A + 1 > 1 && \"a\" == \"a\"\n",
+    "`elsif A\n",
     "`else\n",
     "`endif\n",
     "`include \"inc.vh\"\n",
