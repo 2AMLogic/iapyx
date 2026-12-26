@@ -9,7 +9,7 @@ to iapyx is read against: a change that moves it publishes a new report.
 | Path | What it is |
 |---|---|
 | [`status`](status) | The one script: measure, compare with the previous report, write |
-| [`status.toml`](status.toml) | The iapyx commands measured: one per stage of the suite iapyx can run, and the two a Verilog testbench is given |
+| [`status.toml`](status.toml) | The iapyx commands measured: one per stage of the suite iapyx can run, each with the exit status it reads as unsupported when it names one, and the two a Verilog testbench is given |
 | [`../conformance`](../conformance/README.md) | The suite runner the stages go through |
 | [`../corpus`](../corpus/README.md) | The corpus: its manifest is the list of designs, its fetch and recipe run them |
 | `tests/` | Unit and end-to-end tests for the script; they need no network and no real simulator |
@@ -45,12 +45,19 @@ directory of reference baselines.
 
 - **The suite, stage by stage.** A stage with a command in `status.toml` is
   run through `tools/conformance/conformance run --type STAGE --run COMMAND`
-  (`--build` too when the entry has one), and the report carries its outcome
-  per clause: tests, pass, fail, unsupported and timeout, as
+  (`--build` too when the entry has one, and `--unsupported-exit STATUS`
+  when it names a status), and the report carries its outcome per clause:
+  tests, pass, fail, unsupported and timeout, as
   [`tools/conformance`](../conformance/README.md) defines them. A stage
-  without a command is reported as not run, with the size of its selection.
-  Today the preprocessing stage runs through `iapyx-preproc`, the command the
-  `oracles` workflow gives the same tests, and no other stage has one.
+  without a command is reported as not run, with the size of its selection,
+  and a test that belongs to no clause is kept under `—`, as the runner
+  lists it.
+  Today three stages run: the preprocessing stage through `iapyx-preproc`,
+  the command the `oracles` workflow gives the same tests, and the parsing
+  and elaboration stages through `iapyx --stop-after`, the commands
+  [`tools/conformance`](../conformance/README.md#the-front-ends-tests) gives
+  them, each reading exit status 3 as unsupported; the simulation stage has
+  no command.
 - **The corpus, design by design.** Every design of the manifest is a row. A
   Verilog testbench has a command when `[corpus.verilog]` in `status.toml`
   gives a `build` and a `run` template: the design is fetched at its pin by
@@ -73,6 +80,18 @@ configuration is read. The reference counts are part of the record, so a
 changed baseline moves the report. `{target}` is `target/`, or
 `CARGO_TARGET_DIR` when it is set. The report records the template as written, never the path it resolved to on a machine,
 so a report made elsewhere compares equal.
+
+An entry can name the exit status its stage reads as unsupported with
+`unsupported_exit`, an integer from 1 to 255, which the tool passes to the
+runner's `--unsupported-exit`: a step that exits with it is unsupported
+whatever it printed, and any other nonzero exit is read as it is without
+the option. Without the key the runner classifies as it does on its own,
+and a value that is not such an integer is refused when the configuration
+is read, naming the entry and the key. The parsing and elaboration entries
+name `3`, the status `iapyx` exits with when an error is a construct it
+does not read yet, so a test that waits on such a construct is
+`unsupported` where one `iapyx` rejects is a `fail`. Each stage's section
+and record name the status it was read with.
 
 ## The change since the previous report
 

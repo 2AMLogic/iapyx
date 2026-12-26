@@ -5,7 +5,19 @@ import subprocess
 import tomllib
 import unittest
 
-from support import REPO, REVISION, SUITE, StatusCase, design, fake_suite, record, script, table, write_config
+from support import (
+    REPO,
+    REVISION,
+    SUITE,
+    StatusCase,
+    design,
+    fake_suite,
+    record,
+    script,
+    table,
+    test_file,
+    write_config,
+)
 
 CLAUSES = "| Clause | Title | Tests | Pass | Fail | Unsupported | Timeout | Pass rate | Δ |"
 FIRST = "| Measure | iapyx | Change |"
@@ -134,6 +146,25 @@ class SuiteTest(StatusCase):
         self.assertEqual(result.returncode, 10, result.stderr)
         self.assertEqual(self.written(), before)
 
+    def test_a_test_without_a_clause_of_its_own_is_kept_under_the_runners_mark(self):
+        self.pin = fake_suite(
+            self.tmp,
+            {
+                "chapter-9/9.2--blocks.sv": SUITE["chapter-9/9.2--blocks.sv"],
+                "untagged.sv": test_file("untagged", "misc"),
+            },
+        )
+        write_config(self.config, [{"stage": "parsing", "run": f"{self.iapyx} -o {{work}}/pp.v {{file}}"}])
+        result = self.write()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.written()
+        self.assertEqual([row[0] for row in table(text, CLAUSES)], ["9.2", "—"])
+        self.assertEqual(list(record(text)["clauses"]["parsing"]), ["9.2", "—"])
+        self.assertEqual(record(text)["clauses"]["parsing"]["—"]["tests"], 1)
+        self.assertEqual(summary(text)["Suite: parsing stage"], ["2 of 2 tests passed (100.0%)", "—"])
+        result = self.write()
+        self.assertEqual(result.returncode, 10, result.stderr)
+
     def test_a_clause_that_moves_moves_the_report_though_the_total_does_not(self):
         self.write()
         result = self.write(FAKE_IAPYX_REFUSE="*int-literals* *-bad.*")
@@ -242,6 +273,93 @@ class TargetPlaceholderTest(StatusCase):
         result = self.write(CARGO_TARGET_DIR=None)
         self.assertEqual(result.returncode, 5)
         self.assertIn("target/debug/nowhere", result.stderr)
+
+
+class UnsupportedExitTest(StatusCase):
+    """The optional `unsupported_exit` of a `[[conformance]]` entry: the exit
+    status the suite runner reads as unsupported whatever the step printed.
+    The parsing stage of the fixture suite holds one test the suite expects
+    to be accepted, run here through a command that exits and prints nothing."""
+
+    EXIT = "sh -c 'exit {status}' sh {{file}}"
+    GIVEN = "Each test is given `{command}`; an outcome means what "
+    MEANING = "[`tools/conformance`](../tools/conformance/README.md) says it means."
+
+    def parsing(self, status, **entry):
+        """Run the report with the parsing stage exiting with `status`."""
+        write_config(self.config, [{"stage": "parsing", "run": self.EXIT.format(status=status), **entry}])
+        result = self.write()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return self.written()
+
+    def refused(self, text):
+        self.config.write_text(text, encoding="utf-8")
+        result = self.write()
+        self.assertEqual(result.returncode, 3, result.stderr)
+        return result.stderr
+
+    def counts(self, text):
+        """Tests, pass, fail, unsupported and timeout of the parsing stage's
+        one clause, as the report's table shows them."""
+        [row] = table(text, CLAUSES)
+        self.assertEqual(row[0], "9.2")
+        return row[2:7]
+
+    def test_the_default_configuration_reads_the_front_ends_status_as_unsupported(self):
+        data = tomllib.loads((REPO / "tools" / "status" / "status.toml").read_text(encoding="utf-8"))
+        stages = {entry["stage"]: entry for entry in data["conformance"]}
+        for stage in ("parsing", "elaboration"):
+            with self.subTest(stage=stage):
+                self.assertEqual(
+                    stages[stage]["run"],
+                    f"{{target}}/debug/iapyx --stop-after {stage} -I{{include}} -D{{defines}} {{sources}}",
+                )
+                self.assertEqual(stages[stage]["unsupported_exit"], 3)
+        self.assertNotIn("unsupported_exit", stages["preprocessing"])
+
+    def test_a_step_that_exits_with_the_configured_status_is_unsupported(self):
+        text = self.parsing(3, unsupported_exit=3)
+        self.assertEqual(self.counts(text), ["1", "0", "0", "1", "0"])
+        self.assertEqual(
+            record(text)["stages"]["parsing"],
+            {
+                "command": self.EXIT.format(status=3),
+                "unsupported_exit": 3,
+                "outcomes": {"pass": 0, "fail": 0, "unsupported": 1, "timeout": 0},
+                "selected": 1,
+            },
+        )
+        self.assertIn(
+            self.GIVEN.format(command=self.EXIT.format(status=3))
+            + self.MEANING
+            + " A step that exits with status 3 counts as unsupported. 0 of 1 test passed (0.0%).",
+            text,
+        )
+
+    def test_another_exit_status_is_a_failure_with_the_setting(self):
+        text = self.parsing(1, unsupported_exit=3)
+        self.assertEqual(self.counts(text), ["1", "0", "1", "0", "0"])
+
+    def test_the_configured_status_is_a_failure_without_the_setting(self):
+        text = self.parsing(3)
+        self.assertEqual(self.counts(text), ["1", "0", "1", "0", "0"])
+        self.assertNotIn("unsupported_exit", record(text)["stages"]["parsing"])
+        self.assertIn(
+            self.GIVEN.format(command=self.EXIT.format(status=3))
+            + self.MEANING
+            + " 0 of 1 test passed (0.0%).",
+            text,
+        )
+        self.assertNotIn("counts as unsupported", text)
+
+    def test_a_value_that_is_not_an_exit_status_is_refused(self):
+        for value in ("0", "256", "-1", '"3"', "3.0", "true"):
+            with self.subTest(value=value):
+                stderr = self.refused(
+                    'schema = 1\n\n[[conformance]]\nstage = "parsing"\nrun = "true"\n'
+                    f"unsupported_exit = {value}\n"
+                )
+                self.assertIn("[[conformance]] 'parsing' in status.toml: unsupported_exit", stderr)
 
 
 class ConfigTest(StatusCase):

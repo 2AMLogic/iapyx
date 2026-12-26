@@ -7,13 +7,30 @@ schema = 1
 
 # The conformance suite, one entry per stage iapyx can run
 # (tools/conformance/README.md, "Selecting tests"). `run` is the command
-# template each test is given, and `build` an optional command that compiles
-# it first; `{target}` is cargo's target directory, `target/` unless
-# CARGO_TARGET_DIR is set. The preprocessing stage is the preprocessor's:
-# tools/conformance/README.md, "The preprocessor's tests".
+# template each test is given; `build` is an optional command that compiles
+# it first; `unsupported_exit` is an optional exit status, from 1 to 255, the
+# runner reads as unsupported whatever the step printed; `{target}` is cargo's
+# target directory, `target/` unless CARGO_TARGET_DIR is set.
+#
+# The preprocessing stage is the preprocessor's: tools/conformance/README.md,
+# "The preprocessor's tests".
 [[conformance]]
 stage = "preprocessing"
 run = "{target}/debug/iapyx-preproc -o {work}/pp.v -I{include} -D{defines} {file}"
+
+# The parsing and elaboration stages are the front end's, through the command
+# of tools/conformance/README.md, "The front end's tests": `iapyx` exits 0 for
+# a design it accepts, 1 for one it rejects and 3 when an error is a construct
+# it does not read yet, so that status is the unsupported one.
+[[conformance]]
+stage = "parsing"
+run = "{target}/debug/iapyx --stop-after parsing -I{include} -D{defines} {sources}"
+unsupported_exit = 3
+
+[[conformance]]
+stage = "elaboration"
+run = "{target}/debug/iapyx --stop-after elaboration -I{include} -D{defines} {sources}"
+unsupported_exit = 3
 
 # The corpus: the two commands a Verilog testbench is given, `build` then
 # `run` (tools/corpus/README.md, "How a design is run"). iapyx has no

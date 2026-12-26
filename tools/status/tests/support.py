@@ -120,12 +120,13 @@ def script(directory, name, body):
 
 def write_config(path, conformance=(), corpus=None):
     """A status.toml with the `conformance` targets and, when `corpus` names
-    a simulator, the two commands a Verilog testbench is given."""
+    a simulator, the two commands a Verilog testbench is given. A value that
+    is not a string, an exit status say, is written as the TOML it is."""
     text = "schema = 1\n"
     for target in conformance:
         text += "\n[[conformance]]\n"
         for key, value in target.items():
-            text += f'{key} = "{value}"\n'
+            text += f'{key} = "{value}"\n' if isinstance(value, str) else f"{key} = {value}\n"
     if corpus:
         text += "\n[corpus.verilog]\n"
         text += f'build = "{corpus} -o {{work}}/a.out {{sources}}"\n'

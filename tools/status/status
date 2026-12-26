@@ -117,9 +117,21 @@ def template(value, where, key, allowed=None):
     return value
 
 
+def exit_status(value, where):
+    """`unsupported_exit` of a `[[conformance]]` entry: an integer from 1 to
+    255, the exit statuses the suite runner reads."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 255:
+        raise StatusError(
+            EXIT_CONFIG,
+            f"{where}: unsupported_exit must be an exit status from 1 to 255, got {value!r}",
+        )
+    return value
+
+
 def load_config(text):
-    """status.toml: the commands of each stage that has one, and of a Verilog
-    testbench when it has them."""
+    """status.toml: the commands of each stage that has one, with the exit
+    status it reads as unsupported when it names one, and the commands of a
+    Verilog testbench when it has them."""
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as err:
@@ -140,12 +152,14 @@ def load_config(text):
         where = f"[[conformance]] {stage!r} in status.toml"
         if stage in stages:
             raise StatusError(EXIT_CONFIG, f"{where}: listed twice")
-        unknown = sorted(set(entry) - {"stage", "run", "build"})
+        unknown = sorted(set(entry) - {"stage", "run", "build", "unsupported_exit"})
         if unknown:
             raise StatusError(EXIT_CONFIG, f"{where}: unknown key {unknown[0]!r}")
         stages[stage] = {"command": template(entry.get("run"), where, "run")}
         if entry.get("build") is not None:
             stages[stage]["build"] = template(entry["build"], where, "build")
+        if entry.get("unsupported_exit") is not None:
+            stages[stage]["unsupported_exit"] = exit_status(entry["unsupported_exit"], where)
     corpus = data.get("corpus", {})
     unknown = sorted(set(corpus) - {"verilog"})
     if unknown:
@@ -233,6 +247,8 @@ def run_stage(stage, target, work):
     ]
     if target.get("build"):
         arguments += ["--build", command_text(target["build"])]
+    if target.get("unsupported_exit") is not None:
+        arguments += ["--unsupported-exit", str(target["unsupported_exit"])]
     runner([*arguments, "--out", str(out)], f"running its {stage} stage")
     return json.loads(out.read_text(encoding="utf-8"))
 
@@ -241,6 +257,13 @@ def selected(stage):
     """How many tests the selection of a stage holds."""
     listed = runner(["list", "--type", stage], f"listing its {stage} stage")
     return len([line for line in listed.splitlines() if line.strip()])
+
+
+def clause_key(clause):
+    """The key a clause of the suite's results is recorded under: its own
+    number, or the mark the runner lists a test without one by, since a
+    record's keys are strings."""
+    return NONE if clause is None else clause
 
 
 def measure_suite(config, work):
@@ -261,8 +284,10 @@ def measure_suite(config, work):
         }
         if target.get("build"):
             stages[stage]["build"] = target["build"]
+        if target.get("unsupported_exit") is not None:
+            stages[stage]["unsupported_exit"] = target["unsupported_exit"]
         clauses[stage] = {
-            row["clause"]: {key: row[key] for key in ("title", "tests", *SUITE.OUTCOMES)}
+            clause_key(row["clause"]): {key: row[key] for key in ("title", "tests", *SUITE.OUTCOMES)}
             for row in results["clauses"]
         }
     return stages, clauses
@@ -579,12 +604,16 @@ def render(record, before):
         data = record["stages"][stage]
         was = before["clauses"].get(stage, {}) if before else None
         result = stage_result(data)
+        given = (
+            f"Each test is given `{data['command']}`; an outcome means what "
+            "[`tools/conformance`](../tools/conformance/README.md) says it means."
+        )
+        if data.get("unsupported_exit") is not None:
+            given += f" A step that exits with status {data['unsupported_exit']} counts as unsupported."
         lines += [
             f"## Suite: {stage} stage by clause",
             "",
-            f"Each test is given `{data['command']}`; an outcome means what "
-            "[`tools/conformance`](../tools/conformance/README.md) says it means. "
-            f"{result[0].upper()}{result[1:]}.",
+            f"{given} {result[0].upper()}{result[1:]}.",
             "",
             *table(
                 ["Clause", "Title", "Tests", "Pass", "Fail", "Unsupported", "Timeout", "Pass rate", "Δ"],
