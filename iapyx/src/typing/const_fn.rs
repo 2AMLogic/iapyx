@@ -2672,9 +2672,14 @@ impl Frame<'_> {
         // with it, so nothing in one is reported again.
         let mut reported: Vec<TextRange> = Vec::new();
         while let Some(node) = pending.pop() {
-            // The operand of a type query is not evaluated, as for
-            // [`bare_writes`].
-            if node.kind() == SyntaxKind::TYPE_EXPR {
+            // A type query's operand is not evaluated. A receiver
+            // already typed by the path check has already reported.
+            let at = node.text_range();
+            if node.kind() == SyntaxKind::TYPE_EXPR
+                || reported
+                    .iter()
+                    .any(|receiver| receiver.start <= at.start && at.end <= receiver.end)
+            {
                 continue;
             }
             if let Some(member) = ast::MemberExpr::cast(node.clone()) {
@@ -2714,12 +2719,6 @@ impl Frame<'_> {
                 callees.push(callee.syntax().clone());
             }
             let at = callee.syntax().text_range();
-            if reported
-                .iter()
-                .any(|receiver| receiver.start <= at.start && at.end <= receiver.end)
-            {
-                continue;
-            }
             // A `with` clause is reported where the call is typed.
             if node.child_node(SyntaxKind::WITH_CLAUSE).is_some() {
                 continue;

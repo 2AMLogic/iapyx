@@ -29589,7 +29589,7 @@ fn a_method_on_the_value_of_an_expression_is_checked_where_its_statement_does_no
         format!(
             "module m; typedef struct {{ int a; string s; }} st_t; typedef enum {{A, B}} e_t; \
              localparam e_t E = B; localparam string P = \"abc\"; \
-             function automatic int f(); string s = \"abc\"; st_t t; int q[$]; int x; \
+             function automatic int f(); string s = \"abc\"; st_t t; st_t rows[2]; int q[$]; int x; \
              {body} return 1; endfunction localparam int R = f(); endmodule"
         )
     };
@@ -29599,6 +29599,11 @@ fn a_method_on_the_value_of_an_expression_is_checked_where_its_statement_does_no
         (
             "for (int i = 0; i < 0; (t).a, i++) x = 1;",
             "a",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) x = rows[(s).bogus()].s.len();",
+            "bogus",
             "is not a method of a value",
         ),
         ("if (0) x = (e_t).num();", "(e_t)", "is a type, not a value"),
