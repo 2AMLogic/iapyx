@@ -4,9 +4,9 @@
 //! reads of the forms it is written in, and what each reference does with
 //! them. The grammar of a port declaration of a body gives each port a name
 //! and no value. Icarus Verilog 13.0 refuses each declaration with a syntax
-//! error; Verilator 5.050, the unpinned local release, reads it and takes
-//! no default from it: a call that leaves the argument out is refused as it
-//! is for an argument with no default. Where they disagree,
+//! error; Verilator 5.054 reads it and takes no default from it: a call
+//! that leaves the argument out is refused as it is for an argument with no
+//! default. Where they disagree,
 //! `docs/elaboration-coverage/disagreements/` records it.
 
 use super::*;
