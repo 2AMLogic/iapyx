@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
+use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
 use super::decl::View;
 use super::hierarchical::Typed;
@@ -343,10 +343,11 @@ impl Elaborator<'_> {
 
     /// A default value written after a port the body of a task or a
     /// function declares, `task t; input a = 1;` and `output q = a;` alike,
-    /// is a syntax error at the default, in both languages: the grammar of
-    /// a port declaration of a body gives each port a name and no value
-    /// (IEEE 1364-2005 A.2.4, A.2.5; IEEE 1800-2017 A.2.6, A.2.7), and a
-    /// default is written in the list of the header alone (§13.5.3). Icarus
+    /// is a syntax error at the default, in both languages: in Verilog-2005
+    /// the grammar of a port declaration of a body gives no value (IEEE
+    /// 1364-2005 A.2.4, A.2.5), and IEEE 1800, whose grammar permits the
+    /// expression (IEEE 1800-2017 A.2.3, A.2.7), allows a default in a
+    /// declaration of the ANSI style alone (§13.5.3). Icarus
     /// Verilog refuses it where Verilator reads the declaration and takes
     /// no default from it. The parser reads the value as an expression
     /// after the name of the port, and lowering read none of it: the
@@ -358,7 +359,7 @@ impl Elaborator<'_> {
     /// take and in a definition no instance reaches too, whether or not a
     /// call reaches the subroutine.
     pub(super) fn refuse_body_port_defaults(&mut self, node: &SyntaxNode) {
-        let (what, clause) = body_kind(node);
+        let (what, _) = body_kind(node);
         for port in body_ports(node) {
             if let Some(written) = written_default(&port) {
                 let at = self.loc(&written);
@@ -367,7 +368,7 @@ impl Elaborator<'_> {
                     at,
                     format!(
                         "a port the body of a {what} declares takes no default value (IEEE \
-                         1364-2005 A.2.4, A.2.5; IEEE 1800-2017 {clause})"
+                         1364-2005 A.2.4, A.2.5; IEEE 1800-2017 §13.5.3)"
                     ),
                 );
             }
@@ -389,13 +390,12 @@ impl Elaborator<'_> {
         if node.language().is_systemverilog() {
             return;
         }
-        // A port of the body is refused in either language, and is left to
-        // the check that reads it.
-        let body: Vec<TextRange> = body_ports(node).map(|port| port.text_range()).collect();
-        for port in node.descendants().filter(|port| port.kind() == TF_PORT) {
-            if body.contains(&port.text_range()) {
-                continue;
-            }
+        // The ports of the header alone: a port of the body is refused in
+        // either language by the check that reads it.
+        for port in node
+            .child_nodes(ARG_LIST)
+            .flat_map(|list| list.child_nodes(TF_PORT))
+        {
             if let Some(written) = ast::exprs(&port).last() {
                 let at = self.loc(&written);
                 self.error(

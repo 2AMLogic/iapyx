@@ -1,12 +1,12 @@
 //! A default value written after a port the body of a task or a function
 //! declares, `task t; input a = 1;` and `output q = a;` alike (IEEE
-//! 1364-2005 A.2.4, A.2.5; IEEE 1800-2017 A.2.6, A.2.7): what elaboration
+//! 1364-2005 A.2.4, A.2.5; IEEE 1800-2017 §13.5.3): what elaboration
 //! reads of the forms it is written in, and what each reference does with
-//! them. The grammar of a port declaration of a body gives each port a name
-//! and no value. Icarus Verilog 13.0 refuses each declaration with a syntax
-//! error; Verilator 5.054 reads it and takes no default from it: a call
-//! that leaves the argument out is refused as it is for an argument with no
-//! default. Where they disagree,
+//! them. Only a declaration of the ANSI style takes a default. Icarus
+//! Verilog 13.0 refuses each declaration with a syntax error; Verilator
+//! 5.054 reads it and takes no default from it: a call that leaves
+//! the argument out is refused as it is for an argument with no default.
+//! Where they disagree,
 //! `docs/elaboration-coverage/disagreements/` records it.
 
 use super::*;
@@ -52,7 +52,7 @@ const TWO: &str = "task t;\n    input a = 1, b = 2;\n    r = a + b;\n  endtask";
 /// error at the declaration, whatever the call. Verilator reads each
 /// declaration, and refuses a call that leaves the argument out as it
 /// refuses one that leaves out an argument with no default. Elaboration
-/// follows the grammar: the default is a syntax error at the value.
+/// follows the standard: the default is a syntax error at the value.
 #[test]
 fn a_default_of_a_port_of_the_body_is_read_as_recorded() {
     let rows = [

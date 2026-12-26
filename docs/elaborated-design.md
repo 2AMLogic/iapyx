@@ -665,8 +665,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   reads it. A default value written after a port the body of a task or a
   function declares, `task t; input a = 1;` and `output q = a;` alike, is
   a syntax error at the default in either language, reported with the
-  declaration in the same places: the grammar of a port declaration of a
-  body gives each port a name and no value, and the argument has no
+  declaration in the same places: only a declaration of the ANSI style
+  takes a default (IEEE 1800-2017 §13.5.3), and the argument has no
   default, as Icarus Verilog 13.0 refuses it where Verilator reads the
   declaration and takes no default from it. An actual of an output or an
   inout argument shall

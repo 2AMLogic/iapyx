@@ -37530,7 +37530,7 @@ fn a_default_value_that_names_nothing_is_reported_when_a_call_reaches_the_subrou
         syntax(&found),
         [
             "top.v:4:15 `1`: a port the body of a task declares takes no default value (IEEE \
-          1364-2005 A.2.4, A.2.5; IEEE 1800-2017 A.2.7)"
+          1364-2005 A.2.4, A.2.5; IEEE 1800-2017 §13.5.3)"
         ],
         "{}",
         found.render()
@@ -37996,9 +37996,10 @@ fn a_port_declared_in_the_body_beside_a_port_list_is_reported_where_nothing_elab
 /// A default value written after a port the body of a task or a function
 /// declares, `task t; input a = 1;` and `output q = a;` alike, is one
 /// syntax error at the default, in both languages and whether or not a
-/// call reaches the subroutine: the grammar of a port declaration of a
-/// body gives each port a name and no value (IEEE 1364-2005 A.2.4, A.2.5;
-/// IEEE 1800-2017 A.2.6, A.2.7), as Icarus Verilog 13.0 refuses it where
+/// call reaches the subroutine: the Verilog-2005 grammar of a port
+/// declaration of a body gives no value (IEEE 1364-2005 A.2.4, A.2.5), and
+/// IEEE 1800 allows a default in a declaration of the ANSI style alone
+/// (IEEE 1800-2017 §13.5.3), as Icarus Verilog 13.0 refuses it where
 /// Verilator reads the declaration and takes no default from it. The
 /// argument has no default, so a call that leaves it out is refused at
 /// the call, and a default of the header of the same subroutine is read
@@ -38006,9 +38007,9 @@ fn a_port_declared_in_the_body_beside_a_port_list_is_reported_where_nothing_elab
 #[test]
 fn a_default_value_of_a_port_of_the_body_is_a_syntax_error_at_the_default() {
     const FUNCTION: &str = "a port the body of a function declares takes no default value (IEEE \
-                            1364-2005 A.2.4, A.2.5; IEEE 1800-2017 A.2.6)";
+                            1364-2005 A.2.4, A.2.5; IEEE 1800-2017 §13.5.3)";
     const TASK: &str = "a port the body of a task declares takes no default value (IEEE 1364-2005 \
-                        A.2.4, A.2.5; IEEE 1800-2017 A.2.7)";
+                        A.2.4, A.2.5; IEEE 1800-2017 §13.5.3)";
     const F: &str = concat!(
         "  function [7:0] f;\n",
         "    input [3:0] a = 1;\n",
@@ -38256,10 +38257,10 @@ fn a_default_value_of_a_port_of_the_body_is_a_syntax_error_at_the_default() {
 /// declaration stands.
 #[test]
 fn a_default_value_of_a_port_of_the_body_is_reported_where_nothing_elaborates_it() {
-    let message = |what: &str, clause: &str| {
+    let message = |what: &str| {
         format!(
             "a port the body of a {what} declares takes no default value (IEEE 1364-2005 A.2.4, \
-             A.2.5; IEEE 1800-2017 {clause})"
+             A.2.5; IEEE 1800-2017 §13.5.3)"
         )
     };
     // The syntax errors alone: a class and a package are not elaborated yet.
@@ -38333,8 +38334,8 @@ fn a_default_value_of_a_port_of_the_body_is_reported_where_nothing_elaborates_it
     ];
     let mut cases = Vec::new();
     for (before, after, languages) in around {
-        for (declaration, what, clause) in [(F, "function", "A.2.6"), (T, "task", "A.2.7")] {
-            cases.push((before, declaration, after, languages, message(what, clause)));
+        for (declaration, what) in [(F, "function"), (T, "task")] {
+            cases.push((before, declaration, after, languages, message(what)));
         }
     }
     // A constructor has a production of its own.
@@ -38343,7 +38344,7 @@ fn a_default_value_of_a_port_of_the_body_is_reported_where_nothing_elaborates_it
         NEW,
         "endclass endmodule\n",
         sv,
-        message("function", "A.1.9"),
+        message("function"),
     ));
     // A checker declares functions and no task (A.1.8).
     cases.push((
@@ -38351,7 +38352,7 @@ fn a_default_value_of_a_port_of_the_body_is_reported_where_nothing_elaborates_it
         F,
         "endchecker\nmodule top; endmodule\n",
         sv,
-        message("function", "A.2.6"),
+        message("function"),
     ));
     for (before, declaration, after, languages, message) in &cases {
         for language in *languages {
@@ -38665,7 +38666,7 @@ fn verilog_2005_defaults_and_initializers_are_reported_wherever_they_are_written
     // A default after a port of the body is refused by the rule of the
     // body, in either language.
     const BODY_DEFAULT: &str = "a port the body of a task declares takes no default value (IEEE \
-                                1364-2005 A.2.4, A.2.5; IEEE 1800-2017 A.2.7)";
+                                1364-2005 A.2.4, A.2.5; IEEE 1800-2017 §13.5.3)";
     const BODY: &str = "a variable declaration assignment inside a task or a function requires \
                         SystemVerilog (IEEE 1364-2005 A.2.4)";
     const BLOCK: &str = "a variable declaration assignment inside a block requires SystemVerilog";
