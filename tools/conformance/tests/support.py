@@ -59,7 +59,15 @@ HEADER = """\
 
 def test_file(name, tags, body="module top(); endmodule\n", **extra):
     lines = []
-    for key in ("type", "should_fail_because", "top_module", "defines", "timeout"):
+    for key in (
+        "type",
+        "should_fail_because",
+        "top_module",
+        "files",
+        "incdirs",
+        "defines",
+        "timeout",
+    ):
         if key in extra:
             lines.append(f":{key}: {extra[key]}")
     for key in sorted(extra):
