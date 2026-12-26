@@ -662,7 +662,14 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   errors at the call. Read as Verilog-2005, a default value is a syntax
   error at the default, reported with the declaration whether or not a
   call reaches the subroutine, as Icarus Verilog refuses it where Verilator
-  reads it. An actual of an output or an inout argument shall
+  reads it. A default value written after a port the body of a task or a
+  function declares, `task t; input a = 1;` and `output q = a;` alike, is
+  a syntax error at the default in either language, reported with the
+  declaration in the same places: the grammar of a port declaration of a
+  body gives each port a name and no value, and the argument has no
+  default, as Icarus Verilog 13.0 refuses it where Verilator reads the
+  declaration and takes no default from it. An actual of an output or an
+  inout argument shall
   be an lvalue, of a `ref` argument a variable, for a task and for a
   function alike, where Icarus Verilog 13.0 refuses an output, an inout
   or a `ref` argument of a function and Verilator 5.054 reads it. The

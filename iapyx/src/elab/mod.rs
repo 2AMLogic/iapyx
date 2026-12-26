@@ -844,7 +844,8 @@ impl Elaborator<'_> {
     /// ([`Self::no_place_for_specparams`]) and reports none again. Where
     /// each task and function declares its ports is checked in the same
     /// walk, in a package, a checker and a class too, whose other items it
-    /// does not read. The walk also refuses the defaults and the
+    /// does not read: a default value written after a port of the body is
+    /// refused there too. The walk also refuses the defaults and the
     /// initializers Verilog-2005 does not give a task, a function or a
     /// block, and a declaration in a block without a name. The stack is
     /// explicit: it passes through expressions, which nest as deep as an
@@ -881,12 +882,14 @@ impl Elaborator<'_> {
                     for inner in node.descendants() {
                         if matches!(inner.kind(), FUNCTION_DECL | TASK_DECL) {
                             self.refuse_body_ports_beside_a_list(&inner);
+                            self.refuse_body_port_defaults(&inner);
                         }
                     }
                     continue;
                 }
                 FUNCTION_DECL | TASK_DECL => {
                     self.refuse_body_ports_beside_a_list(&node);
+                    self.refuse_body_port_defaults(&node);
                     self.refuse_verilog_2005_defaults(&node);
                     self.refuse_verilog_2005_initializers(&node);
                     place

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::{SyntaxElement, SyntaxNode};
+use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
 
 use super::decl::View;
 use super::hierarchical::Typed;
@@ -127,6 +127,38 @@ struct Actual {
     /// an empty one, `,`, `.b()`, or the comma that ends the list, `(a,)`.
     expr: Option<ExprId>,
     loc: Loc,
+}
+
+/// Every port the body of a task or a function declares, `input a;` and
+/// `output q = a;` alike, in the order of the body: a declaration that
+/// names several ports, `input a, b;`, gives one node per port.
+fn body_ports(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
+    node.child_nodes(BLOCK_ITEM)
+        .flat_map(|item| item.child_nodes(TF_PORT))
+}
+
+/// The default value a port of the body of a task or a function writes,
+/// `input a = 1;`: the expression after its `=`. The parser of IEEE 1800
+/// keeps the name and the value in an item of the declaration, and the one
+/// of Verilog-2005 writes the expression after the name.
+fn written_default(port: &SyntaxNode) -> Option<SyntaxNode> {
+    ast::TfPort::cast(port.clone())
+        .and_then(|port| port.default_value())
+        .or_else(|| ast::exprs(port).last())
+}
+
+/// What the body declares its ports in: a task, a function or a
+/// constructor, and the clause of IEEE 1800-2017 that derives its body.
+fn body_kind(node: &SyntaxNode) -> (&'static str, &'static str) {
+    let constructor = node
+        .child_node(NAME)
+        .and_then(|name| name.descendant_tokens().last())
+        .is_some_and(|token| token.kind() == KW_new);
+    match node.kind() {
+        TASK_DECL => ("task", "A.2.7"),
+        _ if constructor => ("function", "A.1.9"),
+        _ => ("function", "A.2.6"),
+    }
 }
 
 /// Whether a declaration is a task, and what its header says.
@@ -290,16 +322,9 @@ impl Elaborator<'_> {
         if node.child_node(ARG_LIST).is_none() {
             return;
         }
-        let constructor = node
-            .child_node(NAME)
-            .and_then(|name| name.descendant_tokens().last())
-            .is_some_and(|token| token.kind() == KW_new);
-        let (what, clause) = match node.kind() {
-            TASK_DECL => ("task", "A.2.7"),
-            _ if constructor => ("function", "A.1.9"),
-            _ => ("function", "A.2.6"),
-        };
-        // One declaration can name several ports, `input a, b;`.
+        let (what, clause) = body_kind(node);
+        // One declaration can name several ports, `input a, b;`, and is
+        // reported once, at its first.
         for port in node
             .child_nodes(BLOCK_ITEM)
             .filter_map(|item| item.child_node(TF_PORT))
@@ -316,20 +341,61 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Read as Verilog-2005, a default value of an argument is a syntax
-    /// error at the default: the grammar of a port of a task or a function
-    /// gives none (IEEE 1364-2005 A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5),
-    /// as Icarus Verilog refuses it where Verilator reads it. The parser
-    /// reads it as an expression after the name of the port. The error is
+    /// A default value written after a port the body of a task or a
+    /// function declares, `task t; input a = 1;` and `output q = a;` alike,
+    /// is a syntax error at the default, in both languages: the grammar of
+    /// a port declaration of a body gives each port a name and no value
+    /// (IEEE 1364-2005 A.2.4, A.2.5; IEEE 1800-2017 A.2.6, A.2.7), and a
+    /// default is written in the list of the header alone (§13.5.3). Icarus
+    /// Verilog refuses it where Verilator reads the declaration and takes
+    /// no default from it. The parser reads the value as an expression
+    /// after the name of the port, and lowering read none of it: the
+    /// argument stood without a default, and a call that left it out was
+    /// refused at the call. Each port is reported once. As for a default of
+    /// Verilog-2005 ([`Self::refuse_verilog_2005_defaults`]), the error is
     /// of the text and not of the design, so each task and function a file
     /// writes is checked, once: in a generate branch the design does not
     /// take and in a definition no instance reaches too, whether or not a
     /// call reaches the subroutine.
+    pub(super) fn refuse_body_port_defaults(&mut self, node: &SyntaxNode) {
+        let (what, clause) = body_kind(node);
+        for port in body_ports(node) {
+            if let Some(written) = written_default(&port) {
+                let at = self.loc(&written);
+                self.error(
+                    Code::Syntax,
+                    at,
+                    format!(
+                        "a port the body of a {what} declares takes no default value (IEEE \
+                         1364-2005 A.2.4, A.2.5; IEEE 1800-2017 {clause})"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Read as Verilog-2005, a default value of an argument of the header
+    /// is a syntax error at the default: the grammar of a port of a task or
+    /// a function gives none (IEEE 1364-2005 A.2.4, A.2.5; IEEE 1800 A.2.4,
+    /// A.2.5), as Icarus Verilog refuses it where Verilator reads it. A
+    /// default of a port of the body is refused in either language by
+    /// [`Self::refuse_body_port_defaults`]. The parser reads it as an
+    /// expression after the name of the port. The error is of the text and
+    /// not of the design, so each task and function a file writes is
+    /// checked, once: in a generate branch the design does not take and in
+    /// a definition no instance reaches too, whether or not a call reaches
+    /// the subroutine.
     pub(super) fn refuse_verilog_2005_defaults(&mut self, node: &SyntaxNode) {
         if node.language().is_systemverilog() {
             return;
         }
+        // A port of the body is refused in either language, and is left to
+        // the check that reads it.
+        let body: Vec<TextRange> = body_ports(node).map(|port| port.text_range()).collect();
         for port in node.descendants().filter(|port| port.kind() == TF_PORT) {
+            if body.contains(&port.text_range()) {
+                continue;
+            }
             if let Some(written) = ast::exprs(&port).last() {
                 let at = self.loc(&written);
                 self.error(
