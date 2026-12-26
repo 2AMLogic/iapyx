@@ -13837,6 +13837,137 @@ fn a_limit_of_a_timing_check_reads_the_constants_of_the_instance() {
     assert!(timing_checks(&found, "top.v").is_empty());
 }
 
+/// A system timing check called as a statement, outside a specify block, is
+/// an error at its name with the code `timing_check`: a specify block alone
+/// holds a timing check (IEEE 1364-2005 clause 15; IEEE 1800 §31.2,
+/// A.7.5.1), and both references refuse it with a syntax error. Each place
+/// a statement stands reports the one check written in it, with or without
+/// its parentheses, and the same check in a specify block is held.
+#[test]
+fn a_system_timing_check_called_as_a_statement_is_refused() {
+    const REFUSED: &str = "is a system timing check and is written in a specify block alone, \
+                           not as a statement (IEEE 1364-2005 clause 15; IEEE 1800 §31.2, \
+                           A.7.5.1)";
+    let text = concat!(
+        "module top;\n",
+        "  reg a, b;\n",
+        "  task t; $setup(a, b, 1); endtask\n",
+        "  function f; input x; begin $hold(a, b, 1); f = x; end endfunction\n",
+        "  initial begin\n",
+        "    t;\n",
+        "    b = f(1);\n",
+        "    $setup(a, b, 1);\n",
+        "  end\n",
+        "  always @* $width(a, 1);\n",
+        "  initial begin : blk\n",
+        "    if (a) $skew(a, b, 1);\n",
+        "    fork $recovery(a, b, 1); join\n",
+        "  end\n",
+        "  initial $setup;\n",
+        "endmodule\n",
+    );
+    // The line each check stands on, and the name it calls.
+    const CHECKS: &[(usize, &str)] = &[
+        (3, "setup"),
+        (4, "hold"),
+        (8, "setup"),
+        (10, "width"),
+        (12, "skew"),
+        (13, "recovery"),
+        (15, "setup"),
+    ];
+    let expected = |file: &str| {
+        let mut expected: Vec<String> = CHECKS
+            .iter()
+            .map(|(line, name)| {
+                let written = text.lines().nth(line - 1).expect("the line is written");
+                let column = written
+                    .find(&format!("${name}"))
+                    .expect("the check is written")
+                    + 1;
+                format!("{file}:{line}:{column}: `${name}` {REFUSED}")
+            })
+            .collect();
+        expected.sort();
+        expected
+    };
+    for (file, found) in [("top.v", plain(text)), ("top.sv", systemverilog(text))] {
+        let mut refused: Vec<String> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == Code::TimingCheck)
+            .map(|diagnostic| {
+                let position = diagnostic.loc.and_then(|loc| found.design.position(loc));
+                format!(
+                    "{}: {}",
+                    position.map_or_else(|| "<design>".to_owned(), |position| position.to_string()),
+                    diagnostic.message
+                )
+            })
+            .collect();
+        refused.sort();
+        assert_eq!(refused, expected(file), "{}", found.render());
+        assert!(found.has_errors(), "{}", found.render());
+    }
+    // The step of a `for` header takes a call in SystemVerilog alone
+    // (IEEE 1800 A.6.8).
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  reg a, b;\n",
+        "  initial for (int i = 0; i < 2; $setup(a, b, 1)) ;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.sv:3:34: `$setup` {REFUSED}")],
+        "{}",
+        found.render()
+    );
+    // Each of the twelve checks, and no other system name, is refused.
+    let mut names = String::new();
+    for name in [
+        "setup",
+        "hold",
+        "setuphold",
+        "recovery",
+        "removal",
+        "recrem",
+        "skew",
+        "timeskew",
+        "fullskew",
+        "period",
+        "width",
+        "nochange",
+    ] {
+        names.push_str(&format!("  initial ${name}(a, b, 1);\n"));
+    }
+    names.push_str("  initial $finish;\n");
+    let found = plain(&format!("module top;\n  reg a, b;\n{names}endmodule\n"));
+    assert_eq!(
+        problems(&found, Severity::Error)
+            .iter()
+            .filter(|error| error.contains("system timing check"))
+            .count(),
+        12,
+        "{}",
+        found.render()
+    );
+    // The same check in a specify block is held and reports nothing.
+    let found = plain(concat!(
+        "module top(input a, clk, output y);\n",
+        "  specify $setup(a, posedge clk, 1); endspecify\n",
+        "  assign y = a;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        problems(&found, Severity::Error).is_empty(),
+        "{}",
+        found.render()
+    );
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(timing_checks(&found, "top"), ["$setup(a, posedge clk, 1)"]);
+}
+
 /// A timing check with a syntax error is the parser's to report: elaboration
 /// adds no error about the arguments the parser could not read, and reads
 /// the check after it. A name of a hierarchy is not read as the signal of an
