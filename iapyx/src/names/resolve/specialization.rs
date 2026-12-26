@@ -10,6 +10,7 @@ use super::{
 };
 use crate::names::build::{PackedDimension, UnpackedDimension};
 use crate::names::ElementKind;
+use crate::typing::scope::identifier_key;
 use crate::typing::{ArrayDimension, Binding, DataType, Diagnostics, Evaluator, Resolver};
 use iapyx_syntax::ast::{AstNode, ParamAssign};
 use iapyx_syntax::text::TextSize;
@@ -513,7 +514,7 @@ impl Builder {
                         site,
                         enclosing: Some(enclosing.clone()),
                         previous: Some(super::Segment {
-                            text: super::path::identifier_text(member.node.text()).to_owned(),
+                            text: identifier_key(member.node.text()).to_owned(),
                             node: member.node.clone(),
                             system: false,
                             keyword: None,
@@ -1947,7 +1948,7 @@ impl Builder {
                 .descendant_tokens()
                 .filter(|token| matches!(token.kind(), IDENT | ESCAPED_IDENT))
                 .any(|token| {
-                    let name = path::identifier_text(token.text());
+                    let name = identifier_key(token.text());
                     let symbol = |scope| lookup(&tables, scope, name, None).ok().map(|(id, _)| id);
                     symbol(scope) != symbol(plan_scope)
                 });
@@ -2604,14 +2605,14 @@ impl Resolver for ArgumentScope<'_> {
         let tables = self.builder.tables();
         let symbol = match path {
             [name] => {
-                lookup(&tables, self.scope, path::identifier_text(name), None)
+                lookup(&tables, self.scope, identifier_key(name), None)
                     .ok()?
                     .0
             }
             [package, name] => {
                 // A prefix the scope rules do not resolve is a package
                 // (§23.7.1).
-                let package = path::identifier_text(package);
+                let package = identifier_key(package);
                 let prefix = match lookup(&tables, self.scope, package, None) {
                     Ok((prefix, _)) => prefix,
                     Err(super::Miss::NotFound | super::Miss::DeclaredLater(_)) => {
@@ -2625,7 +2626,7 @@ impl Resolver for ArgumentScope<'_> {
                 if self.builder.elements[package].kind != super::ElementKind::Package {
                     return None;
                 }
-                super::exported(&tables, package, path::identifier_text(name))?
+                super::exported(&tables, package, identifier_key(name))?
             }
             _ => return None,
         };

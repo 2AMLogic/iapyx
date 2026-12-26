@@ -1096,15 +1096,7 @@ pub(super) fn type_in_building<T>(
     read: impl FnOnce(&mut Evaluator<'_>) -> Result<T, Option<SyntaxNode>>,
 ) -> TypeRead<T> {
     let builder = RefCell::new(&mut *cx.builder);
-    let scopes = Scopes {
-        plan: cx.design,
-        path_delay: None,
-        building: Some(&builder),
-        site_declaration: &|_| None,
-        reference: None,
-        allow_specparam_values: cx.in_specparam,
-        read_at: None,
-    };
+    let scopes = Scopes::building(cx.design, &builder, cx.in_specparam);
     type_read(scopes, cx.scope, node, read)
 }
 
@@ -1290,15 +1282,7 @@ pub(in crate::elab::plan) fn value_of(ty: &DataType, value: Typed) -> Result<Val
 /// the first-match search reaches it.
 pub(super) fn case_types(cx: &mut Context<'_>, expressions: &[&SyntaxNode]) -> Vec<DataType> {
     let builder = RefCell::new(&mut *cx.builder);
-    let scopes = Scopes {
-        plan: cx.design,
-        path_delay: None,
-        building: Some(&builder),
-        site_declaration: &|_| None,
-        reference: None,
-        allow_specparam_values: cx.in_specparam,
-        read_at: None,
-    };
+    let scopes = Scopes::building(cx.design, &builder, cx.in_specparam);
     scopes.with_evaluator(
         cx.scope,
         &Evaluation::default(),
@@ -1327,15 +1311,7 @@ pub(super) fn case_of_types(
     let mut diagnostics = Diagnostics::new();
     let selected = {
         let builder = RefCell::new(&mut *cx.builder);
-        let scopes = Scopes {
-            plan: cx.design,
-            path_delay: None,
-            building: Some(&builder),
-            site_declaration: &|_| None,
-            reference: None,
-            allow_specparam_values: cx.in_specparam,
-            read_at: None,
-        };
+        let scopes = Scopes::building(cx.design, &builder, cx.in_specparam);
         scopes.with_evaluator(cx.scope, &evaluation, &mut diagnostics, |evaluator| {
             let selected = evaluator.with_elaboration_constant(|evaluator| {
                 evaluator.case_of_types(expressions, false)
@@ -1511,16 +1487,8 @@ fn read_name(
 pub(super) fn lookup(cx: &mut Context<'_>, name: &str) -> Option<Value> {
     let builder = RefCell::new(&mut *cx.builder);
     let evaluation = Evaluation::default();
-    let value = Scopes {
-        plan: cx.design,
-        path_delay: None,
-        building: Some(&builder),
-        site_declaration: &|_| None,
-        reference: None,
-        allow_specparam_values: cx.in_specparam,
-        read_at: None,
-    }
-    .resolve(cx.scope, name, &evaluation);
+    let value =
+        Scopes::building(cx.design, &builder, cx.in_specparam).resolve(cx.scope, name, &evaluation);
     builder.into_inner().ran.extend(evaluation.ran.into_inner());
     value
 }
@@ -1636,6 +1604,21 @@ impl<'a, 'b> Scopes<'a, 'b> {
             read_at: None,
         }
     }
+
+    /// The scopes of a plan under construction, read through `builder`: a
+    /// parameter is resolved as a read names it, and a specparam gives its
+    /// value only where `in_specparam` is set.
+    fn building(plan: &'a Plan, builder: &'a RefCell<&'b mut Builder>, in_specparam: bool) -> Self {
+        Self {
+            plan,
+            path_delay: None,
+            building: Some(builder),
+            site_declaration: &|_| None,
+            reference: None,
+            allow_specparam_values: in_specparam,
+            read_at: None,
+        }
+    }
 }
 
 /// A constant expression in the scopes being built ([`read_typed`]), where
@@ -1648,15 +1631,7 @@ pub(super) fn expression(
     context: EvaluationContext,
 ) -> ExpressionResult {
     let builder = RefCell::new(&mut *cx.builder);
-    let scopes = Scopes {
-        plan: cx.design,
-        path_delay: None,
-        building: Some(&builder),
-        site_declaration: &|_| None,
-        reference: None,
-        allow_specparam_values: cx.in_specparam,
-        read_at: None,
-    };
+    let scopes = Scopes::building(cx.design, &builder, cx.in_specparam);
     dispatch(scopes, cx.scope, node, |_| {
         read_typed(scopes, cx.scope, node, target, context)
     })
@@ -1669,15 +1644,7 @@ pub(super) fn expression_in_width(
     width: Option<u32>,
 ) -> ExpressionResult {
     let builder = RefCell::new(&mut *cx.builder);
-    let scopes = Scopes {
-        plan: cx.design,
-        path_delay: None,
-        building: Some(&builder),
-        site_declaration: &|_| None,
-        reference: None,
-        allow_specparam_values: cx.in_specparam,
-        read_at: None,
-    };
+    let scopes = Scopes::building(cx.design, &builder, cx.in_specparam);
     in_width(scopes, cx.scope, node, width)
 }
 

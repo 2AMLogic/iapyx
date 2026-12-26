@@ -29,6 +29,7 @@ use super::{
 };
 use crate::connections::Matches;
 use crate::elab::plan;
+use crate::typing::scope::identifier_key;
 use crate::typing::{ArrayDimension, Range};
 
 /// A file with its tree.
@@ -890,7 +891,7 @@ impl Builder {
         node: SyntaxNode,
         file: FileId,
     ) -> Option<SymbolId> {
-        let name = path::identifier_text(name);
+        let name = identifier_key(name);
         if name.is_empty() {
             return None;
         }
@@ -1007,7 +1008,7 @@ impl Builder {
         file: FileId,
     ) -> ElementId {
         // The scope and element carry the name the symbol table keys.
-        let name = path::identifier_text(name);
+        let name = identifier_key(name);
         let scope_kind = match kind {
             ElementKind::Module | ElementKind::Macromodule => ScopeKind::Module,
             ElementKind::Interface => ScopeKind::Interface,
@@ -1073,13 +1074,10 @@ impl Builder {
                     Description::Class(_) => ElementKind::Class,
                     Description::Checker(_) => ElementKind::Checker,
                 };
-                let name = description
-                    .name()
-                    .map(|name| name.strip_prefix('\\').unwrap_or(name).to_owned());
-                let Some(name) = name else {
+                let Some(name) = description.name() else {
                     continue;
                 };
-                self.new_element(kind, &name, self.unit, description.syntax().clone(), file);
+                self.new_element(kind, name, self.unit, description.syntax().clone(), file);
             }
         }
     }
@@ -1453,10 +1451,9 @@ impl Builder {
         let mut members = None;
         for item in items {
             let name = item.name().unwrap_or_default();
-            let bare_name = name.strip_prefix('\\').unwrap_or(name);
             let prior = self.scopes[scope]
                 .symbols
-                .get(bare_name)
+                .get(identifier_key(name))
                 .copied()
                 .filter(|&symbol| split && split_port_type(direction, &self.symbols[symbol].kind));
             let symbol = if let Some(symbol) = prior {
@@ -1814,7 +1811,7 @@ impl Builder {
         let node = covergroup.syntax().clone();
         let group = self.new_scope(
             ScopeKind::Covergroup,
-            Some(path::identifier_text(&name).to_owned()),
+            Some(identifier_key(&name).to_owned()),
             Some(scope),
             Some(node.clone()),
             file,
@@ -2032,7 +2029,7 @@ impl Builder {
         node: SyntaxNode,
         file: FileId,
     ) -> Option<SymbolId> {
-        let name = name.map(path::identifier_text);
+        let name = name.map(identifier_key);
         if let Some(name) = name {
             if let Some(&first) = self.scopes[group].coverage.get(name) {
                 let first = &self.symbols[first];
@@ -2377,8 +2374,6 @@ impl Builder {
     }
 
     fn declare_typedef(&mut self, scope: ScopeId, file: FileId, typedef: &ast::TypedefDecl) {
-        // Keep the written spelling for `declare`, which strips the escape
-        // when inserting the name into the scope (IEEE 1800 §5.6.1).
         let Some(name) = typedef.name() else {
             return;
         };
@@ -2396,7 +2391,7 @@ impl Builder {
         // completes it: the name stays one symbol, declared from its first
         // forward declaration on (IEEE 1800 §6.18, §8.27).
         let mut completed = None;
-        if let Some(&existing) = self.scopes[scope].symbols.get(path::identifier_text(name)) {
+        if let Some(&existing) = self.scopes[scope].symbols.get(identifier_key(name)) {
             let is_type = match self.symbols[existing].kind {
                 SymbolKind::Typedef { .. } => true,
                 SymbolKind::Element(element) => self.elements[element].kind == ElementKind::Class,

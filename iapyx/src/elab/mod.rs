@@ -1396,13 +1396,9 @@ impl Elaborator<'_> {
                     }
                 };
                 let (connections, delay) = match (parent, site, &scope.instantiation) {
-                    (Some(parent), Some(node), Some(instantiation)) => self.instance_inputs(
-                        parent,
-                        def,
-                        node,
-                        instantiation,
-                        scope.element.is_some(),
-                    ),
+                    (Some(parent), Some(node), Some(instantiation)) => {
+                        self.instance_inputs(parent, def, node, instantiation, scope.element)
+                    }
                     _ => (Vec::new(), None),
                 };
                 let instance = self.builder.add_instance(Instance {
