@@ -314,7 +314,7 @@ impl Section {
             }
             Section::ImplicitNets => "Implicit nets and `default_nettype`",
             Section::Hierarchy => "Modules, instances and the top-level modules",
-            Section::InstanceArrays => "Instance arrays of modules and gates",
+            Section::InstanceArrays => "Instance arrays of modules, gates and user-defined primitives",
             Section::Ports => "Port declarations and connections",
             Section::Parameters => "Parameters, localparams, overrides and defparam",
             Section::Generate => "Generate constructs and genvars",
@@ -374,7 +374,7 @@ impl Section {
             Section::ImplicitNets => "IEEE 1364-2005 clause 3; IEEE 1800 §6.10",
             Section::Hierarchy => "IEEE 1364-2005 §12.1; IEEE 1800 clause 23",
             Section::InstanceArrays => {
-                "IEEE 1364-2005 clause 7, §12.1; IEEE 1800 clause 23, clause 28"
+                "IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29"
             }
             Section::Ports => "IEEE 1364-2005 §12.3; IEEE 1800 clause 23",
             Section::Parameters => "IEEE 1364-2005 §12.2; IEEE 1800 §6.7, §6.20, §23.10",

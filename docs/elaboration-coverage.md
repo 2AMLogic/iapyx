@@ -47,7 +47,7 @@ table, under a heading that names the row: `What is not elaborated` and
 | Structures, unions, enumerations, typedefs, and the `const`, `rand` and lifetime qualifiers | IEEE 1800 clause 6 | not started |
 | Implicit nets and `default_nettype` | IEEE 1364-2005 clause 3; IEEE 1800 §6.10 | done |
 | Modules, instances and the top-level modules | IEEE 1364-2005 §12.1; IEEE 1800 clause 23 | done |
-| Instance arrays of modules and gates | IEEE 1364-2005 clause 7, §12.1; IEEE 1800 clause 23, clause 28 | partial |
+| Instance arrays of modules, gates and user-defined primitives | IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29 | partial |
 | Port declarations and connections | IEEE 1364-2005 §12.3; IEEE 1800 clause 23 | partial |
 | Parameters, localparams, overrides and defparam | IEEE 1364-2005 §12.2; IEEE 1800 §6.7, §6.20, §23.10 | partial |
 | Generate constructs and genvars | IEEE 1364-2005 §12.4; IEEE 1800 clause 27 | done |
@@ -380,7 +380,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::the_top_modules_are_the_modules_nothing_instantiates`
 - `tests/elaboration.rs::an_instance_tree_that_loops_a_module_that_is_missing_or_a_design_without_modules_is_reported`
 
-### Instance arrays of modules and gates
+### Instance arrays of modules, gates and user-defined primitives
 
 **What is not elaborated**
 
@@ -388,6 +388,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - Verilog-2005 requires both bounds.
 - In SystemVerilog a positive `[size]` is `[0:size-1]` (§7.4.2).
 - A terminal of a gate array and a port of an array of modules bind by bit (IEEE 1800 §23.3.3, §28.3.6, numbered as Verilator 5.054 cites them): an actual as wide as the port goes to every element whole, and an actual as wide as the port times the elements is split between them, the element of the left bound as written taking the most significant bits, whichever bound is the larger and whichever way the actual is declared.
+- Each terminal of a user-defined primitive (UDP) is one bit wide. After matching terminals by position or name, an array of UDPs shares a scalar across all elements and splits a vector in the same order as a gate array. Each element retains its instance delay.
 - The width of a port is read in each instance, so an override reaches it.
 - The declared right bound of a packed vector is its least significant bit.
 - The bits are read of a name, a select of a name, a concatenation, a replication, an integer literal and a packed string literal.
@@ -398,18 +399,17 @@ table, under a heading that names the row: `What is not elaborated` and
 - A non-integral selector is reported once at its operand and the actual is left unconnected on every element (IEEE 1364-2005 §5.2.1; IEEE 1800 §11.5.1).
 - Icarus Verilog 13.0 and Verilator 5.054 both reject real-valued bit indices and indexed part-select bases in Verilog-2005 and SystemVerilog-2012.
 - Splitting an indexed part select preserves the base expression in each share.
-- For a gate output or a module output or inout, iapyx follows Icarus Verilog 13.0 and requires a known constant bit index or indexed part-select base (IEEE 1800 Annex A.8.3, `net_lvalue`).
+- For a gate output or a module output or inout, iapyx follows Icarus Verilog 13.0 and requires a known constant bit index or indexed part-select base (IEEE 1800 Annex A.8.3, `net_lvalue`). The same check applies to a UDP output.
 - It reports the select once and leaves that connection unbound for every element.
 - Verilator 5.054 accepts both variable forms.
 - An actual of another width is an error at the connection, reported once for the array, and the port or the terminal is left unconnected.
-- Both references reject the tested multi-element width mismatches.
+- Both references reject the tested multi-element width mismatches on module and gate arrays. Verilator 5.054 checks the width of a UDP array terminal. Icarus Verilog 13.0 reports every UDP range as unsupported.
 - For a three-bit actual on a one-element module array with a scalar port, Icarus Verilog 13.0 warns and truncates.
 - Elaboration follows Verilator 5.054 and rejects the mismatch (§23.3.3).
 - An unpacked formal is reported at the connection and left unconnected.
 - An explicit select of a scalar is an error.
 - A declared one-bit vector can be selected.
 - Not elaborated: an actual whose bits the elaborator does not read, an operator expression, a call, an unpacked array, a select of an array word or multidimensional packed value, or a part select with reversed or out-of-range bounds, which is reported where it stands and leaves the port unconnected; a reversed one is refused at the select too, as it is wherever it is lowered;
-- terminal binding for arrays of user-defined primitives, reported at the array range;
 - and an instance array of several dimensions, which the parser reads as IEEE 1800 alone and the hierarchy pass reports.
 
 **Tests**
@@ -429,7 +429,11 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_differential.rs::instance_array_specparam_operands_follow_the_recorded_references`
 - `tests/elaboration.rs::instance_arrays_leave_variable_destination_selects_unconnected`
 - `tests/elaboration_differential.rs::instance_array_driven_net_selects_follow_icarus`
-- `tests/elaboration.rs::udp_array_terminals_are_reported_and_left_unbound`
+- `tests/elaboration.rs::udp_arrays_bind_terminals_in_the_instantiating_scope`
+- `tests/elaboration.rs::udp_arrays_bind_named_terminals_before_splitting`
+- `tests/elaboration.rs::udp_arrays_leave_only_the_offending_terminal_unconnected`
+- `tests/elaboration_differential/udp_arrays.rs::udp_arrays_match_their_individual_instances`
+- `tests/elaboration_differential/udp_arrays.rs::udp_array_width_errors_are_reported_at_the_terminal`
 - `tests/elaboration.rs::instance_arrays_report_selects_they_cannot_split`
 - `tests/elaboration.rs::instance_arrays_size_select_bounds_and_replication_counts_in_the_parent_scope`
 - `tests/elaboration.rs::instance_arrays_leave_an_unpacked_formal_unconnected`
@@ -1177,7 +1181,8 @@ table, under a heading that names the row: `What is not elaborated` and
   - An empty table.
   - An instance with another number of terminals than the primitive has ports, and `.*`, which Verilator 5.054 reads and Icarus Verilog refuses. A named connection of no port, a port connected twice and a mix of named and positional terminals are errors with the code `connection`.
 - With the pinned references: both read a primitive written with either header, in Verilog-2005 and in SystemVerilog, with every symbol a table has, the levels `0 1 x X ? b B`, the edges `r R f F p P n N *`, levels written as one run of digits, `01`, an indicator of two level symbols in parentheses and `-`, and refuse each of the rules above that they check. Where they disagree with each other or stop on an assertion of their own, ten files under `docs/elaboration-coverage/disagreements/` record it: an empty list of ports, and a run of levels that starts with a letter, `x0`, each of which Verilator reads and Icarus Verilog refuses; the shape of a row against the `reg` of its output, which Icarus Verilog 13.0 does not check and stops on an assertion; an `initial` in a combinational primitive, which Icarus Verilog refuses and Verilator 5.054 reads; an `initial` of another port, two edges in one row, an edge in a combinational row, a port declared twice and a declaration of a name the header does not list, each of which Icarus Verilog reads and Verilator refuses; the terminals of an instance, which Icarus Verilog counts and Verilator does not; and the first value of the output as the design runs, which Icarus Verilog does not give. Elaboration follows the standard each time, and Icarus Verilog where the standard leaves room.
-- Still not elaborated: the terminals of an array of a primitive, reported at the array range under instance arrays; and running a table, which row matches a set of inputs, what the output is when none does and the first value the output takes, which is the kernel's.
+- A primitive array binds its scalar terminals by bit. Verilator 5.054 runs the arrays and Icarus Verilog 13.0 runs the individual instances with the connections iapyx produced. [The comparison](elaboration-coverage/disagreements/178-udp-arrays.md) records the range limitation in Icarus.
+- Multidimensional instance arrays and actuals whose bits elaboration cannot yet split, such as operator expressions, are reported under instance arrays. The kernel will determine which table row matches, the output when none matches and the first value of a sequential primitive.
 - Whether IEEE 1800 clause 29 gives a table the level symbol `z`, which neither reference reads in either language and which elaboration refuses, was not checked against the text of the standard; the text of clause 8 of IEEE 1364-2005 was not opened either, and the clauses follow the citations of the parser.
 
 **Tests**
@@ -1185,7 +1190,11 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration_coverage.rs::udps`
 - `tests/elaboration.rs::a_user_defined_primitive_is_held_with_its_ports_its_initial_value_and_its_table`
 - `tests/elaboration.rs::the_rules_of_a_user_defined_primitive_are_errors_with_the_code_udp`
-- `tests/elaboration.rs::udp_array_terminals_are_reported_and_left_unbound`
+- `tests/elaboration.rs::udp_arrays_bind_terminals_in_the_instantiating_scope`
+- `tests/elaboration.rs::udp_arrays_bind_named_terminals_before_splitting`
+- `tests/elaboration.rs::udp_arrays_leave_only_the_offending_terminal_unconnected`
+- `tests/elaboration_differential/udp_arrays.rs::udp_arrays_match_their_individual_instances`
+- `tests/elaboration_differential/udp_arrays.rs::udp_array_width_errors_are_reported_at_the_terminal`
 - `tests/elaboration.rs::a_named_connection_of_a_primitive_binds_by_port_name`
 - `tests/elaboration.rs::an_instance_of_a_primitive_holds_its_delay`
 - `tests/elaboration.rs::what_is_no_delay_of_an_instance_of_a_primitive_is_refused_once`

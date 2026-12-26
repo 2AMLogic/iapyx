@@ -334,13 +334,13 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   two and `tranif` three, `pullup` and `pulldown` one or more. Icarus
   Verilog gives these verdicts; Verilator stops at the syntax, and does
   not read `cmos` or the `tran` switches at all.
-- **Instance arrays.** A gate array and an array of module instances
-  record one instance per element (IEEE 1364-2005 clause 7, §12.1). A
-  terminal of a gate and a port of a module take an actual as wide as the
-  port, to every element whole, or as wide as the port times the elements,
-  split between them: the element of the left bound as written takes the
-  most significant bits, whichever bound is the larger and whichever way
-  the actual is declared. The declared right bound of a packed vector
+- **Instance arrays.** Arrays of gates, user-defined primitives and modules
+  record one instance per element (IEEE 1364-2005 clauses 7, 8 and §12.1).
+  Each element receives the entire actual when its width matches the
+  port or terminal. If the actual spans the whole array, the element at
+  the left bound takes the most significant bits, whichever bound is the
+  larger and whichever way the actual is declared.
+  The declared right bound of a packed vector
   is its least significant bit; a size-only instance array `[N]` has
   the bounds `[0:N-1]`. The bits are read of a name, a select of a name,
   a concatenation, a replication or an integer literal (IEEE 1800 §23.3.3,
@@ -365,9 +365,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   and reported here as not elaborated yet: the bits a process expression
   holds are not known until it is typed. Selects of unpacked array words
   or multidimensional packed values, and part selects with reversed or
-  out-of-range bounds, are reported and left unconnected. The terminals of
-  a user-defined primitive array are left unconnected, with a diagnostic
-  at the array range. An array of several dimensions is a syntax error
+  out-of-range bounds, are reported and left unconnected.
+  An array of several dimensions is a syntax error
   read as Verilog-2005, as Icarus Verilog 13.0 refuses it under `-g2005`,
   and is reported as not supported read as IEEE 1800.
 - **Type parameters.** A type parameter's value is a data type (IEEE 1800
@@ -1597,10 +1596,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   where they disagree with each other or stop on an assertion of their
   own,
   [elaboration-coverage.md](elaboration-coverage.md#user-defined-primitives)
-  names the files that record it. The terminals of an array of a primitive
-  and running a table are not elaborated. The text of the standard was not
-  opened for this increment: the clauses follow the syntax crate's
-  citations.
+  names the files that record it. In a primitive array each terminal takes
+  one bit. For example, `p u[1:0](y, a, en)` with two-bit vectors declared
+  `[0:1]` and a scalar `en` connects `u[1]` to `y[0], a[0], en` and `u[0]`
+  to `y[1], a[1], en`. Running the table is the kernel's job.
+  The clause references follow the syntax crate and Verilator's
+  diagnostics. They have not been checked against the standard's text.
 
 ## What is reported
 
