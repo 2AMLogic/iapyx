@@ -162,7 +162,10 @@ PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx --test memfile_differential -
 The conformance baselines under `tools/conformance/baselines/` were measured
 with the previous pin; regenerate both with the commands in
 [`tools/conformance/README.md`](../conformance/README.md#baselines) when the
-pin moves.
+pin moves. The pass-rate report, [`docs/status.md`](../../docs/status.md),
+names the pins beside the references' numbers: regenerate it in the same
+pull request with `tools/status/status --out docs/status.md`, as
+[`tools/status`](../status/README.md) describes.
 
 The tests also fail while the register, [`docs/sources.md`](../../docs/sources.md),
 a README, or another document under `docs/` still names the previous version

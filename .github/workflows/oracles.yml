@@ -101,6 +101,9 @@ jobs:
       - name: Test the conformance runner
         run: python3 -m unittest discover -s tools/conformance/tests -v
 
+      - name: Test the pass-rate report
+        run: python3 -m unittest discover -s tools/status/tests -v
+
       - name: Fetch the pinned conformance suite
         run: |
           tools/conformance/conformance pin

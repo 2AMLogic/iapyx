@@ -1,0 +1,24 @@
+# What the pass-rate report measures: the iapyx commands the conformance suite
+# and the design corpus are run through, as `cargo build --workspace` leaves
+# them. tools/status/status reads this file, runs what has a command and
+# reports what has none as not run, so the report shows zero for a stage or a
+# bench until iapyx can run it; giving it a command here is all it takes.
+schema = 1
+
+# The conformance suite, one entry per stage iapyx can run
+# (tools/conformance/README.md, "Selecting tests"). `run` is the command
+# template each test is given, and `build` an optional command that compiles
+# it first; `{target}` is cargo's target directory, `target/` unless
+# CARGO_TARGET_DIR is set. The preprocessing stage is the preprocessor's:
+# tools/conformance/README.md, "The preprocessor's tests".
+[[conformance]]
+stage = "preprocessing"
+run = "{target}/debug/iapyx-preproc -o {work}/pp.v -I{include} -D{defines} {file}"
+
+# The corpus: the two commands a Verilog testbench is given, `build` then
+# `run` (tools/corpus/README.md, "How a design is run"). iapyx has no
+# simulation command yet, so every design is reported as not run:
+#
+# [corpus.verilog]
+# build = "{target}/debug/iapyx -o {work}/a.out {sources}"
+# run = "{work}/a.out"
