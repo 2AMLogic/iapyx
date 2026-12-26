@@ -1529,13 +1529,17 @@ impl Elaborator<'_> {
                         call: self.scoped_call(ctx, &path, name, loc, verilog_2005),
                     };
                 }
-                Some(name) if name.starts_with('$') => self.builder.add_expr(Expr {
-                    kind: ExprKind::Call {
-                        callee: Callee::System(name.trim_start_matches('$').to_owned()),
-                        args: Box::from([]),
-                    },
-                    loc,
-                }),
+                Some(name) if name.starts_with('$') => {
+                    let system = name.trim_start_matches('$').to_owned();
+                    self.timing_check_as_a_statement(&system, loc);
+                    self.builder.add_expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Callee::System(system),
+                            args: Box::from([]),
+                        },
+                        loc,
+                    })
+                }
                 Some(name) => {
                     let name = name.to_owned();
                     self.user_call(ctx, &name, None, loc, true, verilog_2005)
