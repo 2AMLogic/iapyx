@@ -9,5 +9,5 @@
   byte, which are still selected: `b[0] = 1;` for a `byte`, `s[0] = "a";`
   and `s[0][0] = 0;` elaborate as before.
   A hierarchical destination such as `u.pk[1][2][0]` is reported once, where
-  its name resolves, as before. Icarus Verilog 13.0 and Verilator 5.050
-  refuse each form, and Verilator 5.054 the first.
+  its name resolves, as before. Icarus Verilog 13.0 and Verilator 5.054
+  reject all 14 over-indexed assignment targets in the differential test.
