@@ -185,6 +185,11 @@ fn name_of(node: &SyntaxNode) -> Option<String> {
     node.child_text(SyntaxKind::NAME).map(str::to_owned)
 }
 
+/// The unpacked dimensions a parameter's name writes after it.
+fn unpacked_dimensions(node: &SyntaxNode) -> Vec<SyntaxNode> {
+    node.child_nodes(SyntaxKind::UNPACKED_DIMENSION).collect()
+}
+
 /// Whether a declaration writes a signing and nothing else of a type, as
 /// `parameter signed P = 1` does: the parameter then has the type of its
 /// value, signed.
@@ -1373,45 +1378,81 @@ impl Evaluator<'_> {
         signing: Option<Sign>,
         is_type: bool,
     ) -> Option<(String, Binding)> {
-        let node = assign.syntax();
-        let name = name_of(node)?;
-        let mut dimensions = node.child_nodes(SyntaxKind::UNPACKED_DIMENSION).peekable();
-        // A type parameter is a `type_assignment`, a name and an optional
-        // data type (IEEE 1800-2017 §A.2.4, §6.20.3): only a value
-        // parameter writes unpacked dimensions after its name. The name is
-        // bound to the error type, so that a read of it reports nothing more.
-        if is_type {
-            if let Some(dimension) = dimensions.peek() {
-                self.diags.error(
-                    dimension.text_range(),
-                    "a type parameter cannot have unpacked dimensions",
-                );
-                return Some((name, Binding::Type(DataType::Error)));
-            }
+        let name = name_of(assign.syntax())?;
+        let dimensions = unpacked_dimensions(assign.syntax());
+        let binding = match is_type {
+            true => self.type_parameter(assign, written, &dimensions),
+            false => self.value_parameter(assign, written, signing, &dimensions),
+        }?;
+        Some((name, binding))
+    }
+
+    /// The type parameter one assignment of a parameter declaration
+    /// declares: a `type_assignment`, a name and an optional data type (IEEE
+    /// 1800-2017 §A.2.4, §6.20.3). Only a value parameter writes unpacked
+    /// dimensions after its name; a type parameter that writes some has its
+    /// name bound to the error type, so that a read of it reports nothing
+    /// more. A parameter of a header's list may have no default (§A.1.3.1,
+    /// §6.20.1): an instance gives it its value, so here it has the type its
+    /// declaration writes and no value.
+    fn type_parameter(
+        &mut self,
+        assign: &ast::ParamAssign,
+        written: Option<&DataType>,
+        dimensions: &[SyntaxNode],
+    ) -> Option<Binding> {
+        if let Some(dimension) = dimensions.first() {
+            self.diags.error(
+                dimension.text_range(),
+                "a type parameter cannot have unpacked dimensions",
+            );
+            return Some(Binding::Type(DataType::Error));
         }
-        // A parameter of a header's list may have no default (IEEE 1800-2017
-        // §A.1.3.1, §6.20.1): an instance gives it its value, so here it has
-        // the type its declaration writes and no value.
-        // Dimensions after the name give even an implicit array a logic
-        // element type (§6.20.2, §7.4.2, §10.9), with or without a default.
-        let declared_element = written.cloned().or_else(|| {
-            dimensions
-                .peek()
-                .map(|_| DataType::logic().with_sign(signing.unwrap_or_default()))
-        });
         let Some(value) = assign.value() else {
-            let ty = self.with_unpackaged(declared_element.unwrap_or(DataType::Error), dimensions);
-            return Some((name, Binding::variable(ty)));
+            let ty = self.with_unpackaged(
+                written.cloned().unwrap_or(DataType::Error),
+                dimensions.iter().cloned(),
+            );
+            return Some(Binding::variable(ty));
         };
-        if is_type {
-            if value.kind() != SyntaxKind::DATA_TYPE {
-                self.diags
-                    .error(value.text_range(), "a type parameter requires a data type");
-                return None;
-            }
-            let ty = self.type_in(&value).unwrap_or(DataType::Error);
-            return Some((name, Binding::Type(ty)));
+        if value.kind() != SyntaxKind::DATA_TYPE {
+            self.diags
+                .error(value.text_range(), "a type parameter requires a data type");
+            return None;
         }
+        Some(Binding::Type(
+            self.type_in(&value).unwrap_or(DataType::Error),
+        ))
+    }
+
+    /// The value parameter one assignment of a parameter declaration
+    /// declares, in the type its declaration writes or, when it writes none,
+    /// in the type of its value (IEEE 1364-2005 §3.11; IEEE 1800-2017
+    /// §6.20.2). A parameter of a header's list may have no default
+    /// (§A.1.3.1, §6.20.1): an instance gives it its value, so it then has
+    /// the type its declaration writes and no value. Dimensions after the
+    /// name give even an implicit array a logic element type (§6.20.2,
+    /// §7.4.2, §10.9), with or without a default. `None` when the value is
+    /// not a constant.
+    fn value_parameter(
+        &mut self,
+        assign: &ast::ParamAssign,
+        written: Option<&DataType>,
+        signing: Option<Sign>,
+        dimensions: &[SyntaxNode],
+    ) -> Option<Binding> {
+        let declared_element = match written {
+            Some(ty) => Some(ty.clone()),
+            None if dimensions.is_empty() => None,
+            None => Some(DataType::logic().with_sign(signing.unwrap_or_default())),
+        };
+        let Some(value) = assign.value() else {
+            let ty = self.with_unpackaged(
+                declared_element.unwrap_or(DataType::Error),
+                dimensions.iter().cloned(),
+            );
+            return Some(Binding::variable(ty));
+        };
         if value.kind() == SyntaxKind::DATA_TYPE {
             self.diags.error(
                 value.text_range(),
@@ -1419,30 +1460,42 @@ impl Evaluator<'_> {
             );
             return None;
         }
+        self.initialized_parameter(&value, declared_element, signing, dimensions)
+    }
+
+    /// A value parameter's default, in the type of its declaration or, when
+    /// it writes none, in the type of the value, with the signedness the
+    /// declaration writes when it writes one (IEEE 1364-2005 §3.11:
+    /// `parameter signed P`). `None` when the value is not a constant.
+    fn initialized_parameter(
+        &mut self,
+        value: &SyntaxNode,
+        declared_element: Option<DataType>,
+        signing: Option<Sign>,
+        dimensions: &[SyntaxNode],
+    ) -> Option<Binding> {
         let inferred = declared_element.is_none();
         let element = match declared_element {
             Some(ty) => ty,
             None => {
-                // The type of the value, with the signedness the declaration
-                // writes when it writes one (§3.11: `parameter signed P`).
-                let ty = self.type_of(&value);
+                let ty = self.type_of(value);
                 match signing {
                     Some(sign) => ty.with_sign(sign),
                     None => ty,
                 }
             }
         };
-        let ty = self.with_unpackaged(element, dimensions);
+        let ty = self.with_unpackaged(element, dimensions.iter().cloned());
         if ty == DataType::Error {
             return None;
         }
         let (ty, value) = if inferred {
-            self.value_of_inferred_type(&value, ty)?
+            self.value_of_inferred_type(value, ty)?
         } else {
-            let read = self.evaluate(&value, Some(&ty))?;
+            let read = self.evaluate(value, Some(&ty))?;
             (ty, read)
         };
-        Some((name, Binding::constant(ty, value)))
+        Some(Binding::constant(ty, value))
     }
 
     /// The value of an initializer in the type an untyped parameter or
