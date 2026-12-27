@@ -5181,6 +5181,99 @@ fn instance_arrays_split_one_element_indexed_slices_by_their_word_type() {
 }
 
 #[test]
+fn instance_arrays_check_whole_function_arguments_against_the_formal() {
+    let source = "module top;
+        function automatic [1:0] f(input logic [1:0] a[0:1]);
+            f = a[1];
+        endfunction
+        logic [1:0] x[0:1];
+        wire [1:0] y;
+        buf b[1:0](y, f(x));
+    endmodule";
+    let found = systemverilog(source);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(connected(&found, "top.b[1]"), ["y[1]", "f(x)[1]"]);
+    assert_eq!(connected(&found, "top.b[0]"), ["y[0]", "f(x)[0]"]);
+
+    for invalid in [
+        source.replace("x[0:1]", "x[0:2]"),
+        source.replace("a[0:1]", "a").replace("a[1]", "a"),
+    ] {
+        let bad = systemverilog(&invalid);
+        let [error] = bad.diagnostics.as_slice() else {
+            panic!("{}", bad.render());
+        };
+        assert_eq!(error.code, Code::Assignment, "{}", bad.render());
+        assert_eq!(bad.design.sources().text(error.loc.unwrap()), Some("x"));
+        for element in [1, 0] {
+            assert_eq!(
+                connected(&bad, &format!("top.b[{element}]")),
+                [format!("y[{element}]"), "<unconnected>".to_owned()]
+            );
+        }
+    }
+
+    let missing = systemverilog(&source.replace("f(x)", "f()"));
+    let [error] = missing.diagnostics.as_slice() else {
+        panic!("{}", missing.render());
+    };
+    assert_eq!(error.code, Code::Call, "{}", missing.render());
+}
+
+#[test]
+fn an_instance_array_indexes_a_call_in_its_declared_result_range() {
+    let found = systemverilog(
+        "module top;
+        function automatic [0:1] f(input [1:0] a);
+            f = a;
+        endfunction
+        wire [1:0] y, x;
+        buf b[1:0](y, f(x));
+    endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(connected(&found, "top.b[1]"), ["y[1]", "f(x)[0]"]);
+    assert_eq!(connected(&found, "top.b[0]"), ["y[0]", "f(x)[1]"]);
+}
+
+#[test]
+fn a_destination_cannot_index_a_scalar_after_a_bit_select() {
+    for (item, code) in [
+        ("buf b(v[0][0], 1'b1);", Code::Connection),
+        ("leaf m(v[0][0]);", Code::Connection),
+        ("initial t(v[0][0]);", Code::Call),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf(output y); endmodule
+             module top;
+                logic [1:0] v;
+                task t(output logic a); a = 1; endtask
+                {item}
+             endmodule"
+        ));
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert_eq!(error.code, code, "{}", found.render());
+        assert_eq!(
+            found.design.sources().text(error.loc.unwrap()),
+            Some("v[0][0]")
+        );
+    }
+
+    // The name of a hierarchical destination resolves after the connection.
+    let found = systemverilog(
+        "module leaf; wire [1:0] v; endmodule
+         module top; leaf u(); buf b(u.v[0][0], 1'b1); endmodule",
+    );
+    let [error] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    assert_eq!(error.code, Code::Assignment, "{}", found.render());
+    assert_eq!(found.design.sources().text(error.loc.unwrap()), Some("[0]"));
+}
+
+#[test]
 fn instance_arrays_use_the_result_width_of_a_call_with_an_unpacked_slice() {
     let source = "module top;
         function automatic [1:0] f(input logic [1:0] a[0:1]);

@@ -45,7 +45,7 @@ use iapyx_syntax::{
 use crate::design::{
     Builder, Code, Const, Def, DefId, DefKind, Diagnostic, Dim, Direction, Element, ExprId,
     ExprKind, GateKind, Instance, InstanceId, Loc, NetType, ObjKind, Object, ObjectId, Param,
-    ParameterOrigin, Port, Scope, ScopeId, Section, Severity, SourceUnit, Sources, StmtId,
+    ParameterOrigin, Port, Scope, ScopeId, Section, Select, Severity, SourceUnit, Sources, StmtId,
     SubroutineId, Type, TypeId,
 };
 use crate::typing::scope::identifier_key;
@@ -2132,8 +2132,34 @@ impl Elaborator<'_> {
     pub(crate) fn is_lvalue(&self, expr: ExprId) -> bool {
         match &self.design().expr(expr).kind {
             ExprKind::Concat(parts) => parts.iter().all(|part| self.is_lvalue(*part)),
-            _ => self.names_object(self.select_base(expr)),
+            ExprKind::Select { base, .. } => {
+                // Each preceding index must leave a dimension for this
+                // select. Only the outermost select may be a part-select.
+                let mut object = *base;
+                let mut indices = 0;
+                while let ExprKind::Select { base, select } = &self.design().expr(object).kind {
+                    if !matches!(select, Select::Bit(_)) {
+                        return false;
+                    }
+                    indices += 1;
+                    object = *base;
+                }
+                let ExprKind::Ref(id) = self.design().expr(object).kind else {
+                    return self.is_name_reference(object);
+                };
+                self.can_select_after(id, indices)
+            }
+            _ => self.names_object(expr),
         }
+    }
+
+    /// Each bit or element index consumes a dimension. An integer atom
+    /// has one implicit packed dimension after any declared ranges (§7.4.1).
+    fn can_select_after(&self, object: ObjectId, indices: usize) -> bool {
+        let ty = self.design().r#type(self.design().object(object).ty);
+        let declared = ty.unpacked.len() + ty.packed.len();
+        indices < declared
+            || (indices == declared && ty.element.bits().is_some_and(|bits| bits > 1))
     }
 
     /// Whether an expression is the name of an object, a hierarchical one

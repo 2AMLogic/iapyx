@@ -14,7 +14,8 @@ use super::hierarchical::{HierarchicalNames, Typed};
 use super::{plan, Ctx, Elaborator};
 use crate::design::{
     BinaryOp, Callee, Code, Const, Diagnostic, Element, Expr, ExprId, ExprKind, Loc, ObjectId,
-    Section, Select, Severity, SubroutineKind, TimeUnit, TimingCheckKind, UnaryOp, VectorKind,
+    Section, Select, Severity, SubroutineId, SubroutineKind, TimeUnit, TimingCheckKind, UnaryOp,
+    VectorKind,
 };
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::literal::{self, LiteralError, MAX_WIDTH};
@@ -993,6 +994,14 @@ impl Elaborator<'_> {
         plan::data_type(self.design().r#type(self.design().object(object).ty))
     }
 
+    /// The variable that holds a function's declared result, if any.
+    pub(super) fn function_result(&self, id: SubroutineId) -> Option<ObjectId> {
+        match self.design().subroutine(id).kind {
+            SubroutineKind::Function { returns } => returns,
+            SubroutineKind::Task => None,
+        }
+    }
+
     /// The type a lowered expression holds where lowering knows it: the
     /// declared type of an object or function result, the element an index
     /// of an unpacked array names, or the elements a slice of a fixed-size
@@ -1003,12 +1012,7 @@ impl Elaborator<'_> {
             ExprKind::Call {
                 callee: Callee::Function(id),
                 ..
-            } => match self.design().subroutine(*id).kind {
-                SubroutineKind::Function {
-                    returns: Some(result),
-                } => Some(self.object_type(result)),
-                _ => None,
-            },
+            } => Some(self.object_type(self.function_result(*id)?)),
             // A clockvar has the type of the signal its block samples or
             // drives.
             ExprKind::Clockvar(var) => self
@@ -1071,7 +1075,7 @@ impl Elaborator<'_> {
     /// layer's own finding in the value of an assignment, at the same
     /// place, so it is neither reported again from there nor a reason to
     /// hold back the rest of what the layer found.
-    fn reported_in_apart_from_selects(&self, loc: Loc) -> bool {
+    pub(super) fn reported_in_apart_from_selects(&self, loc: Loc) -> bool {
         let within = |diagnostic: &Diagnostic| {
             diagnostic.severity == Severity::Error
                 && diagnostic.loc.is_some_and(|at| loc.contains(at))

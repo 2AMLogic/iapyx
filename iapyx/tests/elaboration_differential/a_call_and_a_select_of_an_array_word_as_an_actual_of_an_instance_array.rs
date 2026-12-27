@@ -31,7 +31,7 @@ module top;
   function [1:0] f(input [1:0] x);
     f = ~x;
   endfunction
-  function [3:0] g(input [1:0] x);
+  function [4:7] g(input [1:0] x);
     g = {x, x};
   endfunction
   buf g1[1:0] (y1, f(c));
@@ -136,17 +136,18 @@ fn a_call_and_a_select_of_an_array_word_as_an_actual_of_an_instance_array_bind_a
                 "{language:?}"
             );
         }
-        for element in 0..4 {
+        // The leftmost bit of g is index 4, its rightmost index 7.
+        for (element, index) in (0..4).zip((4..=7).rev()) {
             assert_eq!(
                 connections_of(&found, &format!("top.g3[{element}]")),
-                [format!("y3[{element}]"), format!("g(d)[{element}]")],
+                [format!("y3[{element}]"), format!("g(d)[{index}]")],
                 "{language:?}"
             );
             assert_eq!(
                 connections_of(&found, &format!("top.g6[{element}]")),
                 [
                     format!("y6[{element}]"),
-                    format!("g(d)[{element}]"),
+                    format!("g(d)[{index}]"),
                     format!("s[{element}]")
                 ],
                 "{language:?}"
@@ -156,8 +157,8 @@ fn a_call_and_a_select_of_an_array_word_as_an_actual_of_an_instance_array_bind_a
         // two bits of it for its share when it is four.
         assert_eq!(connections_of(&found, "top.w[1]"), ["f(c)", "z2[3:2]"]);
         assert_eq!(connections_of(&found, "top.w[0]"), ["f(c)", "z2[1:0]"]);
-        assert_eq!(connections_of(&found, "top.p[1]"), ["g(e)[3:2]", "z1[3:2]"]);
-        assert_eq!(connections_of(&found, "top.p[0]"), ["g(e)[1:0]", "z1[1:0]"]);
+        assert_eq!(connections_of(&found, "top.p[1]"), ["g(e)[4:5]", "z1[3:2]"]);
+        assert_eq!(connections_of(&found, "top.p[0]"), ["g(e)[6:7]", "z1[1:0]"]);
 
         // A word as wide as the terminal of each gate: a select of the word
         // per element, from its least significant bit; a word driven by an

@@ -12,7 +12,7 @@ use super::plan::{self, ArrayElement};
 use super::{Ctx, DefId, Elaborator};
 use crate::design::{
     Callee, Code, Const, Dim, Element, Expr, ExprId, ExprKind, Loc, ObjKind, ObjectId, Port,
-    Section, Select, SubroutineKind,
+    Section, Select,
 };
 use crate::typing::value::convert_string_bits;
 
@@ -152,14 +152,24 @@ impl Elaborator<'_> {
                 }
             }
         }
-        // Check a fixed slice against the function's elaborated formals
-        // separately from reading the width of its result.
-        if !self.fixed_slices.is_empty()
-            && self
-                .design()
-                .walk_expr(actual)
-                .any(|expr| matches!(expr.kind, ExprKind::Call { .. }))
-        {
+        // The declared result supplies the width independently of whether
+        // each argument is assignment-compatible with its formal (§13.5).
+        let check_arguments = self
+            .design()
+            .walk_expr(actual)
+            .any(|expr| match &expr.kind {
+                ExprKind::Call {
+                    callee: Callee::Function(_),
+                    ..
+                } => true,
+                ExprKind::Call { .. } => !self.fixed_slices.is_empty(),
+                _ => false,
+            });
+        if check_arguments {
+            // Binding already diagnoses missing arguments, tasks and void calls.
+            if self.reported_in_apart_from_selects(self.loc(node)) {
+                return false;
+            }
             if let Err(errors) =
                 self.expression_query(ctx, &[actual], node, |evaluator| evaluator.type_of(node))
             {
@@ -229,10 +239,7 @@ impl Elaborator<'_> {
             ExprKind::Call {
                 callee: Callee::Function(id),
                 ..
-            } => matches!(
-                self.design().subroutine(*id).kind,
-                SubroutineKind::Task | SubroutineKind::Function { returns: None }
-            ),
+            } => self.function_result(*id).is_none(),
             _ => false,
         }
     }
@@ -403,7 +410,19 @@ impl Elaborator<'_> {
                     loc,
                 }))
             }
-            // A share of a call or operator counts from its least significant
+            // A user function can return an ascending or non-zero-based
+            // packed value. Keep the call as the base of every share.
+            ExprKind::Call {
+                callee: Callee::Function(id),
+                ..
+            } => {
+                let result = self.function_result(*id)?;
+                let design = self.design();
+                let ty = design.r#type(design.object(result).ty);
+                let dims = ty.packed.clone();
+                self.dims_share(actual, &dims, ty.width()?, low, width, loc)
+            }
+            // A share of a system call or operator counts from its least significant
             // bit, so the actual is evaluated once at its own width.
             ExprKind::Unary { .. }
             | ExprKind::Binary { .. }

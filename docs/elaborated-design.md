@@ -374,9 +374,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   of the value its function returns, a system function among them (IEEE
   1364-2005 §10.3; IEEE 1800 §13.4), and a share of it is a select of the
   call from its least significant bit, so the function is called once, at
-  the width of its result. For a user function the width comes from its
-  declared result. A fixed unpacked slice argument is checked against the
-  elaborated formal, as in `f(x[1:2])` for a two-element input.
+  the width of its result. A user function supplies its declared result
+  range. For a result declared `[0:1]`, the elements of `buf b[1:0]`
+  read `f(x)[0]` and `f(x)[1]`, respectively. Each argument is checked
+  against its elaborated formal, including a whole unpacked array or a
+  fixed slice such as `x[1:2]` for a two-element input.
   A select of a name that is no select of a single
   packed vector is read the same way, as one unsigned vector as wide as
   its type: a word of an unpacked array with every dimension indexed, a

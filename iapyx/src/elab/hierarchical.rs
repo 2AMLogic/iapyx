@@ -1024,6 +1024,16 @@ impl Elaborator<'_> {
             self.refuse_select_of_vectored_net(reference.expr, select);
         }
         if reference.written {
+            // A hierarchical destination's dimensions become known here.
+            if let Some((last, indices)) = reference.selects.split_last() {
+                if !self.can_select_after(object, indices.len()) {
+                    self.error(
+                        Code::Assignment,
+                        *last,
+                        "no dimension left to select in the destination".to_owned(),
+                    );
+                }
+            }
             self.check_writable_target(reference.expr);
         }
     }
