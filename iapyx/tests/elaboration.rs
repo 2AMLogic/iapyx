@@ -2998,6 +2998,32 @@ fn udp_arrays_bind_named_terminals_before_splitting() {
 }
 
 #[test]
+fn a_udp_array_binds_an_operator_expression_by_bit() {
+    // A terminal of an array of user-defined primitives binds by bit as a
+    // terminal of a gate array does: an operator expression as wide as the
+    // terminals times the elements is split between them, a select of it
+    // per element (IEEE 1800 §23.3.3, §28.3.6, clause 29). Verilator 5.054
+    // reads the array so; Icarus Verilog 13.0 reports every array of a
+    // user-defined primitive as unsupported.
+    let found = systemverilog(&format!(
+        "{PRIMITIVE_UD}module top; wire [1:0] y, b;\n\
+         ud u[1:0](y, b & y), v[1:0](y, {{b[0], y[0]}} | b); endmodule\n"
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    assert_eq!(connected(&found, "top.u[1]"), ["y[1]", "(b & y)[1]"]);
+    assert_eq!(connected(&found, "top.u[0]"), ["y[0]", "(b & y)[0]"]);
+    assert_eq!(
+        connected(&found, "top.v[1]"),
+        ["y[1]", "({b[0], y[0]} | b)[1]"]
+    );
+    assert_eq!(
+        connected(&found, "top.v[0]"),
+        ["y[0]", "({b[0], y[0]} | b)[0]"]
+    );
+}
+
+#[test]
 fn udp_arrays_leave_only_the_offending_terminal_unconnected() {
     use Code::{Assignment, Connection, Unsupported};
     use Direction::{Input, Output};
@@ -3013,16 +3039,11 @@ fn udp_arrays_leave_only_the_offending_terminal_unconnected() {
             "known constant index",
             Output,
         ),
-        (
-            "y, b & y",
-            "b & y",
-            Unsupported,
-            "not elaborated yet",
-            Input,
-        ),
+        ("y, f(y)", "f(y)", Unsupported, "not elaborated yet", Input),
     ] {
         let found = plain(&format!(
             "{PRIMITIVE_UD}module top; wire [1:0] y, b; wire [2:0] a; reg k;\n\
+             function [1:0] f; input [1:0] x; f = x; endfunction\n\
              localparam [1:0] P = 0; ud u[1:0]({terminals}); endmodule\n"
         ));
         let [error] = found.diagnostics.as_slice() else {
@@ -4559,26 +4580,153 @@ fn an_actual_of_an_instance_array_of_another_width_is_an_error() {
 }
 
 #[test]
+fn an_operator_expression_as_an_actual_of_an_instance_array_is_split_by_bit() {
+    // An operator expression as an actual of an instance array is read by
+    // its bits, as a name is (IEEE 1364-2005 clause 7, §12.1; IEEE 1800
+    // §23.3.3, §28.3.6): as wide as the port, every element takes it whole,
+    // and as wide as the port times the elements, each takes its share, a
+    // select of the expression from its least significant bit, the element
+    // of the left bound as written taking the most significant bits. The
+    // width is the self-determined one the typing layer reads (IEEE
+    // 1364-2005 §5.4.1; IEEE 1800 §11.6.1), so the expression is evaluated
+    // once, at its own width, as both references evaluate it.
+    let text = concat!(
+        "module leaf(input [1:0] a, output y);\n",
+        "  assign y = |a;\n",
+        "endmodule\n",
+        "module pair(input [1:0] b, output [1:0] z); assign z = ~b; endmodule\n",
+        "module top;\n",
+        "  wire e;\n",
+        "  wire [1:0] a, y, c, two, m, n;\n",
+        "  wire [3:0] z, four;\n",
+        "  leaf l[1:0] (a & y, c);\n",
+        "  and g[1:0] (two, a & y, a);\n",
+        "  buf b1[1:0] (two, ~a);\n",
+        "  buf b2[1:0] (two, e ? a : m);\n",
+        "  buf b3[1:0] (two, {e, a[0]} | m);\n",
+        "  buf b4[1:0] (two, {a & m});\n",
+        "  buf b5[1:0] (two, a << e);\n",
+        "  buf b6[1:0] (two, e == a[0]);\n",
+        "  buf b7[3:0] (four, {a + m, {n & a}});\n",
+        "  pair p[1:0] (.b({a + m, {n & a}}), .z(z));\n",
+        "endmodule\n",
+    );
+    for found in [plain(text), systemverilog(text)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        // As wide as the port: whole, to each element.
+        assert_eq!(connected(&found, "top.l[1]"), ["a & y", "c[1]"]);
+        assert_eq!(connected(&found, "top.l[0]"), ["a & y", "c[0]"]);
+        assert_eq!(connected(&found, "top.b6[1]"), ["two[1]", "e == a[0]"]);
+        assert_eq!(connected(&found, "top.b6[0]"), ["two[0]", "e == a[0]"]);
+        // As wide as the port times the elements: a select of the
+        // expression per element.
+        assert_eq!(
+            connected(&found, "top.g[1]"),
+            ["two[1]", "(a & y)[1]", "a[1]"]
+        );
+        assert_eq!(
+            connected(&found, "top.g[0]"),
+            ["two[0]", "(a & y)[0]", "a[0]"]
+        );
+        for (gate, expression) in [
+            ("b1", "~a"),
+            ("b2", "e ? a : m"),
+            ("b3", "{e, a[0]} | m"),
+            ("b4", "a & m"),
+            ("b5", "a << e"),
+        ] {
+            for element in [1, 0] {
+                assert_eq!(
+                    connected(&found, &format!("top.{gate}[{element}]")),
+                    [
+                        format!("two[{element}]"),
+                        format!("({expression})[{element}]")
+                    ]
+                );
+            }
+        }
+        // A share that reaches one part of a concatenation is that part's
+        // own share, the element of the left bound as written taking the
+        // most significant bits.
+        assert_eq!(connected(&found, "top.b7[3]"), ["four[3]", "(a + m)[1]"]);
+        assert_eq!(connected(&found, "top.b7[2]"), ["four[2]", "(a + m)[0]"]);
+        assert_eq!(connected(&found, "top.b7[1]"), ["four[1]", "(n & a)[1]"]);
+        assert_eq!(connected(&found, "top.b7[0]"), ["four[0]", "(n & a)[0]"]);
+        // A port of several bits takes a whole expression for its share.
+        assert_eq!(connected(&found, "top.p[1]"), ["a + m", "z[3:2]"]);
+        assert_eq!(connected(&found, "top.p[0]"), ["n & a", "z[1:0]"]);
+    }
+}
+
+#[test]
+fn an_operator_expression_as_an_actual_of_an_instance_array_of_another_width_is_an_error() {
+    // The width of the expression is its self-determined one, and an actual
+    // of another width than the port or the port times the elements is an
+    // error at the connection, once for the array, as a name is; the
+    // terminal is left unconnected. Both references refuse the program.
+    let found = plain(concat!(
+        "module top;\n",
+        "  wire [1:0] a, two, m;\n",
+        "  and d[1:0] (two, {a, m} & a, a);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:3:20: a terminal of a gate array of 2 gates takes `1` bit, to each gate, or `2` bits, split between them, and `{a, m} & a` has 4".to_owned()]
+    );
+    assert_eq!(
+        connected(&found, "top.d[1]"),
+        ["two[1]", "<unconnected>", "a[1]"]
+    );
+    assert_eq!(
+        connected(&found, "top.d[0]"),
+        ["two[0]", "<unconnected>", "a[0]"]
+    );
+    // An operator expression cannot take the value of an output, as before.
+    let found = plain(concat!(
+        "module top;\n",
+        "  wire [1:0] a, y;\n",
+        "  and h[1:0] (a & y, a, a);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:3:15: `a & y` cannot take the output of the gate".to_owned()]
+    );
+}
+
+#[test]
 fn an_actual_of_an_instance_array_that_is_not_read_is_reported_once() {
-    // The bits an operator expression or a call holds are not read until a
-    // process expression is typed: the connection is reported where it
-    // stands and left unconnected, once for the whole array.
+    // A call, a select of an array word and an unpacked array are not read
+    // by their bits: the connection is reported where it stands and left
+    // unconnected, once for the whole array.
     let found = plain(concat!(
         "module leaf(input [1:0] a, output y);\n",
         "  assign y = |a;\n",
         "endmodule\n",
         "module top;\n",
         "  wire [1:0] a, y, c, two;\n",
-        "  leaf l[1:0] (a & y, c);\n",
-        "  and g[1:0] (two, a & y, a);\n",
-        "  buf b[1:0] (two, {2{a[0]}});\n",
+        "  wire [1:0] words [1:0];\n",
+        "  function [1:0] f(input [1:0] x);\n",
+        "    f = ~x;\n",
+        "  endfunction\n",
+        "  leaf l[1:0] (f(y), c);\n",
+        "  and g[1:0] (two, f(a), a);\n",
+        "  buf b[1:0] (two, words[0]);\n",
+        "  buf d[1:0] (two, {2{a[0]}});\n",
         "endmodule\n",
     ));
+    let section =
+        " (IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29) is not elaborated yet";
     assert_eq!(
         problems(&found, Severity::Error),
         [
-            "top.v:6:16: an actual of an instance array of another kind, `a & y` (IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29) is not elaborated yet".to_owned(),
-            "top.v:7:20: an actual of an instance array of another kind, `a & y` (IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29) is not elaborated yet".to_owned(),
+            format!("top.v:10:16: an actual of an instance array of another kind, `f(y)`{section}"),
+            format!("top.v:11:20: an actual of an instance array of another kind, `f(a)`{section}"),
+            format!(
+                "top.v:12:20: an actual of an instance array of another kind, `words[0]`{section}"
+            ),
         ]
     );
     assert!(!found.design.is_complete());
@@ -4592,9 +4740,10 @@ fn an_actual_of_an_instance_array_that_is_not_read_is_reported_once() {
         connected(&found, "top.g[0]"),
         ["two[0]", "<unconnected>", "a[0]"]
     );
+    assert_eq!(connected(&found, "top.b[1]"), ["two[1]", "<unconnected>"]);
     // A replication is read by its bits.
-    assert_eq!(connected(&found, "top.b[1]"), ["two[1]", "a[0]"]);
-    assert_eq!(connected(&found, "top.b[0]"), ["two[0]", "a[0]"]);
+    assert_eq!(connected(&found, "top.d[1]"), ["two[1]", "a[0]"]);
+    assert_eq!(connected(&found, "top.d[0]"), ["two[0]", "a[0]"]);
 }
 
 #[test]
@@ -43841,7 +43990,12 @@ fn a_long_binary_chain_in_a_timing_check_keeps_its_condition_and_text() {
 
 #[test]
 fn a_long_binary_chain_in_an_instance_array_actual_reports_the_connection() {
-    with_long_binary_chain(1, |chain| {
+    // Lowering reads the chain without a frame per operator, and the typing
+    // layer, asked for the width of the actual, refuses it at its depth
+    // limit, so the actual stays one not read; its recursion to that limit
+    // takes the stack of a thread's default, where an assignment's typing
+    // of the chain takes more.
+    with_long_binary_chain(2, |chain| {
         let found = systemverilog(&format!(
             "module leaf(input a); endmodule \
              module top(input d); leaf u[1:0](.a({chain})); endmodule"

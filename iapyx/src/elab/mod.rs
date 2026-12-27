@@ -234,6 +234,14 @@ pub(crate) struct Elaborator<'a> {
     /// Self-determined values of nonliteral operands in instance-array connections.
     /// The design keeps the original expression when a port takes it whole.
     array_constants: HashMap<ExprId, i128>,
+    /// The self-determined bit width of each operator expression lowered as
+    /// an actual of an instance array, read by the typing layer while its
+    /// written form was known, by the expression the design holds.
+    array_widths: HashMap<ExprId, u64>,
+    /// How many operands of operator expressions are being lowered, one
+    /// within another: an instance array types its actual, not an operand
+    /// within an operator of it.
+    operator_operands: usize,
     /// Validated fixed-array slices of the initializer currently being lowered.
     initializer_slices: Vec<(SyntaxNode, crate::typing::DataType)>,
     /// The named blocks a statement is in, innermost last.
@@ -365,6 +373,8 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
         array_constants: HashMap::new(),
+        array_widths: HashMap::new(),
+        operator_operands: 0,
         initializer_slices: Vec::new(),
         blocks: Vec::new(),
         refusals: None,

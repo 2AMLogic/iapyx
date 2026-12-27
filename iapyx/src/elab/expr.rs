@@ -70,13 +70,19 @@ impl Elaborator<'_> {
                     self.unsupported(Section::SvExpressions, loc, "a unary operator");
                     return self.unread_expr(loc);
                 };
-                let operand = self.written(ctx, &operand);
-                self.builder.add_expr(Expr {
+                let operand = self.operand(ctx, &operand);
+                let expr = self.builder.add_expr(Expr {
                     kind: ExprKind::Unary { op, operand },
                     loc,
-                })
+                });
+                self.array_operand_width(ctx, node, expr);
+                expr
             }
-            BINARY_EXPR => self.binary(ctx, node),
+            BINARY_EXPR => {
+                let expr = self.binary(ctx, node);
+                self.array_operand_width(ctx, node, expr);
+                expr
+            }
             CONDITIONAL_EXPR => {
                 let operands = self.operands(ctx, node, 3);
                 let kind = ExprKind::Conditional {
@@ -84,7 +90,9 @@ impl Elaborator<'_> {
                     then: operands[1],
                     otherwise: operands[2],
                 };
-                self.builder.add_expr(Expr { kind, loc })
+                let expr = self.builder.add_expr(Expr { kind, loc });
+                self.array_operand_width(ctx, node, expr);
+                expr
             }
             CONCAT => {
                 let mut parts = Vec::new();
@@ -156,13 +164,13 @@ impl Elaborator<'_> {
                 Some(Written::Node(ast::ExprKind::Binary(inner))) => {
                     node = inner.syntax().clone();
                 }
-                first => break first.map(|first| self.written(ctx, &first)),
+                first => break first.map(|first| self.operand(ctx, &first)),
             }
         };
         while let Some((node, written)) = chain.pop() {
             let loc = self.loc(&node);
             let mut operands: Vec<ExprId> = left.into_iter().collect();
-            operands.extend(written.map(|expr| self.written(ctx, &expr)));
+            operands.extend(written.map(|expr| self.operand(ctx, &expr)));
             while operands.len() < 2 {
                 operands.push(self.unread_expr(loc));
             }
@@ -199,13 +207,23 @@ impl Elaborator<'_> {
         written
     }
 
+    /// An operand of an operator expression, lowered within
+    /// [`Self::operator_operands`]: an instance array reads the width of
+    /// an operator expression alone, never of an operand within one.
+    fn operand(&mut self, ctx: Ctx, written: &Written) -> ExprId {
+        self.operator_operands += 1;
+        let expr = self.written(ctx, written);
+        self.operator_operands -= 1;
+        expr
+    }
+
     /// The `count` operands of a node, each lowered; a missing operand is
     /// reported.
     fn operands(&mut self, ctx: Ctx, node: &SyntaxNode, count: usize) -> Vec<ExprId> {
         let mut operands: Vec<ExprId> = self
             .written_operands(node, count)
             .iter()
-            .map(|expr| self.written(ctx, expr))
+            .map(|expr| self.operand(ctx, expr))
             .collect();
         while operands.len() < count {
             operands.push(self.unread_expr(self.loc(node)));
@@ -228,6 +246,35 @@ impl Elaborator<'_> {
                 self.range(written.text_range()),
                 "an operand of a concatenation shall be sized".to_owned(),
             );
+        }
+    }
+
+    /// The self-determined width of an operator expression lowered as the
+    /// actual of an instance array, which the array splits by bit (IEEE
+    /// 1364-2005 §5.4.1; IEEE 1800 §11.6.1): the typing layer reads it while
+    /// the written form is known, and the array reads the width from the
+    /// design alone. The actual is typed alone, and not an operand within an
+    /// operator of it while that operator is lowered: the operator reads
+    /// the operand in the context the actual gives. A type the layer does
+    /// not give, or gives as no integral one, leaves the expression without
+    /// a width; lowering reports what is wrong with the actual itself.
+    fn array_operand_width(&mut self, ctx: Ctx, node: &SyntaxNode, expr: ExprId) {
+        if !ctx.array_actual || self.operator_operands != 0 {
+            return;
+        }
+        let typed = self.with_array_operand_site(ctx, |site| {
+            plan::expression_type_resolved(
+                self.hierarchy,
+                ctx.plan_scope,
+                node,
+                site,
+                plan::Lowered::default(),
+            )
+        });
+        if let Ok(ty) = typed {
+            if let Some(width) = ty.bit_width() {
+                self.array_widths.insert(expr, u64::from(width));
+            }
         }
     }
 

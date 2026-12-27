@@ -190,12 +190,14 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "instance_arrays",
-            // The ports and the terminals bind by bit; an actual of an
-            // operator expression is the part not read.
+            // The ports and the terminals bind by bit, an actual of an
+            // operator expression included; an actual of a call is the part
+            // not read.
             UNREAD(concat!(
                 "module top; wire [3:0] y, a; wire [1:0] c, d;\n",
+                "  function [3:0] f(input [3:0] x); f = x; endfunction\n",
                 "  buf b[3:0] (y, a); and g[1:0] (c, a[1:0], d);\n",
-                "  m u[1:0] (a, y); m v[1:0] (a & y, y);\n",
+                "  m u[1:0] (a, y); m v[1:0] (a & y, y); m w[1:0] (f(a), y);\n",
                 "endmodule\n",
                 "module m(input [3:0] i, output [3:0] o); wire w; endmodule\n",
             )),

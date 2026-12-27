@@ -236,7 +236,11 @@ pub enum ExprKind {
         count: ExprId,
         parts: Box<[ExprId]>,
     },
-    /// A select of a name: the reference, and what follows it.
+    /// A select of a name: the reference, and what follows it. The base is
+    /// also a select, a share of an indexed part select of an instance
+    /// array, or an operator expression, a share of an actual of one that
+    /// elaboration splits by bit: then the indices count from the least
+    /// significant bit of the base's value.
     Select {
         base: ExprId,
         select: Select,
