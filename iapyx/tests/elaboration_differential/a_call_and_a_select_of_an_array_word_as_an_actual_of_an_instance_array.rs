@@ -302,8 +302,9 @@ type Refused = (
 /// What an instance array refuses of a call or of a word, as both
 /// references refuse it: a call of another width than the port or the port
 /// times the elements, a call as the output of a gate array, a task or a
-/// system task called as an actual, and an unpacked array as a whole. Each
-/// is refused by elaboration where the connection or the call stands, once.
+/// system task called as an actual, and an unpacked array, whole or with a
+/// dimension left unindexed, `m[1]`. Each is refused by elaboration where the
+/// connection or the call stands, once.
 #[test]
 fn an_actual_of_an_instance_array_the_references_refuse_is_refused_as_elaboration_refuses_it() {
     let references = references();
@@ -313,6 +314,7 @@ fn an_actual_of_an_instance_array_the_references_refuse_is_refused_as_elaboratio
             "module top;\n\
              wire [1:0] a, y, two;\n\
              wire [1:0] words [1:0];\n\
+             wire [1:0] m [1:0][1:0];\n\
              function [1:0] f(input [1:0] x);\n  f = ~x;\nendfunction\n\
              function [3:0] g(input [1:0] x);\n  g = {{x, x}};\nendfunction\n\
              task t;\n  $display(\"t\");\nendtask\n\
@@ -330,7 +332,7 @@ fn an_actual_of_an_instance_array_the_references_refuse_is_refused_as_elaboratio
     let reported = |instances: &str, needle: &str, message: String| {
         vec![(place(&program(instances), needle), message)]
     };
-    let cases: [Refused; 5] = [
+    let cases: [Refused; 6] = [
         (
             "a call of another width",
             program("and h[1:0] (y, g(a), a);\n"),
@@ -385,6 +387,17 @@ fn an_actual_of_an_instance_array_the_references_refuse_is_refused_as_elaboratio
             Err("Array words needs an array index here"),
             Err("Illegal assignment: types are not assignment compatible"),
         ),
+        (
+            "a word with a dimension left unindexed",
+            program("buf gp[1:0] (y, m[1]);\n"),
+            reported(
+                "buf gp[1:0] (y, m[1]);\n",
+                "m[1]);",
+                format!("an actual of an instance array of another kind, `m[1]`{section}"),
+            ),
+            Err("needs 2 indices, but got only 1"),
+            Err("unpacked aggregate and integral type"),
+        ),
     ];
     for (index, (name, program, reported, icarus, verilator)) in cases.iter().enumerate() {
         for language in [Language::Verilog2005, Language::SystemVerilog] {
@@ -415,73 +428,20 @@ fn an_actual_of_an_instance_array_the_references_refuse_is_refused_as_elaboratio
     }
 }
 
-/// A word of an array with a dimension left unindexed, `m[1]` of `wire
-/// [1:0] m [1:0][1:0]`, names an unpacked array, which has no bits to
-/// split: elaboration reports it where it stands, as Verilator 5.054
-/// refuses it, with a message of assignment compatibility, and Icarus
-/// Verilog 13.0 refuses it for the missing index; [the
-/// record](docs/elaboration-coverage/disagreements/178-a-word-with-a-dimension-left-unindexed-as-an-actual-of-an-instance-array.md)
-/// has the row. A word selected with a variable index cannot take the value
-/// of an output, as a bit of a vector cannot (IEEE 1800 Annex A.8.3):
-/// elaboration refuses it at the select, as Icarus Verilog 13.0 does, and
-/// Verilator 5.054 reads it. A function that returns a real gives its call
-/// no bits: elaboration reports the call where it stands, Verilator 5.054
-/// refuses the connection for its 64 bits, and Icarus Verilog 13.0 compiles
-/// the program and stops its model on an assertion of its own; the record
-/// of a real operand of an actual of an instance array has the row.
+/// A word selected with a variable index cannot take the value of an output,
+/// as a bit of a vector cannot (IEEE 1800 Annex A.8.3): elaboration refuses
+/// it at the select, as Icarus Verilog 13.0 does, and Verilator 5.054 reads
+/// it. A function that returns a real gives its call no bits: elaboration
+/// reports the call where it stands, Verilator 5.054 refuses the connection
+/// for its 64 bits, and Icarus Verilog 13.0 compiles the program and stops
+/// its model on an assertion of its own; the record of a real operand of an
+/// actual of an instance array has the row.
 #[test]
-fn a_word_left_unindexed_a_driven_word_and_a_call_of_a_real_follow_the_recorded_references() {
+fn a_driven_word_and_a_call_of_a_real_follow_the_recorded_references() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "instance-array-words-apart");
     let section = " (IEEE 1364-2005 clauses 7, 8, §12.1; IEEE 1800 clauses 23, 28, 29) is not \
                    elaborated yet";
-    // A word with a dimension left unindexed.
-    let program = "module top;\n\
-                   wire [1:0] y;\n\
-                   wire [1:0] m [1:0][1:0];\n\
-                   assign m[0][0] = 2'b00; assign m[0][1] = 2'b01;\n\
-                   assign m[1][0] = 2'b10; assign m[1][1] = 2'b11;\n\
-                   buf gp[1:0] (y, m[1]);\n\
-                   initial #1 $display(\"y=%b\", y);\n\
-                   endmodule\n";
-    for language in [Language::Verilog2005, Language::SystemVerilog] {
-        let reported =
-            errors_without_notes(program, language).expect("the parser reads the program");
-        assert_eq!(
-            reported,
-            [(
-                place(program, "m[1]);"),
-                format!("an actual of an instance array of another kind, `m[1]`{section}")
-            )],
-            "{language:?}"
-        );
-        let source = work.path().join("unindexed.v");
-        fs::write(&source, program).expect("the source");
-        for (simulator, _, version) in &references {
-            let flags = reference_flags(simulator, language);
-            let (accepted, printed) = reference_stderr(
-                simulator,
-                &flags,
-                &source,
-                &work.path().join("unindexed.vvp"),
-            );
-            if *simulator == "iverilog" {
-                assert!(
-                    !accepted && printed.contains("needs 2 indices, but got only 1"),
-                    "{simulator} {version}, {language:?}: reads a word with a dimension left \
-                     unindexed otherwise than docs/elaboration-coverage.md records; make the \
-                     record again: {printed}"
-                );
-            } else {
-                assert!(
-                    accepted,
-                    "{simulator} {version}, {language:?}: refuses a word with a dimension left \
-                     unindexed otherwise than docs/elaboration-coverage.md records; make the \
-                     record again: {printed}"
-                );
-            }
-        }
-    }
     // A word selected with a variable index as the output of a gate array.
     let program = "module top;\n\
                    wire [1:0] a, y;\n\
