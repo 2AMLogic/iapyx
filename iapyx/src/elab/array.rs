@@ -136,7 +136,10 @@ impl Elaborator<'_> {
                         ctx.plan_scope,
                         &operand,
                         site,
-                        plan::Lowered::default(),
+                        plan::Lowered {
+                            fixed_slices: &self.fixed_slices,
+                            ..plan::Lowered::default()
+                        },
                     )
                 });
                 if !ty.is_ok_and(|ty| ty.is_integral()) {
@@ -147,6 +150,27 @@ impl Elaborator<'_> {
                     );
                     return false;
                 }
+            }
+        }
+        // Check a fixed slice against the function's elaborated formals
+        // separately from reading the width of its result.
+        if !self.fixed_slices.is_empty()
+            && self
+                .design()
+                .walk_expr(actual)
+                .any(|expr| matches!(expr.kind, ExprKind::Call { .. }))
+        {
+            if let Err(errors) =
+                self.expression_query(ctx, &[actual], node, |evaluator| evaluator.type_of(node))
+            {
+                for error in errors {
+                    self.error(
+                        Code::Assignment,
+                        error.loc.unwrap_or(self.loc(node)),
+                        error.message,
+                    );
+                }
+                return false;
             }
         }
         true
@@ -242,18 +266,11 @@ impl Elaborator<'_> {
                     .flatten()
             }
             ExprKind::Select { base, select } => {
-                // A select of a single packed vector has one bit at each
-                // index of the declaration. A select of anything else, a
-                // word of an unpacked array or a slice of a multidimensional
-                // packed value, is one unsigned vector as wide as its type,
-                // which the typing layer read as the actual was lowered, as
-                // an operator expression is.
-                let ExprKind::Ref(object) = design.expr(*base).kind else {
-                    return self.array_widths.get(&expr).copied();
+                // Only a single vector has one bit at each declared index.
+                // A word or a multidimensional slice takes its typed width.
+                let Some((_, range)) = self.vector_object(*base) else {
+                    return self.array_types.get(&expr)?.bit_width().map(u64::from);
                 };
-                if self.bit_range(object).is_none() {
-                    return self.array_widths.get(&expr).copied();
-                }
                 match select {
                     Select::Bit(_) => Some(1),
                     Select::Up { base, width } | Select::Down { base, width }
@@ -265,7 +282,7 @@ impl Elaborator<'_> {
                             .ok()
                             .filter(|width| *width > 0)
                     }
-                    _ => self.select_offset(object, select).map(|(_, width)| width),
+                    _ => self.select_offset(range, select).map(|(_, width)| width),
                 }
             }
             ExprKind::Concat(parts) => self.parts_width(parts),
@@ -273,14 +290,16 @@ impl Elaborator<'_> {
                 let count = u64::try_from(self.design_constant(*count)?).ok()?;
                 count.checked_mul(self.parts_width(parts)?)
             }
-            // An operator expression, a call, or a select of a name that is
-            // no select of a single packed vector, is one unsigned vector as
-            // wide as its self-determined type (IEEE 1800 §11.6.1), which the
-            // typing layer read as the actual was lowered.
+            // A function's result has its declared width even when an
+            // argument is a slice of an unpacked array (IEEE 1800 §13.4).
+            ExprKind::Call {
+                callee: Callee::Function(_),
+                ..
+            } => self.stored_type(expr)?.bit_width().map(u64::from),
             ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Conditional { .. }
-            | ExprKind::Call { .. } => self.array_widths.get(&expr).copied(),
+            | ExprKind::Call { .. } => self.array_types.get(&expr)?.bit_width().map(u64::from),
             _ => None,
         }
     }
@@ -318,18 +337,9 @@ impl Elaborator<'_> {
             ExprKind::Ref(object) => self.vector_part(*object, actual, low, width, loc),
             ExprKind::Select { base, select } => {
                 let base = *base;
-                // A select of a name with a single bit range names bits of
-                // the declaration. A select of anything else, a word of an
-                // unpacked array, a packed select of such a word or a slice
-                // of a multidimensional packed value, names the bits by the
-                // packed dimensions its declaration leaves.
-                let object = match self.design().expr(base).kind {
-                    ExprKind::Ref(object) => object,
-                    _ => return self.select_share(actual, low, width, loc),
-                };
-                if self.bit_range(object).is_none() {
+                let Some((object, range)) = self.vector_object(base) else {
                     return self.select_share(actual, low, width, loc);
-                }
+                };
                 // A complete select already names the share, even if its
                 // index is a process expression.
                 if low == 0 && self.connection_width(actual) == Some(width) {
@@ -343,15 +353,9 @@ impl Elaborator<'_> {
                     // A vector part select yields a zero-based descending
                     // vector. Slice that result so the base expression and
                     // its out-of-range behavior stay intact.
-                    let high = low.checked_add(width.checked_sub(1)?)?;
-                    return Some(self.connection_slice(
-                        actual,
-                        i64::try_from(high).ok()?,
-                        i64::try_from(low).ok()?,
-                        loc,
-                    ));
+                    return self.vector_share(actual, low, width, loc);
                 }
-                let (select_low, select_width) = self.select_offset(object, select)?;
+                let (select_low, select_width) = self.select_offset(range, select)?;
                 if low.checked_add(width)? > select_width {
                     return None;
                 }
@@ -399,11 +403,8 @@ impl Elaborator<'_> {
                     loc,
                 }))
             }
-            // An operator expression, a call, or a select that is one
-            // unsigned vector as wide as its self-determined type, is
-            // zero-based and descending, as an indexed part select is: its
-            // share is a select of it, from its least significant bit, so
-            // the actual is evaluated once, at its own width.
+            // A share of a call or operator counts from its least significant
+            // bit, so the actual is evaluated once at its own width.
             ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::Conditional { .. }
@@ -431,10 +432,9 @@ impl Elaborator<'_> {
     }
 
     /// The `width` bits from `low` of a select that is no select of a single
-    /// packed vector, written with the indices the declaration gives. A
-    /// part select with a constant base is a select of what it slices; one
-    /// with a variable base is zero-based and descending, so its base
-    /// expression stays as written.
+    /// packed vector. Compose an in-range part select with the declaration
+    /// when its bounds are known. Otherwise keep the written select and use
+    /// its result type, which can have fewer dimensions than the base.
     fn select_share(&mut self, actual: ExprId, low: u64, width: u64, loc: Loc) -> Option<ExprId> {
         let total = self.connection_width(actual)?;
         if low == 0 && total == width {
@@ -443,63 +443,20 @@ impl Elaborator<'_> {
         let ExprKind::Select { base, ref select } = self.design().expr(actual).kind else {
             return None;
         };
-        let select = select.clone();
-        if matches!(select, Select::Bit(_)) {
-            let dims = self.value_dims(actual)?;
-            return self.dims_share(actual, &dims, total, low, width, loc);
-        }
-        let dims = self.value_dims(base)?;
-        // The indices the part select names, the left one first.
-        let bounds = match select {
-            Select::Part { left, right } => {
-                self.design_constant(left).zip(self.design_constant(right))
-            }
-            Select::Up { base, width } | Select::Down { base, width } => {
-                let count = self.design_constant(width)?;
-                let up = matches!(select, Select::Up { .. });
-                let ascending = dims.first().is_some_and(Dim::is_ascending);
-                self.design_constant(base).and_then(|near| {
-                    let far = if up {
-                        near.checked_add(count - 1)?
-                    } else {
-                        near.checked_sub(count - 1)?
-                    };
-                    Some(if up == ascending {
-                        (near, far)
-                    } else {
-                        (far, near)
-                    })
-                })
-            }
-            Select::Bit(_) => None,
-        };
-        let count = match select {
-            Select::Part { .. } => {
-                let (left, right) = bounds?;
-                left.abs_diff(right).checked_add(1)?
-            }
-            Select::Up { width, .. } | Select::Down { width, .. } => {
-                u128::try_from(self.design_constant(width)?).ok()?
-            }
-            Select::Bit(_) => return None,
-        };
-        let count = u64::try_from(count).ok().filter(|count| *count > 0)?;
-        let element = total / count;
-        if let (Some((_, right)), Some(range)) = (bounds, dims.first().copied()) {
-            let outer = u64::try_from(range.size()).ok()?;
-            let right = i64::try_from(right).ok()?;
-            let offset = right.abs_diff(range.right);
-            if range.range().contains(&right) && offset.checked_add(count)? <= outer {
-                let sliced = outer.checked_mul(element)?;
+        if !matches!(select, Select::Bit(_)) {
+            let dims = self.value_dims(base)?;
+            let bounds = dims
+                .first()
+                .and_then(|range| self.select_offset(*range, select));
+            if let Some((offset, count)) = bounds {
+                let element = total / count;
+                let bits = u64::try_from(dims[0].size()).ok()?.checked_mul(element)?;
                 let from = offset.checked_mul(element)?.checked_add(low)?;
-                return self.dims_share(base, &dims, sliced, from, width, loc);
+                return self.dims_share(base, &dims, bits, from, width, loc);
             }
         }
-        // A variable base, a select of bits of a value with no packed
-        // dimension, or bounds past the declaration.
-        let mut own = vec![Dim::new(i64::try_from(count - 1).ok()?, 0)];
-        own.extend(dims.iter().skip(1));
-        self.dims_share(actual, &own, total, low, width, loc)
+        let ty = plan::elaborated_type(self.array_types.get(&actual)?)?;
+        self.dims_share(actual, &ty.packed, total, low, width, loc)
     }
 
     /// The packed dimensions left to index in `expr`, the outermost first:
@@ -609,13 +566,9 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Where a select of `object` starts, in bits above the object's least
-    /// significant bit, and how many it takes; `None` for a select whose
-    /// operands are not known integers, whose bounds are outside the
-    /// declaration or in the wrong direction, or whose object is not a
-    /// single packed bit vector.
-    fn select_offset(&self, object: ObjectId, select: &Select) -> Option<(u64, u64)> {
-        let range = self.bit_range(object)?;
+    /// The offset from the right bound and the number of elements selected
+    /// within a declared dimension. Both bounds must be known and in range.
+    fn select_offset(&self, range: Dim, select: &Select) -> Option<(u64, u64)> {
         // The declared right bound is the least significant bit. Reject
         // out-of-range indices before converting them to unsigned offsets;
         // otherwise a slice could silently name unrelated bits.
@@ -646,6 +599,14 @@ impl Elaborator<'_> {
                 Some((near.min(far), width))
             }
         }
+    }
+
+    /// A direct reference to a single vector and its declared bit range.
+    pub(super) fn vector_object(&self, base: ExprId) -> Option<(ObjectId, Dim)> {
+        let ExprKind::Ref(object) = self.design().expr(base).kind else {
+            return None;
+        };
+        Some((object, self.bit_range(object)?))
     }
 
     /// The range the declaration gives the bits of `object`, when each of its

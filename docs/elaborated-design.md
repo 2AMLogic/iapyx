@@ -374,7 +374,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   of the value its function returns, a system function among them (IEEE
   1364-2005 §10.3; IEEE 1800 §13.4), and a share of it is a select of the
   call from its least significant bit, so the function is called once, at
-  the width of its result. A select of a name that is no select of a single
+  the width of its result. For a user function the width comes from its
+  declared result. A fixed unpacked slice argument is checked against the
+  elaborated formal, as in `f(x[1:2])` for a two-element input.
+  A select of a name that is no select of a single
   packed vector is read the same way, as one unsigned vector as wide as
   its type: a word of an unpacked array with every dimension indexed, a
   packed select of such a word, a word selected with a variable index on
@@ -386,9 +389,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   of `buf b[1:0](words[0][6:5], a)` connect to `words[0][6]` and
   `words[0][5]` in that order. A share that does not start
   and end between the elements of a multidimensional value is a
-  concatenation of selects of them. The share of an indexed part select
-  with a variable base is zero-based and descending, so the base stays as
-  written. The elements of an array share one evaluation of an actual that
+  concatenation of selects of them. An indexed part select with a variable
+  base keeps the written base and uses the packed dimensions of its result.
+  For `logic [4:3][2:1] p`, `p[idx +: 1]` has the word type `logic [2:1]`,
+  so the two bits are `p[idx +: 1][2]` and `p[idx +: 1][1]`.
+  The elements of an array share one evaluation of an actual that
   calls a function: the actual is lowered once, and the connections of the
   elements are that one expression, or select from it, by its `ExprId`. A task, or a function declared `void`,
   called as an actual is the error of the call alone (§13.4.1), and an

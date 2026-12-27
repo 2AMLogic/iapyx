@@ -52,7 +52,7 @@ impl Elaborator<'_> {
             }
             PATH_EXPR => {
                 let expr = self.path(ctx, node);
-                self.array_operand_width(ctx, node, expr);
+                self.array_operand_type(ctx, node, expr);
                 expr
             }
             PAREN_EXPR => match node.children().next() {
@@ -79,12 +79,12 @@ impl Elaborator<'_> {
                     kind: ExprKind::Unary { op, operand },
                     loc,
                 });
-                self.array_operand_width(ctx, node, expr);
+                self.array_operand_type(ctx, node, expr);
                 expr
             }
             BINARY_EXPR => {
                 let expr = self.binary(ctx, node);
-                self.array_operand_width(ctx, node, expr);
+                self.array_operand_type(ctx, node, expr);
                 expr
             }
             CONDITIONAL_EXPR => {
@@ -95,7 +95,7 @@ impl Elaborator<'_> {
                     otherwise: operands[2],
                 };
                 let expr = self.builder.add_expr(Expr { kind, loc });
-                self.array_operand_width(ctx, node, expr);
+                self.array_operand_type(ctx, node, expr);
                 expr
             }
             CONCAT => {
@@ -111,7 +111,7 @@ impl Elaborator<'_> {
             REPLICATION => self.replication(ctx, node),
             CALL => {
                 let expr = self.call(ctx, node, false);
-                self.array_operand_width(ctx, node, expr);
+                self.array_operand_type(ctx, node, expr);
                 expr
             }
             MIN_TYP_MAX => {
@@ -257,23 +257,25 @@ impl Elaborator<'_> {
         }
     }
 
-    /// The self-determined width of an expression lowered as the actual of
-    /// an instance array, whose bits the array reads from its type and not
-    /// from its form: an operator expression (IEEE 1364-2005 §5.4.1; IEEE
-    /// 1800 §11.6.1), a call, whose type is the one its function returns
-    /// (§10.3; §13.4), or a select of a name that is no select of a single
-    /// packed vector, a word of an unpacked array, a packed select of such
-    /// a word or a slice of a multidimensional packed value (§5.2.1;
-    /// §11.5.1). The typing layer reads the width while the written form is
-    /// known, and the array reads it from the design alone. The actual is
-    /// typed alone, and not an operand within an operator of it while that
-    /// operator is lowered: the operator reads the operand in the context
-    /// the actual gives. A type the layer does not give, or gives as no
-    /// integral one, leaves the expression without a width; lowering
-    /// reports what is wrong with the actual itself.
-    fn array_operand_width(&mut self, ctx: Ctx, node: &SyntaxNode, expr: ExprId) {
+    /// Keep the self-determined type of an array operand while its syntax
+    /// is available (IEEE 1800 §11.5.1, §11.6.1). Operators type their own
+    /// operands in context. Names and resolved functions already have a
+    /// declared type, and a single vector select has a known bit range.
+    fn array_operand_type(&mut self, ctx: Ctx, node: &SyntaxNode, expr: ExprId) {
         if !ctx.array_actual || self.operator_operands != 0 {
             return;
+        }
+        match self.design().expr(expr).kind {
+            ExprKind::Select { base, .. } if self.vector_object(base).is_some() => return,
+            ExprKind::Select { .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Conditional { .. }
+            | ExprKind::Call {
+                callee: Callee::System(_),
+                ..
+            } => {}
+            _ => return,
         }
         let typed = self.with_array_operand_site(ctx, |site| {
             plan::expression_type_resolved(
@@ -281,12 +283,15 @@ impl Elaborator<'_> {
                 ctx.plan_scope,
                 node,
                 site,
-                plan::Lowered::default(),
+                plan::Lowered {
+                    fixed_slices: &self.fixed_slices,
+                    ..plan::Lowered::default()
+                },
             )
         });
         if let Ok(ty) = typed {
-            if let Some(width) = ty.bit_width() {
-                self.array_widths.insert(expr, u64::from(width));
+            if ty.is_integral() {
+                self.array_types.insert(expr, ty);
             }
         }
     }
@@ -524,8 +529,8 @@ impl Elaborator<'_> {
                         [(msb, *first), (lsb, *second)],
                     );
                 }
-                if ctx.initializer.is_some() {
-                    self.check_initializer_slice(ctx, node, base, &bounds, &select);
+                if ctx.initializer.is_some() || ctx.array_actual {
+                    self.check_fixed_slice(ctx, node, base, &bounds, &select);
                 }
                 Some(select)
             }
@@ -989,12 +994,21 @@ impl Elaborator<'_> {
     }
 
     /// The type a lowered expression holds where lowering knows it: the
-    /// declared type of an object, the element an index of an unpacked
-    /// array names, or the elements a slice of one of fixed size takes
-    /// (IEEE 1800 §7.6).
+    /// declared type of an object or function result, the element an index
+    /// of an unpacked array names, or the elements a slice of a fixed-size
+    /// array takes (IEEE 1800 §7.6).
     pub(crate) fn stored_type(&self, expr: ExprId) -> Option<DataType> {
         match &self.design().expr(expr).kind {
             ExprKind::Ref(id) => Some(self.object_type(*id)),
+            ExprKind::Call {
+                callee: Callee::Function(id),
+                ..
+            } => match self.design().subroutine(*id).kind {
+                SubroutineKind::Function {
+                    returns: Some(result),
+                } => Some(self.object_type(result)),
+                _ => None,
+            },
             // A clockvar has the type of the signal its block samples or
             // drives.
             ExprKind::Clockvar(var) => self
@@ -1146,19 +1160,7 @@ impl Elaborator<'_> {
         }
         // Only a known type of the value is compared: a call the evaluator
         // could not read has the type its function returns.
-        let source = match queried {
-            Ok(ty) => Some(ty),
-            Err(_) => match &self.design().expr(rhs).kind {
-                ExprKind::Call {
-                    callee: Callee::Function(id),
-                    ..
-                } => match self.design().subroutine(*id).kind {
-                    SubroutineKind::Function { returns: Some(id) } => Some(self.object_type(id)),
-                    _ => None,
-                },
-                _ => self.stored_type(rhs),
-            },
-        };
+        let source = queried.ok().or_else(|| self.stored_type(rhs));
         let source = if self.awaits_type(rhs) {
             Some(Typed::Awaited(rhs))
         } else {

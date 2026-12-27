@@ -5145,6 +5145,68 @@ fn a_share_that_crosses_an_element_keeps_the_order_of_its_bits() {
 }
 
 #[test]
+fn instance_arrays_split_one_element_indexed_slices_by_their_word_type() {
+    let declarations = "reg [4:3][2:1] p; reg [2:0] idx;";
+    let found = systemverilog(&format!(
+        "module top; {declarations} wire [1:0] y, z;
+         buf up[1:0](y, p[idx +: 1]);
+         buf down[1:0](z, p[idx -: 1]);
+         endmodule"
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let runtime = typing::scope_of_sv(declarations);
+    for array in ["up", "down"] {
+        let inputs = [1, 0].map(|element| {
+            let terminals = connected(&found, &format!("top.{array}[{element}]"));
+            let input = &terminals[1];
+            assert_eq!(
+                typing::typed_sv(&runtime, input).bit_width(),
+                Some(1),
+                "{input}"
+            );
+            input.clone()
+        });
+        let value = format!("{{{}}}", inputs.join(", "));
+        for (idx, expected) in [(3, "2'b01"), (4, "2'b10")] {
+            let scope = typing::scope_of_sv(&format!(
+                "localparam logic [4:3][2:1] p = 4'b1001; localparam int idx = {idx};"
+            ));
+            assert_eq!(
+                typing::bin(&typing::eval_sv(&scope, &value)),
+                expected,
+                "{array} at {idx}"
+            );
+        }
+    }
+}
+
+#[test]
+fn instance_arrays_use_the_result_width_of_a_call_with_an_unpacked_slice() {
+    let source = "module top;
+        function automatic [1:0] f(input logic [1:0] a[0:1]);
+            f = a[1];
+        endfunction
+        logic [1:0] x[0:3];
+        wire [1:0] y;
+        buf b[1:0](y, f(x[1:2]));
+    endmodule";
+    let found = systemverilog(source);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(connected(&found, "top.b[1]"), ["y[1]", "f(x[1:2])[1]"]);
+    assert_eq!(connected(&found, "top.b[0]"), ["y[0]", "f(x[1:2])[0]"]);
+
+    let bad = systemverilog(&source.replace("x[1:2]", "x[1:3]"));
+    let [error] = bad.diagnostics.as_slice() else {
+        panic!("{}", bad.render());
+    };
+    assert_eq!(error.code, Code::Assignment, "{}", bad.render());
+    assert_eq!(
+        bad.design.sources().text(error.loc.unwrap()),
+        Some("x[1:3]")
+    );
+}
+
+#[test]
 fn the_elements_of_an_instance_array_share_one_evaluation_of_a_call() {
     let found = plain(concat!(
         "module one(input b); endmodule\n",

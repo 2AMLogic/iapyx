@@ -234,12 +234,9 @@ pub(crate) struct Elaborator<'a> {
     /// Self-determined values of nonliteral operands in instance-array connections.
     /// The design keeps the original expression when a port takes it whole.
     array_constants: HashMap<ExprId, i128>,
-    /// The self-determined bit width of each expression lowered as an actual
-    /// of an instance array whose bits the array reads from its type: an
-    /// operator expression, a call, or a select of a name that is no select
-    /// of a single packed vector. The typing layer reads it while the
-    /// written form was known, by the expression the design holds.
-    array_widths: HashMap<ExprId, u64>,
+    /// Self-determined types of array operands whose layout is not in the
+    /// design: operators, system functions and selects beyond a single vector.
+    array_types: HashMap<ExprId, crate::typing::DataType>,
     /// The actual of an instance array that calls a function, by the scope
     /// the array is written in and the place of the connection, so that
     /// every element connects the one expression.
@@ -248,8 +245,8 @@ pub(crate) struct Elaborator<'a> {
     /// within another: an instance array types its actual, not an operand
     /// within an operator of it.
     operator_operands: usize,
-    /// Validated fixed-array slices of the initializer currently being lowered.
-    initializer_slices: Vec<(SyntaxNode, crate::typing::DataType)>,
+    /// Validated fixed-array slices in the current initializer or connection.
+    fixed_slices: Vec<(SyntaxNode, crate::typing::DataType)>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(Loc, StmtId)>,
     /// What the statements of the process or of the body of a subroutine
@@ -379,10 +376,10 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
         array_constants: HashMap::new(),
-        array_widths: HashMap::new(),
+        array_types: HashMap::new(),
         array_calls: HashMap::new(),
         operator_operands: 0,
-        initializer_slices: Vec::new(),
+        fixed_slices: Vec::new(),
         blocks: Vec::new(),
         refusals: None,
         loop_variables: std::collections::HashSet::new(),

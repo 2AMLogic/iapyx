@@ -695,7 +695,7 @@ impl Elaborator<'_> {
                     value,
                     quiet,
                 );
-                self.initializer_slices.clear();
+                self.fixed_slices.clear();
                 Initializer {
                     object: initializer.object,
                     value,
@@ -752,7 +752,7 @@ impl Elaborator<'_> {
             return;
         }
         let queried =
-            self.initializer_query(ctx, &[value], node, |evaluator| evaluator.type_of(node));
+            self.expression_query(ctx, &[value], node, |evaluator| evaluator.type_of(node));
         let queried = match queried {
             Ok(ty) => Some(ty),
             Err(found) => {
@@ -779,17 +779,16 @@ impl Elaborator<'_> {
         }
         // A resolved object or function has a declared type even if typing
         // an operand encountered an unsupported construct.
-        let Some(source) = self.initializer_stored_type(value).or(queried) else {
+        let Some(source) = self.checked_slice_type(value).or(queried) else {
             return;
         };
         self.compare_assignment_types(&target, &source, loc, node.text());
     }
 
-    /// Query an initializer or one of its bounds in its lexical scope. Calls
-    /// and reads of a function's return variable have separate lookups (§13.4).
-    /// A function `lowered` calls takes its actuals in the types its
-    /// declaration elaborated to.
-    fn initializer_query<T>(
+    /// Query an initializer, array connection or bound in its lexical scope.
+    /// Calls and reads of a function's return variable have separate lookups
+    /// (§13.4). The actuals take the types of the elaborated formals.
+    pub(super) fn expression_query<T>(
         &self,
         ctx: Ctx,
         lowered: &[ExprId],
@@ -797,26 +796,27 @@ impl Elaborator<'_> {
         read: impl FnOnce(&mut crate::typing::Evaluator<'_>) -> T,
     ) -> Result<T, Vec<Diagnostic>> {
         let loc = self.loc(node);
-        let site = plan::Site {
-            reference: Some(loc),
-            in_specparam: true,
-            declaration: &|name| self.procedural_declaration(ctx, name, loc),
-        };
         let mut formals = Vec::new();
         for expr in lowered {
             self.called_formals(*expr, &mut formals);
         }
-        plan::query_expression_resolved(
-            self.hierarchy,
-            ctx.plan_scope,
-            site,
-            plan::Lowered {
-                fixed_slices: &self.initializer_slices,
-                formals: &formals,
-                untaken: self.untaken_branch(),
-            },
-            read,
-        )
+        let lowered = plan::Lowered {
+            fixed_slices: &self.fixed_slices,
+            formals: &formals,
+            untaken: self.untaken_branch(),
+        };
+        let query = |site: plan::Site<'_>| {
+            plan::query_expression_resolved(self.hierarchy, ctx.plan_scope, site, lowered, read)
+        };
+        if ctx.array_actual {
+            self.with_array_operand_site(ctx, query)
+        } else {
+            query(plan::Site {
+                reference: Some(loc),
+                in_specparam: true,
+                declaration: &|name| self.procedural_declaration(ctx, name, loc),
+            })
+        }
     }
 
     /// The types of the arguments of each function the expression calls, as
@@ -858,7 +858,7 @@ impl Elaborator<'_> {
     /// the direction of the array, or a constant positive width (IEEE 1800
     /// §7.4.6). Check the operands before supplying the resulting array
     /// type to the enclosing expression.
-    pub(super) fn check_initializer_slice(
+    pub(super) fn check_fixed_slice(
         &mut self,
         ctx: Ctx,
         node: &SyntaxNode,
@@ -866,7 +866,7 @@ impl Elaborator<'_> {
         bounds: &[(SyntaxNode, ExprId)],
         select: &Select,
     ) {
-        let Some(DataType::Array(mut array)) = self.initializer_stored_type(base) else {
+        let Some(DataType::Array(mut array)) = self.checked_slice_type(base) else {
             return;
         };
         let Some(ArrayDimension::Fixed(declared)) = array.dims.first() else {
@@ -881,7 +881,7 @@ impl Elaborator<'_> {
             if matches!(self.design().expr(*operand).kind, ExprKind::Unsupported) {
                 return;
             }
-            let queried = self.initializer_query(ctx, &[*operand], bound, |evaluator| {
+            let queried = self.expression_query(ctx, &[*operand], bound, |evaluator| {
                 evaluator.type_of(bound)
             });
             let at = self.loc(bound);
@@ -912,7 +912,7 @@ impl Elaborator<'_> {
             // A fixed-size type query needs only its operand's declared
             // type. Value reads elsewhere in the bound must still be constant.
             let value = self
-                .initializer_query(ctx, &[*operand], bound, |evaluator| {
+                .expression_query(ctx, &[*operand], bound, |evaluator| {
                     let value = evaluator.evaluate(bound, None)?.to_i128()?;
                     evaluator.check_constant_expression(bound).then_some(value)
                 })
@@ -973,47 +973,30 @@ impl Elaborator<'_> {
             _ => return,
         };
         array.dims[0] = ArrayDimension::Fixed(range);
-        self.initializer_slices
+        self.fixed_slices
             .push((node.clone(), DataType::Array(array)));
     }
 
     /// The declared type of an object or function result, or the type of
     /// an element or validated slice of a fixed array (§7.4.5, §7.4.6).
-    /// An initializer of a subroutine variable reads a slice as
-    /// `check_initializer_slice` validated it, where `stored_type` computes
+    /// An initializer or array connection reads a slice as
+    /// `check_fixed_slice` validated it, where `stored_type` computes
     /// one from the lowered bounds for a statement.
-    fn initializer_stored_type(&self, expr: ExprId) -> Option<DataType> {
+    fn checked_slice_type(&self, expr: ExprId) -> Option<DataType> {
         match &self.design().expr(expr).kind {
-            ExprKind::Ref(id) => Some(plan::data_type(
-                self.design().r#type(self.design().object(*id).ty),
-            )),
-            ExprKind::Call {
-                callee: Callee::Function(id),
-                ..
-            } => {
-                let SubroutineKind::Function {
-                    returns: Some(result),
-                } = self.design().subroutine(*id).kind
-                else {
-                    return None;
-                };
-                Some(plan::data_type(
-                    self.design().r#type(self.design().object(result).ty),
-                ))
-            }
             ExprKind::Select {
                 base,
                 select: Select::Bit(_),
-            } => Some(self.initializer_stored_type(*base)?.array()?.element_type()),
+            } => Some(self.checked_slice_type(*base)?.array()?.element_type()),
             ExprKind::Select { .. } => {
                 let end = self.design().expr(expr).loc.end;
-                self.initializer_slices
+                self.fixed_slices
                     .iter()
                     .rev()
                     .find(|(select, _)| select.text_range().end.as_u32() == end)
                     .map(|(_, ty)| ty.clone())
             }
-            _ => None,
+            _ => self.stored_type(expr),
         }
     }
 

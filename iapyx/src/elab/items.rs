@@ -317,11 +317,13 @@ impl Elaborator<'_> {
         let expr = match written.node() {
             Some(node) => {
                 let expr = self.lvalue(ctx, node, true);
-                if ctx.array_actual
-                    && (self.calls_a_system_task(expr)
-                        || !self.validate_array_actual(ctx, node, expr))
-                {
-                    return None;
+                if ctx.array_actual {
+                    let valid = !self.calls_a_system_task(expr)
+                        && self.validate_array_actual(ctx, node, expr);
+                    self.fixed_slices.clear();
+                    if !valid {
+                        return None;
+                    }
                 }
                 expr
             }

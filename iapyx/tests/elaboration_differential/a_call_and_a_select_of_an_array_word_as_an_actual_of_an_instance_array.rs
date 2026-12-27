@@ -337,6 +337,86 @@ endmodule
     }
 }
 
+/// Verilator runs both inputs. Icarus stops in elaboration, on an assertion
+/// for the indexed slice and on an unsupported unpacked formal for the call.
+#[test]
+fn instance_array_inputs_with_a_single_word_slice_or_an_unpacked_argument() {
+    let cases = [
+        (
+            r#"module top;
+  reg [4:3][2:1] p;
+  reg [2:0] idx;
+  wire [1:0] y;
+  buf g[1:0](y, p[idx +: 1]);
+  initial begin
+    p = 4'b1001;
+    idx = 3; #1 $display("y=%b", y);
+    idx = 4; #1 $display("y=%b", y);
+  end
+endmodule
+"#,
+            ["p[idx +: 1][2]", "p[idx +: 1][1]"],
+            &["y=01", "y=10"][..],
+            "failed assertion prefix_indices.size()+1",
+        ),
+        (
+            r#"module top;
+  function automatic [1:0] f(input logic [1:0] a[0:1]);
+    f = a[1];
+  endfunction
+  logic [1:0] x[0:3];
+  wire [1:0] y;
+  buf g[1:0](y, f(x[1:2]));
+  initial begin
+    x[1] = 2'b01; x[2] = 2'b10;
+    #1 $display("y=%b", y);
+  end
+endmodule
+"#,
+            ["f(x[1:2])[1]", "f(x[1:2])[0]"],
+            &["y=10"][..],
+            "Subroutine ports with unpacked dimensions are not yet supported",
+        ),
+    ];
+    let work = Scratch::new("iapyx-elab", "instance-array-slice-inputs");
+    let references = references();
+    for (index, (program, inputs, expected, refusal)) in cases.into_iter().enumerate() {
+        let parsed = Language::SystemVerilog.parse(program);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        for (element, input) in [1, 0].into_iter().zip(inputs) {
+            assert_eq!(
+                connections_of(&found, &format!("top.g[{element}]")),
+                [format!("y[{element}]"), input.to_owned()]
+            );
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &references {
+            if *simulator == "iverilog" {
+                // Keep any core file from the assertion in the scratch directory.
+                let compiled = Command::new(simulator)
+                    .current_dir(work.path())
+                    .args(reference_flags(simulator, Language::SystemVerilog))
+                    .arg(&source)
+                    .output()
+                    .expect("run Icarus Verilog");
+                let stderr = String::from_utf8_lossy(&compiled.stderr);
+                assert!(
+                    !compiled.status.success() && stderr.contains(refusal),
+                    "{version}: {stderr}"
+                );
+            } else {
+                let printed = run_verilator(&source, work.path(), index)
+                    .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+                assert_eq!(lines(&printed), expected, "{simulator} {version}");
+            }
+        }
+    }
+}
+
 /// A program both references refuse: its name, its text, what elaboration
 /// reports of it, and whether Icarus Verilog reads it or refuses it with a
 /// message, and Verilator the same.
