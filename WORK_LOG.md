@@ -10,6 +10,17 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-27
+
+- **PR #1163**: feat(elab): read a call and a select of an array word as the actual of an instance array
+- **PR #1166**: chore(loom): resync installed Loom to v0.20.192
+- **PR #1165**: fix(typing): use less stack per level of constant-function evaluation
+- **PR #1162**: feat(elab): read an operator expression as the actual of an instance array
+- **PR #1161**: feat(elab): read the range of a PATHPULSE$ specparam
+- **PR #1160**: fix(elab): resolve chained defparam values to their final value
+- **PR #1152**: fix(elab): refuse a default value after a port of the body of a subroutine
+- **Issue #1164** (closed): ARM64 CI is red: the constant-function depth test overflows its 2 MiB stack
+
 ### 2026-12-26
 
 - **PR #1158**: feat(status): report the parsing and elaboration stages
