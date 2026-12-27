@@ -18,7 +18,7 @@ use super::specify::{Bits, End, PathDeclarations, SpecifyConstant, Written};
 use super::{Ctx, Elaborator, NonValueName};
 use crate::design::{
     Code, Diagnostic, ExprId, Loc, ObjectId, PathId, PulseLimits, PulseStyle,
-    PulseStyleDeclaration, Section, Severity,
+    PulseStyleDeclaration, Severity,
 };
 use crate::typing::scope::identifier_key;
 
@@ -101,7 +101,8 @@ impl Elaborator<'_> {
     /// `PATHPULSE$a$y = (2, 9)`, or of every path of the module,
     /// `PATHPULSE$ = 3`. One limit is both. It is no constant of the module,
     /// so nothing is declared under its name, which is declared once as that
-    /// of any specparam is.
+    /// of any specparam is. A range before the names of its declaration is
+    /// read, and gives no limit its width ([`Self::specparam_range`]).
     pub(super) fn pulse_specparam(
         &mut self,
         ctx: Ctx,
@@ -137,13 +138,12 @@ impl Elaborator<'_> {
             return;
         };
         let loc = self.name_loc(assign.syntax());
+        // A range before the names of the declaration is read as a
+        // specparam's is (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and no
+        // limit takes its width: the limits are the constant expressions
+        // written, delays of the module (IEEE 1800 §30.7.1).
         if let Some(range) = decl.syntax().child_node(DIMENSION) {
-            self.unsupported(
-                Section::Specify,
-                self.loc(&range),
-                "the range of a `PATHPULSE$` specparam",
-            );
-            return;
+            self.specparam_range(ctx, decl.syntax(), &range);
         }
         if let Some(&first) = declarations.pulses.names.get(name) {
             self.duplicate_object(name, loc, first);

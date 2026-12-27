@@ -1323,6 +1323,32 @@ impl Elaborator<'_> {
         constants.expression(expr, None).value
     }
 
+    /// The range a `specparam` declaration writes before its names, read in
+    /// the scope of the instance as the range of a specparam's type is
+    /// (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5): a bound is a constant
+    /// integer, and one that is not is reported at the bound with the code
+    /// `parameter`. `decl` is the declaration and `range` its dimension.
+    pub(super) fn specparam_range(
+        &mut self,
+        ctx: Ctx,
+        decl: &SyntaxNode,
+        range: &SyntaxNode,
+    ) -> param::ResolvedType {
+        let at = self.loc(range);
+        let mut constants = RangeConstants {
+            elaborator: self,
+            ctx,
+            at,
+            site: ConstantSite::SpecparamRange,
+            defining: None,
+        };
+        param::resolve_param_type(
+            &mut constants,
+            &param::ParamType::Written(decl.clone()),
+            range,
+        )
+    }
+
     fn literal_bound(&mut self, number: &SyntaxNode) -> Option<i64> {
         use iapyx_value::Sign;
         let (value, signed) = match self.number(number) {
@@ -1397,13 +1423,17 @@ pub(super) enum ConstantSite {
     /// The index of an instance or of a generate block in a hierarchical
     /// name (IEEE 1800 §23.6).
     InstanceSelect,
+    /// The range a `specparam` declaration writes before its names (IEEE
+    /// 1364-2005 §3.12; IEEE 1800 §6.20.5), read for a `PATHPULSE$`
+    /// specparam, whose limits take no width from it.
+    SpecparamRange,
 }
 
 impl ConstantSite {
     pub(super) fn code(self) -> Code {
         match self {
             Self::Range | Self::InstanceSelect => Code::Range,
-            Self::BlockParameter => Code::Parameter,
+            Self::BlockParameter | Self::SpecparamRange => Code::Parameter,
             Self::InputDefault | Self::OutputInitializer | Self::PortSelect => Code::Port,
             Self::PathTerminal | Self::PathDelay(_) => Code::Path,
             Self::CheckTerminal | Self::CheckConstant(_) => Code::TimingCheck,
@@ -1681,10 +1711,13 @@ impl Expressions for RangeConstants<'_, '_> {
     }
 
     fn unsupported_type(&mut self, node: &SyntaxNode, what: &str) {
-        // A parameter of a type this stage does not read is reported under
-        // the parameters, as the plan reports one, and not as a constant
-        // expression it cannot read.
-        if matches!(self.site, ConstantSite::BlockParameter) {
+        // A type this stage does not read is reported under the parameters,
+        // as the plan reports one, and not as a constant expression it
+        // cannot read.
+        if matches!(
+            self.site,
+            ConstantSite::BlockParameter | ConstantSite::SpecparamRange
+        ) {
             self.elaborator
                 .unsupported(Section::Parameters, self.elaborator.loc(node), what);
             return;

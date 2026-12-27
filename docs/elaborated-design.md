@@ -1052,8 +1052,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   Anything else is an error, and a declaration that is reported gives nothing
   to an instance: a name declared twice under the code `duplicate`, a terminal
   or an output nothing declares under `undeclared`, and what breaks a rule
-  of clause 30 under `path`. The range of a specparam declaration
-  that gives pulse limits is reported as not elaborated yet. Neither
+  of clause 30 under `path`. A range written before the names of a specparam
+  declaration that gives pulse limits, `specparam [3:0] PATHPULSE$a$y = (2, 9)`,
+  is read as the range of any specparam is, once per instance, and no limit
+  takes its width: the limits are the constant expressions written (IEEE
+  1364-2005 §3.12; IEEE 1800 §6.20.5). Neither
   reference applies a limit or a style, so
   [the standard decides](elaboration-coverage.md#where-the-references-disagree)
   what is an error.

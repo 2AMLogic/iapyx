@@ -4087,9 +4087,10 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
 /// with a range, reading a parameter each instance overrides and a specparam
 /// of the body, and elaboration declares it in each instance. With a path,
 /// a timing check, a pulse style declaration or a `PATHPULSE$` specparam
-/// beside it the references and elaboration read the block; a range before a
-/// `PATHPULSE$` specparam the references read and elaboration reports as not
-/// read. Both references refuse a specparam of a specify block that repeats
+/// beside it the three read the block, a range before a `PATHPULSE$`
+/// specparam too, which elaboration reads and gives no limit its width
+/// (`pulse_control_is_read_as_clause_30_7_gives_it_beside_the_references`).
+/// Both references refuse a specparam of a specify block that repeats
 /// the name of a specparam of the body or of a net, a specify block inside a generate
 /// block, and one in an interface, and elaboration refuses each, and the
 /// generate region it stands in when that region is itself in the block. Three
@@ -4101,8 +4102,6 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
 /// Verilog reads with a warning and Verilator and elaboration refuse.
 #[test]
 fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
-    const SECTION: &str =
-        " (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31) is not elaborated yet";
     const IN_GENERATE: &str = "a specify block may not be declared inside a generate block";
     const IN_KIND: &str = "a specify block may not be declared in";
     const READ: &str = "`t` is a specparam: its value is unavailable in this constant expression";
@@ -4114,15 +4113,12 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
         prints: &'static str,
     }
     /// What elaboration does with a program: reads it; refuses it with an
-    /// error at each `@`, whose `line:column` the rule follows; refuses it
-    /// with one error for each `@` and no other, a syntax error among them;
-    /// or reads it but for the items it names, each reported as not
-    /// elaborated yet.
+    /// error at each `@`, whose `line:column` the rule follows; or refuses it
+    /// with one error for each `@` and no other, a syntax error among them.
     enum Ours {
         Read,
         Refuses(&'static str),
         Reports(&'static [&'static str]),
-        Unread(&'static [&'static str]),
     }
     const READS: Reference = Reference {
         refuses: false,
@@ -4257,7 +4253,7 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
                 "endmodule\n",
             ),
             Language::SystemVerilog,
-            Ours::Unread(&["the range of a `PATHPULSE$` specparam"]),
+            Ours::Read,
             READS,
             READS,
         ),
@@ -4499,27 +4495,6 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
                     ));
                 }
             }
-            Ours::Unread(items) => match result {
-                Err(error) => {
-                    let reported = error.lines().collect::<Vec<_>>();
-                    let complete = reported.len() == items.len()
-                        && reported
-                            .iter()
-                            .all(|line| line.contains("is not elaborated yet"))
-                        && items
-                            .iter()
-                            .all(|item| error.contains(&format!("{item}{SECTION}")));
-                    if !complete {
-                        failures.push(format!(
-                            "specify block case {index}: iapyx reports otherwise than the unread \
-                             items {items:?}: {error}"
-                        ));
-                    }
-                }
-                Ok(lines) => failures.push(format!(
-                    "specify block case {index}: iapyx read the program whole: {lines:?}"
-                )),
-            },
         }
         let source = work.path().join(format!(
             "case{index}.{}",
@@ -5093,6 +5068,13 @@ fn module_paths_are_read_as_clause_30_gives_them_beside_the_references() {
 /// pulse style or a showcancelled declaration after a path to its output
 /// (§30.7.4.1, §30.7.4.2). A specparam that names other than the first
 /// terminals of a path is ignored by all three (§30.7.1).
+///
+/// A range before the names of a `PATHPULSE$` specparam,
+/// `specparam [3:0] PATHPULSE$a$y = (2, 9)`, the three read, in the block
+/// and in the body of the module, and elaboration gives no limit its width
+/// (§3.12; IEEE 1800 §6.20.5). A bound of it that is no constant integer is
+/// refused by Verilator, in the body of the module, and by elaboration,
+/// as the range of any specparam is; Icarus Verilog reads it.
 #[test]
 fn pulse_control_is_read_as_clause_30_7_gives_it_beside_the_references() {
     enum Ours {
@@ -5155,6 +5137,43 @@ fn pulse_control_is_read_as_clause_30_7_gives_it_beside_the_references() {
             Ours::Holds(&["(a => y) = (10) ((3 + 1) * 2)"]),
             SILENT,
             IGNORED,
+        ),
+        (
+            "(a => y) = 12; (b => y) = 10;\n\
+             specparam [3:0] PATHPULSE$a$y = (2, 9), PATHPULSE$ = 3;",
+            Ours::Holds(&["(a => y) = (12) (2, 9)", "(b => y) = (10) (3)"]),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "endspecify specparam [3:0] PATHPULSE$a$y = (1, 2);\n\
+             specify (a => y) = 5; (b => y) = 6;",
+            Ours::Holds(&["(a => y) = (5) (1, 2)", "(b => y) = (6)"]),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "endspecify specparam [@a:0] PATHPULSE$ = (1, 2);\n\
+             specify (a => y) = 5;",
+            Ours::Refuses(
+                "`a` is a variable: a constant expression may only read parameters, localparams, \
+                 specparams",
+            ),
+            SILENT,
+            (
+                false,
+                "Expecting expression to be constant, but variable isn't const: 'a'",
+            ),
+        ),
+        (
+            "endspecify specparam [@2.5:0] PATHPULSE$a$y = (1, 2);\n\
+             specify (a => y) = 5;",
+            Ours::Refuses("`real` is not an integer"),
+            SILENT,
+            (
+                false,
+                "Value too wide for 32-bits expected in this context 2.5",
+            ),
         ),
         (
             "(a => y) = 10; specparam PATHPULSE$ = (3, 4) @+ 7;",

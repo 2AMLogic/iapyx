@@ -9889,7 +9889,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  import \"DPI-C\" function void f();\n",
         "  constraint other::c { x > 0; }\n",
         "  wire [3:0] r [0:$shortrealtobits(4)];\n",
-        "  specify specparam [1:0] PATHPULSE$ = 1; endspecify\n",
+        "  specify $setup(u.a, posedge u.b, 1); endspecify\n",
         "  parameter struct packed { logic a; } S = 1;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
         "  task tsk; input a; $display(a); endtask\n",
@@ -11273,10 +11273,10 @@ fn a_specparam_of_a_specify_block_is_declared_in_each_instance() {
 }
 
 /// What elaboration does not read of a specify block is reported where it
-/// stands, with the section of the specify blocks: the range of a
-/// `PATHPULSE$` specparam and a hierarchical name as the signal of a timing
-/// check. The rest of the block and of the design is read, its paths, its
-/// timing checks and its pulse styles among it.
+/// stands, with the section of the specify blocks: a hierarchical name as
+/// the signal of a timing check. The rest of the block and of the design is
+/// read, its paths, its timing checks, its pulse styles and the range of a
+/// `PATHPULSE$` specparam among it.
 #[test]
 fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
     let found = systemverilog(concat!(
@@ -11312,11 +11312,7 @@ fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
         .collect();
     assert_eq!(
         unread,
-        [
-            "top.sv:4:15: the range of a `PATHPULSE$` specparam",
-            "top.sv:11:12: a hierarchical name as a signal of a timing check",
-        ]
-        .map(str::to_owned),
+        ["top.sv:11:12: a hierarchical name as a signal of a timing check"].map(str::to_owned),
         "{}",
         found.render()
     );
@@ -11339,6 +11335,17 @@ fn the_unread_items_of_a_specify_block_are_reported_where_they_stand() {
             "if (b) (a => y) = (t)",
             "(b *> y) = (1, 2)"
         ]
+    );
+    // The range before the specparam gives its limits nothing: they are the
+    // expressions written.
+    let limits: Vec<Option<String>> = found
+        .design
+        .paths_of(instance(&found, "top"))
+        .map(|id| found.design.pulse_limits_text(id))
+        .collect();
+    assert_eq!(
+        limits,
+        [Some("(1, 2)".to_owned()), Some("(1, 2)".to_owned()), None]
     );
     assert_eq!(
         timing_checks(&found, "top"),
@@ -11933,24 +11940,87 @@ fn a_dollar_sign_in_a_port_name_is_part_of_the_name_a_pulse_limit_gives() {
     );
 }
 
-/// The range of a specparam declaration gives its values their type (IEEE
-/// 1800-2017 §6.20.5); what it does to the limits of a `PATHPULSE$`
-/// specparam is not read yet, and is reported at the range.
+/// The range a `specparam` declaration writes before a `PATHPULSE$`
+/// specparam is read as the range of any specparam is (IEEE 1364-2005
+/// §3.12; IEEE 1800 §6.20.5): its bounds are constant integers, read once
+/// per instance with the parameters of that instance. No limit takes its
+/// width: the limits are the constant expressions written (IEEE 1800
+/// §30.7.1). Icarus Verilog 13.0 reads the range and Verilator 5.054 ignores
+/// the specify block (`elaboration_differential.rs`).
 #[test]
-fn the_range_of_a_pathpulse_specparam_is_reported_as_not_read() {
-    let found = plain(
-        "module top(input a, output y); specify specparam [3:0] PATHPULSE$ = (1, 2); (a => y) = 5; endspecify endmodule\n",
-    );
-    assert_eq!(
-        problems(&found, Severity::Error),
-        [format!(
-            "top.v:1:50: the range of a `PATHPULSE$` specparam ({}) is not elaborated yet",
-            Section::Specify.citation()
-        )],
-        "{}",
-        found.render()
-    );
-    assert!(!found.design.is_complete());
+fn the_range_of_a_pathpulse_specparam_is_read_and_sizes_no_limit() {
+    let limits = |found: &Elaborated, path: &str| -> Vec<Option<String>> {
+        found
+            .design
+            .paths_of(instance(found, path))
+            .map(|id| found.design.pulse_limits_text(id))
+            .collect()
+    };
+    let found = plain(concat!(
+        "module leaf(input a, b, output y);\n",
+        "  parameter W = 3;\n",
+        "  specparam [W:0] PATHPULSE$a$y = (1, 2);\n",
+        "  specify\n",
+        "    specparam [W-1:0] PATHPULSE$ = (t, 4), t = 1;\n",
+        "    (a => y) = 5;\n",
+        "    (b => y) = 6;\n",
+        "  endspecify\n",
+        "endmodule\n",
+        "module top(input a, b, output y, z);\n",
+        "  leaf u(a, b, y);\n",
+        "  leaf #(7) v(a, b, z);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for path in ["top.u", "top.v"] {
+        assert_eq!(
+            limits(&found, path),
+            [Some("(1, 2)".to_owned()), Some("(t, 4)".to_owned())]
+        );
+    }
+    // A bound that is not a constant integer is an error at the bound with
+    // the code `parameter`, as the range of any specparam is, and the limits
+    // are still read.
+    for (bound, message) in [
+        (
+            "w",
+            "`w` is a variable: a constant expression may only read parameters, localparams, \
+             specparams, genvars and the members of enums",
+        ),
+        ("2.5", "`real` is not an integer"),
+        (
+            "t",
+            "`t` is a specparam: its value is unavailable in this constant expression",
+        ),
+    ] {
+        let found = plain(&format!(
+            "module top(input a, output y);\n  wire [3:0] w;\n  specparam [3:0] t = 1;\n  \
+             specparam [{bound}:0] PATHPULSE$ = (1, 2);\n  specify (a => y) = 5; endspecify\n\
+             endmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.v:4:14: {message}")],
+            "{bound}: {}",
+            found.render()
+        );
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.code == Code::Parameter),
+            "{bound}: {}",
+            found.render()
+        );
+        assert!(found.has_errors(), "{bound}: {}", found.render());
+        assert_eq!(
+            limits(&found, "top"),
+            [Some("(1, 2)".to_owned())],
+            "{bound}: {}",
+            found.render()
+        );
+    }
 }
 
 /// A pulse style and a showcancelled declaration (IEEE 1800-2017 §30.7.4)
