@@ -12,24 +12,24 @@ use iapyx_syntax::{Language, SyntaxKind, SyntaxNode};
 /// value is bound with no value (a constant expression may not read it), and
 /// a function, a typedef or an enum is registered under its name.
 pub fn scope_of(decls: &str) -> MapScope {
-    fixture(decls, Language::Verilog2005)
+    fixture_with_header("", "", decls, Language::Verilog2005)
 }
 
 /// [`scope_of`] for declarations read as IEEE 1800.
 pub fn scope_of_sv(decls: &str) -> MapScope {
-    fixture(decls, Language::SystemVerilog)
+    fixture_with_header("", "", decls, Language::SystemVerilog)
 }
 
 /// [`scope_of`] for a module whose header lists `ports` (IEEE 1364-2005
 /// §12.3.3): the ports are declared in the scope before the items of the body.
 pub fn scope_of_ports(ports: &str, decls: &str) -> MapScope {
-    fixture_with_ports(ports, decls, Language::Verilog2005)
+    fixture_with_header("", ports, decls, Language::Verilog2005)
 }
 
 /// [`scope_of_sv`] for a module whose header lists `ports` (IEEE 1800-2017
 /// §23.2.2): the ports are declared in the scope before the items of the body.
 pub fn scope_of_sv_ports(ports: &str, decls: &str) -> MapScope {
-    fixture_with_ports(ports, decls, Language::SystemVerilog)
+    fixture_with_header("", ports, decls, Language::SystemVerilog)
 }
 
 /// [`scope_of`] for a module whose header lists `params` in its `#( ... )`
@@ -44,14 +44,6 @@ pub fn scope_of_params(params: &str, ports: &str, decls: &str) -> MapScope {
 /// ports are declared in the scope before the items of the body.
 pub fn scope_of_sv_params(params: &str, ports: &str, decls: &str) -> MapScope {
     fixture_with_header(params, ports, decls, Language::SystemVerilog)
-}
-
-fn fixture(decls: &str, language: Language) -> MapScope {
-    fixture_with_header("", "", decls, language)
-}
-
-fn fixture_with_ports(ports: &str, decls: &str, language: Language) -> MapScope {
-    fixture_with_header("", ports, decls, language)
 }
 
 fn fixture_with_header(params: &str, ports: &str, decls: &str, language: Language) -> MapScope {
