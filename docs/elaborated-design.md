@@ -91,7 +91,23 @@ A continuous assignment is one process per statement, holding each of its
 declaration assignment (`wire w = a;`, `reg r = 0;`) is a continuous
 assignment for a net (IEEE 1364-2005 §6.1). A variable declaration
 uses `Construct::VariableInit` so the kernel can apply its assignment
-before starting procedural blocks (see [scheduling §S4](specs/scheduling.md#s4-initial-values-before-any-process--standard)). The value of a variable initializer, of the initializer of a `for` header's declaration and of a blocking or a nonblocking assignment shall be assignment-compatible with the type of the target (IEEE 1800 §6.22, §7.6): the type of the target is read from the lowered object, an element or a slice of an unpacked array, and the type of the value by the typing layer's evaluator in the scope of the assignment, which also reports a type error inside the value that lowering does not, such as a select of a `real` or an unpacked array as an operand of a concatenation. A scalar into an unpacked array, an unpacked array into a scalar and arrays of different lengths are errors at the value, and the statement or the initializer is held as it is written. A call the evaluator cannot read as a constant function has the type its function returns, and what the evaluator reports of the callee's own declarations stays with the callee. Braces whose value is assigned to an unpacked array are an unpacked array concatenation (IEEE 1800 §10.10), reported as not elaborated yet and not lowered as a concatenation of bits. A gate instantiation is one instance of the gate's built-in
+before starting procedural blocks (see [scheduling §S4](specs/scheduling.md#s4-initial-values-before-any-process--standard)). The value of a variable initializer, of the initializer of a `for` header's declaration and of a blocking or a nonblocking assignment shall be assignment-compatible with the type of the target (IEEE 1800 §6.22, §7.6): the type of the target is read from the lowered object, an element or a slice of an unpacked array, and the type of the value by the typing layer's evaluator in the scope of the assignment, which also reports a type error inside the value that lowering does not, such as a select of a `real` or an unpacked array as an operand of a concatenation. A scalar into an unpacked array, an unpacked array into a scalar and arrays of different lengths are errors at the value, and the statement or the initializer is held as it is written.
+
+A procedural or continuous assignment target consumes one dimension per select
+(IEEE 1800 §11.5.1), starting with unpacked dimensions, then packed dimensions.
+An integer atom allows one more select for its bits (§7.4.1). Thus
+`pk[1][2][0]` for `logic [1:0][3:0] pk` and `v[1][0]` for `logic [3:0] v`
+are errors at the target. A hierarchical target is checked once its name
+resolves.
+
+Indexing a `string` selects a byte (§6.16). As in a constant function,
+iapyx accepts assignments to a bit or part of that byte, such as
+`s[0][0] = 0;` and `s[1][3:0] += 3;`. Icarus Verilog 13.0 rejects both
+writes. Verilator 5.054 accepts both during linting. The
+[differential test record](elaboration-coverage/disagreements/1168-string-byte-writes.md)
+gives the cases and their results.
+
+A call the evaluator cannot read as a constant function has the type its function returns, and what the evaluator reports of the callee's own declarations stays with the callee. Braces whose value is assigned to an unpacked array are an unpacked array concatenation (IEEE 1800 §10.10), reported as not elaborated yet and not lowered as a concatenation of bits. A gate instantiation is one instance of the gate's built-in
 definition and one process per instance, with the gate's drive strength
 and delay on the process and its terminals, in order, on the instance.
 
