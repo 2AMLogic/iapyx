@@ -2127,13 +2127,18 @@ impl Elaborator<'_> {
                 if indices <= selectable {
                     return;
                 }
+                // Quoted from the source: `expr_text` recurses once for
+                // each select, and their number is not bounded. A target
+                // written over several lines is joined into one.
+                let loc = self.design().expr(expr).loc;
+                let target = self.design().sources().text(loc).unwrap_or(&object.name);
                 let message = format!(
                     "`{}` selects {indices} dimension{} of `{}`, which allows {selectable}",
-                    self.design().expr_text(expr),
+                    target.replace(['\r', '\n'], " "),
                     if indices == 1 { "" } else { "s" },
                     object.name,
                 );
-                self.error(Code::Assignment, self.design().expr(expr).loc, message);
+                self.error(Code::Assignment, loc, message);
             }
             _ => {}
         }

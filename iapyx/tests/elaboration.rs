@@ -5435,6 +5435,27 @@ fn a_select_of_an_unread_assignment_target_type_reports_only_the_type_errors() {
     );
 }
 
+/// The diagnostic quotes the target from the source, so the indices keep
+/// their spelling, and a target written over several lines stays on one.
+#[test]
+fn an_over_indexed_target_is_quoted_as_written() {
+    for (target, quoted) in [
+        ("v [ 1'b1 ][(0)]", "v [ 1'b1 ][(0)]"),
+        ("v[1]\n[0]", "v[1] [0]"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; logic [3:0] v; initial {target} = 1'b1; endmodule"
+        ));
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert_eq!(
+            error.message,
+            format!("`{quoted}` selects 2 dimensions of `v`, which allows 1")
+        );
+    }
+}
+
 #[test]
 fn instance_arrays_use_the_result_width_of_a_call_with_an_unpacked_slice() {
     let source = "module top;
