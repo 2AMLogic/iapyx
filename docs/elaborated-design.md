@@ -531,6 +531,21 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   including through a nested call, is read. When a `defparam` changes the
   hierarchy, function uses come from the final hierarchy and from resolving
   the targets and values of the applied overrides.
+- **`defparam` dependencies.** The hierarchy is elaborated once with the
+  defparams collected, and then again with their values applied; a value is
+  read in the scope the defparam stands in, as a constant expression of the
+  parameters there (IEEE 1364-2005 §12.2.1; IEEE 1800 §23.10.2). After each
+  pass the defparams are resolved again in the hierarchy the pass left, and
+  a value that changed is applied in another pass, until none changes: a
+  defparam whose value reads a parameter another defparam sets takes the
+  final value of that parameter, `defparam m.P = 7;` with `defparam u.W =
+  P + 1;` in `m` giving `W = 8`, as both references read it. A defparam in
+  a scope the defparams removed keeps the target and the value it had. A
+  cycle of defparams, each reading a parameter another sets, directly or
+  through a parameter, is an error with code `parameter` at each defparam
+  of the cycle, `` `P` is defined in terms of itself: a recursive parameter
+  reference `` (IEEE 1364-2005 §12.2.2); a defparam that only reads a
+  parameter of the cycle reports nothing.
 - **Tasks and functions.** A task or a function declared in a module, or in
   a generate block, is a subroutine of each instance (IEEE 1364-2005
   clause 10; IEEE 1800 clause 13). Its name shares the namespace of the
