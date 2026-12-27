@@ -99,9 +99,8 @@ tests by iapyx, for 14 by Icarus Verilog 13.0 and for 16 by Verilator 5.054.
   where the name stands, so the rejection is for the standard's reason and
   not because a name is unknown.
 - The selection holds no test of `defparam` or of a generate construct, so
-  the rows of the coverage table that cover them, the chained-`defparam`
-  limitation included, are measured by `tests/elaboration_differential.rs`
-  and not here.
+  the rows of the coverage table that cover them are measured by
+  `tests/elaboration_differential.rs` and not here.
 
 ## Where the tools disagree
 

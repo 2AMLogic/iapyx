@@ -15582,9 +15582,11 @@ endmodule",
         "{}",
         found.render()
     );
+    // `scale(ORIGINAL)` is read once `defparam ORIGINAL = 0` is applied, as
+    // Icarus Verilog 13.0 reads it: 3 * 0 in the eight bits `W` gives.
     assert!(matches!(
         &found.design.object(object(&found, "top.inst[1].P")).kind,
-        ObjKind::Param { value: Some(value), .. } if value == &Const::int(6, 8, false)
+        ObjKind::Param { value: Some(value), .. } if value == &Const::int(0, 8, false)
     ));
 }
 
@@ -26881,6 +26883,245 @@ fn a_defparam_does_not_reach_a_parameter_of_a_block() {
         value_of(&found, "upper.t.blk.N"),
         Some(Const::int(2, 32, true))
     );
+}
+
+/// A `defparam` whose value reads a parameter another `defparam` sets is
+/// read again once that one is applied, until no value changes: the value
+/// is the constant expression it is in the hierarchy the defparams leave
+/// (IEEE 1364-2005 §12.2.1; IEEE 1800 §23.10.2). Icarus Verilog 13.0 and
+/// Verilator read `top.m.u W=9` for this design.
+#[test]
+fn a_defparam_that_reads_a_parameter_another_defparam_sets_is_read_again() {
+    let source = concat!(
+        "module leaf #(parameter W = 1, parameter V = W * 2);\n",
+        "  initial $display(\"%m W=%0d V=%0d\", W, V);\n",
+        "endmodule\n",
+        "module mid #(parameter P = 1, parameter R = P + 1);\n",
+        "  leaf u();\n",
+        "  defparam u.W = R + 1;\n",
+        "  initial $display(\"%m P=%0d R=%0d\", P, R);\n",
+        "endmodule\n",
+        "module top;\n",
+        "  mid m();\n",
+        "  defparam m.P = 7;\n",
+        "endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        assert!(
+            problems(&found, Severity::Error).is_empty(),
+            "{}",
+            found.render()
+        );
+        for (path, value) in [
+            ("top.m.P", 7),
+            ("top.m.R", 8),
+            ("top.m.u.W", 9),
+            ("top.m.u.V", 18),
+        ] {
+            assert_eq!(
+                value_of(&found, path),
+                Some(Const::int(value, 32, true)),
+                "{path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_defparam_prefers_a_child_to_its_same_named_enclosing_instance() {
+    let source = "module m3; parameter P = 0; endmodule
+module m2; parameter P = 0; m3 u(); defparam u.P = P + 1; endmodule
+module m1; parameter P = 0; m2 u(); defparam u.P = P + 1; endmodule
+module m0; parameter P = 0; m1 u(); defparam u.P = P + 1; endmodule
+module top; m0 u0(); defparam u0.P = 1; endmodule
+";
+    for found in [plain(source), systemverilog(source)] {
+        assert!(!found.has_errors(), "{}", found.render());
+        for (path, value) in [
+            ("top.u0.P", 1),
+            ("top.u0.u.P", 2),
+            ("top.u0.u.u.P", 3),
+            ("top.u0.u.u.u.P", 4),
+        ] {
+            assert_eq!(
+                value_of(&found, path),
+                Some(Const::int(value, 32, true)),
+                "{path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_defparam_can_target_its_enclosing_instance_with_a_same_named_generate_block() {
+    let source = "module middle;
+  parameter P = 0;
+  if (P) begin : u
+    localparam Q = 2;
+  end
+  defparam u.P = 1;
+endmodule
+module top;
+  middle u();
+endmodule
+";
+    for found in [plain(source), systemverilog(source)] {
+        assert!(!found.has_errors(), "{}", found.render());
+        assert_eq!(value_of(&found, "top.u.P"), Some(Const::int(1, 32, true)));
+        assert_eq!(value_of(&found, "top.u.u.Q"), Some(Const::int(2, 32, true)));
+    }
+}
+
+/// The values settle through the parameters of one scope, through a loop
+/// generate block and into a branch another defparam of the design creates.
+/// Icarus Verilog 13.0 prints `W=7` and `W=8` for the loop and `W=3` for
+/// the branch.
+#[test]
+fn defparam_values_settle_through_a_scope_a_loop_and_a_branch_they_create() {
+    let source = concat!(
+        "module leaf #(parameter W = 1);\n",
+        "  initial $display(\"%m W=%0d\", W);\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter P = 1, Q = 10;\n",
+        "  leaf u1(), u2();\n",
+        "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+        "    leaf u();\n",
+        "    defparam u.W = P + i;\n",
+        "  end\n",
+        "  if (P > 5) begin : h leaf u3(); end\n",
+        "  defparam u1.W = P + 1;\n",
+        "  defparam u2.W = Q + P;\n",
+        "  defparam h.u3.W = 3;\n",
+        "  defparam P = 7;\n",
+        "  defparam Q = P;\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(source);
+    {
+        assert!(
+            problems(&found, Severity::Error).is_empty(),
+            "{}",
+            found.render()
+        );
+        for (path, value) in [
+            ("top.P", 7),
+            ("top.Q", 7),
+            ("top.u1.W", 8),
+            ("top.u2.W", 14),
+            ("top.g[0].u.W", 7),
+            ("top.g[1].u.W", 8),
+            ("top.h.u3.W", 3),
+        ] {
+            assert_eq!(
+                value_of(&found, path),
+                Some(Const::int(value, 32, true)),
+                "{path}"
+            );
+        }
+    }
+}
+
+/// A generate block can leave the hierarchy while a chain of defparams
+/// settles and return once it has: a defparam in it is read again, as Icarus
+/// Verilog 13.0 reads it. `A == B` holds at first, fails once `A` is set and
+/// `B` is not yet, and holds again.
+#[test]
+fn a_defparam_in_a_scope_that_leaves_and_returns_is_read_again() {
+    let source = concat!(
+        "module leaf #(parameter W = 0);\n",
+        "  initial $display(\"%m W=%0d\", W);\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter K = 0, A = 0, B = 0;\n",
+        "  defparam K = 1;\n",
+        "  defparam A = K;\n",
+        "  defparam B = A;\n",
+        "  if (A == B) begin : h\n",
+        "    leaf u();\n",
+        "    defparam u.W = B + 1;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        assert!(
+            problems(&found, Severity::Error).is_empty(),
+            "{}",
+            found.render()
+        );
+        assert_eq!(value_of(&found, "top.h.u.W"), Some(Const::int(2, 32, true)));
+    }
+}
+
+/// A cycle of defparams, each setting a parameter another reads, directly
+/// or through a parameter, is a recursive parameter reference at each of
+/// the cycle (IEEE 1364-2005 §12.2.2), as Icarus Verilog 13.0 reports
+/// `Recursive parameter reference found involving P`. A defparam that only
+/// reads a parameter of the cycle is none.
+#[test]
+fn a_cycle_of_defparams_is_a_recursive_parameter_reference() {
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P = 1;\n",
+                "  defparam P = P + 1;\n",
+                "endmodule\n",
+            ),
+            vec!["3:12: `P"],
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P = 1, Q = 2;\n",
+                "  defparam P = Q + 1;\n",
+                "  defparam Q = P + 1;\n",
+                "endmodule\n",
+            ),
+            vec!["3:12: `P", "4:12: `Q"],
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  parameter P = 1, Q = 2, R = Q + 1;\n",
+                "  defparam P = R;\n",
+                "  defparam Q = P + 1;\n",
+                "endmodule\n",
+            ),
+            vec!["3:12: `P", "4:12: `Q"],
+        ),
+        (
+            concat!(
+                "module leaf #(parameter W = 1);\n",
+                "  initial $display(\"%m W=%0d\", W);\n",
+                "endmodule\n",
+                "module top;\n",
+                "  parameter P = 1, Q = 2;\n",
+                "  leaf u1(), u2();\n",
+                "  defparam P = Q + 1;\n",
+                "  defparam Q = P + 1;\n",
+                "  defparam u1.W = P;\n",
+                "  defparam u2.W = Q;\n",
+                "endmodule\n",
+            ),
+            vec!["7:12: `P", "8:12: `Q"],
+        ),
+    ];
+    let tail = "` is defined in terms of itself: a recursive parameter reference";
+    for (source, reported) in cases {
+        for (found, file) in [(plain(source), "top.v"), (systemverilog(source), "top.sv")] {
+            let expected: Vec<String> = reported
+                .iter()
+                .map(|start| format!("{file}:{start}{tail}"))
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                expected,
+                "{}",
+                found.render()
+            );
+        }
+    }
 }
 
 /// A `defparam` whose target starts at `$root` is of the standard (IEEE

@@ -6,7 +6,7 @@
 
 pub(super) mod const_fn;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode, GenerateKind, Item};
 use iapyx_syntax::syntax_kind::SyntaxKind::*;
@@ -48,6 +48,8 @@ struct ParamState {
     resolving: bool,
     /// Calls needed to produce the cached value and type in the first pass.
     ran: HashSet<Loc>,
+    /// The parameters its value and type read, as `ran` is the calls.
+    reads: Vec<(ScopeId, usize)>,
     /// The subset needed when a defparam reads only the target's type.
     type_calls: Vec<Loc>,
 }
@@ -63,6 +65,7 @@ impl ParamState {
             resolved: None,
             resolving: false,
             ran: HashSet::new(),
+            reads: Vec::new(),
             type_calls: Vec::new(),
         }
     }
@@ -120,6 +123,18 @@ impl SpecparamState {
 /// two-state, read where the `defparam` is.
 type DefparamValue = (usize, Value, bool);
 
+/// The target and value a resolution gives the defparam of `index`.
+fn defparam_assignment(
+    values: &BTreeMap<Vec<ScopeSegment>, BTreeMap<String, DefparamValue>>,
+    index: usize,
+) -> Option<(&[ScopeSegment], &str, &DefparamValue)> {
+    values.iter().find_map(|(path, params)| {
+        params.iter().find_map(|(name, value)| {
+            (value.0 == index).then_some((path.as_slice(), name.as_str(), value))
+        })
+    })
+}
+
 #[derive(Clone)]
 enum Given {
     Instance {
@@ -175,6 +190,12 @@ struct Defparam {
     /// Calls used by the target indices and the value, retained if applied.
     ran: HashSet<Loc>,
     scope: ScopeId,
+    /// Whether the scope it stands in is gone from the hierarchy the last
+    /// pass built: while it is, it keeps the target and the value it had.
+    gone: bool,
+    /// The parameters its value read, by absolute path and name, through the
+    /// parameters those read in turn, at the last resolution.
+    reads: BTreeSet<(Vec<ScopeSegment>, String)>,
     /// Whether the target starts at `$root` (IEEE 1800 §23.3.1): its first
     /// name is a top-level instance, and no scope is searched upward.
     from_root: bool,
@@ -309,27 +330,101 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         applying: false,
         depth: 0,
         ran: HashSet::new(),
+        reads: Vec::new(),
     };
     builder.pass(design, roots);
     // The scope each defparam stands in, once the defparams are applied.
     let mut defparam_scopes = Vec::new();
     if !builder.defparams.is_empty() {
-        let written_in: Vec<Vec<ScopeSegment>> = builder
+        // A defparam's value is read in the hierarchy as the defparams of
+        // the pass before left it, so a value that reads a parameter another
+        // defparam sets is read again once that one is applied, until the
+        // values no longer change (IEEE 1364-2005 §12.2.1).
+        let written_in: Vec<(Vec<ScopeSegment>, Option<SyntaxNode>)> = builder
             .defparams
             .iter()
-            .map(|defparam| builder.scope_key(defparam.scope))
+            .map(|defparam| {
+                (
+                    builder.scope_key(defparam.scope),
+                    builder.scopes[defparam.scope].scope.node.clone(),
+                )
+            })
             .collect();
-        builder.resolve_defparams(design);
-        builder.diagnostics.clear();
-        builder.ran.clear();
+        let mut scopes: BTreeMap<Vec<ScopeSegment>, ScopeId>;
+        let mut values = builder.resolve_defparams(design);
         builder.applying = true;
-        builder.pass(design, roots);
-        let scopes: BTreeMap<Vec<ScopeSegment>, ScopeId> = (0..builder.scopes.len())
-            .map(|id| (builder.scope_key(id), id))
-            .collect();
+        let mut rounds = 0usize;
+        loop {
+            builder.diagnostics.clear();
+            builder.ran.clear();
+            builder.applied.clear();
+            builder.pass(design, roots);
+            scopes = (0..builder.scopes.len())
+                .map(|id| (builder.scope_key(id), id))
+                .collect();
+            // A defparam stands in the scope of its path and its construct of
+            // the new hierarchy; one whose scope is gone keeps what it had. A
+            // later pass can bring the scope back, once a chain has settled,
+            // and then the defparam is read again.
+            for (defparam, (key, node)) in builder.defparams.iter_mut().zip(&written_in) {
+                match scopes
+                    .get(key)
+                    .filter(|&id| builder.scopes[*id].scope.node == *node)
+                {
+                    Some(id) => {
+                        defparam.scope = *id;
+                        defparam.gone = false;
+                    }
+                    None => defparam.gone = true,
+                }
+            }
+            let recursive = builder.recursive_defparams();
+            let again = builder.resolve_defparams(design);
+            rounds += 1;
+            let has_cycle = !recursive.is_empty();
+            if !has_cycle {
+                if again == values {
+                    break;
+                }
+                // Allow one pass per defparam to propagate an acyclic chain
+                // and one more to check that its assignments have settled.
+                if rounds <= builder.defparams.len() {
+                    values = again;
+                    continue;
+                }
+            }
+            let reported = if has_cycle {
+                recursive
+            } else {
+                (0..builder.defparams.len())
+                    .filter(|&index| {
+                        defparam_assignment(&values, index) != defparam_assignment(&again, index)
+                    })
+                    .collect()
+            };
+            builder.defparam_values = values;
+            for index in reported {
+                let defparam = &builder.defparams[index];
+                let message = if has_cycle {
+                    let name = defparam
+                        .segments
+                        .last()
+                        .map_or("", |segment| segment.identifier.as_str());
+                    param::recursive_reference(name)
+                } else {
+                    "the defparam target or value did not settle during elaboration".to_owned()
+                };
+                builder.diagnostics.push(Diagnostic::error(
+                    Code::Parameter,
+                    loc(defparam.file, defparam.node.text_range()),
+                    message,
+                ));
+            }
+            break;
+        }
         defparam_scopes = written_in
             .iter()
-            .map(|key| scopes.get(key).copied())
+            .map(|(key, _)| scopes.get(key).copied())
             .collect();
         let applied = builder.applied.clone();
         let unapplied: Vec<(SyntaxNode, usize, String)> = builder
@@ -766,6 +861,8 @@ struct Builder {
     /// The functions checked by a constant expression, so that elaboration reads
     /// a function declaration it called and reports one it did not.
     ran: HashSet<Loc>,
+    /// The parameters read while the hierarchy is built, by scope and index.
+    reads: Vec<(ScopeId, usize)>,
 }
 
 impl Builder {
@@ -871,6 +968,17 @@ impl Builder {
         (result, std::mem::replace(&mut self.ran, outer))
     }
 
+    /// Isolate the parameters one computation reads, as [`Self::collect_calls`]
+    /// isolates its calls.
+    fn collect_reads<T>(
+        &mut self,
+        evaluate: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Vec<(ScopeId, usize)>) {
+        let outer = std::mem::take(&mut self.reads);
+        let result = evaluate(self);
+        (result, std::mem::replace(&mut self.reads, outer))
+    }
+
     fn resolve(
         &mut self,
         design: &super::Plan,
@@ -879,15 +987,20 @@ impl Builder {
         at: Option<&SyntaxNode>,
     ) {
         if self.scopes[scope].params[index].resolved.is_none() {
-            if self.applying {
-                self.resolve_parameter(design, scope, index, at);
-            } else {
-                let (_, ran) = self
-                    .collect_calls(|builder| builder.resolve_parameter(design, scope, index, at));
-                self.scopes[scope].params[index].ran = ran;
-            }
+            let (_, reads) = self.collect_reads(|builder| {
+                if builder.applying {
+                    builder.resolve_parameter(design, scope, index, at);
+                } else {
+                    let (_, ran) = builder.collect_calls(|builder| {
+                        builder.resolve_parameter(design, scope, index, at)
+                    });
+                    builder.scopes[scope].params[index].ran = ran;
+                }
+            });
+            self.scopes[scope].params[index].reads = reads;
         }
         self.ran.extend(&self.scopes[scope].params[index].ran);
+        self.reads.push((scope, index));
     }
 
     fn resolve_parameter(
@@ -2619,6 +2732,8 @@ impl Builder {
             self.defparams.push(Defparam {
                 ran,
                 scope,
+                gone: false,
+                reads: BTreeSet::new(),
                 from_root,
                 segments,
                 names,
@@ -2652,7 +2767,19 @@ impl Builder {
     fn first_defparam_scope(&self, start: ScopeId, first: &ScopeSegment) -> Option<ScopeId> {
         let mut external = None;
         for id in std::iter::successors(Some(start), |&id| self.scopes[id].scope.parent) {
-            for &candidate in std::iter::once(&id).chain(&self.scopes[id].scope.children) {
+            let scope = &self.scopes[id].scope;
+            // A local instance declaration hides the same name reached by
+            // searching upward (IEEE 1800 §23.8). A same-named generate
+            // block still allows a path through the enclosing instance.
+            if scope.segment.matches(first) {
+                let child = self.children_named(id, first).filter(|&child| {
+                    matches!(self.scopes[child].scope.kind, ScopeKind::Instance { .. })
+                });
+                if child.is_some() {
+                    return child;
+                }
+            }
+            for &candidate in std::iter::once(&id).chain(&scope.children) {
                 let scope = &self.scopes[candidate].scope;
                 if scope.segment.matches(first) {
                     if !scope.is_unnamed_generate() {
@@ -2719,12 +2846,31 @@ impl Builder {
     }
 
     /// Finds the scope each defparam names and records its value by absolute
-    /// target.
-    fn resolve_defparams(&mut self, design: &super::Plan) {
-        let mut found: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
+    /// target, read where the defparam stands in the hierarchy as it stands,
+    /// and gives the values for the next pass (IEEE 1364-2005 §12.2.1; IEEE
+    /// 1800 §23.10.2). A defparam whose scope is gone from the design keeps
+    /// the target and the value it had.
+    fn resolve_defparams(
+        &mut self,
+        design: &super::Plan,
+    ) -> BTreeMap<Vec<ScopeSegment>, BTreeMap<String, DefparamValue>> {
+        let mut found = std::mem::take(&mut self.defparam_values);
+        let mut targets = HashMap::new();
+        found.retain(|_, params| {
+            params.retain(|_, (index, _, _)| self.defparams[*index].gone);
+            !params.is_empty()
+        });
+        targets.extend(
+            std::mem::take(&mut self.defparam_targets)
+                .into_iter()
+                .filter(|(index, _)| self.defparams[*index].gone),
+        );
         let mut diagnostics = Vec::new();
         let mut defparams = std::mem::take(&mut self.defparams);
         for (index, defparam) in defparams.iter_mut().enumerate() {
+            if defparam.gone {
+                continue;
+            }
             let Some((parameter, parents)) = defparam.segments.split_last() else {
                 continue;
             };
@@ -2806,37 +2952,45 @@ impl Builder {
                 ));
                 continue;
             }
-            let ty = self.scopes[target]
+            // The value is read in the type the target has in this hierarchy,
+            // which another defparam may have changed.
+            let (ty, target_reads) = self.scopes[target]
                 .params
                 .iter()
                 .find(|param| param.declared.name == *last)
                 .map(|param| {
                     defparam.ran.extend(&param.type_calls);
-                    param.ty.clone()
-                });
+                    (Some(param.ty.clone()), param.reads.clone())
+                })
+                .unwrap_or((None, Vec::new()));
             let before = self.diagnostics.len();
-            let ((value, untyped_two_state), ran) = self.collect_calls(|builder| {
-                let mut cx = Context {
-                    builder,
-                    design,
-                    scope: defparam.scope,
-                    in_specparam: false,
-                };
-                match ty {
-                    Some(ty) => param::evaluate_defparam(
-                        &mut cx,
-                        &defparam.expr,
-                        &ty,
-                        (last.as_str(), module.name.as_str()),
-                    ),
-                    None => (cx.expression(&defparam.expr, None).value, None),
-                }
+            let (((value, untyped_two_state), mut reads), ran) = self.collect_calls(|builder| {
+                builder.collect_reads(|builder| {
+                    let mut cx = Context {
+                        builder,
+                        design,
+                        scope: defparam.scope,
+                        in_specparam: false,
+                    };
+                    match ty {
+                        Some(ty) => param::evaluate_defparam(
+                            &mut cx,
+                            &defparam.expr,
+                            &ty,
+                            (last.as_str(), module.name.as_str()),
+                        ),
+                        None => (cx.expression(&defparam.expr, None).value, None),
+                    }
+                })
             });
             defparam.ran.extend(ran);
+            // A value read in the target's type depends on what that type
+            // reads, the `W` of `[W-1:0]`.
+            reads.extend(target_reads);
+            defparam.reads = self.parameters_read(reads);
             diagnostics.extend(self.diagnostics.drain(before..));
             if !matches!(value, Value::Error) {
-                self.defparam_targets
-                    .insert(index, self.scopes[target].scope.node.clone());
+                targets.insert(index, self.scopes[target].scope.node.clone());
                 found.entry(self.scope_key(target)).or_default().insert(
                     last.clone(),
                     (index, value, untyped_two_state.unwrap_or(false)),
@@ -2844,8 +2998,73 @@ impl Builder {
             }
         }
         self.defparam_values = found;
-        self.defparam_diagnostics.extend(diagnostics);
+        self.defparam_diagnostics = diagnostics;
+        self.defparam_targets = targets;
         self.defparams = defparams;
+        self.defparam_values.clone()
+    }
+
+    /// The parameters a computation read, by the absolute path of the scope
+    /// that declares each and its name, through the parameters those read in
+    /// turn.
+    fn parameters_read(
+        &self,
+        reads: Vec<(ScopeId, usize)>,
+    ) -> BTreeSet<(Vec<ScopeSegment>, String)> {
+        let mut pending = reads;
+        let mut seen = HashSet::new();
+        let mut names = BTreeSet::new();
+        while let Some((scope, index)) = pending.pop() {
+            if !seen.insert((scope, index)) {
+                continue;
+            }
+            let param = &self.scopes[scope].params[index];
+            names.insert((self.scope_key(scope), param.declared.name.clone()));
+            pending.extend(param.reads.iter().copied());
+        }
+        names
+    }
+
+    /// The defparams of a cycle: each reads, through the parameters of its
+    /// scope, a parameter the next one sets, a recursive parameter reference
+    /// (IEEE 1364-2005 §12.2.2), as `P` and `Q` are in
+    /// `defparam P = Q + 1; defparam Q = P + 1;`.
+    fn recursive_defparams(&self) -> Vec<usize> {
+        let setters: BTreeMap<_, usize> = self
+            .defparam_values
+            .iter()
+            .flat_map(|(key, params)| {
+                params
+                    .iter()
+                    .map(move |(name, (index, _, _))| ((key.clone(), name.clone()), *index))
+            })
+            .collect();
+        let setters_of: Vec<Vec<usize>> = self
+            .defparams
+            .iter()
+            .map(|defparam| {
+                defparam
+                    .reads
+                    .iter()
+                    .filter_map(|read| setters.get(read).copied())
+                    .collect()
+            })
+            .collect();
+        (0..self.defparams.len())
+            .filter(|&index| {
+                let mut reached = HashSet::new();
+                let mut pending = setters_of[index].clone();
+                while let Some(setter) = pending.pop() {
+                    if setter == index {
+                        return true;
+                    }
+                    if reached.insert(setter) {
+                        pending.extend(setters_of[setter].iter().copied());
+                    }
+                }
+                false
+            })
+            .collect()
     }
 }
 
