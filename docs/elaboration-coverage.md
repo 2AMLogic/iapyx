@@ -1240,7 +1240,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - with the references, Icarus Verilog 13.0 and Verilator 5.054 both refuse each with a syntax error at the check, in either language, and there is no disagreement to record.
 - A `PATHPULSE$` specparam gives its pulse limits to the module paths it names, and a pulse style or a showcancelled declaration is read into the design as one of each instance (IEEE 1800 §30.7), with the rules of that clause checked, as [elaborated-design.md](elaborated-design.md#the-rules-elaboration-follows) gives them;
 - a specify block that holds specparams, paths, pulse styles and timing checks alone is read whole.
-- The range of a `PATHPULSE$` specparam, `specparam [3:0] PATHPULSE$ = (1, 2);`, is reported at the range.
+- The range a `specparam` declaration writes before a `PATHPULSE$` specparam, `specparam [3:0] PATHPULSE$ = (1, 2);`, is read as the range of any specparam is, once per instance with the parameters of that instance (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), in the body of the module and in a specify block, and no limit takes its width: the limits are the constant expressions written (§30.7.1). A bound that is no constant integer is an error at the bound with the code `parameter`, as Verilator 5.054 refuses the range of any specparam where Icarus Verilog 13.0 reads this one in silence; `elaboration-coverage/disagreements/178-a-range-of-a-pathpulse-specparam.md` records it.
 - Of a path, the operators Table 30-1 allows in a condition and the rule that the declarations of one edge-sensitive path name its port the same way (§30.4.4.3) are not checked, and a terminal written `interface.port` (A.7.3) is not parsed.
 - Of a timing check, a hierarchical name as the signal of an event, the port of an interface (A.7.3) among them, is reported where it stands; that the two limits of `$setuphold` or of `$recrem` add up to more than the precision when one is negative (§31.3.3, §31.3.6) is not checked, and a limit with an `x` or a `z` is held as it is written.
 - A specify block inside a generate block, in an interface and in a program is an error of the design at its keyword;
@@ -1275,7 +1275,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_pathpulse_specparam_is_read_and_declares_no_name`
 - `tests/elaboration.rs::the_pulse_limits_of_a_module_are_held_by_the_paths_they_name`
 - `tests/elaboration.rs::a_dollar_sign_in_a_port_name_is_part_of_the_name_a_pulse_limit_gives`
-- `tests/elaboration.rs::the_range_of_a_pathpulse_specparam_is_reported_as_not_read`
+- `tests/elaboration.rs::the_range_of_a_pathpulse_specparam_is_read_and_sizes_no_limit`
 - `tests/elaboration.rs::a_pathpulse_specparam_names_an_input_and_an_output_of_the_module`
 - `tests/elaboration.rs::a_pathpulse_specparam_that_names_no_first_terminals_is_ignored_with_a_warning`
 - `tests/elaboration.rs::the_error_limit_of_a_pathpulse_specparam_is_not_below_its_reject_limit`
