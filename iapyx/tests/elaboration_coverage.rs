@@ -10,8 +10,8 @@
 mod common;
 
 use common::{
-    code_tables, coverage_table, crate_dir, defines_function, escaped_cells, read, repo_root,
-    says_nothing, unfenced,
+    code_tables, coverage_table, crate_dir, defines_function, escaped_cells, is_separator_row,
+    read, repo_root, says_nothing, unfenced,
 };
 use iapyx::design::{Code, ProcessKind, Section, Severity, SourceUnit};
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
@@ -785,18 +785,6 @@ fn test_exists(file: &str, name: &str) -> bool {
     defines_function(&base.join(file), name)
 }
 
-/// Whether a line is the separator of a table: cells of `-` and `:` alone.
-fn is_separator(line: &str) -> bool {
-    let cells = escaped_cells(line);
-    !cells.is_empty()
-        && cells.iter().all(|cell| {
-            !cell.is_empty()
-                && cell
-                    .chars()
-                    .all(|character| character == '-' || character == ':')
-        })
-}
-
 /// What keeps a file of the directory of the disagreements from being a row
 /// of the table (CONTRIBUTING.md, "Everything else"): a name in lower case
 /// of two words at least, `<issue>-<words>.md`, the first word the issue
@@ -831,7 +819,10 @@ fn disagreement_problems(name: &str, text: &str, header: &str) -> Vec<String> {
             header.trim()
         ));
     }
-    if lines.get(1).is_none_or(|line| !is_separator(line)) {
+    if lines
+        .get(1)
+        .is_none_or(|line| !is_separator_row(&escaped_cells(line)))
+    {
         problems.push(format!(
             "{name}:2: the second line is the separator of the table"
         ));
@@ -890,7 +881,7 @@ fn every_disagreement_after_the_table_is_a_row_in_a_file_of_its_own() {
         panic!("the table of the disagreements has no header")
     };
     assert!(
-        is_separator(separator),
+        is_separator_row(&escaped_cells(separator)),
         "the second line of the table is its separator: {separator}"
     );
     let mut names: Vec<String> = fs::read_dir(repo_root().join(DISAGREEMENTS))
