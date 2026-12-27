@@ -26977,6 +26977,37 @@ fn defparam_values_settle_through_a_scope_a_loop_and_a_branch_they_create() {
     }
 }
 
+/// A generate block can leave the hierarchy while a chain of defparams
+/// settles and return once it has: a defparam in it is read again, as Icarus
+/// Verilog 13.0 reads it. `A == B` holds at first, fails once `A` is set and
+/// `B` is not yet, and holds again.
+#[test]
+fn a_defparam_in_a_scope_that_leaves_and_returns_is_read_again() {
+    let source = concat!(
+        "module leaf #(parameter W = 0);\n",
+        "  initial $display(\"%m W=%0d\", W);\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter K = 0, A = 0, B = 0;\n",
+        "  defparam K = 1;\n",
+        "  defparam A = K;\n",
+        "  defparam B = A;\n",
+        "  if (A == B) begin : h\n",
+        "    leaf u();\n",
+        "    defparam u.W = B + 1;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        assert!(
+            problems(&found, Severity::Error).is_empty(),
+            "{}",
+            found.render()
+        );
+        assert_eq!(value_of(&found, "top.h.u.W"), Some(Const::int(2, 32, true)));
+    }
+}
+
 /// A cycle of defparams, each setting a parameter another reads, directly
 /// or through a parameter, is a recursive parameter reference at each of
 /// the cycle (IEEE 1364-2005 §12.2.2), as Icarus Verilog 13.0 reports

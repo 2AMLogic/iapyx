@@ -190,8 +190,8 @@ struct Defparam {
     /// Calls used by the target indices and the value, retained if applied.
     ran: HashSet<Loc>,
     scope: ScopeId,
-    /// Whether the scope it stands in is gone from the design once the
-    /// defparams are applied: it keeps the target and the value it had.
+    /// Whether the scope it stands in is gone from the hierarchy the last
+    /// pass built: while it is, it keeps the target and the value it had.
     gone: bool,
     /// The parameters its value read, by absolute path and name, through the
     /// parameters those read in turn, at the last resolution.
@@ -363,13 +363,18 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
                 .map(|id| (builder.scope_key(id), id))
                 .collect();
             // A defparam stands in the scope of its path and its construct of
-            // the new hierarchy; one whose scope is gone keeps what it had.
+            // the new hierarchy; one whose scope is gone keeps what it had. A
+            // later pass can bring the scope back, once a chain has settled,
+            // and then the defparam is read again.
             for (defparam, (key, node)) in builder.defparams.iter_mut().zip(&written_in) {
                 match scopes
                     .get(key)
                     .filter(|&id| builder.scopes[*id].scope.node == *node)
                 {
-                    Some(id) => defparam.scope = *id,
+                    Some(id) => {
+                        defparam.scope = *id;
+                        defparam.gone = false;
+                    }
                     None => defparam.gone = true,
                 }
             }
