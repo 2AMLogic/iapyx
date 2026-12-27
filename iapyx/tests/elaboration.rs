@@ -5274,6 +5274,130 @@ fn a_destination_cannot_index_a_scalar_after_a_bit_select() {
 }
 
 #[test]
+fn a_local_assignment_target_cannot_select_past_the_last_dimension() {
+    for (item, target, name, selects, has) in [
+        ("initial pk[1][2][0] = 1'b1;", "pk[1][2][0]", "pk", 3, 2),
+        ("initial pk[1][2][0] <= 1'b1;", "pk[1][2][0]", "pk", 3, 2),
+        ("initial {pk[1][2][0]} = 1'b1;", "pk[1][2][0]", "pk", 3, 2),
+        ("initial pk[1][2][0] += 1;", "pk[1][2][0]", "pk", 3, 2),
+        ("initial pk[1][2][0]++;", "pk[1][2][0]", "pk", 3, 2),
+        (
+            "initial force pk[1][2][0] = 1'b1;",
+            "pk[1][2][0]",
+            "pk",
+            3,
+            2,
+        ),
+        ("assign w[1][2][0] = 1'b1;", "w[1][2][0]", "w", 3, 2),
+        ("initial v[1][0] = 1'b1;", "v[1][0]", "v", 2, 1),
+        ("initial pk[1][2][0:0] = 1'b1;", "pk[1][2][0:0]", "pk", 3, 2),
+        ("initial x[0] = 1'b1;", "x[0]", "x", 1, 0),
+        ("initial b[0][3] = 1;", "b[0][3]", "b", 2, 1),
+        ("initial r[0] = 1.0;", "r[0]", "r", 1, 0),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+                logic [1:0][3:0] pk;
+                logic [3:0] v;
+                wire [1:0][3:0] w;
+                logic x;
+                byte b;
+                real r;
+                {item}
+            endmodule"
+        ));
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{item}: {}", found.render());
+        };
+        assert_eq!(error.code, Code::Assignment, "{item}: {}", found.render());
+        assert_eq!(
+            found.design.sources().text(error.loc.unwrap()),
+            Some(target),
+            "{item}"
+        );
+        assert_eq!(
+            error.message,
+            format!(
+                "`{target}` selects {selects} dimension{} of `{name}`, which has {has}",
+                if selects == 1 { "" } else { "s" }
+            ),
+            "{item}"
+        );
+    }
+    // An integer atom takes one index beyond its declared ranges (IEEE 1800
+    // §7.4.1), and a `string` one index for its byte (§6.16).
+    let read = systemverilog(
+        "module top;
+            logic [1:0][3:0] pk;
+            logic [1:0][3:0] m [2];
+            wire [1:0][3:0] w;
+            byte b; int i; integer n; time t;
+            string s, sa[2];
+            initial begin
+                pk[1][2] = 1'b1;
+                pk[1][2:1] = 2'b0;
+                m[1][1][3:2] = 2'b0;
+                b[0] = 1; i[31] = 1; n[5] = 1; t[9] = 1;
+                s[0] = \"a\";
+                sa[1][0] = \"a\";
+            end
+            assign w[1][2] = 1'b1;
+        endmodule",
+    );
+    assert!(read.diagnostics.is_empty(), "{}", read.render());
+
+    // The object of a hierarchical destination is known where its name
+    // resolves, which reports the select once, there: beside a local
+    // destination of the same concatenation, each is reported once.
+    for (statement, reported) in [
+        ("u.pk[1][2][0] = 1'b1;", &["[0]"][..]),
+        (
+            "{u.pk[1][2][0], pk[1][2][0]} = 2'b00;",
+            &["[0]", "pk[1][2][0]"][..],
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; logic [1:0][3:0] pk; endmodule
+             module top;
+                logic [1:0][3:0] pk;
+                leaf u();
+                initial {statement}
+            endmodule"
+        ));
+        let errors = &found.diagnostics;
+        assert!(
+            errors.len() == reported.len(),
+            "{statement}: {}",
+            found.render()
+        );
+        let mut texts: Vec<&str> = errors
+            .iter()
+            .map(|error| {
+                assert_eq!(error.code, Code::Assignment, "{}", found.render());
+                found.design.sources().text(error.loc.unwrap()).unwrap()
+            })
+            .collect();
+        texts.sort_unstable();
+        assert_eq!(texts, reported, "{statement}");
+    }
+
+    let found = plain(
+        "module top;
+            reg [3:0] v;
+            initial v[1][0] = 1'b1;
+        endmodule",
+    );
+    let [error] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    assert_eq!(error.code, Code::Assignment, "{}", found.render());
+    assert_eq!(
+        found.design.sources().text(error.loc.unwrap()),
+        Some("v[1][0]")
+    );
+}
+
+#[test]
 fn instance_arrays_use_the_result_width_of_a_call_with_an_unpacked_slice() {
     let source = "module top;
         function automatic [1:0] f(input logic [1:0] a[0:1]);

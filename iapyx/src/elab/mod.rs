@@ -2087,7 +2087,55 @@ impl Elaborator<'_> {
     ) -> ExprId {
         let expr = self.lvalue(ctx, node, implicit);
         self.check_writable_target(expr);
+        self.check_target_selects(expr);
         expr
+    }
+
+    /// Refuses a destination that applies more selects than its object has
+    /// dimensions for (IEEE 1800-2017 §11.5.1): each index consumes one, an
+    /// unpacked one first and a packed one next, then the bits of an integer
+    /// atom (§7.4.1) or the byte of a `string` (§6.16), and the select past
+    /// the last names nothing to write. A hierarchical name is checked where
+    /// it resolves.
+    fn check_target_selects(&mut self, expr: ExprId) {
+        match &self.design().expr(expr).kind {
+            ExprKind::Concat(parts) => {
+                let parts = parts.to_vec();
+                for part in parts {
+                    self.check_target_selects(part);
+                }
+            }
+            ExprKind::Select { base, .. } => {
+                let mut object = *base;
+                let mut indices = 1;
+                while let ExprKind::Select { base, .. } = self.design().expr(object).kind {
+                    indices += 1;
+                    object = base;
+                }
+                let ExprKind::Ref(id) = self.design().expr(object).kind else {
+                    return;
+                };
+                let object = self.design().object(id);
+                let ty = self.design().r#type(object.ty);
+                let dimensions = ty.unpacked.len() + ty.packed.len();
+                let selectable = dimensions
+                    + usize::from(
+                        ty.element.bits().is_some_and(|bits| bits > 1)
+                            || ty.element == Element::String,
+                    );
+                if indices <= selectable {
+                    return;
+                }
+                let message = format!(
+                    "`{}` selects {indices} dimension{} of `{}`, which has {selectable}",
+                    self.design().expr_text(expr),
+                    if indices == 1 { "" } else { "s" },
+                    object.name,
+                );
+                self.error(Code::Assignment, self.design().expr(expr).loc, message);
+            }
+            _ => {}
+        }
     }
 
     /// Checks the written objects of a target. Select operands may still read constants.
