@@ -242,6 +242,12 @@ impl Elaborator<'_> {
                 let count = u64::try_from(self.design_constant(*count)?).ok()?;
                 count.checked_mul(self.parts_width(parts)?)
             }
+            // An operator expression is one unsigned vector as wide as its
+            // self-determined type (IEEE 1800 §11.6.1), which the typing
+            // layer read as the actual was lowered.
+            ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::Conditional { .. } => {
+                self.array_widths.get(&expr).copied()
+            }
             _ => None,
         }
     }
@@ -351,6 +357,22 @@ impl Elaborator<'_> {
                     }),
                     loc,
                 }))
+            }
+            // An operator expression is a zero-based descending vector, as
+            // an indexed part select is: its share is a select of it, from
+            // its least significant bit, so the expression is evaluated
+            // once, at its own width.
+            ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::Conditional { .. } => {
+                if low == 0 && self.connection_width(actual) == Some(width) {
+                    return Some(actual);
+                }
+                let high = low.checked_add(width.checked_sub(1)?)?;
+                Some(self.connection_slice(
+                    actual,
+                    i64::try_from(high).ok()?,
+                    i64::try_from(low).ok()?,
+                    loc,
+                ))
             }
             _ => None,
         }

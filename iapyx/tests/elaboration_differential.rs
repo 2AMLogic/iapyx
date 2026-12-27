@@ -13143,6 +13143,229 @@ endmodule"#;
     }
 }
 
+/// An operator expression as the actual of an instance array binds by bit,
+/// as a name does (IEEE 1364-2005 clause 7, §12.1; IEEE 1800 §23.3.3,
+/// §28.3.6): as wide as the port, every element takes it whole, and as wide
+/// as the port times the elements, each takes its share, the element of the
+/// left bound as written taking the most significant bits. The width is the
+/// self-determined one (IEEE 1364-2005 §5.4.1; IEEE 1800 §11.6.1), so the
+/// expression is evaluated once, at its own width, and its bits are
+/// distributed. Icarus Verilog 13.0 and Verilator 5.054 read each form so,
+/// in Verilog-2005 and in SystemVerilog, and refuse an actual of another
+/// width as elaboration does; what they print is pinned beside the
+/// connections elaboration gives each element. A real operand leaves the
+/// expression with no bits: elaboration reports it as not elaborated yet,
+/// Verilator refuses the connection, and Icarus Verilog compiles the program
+/// and stops its model on an assertion of its own; the record has the row.
+/// Measured on 2026-12-27.
+#[test]
+fn an_operator_expression_as_an_actual_of_an_instance_array_binds_as_the_references_bind_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "instance-array-operator-expression");
+    let program = r#"module pair(input [1:0] b, output [1:0] z); assign z = ~b; endmodule
+module top;
+  reg a, b, e;
+  reg [1:0] c, d, m, n;
+  wire [1:0] y1, y2, y3, y4, y5, y6, y7, y8, y9;
+  wire [3:0] z;
+  buf g1[1:0] (y1, a + b);
+  buf g2[1:0] (y2, a == b);
+  buf g3[1:0] (y3, c + d);
+  buf g4[1:0] (y4, c << a);
+  buf g5[1:0] (y5, ~c);
+  buf g6[1:0] (y6, e ? m : n);
+  buf g7[1:0] (y7, {a, n[0]} | c);
+  buf g8[1:0] (y8, {c & d});
+  and g9[1:0] (y9, c & d, c);
+  pair p[1:0] (.b({c + d, {c & d}}), .z(z));
+  initial begin
+    a = 1; b = 1; e = 1; c = 2'b01; d = 2'b11; m = 2'b10; n = 2'b01;
+    #1 $display("y1=%b y2=%b y3=%b y4=%b y5=%b y6=%b y7=%b y8=%b y9=%b z=%b", y1, y2, y3, y4, y5, y6, y7, y8, y9, z);
+    a = 0; b = 0; e = 0; c = 2'b10; d = 2'b01; m = 2'b11; n = 2'b01;
+    #1 $display("y1=%b y2=%b y3=%b y4=%b y5=%b y6=%b y7=%b y8=%b y9=%b z=%b", y1, y2, y3, y4, y5, y6, y7, y8, y9, z);
+  end
+endmodule"#;
+    const PRINTED: [&str; 2] = [
+        "y1=00 y2=11 y3=00 y4=10 y5=10 y6=10 y7=11 y8=01 y9=01 z=1110",
+        "y1=00 y2=11 y3=11 y4=10 y5=01 y6=01 y7=11 y8=00 y9=00 z=0011",
+    ];
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let parsed = language.parse(program);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+        let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        // As wide as the port: the expression itself, to each element.
+        for (gate, expression) in [("g1", "a + b"), ("g2", "a == b")] {
+            for element in [0, 1] {
+                assert_eq!(
+                    connections_of(&found, &format!("top.{gate}[{element}]")),
+                    [format!("y{}[{element}]", &gate[1..]), expression.to_owned()],
+                    "{language:?}"
+                );
+            }
+        }
+        // As wide as the port times the elements: a select of the
+        // expression per element, from its least significant bit.
+        for (index, expression) in [
+            (3, "c + d"),
+            (4, "c << a"),
+            (5, "~c"),
+            (6, "e ? m : n"),
+            (7, "{a, n[0]} | c"),
+        ] {
+            for element in [0, 1] {
+                assert_eq!(
+                    connections_of(&found, &format!("top.g{index}[{element}]")),
+                    [
+                        format!("y{index}[{element}]"),
+                        format!("({expression})[{element}]")
+                    ],
+                    "{language:?}"
+                );
+            }
+        }
+        assert_eq!(
+            connections_of(&found, "top.g8[1]"),
+            ["y8[1]", "(c & d)[1]"],
+            "{language:?}"
+        );
+        assert_eq!(
+            connections_of(&found, "top.g8[0]"),
+            ["y8[0]", "(c & d)[0]"],
+            "{language:?}"
+        );
+        assert_eq!(
+            connections_of(&found, "top.g9[1]"),
+            ["y9[1]", "(c & d)[1]", "c[1]"],
+            "{language:?}"
+        );
+        assert_eq!(
+            connections_of(&found, "top.g9[0]"),
+            ["y9[0]", "(c & d)[0]", "c[0]"],
+            "{language:?}"
+        );
+        // A port of two bits takes a whole part of the concatenation for
+        // its share.
+        assert_eq!(connections_of(&found, "top.p[1]"), ["c + d", "z[3:2]"]);
+        assert_eq!(connections_of(&found, "top.p[0]"), ["c & d", "z[1:0]"]);
+
+        let source = work.path().join("case0.v");
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &references {
+            let printed = match *simulator {
+                "iverilog" if language == Language::Verilog2005 => {
+                    run_iverilog_as("-g2005", &source, work.path(), 0)
+                }
+                "iverilog" => run_iverilog(&source, work.path(), 0),
+                _ if language == Language::Verilog2005 => {
+                    run_verilator_as(Some("1364-2005"), &source, work.path(), 0)
+                }
+                _ => run_verilator(&source, work.path(), 0),
+            }
+            .unwrap_or_else(|error| panic!("{simulator} {version} reads the program: {error}"));
+            assert_eq!(
+                lines(&printed),
+                PRINTED,
+                "{simulator} {version}, {language:?}: binds an operator expression otherwise; make                  the record in docs/elaboration-coverage.md again"
+            );
+        }
+    }
+
+    // An actual of another width is refused by both references and by
+    // elaboration, once at the connection.
+    let program = r#"module top;
+  reg [2:0] a, b;
+  wire [1:0] y1;
+  buf g1[1:0] (y1, a & b);
+  initial begin
+    a = 3'b101; b = 3'b011; #1 $display("y1=%b", y1);
+  end
+endmodule"#;
+    let source = work.path().join("case1.v");
+    fs::write(&source, program).expect("the source");
+    let errors =
+        errors_without_notes(program, Language::Verilog2005).expect("the parser reads the program");
+    assert_eq!(
+        errors,
+        [(
+            "4:20".to_owned(),
+            "a terminal of a gate array of 2 gates takes `1` bit, to each gate, or `2` bits, split \
+             between them, and `a & b` has 3"
+                .to_owned()
+        )]
+    );
+    let model = work.path().join("case1.vvp");
+    for (simulator, _, version) in &references {
+        let refusal = match *simulator {
+            "iverilog" => "Expression width 3 does not match width 2 of logic gate array",
+            _ => {
+                "Gate primitive connection expects 2 bits or 1 bit on the gate port, but the \
+                 connection generates 3 bits"
+            }
+        };
+        let flags = reference_flags(simulator, Language::Verilog2005);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+        assert!(
+            !accepted && printed.contains(refusal),
+            "{simulator} {version} reads the program otherwise than docs/elaboration-coverage.md \
+             records; make the record again: {printed}"
+        );
+    }
+
+    // A real operand gives the expression no bits. Elaboration reports the
+    // actual as not elaborated yet, Verilator refuses the connection for its
+    // 64 bits, and Icarus Verilog compiles the program and stops its model
+    // on an assertion of its own.
+    let program = r#"module top;
+  wire [1:0] a, two;
+  real q;
+  buf b[1:0] (two, q + a);
+  initial $display("two=%b", two);
+endmodule"#;
+    let source = work.path().join("case2.v");
+    fs::write(&source, program).expect("the source");
+    let errors =
+        errors_without_notes(program, Language::Verilog2005).expect("the parser reads the program");
+    assert_eq!(
+        errors,
+        [(
+            "4:20".to_owned(),
+            "an actual of an instance array of another kind, `q + a` (IEEE 1364-2005 clauses 7, 8, \
+             §12.1; IEEE 1800 clauses 23, 28, 29) is not elaborated yet"
+                .to_owned()
+        )]
+    );
+    for (simulator, _, version) in &references {
+        if *simulator == "verilator" {
+            let flags = reference_flags(simulator, Language::Verilog2005);
+            let model = work.path().join("case2.vvp");
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            assert!(
+                !accepted
+                    && printed.contains(
+                        "Gate primitive connection expects 2 bits or 1 bit on the gate port, but \
+                         the connection generates 64 bits"
+                    ),
+                "{simulator} {version} reads the program otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {printed}"
+            );
+            continue;
+        }
+        match run_iverilog_as("-g2005", &source, work.path(), 2) {
+            Err(error) if error.contains("vvp did not end cleanly") => {}
+            Err(error) => panic!(
+                "{simulator} {version} reads the program otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {error}"
+            ),
+            Ok(printed) => panic!(
+                "{simulator} {version} runs the program otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {printed}"
+            ),
+        }
+    }
+}
+
 #[test]
 fn instance_array_string_literals_match_the_packed_reference_values() {
     let work = Scratch::new("iapyx-elab", "instance-array-string-literals");
