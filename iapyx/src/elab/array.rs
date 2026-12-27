@@ -556,7 +556,7 @@ impl Elaborator<'_> {
         if element == 0 {
             return None;
         }
-        if low % element == 0 && width % element == 0 {
+        if low.is_multiple_of(element) && width.is_multiple_of(element) {
             let left = declared_index(*range, end / element - 1)?;
             let right = declared_index(*range, low / element)?;
             return Some(self.connection_slice(value, left, right, loc));

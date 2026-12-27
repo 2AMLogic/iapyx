@@ -7,6 +7,9 @@
   1800 §13.4, §23.3.3, §28.3.6); a word of an unpacked array, a packed
   select of a word and a slice of a multidimensional packed value are read
   so too, as wide as their type (IEEE 1364-2005 §5.2.1; IEEE 1800 §11.5.1).
+  The share of a word keeps the packed indices of its declaration, and the
+  elements of an array share one evaluation of an actual that calls a
+  function.
   A call of another width is an error at the connection, and a task called
   as an actual is the error of the call alone. An unpacked array written
   whole or with a dimension left unindexed, and a call of a function that

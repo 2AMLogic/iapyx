@@ -379,9 +379,15 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   its type: a word of an unpacked array with every dimension indexed, a
   packed select of such a word, a word selected with a variable index on
   an input, or a slice of a multidimensional packed value (IEEE 1364-2005
-  §5.2.1; IEEE 1800 §11.5.1), and a share of it is a select of it from
-  its least significant bit, the indices counting from the least
-  significant bit of its value. A task, or a function declared `void`,
+  §5.2.1; IEEE 1800 §11.5.1), and a share of it names its bits by the
+  packed indices the declaration leaves, in their direction: `words[0][5]`
+  and `words[0][4]` of a word declared `[5:4]`. A share that does not start
+  and end between the elements of a multidimensional value is a
+  concatenation of selects of them. The share of an indexed part select
+  with a variable base is zero-based and descending, so the base stays as
+  written. The elements of an array share one evaluation of an actual that
+  calls a function: the actual is lowered once, and the connections of the
+  elements are that one expression, or select from it, by its `ExprId`. A task, or a function declared `void`,
   called as an actual is the error of the call alone (§13.4.1), and an
   expression elaboration could not read is not reported of the connection
   again. An operator expression or a call whose type is no integral one,

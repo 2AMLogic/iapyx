@@ -265,10 +265,10 @@ endmodule
             [format!("w5[{element}]"), format!("v[1][{element}]")]
         );
     }
-    for element in [1, 0] {
+    for (element, bit) in [(1, 3), (0, 2)] {
         assert_eq!(
             connections_of(&found, &format!("top.b6[{element}]")),
-            [format!("w7[{element}]"), format!("v[1][3:2][{element}]")]
+            [format!("w7[{element}]"), format!("v[1][{bit}]")]
         );
     }
     let work = Scratch::new("iapyx-elab", "instance-array-packed-slice");
