@@ -58,6 +58,64 @@ fn a_chain_of_defparams_through_an_instance_is_read_to_its_final_value() {
     }
 }
 
+/// When the enclosing instance and its child share a name, `u.P` targets
+/// the child. Icarus Verilog follows the chain one level at a time.
+#[test]
+fn a_defparam_chain_with_repeated_instance_names_matches_icarus_verilog() {
+    const PROGRAM: &str = r#"module m3;
+  parameter P = 0;
+  initial $display("%m P=%0d", P);
+endmodule
+module m2;
+  parameter P = 0;
+  m3 u();
+  defparam u.P = P + 1;
+  initial $display("%m P=%0d", P);
+endmodule
+module m1;
+  parameter P = 0;
+  m2 u();
+  defparam u.P = P + 1;
+  initial $display("%m P=%0d", P);
+endmodule
+module m0;
+  parameter P = 0;
+  m1 u();
+  defparam u.P = P + 1;
+  initial $display("%m P=%0d", P);
+endmodule
+module top;
+  m0 u0();
+  defparam u0.P = 1;
+endmodule
+"#;
+    let icarus = references()
+        .into_iter()
+        .find(|(simulator, _, _)| *simulator == "iverilog");
+    let work = Scratch::new("iapyx-elab", "defparam-repeated-instance-name");
+    let source = work.path().join("top.sv");
+    fs::write(&source, PROGRAM).expect("the source");
+    for (index, (language, generation)) in [
+        (Language::Verilog2005, "-g2005"),
+        (Language::SystemVerilog, "-g2012"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ours = ours(PROGRAM, language).expect("elaboration reads the program");
+        assert_eq!(
+            ours,
+            ["top.u0 P=1", "top.u0.u P=2", "top.u0.u.u P=3", "top.u0.u.u.u P=4"],
+            "{language:?}"
+        );
+        if let Some((_, _, version)) = &icarus {
+            let reference = run_iverilog_as(generation, &source, work.path(), index)
+                .unwrap_or_else(|error| panic!("{version}: {error}"));
+            assert_eq!(lines(&reference), ours, "{version}, {language:?}");
+        }
+    }
+}
+
 /// A chain inside one scope, `defparam P = 7;` read by `defparam u1.W = P + 1;`,
 /// through a loop generate block and into a branch the defparams create:
 /// Icarus Verilog 13.0 prints the final values, as elaboration reads them.

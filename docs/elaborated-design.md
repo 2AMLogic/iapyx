@@ -545,7 +545,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   through a parameter, is an error with code `parameter` at each defparam
   of the cycle, `` `P` is defined in terms of itself: a recursive parameter
   reference `` (IEEE 1364-2005 §12.2.2); a defparam that only reads a
-  parameter of the cycle reports nothing.
+  parameter of the cycle reports nothing. The hierarchy is rebuilt on each
+  applying pass, with a limit of one pass per defparam plus a final
+  convergence check. A chain whose hierarchy grows with its length can
+  therefore take quadratic work. An assignment still changing at the
+  limit reports that its target or value did not settle.
 - **Tasks and functions.** A task or a function declared in a module, or in
   a generate block, is a subroutine of each instance (IEEE 1364-2005
   clause 10; IEEE 1800 clause 13). Its name shares the namespace of the

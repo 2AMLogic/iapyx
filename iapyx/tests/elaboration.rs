@@ -26927,6 +26927,51 @@ fn a_defparam_that_reads_a_parameter_another_defparam_sets_is_read_again() {
     }
 }
 
+#[test]
+fn a_defparam_prefers_a_child_to_its_same_named_enclosing_instance() {
+    let source = "module m3; parameter P = 0; endmodule
+module m2; parameter P = 0; m3 u(); defparam u.P = P + 1; endmodule
+module m1; parameter P = 0; m2 u(); defparam u.P = P + 1; endmodule
+module m0; parameter P = 0; m1 u(); defparam u.P = P + 1; endmodule
+module top; m0 u0(); defparam u0.P = 1; endmodule
+";
+    for found in [plain(source), systemverilog(source)] {
+        assert!(!found.has_errors(), "{}", found.render());
+        for (path, value) in [
+            ("top.u0.P", 1),
+            ("top.u0.u.P", 2),
+            ("top.u0.u.u.P", 3),
+            ("top.u0.u.u.u.P", 4),
+        ] {
+            assert_eq!(
+                value_of(&found, path),
+                Some(Const::int(value, 32, true)),
+                "{path}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_defparam_can_target_its_enclosing_instance_with_a_same_named_generate_block() {
+    let source = "module middle;
+  parameter P = 0;
+  if (P) begin : u
+    localparam Q = 2;
+  end
+  defparam u.P = 1;
+endmodule
+module top;
+  middle u();
+endmodule
+";
+    for found in [plain(source), systemverilog(source)] {
+        assert!(!found.has_errors(), "{}", found.render());
+        assert_eq!(value_of(&found, "top.u.P"), Some(Const::int(1, 32, true)));
+        assert_eq!(value_of(&found, "top.u.u.Q"), Some(Const::int(2, 32, true)));
+    }
+}
+
 /// The values settle through the parameters of one scope, through a loop
 /// generate block and into a branch another defparam of the design creates.
 /// Icarus Verilog 13.0 prints `W=7` and `W=8` for the loop and `W=3` for

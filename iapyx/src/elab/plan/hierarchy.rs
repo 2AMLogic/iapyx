@@ -123,16 +123,16 @@ impl SpecparamState {
 /// two-state, read where the `defparam` is.
 type DefparamValue = (usize, Value, bool);
 
-/// The value a resolution gives the defparam of `index`, when it gives one.
-fn defparam_value(
+/// The target and value a resolution gives the defparam of `index`.
+fn defparam_assignment(
     values: &BTreeMap<Vec<ScopeSegment>, BTreeMap<String, DefparamValue>>,
     index: usize,
-) -> Option<&Value> {
-    values
-        .values()
-        .flat_map(|params| params.values())
-        .find(|(found, _, _)| *found == index)
-        .map(|(_, value, _)| value)
+) -> Option<(&[ScopeSegment], &str, &DefparamValue)> {
+    values.iter().find_map(|(path, params)| {
+        params.iter().find_map(|(name, value)| {
+            (value.0 == index).then_some((path.as_slice(), name.as_str(), value))
+        })
+    })
 }
 
 #[derive(Clone)]
@@ -381,42 +381,43 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
             let recursive = builder.recursive_defparams();
             let again = builder.resolve_defparams(design);
             rounds += 1;
-            if recursive.is_empty() {
+            let has_cycle = !recursive.is_empty();
+            if !has_cycle {
                 if again == values {
                     break;
                 }
-                // Each pass leaves at least one more defparam with the value
-                // it keeps, so the values of no cycle settle within as many
-                // passes as there are defparams.
+                // Allow one pass per defparam to propagate an acyclic chain
+                // and one more to check that its assignments have settled.
                 if rounds <= builder.defparams.len() {
                     values = again;
                     continue;
                 }
             }
-            // A cycle of defparams, or values that never settle, in the design
-            // the pass left: report the defparams of the cycle, or those
-            // whose value still changes.
-            let reported = if recursive.is_empty() {
+            let reported = if has_cycle {
+                recursive
+            } else {
                 (0..builder.defparams.len())
                     .filter(|&index| {
-                        defparam_value(&values, index) != defparam_value(&again, index)
+                        defparam_assignment(&values, index) != defparam_assignment(&again, index)
                     })
                     .collect()
-            } else {
-                recursive
             };
             builder.defparam_values = values;
             for index in reported {
                 let defparam = &builder.defparams[index];
+                let message = if has_cycle {
+                    let name = defparam
+                        .segments
+                        .last()
+                        .map_or("", |segment| segment.identifier.as_str());
+                    param::recursive_reference(name)
+                } else {
+                    "the defparam target or value did not settle during elaboration".to_owned()
+                };
                 builder.diagnostics.push(Diagnostic::error(
                     Code::Parameter,
                     loc(defparam.file, defparam.node.text_range()),
-                    param::recursive_reference(
-                        &defparam
-                            .segments
-                            .last()
-                            .map_or_else(String::new, |segment| segment.identifier.clone()),
-                    ),
+                    message,
                 ));
             }
             break;
@@ -2766,7 +2767,19 @@ impl Builder {
     fn first_defparam_scope(&self, start: ScopeId, first: &ScopeSegment) -> Option<ScopeId> {
         let mut external = None;
         for id in std::iter::successors(Some(start), |&id| self.scopes[id].scope.parent) {
-            for &candidate in std::iter::once(&id).chain(&self.scopes[id].scope.children) {
+            let scope = &self.scopes[id].scope;
+            // A local instance declaration hides the same name reached by
+            // searching upward (IEEE 1800 §23.8). A same-named generate
+            // block still allows a path through the enclosing instance.
+            if scope.segment.matches(first) {
+                let child = self.children_named(id, first).filter(|&child| {
+                    matches!(self.scopes[child].scope.kind, ScopeKind::Instance { .. })
+                });
+                if child.is_some() {
+                    return child;
+                }
+            }
+            for &candidate in std::iter::once(&id).chain(&scope.children) {
                 let scope = &self.scopes[candidate].scope;
                 if scope.segment.matches(first) {
                     if !scope.is_unnamed_generate() {

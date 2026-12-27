@@ -547,6 +547,7 @@ table, under a heading that names the row: `What is not elaborated` and
 - an index that is not known or outside the string reads 0.
 - A parameter of a named or an aggregate type, and a pattern mixing positional and keyed entries, remain open.
 - A `defparam` target can use a declared generate block label. The generated label of an unnamed block is for external interfaces (IEEE 1800 §23.6, §27.6). If the first component matches an external name, lookup continues outward for a declared name. A target that uses the external name reports a parameter error at that component. A `defparam` inside the block can name a child directly.
+- A relative `defparam` target first binds to a locally declared instance when its name matches the enclosing instance's name (IEEE 1800 §23.8). In a chain where each `defparam u.P = P + 1;` stands in an instance also named `u`, each assignment advances one level, as Icarus Verilog 13.0 reads it.
 - A `defparam` whose target starts at `$root` (IEEE 1364-2005 §12.2.1; IEEE 1800 §23.3.1, §23.10.2, A.9.3) names its parameter from the root of the instance tree, whatever module the defparam is written in: the first name after `$root` is a top-level instance and no scope is searched upward, and a name that is not found is an error at the name.
 - A `defparam` whose value reads a parameter another `defparam` sets is read again once that one is applied, until no value changes: the defparams are resolved again in the hierarchy each pass leaves, so a value is the constant expression it is in the hierarchy the defparams make (IEEE 1364-2005 §12.2.1; IEEE 1800 §23.10.2), and `defparam m.P = 7;` in `top` with `defparam u.W = P + 1;` in `m` gives `W = 8`, where the value was read once, before `P` changed, and stayed `2`. A target that exists once another defparam creates its generate block is found the same way, and a defparam in a scope the defparams remove keeps the target and the value it had.
 - A cycle of defparams, each setting a parameter another reads, directly or through a parameter of the scope, is an error at each defparam of the cycle with the code `parameter`, `` `P` is defined in terms of itself: a recursive parameter reference `` (IEEE 1364-2005 §12.2.2), where the cycle was read silently to the values of the first pass; a defparam that only reads a parameter of the cycle is not one.
@@ -585,9 +586,12 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_parameter_of_a_block_is_read_for_each_instance_and_each_iteration`
 - `tests/elaboration.rs::a_defparam_does_not_reach_a_parameter_of_a_block`
 - `tests/elaboration.rs::a_defparam_that_reads_a_parameter_another_defparam_sets_is_read_again`
+- `tests/elaboration.rs::a_defparam_prefers_a_child_to_its_same_named_enclosing_instance`
+- `tests/elaboration.rs::a_defparam_can_target_its_enclosing_instance_with_a_same_named_generate_block`
 - `tests/elaboration.rs::defparam_values_settle_through_a_scope_a_loop_and_a_branch_they_create`
 - `tests/elaboration.rs::a_cycle_of_defparams_is_a_recursive_parameter_reference`
 - `tests/elaboration_differential/defparam_dependencies.rs::a_chain_of_defparams_through_an_instance_is_read_to_its_final_value`
+- `tests/elaboration_differential/defparam_dependencies.rs::a_defparam_chain_with_repeated_instance_names_matches_icarus_verilog`
 - `tests/elaboration_differential/defparam_dependencies.rs::a_chain_inside_a_scope_settles_as_icarus_verilog_reads_it`
 - `tests/elaboration_differential/defparam_dependencies.rs::a_cycle_of_defparams_is_refused_as_icarus_verilog_refuses_it`
 - `tests/elaboration.rs::a_defparam_target_that_starts_at_root_is_resolved_from_the_root_of_the_instance_tree`
