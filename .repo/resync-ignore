@@ -1,0 +1,4 @@
+# Repo Skills files this repo has patched; the installer and resync skip them.
+# Drop a line once the upstream release carries the fix (2AMLogic/repo#1606).
+# Antigravity SessionStart: fixed message only, no note contents (PR #1167).
+.claude/skills/repo/hooks/guard-agy-bridge.sh
