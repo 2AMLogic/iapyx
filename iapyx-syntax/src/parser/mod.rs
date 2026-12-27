@@ -2586,11 +2586,7 @@ impl<'s> Parser<'s> {
         while !self.at_any(&[RPAREN, EOF]) {
             let before = self.raw();
             self.reset_suppress();
-            if self.is_sv() {
-                self.sv_tf_port(true);
-            } else {
-                self.tf_port(true);
-            }
+            self.tf_port(true);
             if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
@@ -2605,12 +2601,14 @@ impl<'s> Parser<'s> {
     /// In a header, or after the first name of a declaration in a body,
     /// the direction may be left out to continue the previous one.
     fn tf_port(&mut self, in_header: bool) {
+        if self.is_sv() {
+            self.sv_tf_port(in_header);
+            return;
+        }
         let mark = self.start(TF_PORT);
         self.attributes();
         if self.at_any(&[KW_input, KW_output, KW_inout]) {
             self.bump();
-        } else if !in_header {
-            self.error("expected `input`, `output` or `inout`");
         }
         if self.at(KW_reg) || self.kind().is_net_type() {
             let net = self.start(NET_TYPE);
@@ -2622,10 +2620,21 @@ impl<'s> Parser<'s> {
         self.opt_signing();
         self.opt_dimension();
         self.name();
-        if self.eat(EQ) {
-            self.expr();
-        }
+        self.tf_port_default(false);
         self.complete(mark);
+    }
+
+    /// Only a SystemVerilog header can supply a default to a call (§13.5.3).
+    /// Keep a rejected expression, including a lone literal token, for the
+    /// diagnostic at the declaration.
+    fn tf_port_default(&mut self, allowed: bool) {
+        if self.eat(EQ) {
+            let rejected = (!allowed).then(|| self.start(REJECTED_PORT_DEFAULT));
+            self.expr();
+            if let Some(mark) = rejected {
+                self.complete(mark);
+            }
+        }
     }
 
     /// Task/function ports and block items may be interleaved before the
@@ -2636,16 +2645,9 @@ impl<'s> Parser<'s> {
 
     /// One direction declaration, including the names that inherit its type.
     fn tf_body_ports(&mut self) {
-        if self.is_sv() {
-            self.sv_tf_port(false);
-            while self.eat(COMMA) {
-                self.sv_tf_port(true);
-            }
-        } else {
+        self.tf_port(false);
+        while self.eat(COMMA) {
             self.tf_port(false);
-            while self.eat(COMMA) {
-                self.tf_port(true);
-            }
         }
         self.expect(SEMI);
     }

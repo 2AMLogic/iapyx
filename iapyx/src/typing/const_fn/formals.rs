@@ -882,7 +882,10 @@ fn type_names(node: &SyntaxNode, item: Option<&ast::DeclItem>) -> impl Iterator<
         .filter(|part| {
             !matches!(
                 part.kind(),
-                SyntaxKind::DECL_ITEM | SyntaxKind::EXPR | SyntaxKind::ATTRIBUTE
+                SyntaxKind::DECL_ITEM
+                    | SyntaxKind::EXPR
+                    | SyntaxKind::ATTRIBUTE
+                    | SyntaxKind::REJECTED_PORT_DEFAULT
             )
         })
         .chain(dimensions)

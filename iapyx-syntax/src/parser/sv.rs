@@ -1165,20 +1165,16 @@ impl<'s> Parser<'s> {
                 self.bump();
                 self.bump();
             }
-            _ => {
-                if !in_header {
-                    self.error("expected `input`, `output`, `inout` or `ref`");
-                }
-            }
+            // The first port in a body declaration starts with its
+            // direction. A later port can inherit it.
+            _ => {}
         }
         self.eat(KW_var);
         self.sv_data_type_or_implicit();
         let item = self.start(DECL_ITEM);
         self.name();
         self.unpacked_dimensions();
-        if self.eat(EQ) {
-            self.expr();
-        }
+        self.tf_port_default(in_header);
         self.complete(item);
         self.complete(mark);
     }

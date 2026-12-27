@@ -129,6 +129,37 @@ struct Actual {
     loc: Loc,
 }
 
+/// Every port the body of a task or a function declares, `input a;` and
+/// `output q = a;` alike, in the order of the body: a declaration that
+/// names several ports, `input a, b;`, gives one node per port.
+fn body_ports(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> {
+    node.child_nodes(BLOCK_ITEM)
+        .flat_map(|item| item.child_nodes(TF_PORT))
+}
+
+/// The parser keeps a rejected default inside the SystemVerilog declarator
+/// or directly on the Verilog-2005 port.
+fn rejected_port_default(port: &SyntaxNode) -> Option<SyntaxNode> {
+    port.child_node(DECL_ITEM)
+        .as_ref()
+        .unwrap_or(port)
+        .child_node(REJECTED_PORT_DEFAULT)
+}
+
+/// What the body declares its ports in: a task, a function or a
+/// constructor, and the clause of IEEE 1800-2017 that derives its body.
+fn body_kind(node: &SyntaxNode) -> (&'static str, &'static str) {
+    let constructor = node
+        .child_node(NAME)
+        .and_then(|name| name.descendant_tokens().last())
+        .is_some_and(|token| token.kind() == KW_new);
+    match node.kind() {
+        TASK_DECL => ("task", "A.2.7"),
+        _ if constructor => ("function", "A.1.9"),
+        _ => ("function", "A.2.6"),
+    }
+}
+
 /// Whether a declaration is a task, and what its header says.
 struct Header {
     name: Option<String>,
@@ -290,16 +321,9 @@ impl Elaborator<'_> {
         if node.child_node(ARG_LIST).is_none() {
             return;
         }
-        let constructor = node
-            .child_node(NAME)
-            .and_then(|name| name.descendant_tokens().last())
-            .is_some_and(|token| token.kind() == KW_new);
-        let (what, clause) = match node.kind() {
-            TASK_DECL => ("task", "A.2.7"),
-            _ if constructor => ("function", "A.1.9"),
-            _ => ("function", "A.2.6"),
-        };
-        // One declaration can name several ports, `input a, b;`.
+        let (what, clause) = body_kind(node);
+        // One declaration can name several ports, `input a, b;`, and is
+        // reported once, at its first.
         for port in node
             .child_nodes(BLOCK_ITEM)
             .filter_map(|item| item.child_node(TF_PORT))
@@ -316,21 +340,60 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Read as Verilog-2005, a default value of an argument is a syntax
-    /// error at the default: the grammar of a port of a task or a function
-    /// gives none (IEEE 1364-2005 A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5),
-    /// as Icarus Verilog refuses it where Verilator reads it. The parser
-    /// reads it as an expression after the name of the port. The error is
+    /// A default value written after a port the body of a task or a
+    /// function declares, `task t; input a = 1;` and `output q = a;` alike,
+    /// is a syntax error at the default, in both languages: in Verilog-2005
+    /// the grammar of a port declaration of a body gives no value (IEEE
+    /// 1364-2005 A.2.4, A.2.5), and IEEE 1800, whose grammar permits the
+    /// expression (IEEE 1800-2017 A.2.3, A.2.7), allows a default in a
+    /// declaration of the ANSI style alone (§13.5.3). Icarus
+    /// Verilog refuses it where Verilator reads the declaration and takes
+    /// no default from it. The rejected expression supplies the location
+    /// of the diagnostic. Each port is reported once. As for a default of
+    /// Verilog-2005 ([`Self::refuse_verilog_2005_defaults`]), the error is
     /// of the text and not of the design, so each task and function a file
     /// writes is checked, once: in a generate branch the design does not
     /// take and in a definition no instance reaches too, whether or not a
     /// call reaches the subroutine.
+    pub(super) fn refuse_body_port_defaults(&mut self, node: &SyntaxNode) {
+        let (what, _) = body_kind(node);
+        for port in body_ports(node) {
+            if let Some(written) = rejected_port_default(&port) {
+                let at = self.loc(&written);
+                self.error(
+                    Code::Syntax,
+                    at,
+                    format!(
+                        "a port the body of a {what} declares takes no default value (IEEE \
+                         1364-2005 A.2.4, A.2.5; IEEE 1800-2017 §13.5.3)"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Read as Verilog-2005, a default value of an argument of the header
+    /// is a syntax error at the default: the grammar of a port of a task or
+    /// a function gives none (IEEE 1364-2005 A.2.4, A.2.5; IEEE 1800 A.2.4,
+    /// A.2.5), as Icarus Verilog refuses it where Verilator reads it. A
+    /// default of a port of the body is refused in either language by
+    /// [`Self::refuse_body_port_defaults`]. The parser reads it as an
+    /// expression after the name of the port. The error is of the text and
+    /// not of the design, so each task and function a file writes is
+    /// checked, once: in a generate branch the design does not take and in
+    /// a definition no instance reaches too, whether or not a call reaches
+    /// the subroutine.
     pub(super) fn refuse_verilog_2005_defaults(&mut self, node: &SyntaxNode) {
         if node.language().is_systemverilog() {
             return;
         }
-        for port in node.descendants().filter(|port| port.kind() == TF_PORT) {
-            if let Some(written) = ast::exprs(&port).last() {
+        // The ports of the header alone: a port of the body is refused in
+        // either language by the check that reads it.
+        for port in node
+            .child_nodes(ARG_LIST)
+            .flat_map(|list| list.child_nodes(TF_PORT))
+        {
+            if let Some(written) = rejected_port_default(&port) {
                 let at = self.loc(&written);
                 self.error(
                     Code::Syntax,
@@ -1152,7 +1215,9 @@ impl Elaborator<'_> {
             },
             None => {
                 let scan = self.scan(&syntax);
-                let written = syntax.children().filter(|part| part.kind() != DECL_ITEM);
+                let written = syntax
+                    .children()
+                    .filter(|part| !matches!(part.kind(), DECL_ITEM | REJECTED_PORT_DEFAULT));
                 let evaluated =
                     !(scan.takes_type_from_typing() && self.names_undeclared(ctx, written, body));
                 let view = if evaluated {
