@@ -376,6 +376,8 @@ pub struct Connection {
     /// The port, by its index in the definition's list.
     pub port: Option<u32>,
     /// The expression; `None` for an unconnected port or a rejected ref actual.
+    /// Where the elements of an instance array reach one [`ExprId`] that
+    /// calls a function, it is one evaluation, whose result they share.
     pub expr: Option<ExprId>,
     pub loc: Loc,
 }

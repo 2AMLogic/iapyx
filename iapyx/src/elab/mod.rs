@@ -45,7 +45,7 @@ use iapyx_syntax::{
 use crate::design::{
     Builder, Code, Const, Def, DefId, DefKind, Diagnostic, Dim, Direction, Element, ExprId,
     ExprKind, GateKind, Instance, InstanceId, Loc, NetType, ObjKind, Object, ObjectId, Param,
-    ParameterOrigin, Port, Scope, ScopeId, Section, Severity, SourceUnit, Sources, StmtId,
+    ParameterOrigin, Port, Scope, ScopeId, Section, Select, Severity, SourceUnit, Sources, StmtId,
     SubroutineId, Type, TypeId,
 };
 use crate::typing::scope::identifier_key;
@@ -234,16 +234,19 @@ pub(crate) struct Elaborator<'a> {
     /// Self-determined values of nonliteral operands in instance-array connections.
     /// The design keeps the original expression when a port takes it whole.
     array_constants: HashMap<ExprId, i128>,
-    /// The self-determined bit width of each operator expression lowered as
-    /// an actual of an instance array, read by the typing layer while its
-    /// written form was known, by the expression the design holds.
-    array_widths: HashMap<ExprId, u64>,
+    /// Self-determined types of array operands whose layout is not in the
+    /// design: operators, system functions and selects beyond a single vector.
+    array_types: HashMap<ExprId, crate::typing::DataType>,
+    /// The actual of an instance array that calls a function, by the scope
+    /// the array is written in and the place of the connection, so that
+    /// every element connects the one expression.
+    array_calls: HashMap<(ScopeId, Loc), ExprId>,
     /// How many operands of operator expressions are being lowered, one
     /// within another: an instance array types its actual, not an operand
     /// within an operator of it.
     operator_operands: usize,
-    /// Validated fixed-array slices of the initializer currently being lowered.
-    initializer_slices: Vec<(SyntaxNode, crate::typing::DataType)>,
+    /// Validated fixed-array slices in the current initializer or connection.
+    fixed_slices: Vec<(SyntaxNode, crate::typing::DataType)>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(Loc, StmtId)>,
     /// What the statements of the process or of the body of a subroutine
@@ -373,9 +376,10 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
         array_constants: HashMap::new(),
-        array_widths: HashMap::new(),
+        array_types: HashMap::new(),
+        array_calls: HashMap::new(),
         operator_operands: 0,
-        initializer_slices: Vec::new(),
+        fixed_slices: Vec::new(),
         blocks: Vec::new(),
         refusals: None,
         loop_variables: std::collections::HashSet::new(),
@@ -2115,14 +2119,47 @@ impl Elaborator<'_> {
         writable
     }
 
+    /// Follow the bases of nested selects, leaving their index expressions alone.
+    fn select_base(&self, mut expr: ExprId) -> ExprId {
+        while let ExprKind::Select { base, .. } = self.design().expr(expr).kind {
+            expr = base;
+        }
+        expr
+    }
+
     /// Whether an expression can take a value: a name, a select of one,
     /// or a concatenation of those.
     pub(crate) fn is_lvalue(&self, expr: ExprId) -> bool {
         match &self.design().expr(expr).kind {
-            ExprKind::Select { base, .. } => self.names_object(*base),
             ExprKind::Concat(parts) => parts.iter().all(|part| self.is_lvalue(*part)),
+            ExprKind::Select { base, .. } => {
+                // Each preceding index must leave a dimension for this
+                // select. Only the outermost select may be a part-select.
+                let mut object = *base;
+                let mut indices = 0;
+                while let ExprKind::Select { base, select } = &self.design().expr(object).kind {
+                    if !matches!(select, Select::Bit(_)) {
+                        return false;
+                    }
+                    indices += 1;
+                    object = *base;
+                }
+                let ExprKind::Ref(id) = self.design().expr(object).kind else {
+                    return self.is_name_reference(object);
+                };
+                self.can_select_after(id, indices)
+            }
             _ => self.names_object(expr),
         }
+    }
+
+    /// Each bit or element index consumes a dimension. An integer atom
+    /// has one implicit packed dimension after any declared ranges (§7.4.1).
+    fn can_select_after(&self, object: ObjectId, indices: usize) -> bool {
+        let ty = self.design().r#type(self.design().object(object).ty);
+        let declared = ty.unpacked.len() + ty.packed.len();
+        indices < declared
+            || (indices == declared && ty.element.bits().is_some_and(|bits| bits > 1))
     }
 
     /// Whether an expression is the name of an object, a hierarchical one
