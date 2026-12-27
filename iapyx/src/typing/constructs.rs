@@ -60,7 +60,21 @@ impl Evaluator<'_> {
             }
             return self.call_function(call, &function, want);
         }
-        match self.scope.lookup_type(&names) {
+        self.callee_not_a_function(call, &callee, &segments, &names, want)
+    }
+
+    /// [`Self::call`] of a callee the scope does not know as a function: a
+    /// value or a type used as one, or a method of a value, `s.len()`.
+    fn callee_not_a_function(
+        &mut self,
+        call: &ast::Call,
+        callee: &ast::PathExpr,
+        segments: &[String],
+        names: &[&str],
+        want: bool,
+    ) -> Evaluated {
+        let node = call.syntax();
+        match self.scope.lookup_type(names) {
             Some(Binding::Value { ty, .. }) => self.error(
                 node.text_range(),
                 format!(
@@ -83,7 +97,7 @@ impl Evaluator<'_> {
                         .map(|_| names[..len].join("."))
                 });
                 match prefix {
-                    Some(prefix) => match self.method_call_on(&callee, call, want) {
+                    Some(prefix) => match self.method_call_on(callee, call, want) {
                         Some(evaluated) => evaluated,
                         None => self
                             .unsupported(node.text_range(), format!("a method call on `{prefix}`")),
