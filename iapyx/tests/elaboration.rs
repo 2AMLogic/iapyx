@@ -4228,11 +4228,13 @@ fn instance_arrays_leave_variable_destination_selects_unconnected() {
     let found = plain(concat!(
         "module leaf(output p, inout [1:0] io); endmodule\n",
         "module top(input [5:0] a, input [2:0] k, output wire [5:0] x, y, z);\n",
+        "  wire [3:0] words [0:1];\n",
         "  localparam P = 2;\n",
         "  leaf u[1:0](.p(x[k +: 2]), .io(y[k -: 2]));\n",
         "  leaf v[1:0](.p(x[k]), .io({y[k], y[0]}));\n",
         "  buf g[1:0](z[P+1 +: 2], {x[k -: 1], x[0]}, a[k +: 2]);\n",
         "  buf h[1:0](z[P], {x[k], x[0]}, a[k]);\n",
+        "  buf b[1:0](words[k][2:1], a[1:0]);\n",
         "endmodule\n",
     ));
     let expected = [
@@ -4242,6 +4244,7 @@ fn instance_arrays_leave_variable_destination_selects_unconnected() {
         ("y[k]", "constant index"),
         ("x[k -: 1]", "constant base"),
         ("x[k]", "constant index"),
+        ("words[k]", "constant index"),
     ];
     assert_eq!(
         found.diagnostics.len(),
@@ -4279,6 +4282,10 @@ fn instance_arrays_leave_variable_destination_selects_unconnected() {
         assert_eq!(
             connected(&found, &format!("top.h[{i}]")),
             ["z[P]", "<unconnected>", "a[k]"]
+        );
+        assert_eq!(
+            connected(&found, &format!("top.b[{i}]")),
+            ["<unconnected>".to_owned(), format!("a[{i}]")]
         );
     }
 }
@@ -5024,6 +5031,46 @@ fn a_select_of_an_array_word_as_an_actual_of_an_instance_array_is_split_by_bit()
             connected(&found, &format!("top.d2[{element}]")),
             ["<unconnected>".to_owned(), format!("a[{element}]")]
         );
+    }
+}
+
+#[test]
+fn instance_arrays_drive_nested_selects_of_array_words() {
+    let text = concat!(
+        "module leaf(input a, output y); assign y = a; endmodule\n",
+        "module top;\n",
+        "  wire [1:0] a;\n",
+        "  wire [7:4] words [0:1];\n",
+        "  wire [1:0] plane [0:1][0:1];\n",
+        "  buf b[1:0](words[0][6:5], a);\n",
+        "  leaf m[1:0](a, words[1][6:5]);\n",
+        "  buf p[1:0](plane[0][1], a);\n",
+        "endmodule\n",
+    );
+    for found in [plain(text), systemverilog(text)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(connected(&found, "top.b[1]"), ["words[0][6]", "a[1]"]);
+        assert_eq!(connected(&found, "top.b[0]"), ["words[0][5]", "a[0]"]);
+        assert_eq!(connected(&found, "top.m[1]"), ["a[1]", "words[1][6]"]);
+        assert_eq!(connected(&found, "top.m[0]"), ["a[0]", "words[1][5]"]);
+        assert_eq!(connected(&found, "top.p[1]"), ["plane[0][1][1]", "a[1]"]);
+        assert_eq!(connected(&found, "top.p[0]"), ["plane[0][1][0]", "a[0]"]);
+    }
+}
+
+#[test]
+fn instance_arrays_keep_a_partly_out_of_range_word_select_on_an_input() {
+    let text = concat!(
+        "module top;\n",
+        "  wire [4:1] words [0:0];\n",
+        "  wire [1:0] y;\n",
+        "  buf b[1:0](y, words[0][5:4]);\n",
+        "endmodule\n",
+    );
+    for found in [plain(text), systemverilog(text)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(connected(&found, "top.b[1]"), ["y[1]", "words[0][5:4][1]"]);
+        assert_eq!(connected(&found, "top.b[0]"), ["y[0]", "words[0][5:4][0]"]);
     }
 }
 

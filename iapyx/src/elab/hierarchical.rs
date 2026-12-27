@@ -377,11 +377,8 @@ impl Elaborator<'_> {
 
     /// Whether the type of an expression is that of a hierarchical name or
     /// of a select of one.
-    pub(super) fn awaits_type(&self, mut expr: ExprId) -> bool {
-        while let ExprKind::Select { base, .. } = self.design().expr(expr).kind {
-            expr = base;
-        }
-        self.is_reference(expr)
+    pub(super) fn awaits_type(&self, expr: ExprId) -> bool {
+        self.is_reference(self.select_base(expr))
     }
 
     /// Whether a hierarchical name of a process stands at `loc`. The typing
@@ -426,11 +423,9 @@ impl Elaborator<'_> {
     /// Notes that a reference, or a select of one, is the actual of a `ref`
     /// argument that is not `const` (IEEE 1800 §13.5.2). Only the rules of a
     /// clockvar read this: it is no write of any other object.
-    pub(super) fn pass_by_ref(&mut self, mut expr: ExprId) {
-        while let ExprKind::Select { base, .. } = self.design().expr(expr).kind {
-            expr = base;
-        }
-        if let Some(&index) = self.references.by_expr.get(&expr) {
+    pub(super) fn pass_by_ref(&mut self, expr: ExprId) {
+        let base = self.select_base(expr);
+        if let Some(&index) = self.references.by_expr.get(&base) {
             self.references.met[index].by_ref = true;
         }
     }
@@ -439,10 +434,7 @@ impl Elaborator<'_> {
     /// `@(u.cb)`: where its path leads to a clocking block, the item waits
     /// for the clocking event of the block and reads no value.
     pub(super) fn event_item(&mut self, expr: ExprId, edge: Option<Edge>) {
-        let mut base = expr;
-        while let ExprKind::Select { base: inner, .. } = self.design().expr(base).kind {
-            base = inner;
-        }
+        let base = self.select_base(expr);
         if let Some(&index) = self.references.by_expr.get(&base) {
             self.references.met[index].event = Some(EventUse { edge });
         }
@@ -451,10 +443,7 @@ impl Elaborator<'_> {
     /// Notes that a reference is a whole argument of a system task or
     /// function, the selects after the name included.
     pub(super) fn pass_reference(&mut self, expr: ExprId) {
-        let mut base = expr;
-        while let ExprKind::Select { base: inner, .. } = self.design().expr(base).kind {
-            base = inner;
-        }
+        let base = self.select_base(expr);
         if let Some(&index) = self.references.by_expr.get(&base) {
             let reference = &mut self.references.met[index];
             reference.argument = true;

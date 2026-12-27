@@ -381,7 +381,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   an input, or a slice of a multidimensional packed value (IEEE 1364-2005
   §5.2.1; IEEE 1800 §11.5.1), and a share of it names its bits by the
   packed indices the declaration leaves, in their direction: `words[0][5]`
-  and `words[0][4]` of a word declared `[5:4]`. A share that does not start
+  and `words[0][4]` of a word declared `[5:4]`. A gate or module array can
+  drive a packed select of a word. For `wire [7:4] words [0:1]`, the outputs
+  of `buf b[1:0](words[0][6:5], a)` connect to `words[0][6]` and
+  `words[0][5]` in that order. A share that does not start
   and end between the elements of a multidimensional value is a
   concatenation of selects of them. The share of an indexed part select
   with a variable base is zero-based and descending, so the base stays as
@@ -392,8 +395,14 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   expression elaboration could not read is not reported of the connection
   again. An operator expression or a call whose type is no integral one,
   as one with a real operand or a function that returns a real is, an
-  unpacked array whole or with a dimension left unindexed, and part selects
-  with reversed or out-of-range bounds, are reported and left unconnected.
+  unpacked array whole or with a dimension left unindexed are reported and
+  left unconnected. When splitting a part select of a single packed vector,
+  the elaborator reports reversed or out-of-range bounds and leaves the
+  connection empty. For a partly out-of-range input select of an array word,
+  the connections preserve the written select. With `wire [4:1] words [0:0]`,
+  the two elements of `buf b[1:0](y, words[0][5:4])` read `words[0][5:4][1]`
+  and `words[0][5:4][0]`. Icarus Verilog 13.0 reads `x1` when the word
+  holds `4'b1010`.
   An array of several dimensions is a syntax error
   read as Verilog-2005, as Icarus Verilog 13.0 refuses it under `-g2005`,
   and is reported as not supported read as IEEE 1800.

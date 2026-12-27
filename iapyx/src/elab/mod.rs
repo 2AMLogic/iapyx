@@ -2122,13 +2122,20 @@ impl Elaborator<'_> {
         writable
     }
 
+    /// Follow the bases of nested selects, leaving their index expressions alone.
+    fn select_base(&self, mut expr: ExprId) -> ExprId {
+        while let ExprKind::Select { base, .. } = self.design().expr(expr).kind {
+            expr = base;
+        }
+        expr
+    }
+
     /// Whether an expression can take a value: a name, a select of one,
     /// or a concatenation of those.
     pub(crate) fn is_lvalue(&self, expr: ExprId) -> bool {
         match &self.design().expr(expr).kind {
-            ExprKind::Select { base, .. } => self.names_object(*base),
             ExprKind::Concat(parts) => parts.iter().all(|part| self.is_lvalue(*part)),
-            _ => self.names_object(expr),
+            _ => self.names_object(self.select_base(expr)),
         }
     }
 
