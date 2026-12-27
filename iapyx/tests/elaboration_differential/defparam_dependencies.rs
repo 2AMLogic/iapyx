@@ -105,7 +105,12 @@ endmodule
         let ours = ours(PROGRAM, language).expect("elaboration reads the program");
         assert_eq!(
             ours,
-            ["top.u0 P=1", "top.u0.u P=2", "top.u0.u.u P=3", "top.u0.u.u.u P=4"],
+            [
+                "top.u0 P=1",
+                "top.u0.u P=2",
+                "top.u0.u.u P=3",
+                "top.u0.u.u.u P=4"
+            ],
             "{language:?}"
         );
         if let Some((_, _, version)) = &icarus {

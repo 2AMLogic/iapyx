@@ -6,4 +6,7 @@
   another defparam creates its generate block is found the same way. A
   cycle of defparams, each setting a parameter another reads, is an error
   at each defparam of the cycle, `` `P` is defined in terms of itself: a
-  recursive parameter reference ``, where the cycle was read silently.
+  recursive parameter reference ``, where the cycle was read silently. A
+  relative target first binds to a local instance that shares the enclosing
+  instance's name, so a chain of `defparam u.P = P + 1;` through instances
+  all named `u` advances one level at each (IEEE 1800 §23.8).
