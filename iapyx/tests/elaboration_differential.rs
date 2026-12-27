@@ -13295,26 +13295,23 @@ endmodule"#;
                 .to_owned()
         )]
     );
-    let flags = reference_flags("iverilog", Language::Verilog2005);
     let model = work.path().join("case1.vvp");
-    let (accepted, printed) = reference_stderr("iverilog", &flags, &source, &model);
-    assert!(
-        !accepted
-            && printed.contains("Expression width 3 does not match width 2 of logic gate array"),
-        "Icarus Verilog reads the program otherwise than docs/elaboration-coverage.md records; \
-         make the record again: {printed}"
-    );
-    let flags = reference_flags("verilator", Language::Verilog2005);
-    let (accepted, printed) = reference_stderr("verilator", &flags, &source, &model);
-    assert!(
-        !accepted
-            && printed.contains(
+    for (simulator, _, version) in &references {
+        let refusal = match *simulator {
+            "iverilog" => "Expression width 3 does not match width 2 of logic gate array",
+            _ => {
                 "Gate primitive connection expects 2 bits or 1 bit on the gate port, but the \
                  connection generates 3 bits"
-            ),
-        "Verilator reads the program otherwise than docs/elaboration-coverage.md records; make \
-         the record again: {printed}"
-    );
+            }
+        };
+        let flags = reference_flags(simulator, Language::Verilog2005);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+        assert!(
+            !accepted && printed.contains(refusal),
+            "{simulator} {version} reads the program otherwise than docs/elaboration-coverage.md \
+             records; make the record again: {printed}"
+        );
+    }
 
     // A real operand gives the expression no bits. Elaboration reports the
     // actual as not elaborated yet, Verilator refuses the connection for its
@@ -13339,27 +13336,33 @@ endmodule"#;
                 .to_owned()
         )]
     );
-    let flags = reference_flags("verilator", Language::Verilog2005);
-    let (accepted, printed) = reference_stderr("verilator", &flags, &source, &model);
-    assert!(
-        !accepted
-            && printed.contains(
-                "Gate primitive connection expects 2 bits or 1 bit on the gate port, but the \
-                 connection generates 64 bits"
+    for (simulator, _, version) in &references {
+        if *simulator == "verilator" {
+            let flags = reference_flags(simulator, Language::Verilog2005);
+            let model = work.path().join("case2.vvp");
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            assert!(
+                !accepted
+                    && printed.contains(
+                        "Gate primitive connection expects 2 bits or 1 bit on the gate port, but \
+                         the connection generates 64 bits"
+                    ),
+                "{simulator} {version} reads the program otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {printed}"
+            );
+            continue;
+        }
+        match run_iverilog_as("-g2005", &source, work.path(), 2) {
+            Err(error) if error.contains("vvp did not end cleanly") => {}
+            Err(error) => panic!(
+                "{simulator} {version} reads the program otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {error}"
             ),
-        "Verilator reads the program otherwise than docs/elaboration-coverage.md records; make \
-         the record again: {printed}"
-    );
-    match run_iverilog_as("-g2005", &source, work.path(), 2) {
-        Err(error) if error.contains("vvp did not end cleanly") => {}
-        Err(error) => panic!(
-            "Icarus Verilog reads the program otherwise than docs/elaboration-coverage.md \
-             records; make the record again: {error}"
-        ),
-        Ok(printed) => panic!(
-            "Icarus Verilog runs the program otherwise than docs/elaboration-coverage.md \
-             records; make the record again: {printed}"
-        ),
+            Ok(printed) => panic!(
+                "{simulator} {version} runs the program otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {printed}"
+            ),
+        }
     }
 }
 
