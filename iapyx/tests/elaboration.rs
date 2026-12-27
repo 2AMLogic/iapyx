@@ -5028,6 +5028,90 @@ fn a_select_of_an_array_word_as_an_actual_of_an_instance_array_is_split_by_bit()
 }
 
 #[test]
+fn a_share_of_an_array_word_keeps_the_declared_indices() {
+    // The share of a word is named by the indices its declaration leaves,
+    // in their direction, on an input and on an output.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  wire [1:0] a, y, z;\n",
+        "  wire [3:0] p, q;\n",
+        "  wire [5:4] down [0:0];\n",
+        "  wire [0:1] up [0:0];\n",
+        "  wire [7:4] wide [0:0];\n",
+        "  wire [3:2][5:4] m;\n",
+        "  buf d[1:0](y, down[0]);\n",
+        "  buf u[1:0](z, up[0]);\n",
+        "  buf od[1:0](down[0], a);\n",
+        "  buf ou[1:0](up[0], a);\n",
+        "  buf s[1:0](y, wide[0][6:5]);\n",
+        "  buf i[1:0](z, wide[0][5+:2]);\n",
+        "  buf n[3:0](p, m[3:2]);\n",
+        "  buf e[1:0](y, m[2]);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (instance, terminals) in [
+        ("d[1]", ["y[1]", "down[0][5]"]),
+        ("d[0]", ["y[0]", "down[0][4]"]),
+        ("u[1]", ["z[1]", "up[0][0]"]),
+        ("u[0]", ["z[0]", "up[0][1]"]),
+        ("od[1]", ["down[0][5]", "a[1]"]),
+        ("od[0]", ["down[0][4]", "a[0]"]),
+        ("ou[1]", ["up[0][0]", "a[1]"]),
+        ("ou[0]", ["up[0][1]", "a[0]"]),
+        ("s[1]", ["y[1]", "wide[0][6]"]),
+        ("s[0]", ["y[0]", "wide[0][5]"]),
+        ("i[1]", ["z[1]", "wide[0][6]"]),
+        ("i[0]", ["z[0]", "wide[0][5]"]),
+        ("n[3]", ["p[3]", "m[3][5]"]),
+        ("n[2]", ["p[2]", "m[3][4]"]),
+        ("n[1]", ["p[1]", "m[2][5]"]),
+        ("n[0]", ["p[0]", "m[2][4]"]),
+        ("e[1]", ["y[1]", "m[2][5]"]),
+        ("e[0]", ["y[0]", "m[2][4]"]),
+    ] {
+        assert_eq!(connected(&found, &format!("top.{instance}")), terminals);
+    }
+}
+
+#[test]
+fn the_elements_of_an_instance_array_share_one_evaluation_of_a_call() {
+    let found = plain(concat!(
+        "module one(input b); endmodule\n",
+        "module top;\n",
+        "  wire t;\n",
+        "  wire [1:0] c, d;\n",
+        "  function [1:0] f(input x);\n",
+        "    f = {x, ~x};\n",
+        "  endfunction\n",
+        "  buf j[1:0](c, f(t));\n",
+        "  buf k[1:0](d, f(t) ^ 2'b01);\n",
+        "  one m[1:0](.b(f(t)));\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    // The expression each element selects its bit from, or connects.
+    let source = |path: &str, terminal: usize| {
+        let connections = &design.instance(instance(&found, path)).connections;
+        let expr = connections[terminal].expr.unwrap();
+        match design.expr(expr).kind {
+            ExprKind::Select { base, .. } => base,
+            _ => expr,
+        }
+    };
+    for (array, terminal) in [("j", 1), ("k", 1), ("m", 0)] {
+        assert_eq!(
+            source(&format!("top.{array}[1]"), terminal),
+            source(&format!("top.{array}[0]"), terminal),
+            "{array}"
+        );
+    }
+    // Two arrays write two calls.
+    assert_ne!(source("top.j[0]", 1), source("top.m[0]", 0));
+}
+
+#[test]
 fn generated_instances_use_their_evaluated_parameters_and_parent_scope() {
     use iapyx::design::ParameterOrigin;
 

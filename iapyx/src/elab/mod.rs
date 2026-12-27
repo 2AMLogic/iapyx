@@ -240,6 +240,10 @@ pub(crate) struct Elaborator<'a> {
     /// of a single packed vector. The typing layer reads it while the
     /// written form was known, by the expression the design holds.
     array_widths: HashMap<ExprId, u64>,
+    /// The actual of an instance array that calls a function, by the scope
+    /// the array is written in and the place of the connection, so that
+    /// every element connects the one expression.
+    array_calls: HashMap<(ScopeId, Loc), ExprId>,
     /// How many operands of operator expressions are being lowered, one
     /// within another: an instance array types its actual, not an operand
     /// within an operator of it.
@@ -376,6 +380,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         port_selects: HashMap::new(),
         array_constants: HashMap::new(),
         array_widths: HashMap::new(),
+        array_calls: HashMap::new(),
         operator_operands: 0,
         initializer_slices: Vec::new(),
         blocks: Vec::new(),

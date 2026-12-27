@@ -321,14 +321,14 @@ impl Elaborator<'_> {
                 // A select of a name with a single bit range names bits of
                 // the declaration. A select of anything else, a word of an
                 // unpacked array, a packed select of such a word or a slice
-                // of a multidimensional packed value, is one unsigned
-                // vector, as an operator expression is.
+                // of a multidimensional packed value, names the bits by the
+                // packed dimensions its declaration leaves.
                 let object = match self.design().expr(base).kind {
                     ExprKind::Ref(object) => object,
-                    _ => return self.vector_share(actual, low, width, loc),
+                    _ => return self.select_share(actual, low, width, loc),
                 };
                 if self.bit_range(object).is_none() {
-                    return self.vector_share(actual, low, width, loc);
+                    return self.select_share(actual, low, width, loc);
                 }
                 // A complete select already names the share, even if its
                 // index is a process expression.
@@ -428,6 +428,151 @@ impl Elaborator<'_> {
             i64::try_from(low).ok()?,
             loc,
         ))
+    }
+
+    /// The `width` bits from `low` of a select that is no select of a single
+    /// packed vector, written with the indices the declaration gives. A
+    /// part select with a constant base is a select of what it slices; one
+    /// with a variable base is zero-based and descending, so its base
+    /// expression stays as written.
+    fn select_share(&mut self, actual: ExprId, low: u64, width: u64, loc: Loc) -> Option<ExprId> {
+        let total = self.connection_width(actual)?;
+        if low == 0 && total == width {
+            return Some(actual);
+        }
+        let ExprKind::Select { base, ref select } = self.design().expr(actual).kind else {
+            return None;
+        };
+        let select = select.clone();
+        if matches!(select, Select::Bit(_)) {
+            let dims = self.value_dims(actual)?;
+            return self.dims_share(actual, &dims, total, low, width, loc);
+        }
+        let dims = self.value_dims(base)?;
+        // The indices the part select names, the left one first.
+        let bounds = match select {
+            Select::Part { left, right } => {
+                self.design_constant(left).zip(self.design_constant(right))
+            }
+            Select::Up { base, width } | Select::Down { base, width } => {
+                let count = self.design_constant(width)?;
+                let up = matches!(select, Select::Up { .. });
+                let ascending = dims.first().is_some_and(Dim::is_ascending);
+                self.design_constant(base).and_then(|near| {
+                    let far = if up {
+                        near.checked_add(count - 1)?
+                    } else {
+                        near.checked_sub(count - 1)?
+                    };
+                    Some(if up == ascending {
+                        (near, far)
+                    } else {
+                        (far, near)
+                    })
+                })
+            }
+            Select::Bit(_) => None,
+        };
+        let count = match select {
+            Select::Part { .. } => {
+                let (left, right) = bounds?;
+                left.abs_diff(right).checked_add(1)?
+            }
+            Select::Up { width, .. } | Select::Down { width, .. } => {
+                u128::try_from(self.design_constant(width)?).ok()?
+            }
+            Select::Bit(_) => return None,
+        };
+        let count = u64::try_from(count).ok().filter(|count| *count > 0)?;
+        let element = total / count;
+        if let (Some((_, right)), Some(range)) = (bounds, dims.first().copied()) {
+            let outer = u64::try_from(range.size()).ok()?;
+            let right = i64::try_from(right).ok()?;
+            let offset = right.abs_diff(range.right);
+            if range.range().contains(&right) && offset.checked_add(count)? <= outer {
+                let sliced = outer.checked_mul(element)?;
+                let from = offset.checked_mul(element)?.checked_add(low)?;
+                return self.dims_share(base, &dims, sliced, from, width, loc);
+            }
+        }
+        // A variable base, a select of bits of a value with no packed
+        // dimension, or bounds past the declaration.
+        let mut own = vec![Dim::new(i64::try_from(count - 1).ok()?, 0)];
+        own.extend(dims.iter().skip(1));
+        self.dims_share(actual, &own, total, low, width, loc)
+    }
+
+    /// The packed dimensions left to index in `expr`, the outermost first:
+    /// those of a name, less one for each index of a select of it. Empty
+    /// for any other value, whose bits are counted from zero.
+    fn value_dims(&self, expr: ExprId) -> Option<Vec<Dim>> {
+        match &self.design().expr(expr).kind {
+            ExprKind::Ref(object) => {
+                let ty = self.design().r#type(self.design().object(*object).ty);
+                Some(ty.unpacked.iter().chain(&ty.packed).copied().collect())
+            }
+            ExprKind::Select {
+                base,
+                select: Select::Bit(_),
+            } => {
+                let mut dims = self.value_dims(*base)?;
+                if !dims.is_empty() {
+                    dims.remove(0);
+                }
+                Some(dims)
+            }
+            // A part select keeps the dimensions within the one it slices;
+            // only a name's own indices are composed through it.
+            ExprKind::Select { .. } => None,
+            _ => Some(Vec::new()),
+        }
+    }
+
+    /// The `width` bits from `low` of `value`, which holds `total` bits in
+    /// the packed dimensions `dims`: a select of its elements by their
+    /// declared indices, or of the elements it reaches, one by one, when
+    /// the share does not start and end between elements.
+    fn dims_share(
+        &mut self,
+        value: ExprId,
+        dims: &[Dim],
+        total: u64,
+        low: u64,
+        width: u64,
+        loc: Loc,
+    ) -> Option<ExprId> {
+        let end = low.checked_add(width)?;
+        if width == 0 || end > total {
+            return None;
+        }
+        if low == 0 && width == total {
+            return Some(value);
+        }
+        let Some((range, inner)) = dims.split_first() else {
+            let (left, right) = (i64::try_from(end - 1).ok()?, i64::try_from(low).ok()?);
+            return Some(self.connection_slice(value, left, right, loc));
+        };
+        let element = total / u64::try_from(range.size()).ok().filter(|size| *size > 0)?;
+        if element == 0 {
+            return None;
+        }
+        if low % element == 0 && width % element == 0 {
+            let left = declared_index(*range, end / element - 1)?;
+            let right = declared_index(*range, low / element)?;
+            return Some(self.connection_slice(value, left, right, loc));
+        }
+        // The elements the share reaches, the least significant first.
+        let mut found = Vec::new();
+        for position in low / element..=(end - 1) / element {
+            let offset = position * element;
+            let from = low.max(offset);
+            let to = end.min(offset + element);
+            let index = declared_index(*range, position)?;
+            let word = self.connection_slice(value, index, index, loc);
+            found.push(self.dims_share(word, inner, element, from - offset, to - from, loc)?);
+        }
+        found.reverse();
+        self.concatenation(found, loc)
     }
 
     /// The `width` bits of a concatenation of `parts`, the last of them the
@@ -540,19 +685,9 @@ impl Elaborator<'_> {
             return None;
         }
         let range = self.bit_range(object)?;
-        // Step from the declared right bound towards the left, preserving
-        // the declaration's direction even for a multi-bit share.
-        let index = |above: u64| -> Option<i64> {
-            let right = i128::from(range.right);
-            let above = i128::from(above);
-            i64::try_from(if range.is_ascending() {
-                right - above
-            } else {
-                right + above
-            })
-            .ok()
-        };
-        Some(self.connection_slice(base, index(low + width - 1)?, index(low)?, loc))
+        let left = declared_index(range, low + width - 1)?;
+        let right = declared_index(range, low)?;
+        Some(self.connection_slice(base, left, right, loc))
     }
 
     /// The share between two indices in the selected expression's range.
@@ -648,6 +783,19 @@ impl Elaborator<'_> {
             }
         }
     }
+}
+
+/// The index of `range` that is `above` places from its declared right
+/// bound, stepping towards the left one.
+fn declared_index(range: Dim, above: u64) -> Option<i64> {
+    let right = i128::from(range.right);
+    let above = i128::from(above);
+    i64::try_from(if range.is_ascending() {
+        right - above
+    } else {
+        right + above
+    })
+    .ok()
 }
 
 fn port_description(port: &Port) -> String {
