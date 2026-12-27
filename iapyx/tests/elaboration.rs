@@ -5275,7 +5275,7 @@ fn a_destination_cannot_index_a_scalar_after_a_bit_select() {
 
 #[test]
 fn a_local_assignment_target_cannot_select_past_the_last_dimension() {
-    for (item, target, name, selects, has) in [
+    for (item, target, name, selects, selectable) in [
         ("initial pk[1][2][0] = 1'b1;", "pk[1][2][0]", "pk", 3, 2),
         ("initial pk[1][2][0] <= 1'b1;", "pk[1][2][0]", "pk", 3, 2),
         ("initial {pk[1][2][0]} = 1'b1;", "pk[1][2][0]", "pk", 3, 2),
@@ -5288,6 +5288,14 @@ fn a_local_assignment_target_cannot_select_past_the_last_dimension() {
             3,
             2,
         ),
+        (
+            "initial assign pk[1][2][0] = 1'b1;",
+            "pk[1][2][0]",
+            "pk",
+            3,
+            2,
+        ),
+        ("initial release pk[1][2][0];", "pk[1][2][0]", "pk", 3, 2),
         ("assign w[1][2][0] = 1'b1;", "w[1][2][0]", "w", 3, 2),
         ("initial v[1][0] = 1'b1;", "v[1][0]", "v", 2, 1),
         ("initial pk[1][2][0:0] = 1'b1;", "pk[1][2][0:0]", "pk", 3, 2),
@@ -5318,7 +5326,7 @@ fn a_local_assignment_target_cannot_select_past_the_last_dimension() {
         assert_eq!(
             error.message,
             format!(
-                "`{target}` selects {selects} dimension{} of `{name}`, which has {has}",
+                "`{target}` selects {selects} dimension{} of `{name}`, which allows {selectable}",
                 if selects == 1 { "" } else { "s" }
             ),
             "{item}"
@@ -5365,8 +5373,9 @@ fn a_local_assignment_target_cannot_select_past_the_last_dimension() {
             endmodule"
         ));
         let errors = &found.diagnostics;
-        assert!(
-            errors.len() == reported.len(),
+        assert_eq!(
+            errors.len(),
+            reported.len(),
             "{statement}: {}",
             found.render()
         );
@@ -5394,6 +5403,28 @@ fn a_local_assignment_target_cannot_select_past_the_last_dimension() {
     assert_eq!(
         found.design.sources().text(error.loc.unwrap()),
         Some("v[1][0]")
+    );
+}
+
+#[test]
+fn a_select_of_an_unread_assignment_target_type_reports_only_the_type_errors() {
+    let found = systemverilog(
+        "module top;
+            typedef logic [3:0] t;
+            t v;
+            initial v[1] = 1'b1;
+        endmodule",
+    );
+    let diagnostics: Vec<_> = found
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.code, diagnostic.section))
+        .collect();
+    assert_eq!(
+        diagnostics,
+        [(Code::Unsupported, Some(Section::AggregateTypes)); 2],
+        "{}",
+        found.render()
     );
 }
 

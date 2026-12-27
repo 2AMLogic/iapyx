@@ -2096,7 +2096,7 @@ impl Elaborator<'_> {
     /// unpacked one first and a packed one next, then the bits of an integer
     /// atom (§7.4.1) or the byte of a `string` (§6.16), and the select past
     /// the last names nothing to write. A hierarchical name is checked where
-    /// it resolves.
+    /// it resolves, and unread types already have a diagnostic.
     fn check_target_selects(&mut self, expr: ExprId) {
         match &self.design().expr(expr).kind {
             ExprKind::Concat(parts) => {
@@ -2117,17 +2117,18 @@ impl Elaborator<'_> {
                 };
                 let object = self.design().object(id);
                 let ty = self.design().r#type(object.ty);
-                let dimensions = ty.unpacked.len() + ty.packed.len();
-                let selectable = dimensions
-                    + usize::from(
-                        ty.element.bits().is_some_and(|bits| bits > 1)
-                            || ty.element == Element::String,
-                    );
+                if ty.is_error() {
+                    return;
+                }
+                // An assignment can write a string byte in addition to
+                // the dimensions counted by the lvalue check.
+                let selectable =
+                    Self::selectable_dimensions(ty) + usize::from(ty.element == Element::String);
                 if indices <= selectable {
                     return;
                 }
                 let message = format!(
-                    "`{}` selects {indices} dimension{} of `{}`, which has {selectable}",
+                    "`{}` selects {indices} dimension{} of `{}`, which allows {selectable}",
                     self.design().expr_text(expr),
                     if indices == 1 { "" } else { "s" },
                     object.name,
@@ -2201,13 +2202,17 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Each bit or element index consumes a dimension. An integer atom
-    /// has one implicit packed dimension after any declared ranges (§7.4.1).
     fn can_select_after(&self, object: ObjectId, indices: usize) -> bool {
         let ty = self.design().r#type(self.design().object(object).ty);
-        let declared = ty.unpacked.len() + ty.packed.len();
-        indices < declared
-            || (indices == declared && ty.element.bits().is_some_and(|bits| bits > 1))
+        indices < Self::selectable_dimensions(ty)
+    }
+
+    /// Each bit or element index consumes a dimension. An integer atom
+    /// has one implicit packed dimension after any declared ranges (§7.4.1).
+    fn selectable_dimensions(ty: &Type) -> usize {
+        ty.unpacked.len()
+            + ty.packed.len()
+            + usize::from(ty.element.bits().is_some_and(|bits| bits > 1))
     }
 
     /// Whether an expression is the name of an object, a hierarchical one

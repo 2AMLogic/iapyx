@@ -2039,15 +2039,18 @@ const REJECTED: &[&str] = &[
     "module top; reg y; assign y = top; endmodule\n",
     // A destination with more selects than its object has dimensions
     // (IEEE 1800 §11.5.1), in a procedural assignment, in an operator
-    // assignment, in an increment, under `force` and in a continuous one; a
-    // part select past the last dimension; a select of a scalar and of a
-    // real; two of an integer atom.
+    // assignment, in an increment, under procedural `force`, `assign` and
+    // `release`, and in a continuous assignment. This includes a part select
+    // past the last dimension, a select of a scalar or real, and two of an
+    // integer atom.
     "module top; logic [1:0][3:0] pk; initial pk[1][2][0] = 1'b1; endmodule\n",
     "module top; logic [1:0][3:0] pk; initial pk[1][2][0] <= 1'b1; endmodule\n",
     "module top; logic [1:0][3:0] pk; initial {pk[1][2][0]} = 1'b1; endmodule\n",
     "module top; logic [1:0][3:0] pk; initial pk[1][2][0] += 1; endmodule\n",
     "module top; logic [1:0][3:0] pk; initial pk[1][2][0]++; endmodule\n",
     "module top; logic [1:0][3:0] pk; initial force pk[1][2][0] = 1'b1; endmodule\n",
+    "module top; logic [1:0][3:0] pk; initial assign pk[1][2][0] = 1'b1; endmodule\n",
+    "module top; logic [1:0][3:0] pk; initial release pk[1][2][0]; endmodule\n",
     "module top; wire [1:0][3:0] w; assign w[1][2][0] = 1'b1; endmodule\n",
     "module top; logic [3:0] v; initial v[1][0] = 1'b1; endmodule\n",
     "module top; logic [1:0][3:0] pk; initial pk[1][2][0:0] = 1'b1; endmodule\n",
