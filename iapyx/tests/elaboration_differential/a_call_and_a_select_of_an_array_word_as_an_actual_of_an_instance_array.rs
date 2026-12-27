@@ -288,6 +288,55 @@ endmodule
     }
 }
 
+/// A share of a multidimensional packed slice that does not start and end
+/// between elements, a port of three bits against elements of two, takes
+/// its bits in their order, on an input and on an output (IEEE 1800 §7.4.1,
+/// §11.5.1, §23.3.3).
+#[test]
+fn a_share_that_crosses_an_element_of_a_packed_slice_is_ordered_as_the_references_order_it() {
+    let program = r#"module m(input [2:0] b, output [2:0] z); assign z = b; endmodule
+module top;
+  reg [2:0][1:0] p;
+  wire [2:0][1:0] q;
+  m u[1:0] (.b(p[2:0]), .z(q[2:0]));
+  initial begin
+    p = 6'b101100; #1 $display("u1=%b u0=%b q=%b", u[1].b, u[0].b, q);
+    p = 6'b010011; #1 $display("u1=%b u0=%b q=%b", u[1].b, u[0].b, q);
+  end
+endmodule
+"#;
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (element, share) in [(1, ["p[2]", "p[1][1]"]), (0, ["p[1][0]", "p[0]"])] {
+        let output = share.map(|part| part.replace('p', "q"));
+        assert_eq!(
+            connections_of(&found, &format!("top.u[{element}]")),
+            [
+                format!("{{{}}}", share.join(", ")),
+                format!("{{{}}}", output.join(", "))
+            ]
+        );
+    }
+    let work = Scratch::new("iapyx-elab", "instance-array-crossing-share");
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _, version) in references() {
+        let printed = match simulator {
+            "iverilog" => run_iverilog(&source, work.path(), 0),
+            _ => run_verilator(&source, work.path(), 0),
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version} reads the program: {error}"));
+        assert_eq!(
+            lines(&printed),
+            ["u1=010 u0=011 q=010011", "u1=101 u0=100 q=101100"],
+            "{simulator} {version}"
+        );
+    }
+}
+
 /// A program both references refuse: its name, its text, what elaboration
 /// reports of it, and whether Icarus Verilog reads it or refuses it with a
 /// message, and Verilator the same.

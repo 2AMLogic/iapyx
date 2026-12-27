@@ -5122,6 +5122,29 @@ fn a_share_of_an_array_word_keeps_the_declared_indices() {
 }
 
 #[test]
+fn a_share_that_crosses_an_element_keeps_the_order_of_its_bits() {
+    // A port of three bits against elements of two: each share is part of
+    // two elements, the more significant written first, on an input and on
+    // an output.
+    let found = systemverilog(concat!(
+        "module m(input [2:0] b, output [2:0] z); assign z = b; endmodule\n",
+        "module top;\n",
+        "  wire [2:0][1:0] p, q;\n",
+        "  m u[1:0] (.b(p[2:0]), .z(q[2:0]));\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        connected(&found, "top.u[1]"),
+        ["{p[2], p[1][1]}", "{q[2], q[1][1]}"]
+    );
+    assert_eq!(
+        connected(&found, "top.u[0]"),
+        ["{p[1][0], p[0]}", "{q[1][0], q[0]}"]
+    );
+}
+
+#[test]
 fn the_elements_of_an_instance_array_share_one_evaluation_of_a_call() {
     let found = plain(concat!(
         "module one(input b); endmodule\n",

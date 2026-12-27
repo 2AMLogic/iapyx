@@ -571,7 +571,6 @@ impl Elaborator<'_> {
             let word = self.connection_slice(value, index, index, loc);
             found.push(self.dims_share(word, inner, element, from - offset, to - from, loc)?);
         }
-        found.reverse();
         self.concatenation(found, loc)
     }
 
