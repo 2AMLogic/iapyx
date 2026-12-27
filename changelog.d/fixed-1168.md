@@ -5,8 +5,9 @@
   and an increment, under `force`, in a continuous assignment, and with a
   part select past the last dimension (IEEE 1800-2017 §11.5.1). Each index
   consumes a dimension, an unpacked one first and a packed one next, then
-  the bits of an integer atom or the byte of a `string`, which are still
-  selected: `b[0] = 1;` for a `byte` and `s[0] = "a";` elaborate as before.
+  the bits of an integer atom, or the byte of a `string` and the bits of that
+  byte, which are still selected: `b[0] = 1;` for a `byte`, `s[0] = "a";`
+  and `s[0][0] = 0;` elaborate as before.
   A hierarchical destination such as `u.pk[1][2][0]` is reported once, where
   its name resolves, as before. Icarus Verilog 13.0 and Verilator 5.050
   refuse each form, and Verilator 5.054 the first.

@@ -2094,8 +2094,8 @@ impl Elaborator<'_> {
     /// Refuses a destination that applies more selects than its object has
     /// dimensions for (IEEE 1800-2017 §11.5.1): each index consumes one, an
     /// unpacked one first and a packed one next, then the bits of an integer
-    /// atom (§7.4.1) or the byte of a `string` (§6.16), and the select past
-    /// the last names nothing to write. A hierarchical name is checked where
+    /// atom (§7.4.1), or the byte of a `string` (§6.16) and then the bits of
+    /// that byte, and the select past the last names nothing to write. A hierarchical name is checked where
     /// it resolves, and unread types already have a diagnostic.
     fn check_target_selects(&mut self, expr: ExprId) {
         match &self.design().expr(expr).kind {
@@ -2120,10 +2120,10 @@ impl Elaborator<'_> {
                 if ty.is_error() {
                     return;
                 }
-                // An assignment can write a string byte in addition to
-                // the dimensions counted by the lvalue check.
-                let selectable =
-                    Self::selectable_dimensions(ty) + usize::from(ty.element == Element::String);
+                // An assignment can write a string byte, or bits of that
+                // byte, beyond the dimensions the lvalue check counts.
+                let string_selects = if ty.element == Element::String { 2 } else { 0 };
+                let selectable = Self::selectable_dimensions(ty) + string_selects;
                 if indices <= selectable {
                     return;
                 }

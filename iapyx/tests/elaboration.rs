@@ -5302,6 +5302,9 @@ fn a_local_assignment_target_cannot_select_past_the_last_dimension() {
         ("initial x[0] = 1'b1;", "x[0]", "x", 1, 0),
         ("initial b[0][3] = 1;", "b[0][3]", "b", 2, 1),
         ("initial r[0] = 1.0;", "r[0]", "r", 1, 0),
+        ("initial s[0][0][0] = 0;", "s[0][0][0]", "s", 3, 2),
+        ("initial s[0][3:0][0] = 0;", "s[0][3:0][0]", "s", 3, 2),
+        ("initial sa[1][0][0][0] = 0;", "sa[1][0][0][0]", "sa", 4, 3),
     ] {
         let found = systemverilog(&format!(
             "module top;
@@ -5311,6 +5314,7 @@ fn a_local_assignment_target_cannot_select_past_the_last_dimension() {
                 logic x;
                 byte b;
                 real r;
+                string s, sa[2];
                 {item}
             endmodule"
         ));
@@ -5333,7 +5337,8 @@ fn a_local_assignment_target_cannot_select_past_the_last_dimension() {
         );
     }
     // An integer atom takes one index beyond its declared ranges (IEEE 1800
-    // §7.4.1), and a `string` one index for its byte (§6.16).
+    // §7.4.1), and a `string` one index for its byte (§6.16) and one select
+    // of that byte's bits.
     let read = systemverilog(
         "module top;
             logic [1:0][3:0] pk;
@@ -5348,6 +5353,8 @@ fn a_local_assignment_target_cannot_select_past_the_last_dimension() {
                 b[0] = 1; i[31] = 1; n[5] = 1; t[9] = 1;
                 s[0] = \"a\";
                 sa[1][0] = \"a\";
+                s[0][0] = 0; s[1][3:0] += 3; s[2][0]++;
+                sa[1][0][0] <= 0; sa[1][1][3:0] = 4'h1;
             end
             assign w[1][2] = 1'b1;
         endmodule",
