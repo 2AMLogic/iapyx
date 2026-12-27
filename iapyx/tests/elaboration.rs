@@ -44631,6 +44631,211 @@ fn a_long_binary_chain_in_an_uncalled_function_initializer_elaborates() {
     });
 }
 
+// ---- a long chain of selects ------------------------------------------------
+
+/// A chain of 16,000 `[0]` on `v`. The parser reads consecutive selectors
+/// in a loop, so its nesting limit does not bound the depth of the lowered
+/// expression, one nested select per `[0]`; a walk that follows the bases
+/// by recursion, some frames of the stack per select, overflowed the
+/// 8 MiB main thread at 8,000.
+const LONG_SELECTS: usize = 16_000;
+
+fn select_chain(selects: usize) -> String {
+    format!("v{}", "[0]".repeat(selects))
+}
+
+/// The diagnostics of `program` with `{chain}` replaced by `selects`
+/// selects of `v`, as a long chain and a short one make equal: the
+/// severity, the code, the section, the message with the chain's text
+/// taken out, and where it stands relative to the nearer end of the chain.
+fn select_chain_problems(program: &str, selects: usize) -> Vec<String> {
+    let chain = select_chain(selects);
+    let text = program.replace("{chain}", &chain);
+    let found = systemverilog(&text);
+    let start = text.find(&chain).expect("the chain") as i64;
+    let end = start + chain.len() as i64;
+    found
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let place = diagnostic.loc.map_or_else(
+                || "<design>".to_owned(),
+                |loc| match i64::from(loc.start) {
+                    offset if offset < start => format!("{} before the chain", start - offset),
+                    offset if offset < end && offset - start <= end - offset => {
+                        format!("{} into the chain", offset - start)
+                    }
+                    offset if offset < end => format!("{} before the chain's end", end - offset),
+                    offset => format!("{} after the chain", offset - end),
+                },
+            );
+            format!(
+                "{:?} {:?} {:?} {} at {place}",
+                diagnostic.severity,
+                diagnostic.code,
+                diagnostic.section,
+                diagnostic.message.replace(&chain, "v[0]…")
+            )
+        })
+        .collect()
+}
+
+/// Runs `check` on a thread with a 1 MiB stack, where a walk that recurses
+/// per select overflows and aborts the test.
+fn on_small_stack<T: Send + 'static>(check: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(check)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// Where a long chain of selects stands in a design, with the text of the
+/// error it reports of 800 selects and of 16,000 alike.
+const SELECT_CHAIN_PROGRAMS: [(&str, &str); 8] = [
+    (
+        "module top; logic [3:0] v; logic q; initial q = {chain}; endmodule",
+        "a bit select reads one bit, which no select reads again",
+    ),
+    (
+        "module leaf; logic [3:0] v; endmodule \
+         module top; leaf u(); initial u.{chain} <= 1'b1; endmodule",
+        "no dimension left to select in the destination",
+    ),
+    (
+        "module top; logic [3:0] v; \
+         function f; logic q = {chain}; return q; endfunction endmodule",
+        "a bit select reads one bit, which no select reads again",
+    ),
+    (
+        "module leaf(input a); endmodule \
+         module top; logic [3:0] v; leaf u[1:0](.a({chain})); endmodule",
+        "an actual of an instance array of another kind",
+    ),
+    (
+        "module leaf(output a); endmodule \
+         module top; logic [3:0] v; leaf u(.a({chain})); endmodule",
+        "cannot take the value of the port `a`",
+    ),
+    (
+        "module leaf(output a); endmodule \
+         module top; logic [3:0] v; leaf u[1:0](.a({chain})); endmodule",
+        "cannot take the value of the port `a`",
+    ),
+    (
+        "module top(input logic d, clk); logic [3:0] v; \
+         specify $setup(d, posedge clk &&& ({chain}), 1); endspecify endmodule",
+        "",
+    ),
+    (
+        "module top; logic [3:0] v; wire q; assign q = {chain}; endmodule",
+        "",
+    ),
+];
+
+#[test]
+fn a_long_select_chain_reports_what_a_short_one_does_on_a_small_stack() {
+    on_small_stack(|| {
+        for (program, expected) in SELECT_CHAIN_PROGRAMS {
+            let short = select_chain_problems(program, 800);
+            let long = select_chain_problems(program, LONG_SELECTS);
+            assert_eq!(long, short, "{program}");
+            assert_eq!(short.len(), usize::from(!expected.is_empty()), "{program}");
+            assert!(
+                short.iter().all(|problem| problem.contains(expected)),
+                "{program}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_long_select_chain_written_in_a_procedural_assignment_elaborates_on_a_small_stack() {
+    // Which over-indexed writes are refused is decided apart from the
+    // depth of the chain: a long one reports what one of 800 selects does.
+    on_small_stack(|| {
+        for operator in ["=", "<="] {
+            let program =
+                format!("module top; logic [3:0] v; initial {{chain}} {operator} 1'b1; endmodule");
+            assert_eq!(
+                select_chain_problems(&program, LONG_SELECTS),
+                select_chain_problems(&program, 800),
+                "{operator}"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_legal_chain_of_selects_elaborates_on_a_small_stack() {
+    on_small_stack(|| {
+        const DIMENSIONS: usize = 2_000;
+        let packed = "[0:0]".repeat(DIMENSIONS);
+        let chain = select_chain(DIMENSIONS);
+        let found = systemverilog(&format!(
+            "module top; logic {packed} v; logic q; \
+             initial begin {chain} = 1'b1; q = {chain}; end endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let (_, body) = procedural(&found, "top", 0);
+        let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+            panic!("a block");
+        };
+        let StmtKind::Assign { rhs, .. } = &stmt(&found, stmts[1]).kind else {
+            panic!("an assignment");
+        };
+        assert_eq!(found.design.expr_text(*rhs), chain);
+    });
+}
+
+#[test]
+fn the_text_of_a_chain_of_selects_is_written_from_its_name_outwards() {
+    on_small_stack(|| {
+        let found = systemverilog(&format!(
+            "module top; logic [3:0] v; wire q; assign q = {}; endmodule",
+            select_chain(LONG_SELECTS)
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let [(_, chain)] = assigns(&found, "top")[..] else {
+            panic!("one continuous assignment");
+        };
+        assert_eq!(found.design.expr_text(chain), select_chain(LONG_SELECTS));
+        // A short chain keeps its text: a bit, a part and an indexed part
+        // select of a vector, and a bit, a word and a part select of the
+        // packed array's dimensions (IEEE 1800 §7.4.3).
+        let found = systemverilog(concat!(
+            "module top; logic [3:0] v; logic [1:0][3:0] m; wire [1:0] a, b, c, d, f; wire e, g;\n",
+            "  assign a = v[2:1];\n",
+            "  assign b = v[0+:2];\n",
+            "  assign c = v[3-:2];\n",
+            "  assign d = m[1][1:0];\n",
+            "  assign e = v[1];\n",
+            "  assign f = m[1];\n",
+            "  assign g = m[1][0];\n",
+            "endmodule\n",
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let written: Vec<String> = assigns(&found, "top")
+            .into_iter()
+            .map(|(_, rhs)| found.design.expr_text(rhs))
+            .collect();
+        assert_eq!(
+            written,
+            [
+                "v[2:1]",
+                "v[0 +: 2]",
+                "v[3 -: 2]",
+                "m[1][1:0]",
+                "v[1]",
+                "m[1]",
+                "m[1][0]",
+            ]
+        );
+    });
+}
+
 /// Operators of one precedence group to the left (IEEE 1364-2005 §5.1.2;
 /// IEEE 1800 §11.3.2), so a chain of them is a tree as deep as it is long.
 /// Lowering read it by recursion, some frames of the stack per operator, and

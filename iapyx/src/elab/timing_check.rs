@@ -590,20 +590,35 @@ impl Elaborator<'_> {
                     self.computed(operand, systemverilog)?;
                 }
             }
-            ExprKind::Select { base, select } => {
-                let given = self.gives(*base, systemverilog)?;
-                // The base comes first, and the rest are indices and widths.
-                for index in found.operands().into_iter().skip(1) {
-                    self.computed(index, systemverilog)?;
+            ExprKind::Select { .. } => {
+                // A chain of selects is read from its base outwards: the
+                // base comes first, then each index and width, without a
+                // frame per select.
+                let mut selects = Vec::new();
+                let mut base = expr;
+                while let ExprKind::Select {
+                    base: inner,
+                    select,
+                } = &design.expr(base).kind
+                {
+                    selects.push((base, *inner, select));
+                    base = *inner;
                 }
-                return match (given, select) {
-                    (Gives::Value, _) => Ok(given),
-                    (Gives::Events(0), _) => Err(self.no_value(*base)),
-                    (Gives::Events(dimensions), Select::Bit(_)) => {
-                        Ok(Gives::Events(dimensions - 1))
+                let mut given = self.gives(base, systemverilog)?;
+                for (select_expr, inner, select) in selects.into_iter().rev() {
+                    for index in design.expr(select_expr).operands().into_iter().skip(1) {
+                        self.computed(index, systemverilog)?;
                     }
-                    (Gives::Events(_), _) => Ok(given),
-                };
+                    given = match (given, select) {
+                        (Gives::Value, _) => Ok(given),
+                        (Gives::Events(0), _) => Err(self.no_value(inner)),
+                        (Gives::Events(dimensions), Select::Bit(_)) => {
+                            Ok(Gives::Events(dimensions - 1))
+                        }
+                        (Gives::Events(_), _) => Ok(given),
+                    }?;
+                }
+                return Ok(given);
             }
             ExprKind::Call { callee, args } => return self.call_gives(callee, args, systemverilog),
         }
