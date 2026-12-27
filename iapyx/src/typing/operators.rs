@@ -80,6 +80,12 @@ fn numeric(ty: &DataType) -> bool {
     ty.is_integral() || ty.is_real()
 }
 
+/// The type of an operator whose value is not asked for, with the state its
+/// operands carry forward.
+fn typed_result(ty: DataType, two_state: bool) -> Evaluated {
+    Evaluated::new(ty, None).computed(two_state)
+}
+
 /// The real type of an expression over reals: `shortreal` when both
 /// operands are, `real` otherwise (IEEE 1800-2017 §6.3.3).
 fn real_result(first: &DataType, second: &DataType) -> DataType {
@@ -102,6 +108,37 @@ fn real_number(value: &Option<Value>) -> Option<f64> {
     value
         .as_ref()
         .map(|value| real_of(value).unwrap_or(f64::NAN))
+}
+
+/// The value of an integral `+ - * / % & | ^ ~^ ^~` over two evaluated
+/// operands. The operands are taken to the width of the evaluation, whichever
+/// gave them their own width: a concatenation or a comparison keeps its
+/// width inside a wider expression. `None` when an operand is not integral.
+fn integral_arithmetic_value(
+    kind: SyntaxKind,
+    left: &Option<Value>,
+    right: &Option<Value>,
+    at_width: u32,
+    sign: Sign,
+) -> Option<Value> {
+    let (Some(left), Some(right)) = (bits_of(left), bits_of(right)) else {
+        return None;
+    };
+    let (left, right) = (left.resized(at_width, sign), right.resized(at_width, sign));
+    Some(Value::Int(
+        match kind {
+            SyntaxKind::PLUS => left.add(&right, at_width, sign),
+            SyntaxKind::DASH => left.sub(&right, at_width, sign),
+            SyntaxKind::STAR => left.mul(&right, at_width, sign),
+            SyntaxKind::SLASH => left.div(&right, at_width, sign),
+            SyntaxKind::PERCENT => left.rem(&right, at_width, sign),
+            SyntaxKind::AMP => left.and(&right, at_width, sign),
+            SyntaxKind::PIPE => left.or(&right, at_width, sign),
+            SyntaxKind::CARET => left.xor(&right, at_width, sign),
+            _ => left.xnor(&right, at_width, sign),
+        },
+        sign,
+    ))
 }
 
 /// The result determined by the left operand alone, if any.
@@ -387,47 +424,14 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         if !numeric(first) || !numeric(second) {
-            return self.error(
-                lhs.range().cover(rhs.range()),
-                format!(
-                    "`{}` needs integral or real operands, not `{first}` and `{second}`",
-                    operator_name(kind)
-                ),
-            );
+            return self.operands_not_numeric(kind, lhs.range().cover(rhs.range()), first, second);
         }
         if first.is_real() || second.is_real() {
-            if matches!(class_of(kind), Some(Class::Bitwise)) {
-                return self.error(
-                    lhs.range().cover(rhs.range()),
-                    format!(
-                        "`{}` needs integral operands, and one is real",
-                        operator_name(kind)
-                    ),
-                );
-            }
-            if !want {
-                return Evaluated::new(real_result(first, second), None);
-            }
-            let left = lhs.eval(self, SELF);
-            let right = rhs.eval(self, SELF);
-            if left.ty == DataType::Error || right.ty == DataType::Error {
-                return Self::poison();
-            }
-            let value = match (real_number(&left.value), real_number(&right.value)) {
-                (Some(left), Some(right)) => Some(Value::Real(match kind {
-                    SyntaxKind::PLUS => left + right,
-                    SyntaxKind::DASH => left - right,
-                    SyntaxKind::STAR => left * right,
-                    SyntaxKind::SLASH => left / right,
-                    _ => left % right,
-                })),
-                _ => None,
-            };
-            return Evaluated::new(real_result(first, second), value);
+            return self.real_arithmetic(kind, lhs, rhs, first, second, want);
         }
         let (Some(first_width), Some(second_width)) = (first.bit_width(), second.bit_width())
         else {
-            return self.error(lhs.range(), format!("`{first}` has no bits"));
+            return self.no_bits(first, lhs.range());
         };
         let Ok(width) = checked_width(first_width.max(second_width), "the expression") else {
             return self.error(lhs.range().cover(rhs.range()), "the expression is too wide");
@@ -438,14 +442,96 @@ impl Evaluator<'_> {
         );
         let ty = result_vector(width, own_sign, [first, second]);
         if !want {
-            return Evaluated::new(ty, None)
-                .computed(first_operand.operand_two_state() && second_operand.operand_two_state());
+            return typed_result(
+                ty,
+                first_operand.operand_two_state() && second_operand.operand_two_state(),
+            );
         }
         // The type is signed when both operands are; the evaluation takes the
         // signedness of the whole expression the operator is in (§5.5.1).
         let sign = ctx.sign.unwrap_or(own_sign);
+        let at_width = ctx.width.map_or(width, |context| context.max(width));
+        self.integral_arithmetic(kind, lhs, rhs, at_width, sign, ty)
+    }
+
+    /// Reports an arithmetic or a bitwise operator with an operand that is
+    /// neither integral nor real.
+    fn operands_not_numeric(
+        &mut self,
+        kind: SyntaxKind,
+        range: TextRange,
+        first: &DataType,
+        second: &DataType,
+    ) -> Evaluated {
+        self.error(
+            range,
+            format!(
+                "`{}` needs integral or real operands, not `{first}` and `{second}`",
+                operator_name(kind)
+            ),
+        )
+    }
+
+    /// Reports an operator over a type that has no bits, as an unsized one.
+    fn no_bits(&mut self, ty: &DataType, range: TextRange) -> Evaluated {
+        self.error(range, format!("`{ty}` has no bits"))
+    }
+
+    /// [`Self::arithmetic`] where an operand is real: the value is a real
+    /// for the arithmetic operators, and a bitwise operator is refused.
+    fn real_arithmetic(
+        &mut self,
+        kind: SyntaxKind,
+        lhs: Operand<'_>,
+        rhs: Operand<'_>,
+        first: &DataType,
+        second: &DataType,
+        want: bool,
+    ) -> Evaluated {
+        if matches!(class_of(kind), Some(Class::Bitwise)) {
+            return self.error(
+                lhs.range().cover(rhs.range()),
+                format!(
+                    "`{}` needs integral operands, and one is real",
+                    operator_name(kind)
+                ),
+            );
+        }
+        if !want {
+            return Evaluated::new(real_result(first, second), None);
+        }
+        let left = lhs.eval(self, SELF);
+        let right = rhs.eval(self, SELF);
+        if left.ty == DataType::Error || right.ty == DataType::Error {
+            return Self::poison();
+        }
+        let value = match (real_number(&left.value), real_number(&right.value)) {
+            (Some(left), Some(right)) => Some(Value::Real(match kind {
+                SyntaxKind::PLUS => left + right,
+                SyntaxKind::DASH => left - right,
+                SyntaxKind::STAR => left * right,
+                SyntaxKind::SLASH => left / right,
+                _ => left % right,
+            })),
+            _ => None,
+        };
+        Evaluated::new(real_result(first, second), value)
+    }
+
+    /// [`Self::arithmetic`] of integral operands, evaluated `width` bits
+    /// wide and with the signedness of the whole expression the operator is
+    /// in (§5.5.1).
+    fn integral_arithmetic(
+        &mut self,
+        kind: SyntaxKind,
+        lhs: Operand<'_>,
+        rhs: Operand<'_>,
+        width: u32,
+        sign: Sign,
+        ty: DataType,
+    ) -> Evaluated {
         let at = Context {
-            width: Some(ctx.width.map_or(width, |context| context.max(width))),
+            width: Some(width),
             sign: Some(sign),
             zero_replication: false,
         };
@@ -454,31 +540,9 @@ impl Evaluator<'_> {
         if left.ty == DataType::Error || right.ty == DataType::Error {
             return Self::poison();
         }
-        // The operands are taken to the width of the evaluation, whichever
-        // gave them their own width: a concatenation or a comparison keeps
-        // its width inside a wider expression.
-        let at_width = at.width.unwrap_or(width);
-        let value = match (bits_of(&left.value), bits_of(&right.value)) {
-            (Some(left), Some(right)) => {
-                let (left, right) = (left.resized(at_width, sign), right.resized(at_width, sign));
-                Some(Value::Int(
-                    match kind {
-                        SyntaxKind::PLUS => left.add(&right, at_width, sign),
-                        SyntaxKind::DASH => left.sub(&right, at_width, sign),
-                        SyntaxKind::STAR => left.mul(&right, at_width, sign),
-                        SyntaxKind::SLASH => left.div(&right, at_width, sign),
-                        SyntaxKind::PERCENT => left.rem(&right, at_width, sign),
-                        SyntaxKind::AMP => left.and(&right, at_width, sign),
-                        SyntaxKind::PIPE => left.or(&right, at_width, sign),
-                        SyntaxKind::CARET => left.xor(&right, at_width, sign),
-                        _ => left.xnor(&right, at_width, sign),
-                    },
-                    sign,
-                ))
-            }
-            _ => None,
-        };
-        Evaluated::new(ty, value).computed(left.operand_two_state() && right.operand_two_state())
+        let two_state = left.operand_two_state() && right.operand_two_state();
+        let value = integral_arithmetic_value(kind, &left.value, &right.value, width, sign);
+        Evaluated::new(ty, value).computed(two_state)
     }
 
     /// `i ** j`: the base is context-determined and the exponent is
@@ -516,7 +580,7 @@ impl Evaluator<'_> {
             return Evaluated::new(real_result(first, second), value);
         }
         let Some(width) = first.bit_width() else {
-            return self.error(lhs.text_range(), format!("`{first}` has no bits"));
+            return self.no_bits(first, lhs.text_range());
         };
         let own_sign = first.sign().unwrap_or_default();
         let exponent_sign = second.sign().unwrap_or_default();
@@ -579,7 +643,7 @@ impl Evaluator<'_> {
             );
         }
         let Some(width) = first.bit_width() else {
-            return self.error(lhs.range(), format!("`{first}` has no bits"));
+            return self.no_bits(first, lhs.range());
         };
         let own_sign = first.sign().unwrap_or_default();
         let ty = result_vector(width, own_sign, [first, second]);
@@ -720,7 +784,7 @@ impl Evaluator<'_> {
         }
         let (Some(first_width), Some(second_width)) = (first.bit_width(), second.bit_width())
         else {
-            return self.error(range, format!("`{first}` has no bits"));
+            return self.no_bits(first, range);
         };
         let Ok(width) = checked_width(first_width.max(second_width), "the comparison") else {
             return self.error(range, "the comparison is too wide");
