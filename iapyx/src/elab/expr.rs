@@ -50,7 +50,11 @@ impl Elaborator<'_> {
                     loc,
                 })
             }
-            PATH_EXPR => self.path(ctx, node),
+            PATH_EXPR => {
+                let expr = self.path(ctx, node);
+                self.array_operand_width(ctx, node, expr);
+                expr
+            }
             PAREN_EXPR => match node.children().next() {
                 Some(inner) => self.lower_expr(ctx, &inner),
                 None => {
@@ -105,7 +109,11 @@ impl Elaborator<'_> {
                 self.selects(ctx, node.child_nodes(SELECT), concat, loc)
             }
             REPLICATION => self.replication(ctx, node),
-            CALL => self.call(ctx, node, false),
+            CALL => {
+                let expr = self.call(ctx, node, false);
+                self.array_operand_width(ctx, node, expr);
+                expr
+            }
             MIN_TYP_MAX => {
                 let operands = self.operands(ctx, node, 3);
                 let kind = ExprKind::MinTypMax {
@@ -249,15 +257,20 @@ impl Elaborator<'_> {
         }
     }
 
-    /// The self-determined width of an operator expression lowered as the
-    /// actual of an instance array, which the array splits by bit (IEEE
-    /// 1364-2005 §5.4.1; IEEE 1800 §11.6.1): the typing layer reads it while
-    /// the written form is known, and the array reads the width from the
-    /// design alone. The actual is typed alone, and not an operand within an
-    /// operator of it while that operator is lowered: the operator reads
-    /// the operand in the context the actual gives. A type the layer does
-    /// not give, or gives as no integral one, leaves the expression without
-    /// a width; lowering reports what is wrong with the actual itself.
+    /// The self-determined width of an expression lowered as the actual of
+    /// an instance array, whose bits the array reads from its type and not
+    /// from its form: an operator expression (IEEE 1364-2005 §5.4.1; IEEE
+    /// 1800 §11.6.1), a call, whose type is the one its function returns
+    /// (§10.3; §13.4), or a select of a name that is no select of a single
+    /// packed vector, a word of an unpacked array, a packed select of such
+    /// a word or a slice of a multidimensional packed value (§5.2.1;
+    /// §11.5.1). The typing layer reads the width while the written form is
+    /// known, and the array reads it from the design alone. The actual is
+    /// typed alone, and not an operand within an operator of it while that
+    /// operator is lowered: the operator reads the operand in the context
+    /// the actual gives. A type the layer does not give, or gives as no
+    /// integral one, leaves the expression without a width; lowering
+    /// reports what is wrong with the actual itself.
     fn array_operand_width(&mut self, ctx: Ctx, node: &SyntaxNode, expr: ExprId) {
         if !ctx.array_actual || self.operator_operands != 0 {
             return;

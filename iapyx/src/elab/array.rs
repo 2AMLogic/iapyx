@@ -11,8 +11,8 @@ use iapyx_value::{Bit, Sign, Vec4};
 use super::plan::{self, ArrayElement};
 use super::{Ctx, DefId, Elaborator};
 use crate::design::{
-    Code, Const, Dim, Element, Expr, ExprId, ExprKind, Loc, ObjKind, ObjectId, Port, Section,
-    Select,
+    Callee, Code, Const, Dim, Element, Expr, ExprId, ExprKind, Loc, ObjKind, ObjectId, Port,
+    Section, Select, SubroutineKind,
 };
 use crate::typing::value::convert_string_bits;
 
@@ -56,6 +56,13 @@ impl Elaborator<'_> {
             return Share::Whole;
         }
         let Some(found) = self.connection_width(actual) else {
+            // An actual that was reported where it stands, an expression
+            // elaboration could not read or a call of a task or of a
+            // function declared `void`, gives nothing to split, and the
+            // connection says nothing more of it.
+            if self.reported_already(actual) {
+                return Share::Unconnected;
+            }
             return self.unread(actual, loc);
         };
         if found == width {
@@ -187,6 +194,25 @@ impl Elaborator<'_> {
         None
     }
 
+    /// Whether the actual `actual` was reported where it stands, so that
+    /// the connection reports nothing of it: an expression elaboration
+    /// could not read, or a call lowered where an expression is read of a
+    /// task or of a function declared `void`, which gives no value (IEEE
+    /// 1800 §13.4.1) and was refused at the call.
+    fn reported_already(&self, actual: ExprId) -> bool {
+        match &self.design().expr(actual).kind {
+            ExprKind::Unsupported => true,
+            ExprKind::Call {
+                callee: Callee::Function(id),
+                ..
+            } => matches!(
+                self.design().subroutine(*id).kind,
+                SubroutineKind::Task | SubroutineKind::Function { returns: None }
+            ),
+            _ => false,
+        }
+    }
+
     fn unread(&mut self, actual: ExprId, loc: Loc) -> Share {
         let text = self.design().expr_text(actual);
         self.unsupported(
@@ -216,13 +242,18 @@ impl Elaborator<'_> {
                     .flatten()
             }
             ExprKind::Select { base, select } => {
-                // Only a single packed bit vector has one bit at each index.
-                // An array word or a select of a multidimensional value needs
-                // the remaining dimensions to determine its width.
+                // A select of a single packed vector has one bit at each
+                // index of the declaration. A select of anything else, a
+                // word of an unpacked array or a slice of a multidimensional
+                // packed value, is one unsigned vector as wide as its type,
+                // which the typing layer read as the actual was lowered, as
+                // an operator expression is.
                 let ExprKind::Ref(object) = design.expr(*base).kind else {
-                    return None;
+                    return self.array_widths.get(&expr).copied();
                 };
-                self.bit_range(object)?;
+                if self.bit_range(object).is_none() {
+                    return self.array_widths.get(&expr).copied();
+                }
                 match select {
                     Select::Bit(_) => Some(1),
                     Select::Up { base, width } | Select::Down { base, width }
@@ -242,12 +273,14 @@ impl Elaborator<'_> {
                 let count = u64::try_from(self.design_constant(*count)?).ok()?;
                 count.checked_mul(self.parts_width(parts)?)
             }
-            // An operator expression is one unsigned vector as wide as its
-            // self-determined type (IEEE 1800 §11.6.1), which the typing
-            // layer read as the actual was lowered.
-            ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::Conditional { .. } => {
-                self.array_widths.get(&expr).copied()
-            }
+            // An operator expression, a call, or a select of a name that is
+            // no select of a single packed vector, is one unsigned vector as
+            // wide as its self-determined type (IEEE 1800 §11.6.1), which the
+            // typing layer read as the actual was lowered.
+            ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Conditional { .. }
+            | ExprKind::Call { .. } => self.array_widths.get(&expr).copied(),
             _ => None,
         }
     }
@@ -285,10 +318,18 @@ impl Elaborator<'_> {
             ExprKind::Ref(object) => self.vector_part(*object, actual, low, width, loc),
             ExprKind::Select { base, select } => {
                 let base = *base;
-                // Only selects of names with a single bit range are sized.
-                let ExprKind::Ref(object) = self.design().expr(base).kind else {
-                    return None;
+                // A select of a name with a single bit range names bits of
+                // the declaration. A select of anything else, a word of an
+                // unpacked array, a packed select of such a word or a slice
+                // of a multidimensional packed value, is one unsigned
+                // vector, as an operator expression is.
+                let object = match self.design().expr(base).kind {
+                    ExprKind::Ref(object) => object,
+                    _ => return self.vector_share(actual, low, width, loc),
                 };
+                if self.bit_range(object).is_none() {
+                    return self.vector_share(actual, low, width, loc);
+                }
                 // A complete select already names the share, even if its
                 // index is a process expression.
                 if low == 0 && self.connection_width(actual) == Some(width) {
@@ -358,24 +399,35 @@ impl Elaborator<'_> {
                     loc,
                 }))
             }
-            // An operator expression is a zero-based descending vector, as
-            // an indexed part select is: its share is a select of it, from
-            // its least significant bit, so the expression is evaluated
-            // once, at its own width.
-            ExprKind::Unary { .. } | ExprKind::Binary { .. } | ExprKind::Conditional { .. } => {
-                if low == 0 && self.connection_width(actual) == Some(width) {
-                    return Some(actual);
-                }
-                let high = low.checked_add(width.checked_sub(1)?)?;
-                Some(self.connection_slice(
-                    actual,
-                    i64::try_from(high).ok()?,
-                    i64::try_from(low).ok()?,
-                    loc,
-                ))
-            }
+            // An operator expression, a call, or a select that is one
+            // unsigned vector as wide as its self-determined type, is
+            // zero-based and descending, as an indexed part select is: its
+            // share is a select of it, from its least significant bit, so
+            // the actual is evaluated once, at its own width.
+            ExprKind::Unary { .. }
+            | ExprKind::Binary { .. }
+            | ExprKind::Conditional { .. }
+            | ExprKind::Call { .. } => self.vector_share(actual, low, width, loc),
             _ => None,
         }
+    }
+
+    /// The `width` bits of an actual that is one unsigned vector, as wide
+    /// as its self-determined type (IEEE 1800 §11.6.1), from `low` above its
+    /// least significant bit: the actual itself when the share is the whole
+    /// of it, or a select of it, so the actual is evaluated once, at its own
+    /// width. `None` for an actual whose width elaboration does not read.
+    fn vector_share(&mut self, actual: ExprId, low: u64, width: u64, loc: Loc) -> Option<ExprId> {
+        if low == 0 && self.connection_width(actual) == Some(width) {
+            return Some(actual);
+        }
+        let high = low.checked_add(width.checked_sub(1)?)?;
+        Some(self.connection_slice(
+            actual,
+            i64::try_from(high).ok()?,
+            i64::try_from(low).ok()?,
+            loc,
+        ))
     }
 
     /// The `width` bits of a concatenation of `parts`, the last of them the

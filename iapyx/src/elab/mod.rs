@@ -234,8 +234,10 @@ pub(crate) struct Elaborator<'a> {
     /// Self-determined values of nonliteral operands in instance-array connections.
     /// The design keeps the original expression when a port takes it whole.
     array_constants: HashMap<ExprId, i128>,
-    /// The self-determined bit width of each operator expression lowered as
-    /// an actual of an instance array, read by the typing layer while its
+    /// The self-determined bit width of each expression lowered as an actual
+    /// of an instance array whose bits the array reads from its type: an
+    /// operator expression, a call, or a select of a name that is no select
+    /// of a single packed vector. The typing layer reads it while the
     /// written form was known, by the expression the design holds.
     array_widths: HashMap<ExprId, u64>,
     /// How many operands of operator expressions are being lowered, one

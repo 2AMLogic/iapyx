@@ -46,10 +46,11 @@ its escape sequences decoded, or a time literal); a reference to an
 object; a scope of the design, which the argument of a system task that
 takes a module names, `$dumpvars(0, top.u)`, and which is no value; a
 unary, binary or conditional operator over its operands; a
-concatenation or a replication; a select of a name, of a concatenation, of
-a replication or of an operator expression (a bit, a part, or the indexed
-`+:` and `-:` forms), the last the share of an actual that an instance array
-splits; a call,
+concatenation or a replication; a select of a name, of another select, of
+a concatenation, of a replication, of an operator expression or of a call
+(a bit, a part, or the indexed `+:` and `-:` forms), the last two the share
+of an actual that an instance array splits, counting from the least
+significant bit of the base's value; a call,
 of a system task or function by the name after the `$`, or of a task or a
 function of the design by its index, with its actuals in the order the
 declaration lists its arguments, the index being the subroutine of the
@@ -343,8 +344,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   The declared right bound of a packed vector
   is its least significant bit; a size-only instance array `[N]` has
   the bounds `[0:N-1]`. The bits are read of a name, a select of a name,
-  a concatenation, a replication, an integer literal or an operator
-  expression (IEEE 1800 §23.3.3, §28.3.6, numbered as Verilator 5.054
+  a concatenation, a replication, an integer literal, an operator
+  expression, a call or a select of a name that is no select of a single
+  packed vector (IEEE 1800 §23.3.3, §28.3.6, numbered as Verilator 5.054
   cites them). An operator expression is as wide as its self-determined
   type, which the typing layer reads as the actual is lowered (IEEE
   1364-2005 §5.4.1; IEEE 1800 §11.6.1); a share of it is a select of the
@@ -359,20 +361,33 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   The elaborator reports a variable select once and leaves the destination
   unconnected for every element. The width of a port is
   the one its instance gives it, so an override reaches it. An actual of
-  another width, an operator expression included, is an error at the
-  connection, reported once for the array, and the port or the terminal
-  is left unconnected. Both references
+  another width, an operator expression or a call included, is an error at
+  the connection, reported once for the array, and the port or the
+  terminal is left unconnected. Both references
   reject a two-bit actual on a four-element module array with scalar ports.
   For a three-bit actual on a one-element module array with a scalar port,
   Icarus Verilog 13.0 warns and truncates. Elaboration follows Verilator
   5.054 and rejects it. An unpacked formal port is reported and left
   unconnected. A scalar wire cannot be selected. A wire declared `[0:0]`
   can be selected at index zero. A
-  call as the actual is read by both references and reported here as not
-  elaborated yet, and so is an operator expression whose type is no
-  integral one, as one with a real operand is. Selects of unpacked array
-  words or multidimensional packed values, and part selects with reversed
-  or out-of-range bounds, are reported and left unconnected.
+  call as the actual is read so too, as wide as the self-determined type
+  of the value its function returns, a system function among them (IEEE
+  1364-2005 §10.3; IEEE 1800 §13.4), and a share of it is a select of the
+  call from its least significant bit, so the function is called once, at
+  the width of its result. A select of a name that is no select of a single
+  packed vector is read the same way, as one unsigned vector as wide as
+  its type: a word of an unpacked array with every dimension indexed, a
+  packed select of such a word, a word selected with a variable index on
+  an input, or a slice of a multidimensional packed value (IEEE 1364-2005
+  §5.2.1; IEEE 1800 §11.5.1), and a share of it is a select of it from
+  its least significant bit, the indices counting from the least
+  significant bit of its value. A task, or a function declared `void`,
+  called as an actual is the error of the call alone (§13.4.1), and an
+  expression elaboration could not read is not reported of the connection
+  again. An operator expression or a call whose type is no integral one,
+  as one with a real operand or a function that returns a real is, an
+  unpacked array whole or with a dimension left unindexed, and part selects
+  with reversed or out-of-range bounds, are reported and left unconnected.
   An array of several dimensions is a syntax error
   read as Verilog-2005, as Icarus Verilog 13.0 refuses it under `-g2005`,
   and is reported as not supported read as IEEE 1800.
