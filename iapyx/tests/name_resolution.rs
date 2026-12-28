@@ -30983,6 +30983,84 @@ fn neither(class: &str, interface: &str, name: &str) -> String {
 }
 
 #[test]
+fn concrete_classes_must_implement_pure_virtual_methods() {
+    for decl in [
+        "pure virtual function int run();",
+        "pure virtual task run();",
+    ] {
+        let program = format!("class Worker;\n  {decl}\nendclass\nmodule top; endmodule\n");
+        one_error_at(
+            &program,
+            2,
+            "run()",
+            &["concrete class `Worker` declares pure virtual method `run` (§8.21)".into()],
+        );
+    }
+
+    let base = "virtual class Base; pure virtual task run(); endclass\n";
+    for body in [
+        "",
+        "int run;",
+        "function void run(); endfunction",
+        "static task run(); endtask",
+    ] {
+        let program = format!(
+            "{base}virtual class Middle extends Base; endclass\nclass Worker extends Middle; {body} endclass\nmodule top; endmodule\n"
+        );
+        one_error_at(
+            &program, 3, "Worker", &["concrete class `Worker` does not implement pure virtual method `Base::run` (§8.21)".into()],
+        );
+    }
+
+    let program = concat!(
+        "virtual class Base #(type T = int); pure virtual function T read(); pure virtual task run(); endclass\n",
+        "virtual class Middle extends Base#(int); function int read(); return 1; endfunction endclass\n",
+        "class Worker extends Middle; extern task run(); endclass\n",
+        "task Worker::run(); endtask\n",
+        "class Child extends Worker; endclass\n",
+        "virtual class Again extends Child; pure virtual task run(); endclass\n",
+        "class Ready extends Again; task run(); endtask endclass\n",
+        "module top; Ready r; endmodule\n",
+    );
+    clean(&resolve(program));
+    let missing = program.replace(
+        "class Ready extends Again; task run(); endtask",
+        "class Ready extends Again;",
+    );
+    one_error_at(
+        &missing,
+        7,
+        "Ready",
+        &[
+            "concrete class `Ready` does not implement pure virtual method `Again::run` (§8.21)"
+                .into(),
+        ],
+    );
+}
+
+#[test]
+fn pure_virtual_methods_are_reported_once_alongside_interface_requirements() {
+    let program = concat!(
+        "interface class Runner; pure virtual task run(); endclass\n",
+        "virtual class Base implements Runner; pure virtual task run(); pure virtual task stop(); endclass\n",
+        "class Worker extends Base; endclass\n",
+        "class Child extends Worker; endclass\n",
+        "module top; endmodule\n",
+    );
+    let design = resolve(program);
+    let site = position_of(program, 3, "Worker");
+    let mut diagnostics = rendered(&design);
+    diagnostics.sort();
+    assert_eq!(
+        diagnostics,
+        [
+            format!("t.sv:{site}: error: {}", lacks("Worker", "Runner", "Base", &pure_prototype("run"))),
+            format!("t.sv:{site}: error: concrete class `Worker` does not implement pure virtual method `Base::stop` (§8.21)"),
+        ],
+    );
+}
+
+#[test]
 fn a_class_that_implements_an_interface_class_implements_its_pure_virtual_methods() {
     // "Each pure virtual method from an interface class shall have a
     // virtual method implementation in order to be implemented by a

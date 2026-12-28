@@ -7182,6 +7182,39 @@ impl Builder {
             )
     }
 
+    /// Pure virtual prototypes still awaiting an implementation in a concrete
+    /// class (§8.21). Its nearest concrete ancestor has already been checked.
+    /// Replay the intervening declarations from base to derived so an abstract
+    /// class can either implement a method or declare it pure again.
+    fn unimplemented_pure_methods(&self, chain: &[ElementId]) -> Vec<(ElementId, SymbolId)> {
+        let depth = 1 + chain[1..]
+            .iter()
+            .take_while(|&&base| self.is_virtual_class(base))
+            .count();
+        let mut pending = BTreeMap::new();
+        for &class in chain[..depth].iter().rev() {
+            let scope = self.elements[class].scope;
+            for (name, &id) in &self.scopes[scope].symbols {
+                let method = &self.symbols[id];
+                if method.scope != scope || !self.is_subprogram(id) {
+                    continue;
+                }
+                let Some(qualifiers) = self.member_qualifiers.get(&id) else {
+                    continue;
+                };
+                let key = (name, method.node.kind());
+                if qualifiers.is_pure && qualifiers.is_virtual {
+                    pending.insert(key, (class, id));
+                } else if !qualifiers.is_static && !qualifiers.is_pure {
+                    // An override inherits virtual dispatch (§8.20). An extern
+                    // declaration's body is checked by check_extern_prototypes.
+                    pending.remove(&key);
+                }
+            }
+        }
+        pending.into_values().collect()
+    }
+
     /// What the class `chain` names first lacks for the method `name` of an
     /// interface class it implements (§8.26, §8.26.7): nothing when a class
     /// that is not virtual has a virtual method implementation of it, or a
@@ -7266,7 +7299,9 @@ impl Builder {
     /// class that implements the interface class through a base class is
     /// reported at its own name, unless a base class is reported for the
     /// same method. Whether an implementation has the prototype's
-    /// arguments and return value (§8.20) is the typing's.
+    /// arguments and return value (§8.20) is the typing's. A concrete class
+    /// must also implement pure virtual methods independently of any interface
+    /// it implements (§8.21).
     fn check_implementations(&mut self) {
         for element in 0..self.elements.len() {
             if self.elements[element].kind != ElementKind::Class
@@ -7287,6 +7322,7 @@ impl Builder {
             }
             let file = self.elements[element].file;
             let virtual_class = self.is_virtual_class(element);
+            let mut pure_interface_methods = BTreeSet::new();
             for (interface, owner) in implemented {
                 let own = self.elements[element]
                     .implemented
@@ -7320,7 +7356,31 @@ impl Builder {
                         site,
                         self.lack_message(element, &name, through, interface, lack),
                     );
+                    if matches!(lack, Lack::Pure) {
+                        pure_interface_methods.insert(name);
+                    }
                 }
+            }
+            if virtual_class {
+                continue;
+            }
+            for (owner, id) in self.unimplemented_pure_methods(&chain) {
+                let method = &self.symbols[id];
+                let name = &method.name;
+                // The interface diagnostic already identifies this prototype.
+                if pure_interface_methods.contains(name) {
+                    continue;
+                }
+                let class = &self.elements[element].name;
+                let (site, message) = if owner == element {
+                    let site = build::named_range(&method.node);
+                    (site, format!("concrete class `{class}` declares pure virtual method `{name}` (§8.21)"))
+                } else {
+                    let base = &self.elements[owner].name;
+                    let site = self.class_name_site(element);
+                    (site, format!("concrete class `{class}` does not implement pure virtual method `{base}::{name}` (§8.21)"))
+                };
+                self.error(file, site, message);
             }
         }
     }
