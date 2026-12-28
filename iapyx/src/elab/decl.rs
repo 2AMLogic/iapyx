@@ -1472,12 +1472,10 @@ struct RangeConstants<'a, 'plan> {
 
 /// The value of the parameter an object is, as a constant expression reads
 /// it. `None` for an object that is not a parameter.
-pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Option<Value> {
-    let object = design.object(id);
+pub(crate) fn constant_of(design: &Design, object: &Object, ty: &Type) -> Option<Value> {
     let ObjKind::Param { value, .. } = &object.kind else {
         return None;
     };
-    let ty = design.r#type(object.ty);
     Some(constant_value(design, ty, value.as_ref()))
 }
 
@@ -1538,17 +1536,17 @@ impl Elaborator<'_> {
             LexicalDeclaration::Object(id) => {
                 let design = self.design();
                 let object = design.object(id);
-                if matches!(object.kind, ObjKind::Param { .. }) {
+                let declared = design.r#type(object.ty);
+                if let Some(value) = constant_of(design, object, declared) {
                     // A parameter of a block hides the module's of the same
                     // name, so an argument reads the value the block gave it.
-                    let value = constant_of(design, id)?;
                     return Some(super::plan::Declaration::LoweredConstant {
-                        ty: super::plan::data_type(design.r#type(object.ty)),
+                        ty: super::plan::data_type(declared),
                         value,
                     });
                 }
                 matches!(object.kind, ObjKind::Var | ObjKind::Net(_) | ObjKind::Event).then(|| {
-                    let ty = super::plan::data_type(design.r#type(object.ty));
+                    let ty = super::plan::data_type(declared);
                     if ctx.initializer.is_some_and(|owner| matches!(
                         design.subroutine(owner).kind, SubroutineKind::Function { returns: Some(result) } if result == id
                     )) {

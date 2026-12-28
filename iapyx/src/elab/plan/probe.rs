@@ -289,8 +289,11 @@ impl Probe<'_> {
             ))
         };
         if let Some((design, id)) = self.lowered_object(block, name) {
-            let ty = super::data_type(design.r#type(design.object(id).ty));
-            return Some(match crate::elab::decl::constant_of(design, id) {
+            let object = design.object(id);
+            let declared = design.r#type(object.ty);
+            let value = crate::elab::decl::constant_of(design, object, declared);
+            let ty = super::data_type(declared);
+            return Some(match value {
                 Some(value) => Declaration::LoweredConstant { ty, value },
                 None if decl.kind() == PARAM_DECL => unread(),
                 None => Declaration::LoweredVariable(ty),
