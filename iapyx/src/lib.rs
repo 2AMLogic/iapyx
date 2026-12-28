@@ -39,3 +39,4 @@ mod time_rules;
 pub mod typing;
 pub mod udp;
 pub mod vcd;
+pub mod vpi_value;
