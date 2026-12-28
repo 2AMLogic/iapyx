@@ -115,7 +115,8 @@ sequence of events reaches are listed and pinned:
 - `dominant`: 9 of 27. The clock rising to 1 gives 1 and `d` at 1 under a
   clock at 1 gives 0, so `c d` at `10` and `1x` reaches no 0 and at `11`
   neither 1 nor `x`; a data change under a clock at `x` gives `x`, so
-  `x0` and `x1` reach `x` alone and `xx` keeps the initial 0 alone.
+  `x0` and `x1` reach `x` alone; `xx` holds the initial 0, or `x` once `d`
+  has moved, and never 1.
 
 ## Where the references part
 

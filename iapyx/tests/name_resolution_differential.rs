@@ -15529,6 +15529,68 @@ fn interface_classes_agree_with_verilator() {
 }
 
 #[test]
+fn concrete_classes_with_pure_virtual_methods_follow_section_8_21() {
+    let base = "virtual class Base; pure virtual function int measure(); endclass\n";
+    let worker = |body: &str| {
+        format!("{base}class Worker extends Base; {body} endclass\nmodule top; endmodule\n")
+    };
+    let missing =
+        "concrete class `Worker` does not implement pure virtual method `Base::measure` (§8.21)";
+    let cases: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "pure task declared in a concrete class",
+            "class Worker; pure virtual task run(); endclass\nmodule top; endmodule\n",
+            "Illegal to have 'pure virtual' in non-virtual class",
+            &["concrete class `Worker` declares pure virtual method `run` (§8.21)"],
+        ),
+        (
+            "inherited through an abstract intermediate class",
+            &format!("{base}virtual class Middle extends Base; endclass\nclass Worker extends Middle; endclass\nmodule top; endmodule\n"),
+            "missing implementation for 'measure'",
+            &[missing],
+        ),
+        (
+            "override without repeating the virtual qualifier",
+            &worker("function int measure(); return 1; endfunction"),
+            "",
+            &[],
+        ),
+        (
+            "implementation inherited from an abstract intermediate class",
+            &format!("{base}virtual class Middle extends Base; function int measure(); return 1; endfunction endclass\nclass Worker extends Middle; endclass\nmodule top; endmodule\n"),
+            "",
+            &[],
+        ),
+        ("property hiding a function", &worker("int measure;"), "", &[missing]),
+        ("task hiding a function", &worker("task measure(); endtask"), "", &[missing]),
+        (
+            "static method hiding a virtual function",
+            &worker("static function int measure(); return 0; endfunction"),
+            "Static methods cannot be virtual",
+            &[missing],
+        ),
+        (
+            "prototype inherited from a parameterized class",
+            "virtual class Base #(type T = int); pure virtual function T measure(); endclass\nclass Worker extends Base#(int); endclass\nmodule top; endmodule\n",
+            "",
+            &[missing],
+        ),
+    ];
+    // Icarus 13.0 rejects the prototype at parse time, including in legal designs.
+    let programs: Vec<_> = cases
+        .iter()
+        .map(|&(name, program, verilator, ours)| Typed {
+            name,
+            program,
+            verilator,
+            ours,
+            iverilog: "syntax error",
+        })
+        .collect();
+    check_typed("concrete-pure-methods", &programs);
+}
+
+#[test]
 fn implemented_interface_methods_agree_with_verilator() {
     // "Each pure virtual method from an interface class shall have a
     // virtual method implementation in order to be implemented by a

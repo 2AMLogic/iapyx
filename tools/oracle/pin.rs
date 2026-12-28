@@ -3,6 +3,7 @@
 //! `iapyx-value/tests/differential.rs`,
 //! `iapyx-preproc/tests/differential.rs`,
 //! `iapyx/tests/differential_common/mod.rs`, `iapyx/tests/typing_differential.rs`,
+//! `iapyx/tests/scan_differential.rs`,
 //! `iapyx/tests/udp_differential.rs`,
 //! `iapyx/tests/elaboration_conformance.rs`,
 //! `iapyx-syntax/tests/conformance.rs` and

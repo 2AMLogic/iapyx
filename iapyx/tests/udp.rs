@@ -205,7 +205,7 @@ fn edge_symbols_fire_on_the_changes_table_8_1_gives() {
 fn the_spellings_of_one_edge_evaluate_alike() {
     let text = |row: &str| {
         primitive(&format!(
-            "primitive p (q, a);\n  output q; reg q;\n  input a;\n  table {row} : ? : 1 ; endtable\nendprimitive\n"
+            "primitive p (q, a, b);\n  output q; reg q;\n  input a, b;\n  table {row} 1 : ? : 1 ; endtable\nendprimitive\n"
         ))
     };
     let spellings = ["r", "R", "(01)", "(b1)", "(B1)"];
@@ -215,8 +215,13 @@ fn the_spellings_of_one_edge_evaluate_alike() {
         for before in Bit::ALL {
             for after in Bit::ALL {
                 assert_eq!(
-                    evaluate(&udp, &[before], &[after], Bit::Zero),
-                    evaluate(&reference, &[before], &[after], Bit::Zero),
+                    evaluate(&udp, &[before, Bit::One], &[after, Bit::One], Bit::Zero),
+                    evaluate(
+                        &reference,
+                        &[before, Bit::One],
+                        &[after, Bit::One],
+                        Bit::Zero
+                    ),
                     "{spelling} on {before}{after}"
                 );
             }
@@ -224,15 +229,25 @@ fn the_spellings_of_one_edge_evaluate_alike() {
     }
     let unknown = text("x");
     assert_eq!(
-        evaluate(&unknown, &[Bit::Zero], &[Bit::X], Bit::Zero),
+        evaluate(
+            &unknown,
+            &[Bit::Zero, Bit::One],
+            &[Bit::X, Bit::One],
+            Bit::Zero
+        ),
         Ok(Bit::One),
         "`x` as a level symbol matches an input that becomes x"
     );
     for before in Bit::ALL {
         for after in Bit::ALL {
             assert_eq!(
-                evaluate(&text("X"), &[before], &[after], Bit::Zero),
-                evaluate(&unknown, &[before], &[after], Bit::Zero),
+                evaluate(
+                    &text("X"),
+                    &[before, Bit::One],
+                    &[after, Bit::One],
+                    Bit::Zero
+                ),
+                evaluate(&unknown, &[before, Bit::One], &[after, Bit::One], Bit::Zero),
                 "`X` on {before}{after}"
             );
         }

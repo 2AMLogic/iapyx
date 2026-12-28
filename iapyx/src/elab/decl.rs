@@ -262,13 +262,19 @@ impl Elaborator<'_> {
                 props: props.clone(),
                 ..named
             };
-            self.declare_or_defer(ctx, def, name, ObjKind::Net(net), view);
+            self.declare_or_defer(ctx, def, name, ObjKind::Net(net), view, false);
         }
     }
 
     /// Declares the variables of a `reg`, `integer`, `real`, `time` or
     /// `realtime` declaration (IEEE 1364-2005 clause 3; IEEE 1800 §6.3).
-    pub(crate) fn declare_var(&mut self, ctx: Ctx, def: Option<DefId>, node: &SyntaxNode) {
+    pub(crate) fn declare_var(
+        &mut self,
+        ctx: Ctx,
+        def: Option<DefId>,
+        node: &SyntaxNode,
+        automatic: bool,
+    ) {
         let decl = ast::VarDecl::from_syntax(node.clone());
         let scan = self.scan(node);
         let view = self.view(ctx, node, &scan, None);
@@ -279,12 +285,18 @@ impl Elaborator<'_> {
             let loc = self.name_loc(item.syntax());
             let view = self.with_unpacked(ctx, &view, item.syntax());
             let view = View { loc, ..view };
-            self.declare_or_defer(ctx, def, name, ObjKind::Var, view);
+            self.declare_or_defer(ctx, def, name, ObjKind::Var, view, automatic);
         }
     }
 
     /// Declares the events of an `event` declaration.
-    pub(crate) fn declare_event(&mut self, ctx: Ctx, def: Option<DefId>, node: &SyntaxNode) {
+    pub(crate) fn declare_event(
+        &mut self,
+        ctx: Ctx,
+        def: Option<DefId>,
+        node: &SyntaxNode,
+        automatic: bool,
+    ) {
         let scalar = self.scalar(Element::Event);
         for item in node.child_nodes(DECL_ITEM) {
             let Some(name) = item.child_text(NAME) else {
@@ -303,7 +315,7 @@ impl Elaborator<'_> {
                 loc,
             };
             let view = self.with_unpacked(ctx, &view, &item);
-            self.declare_or_defer(ctx, def, name, ObjKind::Event, view);
+            self.declare_or_defer(ctx, def, name, ObjKind::Event, view, automatic);
             if let Some(initializer) = ast::exprs(&item).next() {
                 self.unsupported(
                     Section::Variables,
@@ -369,6 +381,7 @@ impl Elaborator<'_> {
                     },
                     port: None,
                     implicit: false,
+                    automatic: false,
                     net: None,
                     loc,
                 },
@@ -490,6 +503,7 @@ impl Elaborator<'_> {
                     ty: data.ty,
                     port: None,
                     implicit: false,
+                    automatic: false,
                     net: data.props.clone(),
                     loc,
                 });
@@ -696,6 +710,7 @@ impl Elaborator<'_> {
         name: &str,
         kind: ObjKind,
         view: View,
+        automatic: bool,
     ) {
         if def.is_some_and(|def| self.is_port(def, name)) && self.lookup(ctx, name).is_none() {
             let key = (ctx.instance, identifier_key(name).to_owned());
@@ -714,6 +729,7 @@ impl Elaborator<'_> {
                 ty: view.ty,
                 port: None,
                 implicit: false,
+                automatic,
                 net: view.props,
                 loc: view.loc,
             });
@@ -808,6 +824,7 @@ impl Elaborator<'_> {
             ty,
             port: direction,
             implicit: false,
+            automatic: false,
             net: props,
             loc,
         }
@@ -1472,12 +1489,10 @@ struct RangeConstants<'a, 'plan> {
 
 /// The value of the parameter an object is, as a constant expression reads
 /// it. `None` for an object that is not a parameter.
-pub(crate) fn constant_of(design: &Design, id: crate::design::ObjectId) -> Option<Value> {
-    let object = design.object(id);
+pub(crate) fn constant_of(design: &Design, object: &Object, ty: &Type) -> Option<Value> {
     let ObjKind::Param { value, .. } = &object.kind else {
         return None;
     };
-    let ty = design.r#type(object.ty);
     Some(constant_value(design, ty, value.as_ref()))
 }
 
@@ -1538,17 +1553,17 @@ impl Elaborator<'_> {
             LexicalDeclaration::Object(id) => {
                 let design = self.design();
                 let object = design.object(id);
-                if matches!(object.kind, ObjKind::Param { .. }) {
+                let declared = design.r#type(object.ty);
+                if let Some(value) = constant_of(design, object, declared) {
                     // A parameter of a block hides the module's of the same
                     // name, so an argument reads the value the block gave it.
-                    let value = constant_of(design, id)?;
                     return Some(super::plan::Declaration::LoweredConstant {
-                        ty: super::plan::data_type(design.r#type(object.ty)),
+                        ty: super::plan::data_type(declared),
                         value,
                     });
                 }
                 matches!(object.kind, ObjKind::Var | ObjKind::Net(_) | ObjKind::Event).then(|| {
-                    let ty = super::plan::data_type(design.r#type(object.ty));
+                    let ty = super::plan::data_type(declared);
                     if ctx.initializer.is_some_and(|owner| matches!(
                         design.subroutine(owner).kind, SubroutineKind::Function { returns: Some(result) } if result == id
                     )) {

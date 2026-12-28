@@ -138,8 +138,10 @@ impl Elaborator<'_> {
     }
 
     /// The blocking assignment the initializer of a `for` header's
-    /// declaration stands for, `name = value` (IEEE 1800 §12.7.1). `None`
-    /// for an item the declaration does not initialize.
+    /// declaration stands for, `name = value` (IEEE 1800 §12.7.1), and the
+    /// one the declaration assignment of an automatic variable of a block
+    /// stands for (§6.21). `None` for an item the declaration does not
+    /// initialize.
     pub(crate) fn header_initializer(&mut self, ctx: Ctx, item: &SyntaxNode) -> Option<StmtId> {
         let value = ast::exprs(item).next()?;
         let name = item.child_node(NAME)?;

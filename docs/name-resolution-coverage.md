@@ -1359,6 +1359,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - IEEE 1800-2017 Annex A requires expressions for return values and call arguments.
 - The parser reports a bare class `new` at its token in either position, including in a named argument.
 - A `new[...]` that allocates an array and a `new handle` that makes a shallow copy of an object (§8.12) call no constructor.
+- A concrete class must implement each pure virtual function or task from its abstract bases (§8.21). An override can inherit the `virtual` qualifier (§8.20). A pure prototype in the concrete class is reported at the method name, and an inherited prototype at the concrete class name. An interface implementation diagnostic for the same prototype covers both rules.
 - An object of a `virtual` class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21);
 - an object of an interface class shall not be constructed (§8.26.5).
 - A `new` or `new(...)` without a class name and a typed constructor call `C::new`, which constructs an object of the class its scope names (§8.8), are each reported at `new` where they construct one, wherever the class is named, by its name, through a typedef, a package, a nested class and a parameter assignment, and wherever the `new` is written;
@@ -1417,14 +1418,14 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Recursive class references that produce an unbounded sequence of specializations (`C#(P+1) h;` in `C #(int P)`, with a scoped read of a hidden member in the class) are checked up to 256 distinct revisits of a class from a starting use. Where each revisit names a larger type (`C#(Wrap#(X)) next` in `C #(type X)`), they are checked until the type arguments grow past 64 types.
 - Past that limit, the resolver reports incomplete member-access or inherited-name checks at the recursive class declaration when the remaining specializations can affect those checks. Inherited-name checks follow the particular receiver with the changing arguments left open. A fixed diamond or an independently specialized handle adds no cutoff diagnostic.
 - A base named by a class header type parameter (`extends T`) resolves to the parameter.
-- Member lookup and cycle detection do not follow that base through individual specializations.
+- Member lookup, cycle detection and the check for inherited pure virtual methods do not follow that base through individual specializations.
 - A typedef of a type parameter (`extends B` for `typedef T B`) is still reported as no class.
 - A parameter assignment written on a typedef base, `extends B#(D)`, is not read, as one written on a typedef in a declaration is not.
 - A cycle of base classes is reached only where the base is bound: a class of the compilation unit cannot extend a class declared after it, which is reported as used before its declaration, and a forward declaration `typedef class B;` that `class B` follows is reported as a declaration made twice, so a cycle written through a forward reference is not reached as one.
 - A specialization of a generic interface class that no handle, typedef, constructor call, base, `implements` clause or instantiation names is read for what every specialization inherits alone; a collision that arises in it alone is not reported.
 - An actual the resolver cannot read tells no specializations apart: a packed dimension written in the size form, `int [2]`, which the plan does not evaluate, and a value that is not constant. Nor does a type parameter of the generic class or of the element it is declared in, which no specialization of its own gives, so that collision is not reported.
 - Whether one method can implement the prototypes of one name of several interface classes, which compares their arguments and return values (§8.26.6.1), is not read.
-- Whether an implementation of a method of an interface class has the arguments and the return value of the prototype is not compared, which needs the type system (§8.20), and a class that is not virtual is not reported for a pure virtual method that no interface class it implements names (§8.21).
+- Comparing the argument lists and return types of virtual overrides with their prototypes, including those of interface classes, requires the type system (§8.20).
 - Verilator 5.054 reads a `new` and a typed constructor call that construct an abstract class written in the abstract class itself and in a class derived from it, which the resolver refuses;
 - see the abstract class probes below.
 - A member after a typed call through a type parameter, `T::new().x` and `Box::T::new().x`, is not read, as one after `C::new()` is not, and Verilator 5.054 refuses the form at syntax.
@@ -1524,6 +1525,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `inherited_class_member`
 - `check_type_value`
 - `check_implementations`
+- `unimplemented_pure_methods`
 - `held_assignments`
 - `assigned_parameter`
 - `is_array_typedef`
@@ -1703,6 +1705,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_type_read_through_a_type_parameter_is_reported_where_no_instantiation_gives_it`
 - `tests/name_resolution.rs::an_interface_class_is_declared_before_it_is_implemented_or_extended`
 - `tests/name_resolution.rs::a_class_that_implements_an_interface_class_implements_its_pure_virtual_methods`
+- `tests/name_resolution.rs::concrete_classes_must_implement_pure_virtual_methods`
+- `tests/name_resolution.rs::pure_virtual_methods_are_reported_once_alongside_interface_requirements`
 - `tests/name_resolution.rs::a_parameter_inherited_from_two_interface_classes_is_overridden`
 - `tests/name_resolution.rs::an_interface_class_reached_twice_is_inherited_once`
 - `tests/name_resolution.rs::different_specializations_of_an_interface_class_collide`
@@ -4203,6 +4207,21 @@ virtual constructor, a net and a process as syntax errors, where the
 resolver, whose parser reads them, reports the rule of §8.26. An export
 declaration, the qualifiers `extern` and `protected` and the order `virtual
 pure` have rule tests only.
+
+## Pure virtual methods in concrete classes
+
+The differential test `concrete_classes_with_pure_virtual_methods_follow_section_8_21`
+runs these designs through the resolver and both pinned simulators. Icarus
+Verilog 13.0 rejects the pure virtual prototype at parse time in every case.
+
+| Design | Resolver (§8.20, §8.21) | Verilator 5.054 |
+|---|---|---|
+| Concrete class declares a pure virtual task | Reject at the task name | Reject |
+| Concrete class inherits a pure virtual function through an abstract intermediate class | Reject at the concrete class name | Reject |
+| Concrete class overrides the function, or inherits its implementation from an abstract intermediate class | Accept | Accept |
+| Concrete class declares a property or task with the name of the pure virtual function | Reject, the function still needs an implementation | Accept |
+| Concrete class declares a static function with that name | Reject, the override must be an instance method (§8.10) | Reject |
+| Concrete class extends `Base#(int)` and inherits its pure virtual function | Reject | Accept |
 
 ## Implemented interface method probes against the pinned simulators
 
