@@ -1385,6 +1385,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Each interface class a class implements requires each of its methods, the ones it inherits from the interface classes it extends included, once;
 - one method implements the method of that name of every interface class.
 - The report is at the interface class in the `implements` clause, and a class that implements one through a base class is reported at its own name unless a base class is reported for the same method.
+- A parameter or a type name an interface class inherits from two different interface classes, or from two specializations of one, is reported at the interface class unless it declares a parameter or a type of the name (§8.26.6.2, §8.26.6.3).
+- A name a type and a method share is reported alike; methods of one name alone are not, one method implementing them all (§8.26.6.1).
+- Two specializations are told apart where the resolver knows two actuals unequal: two built-in types, two constants, two typedefs of unequal types, two classes or two specializations of one, two declarations of a struct or an enum, and two types whose dimensions differ (§6.18, §8.25.1); one type written in different ways is one specialization.
+- A collision that arises in one specialization of a generic interface class alone is reported at that class once, where a class extends a specialization that has it.
 
 **What is not resolved**
 
@@ -1417,9 +1421,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A typedef of a type parameter (`extends B` for `typedef T B`) is still reported as no class.
 - A parameter assignment written on a typedef base, `extends B#(D)`, is not read, as one written on a typedef in a declaration is not.
 - A cycle of base classes is reached only where the base is bound: a class of the compilation unit cannot extend a class declared after it, which is reported as used before its declaration, and a forward declaration `typedef class B;` that `class B` follows is reported as a declaration made twice, so a cycle written through a forward reference is not reached as one.
-- A parameter or a type name an interface class inherits from two different interface classes, or from two specializations of one, is reported at the interface class unless it declares a parameter or a type of the name (§8.26.6.2, §8.26.6.3).
-- A name a type and a method share is reported alike; methods of one name alone are not, one method implementing them all (§8.26.6.1).
-- Two specializations are told apart where a parameter of them is plainly given two built-in type keywords or two integral constants; through a typedef, a class or a type with dimensions they are read as one, so that collision is not reported.
+- A collision in a specialization of an interface class is read where a class `extends` that specialization; one that a handle, a `new` or an `implements` clause names is not read.
+- An actual the resolver cannot read tells no specializations apart: a packed dimension written in the size form, `int [2]`, which the plan does not evaluate, and a value that is not constant. Nor does a type parameter of the generic class or of the element it is declared in, which no specialization of its own gives, so that collision is not reported.
 - Whether one method can implement the prototypes of one name of several interface classes, which compares their arguments and return values (§8.26.6.1), is not read.
 - Whether an implementation of a method of an interface class has the arguments and the return value of the prototype is not compared, which needs the type system (§8.20), and a class that is not virtual is not reported for a pure virtual method that no interface class it implements names (§8.21).
 - Verilator 5.054 reads a `new` and a typed constructor call that construct an abstract class written in the abstract class itself and in a class derived from it, which the resolver refuses;
@@ -1697,6 +1700,12 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_type_read_through_a_type_parameter_is_reported_where_no_instantiation_gives_it`
 - `tests/name_resolution.rs::an_interface_class_is_declared_before_it_is_implemented_or_extended`
 - `tests/name_resolution.rs::a_class_that_implements_an_interface_class_implements_its_pure_virtual_methods`
+- `tests/name_resolution.rs::a_parameter_inherited_from_two_interface_classes_is_overridden`
+- `tests/name_resolution.rs::an_interface_class_reached_twice_is_inherited_once`
+- `tests/name_resolution.rs::different_specializations_of_an_interface_class_collide`
+- `tests/name_resolution.rs::specializations_are_told_apart_through_a_typedef_a_class_and_a_dimensioned_type`
+- `tests/name_resolution.rs::a_collision_that_arises_in_one_specialization_of_a_generic_interface_class_is_reported_at_that_class`
+- `tests/name_resolution.rs::a_type_parameter_of_the_element_an_interface_class_is_declared_in_tells_nothing_apart`
 - `tests/name_resolution.rs::a_virtual_class_that_implements_an_interface_class_defines_or_inherits_what_each_method_needs`
 - `tests/name_resolution.rs::a_subclass_implements_the_interface_classes_its_base_classes_implement`
 - `tests/name_resolution.rs::every_interface_class_a_class_implements_requires_each_of_its_methods_once`
@@ -4251,6 +4260,35 @@ programs, so the clause decides.
 | `C extends A, B` with `typedef int t;` in `A` and a method `t` in `B` | The type and the method name collide: reported at `C`. | Accept |
 
 `inherited_interface_class_names_that_collide_follow_the_standard_where_verilator_differs`
+holds each to its verdict.
+
+## Inherited interface class specialization probes against the pinned simulator
+
+Run with Verilator 5.054 (`--lint-only --timing -Wno-fatal --top-module
+top`). Icarus Verilog 13.0 reads no class. Verilator lints every one of these
+programs, so the clause decides. Each has `interface class Base #(type T =
+int); typedef int t; endclass` and `E3 extends E1, E2`, where `E1` and `E2`
+extend `Base` as the first two columns write.
+
+| `E1` extends | `E2` extends | IEEE 1800-2017 and the resolver | Verilator 5.054 |
+|---|---|---|---|
+| `Base#(TI)`, `typedef int TI;` | `Base#(TB)`, `typedef bit TB;` | Two specializations: `T` collides, reported at `E3` (§8.26.6.3, §6.18). | Accept |
+| `Base#(TI)`, `typedef int TI;` | `Base#(bit)` | A typedef is another name of its type: two specializations. | Accept |
+| `Base#(pk::TI)`, `pk` declaring `typedef int TI; typedef bit TB;` | `Base#(pk::TB)` | The same through a package. | Accept |
+| `Base#(CA)`, `class C; endclass class D; endclass typedef C CA; typedef D CB;` | `Base#(CB)` | Two classes are two types. | Accept |
+| `Base#(C #(bit))`, `class C #(type X = int); endclass` | `Base#(C #(logic))` | Two specializations of the class given: two specializations of `Base` (§8.25.1). | Accept |
+| `Base#(logic [1:0])` | `Base#(logic [3:0])`, `Base#(logic)` | A type with dimensions is not the vector and not one of another size. | Accept |
+| `Base#(L2)`, `typedef logic [1:0] L2; typedef logic [3:0] L4;` | `Base#(L4)` | Two packed arrays of another size. | Accept |
+| `Base#(IA2)`, `typedef int IA2 [2]; typedef int IA3 [3];` | `Base#(IA3)` | Two unpacked arrays of another size. | Accept |
+| `Base#(s1)`, two `typedef struct {int a;}` | `Base#(s2)` | Two declarations of a struct are two types (§7.2). | Accept |
+| `Base#(TI)`, `typedef int TI;` | `Base#(int)` | One type through a typedef: one specialization. | Accept |
+| `Base#(C)`, `package pk; class C; endclass typedef C CA; endpackage` and `import pk::C;` | `Base#(pk::CA)` | One class by two names: one specialization. | Accept |
+| `Base#(logic [1:0])` | `Base#(reg [1:0])` | `reg` is `logic` (§6.11.2): one specialization. | Accept |
+
+`B #(type U = int) extends Base#(U), Base#(bit)` is reported at `B` once
+where a class extends `B#(logic)`, since that specialization inherits `T` from
+two specializations of `Base`, and not where a class extends `B#(bit)`, which
+inherits it once. `inherited_interface_names_through_a_typedef_a_class_and_a_dimensioned_type_follow_the_standard_where_verilator_differs`
 holds each to its verdict.
 
 ## Forward typedef probes against the pinned simulators
