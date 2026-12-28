@@ -2826,12 +2826,14 @@ impl<'s> Parser<'s> {
             return;
         }
         let mark = self.start(GENERATE_BLOCK);
-        if !self.at(KW_begin) {
+        let mut named = !self.at(KW_begin);
+        if named {
             self.name();
             self.expect(COLON);
         }
         self.expect(KW_begin);
         if self.eat(COLON) {
+            named = true;
             self.name();
         }
         while !self.at_any(&[KW_end, EOF])
@@ -2845,7 +2847,7 @@ impl<'s> Parser<'s> {
         }
         self.expect(KW_end);
         if self.is_sv() {
-            self.end_label();
+            self.optional_name_end_label(named, "generate block");
         }
         self.complete(mark);
     }

@@ -129,7 +129,20 @@ fn setuphold_windows() {
     assert_eq!(hit(&[10, 5], &[d(90), r(100)]), []);
     assert_eq!(hit(&[10, 5], &[r(100), d(104)]), [(104, 100, Kind::Hold)]);
     assert_eq!(hit(&[10, 5], &[r(100), d(105)]), []);
-    assert_eq!(hit(&[10, 5], &[d(100), r(100)]), [(100, 100, Kind::Hold)]);
+    // The later event of one time checks the earlier one.
+    assert_eq!(hit(&[10, 5], &[r(100), d(100)]), [(100, 100, Kind::Hold)]);
+    assert_eq!(hit(&[10, 5], &[d(100), r(100)]), [(100, 100, Kind::Setup)]);
+    // A data change before the edge replaces the earlier timestamp.
+    assert_eq!(
+        hit(&[10, 10], &[d(95), d(100), r(100)]),
+        [(100, 100, Kind::Setup)]
+    );
+    assert_eq!(
+        hit(&[10, 10], &[d(95), r(100), d(100)]),
+        [(100, 95, Kind::Setup), (100, 100, Kind::Hold)]
+    );
+    // With one limit zero it is the other check alone, in either order.
+    assert_eq!(hit(&[0, 5], &[d(100), r(100)]), [(100, 100, Kind::Hold)]);
     assert_eq!(hit(&[10, 0], &[d(100), r(100)]), []);
     assert_eq!(hit(&[0, 0], &[d(99), r(100), d(100)]), []);
     assert_eq!(hit(&[0, 5], &[d(99), r(100)]), []);
@@ -178,6 +191,18 @@ fn recrem_windows() {
     assert_eq!(
         hit(&[10, 5], &[r(100), d(100)]),
         [(100, 100, Kind::Recovery)]
+    );
+    assert_eq!(
+        hit(&[10, 5], &[d(100), r(100)]),
+        [(100, 100, Kind::Removal)]
+    );
+    assert_eq!(
+        hit(&[10, 10], &[d(95), d(100), r(100)]),
+        [(100, 100, Kind::Removal)]
+    );
+    assert_eq!(
+        hit(&[10, 10], &[d(95), r(100), d(100)]),
+        [(100, 95, Kind::Removal), (100, 100, Kind::Recovery)]
     );
     assert_eq!(hit(&[0, 5], &[r(100), d(100)]), []);
     assert_eq!(hit(&[0, 0], &[d(99), r(100), d(100)]), []);

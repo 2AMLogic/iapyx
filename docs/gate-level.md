@@ -704,8 +704,11 @@ violation window (`0 < c - t < limit`). Sections 31.3.2 and 31.3.5 include
 the starting endpoint for `$hold` and `$recovery` (`0 <= c - t < limit`).
 Thus only the latter two can fail on simultaneous events, and a zero limit
 makes each window empty. For non-negative limits, §31.3.3 and §31.3.6 give
-the equivalence to the individual checks. For a simultaneous pair iapyx
-reports the hold or recovery half when its limit is positive.
+the equivalence to the individual checks. When both limits are positive, they
+also let the event that occurs second be the timecheck event and include a
+simultaneous pair from either side. So for such a pair iapyx follows the order
+of the listed events: data then reference is a `$setup` or `$removal`
+violation, and reference then data is a `$hold` or `$recovery` violation.
 The `$width` and `$period` tests use `threshold < c - t < limit` and
 `c - t < limit`, respectively (§31.4.4–5).
 

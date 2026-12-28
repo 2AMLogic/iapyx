@@ -26,11 +26,20 @@
 //! limit gives an empty window on that side.
 //!
 //! One checking event gives at most one violation of a window, against the
-//! latest recording event that can break it. The answer for two signals does
-//! not depend on the order in which events of one time are listed: an event
-//! at the time of the checking one does not hide an earlier one from the
-//! windows that leave out their end. The events of `$width` and `$period`
-//! are of one signal and are read in the order given.
+//! latest recording event that can break it. Events are listed in the order
+//! in which they happen, also within one time.
+//!
+//! When both limits of `$setuphold` or `$recrem` are positive, that order
+//! says which of two events of one time checks the other (§31.3.3, §31.3.6):
+//! the later one does, against the latest event of the other signal listed
+//! before it. A reference event that checks a data event of its own time
+//! breaks `$setup` or `$removal`, and the reverse breaks `$hold` or
+//! `$recovery`.
+//!
+//! Otherwise the answer for two signals does not depend on the order of
+//! events of one time: an event at the time of the checking one does not hide
+//! an earlier one from the windows that leave out their end. The events of
+//! `$width` and `$period` are of one signal and are read in the order given.
 //!
 //! # Events and conditions
 //!
@@ -223,7 +232,7 @@ fn posedge(from: Bit, to: Bit) -> bool {
 }
 
 /// The violations of `check`, a check of `design`, over `events`, which are
-/// in time order. The result is in the order of the violations' times. The
+/// in the order they happen. The result is in the order of the violations' times. The
 /// notifier is not read: each violation toggles it once
 /// ([`toggle_notifier`]).
 ///
@@ -334,6 +343,38 @@ pub fn evaluate(
                         window: kind,
                     });
                 }
+            }
+        }
+        // Both limits are positive: each event checks the other signal's
+        // latest one, so the order within one time matters.
+        Kind::SetupHold | Kind::RecRem if limit > 0 && second > 0 => {
+            // The window a reference event checks, then that of a data event.
+            let (before, after) = if kind == Kind::SetupHold {
+                ((Kind::Setup, limit), (Kind::Hold, second))
+            } else {
+                ((Kind::Removal, second), (Kind::Recovery, limit))
+            };
+            let (mut referenced, mut changed) = (None, None);
+            for event in events {
+                let (matcher, own, other, (window, limit)) = match event.port {
+                    Port::Reference => (Some(&reference), &mut referenced, changed, before),
+                    Port::Data => (data.as_ref(), &mut changed, referenced, after),
+                };
+                if !matcher.is_some_and(|matcher| {
+                    matcher.enabled(event.condition) && matcher.matches(event.from, event.to)
+                }) {
+                    continue;
+                }
+                if let Some(timestamp) = other {
+                    if event.time - timestamp < limit {
+                        found.push(Violation {
+                            time: event.time,
+                            timestamp,
+                            window,
+                        });
+                    }
+                }
+                *own = Some(event.time);
             }
         }
         _ => {

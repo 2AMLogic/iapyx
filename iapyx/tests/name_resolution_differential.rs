@@ -11409,6 +11409,58 @@ fn end_labels_of_verification_constructs_follow_the_standard() {
     );
 }
 
+/// A generate block and a clocking block written without a name have none for
+/// a closing label to repeat (IEEE 1800 A.4.2, A.6.11), which the parser
+/// reports. Verilator 5.054 refuses the label of a generate block and accepts
+/// that of a clocking block.
+#[test]
+fn end_labels_of_unnamed_blocks_follow_the_standard() {
+    let references = references();
+    let work = Scratch::new("iapyx-names", "unnamed-end-labels");
+    let clocking = |qualifier: &str| {
+        format!(
+            "module top; logic c; {qualifier} clocking @(posedge c); endclocking : other endmodule\n"
+        )
+    };
+    let probes = [
+        (
+            "module top; if (1) begin end : other endmodule\n".to_owned(),
+            "Unnamed block must not have end label",
+            "syntax error, unexpected ':'",
+            "a closing label requires a named generate block",
+        ),
+        (
+            clocking("default"),
+            "syntax error",
+            "",
+            "a closing label requires a named clocking block",
+        ),
+        (
+            clocking("global"),
+            "syntax error",
+            "",
+            "a closing label requires a named clocking block",
+        ),
+    ];
+    for (index, (program, from_iverilog, from_verilator, from_us)) in probes.iter().enumerate() {
+        let parsed = Language::SystemVerilog.parse(program);
+        assert!(parsed.render("top.sv").contains(from_us), "{program}");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let (verdict, expected) = match *simulator {
+                "iverilog" => (iverilog(&source, work.path(), index), from_iverilog),
+                _ => (verilator(&source), from_verilator),
+            };
+            let as_expected = match &verdict {
+                Ok(()) => expected.is_empty(),
+                Err(error) => !expected.is_empty() && error.contains(expected),
+            };
+            assert!(as_expected, "{program}: {simulator} {version} {verdict:?}");
+        }
+    }
+}
+
 /// `default clocking name;` selects a clocking block (IEEE 1800 §14.11).
 /// Verilator 5.054 agrees; Icarus Verilog 13.0 reads no such selection.
 #[test]
