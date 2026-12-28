@@ -11671,6 +11671,238 @@ fn the_label_of_endconfig_names_the_configuration() {
     );
 }
 
+#[test]
+fn an_end_label_names_the_declaration_it_closes() {
+    // `endmodule [ : module_identifier ]`, `endinterface`, `endprogram`,
+    // `endpackage`, `endclass` and `endchecker` (A.1.2), `endfunction [ :
+    // function_identifier ]` and `endtask [ : task_identifier ]` (A.2.3,
+    // A.2.4), and the `end` of a generate block (A.4.2): the label is the
+    // name of what the construct declares. A label of another name is
+    // reported at the label and names nothing.
+    let closed = |what: &str, name: &str, rule: &str| {
+        format!("`other` does not name the {what} `{name}` it closes: {rule}")
+    };
+    let closed_element = |what: &str, name: &str| {
+        closed(
+            what,
+            name,
+            &format!("the label of `end{what}` is the name of the {what} (A.1.2)"),
+        )
+    };
+    let closed_subprogram = |what: &str, name: &str, clause: &str| {
+        closed(
+            what,
+            name,
+            &format!("the label of `end{what}` is the name of the {what} ({clause})"),
+        )
+    };
+    let closed_block = |name: &str| {
+        closed(
+            "generate block",
+            name,
+            "the label after `end` is the name of the generate block (A.4.2)",
+        )
+    };
+    let top = "module top; endmodule\n";
+    for (program, message) in [
+        (
+            format!("module m; endmodule : other\n{top}"),
+            closed_element("module", "m"),
+        ),
+        (
+            format!("macromodule m; endmodule : other\n{top}"),
+            closed_element("module", "m"),
+        ),
+        (
+            format!("interface i; endinterface : other\n{top}"),
+            closed_element("interface", "i"),
+        ),
+        (
+            format!("program p; endprogram : other\n{top}"),
+            closed_element("program", "p"),
+        ),
+        (
+            format!("package p; endpackage : other\n{top}"),
+            closed_element("package", "p"),
+        ),
+        (
+            format!("class c; endclass : other\n{top}"),
+            closed_element("class", "c"),
+        ),
+        (
+            format!("interface class c; endclass : other\n{top}"),
+            closed_element("class", "c"),
+        ),
+        (
+            "class outer; class inner; endclass : other endclass : outer\nmodule top; endmodule\n"
+                .to_owned(),
+            closed_element("class", "inner"),
+        ),
+        (
+            "module top; class c; endclass : other endmodule\n".to_owned(),
+            closed_element("class", "c"),
+        ),
+        (
+            format!("checker c; endchecker : other\n{top}"),
+            closed_element("checker", "c"),
+        ),
+        (
+            "module top; function void f(); endfunction : other endmodule\n".to_owned(),
+            closed_subprogram("function", "f", "A.2.3"),
+        ),
+        (
+            "module top; task t(); endtask : other endmodule\n".to_owned(),
+            closed_subprogram("task", "t", "A.2.4"),
+        ),
+        (
+            "module top; class c; function void f(); endfunction : other endfunction "
+                .to_owned()
+                + "endclass endmodule\n",
+            closed_subprogram("function", "f", "A.2.3"),
+        ),
+        (
+            "class c; extern function void f(); endclass\nfunction void c::f(); endfunction : other endfunction\nmodule top; endmodule\n"
+                .to_owned(),
+            closed_subprogram("function", "f", "A.2.3"),
+        ),
+        (
+            "package pk; class c; extern task t(); endclass\n  task c::t(); endtask : other endtask\nendpackage\nmodule top; endmodule\n"
+                .to_owned(),
+            closed_subprogram("task", "t", "A.2.4"),
+        ),
+        (
+            "module top; if (1) begin : g end : other endmodule\n".to_owned(),
+            closed_block("g"),
+        ),
+        (
+            "module top; case (1) default: begin : g end : other endcase endmodule\n".to_owned(),
+            closed_block("g"),
+        ),
+        (
+            "module top; for (genvar i = 0; i < 2; i++) begin : g end : other endmodule\n"
+                .to_owned(),
+            closed_block("g"),
+        ),
+        (
+            "module top; generate begin : g end : other endgenerate endmodule\n".to_owned(),
+            closed_block("g"),
+        ),
+        (
+            "module top; if (1) begin : outer if (1) begin : inner end end : other endmodule\n"
+                .to_owned(),
+            closed_block("outer"),
+        ),
+        (
+            "module top; if (1) begin : outer if (1) begin : inner end : other end endmodule\n"
+                .to_owned(),
+            closed_block("inner"),
+        ),
+    ] {
+        let design = resolve(&program);
+        let rendered = rendered(&design);
+        assert_eq!(rendered.len(), 1, "{program}\n{}", design.render());
+        assert!(
+            rendered[0].contains(&message),
+            "{} does not contain {message:?}",
+            rendered[0]
+        );
+        let offset = program.rfind("other").expect("the label in the program");
+        let line = program[..offset].matches('\n').count() + 1;
+        let column = offset - program[..offset].rfind('\n').map_or(0, |index| index + 1) + 1;
+        assert!(
+            rendered[0].starts_with(&format!("t.sv:{line}:{column}: error:")),
+            "{}",
+            rendered[0]
+        );
+        assert!(
+            reference(&design, "other").target.is_none(),
+            "{program}\n{}",
+            design.render()
+        );
+    }
+    // Another declaration of the name does not make the label right.
+    let named_elsewhere =
+        "module m; endmodule : leaf\nmodule leaf; endmodule\nmodule top; endmodule\n";
+    error_at(
+        named_elsewhere,
+        1,
+        "leaf",
+        &["`leaf` does not name the module `m` it closes: the label of `endmodule` is the name of the module (A.1.2)"],
+    );
+    assert!(reference(&resolve(named_elsewhere), "leaf")
+        .target
+        .is_none());
+    // An escaped name is compared without its backslash.
+    one_error(
+        &resolve("module \\m ; endmodule : \\other \nmodule top; endmodule\n"),
+        &[
+            "t.sv:1:",
+            "`\\other` does not name the module `m` it closes",
+        ],
+    );
+    clean(&resolve(
+        "module \\m ; endmodule : \\m \nmodule top; \\m u(); endmodule\n",
+    ));
+
+    // A label that names the declaration is a reference to it.
+    let design = resolve(concat!(
+        "module m; endmodule : m\n",
+        "interface i; endinterface : i\n",
+        "program p; endprogram : p\n",
+        "package pk; endpackage : pk\n",
+        "class c; endclass : c\n",
+        "checker k; endchecker : k\n",
+        "module top; function void f(); endfunction : f endmodule\n",
+    ));
+    clean(&design);
+    for name in ["m", "i", "p", "pk", "c", "k"] {
+        assert_eq!(cell_of(&design, name), element(&design, name), "{name}");
+    }
+    assert_eq!(
+        target(&design, "f"),
+        Target::Symbol(
+            design
+                .symbols_of(body(&design, "top"))
+                .get("f")
+                .copied()
+                .expect("`f`")
+        )
+    );
+    // The label of a generate block names the block, and the alternatives
+    // of a conditional share one symbol (§27.5, §27.6).
+    let design = resolve(concat!(
+        "module top;\n",
+        "  if (1) begin : g wire w; end : g else begin : g wire w; end : g\n",
+        "  case (1) default: begin : k wire w; end : k endcase\n",
+        "  for (genvar i = 0; i < 2; i++) begin : l wire w; end : l\n",
+        "  generate begin : r wire w; end : r endgenerate\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let top_scope = body(&design, "top");
+    for name in ["g", "k", "l", "r"] {
+        let declared = design.symbols_of(top_scope).get(name).copied();
+        let labels: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == name)
+            .collect();
+        assert!(!labels.is_empty(), "{name}");
+        for label in labels {
+            assert_eq!(label.target, declared.map(Target::Symbol), "{name}");
+        }
+    }
+    // A method whose body a declaration outside the class gives: the label
+    // of each names the method.
+    let design = resolve(concat!(
+        "class c; extern function void f(); endclass : c\n",
+        "function void c::f(); endfunction : f\n",
+        "module top; endmodule\n",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "f"), Target::Symbol(_)));
+}
+
 // ---- covergroups (§19.3–§19.10)
 
 /// `one_error_at`, with the fragments of the diagnostic as literals.
