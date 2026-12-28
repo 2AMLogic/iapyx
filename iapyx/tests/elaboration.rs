@@ -48438,7 +48438,7 @@ fn a_cycle_delay_is_held_on_the_drive_of_a_signal_of_a_clocking_block() {
         "  initial begin : run\n",
         "    cb.q <= ##2 x;\n",
         "    cb.q <= ##k x;\n",
-        "    {cb.q, u.cb.r} <= ##(k + 1) x;\n",
+        "    cb.q <= ##(k + 1) x;\n",
         "    u.cb.r <= ##2 1;\n",
         "    t();\n",
         "  end\n",
@@ -48447,7 +48447,7 @@ fn a_cycle_delay_is_held_on_the_drive_of_a_signal_of_a_clocking_block() {
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert!(found.design.is_complete(), "{}", found.render());
     let mut expected = [
-        "{cb.q, u.cb.r} <= ## (k + 1) x;",
+        "cb.q <= ## (k + 1) x;",
         "cb.q <= ## N x;",
         "cb.q <= ## 2 x;",
         "cb.q <= ## k x;",
@@ -48466,7 +48466,7 @@ fn a_cycle_delay_is_held_on_the_drive_of_a_signal_of_a_clocking_block() {
         [
             "cb.q <= ## 2 x;",
             "cb.q <= ## k x;",
-            "{cb.q, u.cb.r} <= ## (k + 1) x;",
+            "cb.q <= ## (k + 1) x;",
             "u.cb.r <= ## 2 1;",
             "t();",
         ],
@@ -48508,19 +48508,17 @@ fn a_cycle_delay_is_held_on_the_drive_of_a_signal_of_a_clocking_block() {
         expr(&found, *count).kind,
         Ref(named) if named == object(&found, "top.k")
     ));
-    // The drive of a concatenation of two clockvars takes the one delay.
+    // A count in parentheses is the expression written.
     let StmtKind::Assign {
-        lhs,
         control: Some(TimingControl::Cycle(count)),
         ..
     } = &stmt(&found, stmts[2]).kind
     else {
         panic!(
-            "a drive of a concatenation: {}",
+            "a drive with a count in parentheses: {}",
             found.design.stmt_text(stmts[2])
         );
     };
-    assert!(matches!(expr(&found, *lhs).kind, Concat(_)));
     assert_eq!(found.design.expr_text(*count), "k + 1");
     // A drive through a hierarchy: the control is lowered in the scope the
     // assignment stands in, not in the instance it leads to.
@@ -48594,6 +48592,9 @@ fn a_cycle_delay_inside_any_other_assignment_is_an_error_at_the_cycle_delay() {
                 "top.sv:13:12: `u.x` is no signal of a clocking block, and its drive takes no \
                  cycle delay: {alone}"
             ),
+            "top.sv:14:21: a drive with a cycle delay writes one signal of a clocking \
+             block, not a concatenation (IEEE 1800 §14.16)"
+                .to_owned(),
         ],
         "{}",
         found.render()
@@ -48614,15 +48615,13 @@ fn a_cycle_delay_inside_any_other_assignment_is_an_error_at_the_cycle_delay() {
     assert_eq!(cycle_drives(&found), expected, "{}", found.render());
 }
 
-/// A drive with a cycle delay waits for the default clocking block of the
-/// module the assignment stands in (IEEE 1800 §14.11), as a cycle delay of
-/// a statement does: a module that declares none is an error at the `##`
-/// with the code `clocking`, as Verilator 5.054 refuses it, `Usage of cycle
-/// delays requires default clocking`, and the drive is held. The rules of a
+/// A drive with a cycle delay counts cycles of the clocking block of its
+/// clockvar (IEEE 1800 §14.16), so a module that declares no default
+/// clocking block holds it, as Verilator 5.054 reads it. The rules of a
 /// clocking drive are read as before: an input clockvar is not driven and
 /// an output clockvar is not read.
 #[test]
-fn a_drive_with_a_cycle_delay_waits_for_the_default_clocking_block() {
+fn a_drive_with_a_cycle_delay_needs_no_default_clocking_block() {
     let found = systemverilog(concat!(
         "module top;\n",
         "  logic clk = 0;\n",
@@ -48633,15 +48632,8 @@ fn a_drive_with_a_cycle_delay_waits_for_the_default_clocking_block() {
         "  initial cb.q <= ##2 1;\n",
         "endmodule\n",
     ));
-    assert_eq!(
-        problems(&found, Severity::Error),
-        [
-            "top.sv:7:19: a cycle delay waits for the default clocking block of its module, which declares none (IEEE 1800 §14.11)",
-        ],
-        "{}",
-        found.render()
-    );
-    assert!(found.diagnostics[0].code == Code::Clocking);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
     assert_eq!(
         cycle_drives(&found),
         ["cb.q <= ## 2 1;"],

@@ -1657,10 +1657,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   reads a real and stops with an internal error on a string. A cycle delay
   written inside a nonblocking assignment is held on the drive of a signal
   of a clocking block as the timing control of the assignment (§14.16),
-  `TimingControl::Cycle` with its count, `cb.q <= ##2 y;`: the drive waits
-  for the default clocking block of the module as the statement does, the
+  `TimingControl::Cycle` with its count, `cb.q <= ##2 y;`: the drive counts
+  cycles of the block of its clockvar and needs no default clocking block, the
   count is lowered in the scope the assignment stands in, and when the
-  drive is made is the kernel's. Inside any other assignment, a variable of
+  drive is made is the kernel's. Inside any other assignment, a concatenation, a variable of
   the instance or a hierarchical name that leads to any other object, the
   delay is an error at the `##` with the code `clocking`, as Verilator
   5.054 refuses it, `Cycle delays not allowed as intra-assignment delays`.

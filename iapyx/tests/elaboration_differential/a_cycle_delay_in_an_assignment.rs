@@ -112,14 +112,12 @@ fn a_cycle_delay_of_a_clocking_drive_is_run_by_verilator_and_refused_by_icarus()
 }
 
 /// A cycle delay inside any other assignment is an error at the `##` with
-/// the code `clocking` (IEEE 1800 §14.16), and a drive with a cycle delay
-/// waits for the default clocking block of its module (§14.11), as a cycle
-/// delay of a statement does. Verilator 5.054 refuses the assignment to a
-/// variable with `Cycle delays not allowed as intra-assignment delays` and
-/// the drive in a module with no default clocking block with `Usage of
-/// cycle delays requires default clocking`; Icarus Verilog 13.0 refuses
-/// each with a syntax error. Elaboration refuses each at the `##` and
-/// holds the assignment.
+/// the code `clocking` (IEEE 1800 §14.16), and so is one on the drive of a
+/// concatenation. Verilator 5.054 refuses the assignment to a variable with
+/// `Cycle delays not allowed as intra-assignment delays` and the
+/// concatenation with `Cycle delays cannot be used in synchronous drives to
+/// a concatenation`; Icarus Verilog 13.0 refuses each with a syntax error.
+/// Elaboration refuses each at the `##` and holds the assignment.
 #[test]
 fn a_cycle_delay_in_any_other_assignment_is_refused_as_the_references_refuse_it() {
     const VARIABLE: &str = concat!(
@@ -138,18 +136,17 @@ fn a_cycle_delay_in_any_other_assignment_is_refused_as_the_references_refuse_it(
         "  end\n",
         "endmodule\n",
     );
-    const NO_DEFAULT: &str = concat!(
+    const CONCATENATION: &str = concat!(
         "module top;\n",
         "  logic clk = 0;\n",
         "  always #5 clk = ~clk;\n",
-        "  logic q;\n",
-        "  int y = 7;\n",
-        "  clocking cb @(posedge clk);\n",
-        "    output q;\n",
+        "  logic q, r;\n",
+        "  default clocking cb @(posedge clk);\n",
+        "    output q, r;\n",
         "  endclocking\n",
         "  initial begin\n",
-        "    cb.q <= ##2 y;\n",
-        "    $display(\"q=%b\", q);\n",
+        "    ##1;\n",
+        "    {cb.q, cb.r} <= ##2 2'b11;\n",
         "    $finish;\n",
         "  end\n",
         "endmodule\n",
@@ -163,10 +160,10 @@ fn a_cycle_delay_in_any_other_assignment_is_refused_as_the_references_refuse_it(
             ("top.sv:10:10", "x <= ## 2 y;"),
         ),
         (
-            NO_DEFAULT,
-            "a cycle delay waits for the default clocking block",
-            "Usage of cycle delays requires default clocking",
-            ("top.sv:10:13", "cb.q <= ## 2 y;"),
+            CONCATENATION,
+            "a drive with a cycle delay writes one signal of a clocking block",
+            "Cycle delays cannot be used in synchronous drives to a concatenation",
+            ("top.sv:10:21", "{cb.q, cb.r} <= ## 2 2'd3;"),
         ),
     ];
     let references = references();
@@ -208,6 +205,65 @@ fn a_cycle_delay_in_any_other_assignment_is_refused_as_the_references_refuse_it(
                 "syntax error"
             };
             assert!(stderr.contains(refused), "{simulator} {version}: {stderr}");
+        }
+    }
+}
+
+/// A drive counts cycles of the clocking block of its clockvar (IEEE 1800
+/// §14.16): Verilator 5.054 runs it in a module with no default clocking
+/// block, and where the default is a block of a faster clock the drive is
+/// still made after two cycles of its own. It reads a count that is a name.
+/// Elaboration holds each.
+#[test]
+fn a_cycle_delay_of_a_drive_counts_cycles_of_the_block_of_its_clockvar() {
+    const NO_DEFAULT: &str = concat!(
+        "module top;\n",
+        "  logic clk = 0;\n",
+        "  always #5 clk = ~clk;\n",
+        "  logic q;\n",
+        "  int k = 2;\n",
+        "  clocking cb @(posedge clk);\n",
+        "    output q;\n",
+        "  endclocking\n",
+        "  initial begin\n",
+        "    cb.q <= ##k 1;\n",
+        "    repeat (2) begin @(negedge clk); $display(\"q=%b t=%0t\", q, $time); end\n",
+        "    $finish;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let other_default = NO_DEFAULT.replace(
+        "  int k = 2;\n",
+        "  int k = 2;\n  logic fast = 0;\n  always #1 fast = ~fast;\n  \
+         default clocking d @(posedge fast); endclocking\n",
+    );
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "cycle-delay-own-block");
+    for (case, program) in [NO_DEFAULT, other_default.as_str()].iter().enumerate() {
+        let parsed = Language::SystemVerilog.parse(program);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(
+            cycle_drives(&found.design),
+            ["cb.q <= ## k 1;"],
+            "{}",
+            found.render()
+        );
+
+        let source = work.path().join(format!("case{case}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (index, (simulator, _, version)) in references.iter().enumerate() {
+            if *simulator == "iverilog" {
+                continue;
+            }
+            let ran = run_verilator_as(Some("1800-2017"), &source, work.path(), 2 * case + index)
+                .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(
+                lines(&ran),
+                ["q=0 t=10", "q=1 t=20"],
+                "{simulator} {version}: {ran}"
+            );
         }
     }
 }

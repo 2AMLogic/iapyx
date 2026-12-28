@@ -1491,7 +1491,7 @@ impl Elaborator<'_> {
         // name of the instance is none at once; a hierarchical name is
         // known once its path is resolved.
         if !blocking {
-            let drive = control_node(node).map(|control| {
+            let mut drive = control_node(node).map(|control| {
                 if control.kind() == CYCLE_DELAY {
                     DriveControl::Cycle(self.loc(&control))
                 } else {
@@ -1507,6 +1507,16 @@ impl Elaborator<'_> {
                          clocking block alone, `cb.q <= ##2 y;` (IEEE 1800 §14.16)"
                             .to_owned(),
                     );
+                } else if matches!(self.design().expr(lhs).kind, ExprKind::Concat(_)) {
+                    self.error(
+                        Code::Clocking,
+                        cycle,
+                        "a drive with a cycle delay writes one signal of a clocking block, not \
+                         a concatenation (IEEE 1800 §14.16)"
+                            .to_owned(),
+                    );
+                    // One report for the `##`, whatever its names lead to.
+                    drive = None;
                 }
             }
             self.drive_reference(lhs, drive);
@@ -1770,19 +1780,14 @@ impl Elaborator<'_> {
 
     /// The delay or event control inside an assignment, after its
     /// operator, or the cycle delay the drive of a signal of a clocking
-    /// block takes (IEEE 1800 §14.16), which waits for the default clocking
-    /// block of the module as the cycle delay of a statement does (§14.11).
+    /// block takes (IEEE 1800 §14.16), which counts cycles of the block of
+    /// its clockvar and so needs no default clocking block.
     fn timing_control(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<TimingControl> {
         let control = control_node(node)?;
         match control.kind() {
             DELAY_CONTROL => Some(TimingControl::Delay(self.delay(ctx, &control))),
             EVENT_CONTROL => Some(TimingControl::Event(self.event_control(ctx, &control))),
-            _ => {
-                // The default clocking block the delay waits for is known
-                // once the whole body is lowered (IEEE 1800 §14.11).
-                self.cycle_delays.push((ctx.instance, self.loc(&control)));
-                Some(TimingControl::Cycle(self.cycle_count(ctx, &control)))
-            }
+            _ => Some(TimingControl::Cycle(self.cycle_count(ctx, &control))),
         }
     }
 
