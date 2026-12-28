@@ -482,6 +482,7 @@ impl Elaborator<'_> {
         if !self.is_read(lowered) {
             return None;
         }
+        self.record_condition(lowered, value);
         let systemverilog = value.language().is_systemverilog();
         let Some(found) = self.without_value(lowered, systemverilog) else {
             return Some(lowered);
