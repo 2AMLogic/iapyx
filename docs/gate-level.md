@@ -241,17 +241,21 @@ nor the tables. The rules, each with the clause it follows and a test in
   conditional ones too; a `COND` annotates the `if` paths whose expression
   it spells the same, white space apart, and a `CONDELSE` the `ifnone` path.
   A port with a bit or part select matches the terminals that share a bit
-  with it. Without an edge it matches any path between the ports; with an edge it
+  with it, and both ends of an entry belong to one arc of the path, the
+  corresponding bits of a parallel (`=>`) one. An entry that selects some
+  arcs of a path leaves the others as they are; the `Annotation` holds those
+  arcs apart. Without an edge it matches any path between the ports; with an edge it
   matches an edge-sensitive path of that edge, or one that names no edge,
   and no simple path. `01`, `0z` and `z1` read as `posedge`, `10`, `1z` and
   `z0` as `negedge` (IEEE 1364-2005 §9.7.3). A path of several terminals
   matches when the input is among its sources and the output among its
-  destinations, and the whole path takes the values.
+  destinations.
 - **Values.** `ABSOLUTE` replaces and `INCREMENT` adds (SDF 3.0 §3-15); a
   null `delval`, or a null member of a triple at the corner, changes nothing
   (§3-17, §3-18); a file that mixes single values with triples is reported
   once (§3-18). One, two, three, six and twelve values spread over the
-  twelve transitions by the table of §3-17, four or five as six and seven to
+  twelve transitions by the table of §3-17 (with two, `X→Z` takes the
+  greater and `Z→X` the lesser), four or five as six and seven to
   eleven as twelve with the last left out. A value the design declares
   spreads by Table 30-2 of IEEE 1800 §30.5.1 and is read in its module's
   time unit, rounded to its precision; a module without a time scale is read
@@ -264,8 +268,9 @@ nor the tables. The rules, each with the clause it follows and a test in
   transition that ended the pulse (§3-14), kept apart because a later entry
   may still change the delay. The two limits are independent: an empty slot
   keeps its limit, and a limit given to one transition leaves the others. An `INCREMENT` that would make a limit
-  negative clamps it to zero (IEEE 1364-2001 §16.5). Without a limit the
-  limit is the delay.
+  negative clamps it to zero (IEEE 1364-2001 §16.5); it adds to the limit
+  as it was, a percentage of the delay as it was. Without a limit the limit
+  is the delay.
 - **Timing checks** match by type, terminals, edges and conditions (SDF 3.0
   §3-27, §3-28; IEEE 1364-2001 §16.2.2, Table 63). The data port of `SETUP`,
   `HOLD` and `SETUPHOLD` is the data event and their clock the reference
@@ -274,7 +279,9 @@ nor the tables. The rules, each with the clause it follows and a test in
   control port of `NOCHANGE` are the reference event. `SETUP` and `HOLD`
   also give the setup and the hold limit of `$setuphold`, `RECOVERY` and
   `REMOVAL` those of `$recrem`. An edge or a `COND` the entry carries must be
-  the check's own, and one it does not carry matches any; `SCOND` and
+  the check's own, and one it does not carry matches any (a `posedge` or a
+  `negedge` also meets an edge list all of whose transitions rise, or
+  fall); `SCOND` and
   `CCOND` match the timestamp and the timecheck condition of `$setuphold`
   and `$recrem` and take precedence over a `COND` on a port (§3-27). A
   `SETUPHOLD` or `RECREM` whose two limits do not sum to more than zero is
@@ -285,8 +292,10 @@ nor the tables. The rules, each with the clause it follows and a test in
   an input or a bidirectional port, on a net the port connections make one
   (SDF 3.0 §3-22); `PORT` is a delay at the load alone and `NETDELAY` one
   over a net or a port. A net is followed through names, selects with
-  constant bounds and concatenations, not through `assign`. An interconnect
-  starts with no delay. `PORT` with
+  constant bounds and concatenations, not through `assign`. A name is looked
+  up in the scope its path reaches, a generate block included. An
+  interconnect starts with no delay and keeps the pulse limits of its
+  `delval`s. `PORT` with
   `INTERCONNECT` on one port, and `DEVICE` with `IOPATH`, are reported once
   per port (§3-23). `DEVICE` annotates every path of the instance that ends
   at the port it names.

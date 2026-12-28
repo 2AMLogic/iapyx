@@ -74,6 +74,7 @@ impl Ctx {
         };
         Ctx {
             array_actual: array,
+            port_actual: true,
             names,
             ..self
         }
@@ -1404,7 +1405,9 @@ impl Elaborator<'_> {
 
     /// An object of an automatic task or function has no hierarchical name,
     /// a `static` variable of one included (IEEE 1364-2005 §10.2.1; IEEE
-    /// 1800 §6.21, §23.6). Says whether it reported one.
+    /// 1800 §6.21, §23.6), and neither has an automatic variable of a
+    /// block, whose references stand where it is in scope. Says whether it
+    /// reported one.
     fn refuse_automatic(&mut self, tree: &Tree, object: ObjectId, loc: Loc) -> bool {
         let object = self.design().object(object);
         let Some(subroutine) = self
@@ -1412,7 +1415,20 @@ impl Elaborator<'_> {
             .map(|id| self.design().subroutine(id))
             .filter(|subroutine| subroutine.automatic)
         else {
-            return false;
+            if !object.automatic {
+                return false;
+            }
+            let message = format!(
+                "`{}` is an automatic variable of a block: no hierarchical name reaches it (IEEE \
+                 1800 §6.21)",
+                object.name
+            );
+            let declared = object.loc;
+            self.report(
+                Diagnostic::error(Code::Undeclared, loc, message)
+                    .with_note(declared, "declared here"),
+            );
+            return true;
         };
         let what = match subroutine.kind {
             SubroutineKind::Task => "task",

@@ -228,6 +228,7 @@ fn variable(ctx: Ctx, name: &str, view: &View) -> Object {
         ty: view.ty,
         port: None,
         implicit: false,
+        automatic: false,
         net: None,
         loc: view.loc,
     }
@@ -566,6 +567,7 @@ impl Elaborator<'_> {
                     ty: view.ty,
                     port: None,
                     implicit: false,
+                    automatic: false,
                     net: None,
                     loc,
                 })
@@ -1036,6 +1038,7 @@ impl Elaborator<'_> {
             ty: completed.unwrap_or(view.ty),
             port: Some(direction),
             implicit: false,
+            automatic: false,
             net: None,
             loc,
         });
@@ -1441,7 +1444,7 @@ impl Elaborator<'_> {
                         declarations.extend(diagnostics);
                     }
                 }
-                EVENT_DECL => self.declare_event(ctx, None, &decl),
+                EVENT_DECL => self.declare_event(ctx, None, &decl, false),
                 PARAM_DECL => {
                     self.declare_block_parameters(ctx, &decl);
                     declarations.extend(self.take_diagnostics_from(held));

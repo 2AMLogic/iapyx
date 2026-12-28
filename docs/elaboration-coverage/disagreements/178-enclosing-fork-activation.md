@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| A `join_none` child displays the enclosing sequential block's automatic `saved` after two calls to its task have returned | Compiles, then `vvp` aborts | Prints `saved=1` and `saved=2` | Each task entry initializes its block's `saved`, and the delayed child refers to that object | IEEE 1800 §6.21 extends the lifetime of the enclosing scope to cover its spawned processes. Measured on 2026-12-28 with the pinned references. Regression in `tests/elaboration_differential/an_automatic_block_variable.rs::a_join_none_child_keeps_its_enclosing_call_as_verilator_runs_it`. |

@@ -264,7 +264,18 @@ fn value_lists_expand_by_the_tables_of_the_standards() {
     assert_eq!(delay[OneToZ as usize], Some(3_000));
     assert_eq!(delay[ZToZero as usize], Some(3_000));
     assert_eq!(delay[ZeroToX as usize], Some(2_000));
-    assert_eq!(delay[ZToX as usize], Some(3_000));
+    assert_eq!(delay[XToZ as usize], Some(3_000));
+    assert_eq!(delay[ZToX as usize], Some(2_000));
+
+    // The greater and the lesser, whichever of the two comes first.
+    let found = annotate(
+        &design,
+        &file(GATE_U, "(IOPATH a y (3) (2))", ""),
+        top,
+        Corner::Typ,
+    );
+    assert_eq!(found.path(id).delay[XToZ as usize], Some(3_000));
+    assert_eq!(found.path(id).delay[ZToX as usize], Some(2_000));
 
     // Three: the third is the transition to and from `z`, and `0 -> x`
     // takes the lesser of `0 -> z` and `0 -> 1`.
@@ -915,6 +926,136 @@ fn pulse_limits_are_independent() {
         Corner::Typ,
     );
     assert_eq!(found.warnings, []);
+}
+
+/// SDF 3.0 §3-19; IEEE 1364-2001 §14.2.5: both ends of an entry belong to
+/// one arc, and an entry for one bit keeps what another gave the next.
+#[test]
+fn an_iopath_selects_arcs_of_a_path() {
+    let (design, top, u) = gate("specify (a => y) = 1; endspecify");
+    let id = path(&design, u, "(a => y)");
+    let object = |name| {
+        design
+            .lookup(design.instance(u).scope.unwrap(), name)
+            .unwrap()
+    };
+    let (a, y) = (object("a"), object("y"));
+    let found = delays(
+        &design,
+        top,
+        "(DELAY (ABSOLUTE (IOPATH a[0] y[1] (9))))",
+        Corner::Typ,
+    );
+    assert_eq!((found.counts.iopath, found.warnings.len()), (0, 1));
+
+    let found = delays(
+        &design,
+        top,
+        "(DELAY (ABSOLUTE (IOPATH a[0] y[0] (2)) (IOPATH a[1] y[1] (3))))",
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings, []);
+    let arc = |bit| found.path(id).arc((a, bit), (y, bit)).delay[T];
+    assert_eq!((arc(0), arc(1)), (Some(2_000), Some(3_000)));
+    assert_eq!(found.path(id).delay[T], Some(1_000));
+}
+
+/// SDF 3.0 §4-2: a name is looked up in the scope its path reaches, and
+/// every entry of a cell without an instance is reported where it stands.
+#[test]
+fn names_are_looked_up_in_the_scope_the_path_reaches() {
+    let design =
+        design("`timescale 1ps/1ps\nmodule top; wire x; if (1) begin : G wire x; end endmodule\n");
+    let top = instance(&design, "top");
+    let cell = |instance: &str, delays: &str| {
+        let file = read_clean(&format!(
+            "(DELAYFILE (SDFVERSION \"3.0\") (DIVIDER .) (TIMESCALE 1ps)\n\
+             (CELL (CELLTYPE \"top\") (INSTANCE {instance})\n(DELAY (ABSOLUTE {delays}))))\n"
+        ));
+        annotate(&design, &file, top, Corner::Typ)
+    };
+    let found = cell("", "(NETDELAY G.x (9))");
+    assert_eq!(found.warnings, []);
+    let block = design.object(found.interconnects[0].load.object).scope;
+    assert_ne!(Some(block), design.instance(top).scope);
+
+    let found = cell("nowhere", "(NETDELAY x (1))\n(NETDELAY x (2))");
+    let lines: Vec<usize> = warnings(&found).iter().map(|found| found.0).collect();
+    assert_eq!(lines, [3, 4]);
+}
+
+/// A select of a connection is the bit elaboration evaluates.
+#[test]
+fn an_interconnect_follows_constant_index_expressions() {
+    let design = design(
+        "`timescale 1ps/1ps\nmodule gate (output wire y, input wire a); assign y = a; endmodule\n\
+         module top; parameter IDX = 0; wire [1:0] w; wire other;\n\
+         gate d (.y(w[1]), .a(other)); gate l (.y(), .a(w[IDX+1])); endmodule\n",
+    );
+    let top = instance(&design, "top");
+    let file = read_clean(
+        "(DELAYFILE (SDFVERSION \"3.0\") (DIVIDER .) (TIMESCALE 1ps)\n\
+         (CELL (CELLTYPE \"top\") (INSTANCE)\n\
+         (DELAY (ABSOLUTE (INTERCONNECT d.y l.a (() (2) (3)))))))\n",
+    );
+    let found = annotate(&design, &file, top, Corner::Typ);
+    assert_eq!(found.warnings, []);
+    let wire = &found.interconnects[0];
+    assert_eq!((wire.reject[T], wire.error[T]), (Some(2_000), Some(3_000)));
+}
+
+/// A `LABEL` increments the value of its corner, and a signed limit keeps
+/// its low bits.
+#[test]
+fn design_values_keep_their_corner_and_sign() {
+    let (design, top, u) = gate("specify specparam D = 1:2:3; (en => y[0]) = D; endspecify");
+    for (corner, expected) in [(Corner::Min, 6), (Corner::Typ, 7), (Corner::Max, 8)] {
+        let found = delays(&design, top, "(LABEL (INCREMENT (D (5))))", corner);
+        let id = path(&design, u, "(en");
+        assert_eq!(found.path(id).delay[T], Some(expected * 1_000));
+    }
+
+    let (design, top, u) =
+        gate("specify $setuphold(posedge en, a[0], -64'sd1, 64'sd3); endspecify");
+    let found = delays(&design, top, "", Corner::Typ);
+    let limits = &found.check(check(&design, u, "$setuphold")).limits;
+    assert_eq!(limits, &[Some(-1_000), Some(3_000)]);
+}
+
+/// SDF 3.0 §3-28: an edge of an entry is not met by the opposite one of an
+/// edge list.
+#[test]
+fn an_opposite_edge_does_not_match_an_edge_list() {
+    let (design, top, u) = gate("specify $width(edge [01] en, 3); endspecify");
+    for (edge, expected, warned) in [("negedge", 3, 1), ("posedge", 9, 0)] {
+        let found = delays(
+            &design,
+            top,
+            &format!("(TIMINGCHECK (WIDTH ({edge} en) (9)))"),
+            Corner::Typ,
+        );
+        assert_eq!(found.warnings.len(), warned, "{edge}");
+        let limits = &found.check(check(&design, u, "$width")).limits;
+        assert_eq!(limits, &[Some(expected * 1_000)]);
+    }
+}
+
+/// IEEE 1364-2001 §16.5: an increment adds to the limits a percentage gave.
+#[test]
+fn an_increment_adds_to_percentage_limits() {
+    let (design, top, u) = gate("specify (en => y[0]) = 10; endspecify");
+    let found = delays(
+        &design,
+        top,
+        "(DELAY (PATHPULSEPERCENT (50) (70)) (INCREMENT (IOPATH en y[0] (() (1) (1)))))",
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings, []);
+    let timing = found.path(path(&design, u, "(en"));
+    assert_eq!(
+        (timing.reject[T], timing.error[T]),
+        (Some(6_000), Some(8_000))
+    );
 }
 
 /// A keyword counted in the text of a file by its opening parenthesis and

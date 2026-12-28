@@ -20,7 +20,10 @@
 //! conditional ones too; a `COND` annotates the `if` paths whose expression
 //! it spells the same, white space apart, and a `CONDELSE` the `ifnone`
 //! path. A port with a bit or part select matches the terminals that share a
-//! bit with it.
+//! bit with it, and both ends of an entry belong to one arc of the path: a
+//! bit of a source to a bit of a destination, the corresponding one where the
+//! path is parallel (`=>`). An entry that selects only some arcs of a path
+//! leaves the others as they are ([`PathTiming::arcs`]).
 //!
 //! `LABEL` entries are read before all the others, so that the delays and
 //! limits that read an annotated specparam see its new value and an explicit
@@ -36,13 +39,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::ops::Deref;
 
 use iapyx_value::Bit;
 
 use crate::design::{
     Const, Design, Direction, ExprId, ExprKind, InstanceId, ModulePath, ObjKind, ObjectId,
-    PathCondition as DesignCondition, PathId, ScopeId, Select, TimeUnit, TimingCheckEdge,
-    TimingCheckEvent, TimingCheckId, TimingCheckKind,
+    PathCondition as DesignCondition, PathConnection, PathId, ScopeId, Select, TimeUnit,
+    TimingCheckEdge, TimingCheckEvent, TimingCheckId, TimingCheckKind,
 };
 use crate::typing::scope::identifier_key;
 
@@ -110,14 +114,13 @@ pub struct PortRef {
     pub select: Option<(i64, i64)>,
 }
 
-/// The delays of a module path with its pulse limits (IEEE 1364-2001
-/// §14.6; SDF 3.0 §3-12 to §3-14, §3-18). A limit that is `None` is the
-/// delay of its transition; where [`Self::reject_percent`] or
-/// [`Self::error_percent`] is set for a transition, that limit is the
-/// percentage of the delay of the transition that ended the pulse instead.
+/// Delays with their pulse limits (IEEE 1364-2001 §14.6; SDF 3.0 §3-12 to
+/// §3-14, §3-18). A limit that is `None` is the delay of its transition;
+/// where [`Self::reject_percent`] or [`Self::error_percent`] is set for a
+/// transition, that limit is the percentage of the delay of the transition
+/// that ended the pulse instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PathTiming {
-    pub path: PathId,
+pub struct Timing {
     pub delay: Transitions,
     pub reject: Transitions,
     pub error: Transitions,
@@ -125,6 +128,81 @@ pub struct PathTiming {
     pub reject_percent: [Option<Percent>; 12],
     /// `PATHPULSEPERCENT`: the error limit, in [`Percent`].
     pub error_percent: [Option<Percent>; 12],
+}
+
+/// A bit of an object, counted from its least significant one.
+pub type ObjectBit = (ObjectId, u64);
+
+/// The timing of one arc of a module path that differs from the rest of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArcTiming {
+    pub source: ObjectBit,
+    pub destination: ObjectBit,
+    pub timing: Timing,
+}
+
+/// The timing of a module path. It dereferences to [`Self::whole`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathTiming {
+    pub path: PathId,
+    /// The timing of every arc that is not in [`Self::arcs`].
+    pub whole: Timing,
+    /// The arcs an entry selected apart from the others.
+    pub arcs: Vec<ArcTiming>,
+}
+
+impl PathTiming {
+    /// The timing from a bit of a source to a bit of a destination.
+    pub fn arc(&self, source: ObjectBit, destination: ObjectBit) -> &Timing {
+        self.arcs
+            .iter()
+            .find(|arc| arc.source == source && arc.destination == destination)
+            .map_or(&self.whole, |arc| &arc.timing)
+    }
+
+    fn update(&mut self, arcs: &Arcs, change: impl Fn(&mut Timing)) {
+        match arcs {
+            Arcs::None => {}
+            Arcs::All => {
+                change(&mut self.whole);
+                for arc in &mut self.arcs {
+                    change(&mut arc.timing);
+                }
+            }
+            Arcs::Only(selected) => {
+                for &(source, destination) in selected {
+                    let found = self
+                        .arcs
+                        .iter()
+                        .position(|arc| arc.source == source && arc.destination == destination);
+                    let index = found.unwrap_or_else(|| {
+                        self.arcs.push(ArcTiming {
+                            source,
+                            destination,
+                            timing: self.whole.clone(),
+                        });
+                        self.arcs.len() - 1
+                    });
+                    change(&mut self.arcs[index].timing);
+                }
+            }
+        }
+    }
+}
+
+impl Deref for PathTiming {
+    type Target = Timing;
+
+    fn deref(&self) -> &Timing {
+        &self.whole
+    }
+}
+
+/// The arcs of a module path an entry names.
+enum Arcs {
+    None,
+    All,
+    Only(Vec<(ObjectBit, ObjectBit)>),
 }
 
 /// The limits of a system timing check, in the order the check writes them,
@@ -138,13 +216,22 @@ pub struct CheckTiming {
 
 /// An interconnect delay: between a source port and a load port
 /// (`INTERCONNECT`), at a load port alone (`PORT`), or over a net
-/// (`NETDELAY`) (IEEE 1364-2001 §16.2.4; SDF 3.0 §3-22, §3-23).
+/// (`NETDELAY`) (IEEE 1364-2001 §16.2.4; SDF 3.0 §3-22, §3-23). It
+/// dereferences to [`Self::timing`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interconnect {
     /// `None` for `PORT` and `NETDELAY`.
     pub source: Option<PortRef>,
     pub load: PortRef,
-    pub delay: Transitions,
+    pub timing: Timing,
+}
+
+impl Deref for Interconnect {
+    type Target = Timing;
+
+    fn deref(&self) -> &Timing {
+        &self.timing
+    }
 }
 
 /// The value of a specparam a `LABEL` entry annotates (IEEE 1364-2001
@@ -265,10 +352,22 @@ pub fn annotate(design: &Design, file: &SdfFile, scope: InstanceId, corner: Corn
                     )
                 })
                 .collect(),
-            Instance::Path(path) => match resolve(design, scope, path) {
+            Instance::Path(path) => match resolve_instance(design, scope, path) {
                 Ok(instance) => vec![instance],
                 Err(reason) => {
-                    annotator.warn(cell.position, format!("no instance {reason}"));
+                    let mut positions: Vec<Position> = cell
+                        .labels
+                        .iter()
+                        .map(|label| label.position)
+                        .chain(cell.delays.iter().map(|entry| entry.position))
+                        .chain(cell.checks.iter().map(|check| check.position))
+                        .collect();
+                    if positions.is_empty() {
+                        positions.push(cell.position);
+                    }
+                    for position in positions {
+                        annotator.warn(position, format!("no instance {reason}"));
+                    }
                     continue;
                 }
             },
@@ -361,11 +460,8 @@ impl Scale {
         let units = match value {
             Const::Int { value, signed } => {
                 let bits = value.to_u128()?;
-                let width = value.width();
-                if *signed && (1..128).contains(&width) && bits >> (width - 1) != 0 {
-                    bits as f64 - 2f64.powi(width as i32)
-                } else if *signed {
-                    bits as i128 as f64
+                if *signed {
+                    sign_extended(bits, value.width()) as f64
                 } else {
                     bits as f64
                 }
@@ -444,14 +540,7 @@ impl<'a> Annotator<'a> {
         for (index, path) in design.paths().iter().enumerate() {
             let scale = Scale::of(design, path.instance);
             let delays = self.eval_list(&path.delays, scale);
-            let mut timing = PathTiming {
-                path: PathId::from(index as u32),
-                delay: expand_design(&delays),
-                reject: [None; 12],
-                error: [None; 12],
-                reject_percent: [None; 12],
-                error_percent: [None; 12],
-            };
+            let mut timing = Timing::of(expand_design(&delays));
             // The limits a `PATHPULSE$` specparam gives the path, before
             // SDF; without one each limit is the delay (IEEE 1364-2001
             // §14.6).
@@ -459,7 +548,11 @@ impl<'a> Annotator<'a> {
                 timing.reject = [self.eval_time(limits.reject, scale); 12];
                 timing.error = [self.eval_time(limits.error, scale); 12];
             }
-            self.paths.push(timing);
+            self.paths.push(PathTiming {
+                path: PathId::from(index as u32),
+                whole: timing,
+                arcs: Vec::new(),
+            });
         }
         for (index, check) in design.timing_checks().iter().enumerate() {
             let scale = Scale::of(design, check.instance);
@@ -616,21 +709,23 @@ impl<'a> Annotator<'a> {
         let mut found = false;
         for instance in instances {
             for id in self.design.paths_of(*instance) {
-                if !self.path_pair_matches(id, &pulse.path) {
+                let arcs = self.path_pair_arcs(id, &pulse.path);
+                if matches!(arcs, Arcs::None) {
                     continue;
                 }
                 found = true;
-                let timing = &mut self.paths[id.index()];
                 // The later of a `PATHPULSE` and a `PATHPULSEPERCENT` wins.
-                for (limit, limits, percents) in [
-                    (reject, &mut timing.reject, &mut timing.reject_percent),
-                    (error, &mut timing.error, &mut timing.error_percent),
-                ] {
-                    if let Some(limit) = limit {
-                        *limits = [(!percent).then_some(limit); 12];
-                        *percents = [percent.then_some(limit); 12];
+                self.paths[id.index()].update(&arcs, |timing| {
+                    for (limit, limits, percents) in [
+                        (reject, &mut timing.reject, &mut timing.reject_percent),
+                        (error, &mut timing.error, &mut timing.error_percent),
+                    ] {
+                        if let Some(limit) = limit {
+                            *limits = [(!percent).then_some(limit); 12];
+                            *percents = [percent.then_some(limit); 12];
+                        }
                     }
-                }
+                });
             }
         }
         self.count_or_warn(found, position, keyword, |counts| {
@@ -642,19 +737,20 @@ impl<'a> Annotator<'a> {
         });
     }
 
-    /// Whether a `PATHPULSE` names a path: both of its ports, or none.
-    fn path_pair_matches(&self, id: PathId, pair: &Option<(Path, Path)>) -> bool {
+    /// The arcs of a path a `PATHPULSE` names: those between its two ports,
+    /// or all of them.
+    fn path_pair_arcs(&self, id: PathId, pair: &Option<(Path, Path)>) -> Arcs {
         let Some((input, output)) = pair else {
-            return true;
+            return Arcs::All;
         };
         let path = self.design.path(id);
         let (Ok(input), Ok(output)) = (
             self.resolve_port(path.instance, input),
             self.resolve_port(path.instance, output),
         ) else {
-            return false;
+            return Arcs::None;
         };
-        self.has_terminals(path, Some(input), Some(output))
+        self.arcs(path, Some(input), Some(output))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -678,14 +774,15 @@ impl<'a> Annotator<'a> {
             };
             for id in self.design.paths_of(*instance) {
                 let path = self.design.path(id);
-                if !self.has_terminals(path, Some(from), Some(to))
+                let arcs = self.arcs(path, Some(from), Some(to));
+                if matches!(arcs, Arcs::None)
                     || !self.condition_matches(path, condition)
                     || !self.edge_matches(path, input.edge)
                 {
                     continue;
                 }
                 found = true;
-                self.apply_path(id, mode, values);
+                self.apply_path(id, &arcs, mode, values);
                 self.on_port(to, OnPort::Iopath, position);
             }
         }
@@ -736,18 +833,72 @@ impl<'a> Annotator<'a> {
             })
     }
 
-    /// Whether a module path connects the two ports: the input among its
-    /// sources and the output among its destinations (SDF 3.0 §3-19).
-    fn has_terminals(
-        &self,
-        path: &ModulePath,
-        input: Option<PortRef>,
-        output: Option<PortRef>,
-    ) -> bool {
-        let among = |terms: &[ExprId], wanted: Option<PortRef>| {
-            wanted.is_none_or(|wanted| terms.iter().any(|term| self.names(*term, wanted)))
+    /// The arcs of a module path from a bit of the input to a bit of the
+    /// output, the corresponding bit where the path is parallel (SDF 3.0
+    /// §3-19; IEEE 1364-2001 §14.2.5). `None` for a port is every bit.
+    fn arcs(&self, path: &ModulePath, input: Option<PortRef>, output: Option<PortRef>) -> Arcs {
+        // The bits of the terminals, each with whether the port names it.
+        let bits = |terms: &[ExprId], wanted: Option<PortRef>| {
+            let wanted = wanted.map(|port| (port.object, port.bits(self.design)));
+            let mut bits = Vec::new();
+            for term in terms {
+                let Some(object) = self.root_object(*term) else {
+                    continue;
+                };
+                let (low, width) = self
+                    .design
+                    .specify_facts()
+                    .terminals
+                    .get(term)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        let ty = self.design.object(object).ty;
+                        (0, self.design.r#type(ty).width().unwrap_or(1))
+                    });
+                for bit in low..low + width {
+                    let named = wanted.is_none_or(|(found, (from, size))| {
+                        found == object && from <= bit && bit < from + size
+                    });
+                    bits.push(((object, bit), named));
+                }
+            }
+            bits
         };
-        among(&path.sources, input) && among(&path.destinations, output)
+        let sources = bits(&path.sources, input);
+        let destinations = bits(&path.destinations, output);
+        let (selected, all): (Vec<_>, bool) = match path.connection {
+            PathConnection::Parallel => {
+                let selected: Vec<_> = sources
+                    .iter()
+                    .zip(&destinations)
+                    .filter(|(source, destination)| source.1 && destination.1)
+                    .map(|(source, destination)| (source.0, destination.0))
+                    .collect();
+                let all = selected.len() == sources.len().max(destinations.len());
+                (selected, all)
+            }
+            PathConnection::Full => {
+                let all = sources.iter().chain(&destinations).all(|bit| bit.1);
+                let selected = sources
+                    .iter()
+                    .filter(|source| source.1)
+                    .flat_map(|source| {
+                        destinations
+                            .iter()
+                            .filter(|destination| destination.1)
+                            .map(|destination| (source.0, destination.0))
+                    })
+                    .collect();
+                (selected, all)
+            }
+        };
+        if selected.is_empty() {
+            Arcs::None
+        } else if all {
+            Arcs::All
+        } else {
+            Arcs::Only(selected)
+        }
     }
 
     /// The condition of an `IOPATH` against that of a module path (SDF 3.0
@@ -780,38 +931,9 @@ impl<'a> Annotator<'a> {
         }
     }
 
-    fn apply_path(&mut self, id: PathId, mode: DelayMode, values: &[DelayValue]) {
+    fn apply_path(&mut self, id: PathId, arcs: &Arcs, mode: DelayMode, values: &[DelayValue]) {
         let slots = expand_sdf(values, |value| self.chosen(value));
-        let timing = &mut self.paths[id.index()];
-        for index in 0..12 {
-            match mode {
-                DelayMode::Absolute => {
-                    if slots.delay[index].is_some() {
-                        timing.delay[index] = slots.delay[index];
-                    }
-                }
-                DelayMode::Increment => {
-                    timing.delay[index] = add(timing.delay[index], slots.delay[index])
-                }
-            }
-            let (reject, error) = slots.limits[index];
-            let delay = timing.delay[index];
-            for (limit, limits, percents) in [
-                (reject, &mut timing.reject, &mut timing.reject_percent),
-                (error, &mut timing.error, &mut timing.error_percent),
-            ] {
-                let Some(limit) = limit else {
-                    continue;
-                };
-                percents[index] = None;
-                // An increment that would make a limit negative clamps it
-                // to zero (IEEE 1364-2001 §16.5).
-                limits[index] = match mode {
-                    DelayMode::Absolute => Some(limit),
-                    DelayMode::Increment => add_limit(limits[index].or(delay), limit),
-                };
-            }
-        }
+        self.paths[id.index()].update(arcs, |timing| timing.apply(mode, &slots));
     }
 
     /// A `DEVICE`: every module path of the instance, or every one that
@@ -838,16 +960,12 @@ impl<'a> Annotator<'a> {
             let mut any = false;
             for id in self.design.paths_of(*instance) {
                 let path = self.design.path(id);
-                let ends_here = output.is_none_or(|output| {
-                    path.destinations
-                        .iter()
-                        .any(|destination| self.names(*destination, output))
-                });
-                if !ends_here {
+                let arcs = self.arcs(path, None, output);
+                if matches!(arcs, Arcs::None) {
                     continue;
                 }
                 any = true;
-                self.apply_path(id, mode, values);
+                self.apply_path(id, &arcs, mode, values);
                 let output = output.or_else(|| {
                     path.destinations
                         .first()
@@ -974,22 +1092,12 @@ impl<'a> Annotator<'a> {
                         source,
                         load,
                         // A wire delays nothing until a file says so.
-                        delay: [Some(0); 12],
+                        timing: Timing::of([Some(0); 12]),
                     });
                     self.interconnects.len() - 1
                 });
             let slots = expand_sdf(values, |value| self.chosen(value));
-            let delay = &mut self.interconnects[index].delay;
-            for index in 0..12 {
-                match mode {
-                    DelayMode::Absolute => {
-                        if slots.delay[index].is_some() {
-                            delay[index] = slots.delay[index];
-                        }
-                    }
-                    DelayMode::Increment => delay[index] = add(delay[index], slots.delay[index]),
-                }
-            }
+            self.interconnects[index].timing.apply(mode, &slots);
             self.on_port(load, kind, position);
         }
         if !found {
@@ -1073,11 +1181,9 @@ impl<'a> Annotator<'a> {
                 .iter()
                 .find(|found| found.object == object)
                 .map_or_else(
-                    || match &self.design.object(object).kind {
-                        ObjKind::Specparam {
-                            value: Some(value), ..
-                        } => scale.of_const(value),
-                        _ => None,
+                    || {
+                        let values = self.design.specify_facts().specparam_values.get(&object)?;
+                        scale.of_const(values[self.corner as usize].as_ref()?)
                     },
                     |found| found.value,
                 );
@@ -1332,16 +1438,14 @@ impl<'a> Annotator<'a> {
         port_only: bool,
     ) -> Result<PortRef, String> {
         let (last, parents) = path.0.split_last().ok_or("names no port")?;
-        let holder = resolve(self.design, instance, &Path(parents.to_vec()))?;
-        let scope = self
-            .design
-            .instance(holder)
-            .scope
-            .ok_or("names a port of a primitive")?;
+        let (holder, scope) = resolve(self.design, instance, &Path(parents.to_vec()))?;
+        let scope = scope.ok_or("names a port of a primitive")?;
+        let own = self.design.instance(holder).scope == Some(scope);
         let name = last.name.clone();
         let object = self
             .design
-            .objects_of(holder)
+            .scope(scope)
+            .objects
             .iter()
             .copied()
             .find(|object| {
@@ -1354,6 +1458,7 @@ impl<'a> Annotator<'a> {
                 let def = self.design.def(self.design.instance(holder).def);
                 def.ports
                     .iter()
+                    .filter(|_| own)
                     .find(|port| !port.name.is_empty() && same_name(&port.name, &name))
                     .and_then(|port| {
                         port.objects()
@@ -1666,6 +1771,20 @@ fn edge_covers(sdf: Edge, model: &TimingCheckEdge) -> bool {
     match (sdf, model) {
         (Edge::Posedge, TimingCheckEdge::Edge(Keyword::Posedge | Keyword::Both)) => true,
         (Edge::Negedge, TimingCheckEdge::Edge(Keyword::Negedge | Keyword::Both)) => true,
+        // A list is a `posedge` or a `negedge` when each of its transitions
+        // is one (IEEE 1364-2001 §15.4).
+        (Edge::Posedge | Edge::Negedge, TimingCheckEdge::Transitions(list)) => {
+            !list.is_empty()
+                && list.iter().all(|found| {
+                    let rises = found.from == Bit::Zero || found.to == Bit::One;
+                    let falls = found.from == Bit::One || found.to == Bit::Zero;
+                    if sdf == Edge::Posedge {
+                        rises && !falls
+                    } else {
+                        falls && !rises
+                    }
+                })
+        }
         (sdf, TimingCheckEdge::Transitions(list)) => {
             list.len() == 1 && list[0] == transition_of(sdf)
         }
@@ -1769,7 +1888,11 @@ fn segment_name(segment: &Segment) -> String {
 
 /// Finds the instance a hierarchical path names, starting at `root` (SDF 3.0
 /// §3-10): a segment is a child instance, or a generate block between them.
-fn resolve(design: &Design, root: InstanceId, path: &Path) -> Result<InstanceId, String> {
+fn resolve(
+    design: &Design,
+    root: InstanceId,
+    path: &Path,
+) -> Result<(InstanceId, Option<ScopeId>), String> {
     let mut current = root;
     let mut scope = design.instance(root).scope;
     for segment in &path.0 {
@@ -1806,7 +1929,21 @@ fn resolve(design: &Design, root: InstanceId, path: &Path) -> Result<InstanceId,
             }
         }
     }
-    Ok(current)
+    Ok((current, scope))
+}
+
+/// The instance a path names: one that ends at a generate block names none.
+fn resolve_instance(design: &Design, root: InstanceId, path: &Path) -> Result<InstanceId, String> {
+    let (instance, scope) = resolve(design, root, path)?;
+    if design.instance(instance).scope == scope {
+        Ok(instance)
+    } else {
+        Err(format!(
+            "`{}` below {}",
+            path_text(path),
+            design.instance_path(root)
+        ))
+    }
 }
 
 fn path_text(path: &Path) -> String {
@@ -1958,6 +2095,11 @@ fn expand_sdf(values: &[DelayValue], chosen: impl Fn(Value) -> Option<Femtosecon
     let pick = |index: usize| delays.get(index).copied().flatten();
     let min = |a: usize, b: usize| min_opt(pick(a), pick(b));
     let max = |a: usize, b: usize| max_opt(pick(a), pick(b));
+    // Which of the first two values is the later and the earlier one: the
+    // limits of a transition that takes the maximum or the minimum of rise
+    // and fall go with it.
+    let late = usize::from(pick(1) > pick(0));
+    let early = usize::from(pick(1) < pick(0));
     let (delay, slot): (Vec<Option<Femtoseconds>>, Vec<usize>) = match delays.len() {
         1 => (vec![pick(0); 12], vec![0; 12]),
         2 => (
@@ -1972,10 +2114,10 @@ fn expand_sdf(values: &[DelayValue], chosen: impl Fn(Value) -> Option<Femtosecon
                 pick(0),
                 pick(1),
                 pick(1),
-                pick(0),
-                pick(1),
+                max(0, 1),
+                min(0, 1),
             ],
-            vec![0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1],
+            vec![0, 1, 0, 0, 1, 1, 0, 0, 1, 1, late, early],
         ),
         3 => (
             vec![
@@ -1992,7 +2134,7 @@ fn expand_sdf(values: &[DelayValue], chosen: impl Fn(Value) -> Option<Femtosecon
                 pick(2),
                 min(0, 1),
             ],
-            vec![0, 1, 2, 0, 2, 1, 0, 0, 1, 1, 2, 0],
+            vec![0, 1, 2, 0, 2, 1, 0, 0, 1, 1, 2, early],
         ),
         6 => (
             vec![
@@ -2018,6 +2160,62 @@ fn expand_sdf(values: &[DelayValue], chosen: impl Fn(Value) -> Option<Femtosecon
         delay: delay.try_into().expect("twelve transitions"),
         limits: std::array::from_fn(|index| limits.get(slot[index]).copied().unwrap_or_default()),
     }
+}
+
+impl Timing {
+    fn of(delay: Transitions) -> Timing {
+        Timing {
+            delay,
+            reject: [None; 12],
+            error: [None; 12],
+            reject_percent: [None; 12],
+            error_percent: [None; 12],
+        }
+    }
+
+    fn apply(&mut self, mode: DelayMode, slots: &Slots) {
+        for index in 0..12 {
+            let prior = self.delay[index];
+            match mode {
+                DelayMode::Absolute => {
+                    if slots.delay[index].is_some() {
+                        self.delay[index] = slots.delay[index];
+                    }
+                }
+                DelayMode::Increment => self.delay[index] = add(prior, slots.delay[index]),
+            }
+            let (reject, error) = slots.limits[index];
+            for (limit, limits, percents) in [
+                (reject, &mut self.reject, &mut self.reject_percent),
+                (error, &mut self.error, &mut self.error_percent),
+            ] {
+                let Some(limit) = limit else {
+                    continue;
+                };
+                let percent = percents[index].take();
+                // An increment adds to the limit as it was, and one that
+                // would make it negative clamps it to zero (IEEE 1364-2001
+                // §16.5).
+                limits[index] = match mode {
+                    DelayMode::Absolute => Some(limit),
+                    DelayMode::Increment => {
+                        let old = match percent {
+                            Some(percent) => prior.and_then(|delay| percentage(delay, percent)),
+                            None => limits[index].or(prior),
+                        };
+                        add_limit(old, limit)
+                    }
+                };
+            }
+        }
+    }
+}
+
+/// A [`Percent`] of a delay, to the nearest femtosecond.
+fn percentage(delay: Femtoseconds, percent: Percent) -> Option<Femtoseconds> {
+    const WHOLE: i128 = 100 * 10i128.pow(15);
+    let product = i128::from(delay).checked_mul(i128::from(percent))?;
+    Femtoseconds::try_from((product + WHOLE / 2).div_euclid(WHOLE)).ok()
 }
 
 impl PortRef {
@@ -2165,8 +2363,12 @@ fn bits_of(design: &Design, expr: ExprId) -> Option<Vec<NetBit>> {
     }
 }
 
-/// An index of a connection that is a literal or a parameter.
+/// An index of a connection: what elaboration evaluated, or a literal or a
+/// parameter.
 fn constant_index(design: &Design, expr: ExprId) -> Option<i64> {
+    if let Some(&index) = design.specify_facts().select_constants.get(&expr) {
+        return Some(index);
+    }
     let value = match &design.expr(expr).kind {
         ExprKind::Const(value) => value,
         ExprKind::Ref(object) => match &design.object(*object).kind {
@@ -2181,10 +2383,15 @@ fn constant_index(design: &Design, expr: ExprId) -> Option<i64> {
         return None;
     };
     let bits = value.to_u128()?;
-    let width = value.width();
-    if *signed && (1..128).contains(&width) && bits >> (width - 1) != 0 {
-        i64::try_from(bits as i128 - (1i128 << width)).ok()
+    if *signed {
+        i64::try_from(sign_extended(bits, value.width())).ok()
     } else {
         i64::try_from(bits).ok()
     }
+}
+
+/// The value of the low `width` bits of `bits` in two's complement.
+fn sign_extended(bits: u128, width: u32) -> i128 {
+    let spare = 128u32.saturating_sub(width).min(127);
+    ((bits << spare) as i128) >> spare
 }

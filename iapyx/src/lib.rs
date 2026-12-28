@@ -5,8 +5,10 @@
 //! [`elab`] reads parsed compilation units directly and builds the [`design`]
 //! tables for the planned simulation kernel. [`sdf`] reads delay files and
 //! [`sdf::annotate`] matches them against an elaborated design. [`memfile`]
-//! reads and writes the memory files of `$readmemb`, `$readmemh`, `$writememb` and
-//! `$writememh`. These tasks await execution support. [`vcd`] writes a waveform from a
+//! reads and writes the memory files of `$readmemb`, `$readmemh`, `$writememb`
+//! and `$writememh`, and [`scan`] reads the formatted input of `$sscanf` and
+//! `$fscanf` into the values they assign. These tasks await execution
+//! support. [`vcd`] writes a waveform from a stream of
 //! changes. Coverage by language section is in
 //! `docs/name-resolution-coverage.md`, `docs/typing-coverage.md` and
 //! `docs/elaboration-coverage.md`. See `docs/elaborated-design.md` for the
@@ -26,6 +28,7 @@ pub mod elab;
 pub mod format;
 pub mod memfile;
 pub mod names;
+pub mod scan;
 pub mod sdf;
 mod time_rules;
 pub mod typing;
