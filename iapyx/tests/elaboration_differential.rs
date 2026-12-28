@@ -11483,9 +11483,12 @@ fn disable_and_automatic_block_lifetime_reference_disagreements() {
     let found = diagnostics(shadowed);
     assert!(found.has_errors());
     assert!(found.render().contains("does not name a block or a task"));
+    // Read as the standard does, as Verilator runs it: the declaration
+    // assignment is the first statement of the block, made on each entry,
+    // and the variable is automatic (IEEE 1800 §6.21).
     let found = diagnostics(automatic);
-    assert!(!found.design.is_complete());
-    assert!(found.render().contains("automatic module lifetime"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
     let static_module = automatic.replace("module automatic", "module static");
     assert!(diagnostics(&static_module).diagnostics.is_empty());
     for (index, program) in [escaped, shadowed, automatic, &static_module]

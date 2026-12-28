@@ -57,7 +57,7 @@ table, under a heading that names the row: `What is not elaborated` and
 | Operator assignment and increment and decrement | IEEE 1800 clause 10, §11.4.1 | partial |
 | `initial`, `always`, `always_comb`, `always_ff`, `always_latch` and `final` | IEEE 1364-2005 clause 9; IEEE 1800 §9.2 | done |
 | The statements of Verilog-2005: `if`, `case`, loops, timing controls, `wait`, `disable`, event triggers, blocks | IEEE 1364-2005 clause 9, clause 11; IEEE 1800 clause 12, clause 15 | done |
-| Declarations in named blocks and loop headers | IEEE 1364-2005 §9.8.1; IEEE 1800 §9.8.1 | partial |
+| Declarations in named blocks and loop headers | IEEE 1364-2005 §9.8.1; IEEE 1800 §9.8.1 | done |
 | `foreach`, `break`, `continue`, `return`, `wait_order`, cycle delays, immediate assertions, `randcase`, `randsequence`, clocking block statements | IEEE 1800 §9.4.2, clause 12, clause 14, clause 15, clause 16, clause 18 | partial |
 | Tasks and functions | IEEE 1364-2005 clause 10; IEEE 1800 clause 13 | partial |
 | Gate and switch instantiation | IEEE 1364-2005 clause 7; IEEE 1800 clause 28 | done |
@@ -793,27 +793,15 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ### Declarations in named blocks and loop headers
 
-**What is not elaborated**
-
-- A block variable inheriting automatic lifetime from its module.
-- A `parameter` or a `localparam` declared in a block is read, with the parameters (row "Parameters, localparams, overrides and defparam").
-- Block parameter initializers, declaration ranges and `$display` probes read `$bits` of fixed-size selects and concatenations of block variables by the typing layer's evaluator (#523).
-- A width query requires a fixed-size bit-stream type.
-- Read as Verilog-2005, a declaration assignment in a block is a syntax error at the `=`, reported once for each one a file writes: in a process and in the body of a task or a function, called or not, in a generate branch the design does not take and in a module no instance reaches.
-- Read as Verilog-2005, a declaration in a block without a name is a syntax error at its first declaration, reported once for each block a file writes whatever it declares: in a process and in the body of a task or a function, called or not, in a generate branch the design does not take and in a module no instance reaches; a declaration assignment in the same block is reported after it.
-- A `for` header with two or more assignments in its initialization or in its step, read as IEEE 1800, lowers each in order, two or more of a clause as a block without a name (IEEE 1800 Annex A.6.8);
-- read as Verilog-2005, which gives each clause one assignment, a second is an error at the comma before it, as Icarus Verilog 13.0 refuses the header under `-g2005`.
-- A procedural SystemVerilog step can call a function, a `void` function, a task or a system task in any position in the list (IEEE 1800 §12.7.1 and A.6.8). In the body of a function a task of the design there is an error at the call (§13.4), but for a step in a `fork ... join_none` block (§13.4.4).
-- Elaboration keeps the call and its arguments.
-- Calls to user-defined functions in a process carry the diagnostic in the tasks and functions row.
-- Every variable assignment in a procedural `for` initializer, including one in a constant function, uses `=` (IEEE 1800 Annex A.6.8).
-- The parser reports increments, decrements and compound assignments at the operator, whether they occur alone or in a list.
-- Icarus Verilog 13.0 and Verilator both reject `++i`, `i++`, `--i`, `i--` and `i += 1` as single initializers in SystemVerilog and Verilog-2005.
-- A SystemVerilog step can still use those operators.
-
 **Tests**
 
 - `tests/elaboration_coverage.rs::local_declarations`
+- `tests/elaboration.rs::a_block_variable_inherits_the_automatic_lifetime_of_an_automatic_module`
+- `tests/elaboration.rs::a_block_variable_of_an_automatic_subroutine_initializes_at_each_call`
+- `tests/elaboration.rs::a_fork_block_with_an_automatic_variable_initializes_before_its_branches_fork`
+- `tests/elaboration_differential/an_automatic_block_variable.rs::an_automatic_block_variable_initializes_at_each_entry_as_the_references_run_it`
+- `tests/elaboration_differential/an_automatic_block_variable.rs::a_block_variable_of_a_static_task_of_an_automatic_module_is_static_as_icarus_reads_it`
+- `tests/elaboration_differential.rs::disable_and_automatic_block_lifetime_reference_disagreements`
 - `tests/elaboration.rs::block_prefix_labels_name_the_scope_and_the_disable_target`
 - `tests/elaboration.rs::block_display_arguments_resolve_at_their_reference_position`
 - `tests/elaboration.rs::a_named_block_declares_its_variables_and_events_in_a_scope_of_its_own`
@@ -847,7 +835,6 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::block_labels_share_the_module_and_generate_declaration_namespace`
 - `tests/elaboration.rs::disable_binds_to_the_nearest_canonical_block_label`
 - `tests/elaboration.rs::procedural_ranges_resolve_names_at_the_reference_position`
-- `tests/elaboration.rs::a_block_variable_in_an_automatic_module_is_reported_before_static_initialization`
 - `tests/elaboration_differential.rs::procedural_block_ranges_follow_the_reference_position`
 - `tests/elaboration_differential.rs::disable_and_automatic_block_lifetime_reference_disagreements`
 - `tests/elaboration.rs::a_for_header_with_two_assignments_in_a_clause_lowers_each`
@@ -1588,7 +1575,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 ## Totals
 
-43 rows: 12 done, 19 partial, 12 not started.
+43 rows: 13 done, 18 partial, 12 not started.
 
 ## How the table is kept true
 
@@ -1868,7 +1855,7 @@ holds every file to this form and to a test that exists.
 | A process reads `x` before its only declaration, a module variable following the process. | rejects the use in both block spellings | accepts both | reports the use and points to the later declaration | IEEE 1800 §6.5. `tests/elaboration.rs::procedural_reads_of_a_later_module_variable_point_to_its_declaration` covers a labelled block, an unlabelled block and an event control. |
 | A port connection `leaf u(.a(b));` uses the label of `initial begin : b end` as an input value. | accepts the connection | rejects the block label as a value | reports the label at the connection and points to the block declaration | IEEE 1800 §9.3 and §23.3.3. A block label names a scope. |
 | `disable work;` inside a block declaring `int work;` nested in a named block `work` | accepts the statement | rejects the variable target | reports an error at the disable, with the variable declaration as a note | IEEE 1800 §9.6.2 requires a task or named block as a disable target. The local variable hides the enclosing block; elaboration follows Verilator. `tests/elaboration_differential.rs::disable_and_automatic_block_lifetime_reference_disagreements` also checks that both references exit the innermost block in the escaped-label variant. Measured on 2026-12-19 |
-| `module automatic top;` with `initial repeat (2) begin : b int n = 5; $display("n=%0d", n); n = n + 1; end` | prints `n=5` then `n=6` | prints `n=5` twice | reports inherited automatic lifetime as unsupported at the block declaration; emits no static initializer | IEEE 1800 §6.21: a variable in a block inherits the default lifetime of its enclosing module. Automatic storage and initialization on entry remain to be elaborated. Both references print `n=5` then `n=6` with the static module lifetime. `tests/elaboration_differential.rs::disable_and_automatic_block_lifetime_reference_disagreements` checks the outputs. Measured on 2026-12-19 |
+| `module automatic top;` with `initial repeat (2) begin : b int n = 5; $display("n=%0d", n); n = n + 1; end` | prints `n=5` then `n=6`: the variable is static, initialized once, with no diagnostic | prints `n=5` twice: the declaration assignment is made on each entry of the block | lowers the declaration assignment as the first statement of the block, made on each entry, and marks the variable `automatic` in the design, as Verilator runs it | IEEE 1800 §6.21: a variable in a block inherits the default lifetime of its enclosing module, `automatic` here, so it is created when the block is entered and its declaration assignment is made on each entry. Elaboration follows Verilator. Both references print `n=5` then `n=6` with the static module lifetime. `tests/elaboration_differential.rs::disable_and_automatic_block_lifetime_reference_disagreements` checks the outputs. Measured on 2026-12-19; the lowering, since 2026-12-28, is `tests/elaboration.rs::a_block_variable_inherits_the_automatic_lifetime_of_an_automatic_module`. |
 | A label before a sequential or parallel block, `initial x: begin ... end` or `initial x: fork ... join`, with `int v;` and a display of its width | rejects the prefix label | prints `top.x 32` | prints `top.x 32` | IEEE 1800 §9.3.5 gives the block the statement label. Its variables belong to that scope. Measured by `tests/elaboration_differential.rs::prefix_block_labels_and_display_order_match_the_recorded_references`. |
 | A label before a `for` with a declared index and a named body | rejects the prefix label | displays `top.loop_label.unnamedblk1.body 32` | displays `top.loop_label.body 32` | The label names an enclosing block. The loop index lives in its own anonymous scope, which iapyx omits from the body's path under the rule above. Covered by `tests/elaboration_differential.rs::prefix_block_labels_and_display_order_match_the_recorded_references`. |
 | A labeled `if` and a labeled `repeat` each contain a block named `body` | rejects the prefix labels | displays `top.left.body 32` and `top.right.unnamedblk1_1.body 8` | displays `top.left.body 32` and `top.right.body 8` | The statement labels name enclosing blocks (IEEE 1800 §9.3.5). Verilator adds a synthetic segment under the repeat label. Covered by `tests/elaboration_differential.rs::prefix_block_labels_and_display_order_match_the_recorded_references`. |

@@ -308,11 +308,14 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "local_declarations",
-            SV_UNREAD(concat!(
+            // A block's parameters and variables, in a module declared
+            // `automatic`, whose block variables inherit its lifetime.
+            SV(concat!(
                 "module automatic top;\n",
                 "  initial begin : b\n",
                 "    localparam p = 1;\n",
                 "    int i;\n",
+                "    int k = i + p;\n",
                 "  end\n",
                 "endmodule\n",
             )),

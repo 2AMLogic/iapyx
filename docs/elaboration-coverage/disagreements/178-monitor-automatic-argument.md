@@ -1,0 +1,3 @@
+| Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
+|---|---|---|---|---|
+| `$monitor("a=%0d", a)` inside the block declaring automatic `a` | Compiles, then `vvp` reports the automatic argument and exits 1 | Lint ends with an internal fault | Reports the error at the argument, with a note at its declaration | IEEE 1800 §6.21 limits the use of automatic variables by tasks that monitor changes. Measured on 2026-12-28 with the pinned references. Regression in `tests/elaboration_differential/an_automatic_block_variable.rs::a_monitor_of_an_automatic_variable_is_rejected_as_vvp_rejects_it`. |

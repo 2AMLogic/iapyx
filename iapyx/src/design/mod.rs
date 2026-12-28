@@ -508,6 +508,15 @@ pub struct Object {
     pub port: Option<Direction>,
     /// Whether the rules for implicit nets declared the object.
     pub implicit: bool,
+    /// Whether a block variable, named event or loop variable has automatic
+    /// storage (IEEE 1800 §6.21). Each entry has separate storage.
+    /// Forked processes extend the lifetime of their enclosing activations:
+    /// after `join_any` or `join_none` a child can still use its own call's
+    /// variables, including those declared outside the fork. The activation
+    /// lasts through scope exit and completion of its spawned processes.
+    /// Subroutine arguments and body variables take their lifetime from
+    /// `Subroutine::automatic` and their declarations.
+    pub automatic: bool,
     /// A net's strength, charge and delay.
     pub net: Option<NetProps>,
     pub loc: Loc,
@@ -2021,11 +2030,24 @@ impl Design {
                 }
                 out.push_str(" end");
             }
-            StmtKind::Parallel { name, join, stmts } => {
+            StmtKind::Parallel {
+                name,
+                join,
+                entry,
+                stmts,
+            } => {
                 out.push_str("fork");
                 if let Some(name) = name {
                     out.push_str(" : ");
                     out.push_str(name);
+                }
+                if !entry.is_empty() {
+                    out.push_str(" (entry:");
+                    for stmt in entry.iter() {
+                        out.push(' ');
+                        self.write_stmt(out, *stmt);
+                    }
+                    out.push(')');
                 }
                 for stmt in stmts.iter() {
                     out.push(' ');
@@ -2191,12 +2213,8 @@ impl Design {
                 out.push(';');
             }
             StmtKind::ProceduralAssign { kind, lhs, rhs } => {
-                out.push_str(match kind {
-                    ProcdAssignKind::Assign => "assign ",
-                    ProcdAssignKind::Deassign => "deassign ",
-                    ProcdAssignKind::Force => "force ",
-                    ProcdAssignKind::Release => "release ",
-                });
+                out.push_str(kind.keyword());
+                out.push(' ');
                 out.push_str(&self.expr_text(*lhs));
                 if let Some(rhs) = rhs {
                     out.push_str(" = ");

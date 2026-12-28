@@ -16,10 +16,10 @@ use super::plan;
 use super::{Ctx, Elaborator};
 use crate::body_rules::{Rule, Timing};
 use crate::design::{
-    AssertionKind, BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Deferred, Delay, Dim, Edge,
-    Element, EventControl, Expr, ExprId, ExprKind, Join, Loc, LoopDimension, LoopVariable, ObjKind,
-    Object, ProcdAssignKind, Qualifier, RandCaseArm, Scope, ScopeId, Section, Sensitivity,
-    Severity, Stmt, StmtId, StmtKind, SubroutineKind, TimingControl, Type,
+    AssertionKind, BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Deferred, Delay, Diagnostic,
+    Dim, Edge, Element, EventControl, Expr, ExprId, ExprKind, Join, Loc, LoopDimension,
+    LoopVariable, ObjKind, Object, ProcdAssignKind, Qualifier, RandCaseArm, Scope, ScopeId,
+    Section, Sensitivity, Severity, Stmt, StmtId, StmtKind, SubroutineKind, TimingControl, Type,
 };
 use crate::typing::data_type::DataType;
 
@@ -291,6 +291,7 @@ impl Elaborator<'_> {
                         ty: int,
                         port: None,
                         implicit: false,
+                        automatic: true,
                         net: None,
                         loc: name_loc,
                     });
@@ -560,8 +561,9 @@ impl Elaborator<'_> {
         } else if !items.is_empty() {
             self.open_block_scope(&mut ctx, String::new(), node, loc);
         }
+        let mut entry = Vec::new();
         for item in &items {
-            self.block_item(ctx, item);
+            entry.extend(self.block_item(ctx, item));
         }
         let stmts = if matches!(body, WrittenKind::Seq(_) | WrittenKind::Par(_)) {
             self.branches(node)
@@ -575,16 +577,25 @@ impl Elaborator<'_> {
             self.blocks.pop();
         }
         let name = name.map(str::to_owned);
-        let stmts = stmts.into_boxed_slice();
         let kind = if let WrittenKind::Par(block) = body {
             let join = match block.join_kind() {
                 Some("join_any") => Join::Any,
                 Some("join_none") => Join::None,
                 _ => Join::All,
             };
-            StmtKind::Parallel { name, join, stmts }
+            StmtKind::Parallel {
+                name,
+                join,
+                entry: entry.into_boxed_slice(),
+                stmts: stmts.into_boxed_slice(),
+            }
         } else {
-            StmtKind::Block { name, stmts }
+            let mut all = entry;
+            all.extend(stmts);
+            StmtKind::Block {
+                name,
+                stmts: all.into_boxed_slice(),
+            }
         };
         self.builder.set_stmt(id, Stmt { kind, loc });
         id
@@ -593,39 +604,33 @@ impl Elaborator<'_> {
     /// The declaration at the start of a block (IEEE 1364-2005 §9.8.1; IEEE
     /// 1800 §9.8.1). A variable, an event, a parameter and a localparam
     /// declare in the scope of the block; a typedef, an import and a `let`
-    /// are reported where they stand.
-    fn block_item(&mut self, ctx: Ctx, item: &SyntaxNode) {
-        let Some(decl) = item.child_after_attributes() else {
-            return;
-        };
+    /// are reported where they stand. Returns the statement the declaration
+    /// of an automatic variable puts at the entry of the block.
+    fn block_item(&mut self, ctx: Ctx, item: &SyntaxNode) -> Option<StmtId> {
+        let decl = item.child_after_attributes()?;
         let loc = self.loc(item);
         match decl.kind() {
             VAR_DECL => {
-                self.declare_var(ctx, None, &decl);
-                let def = self.design().instance(ctx.instance).def;
-                let automatic = self.modules[def.index()]
-                    .as_ref()
-                    .and_then(ast::ModuleDecl::header)
-                    .is_some_and(|header| {
-                        header
-                            .syntax()
-                            .children_with_tokens()
-                            .any(|part| part.kind() == KW_automatic)
-                    });
-                let explicit_static = decl
-                    .children_with_tokens()
-                    .any(|part| part.kind() == KW_static);
-                if automatic && !explicit_static {
-                    self.unsupported(
-                        Section::LocalDeclarations,
-                        loc,
-                        "a block variable inheriting an automatic module lifetime",
-                    );
-                } else {
-                    self.block_initializers(ctx, &decl);
+                let variable = ast::VarDecl::from_syntax(decl.clone());
+                let automatic = match variable.lifetime() {
+                    Some("automatic") => true,
+                    Some("static") => false,
+                    _ => self.automatic_scope(ctx),
+                };
+                self.declare_var(ctx, None, &decl, automatic);
+                if automatic {
+                    // Read as Verilog-2005 the assignment is an error
+                    // already reported, and nothing of it is lowered.
+                    let initializers: Vec<StmtId> = decl
+                        .child_nodes(DECL_ITEM)
+                        .filter(|_| decl.language().is_systemverilog())
+                        .filter_map(|item| self.header_initializer(ctx, &item))
+                        .collect();
+                    return self.header_clause(initializers, Some(loc));
                 }
+                self.block_initializers(ctx, &decl);
             }
-            EVENT_DECL => self.declare_event(ctx, None, &decl),
+            EVENT_DECL => self.declare_event(ctx, None, &decl, self.automatic_scope(ctx)),
             PARAM_DECL => self.declare_block_parameters(ctx, &decl),
             TYPEDEF_DECL => {
                 self.unsupported(Section::AggregateTypes, loc, "a typedef in a block");
@@ -640,6 +645,29 @@ impl Elaborator<'_> {
                 "a declaration inside a block",
             ),
         }
+        None
+    }
+
+    /// Whether the statements being lowered stand in a scope of `automatic`
+    /// lifetime (IEEE 1800 §6.21): the body of an `automatic` task or
+    /// function, declared so or in an `automatic` module, or else a module
+    /// declared `automatic`. A variable a block declares in one inherits
+    /// it, and a `static` task or function of an `automatic` module is
+    /// static inside.
+    fn automatic_scope(&self, ctx: Ctx) -> bool {
+        if let Some(body) = self.bodies.last() {
+            return self.design().subroutine(*body).automatic;
+        }
+        let def = self.design().instance(ctx.instance).def;
+        self.modules[def.index()]
+            .as_ref()
+            .and_then(ast::ModuleDecl::header)
+            .is_some_and(|header| {
+                header
+                    .syntax()
+                    .children_with_tokens()
+                    .any(|part| part.kind() == KW_automatic)
+            })
     }
 
     /// What a static variable declaration of a block initializes. Its
@@ -816,7 +844,8 @@ impl Elaborator<'_> {
                 declared = Some(loc);
                 self.open_block_scope(&mut ctx, String::new(), node, loc);
                 for decl in &declarations {
-                    self.declare_var(ctx, None, decl);
+                    // Loop variables have automatic lifetime even in a static scope (§6.21).
+                    self.declare_var(ctx, None, decl, true);
                 }
                 inits.extend(
                     declarations
@@ -1315,6 +1344,86 @@ impl Elaborator<'_> {
         }
     }
 
+    /// Only the storage written by a nonblocking assignment must outlive it.
+    /// Index expressions, the RHS and the delay can read automatic variables.
+    fn check_nonblocking_target_lifetime(&mut self, target: ExprId) {
+        let mut pending = vec![target];
+        while let Some(expr) = pending.pop() {
+            let expr = self.design().expr(expr);
+            match &expr.kind {
+                ExprKind::Select { base, .. } => pending.push(*base),
+                ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
+                _ => {
+                    if let Some(error) = self.automatic_operand_error(
+                        expr,
+                        Code::Assignment,
+                        "a nonblocking assignment",
+                    ) {
+                        self.report(error);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Procedural continuous assignments and monitor tasks retain their
+    /// operands (§6.21). Walk the bound expressions, including target
+    /// indices and the actual arguments of calls through the hierarchy.
+    pub(super) fn check_retained_operands(&mut self) {
+        let design = self.design();
+        let mut errors = Vec::new();
+        for stmt in design.stmts() {
+            let (code, what) = match &stmt.kind {
+                StmtKind::ProceduralAssign { kind, .. } => (
+                    Code::Assignment,
+                    format!("a procedural `{}`", kind.keyword()),
+                ),
+                StmtKind::Call { call } => {
+                    let ExprKind::Call {
+                        callee: Callee::System(name),
+                        ..
+                    } = &design.expr(*call).kind
+                    else {
+                        continue;
+                    };
+                    let family = name.strip_suffix(['b', 'h', 'o']).unwrap_or(name);
+                    if !matches!(family, "monitor" | "fmonitor") {
+                        continue;
+                    }
+                    (Code::Call, format!("`${name}`"))
+                }
+                _ => continue,
+            };
+            for root in stmt.exprs() {
+                errors.extend(
+                    design
+                        .walk_expr(root)
+                        .filter_map(|expr| self.automatic_operand_error(expr, code, &what)),
+                );
+            }
+        }
+        for error in errors {
+            self.report(error);
+        }
+    }
+
+    fn automatic_operand_error(&self, expr: &Expr, code: Code, what: &str) -> Option<Diagnostic> {
+        let ExprKind::Ref(id) = expr.kind else {
+            return None;
+        };
+        let object = self.design().object(id);
+        // Keep an existing diagnostic at this operand, e.g. a write to a
+        // read-only foreach index, as the primary error.
+        if !object.automatic || self.errors_at.contains(&(expr.loc.unit, expr.loc.start)) {
+            return None;
+        }
+        let message = format!(
+            "`{}` is an automatic variable, which {what} cannot use (IEEE 1800 §6.21)",
+            object.name
+        );
+        Some(Diagnostic::error(code, expr.loc, message).with_note(object.loc, "declared here"))
+    }
+
     /// `assign`, `deassign`, `force` or `release` in a process (IEEE
     /// 1364-2005 §6.3).
     fn procedural_assign(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
@@ -1384,6 +1493,7 @@ impl Elaborator<'_> {
                 .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL))
                 .map(|child| self.loc(&child));
             self.drive_reference(lhs, written);
+            self.check_nonblocking_target_lifetime(lhs);
         }
         let kind = StmtKind::Assign {
             blocking,
