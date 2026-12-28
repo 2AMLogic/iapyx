@@ -1,7 +1,7 @@
 //! `$test$plusargs` and `$value$plusargs` over an ordered list of command-line
 //! arguments (IEEE 1800-2017 §21.6).
 //!
-//! [`test`] and [`value`] are pure. Each takes the arguments as bytes, in the
+//! [`test()`] and [`value`] are pure. Each takes the arguments as bytes, in the
 //! order the command line gave them; only those that start with `+` take part,
 //! and the `+` is not part of what is matched. Nothing executes a task and no
 //! command line is read.
