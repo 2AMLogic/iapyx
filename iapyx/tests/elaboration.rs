@@ -11,7 +11,8 @@ use iapyx::design::{
     Edge, Element, ExprId, ExprKind, ExprKind::*, Found, GateKind, LoopDimension, NetType, ObjKind,
     PathCondition, PathConnection, Polarity, ProcessKind, PulseStyle, Qualifier, Section, Select,
     Severity, SkewDelay, SourceUnit, StmtId, StmtKind, Strength, SubroutineKind, TimeUnit,
-    TimingCheckEdge, TimingCheckKind, UdpEdge, UdpLevel, UdpNext, UdpSymbol, UnaryOp, VectorKind,
+    TimingCheckEdge, TimingCheckKind, TimingControl, UdpEdge, UdpLevel, UdpNext, UdpSymbol,
+    UnaryOp, VectorKind,
 };
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
@@ -48383,13 +48384,305 @@ fn a_cycle_delay_is_held_with_its_count_and_its_statement() {
     );
 }
 
+/// Every assignment whose timing control is a cycle delay, as text, sorted.
+fn cycle_drives(found: &Elaborated) -> Vec<String> {
+    let mut held: Vec<String> = (0..found.design.stmts().len())
+        .filter_map(|at| {
+            let id = StmtId::from(at as u32);
+            matches!(
+                &stmt(found, id).kind,
+                StmtKind::Assign {
+                    control: Some(TimingControl::Cycle(_)),
+                    ..
+                }
+            )
+            .then(|| found.design.stmt_text(id))
+        })
+        .collect();
+    held.sort();
+    held
+}
+
+/// A cycle delay written inside a nonblocking assignment (IEEE 1800 §14.16)
+/// is held on the drive of a signal of a clocking block as the timing
+/// control of the assignment, `cb.q <= ##2 x;`, where it was reported as
+/// not elaborated yet: `TimingControl::Cycle` holds the count, lowered in
+/// the scope the assignment stands in as the count of a cycle delay of a
+/// statement is, and the drive waits for the default clocking block of the
+/// module as a cycle delay of a statement does (§14.11). A drive through a
+/// hierarchy and a concatenation of two clockvars are held so too. The
+/// text of the assignment prints the delay as written. When the drive is
+/// made is the kernel's.
+#[test]
+fn a_cycle_delay_is_held_on_the_drive_of_a_signal_of_a_clocking_block() {
+    let found = systemverilog(concat!(
+        "module leaf;\n",
+        "  logic clk = 0;\n",
+        "  logic r;\n",
+        "  clocking cb @(posedge clk);\n",
+        "    output r;\n",
+        "  endclocking\n",
+        "endmodule\n",
+        "module top;\n",
+        "  logic clk = 0;\n",
+        "  logic q;\n",
+        "  default clocking cb @(posedge clk);\n",
+        "    output q;\n",
+        "  endclocking\n",
+        "  int x = 0, k = 2;\n",
+        "  localparam N = 3;\n",
+        "  leaf u();\n",
+        "  task automatic t;\n",
+        "    cb.q <= ##N x;\n",
+        "  endtask\n",
+        "  initial begin : run\n",
+        "    cb.q <= ##2 x;\n",
+        "    cb.q <= ##k x;\n",
+        "    {cb.q, u.cb.r} <= ##(k + 1) x;\n",
+        "    u.cb.r <= ##2 1;\n",
+        "    t();\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let mut expected = [
+        "{cb.q, u.cb.r} <= ## (k + 1) x;",
+        "cb.q <= ## N x;",
+        "cb.q <= ## 2 x;",
+        "cb.q <= ## k x;",
+        "u.cb.r <= ## 2 1;",
+    ]
+    .map(str::to_owned);
+    expected.sort();
+    assert_eq!(cycle_drives(&found), expected, "{}", found.render());
+    // No statement of the design is a cycle delay: each delay is the
+    // control of its drive.
+    assert!(cycle_delays(&found).is_empty(), "{}", found.render());
+
+    let body = initial_body(&found, "top");
+    assert_eq!(
+        block_statements(&found, body),
+        [
+            "cb.q <= ## 2 x;",
+            "cb.q <= ## k x;",
+            "{cb.q, u.cb.r} <= ## (k + 1) x;",
+            "u.cb.r <= ## 2 1;",
+            "t();",
+        ],
+        "{}",
+        found.render()
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("the process is a block");
+    };
+    // A drive: a nonblocking assignment whose control is a cycle delay of
+    // a count that is a number.
+    let StmtKind::Assign {
+        blocking,
+        control: Some(TimingControl::Cycle(count)),
+        ..
+    } = &stmt(&found, stmts[0]).kind
+    else {
+        panic!(
+            "a drive with a cycle delay: {}",
+            found.design.stmt_text(stmts[0])
+        );
+    };
+    assert!(!*blocking);
+    assert_eq!(found.design.expr_text(*count), "2");
+    assert_eq!(integer(&found, *count).0, 32);
+    // A count that is a name names the variable of the scope, and one
+    // in parentheses is the expression written.
+    let StmtKind::Assign {
+        control: Some(TimingControl::Cycle(count)),
+        ..
+    } = &stmt(&found, stmts[1]).kind
+    else {
+        panic!(
+            "a drive with a count that is a name: {}",
+            found.design.stmt_text(stmts[1])
+        );
+    };
+    assert!(matches!(
+        expr(&found, *count).kind,
+        Ref(named) if named == object(&found, "top.k")
+    ));
+    // The drive of a concatenation of two clockvars takes the one delay.
+    let StmtKind::Assign {
+        lhs,
+        control: Some(TimingControl::Cycle(count)),
+        ..
+    } = &stmt(&found, stmts[2]).kind
+    else {
+        panic!(
+            "a drive of a concatenation: {}",
+            found.design.stmt_text(stmts[2])
+        );
+    };
+    assert!(matches!(expr(&found, *lhs).kind, Concat(_)));
+    assert_eq!(found.design.expr_text(*count), "k + 1");
+    // A drive through a hierarchy: the control is lowered in the scope the
+    // assignment stands in, not in the instance it leads to.
+    let StmtKind::Assign {
+        lhs,
+        control: Some(TimingControl::Cycle(count)),
+        ..
+    } = &stmt(&found, stmts[3]).kind
+    else {
+        panic!(
+            "a drive through a hierarchy: {}",
+            found.design.stmt_text(stmts[3])
+        );
+    };
+    assert_eq!(found.design.expr_text(*count), "2");
+    // The path leads to the signal of the block of the instance.
+    assert!(matches!(expr(&found, *lhs).kind, Clockvar(_)));
+    // The count of the drive in the task names the parameter of the
+    // instance the task is called in.
+    let StmtKind::Assign {
+        control: Some(TimingControl::Cycle(count)),
+        ..
+    } = &stmt(&found, subroutine(&found, "t").0.body.expect("a body")).kind
+    else {
+        panic!("the drive of the task");
+    };
+    assert!(matches!(
+        expr(&found, *count).kind,
+        Ref(named) if named == object(&found, "top.N")
+    ));
+}
+
+/// A cycle delay inside any other assignment is an error at the `##` with
+/// the code `clocking` (IEEE 1800 §14.16): the drive of a variable of the
+/// instance, a variable beside a clockvar in a concatenation, and a
+/// hierarchical name that leads to a variable of another instance. Each
+/// assignment is held with its delay, and the drive of two clockvars in the
+/// same block is not reported. Verilator 5.054 refuses the assignment with
+/// `Cycle delays not allowed as intra-assignment delays`; Icarus Verilog
+/// 13.0 refuses every cycle delay.
+#[test]
+fn a_cycle_delay_inside_any_other_assignment_is_an_error_at_the_cycle_delay() {
+    let found = systemverilog(concat!(
+        "module leaf; int x; endmodule\n",
+        "module top;\n",
+        "  logic clk = 0;\n",
+        "  logic q, r;\n",
+        "  default clocking cb @(posedge clk);\n",
+        "    output q, r;\n",
+        "  endclocking\n",
+        "  int x = 0;\n",
+        "  leaf u();\n",
+        "  initial begin\n",
+        "    x <= ##2 1;\n",
+        "    {cb.q, x} <= ##2 1;\n",
+        "    u.x <= ##2 1;\n",
+        "    {cb.q, cb.r} <= ##2 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let alone = "a cycle delay inside an assignment is of the drive of a signal of a clocking \
+                 block alone, `cb.q <= ##2 y;` (IEEE 1800 §14.16)";
+    let mut held: Vec<String> = problems(&found, Severity::Error);
+    held.sort();
+    assert_eq!(
+        held,
+        [
+            format!("top.sv:11:10: {alone}"),
+            format!("top.sv:12:18: {alone}"),
+            format!(
+                "top.sv:13:12: `u.x` is no signal of a clocking block, and its drive takes no \
+                 cycle delay: {alone}"
+            ),
+        ],
+        "{}",
+        found.render()
+    );
+    assert!(found
+        .diagnostics
+        .iter()
+        .all(|diagnostic| diagnostic.code == Code::Clocking));
+    assert!(found.unsupported().next().is_none(), "{}", found.render());
+    let mut expected = [
+        "{cb.q, cb.r} <= ## 2 1;",
+        "{cb.q, x} <= ## 2 1;",
+        "u.x <= ## 2 1;",
+        "x <= ## 2 1;",
+    ]
+    .map(str::to_owned);
+    expected.sort();
+    assert_eq!(cycle_drives(&found), expected, "{}", found.render());
+}
+
+/// A drive with a cycle delay waits for the default clocking block of the
+/// module the assignment stands in (IEEE 1800 §14.11), as a cycle delay of
+/// a statement does: a module that declares none is an error at the `##`
+/// with the code `clocking`, as Verilator 5.054 refuses it, `Usage of cycle
+/// delays requires default clocking`, and the drive is held. The rules of a
+/// clocking drive are read as before: an input clockvar is not driven and
+/// an output clockvar is not read.
+#[test]
+fn a_drive_with_a_cycle_delay_waits_for_the_default_clocking_block() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  logic clk = 0;\n",
+        "  logic q;\n",
+        "  clocking cb @(posedge clk);\n",
+        "    output q;\n",
+        "  endclocking\n",
+        "  initial cb.q <= ##2 1;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:7:19: a cycle delay waits for the default clocking block of its module, which declares none (IEEE 1800 §14.11)",
+        ],
+        "{}",
+        found.render()
+    );
+    assert!(found.diagnostics[0].code == Code::Clocking);
+    assert_eq!(
+        cycle_drives(&found),
+        ["cb.q <= ## 2 1;"],
+        "{}",
+        found.render()
+    );
+
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  logic clk = 0;\n",
+        "  logic q, a;\n",
+        "  default clocking cb @(posedge clk);\n",
+        "    output q;\n",
+        "    input a;\n",
+        "  endclocking\n",
+        "  initial begin\n",
+        "    cb.a <= ##2 1;\n",
+        "    cb.q <= ##2 cb.q;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:9:5: `cb.a` is an input clockvar and cannot be driven (IEEE 1800 §14.3)",
+            "top.sv:10:17: `cb.q` is an output clockvar and cannot be read (IEEE 1800 §14.3)",
+        ],
+        "{}",
+        found.render()
+    );
+    assert!(found.unsupported().next().is_none(), "{}", found.render());
+}
+
 /// A `wait_order` and a cycle delay are of IEEE 1800. Read as
 /// Verilog-2005, `wait_order` is an identifier and `##` no token the
 /// grammar has, and each statement is a syntax error of the parser, as
-/// both references refuse each read as 1364-2005.
+/// both references refuse each read as 1364-2005: the cycle delay of a
+/// statement and the one inside an assignment alike.
 #[test]
 fn a_wait_order_and_a_cycle_delay_require_systemverilog() {
-    for statement in ["wait_order(r, r) n = 1;", "##3 n = 2;"] {
+    for statement in ["wait_order(r, r) n = 1;", "##3 n = 2;", "n <= ##3 2;"] {
         let parsed = Language::Verilog2005.parse(&format!(
             "module top;\n  reg r; integer n;\n  initial begin\n    {statement}\n  end\nendmodule\n"
         ));

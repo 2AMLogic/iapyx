@@ -11,7 +11,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
 use iapyx_value::Vec4;
 
 use super::expr::binary_op;
-use super::hierarchical::AwaitedVariable;
+use super::hierarchical::{AwaitedVariable, DriveControl};
 use super::plan;
 use super::{Ctx, Elaborator};
 use crate::body_rules::{Rule, Timing};
@@ -1486,13 +1486,30 @@ impl Elaborator<'_> {
         };
         let control = self.timing_control(ctx, node);
         // A clockvar is written by a nonblocking assignment alone (IEEE
-        // 1800 §14.16).
+        // 1800 §14.16), and its drive takes a cycle delay alone: a cycle
+        // delay inside any other assignment is an error at the `##`. A
+        // name of the instance is none at once; a hierarchical name is
+        // known once its path is resolved.
         if !blocking {
-            let written = node
-                .children()
-                .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL))
-                .map(|child| self.loc(&child));
-            self.drive_reference(lhs, written);
+            let drive = control_node(node).map(|control| {
+                if control.kind() == CYCLE_DELAY {
+                    DriveControl::Cycle(self.loc(&control))
+                } else {
+                    DriveControl::Other(self.loc(&control))
+                }
+            });
+            if let Some(DriveControl::Cycle(cycle)) = drive {
+                if !self.writes_references_alone(lhs) {
+                    self.error(
+                        Code::Clocking,
+                        cycle,
+                        "a cycle delay inside an assignment is of the drive of a signal of a \
+                         clocking block alone, `cb.q <= ##2 y;` (IEEE 1800 §14.16)"
+                            .to_owned(),
+                    );
+                }
+            }
+            self.drive_reference(lhs, drive);
             self.check_nonblocking_target_lifetime(lhs);
         }
         let kind = StmtKind::Assign {
@@ -1752,21 +1769,19 @@ impl Elaborator<'_> {
     }
 
     /// The delay or event control inside an assignment, after its
-    /// operator.
+    /// operator, or the cycle delay the drive of a signal of a clocking
+    /// block takes (IEEE 1800 §14.16), which waits for the default clocking
+    /// block of the module as the cycle delay of a statement does (§14.11).
     fn timing_control(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<TimingControl> {
-        let control = node
-            .children()
-            .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL | CYCLE_DELAY))?;
+        let control = control_node(node)?;
         match control.kind() {
             DELAY_CONTROL => Some(TimingControl::Delay(self.delay(ctx, &control))),
             EVENT_CONTROL => Some(TimingControl::Event(self.event_control(ctx, &control))),
             _ => {
-                self.unsupported(
-                    Section::SvStatements,
-                    self.loc(&control),
-                    "a cycle delay in an assignment",
-                );
-                None
+                // The default clocking block the delay waits for is known
+                // once the whole body is lowered (IEEE 1800 §14.11).
+                self.cycle_delays.push((ctx.instance, self.loc(&control)));
+                Some(TimingControl::Cycle(self.cycle_count(ctx, &control)))
             }
         }
     }
@@ -2021,6 +2036,14 @@ pub(super) fn foreach_dimensions(ty: &Type) -> Vec<Dim> {
         dimensions.push(Dim::new(i64::from(bits) - 1, 0));
     }
     dimensions
+}
+
+/// The delay, the event control or the cycle delay written inside an
+/// assignment, after its operator: where the timing control of the
+/// assignment stands.
+fn control_node(node: &SyntaxNode) -> Option<SyntaxNode> {
+    node.children()
+        .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL | CYCLE_DELAY))
 }
 
 /// The delay, the event control, the cycle delay, the `wait` or the

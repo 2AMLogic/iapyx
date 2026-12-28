@@ -149,6 +149,13 @@ pub struct Delay {
 pub enum TimingControl {
     Delay(Delay),
     Event(EventControl),
+    /// A cycle delay, `## count` (IEEE 1800 §14.13), written inside the
+    /// nonblocking assignment that drives a signal of a clocking block,
+    /// `cb.q <= ##2 y;` (IEEE 1800 §14.16): the drive is made after `count`
+    /// cycles of the default clocking block of the module (§14.11), which
+    /// the statement form of a cycle delay waits for as well. The count is
+    /// an expression, read as the count of the statement form is.
+    Cycle(ExprId),
 }
 
 /// One arm of a case statement.
@@ -522,6 +529,7 @@ impl Stmt {
                 match control {
                     TimingControl::Delay(delay) => exprs.extend_from_slice(&delay.values),
                     TimingControl::Event(event) => exprs.extend(event.exprs()),
+                    TimingControl::Cycle(count) => exprs.push(*count),
                 }
                 exprs
             }
@@ -539,6 +547,7 @@ impl Stmt {
                     match control {
                         TimingControl::Delay(delay) => exprs.extend_from_slice(&delay.values),
                         TimingControl::Event(event) => exprs.extend(event.exprs()),
+                        TimingControl::Cycle(count) => exprs.push(*count),
                     }
                 }
                 exprs
