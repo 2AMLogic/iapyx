@@ -127,7 +127,7 @@ fn split(user_string: &[u8]) -> Option<(Vec<u8>, u8, bool)> {
 
 /// The value assigned and whether every character of `text` was legal.
 fn convert(text: &[u8], letter: u8, destination: Destination) -> Result<(Value, bool), Problem> {
-    let real = matches!(letter, b'e' | b'f' | b'g');
+    let real = matches!(letter, b'e'..=b'g');
     match destination {
         Destination::String if letter == b's' => Ok((Value::Str(text.to_vec()), true)),
         Destination::String => Err(Problem::Incompatible),

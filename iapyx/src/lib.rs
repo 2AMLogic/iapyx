@@ -9,8 +9,8 @@
 //! and `$writememh`, and [`scan`] reads the formatted input of `$sscanf` and
 //! `$fscanf` into the values they assign. [`plusargs`] evaluates
 //! `$test$plusargs` and `$value$plusargs` over a list of arguments. These
-//! tasks and functions await execution support. [`vcd`] writes a waveform from a stream of
-//! changes. Coverage by language section is in
+//! tasks and functions await execution support. [`vcd`] writes a waveform
+//! from a stream of changes. Coverage by language section is in
 //! `docs/name-resolution-coverage.md`, `docs/typing-coverage.md` and
 //! `docs/elaboration-coverage.md`. See `docs/elaborated-design.md` for the
 //! design representation. The connections of an instantiation are matched

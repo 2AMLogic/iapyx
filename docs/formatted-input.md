@@ -173,7 +173,10 @@ PATH="$PWD/tools/oracle:$PATH" IAPYX_REQUIRE_ORACLES=1 \
 | A decimal number wider than 64 bits | The low bits | The low bits | Saturates |
 | `%d` into a `real` | The number | The number | The integer's bits as a `real` |
 | A real into an integral variable | Rounded | Rounded | 0 |
+| `%d` or `%f` into a `string` | Leaves it alone | Aborts at runtime | Stores the remainder as text |
+| `%s` into a `real` | Leaves it alone | Aborts at runtime | Reinterprets the packed string bits as a `real` |
 
-The test leaves out of the Icarus Verilog run the calls that abort it:
-`%00d`, `%%`, a width such as `%5d`, a format that ends before its
-conversion and `%c`. Verilator runs them as iapyx does.
+The test leaves the incompatible destination calls out of the Icarus Verilog
+run. It also omits `%00d`, `%%`, a width such as `%5d`, a format that ends
+before its conversion and `%c`, which abort Icarus Verilog. Verilator handles
+these format strings as iapyx does.

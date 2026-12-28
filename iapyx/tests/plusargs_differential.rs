@@ -45,6 +45,8 @@ const ARGUMENTS: &[&str] = &[
     "+real=2.5",
     "+minus=-2.5",
     "+exp=25e-1",
+    "+inf=inf",
+    "+nan=nan",
     "+part=1.5abc",
     "+grouped=1_000.5",
     "+space= 12",
@@ -77,6 +79,7 @@ enum Held {
     Num(u128),
     Bin(&'static str),
     Real(f64),
+    Nan,
     Str(&'static str),
 }
 
@@ -141,9 +144,9 @@ impl Case {
 }
 
 fn cases() -> Vec<Case> {
-    use Held::{Bin, Num, Real, Str};
+    use Held::{Bin, Kept, Nan, Num, Real, Str};
     use Kind::{Bits, Int};
-    use Problem::{BadFormat, IllegalCharacters, TrailingText};
+    use Problem::{BadFormat, IllegalCharacters, Incompatible, TrailingText};
     let kind_real = Kind::Real;
     let kind_str = Kind::Str;
     vec![
@@ -171,6 +174,8 @@ fn cases() -> Vec<Case> {
         case("exp=%E", kind_real, Real(2.5)),
         case("exp=%0F", kind_real, Real(2.5)),
         case("exp=%G", kind_real, Real(2.5)),
+        case("inf=%e", kind_real, Real(f64::INFINITY)),
+        case("nan=%g", kind_real, Nan),
         case("str=%s", kind_str, Str("two words")),
         case("str=%0S", kind_str, Str("two words")),
         // Right-justified, the leftmost bytes dropped (§5.9).
@@ -182,6 +187,19 @@ fn cases() -> Vec<Case> {
         case("minus=%f", Int, Num(0xffff_fffd)).verilator(true, Num(0)),
         case("real=%g", Int, Num(3)).verilator(true, Num(0)),
         case("unk=%h", Int, Num(0x10)).icarus(true, Bin("xxxxxxxxxxxxxxxxxxxxxxxx0001zzzz")),
+        // Incompatible conversions leave the preloaded destination alone.
+        case("num=%d", kind_str, Kept)
+            .problem(Incompatible)
+            .icarus_cannot("aborts on numeric conversion into a string")
+            .verilator(true, Str("10")),
+        case("real=%f", kind_str, Kept)
+            .problem(Incompatible)
+            .icarus_cannot("aborts on numeric conversion into a string")
+            .verilator(true, Str("2.5")),
+        case("str=%s", kind_real, Kept)
+            .problem(Incompatible)
+            .icarus_cannot("aborts on string conversion into a real")
+            .verilator(true, Real(f64::from_bits(u64::from_be_bytes(*b"wo words")))),
         // §21.6: a negative value is wider than any variable.
         case("neg=%d", Bits(16), Num(0xfffb)),
         case("neg=%h", Bits(16), Num(0xfffb)).verilator(true, Num(5)),
@@ -293,6 +311,7 @@ fn printed(kind: Kind, held: Held) -> String {
         Kind::Real => {
             let value = match held {
                 Held::Real(value) => value,
+                Held::Nan => return "NaN".to_owned(),
                 Held::Kept => 1.25,
                 other => panic!("{other:?} in a real"),
             };
@@ -317,6 +336,13 @@ fn printed(kind: Kind, held: Held) -> String {
     }
 }
 
+/// A parsed NaN can have any payload. Other reals compare as raw bits.
+fn matches_printed(got: &str, expected: &str) -> bool {
+    got == expected
+        || (expected == "NaN"
+            && u64::from_str_radix(got, 16).is_ok_and(|bits| f64::from_bits(bits).is_nan()))
+}
+
 fn arguments() -> Vec<Vec<u8>> {
     ARGUMENTS.iter().map(|a| a.as_bytes().to_vec()).collect()
 }
@@ -335,17 +361,26 @@ fn each_case_returns_and_assigns_what_the_clause_says() {
         let name = case.user_string;
         assert_eq!(out.found, case.found, "{name}");
         assert_eq!(out.problem, case.problem, "{name}");
+        if matches!(case.held, Held::Kept) {
+            assert_eq!(out.value, None, "{name}");
+            continue;
+        }
         let expected = printed(case.kind, case.held);
-        let got = match out.value {
-            None => printed(case.kind, Held::Kept),
-            Some(Value::Bits(bits)) => {
+        let value = out
+            .value
+            .unwrap_or_else(|| panic!("{name}: expected an assignment"));
+        let got = match value {
+            Value::Bits(bits) => {
                 assert_eq!(bits, Vec4::parse(&expected).expect("digits"), "{name}");
                 continue;
             }
-            Some(Value::Real(value)) => format!("{:016x}", value.to_bits()),
-            Some(Value::Str(text)) => format!("[{}]", String::from_utf8_lossy(&text)),
+            Value::Real(value) => format!("{:016x}", value.to_bits()),
+            Value::Str(text) => format!("[{}]", String::from_utf8_lossy(&text)),
         };
-        assert_eq!(got, expected, "{name}");
+        assert!(
+            matches_printed(&got, &expected),
+            "{name}: expected {expected}, got {got}"
+        );
     }
 }
 
@@ -362,24 +397,13 @@ fn test_plusargs_matches_a_prefix() {
     }
 }
 
-/// §21.6: the leading NULs of an integral variable are not part of a string,
-/// and `%s` into a variable too small for it is truncated.
+/// §21.6: the leading NULs of an integral variable are not part of a string.
 #[test]
-fn leading_nuls_and_destinations_of_the_wrong_type() {
+fn leading_nuls_and_malformed_formats() {
     let arguments = arguments();
     assert!(plusargs::test(&arguments, b"\0\0tes"));
     let padded = plusargs::value(&arguments, b"\0num=%d", Kind::Int.destination());
     assert_eq!(padded.value, Some(Value::Bits(Vec4::from_u64(32, 10))));
-    for (user_string, kind) in [
-        ("num=%d", Kind::Str),
-        ("real=%f", Kind::Str),
-        ("str=%s", Kind::Real),
-    ] {
-        let out = plusargs::value(&arguments, user_string.as_bytes(), kind.destination());
-        assert!(out.found, "{user_string}");
-        assert_eq!(out.value, None, "{user_string}");
-        assert_eq!(out.problem, Some(Problem::Incompatible), "{user_string}");
-    }
     for user_string in ["", "%", "num=%", "num=%0", "num=%0%", "num=%t"] {
         let out = plusargs::value(&arguments, user_string.as_bytes(), Destination::Real);
         assert!(!out.found, "{user_string}");
@@ -512,23 +536,26 @@ fn the_references_agree_except_where_recorded() {
                 Kind::Bits(_) if !icarus => iapyx.replace(['x', 'z'], "0"),
                 _ => iapyx,
             };
-            let expected = match record(case) {
+            let (found, expected) = match record(case) {
                 Reference::Gives(found, held) => {
                     let text = printed(case.kind, held);
-                    if (found, &text) == (case.found, &two_state) {
+                    if found == case.found && matches_printed(&text, &two_state) {
                         failures.push(format!(
                             "{simulator} `{}`: the record excuses nothing",
                             case.user_string
                         ));
                     }
-                    format!("{} {text}", u8::from(found))
+                    (found, text)
                 }
-                _ => format!("{} {two_state}", u8::from(case.found)),
+                _ => (case.found, two_state),
             };
+            let expected_return = if found { "1" } else { "0" };
             let got = lines.get(&("R", i)).copied().unwrap_or("nothing");
-            if got != expected {
+            if !got.split_once(' ').is_some_and(|(returned, held)| {
+                returned == expected_return && matches_printed(held, &expected)
+            }) {
                 failures.push(format!(
-                    "{simulator} `{}`: expected {expected}, printed {got}",
+                    "{simulator} `{}`: expected {expected_return} {expected}, printed {got}",
                     case.user_string
                 ));
             }
