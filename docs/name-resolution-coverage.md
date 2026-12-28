@@ -62,6 +62,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §17.2, §17.3 | partial |
 | §23.11 | partial |
 | §33.2, §33.2.1, §33.3.1, §33.4.1, §33.4.2, §33.4.3 | partial |
+| A.1.2, A.2.3, A.2.4, A.4.2 | partial |
 | §19.3–§19.10 | partial |
 | §11.12, §16.8, §16.12 | partial |
 | IEEE 1364-2005 | partial |
@@ -1995,6 +1996,34 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_override_only_use_clause_takes_the_configuration_suffix_of_the_cell_it_selects`
 - `tests/name_resolution.rs::the_label_of_endconfig_names_the_configuration`
 
+### A.1.2, A.2.3, A.2.4, A.4.2
+
+**Rules**
+
+- The label after the keyword that closes a declaration is the name of what the construct declares: `endmodule : m`, `endinterface`, `endprogram`, `endpackage`, `endclass` and `endchecker` (A.1.2), `endfunction : f` and `endtask : t` (A.2.3, A.2.4), and the `end` of a generate block, of a conditional, a case, a loop, a region and one nested in another (A.4.2).
+- A label of another name is reported at the label and names nothing, whatever else the design declares of that name; an escaped name is compared without its backslash.
+- A label that names the declaration is a reference to it: the element, the subprogram, the block, and the alternatives of a conditional share one symbol (§27.5).
+- The label of a method whose body a declaration outside the class gives names the method (§8.24).
+- The label of `endconfig` is the name of the configuration it closes (A.1.5), and the label of a named procedural block is compared by the parser (A.6.3).
+- Icarus Verilog 13.0 and Verilator 5.054 refuse a label of another name after `endmodule`, `endprogram`, `endpackage`, `endclass`, `endfunction` and `endtask` and after the `end` of a generate block; Verilator 5.054 reads no label after `endinterface`, and Icarus Verilog 13.0 reads no checker and no method declared outside its class. See the end label probes below.
+
+**What is not resolved**
+
+- The resolver does not check the end labels of covergroups, sequences or properties. Verilator 5.054 rejects a mismatched label on each.
+- The resolver does not check clocking-block end labels. For a block named `ck`, Verilator 5.054 accepts both `endclocking : ck` and `endclocking : other`. Icarus Verilog 13.0 reports a syntax error on the clocking block with either label.
+- The resolver accepts an end label on an unnamed generate block, such as `if (1) begin end : other`.
+
+**Read by**
+
+- `check_end_labels`
+- `end_label`
+- `closed_label`
+- `out_of_block_label`
+
+**Tests**
+
+- `tests/name_resolution.rs::an_end_label_names_the_declaration_it_closes`
+
 ### §19.3–§19.10
 
 **Rules**
@@ -2113,7 +2142,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-32 rows: 16 done, 15 partial, 1 not started.
+33 rows: 16 done, 16 partial, 1 not started.
 
 ## Package probes against the pinned simulators
 
@@ -4714,6 +4743,37 @@ probe, the scalar ones included, at the parameterized class or at the
 path, so it gives no verdict on the name before `::`.
 `a_typedef_of_an_array_of_a_class_before_the_scope_operator_follows_the_standard`
 holds the resolver and both references to these verdicts.
+
+## End label probes against the pinned simulators
+
+Each probe has the one top `top` and was run with Icarus Verilog 13.0
+(`-g2012 -s top`) and Verilator 5.054 (`--lint-only --timing -Wno-fatal
+--top-module top`). A label of another name after the keyword that closes a
+declaration is refused by the resolver at the label, and a label that names
+the declaration is a reference to it (A.1.2, A.2.3, A.2.4, A.4.2).
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `module top; endmodule : other` | `endmodule [ : module_identifier ]` (A.1.2). | Reject, `module end label other doesn't match module name top` | Reject, `End label 'other' does not match begin label 'top'` |
+| `module leaf; endmodule : other` with `module top; leaf u(); endmodule` | The same for an instantiated module. | Reject | Reject |
+| `program p; endprogram : other` | `endprogram [ : program_identifier ]` (A.1.2). | Reject, `program end label other doesn't match program name p` | Reject |
+| `package p; int x; endpackage : other` | `endpackage [ : package_identifier ]` (A.1.2). | Reject, `package end label other doesn't match package name p` | Reject |
+| `class c; endclass : other` | `endclass [ : class_identifier ]` (A.1.2). | Reject, `class end label other doesn't match class name c` | Reject |
+| `module top; function void f(); endfunction : other endmodule` | `endfunction [ : function_identifier ]` (A.2.3). | Reject, `function end label other doesn't match function name f` | Reject |
+| `module top; task t(); endtask : other endmodule` | `endtask [ : task_identifier ]` (A.2.4). | Reject, `task end label other doesn't match task name t` | Reject |
+| `class c; task t(); endtask : other endclass` | A method of a class is a task. | Reject | Reject |
+| `module top; if (1) begin : g end : other endmodule` | The `end` of a generate block takes the name of the block (A.4.2). | Reject, `block end label other doesn't match block name g` | Reject, `End label 'other' does not match begin label 'g'` |
+| The same in `case (1) default:`, in `for (genvar i = 0; i < 2; i++)` and around a nested block | Each construct's block is named by its own label. | Reject | Reject |
+| `module top; endmodule : top` | A label that names the declaration is a reference to it. | Accept | Accept |
+| `module top; function void f(); endfunction : f task t(); endtask : t endmodule` | The same. | Accept | Accept |
+| `module top; if (1) begin : g wire w; end : g else begin : g wire w; end : g endmodule` | The alternatives of a conditional share one symbol (§27.5). | Accept | Accept |
+| `interface i; endinterface : other` | `endinterface [ : interface_identifier ]` (A.1.2). | Reject, `interface end label other doesn't match interface name i` | Accept |
+| `checker c; endchecker : other` | `endchecker [ : checker_identifier ]` (A.1.2). | Reject, `syntax error`: it reads no checker | Reject, `End label 'other' does not match begin label 'c'` |
+| `class c; extern function void f(); endclass` and `function void c::f(); endfunction : other` | The label of a method whose body a declaration outside the class gives names the method (§8.24, A.2.3). | Reject, `sorry: External methods are not yet supported` | Reject, `End label 'other' does not match begin label 'f'` |
+
+`end_labels_match_the_references` holds all three to the verdicts they share,
+and `end_labels_a_reference_does_not_read_follow_the_standard` each to its
+own.
 
 ## How the table is kept true
 

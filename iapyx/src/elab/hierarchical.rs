@@ -74,6 +74,7 @@ impl Ctx {
         };
         Ctx {
             array_actual: array,
+            port_actual: true,
             names,
             ..self
         }

@@ -4,8 +4,12 @@ Design note for epic #25 (gate-level timing and batched regressions), phase 1.
 It records what IEEE 1364 and IEEE 1497 require of a simulator that annotates
 a gate-level netlist, and which of those constructs the open-PDK standard-cell
 libraries actually contain. The engine work that reads this note is a later
-phase. Of what it describes, only the SDF file reader is implemented
-([SDF reader coverage](#sdf-reader-coverage)).
+phase. Of what it describes, the SDF file reader
+([SDF reader coverage](#sdf-reader-coverage)), the annotator
+([Annotation](#annotation)) and the choice of a path delay and the filtering
+of pulses ([Path delay evaluation](#path-delay-evaluation)) are implemented;
+running `$sdf_annotate`, the kernel that uses the delays and the checks are
+not.
 
 ## Sources and editions
 
@@ -215,6 +219,109 @@ An SDF file (SDF 3.0 ch. 3, "SDF File Content") has a header
 with a `CELLTYPE`, an `INSTANCE` and any of a `DELAY`, a `TIMINGCHECK` and
 a `TIMINGENV` section. A Verilog annotator needs the first two; `TIMINGENV`
 carries constraints for synthesis and is ignored.
+
+### What is built
+
+[`iapyx::sdf::annotate`](../iapyx/src/sdf/annotate.rs) takes a design, the
+tables the reader gives, the instance the file is applied at and the member
+of `min:typ:max` a run uses, and returns an `Annotation`: the delay of each
+of the twelve transitions of every module path and interconnect of the
+design, the pulse limits of every path, the limit of every timing check and
+the value of every annotated specparam, all in femtoseconds at that corner,
+with a warning per entry that matched nothing. It changes neither the design
+nor the tables. The rules, each with the clause it follows and a test in
+`iapyx/tests/sdf_annotate.rs`:
+
+- **Cells.** The cell without an `INSTANCE` path is the instance the file is
+  applied at and the paths of the others start there; `INSTANCE *` is every
+  instance of the cell type below it (SDF 3.0 §3-9, §3-10, §3-11). An
+  instance of another type than `CELLTYPE` names is reported (§3-9). Cells
+  apply in file order and the later entry wins where two meet (§3-8).
+- **`IOPATH`** matches a module path by its input port, its output port, its
+  edge and its condition (SDF 3.0 §3-19, §3-20; IEEE 1364-2001 §16.2.1,
+  Table 62). Without a `COND` it annotates every path between the ports, the
+  conditional ones too; a `COND` annotates the `if` paths whose expression
+  it spells the same, white space apart, and a `CONDELSE` the `ifnone` path.
+  A port with a bit or part select matches the terminals that share a bit
+  with it, and both ends of an entry belong to one arc of the path, the
+  corresponding bits of a parallel (`=>`) one. An entry that selects some
+  arcs of a path leaves the others as they are; the `Annotation` holds those
+  arcs apart. Without an edge it matches any path between the ports; with an edge it
+  matches an edge-sensitive path of that edge, or one that names no edge,
+  and no simple path. `01`, `0z` and `z1` read as `posedge`, `10`, `1z` and
+  `z0` as `negedge` (IEEE 1364-2005 §9.7.3). A path of several terminals
+  matches when the input is among its sources and the output among its
+  destinations.
+- **Values.** `ABSOLUTE` replaces and `INCREMENT` adds (SDF 3.0 §3-15); a
+  null `delval`, or a null member of a triple at the corner, changes nothing
+  (§3-17, §3-18); a file that mixes single values with triples is reported
+  once (§3-18). One, two, three, six and twelve values spread over the
+  twelve transitions by the table of §3-17 (with two, `X→Z` takes the
+  greater and `Z→X` the lesser), four or five as six and seven to
+  eleven as twelve with the last left out. A value the design declares
+  spreads by Table 30-2 of IEEE 1800 §30.5.1 and is read in its module's
+  time unit, rounded to its precision; a module without a time scale is read
+  in seconds. It is the value elaboration's constant evaluator gives under
+  the corner's selection; one with an `x` or `z` bit is unknown.
+- **Pulse limits.** A `delval` with limits sets the rejection and the error
+  limit of its transitions (SDF 3.0 §3-18); `PATHPULSE` sets both for every
+  transition of the paths between two ports, or of every path (§3-12), and
+  `PATHPULSEPERCENT` gives both as a percentage of the delay of the
+  transition that ended the pulse (§3-14), kept apart because a later entry
+  may still change the delay. The two limits are independent: an empty slot
+  keeps its limit, and a limit given to one transition leaves the others. An `INCREMENT` that would make a limit
+  negative clamps it to zero (IEEE 1364-2001 §16.5); it adds to the limit
+  as it was, a percentage of the delay as it was. Without a limit the limit
+  is the delay.
+- **Timing checks** match by type, terminals, edges and conditions (SDF 3.0
+  §3-27, §3-28; IEEE 1364-2001 §16.2.2, Table 63). The data port of `SETUP`,
+  `HOLD` and `SETUPHOLD` is the data event and their clock the reference
+  event; the control port of `RECOVERY`, `REMOVAL` and `RECREM` is the
+  reference event and their clock the data event; the stamp port of `SKEW` and the
+  control port of `NOCHANGE` are the reference event. `SETUP` and `HOLD`
+  also give the setup and the hold limit of `$setuphold`, `RECOVERY` and
+  `REMOVAL` those of `$recrem`. An edge or a `COND` the entry carries must be
+  the check's own, and one it does not carry matches any (a `posedge` or a
+  `negedge` also meets an edge list all of whose transitions rise, or
+  fall); `SCOND` and
+  `CCOND` match the timestamp and the timecheck condition of `$setuphold`
+  and `$recrem` and take precedence over a `COND` on a port (§3-27). A
+  `SETUPHOLD` or `RECREM` whose two limits do not sum to more than zero is
+  reported (§3-30, §3-33), a `NOCHANGE` without an edge on its control port
+  too (§3-35). A limit is always replaced.
+- **Interconnect.** `INTERCONNECT` matches its source port, an output or a
+  bidirectional port or an input port of the cell itself, and its load port,
+  an input or a bidirectional port, on a net the port connections make one
+  (SDF 3.0 §3-22); `PORT` is a delay at the load alone and `NETDELAY` one
+  over a net or a port. A net is followed through names, selects with
+  constant bounds and concatenations, not through `assign`. A name is looked
+  up in the scope its path reaches, a generate block included. An
+  interconnect starts with no delay and keeps the pulse limits of its
+  `delval`s. `PORT` with
+  `INTERCONNECT` on one port, and `DEVICE` with `IOPATH`, are reported once
+  per port (§3-23). `DEVICE` annotates every path of the instance that ends
+  at the port it names.
+- **`LABEL`** annotates the specparam of its name (IEEE 1364-2001 §16.2.3);
+  a value of one is required. `LABEL` entries are read before all others, so
+  an explicit delay or limit wins. A delay or limit that is the specparam
+  alone takes the new value; any other expression that reads it, directly or
+  through another specparam, is not re-evaluated: it is unknown, with a
+  warning. `TIMINGENV` and `RETAIN` are ignored without a
+  warning (IEEE 1364-2001 §16.2.1, Table 62).
+
+Not annotated, and reported as a warning at the entry: a `DEVICE` on an
+instance without module paths, such as a gate primitive, and a `NETDELAY` on
+a net of a module that declares none; the kernel that applies these has not
+landed.
+
+What the reference shows (`iapyx/tests/sdf_annotate.rs`, Icarus Verilog
+13.0 with `-gspecify -ginterconnect`): the rise and the fall through an
+interconnect agree with the annotated delays, 31 ps and 36 ps in the test.
+Icarus applies the delay of no `COND` or `CONDELSE` `IOPATH` to an `if` or an
+`ifnone` path, where the standard annotates them (SDF 3.0 §3-20); it applies
+an `IOPATH` without an edge to a path of any edge and refuses one with an
+edge against a simple path, as the standard reads; and it reports the
+timing checks as unsupported, so the checks rest on the clause-cited tests.
 
 The PDK flows add the `$sdf_annotate` call and generate the SDF; the SDF a
 simulator sees for these libraries therefore has the shape the Liberty views
@@ -453,9 +560,10 @@ and the relevant conformance tests, per `CONTRIBUTING.md`.
 
 ## SDF reader coverage
 
-`iapyx::sdf` reads a file into typed tables and matches nothing against a
-design. The rules are those of the SDF 3.0 specification, chapter 3 ("SDF
-File Content") and chapter 4 ("Syntax of SDF"), except for `NETDELAY` and
+`iapyx::sdf` reads a file into typed tables; [`annotate`](#annotation)
+matches them against a design. The rules of the reader are those of the SDF
+3.0 specification, chapter 3 ("SDF File Content") and chapter 4 ("Syntax of
+SDF"), except for `NETDELAY` and
 `LABEL`, whose rows name their sources. Both are read whatever `SDFVERSION`
 says. The P1497 draft is unapproved: the published IEEE 1497 editions were not
 read, and may differ. **Read** means the construct
@@ -495,9 +603,55 @@ A time is held as a signed 64-bit count of femtoseconds. A value that is not
 a whole number of femtoseconds, or is out of that range, is refused; it is
 not rounded.
 
-The reader leaves these rules of the specification to the annotator, because
-they relate one value or entry to another or to the design: the sum of the
-two limits of `SETUPHOLD` and `RECREM` being positive, the edge that
-`NOCHANGE` requires on its control port, increasing `RETAIN` delays, not
-mixing single numbers with triples, and not combining `PORT` with
-`INTERCONNECT` or `DEVICE` with `IOPATH` on one port.
+The reader leaves to the annotator the rules of the specification that
+relate one value or entry to another or to the design. The annotator checks
+the sum of the two limits of `SETUPHOLD` and `RECREM` being positive, the
+edge that `NOCHANGE` requires on its control port, the mixing of single
+numbers with triples, and the combining of `PORT` with `INTERCONNECT` or
+`DEVICE` with `IOPATH` on one port ([Annotation](#annotation)). It does not
+check that `RETAIN` delays increase: the Verilog annotator ignores `RETAIN`
+(IEEE 1364-2001 §16.2.1, Table 62).
+
+## Path delay evaluation
+
+`iapyx::path_delay` holds two pure functions, over delays, condition results
+and input change times that the caller resolves: `select` chooses the delay
+and pulse limits of one output transition, and `schedule` gives the pending
+events of an output after a new transition. The clause numbers in the module
+and its tests are those of IEEE 1800-2017, which restates the rules of 1364
+clause 14 in its clause 30.
+
+| Evaluated | IEEE 1800-2017 | Compared with Icarus Verilog 13.0 |
+|---|---|---|
+| One, two, three, six and twelve delays for the twelve transitions, the derived `x` delays included | §30.5.1, §30.5.2 | agrees |
+| A negative delay is zero | §30.5.1 | differs: a negative rise delay never arrives |
+| The most recent source, then the smallest delay | §30.5.3 | agrees |
+| `if` and `ifnone` with known conditions | §30.4.4 | agrees |
+| An `x` or a `z` condition is true | §30.4.4.1 | differs: taken as false |
+| Default limits: a pulse narrower than the delay is rejected | §30.7 | agrees |
+| A third value while an edge is pending | §30.7 (not decided) | differs: the pending edge takes the new value at its old time |
+| `PATHPULSE$` reject and error limits | §30.7.1 | ignored |
+| `pulsestyle_ondetect` | §30.7.4.1 | ignored |
+| `showcancelled` | §30.7.4.2 | ignored |
+
+The comparison is `iapyx/tests/path_delay_differential.rs`, run by the
+`oracles` workflow. It records what Icarus prints for each case that differs.
+Verilator 5.054 ignores specify blocks (`SPECIFYIGN`), so it corroborates no
+delay; the test fails if that changes. The cases without an agreeing
+reference rest on the clause tests in `iapyx/tests/path_delay.rs`.
+
+Where the standard leaves a choice, the functions make these:
+
+- Active paths with the same delay and different pulse limits use the lowest
+  error limit, then the lowest reject limit, whatever their order.
+- A rejected pulse that ends on a third value, as 0 to 1 ended by `x`, takes
+  the delay the caller gives for the change from the pending value, and
+  schedules the new value by it.
+
+Still to be done before a run uses them: the kernel (#18) that keeps the
+input change times, evaluates conditions, detects the edge of an
+edge-sensitive path and applies the events; resolving the delay expressions,
+`min:typ:max` selection and time scales; taking the delays and limits of an
+SDF `Annotation` ([Annotation](#annotation)), which holds limits per
+transition where `Path` holds one pair for all of them; the global limit
+percentages (§30.7.2); and the larger of path and distributed delays (§30.6).

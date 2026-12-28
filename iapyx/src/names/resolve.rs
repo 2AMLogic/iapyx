@@ -420,6 +420,18 @@ struct ResultReceiver {
     cast: Option<CastValue>,
 }
 
+/// The label after the keyword that closes a construct, with what it names:
+/// the construct, its name, and the symbol a label that names it refers to.
+struct ClosedLabel {
+    scope: ScopeId,
+    file: FileId,
+    node: SyntaxNode,
+    what: &'static str,
+    name: String,
+    rule: String,
+    symbol: Option<SymbolId>,
+}
+
 /// What a chain of members starts from: the text of its receiver, the
 /// values the first member is read in, the callee of a deferred member
 /// and the selects the receiver already applies.
@@ -2381,6 +2393,7 @@ impl Builder {
             self.resolve_names(scope);
         }
         self.resolve_configs();
+        self.check_end_labels();
         self.check_wildcard_conflicts();
         self.check_specialized_receivers(&mut interface_checks);
         self.report_interface_conflicts(interface_checks);
@@ -2783,6 +2796,9 @@ impl Builder {
             );
             return None;
         }
+        // `endfunction [ : function_identifier ]` (A.2.3, A.2.4): the label
+        // of the declaration names the method whose body it gives.
+        self.out_of_block_label(class_scope, file, &node, kind, symbol, method);
         let inner = self.symbols[symbol].members?;
         if let Some((first, first_file, _)) = self.out_of_block_bodies.get(&inner) {
             let first = (*first_file, first.text_range());
@@ -5159,6 +5175,178 @@ impl Builder {
                 self.resolve_config(element);
             }
         }
+    }
+
+    /// The label after the keyword that closes a declaration, `endmodule : m`
+    /// and `endfunction : f`, and after the `end` of a generate block, is the
+    /// name of what the construct declares (IEEE 1800 A.1.2, A.2.3, A.2.4,
+    /// A.4.2). A label of another name is reported at the label; one that
+    /// names the declaration is a reference to it. The label of `endconfig`
+    /// is read with its configuration (A.1.5), and the label of a named
+    /// procedural block by the parser (A.6.3).
+    fn check_end_labels(&mut self) {
+        let mut closed = Vec::new();
+        for (element, declaration) in self.elements.iter().enumerate() {
+            let (what, end) = match declaration.kind {
+                ElementKind::Module | ElementKind::Macromodule => ("module", KW_endmodule),
+                ElementKind::Interface => ("interface", KW_endinterface),
+                ElementKind::Program => ("program", KW_endprogram),
+                ElementKind::Package => ("package", KW_endpackage),
+                ElementKind::Class => ("class", KW_endclass),
+                ElementKind::Checker => ("checker", KW_endchecker),
+                _ => continue,
+            };
+            let Some(node) = Self::end_label(&declaration.node, end) else {
+                continue;
+            };
+            let declared_in = self.scopes[declaration.scope].parent;
+            let symbol = self.element_symbol(element).or_else(|| {
+                declared_in
+                    .and_then(|scope| self.scopes[scope].symbols.get(&declaration.name).copied())
+            });
+            closed.push(ClosedLabel {
+                scope: declaration.scope,
+                file: declaration.file,
+                node,
+                what,
+                name: declaration.name.clone(),
+                rule: format!("the label of `end{what}` is the name of the {what} (A.1.2)"),
+                symbol,
+            });
+        }
+        for (symbol, declaration) in self.symbols.iter().enumerate() {
+            let (what, end, clause) = match declaration.kind {
+                SymbolKind::Function => ("function", KW_endfunction, "A.2.3"),
+                SymbolKind::Task => ("task", KW_endtask, "A.2.4"),
+                _ => continue,
+            };
+            if let Some(node) = Self::end_label(&declaration.node, end) {
+                closed.push(ClosedLabel {
+                    scope: declaration.scope,
+                    file: declaration.file,
+                    node,
+                    what,
+                    name: declaration.name.clone(),
+                    rule: format!("the label of `end{what}` is the name of the {what} ({clause})"),
+                    symbol: Some(symbol),
+                });
+            }
+        }
+        // A generate block declares its name in the scope around it, and
+        // the alternatives of a conditional share one symbol (§27.5, §27.6).
+        let mut blocks = BTreeMap::new();
+        for (symbol, declaration) in self.symbols.iter().enumerate() {
+            match &declaration.kind {
+                SymbolKind::Scope => {
+                    if let Some(members) = declaration.members {
+                        blocks.insert(members, symbol);
+                    }
+                }
+                SymbolKind::ConditionalScope(alternatives) => {
+                    for &alternative in alternatives {
+                        blocks.insert(alternative, symbol);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for (scope, block) in self.scopes.iter().enumerate() {
+            let (Some(name), Some(node), Some(declared_in)) =
+                (block.name.clone(), block.node.clone(), block.parent)
+            else {
+                continue;
+            };
+            if !matches!(
+                block.kind,
+                ScopeKind::GenerateBlock | ScopeKind::GenerateLoop
+            ) || node.kind() != GENERATE_BLOCK
+            {
+                continue;
+            }
+            let Some(label) = Self::end_label(&node, KW_end) else {
+                continue;
+            };
+            let range = label.text_range();
+            if !seen.insert((block.file, range.start, range.end)) {
+                continue;
+            }
+            closed.push(ClosedLabel {
+                scope: declared_in,
+                file: block.file,
+                node: label,
+                what: "generate block",
+                name,
+                rule: "the label after `end` is the name of the generate block (A.4.2)".to_owned(),
+                symbol: blocks.get(&scope).copied(),
+            });
+        }
+        for label in closed {
+            self.closed_label(label);
+        }
+    }
+
+    /// The label after the keyword that closes the body a declaration
+    /// outside the class gives a method (IEEE 1800 §8.24) names the method.
+    fn out_of_block_label(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        kind: ScopeKind,
+        symbol: SymbolId,
+        name: &str,
+    ) {
+        let (what, end, clause) = match kind {
+            ScopeKind::Task => ("task", KW_endtask, "A.2.4"),
+            _ => ("function", KW_endfunction, "A.2.3"),
+        };
+        if let Some(node) = Self::end_label(node, end) {
+            self.closed_label(ClosedLabel {
+                scope,
+                file,
+                node,
+                what,
+                name: name.to_owned(),
+                rule: format!("the label of `end{what}` is the name of the {what} ({clause})"),
+                symbol: Some(symbol),
+            });
+        }
+    }
+
+    /// The label after a keyword that closes a construct names the `what`
+    /// called `name`: one of another name is reported at the label, and one
+    /// that names it is a reference to its `symbol`.
+    fn closed_label(&mut self, label: ClosedLabel) {
+        let named = path::identifier(&label.node).is_some_and(|written| written == label.name);
+        if !named {
+            self.error(
+                label.file,
+                label.node.text_range(),
+                format!(
+                    "`{}` does not name the {} `{}` it closes: {}",
+                    label.node.text(),
+                    label.what,
+                    label.name,
+                    label.rule
+                ),
+            );
+        }
+        let symbol = named.then_some(label.symbol).flatten();
+        self.connection_reference(label.scope, label.file, label.node, symbol);
+    }
+
+    /// The `NAME` after the keyword `end` that closes `node`, when a label
+    /// follows it. This assumes nested declarations have their own nodes.
+    /// Parser recovery can expose a nested closing keyword as a direct child.
+    fn end_label(node: &SyntaxNode, end: iapyx_syntax::SyntaxKind) -> Option<SyntaxNode> {
+        node.children_with_tokens()
+            .skip_while(|element| element.kind() != end)
+            .filter_map(|element| match element {
+                SyntaxElement::Node(node) if node.kind() == NAME => Some(node),
+                _ => None,
+            })
+            .next()
     }
 
     /// The names of one configuration. iapyx reads no library map file, so
