@@ -9436,22 +9436,22 @@ fn the_forms_of_an_assignment_pattern_are_reported_before_its_entries() {
         (
             "localparam int A[2] = '{0: '{1}, 2};",
             "2",
-            "an assignment pattern that mixes values with no key and entries with a key",
+            "an assignment pattern gives a key to every value or to none",
         ),
         (
             "localparam int A[2] = '{int: '{1}, 2};",
             "2",
-            "an assignment pattern that mixes values with no key and entries with a key",
+            "an assignment pattern gives a key to every value or to none",
         ),
         (
             "localparam int A[2] = '{0: 1, 2{3}};",
             "2{3}",
-            "an assignment pattern that mixes values with no key and entries with a key",
+            "an assignment pattern gives a key to every value or to none",
         ),
         (
             "typedef struct { int a; byte b; } s_t; localparam s_t S = '{1, byte: '{2}};",
             "byte: '{2}",
-            "an assignment pattern that mixes values with no key and entries with a key",
+            "an assignment pattern gives a key to every value or to none",
         ),
         (
             "localparam int A[2] = '{2{1}, '{3, 4}};",
@@ -9818,7 +9818,8 @@ fn nested_assignment_patterns_of_struct_constants() {
 /// an error at the value, as they are at the top of an initializer (IEEE
 /// 1800-2017 §10.9). A pattern written for an element of a type a pattern
 /// does not initialize, as a `real`, is unsupported where it is written,
-/// and so is a pattern that mixes values with keys and values without. A
+/// and a pattern that mixes values with keys and values without is an
+/// error. A
 /// pattern for a packed member or element has that packed type and gives it
 /// its parts. A `default` that is a pattern is read in the type of each
 /// member it fills.
@@ -9902,14 +9903,14 @@ fn nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value() {
         (
             "localparam int A[2][2] = '{'{0: 1, 2}, '{3, 4}};",
             "2",
-            "unsupported",
-            "an assignment pattern that mixes values with no key and entries with a key",
+            "error",
+            "an assignment pattern gives a key to every value or to none",
         ),
         (
             "localparam int A[2][2] = '{'{1, 2}, '{default: 3, 4}};",
             "4",
-            "unsupported",
-            "an assignment pattern that mixes values with no key and entries with a key",
+            "error",
+            "an assignment pattern gives a key to every value or to none",
         ),
         (
             "typedef struct { int a; int b[2]; } q_t; localparam q_t Q = '{default: '{1, 2}};",
@@ -11100,9 +11101,47 @@ fn packed_patterns_inside_aggregates_variables_and_constant_functions() {
     }
 }
 
-/// The other forms of assignment pattern are not read yet: one that mixes
-/// values with no key and keyed entries, a keyed pattern for a dynamic
-/// array or a queue, a data type as the key of a pattern for an
+/// A pattern keys each of its values or none: the grammar has no form that
+/// mixes the two (IEEE 1800-2017 Annex A.6.7.1), so it is an error of the
+/// language, at the first entry of the other form.
+#[test]
+fn an_assignment_pattern_that_mixes_keyed_and_keyless_values_is_an_error() {
+    for (declarations, construct) in [
+        (
+            "localparam int A[4] = '{2{1, 2}, default: 0};",
+            "default: 0",
+        ),
+        ("localparam int A[2] = '{1, default: 0};", "default: 0"),
+        ("localparam int A[2] = '{default: 0, 1};", "1"),
+        ("localparam int A[2] = '{0: 1, 2};", "2"),
+        (
+            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{1, b: 2};",
+            "b: 2",
+        ),
+        (
+            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{a: 1, default: 2, 3};",
+            "3",
+        ),
+    ] {
+        let source = format!("module m;\n{declarations}\nendmodule\n");
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            diagnostics.messages(),
+            ["an assignment pattern gives a key to every value or to none"],
+            "{declarations}"
+        );
+        let (start, end) = diagnostics.errors()[0].range.as_usize();
+        assert_eq!(&source[start..end], construct, "{declarations}");
+    }
+}
+
+/// The other forms of assignment pattern are not read yet: a keyed pattern
+/// for a dynamic array or a queue, a data type as the key of a pattern for an
 /// associative array, a pattern for a value of a type that
 /// has no parts, as a `real`, an enum or a scalar of one bit, a pattern for
 /// a union, and a pattern with no type from its context. Each is reported
@@ -11110,36 +11149,6 @@ fn packed_patterns_inside_aggregates_variables_and_constant_functions() {
 #[test]
 fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
     for (declarations, construct, message) in [
-        (
-            "localparam int A[4] = '{2{1, 2}, default: 0};",
-            "default: 0",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[2] = '{1, default: 0};",
-            "default: 0",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[2] = '{default: 0, 1};",
-            "1",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[2] = '{0: 1, 2};",
-            "2",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{1, b: 2};",
-            "b: 2",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{a: 1, default: 2, 3};",
-            "3",
-            "an assignment pattern that mixes values with no key and entries with a key",
-        ),
         (
             "localparam int A[string] = '{int: 1, \"x\": 2};",
             "int",
@@ -21159,14 +21168,13 @@ fn string_ordering_requires_strings_or_string_literals() {
     }
 }
 
-/// The case equalities `===` and `!==` and the wildcard equalities `==?`
-/// and `!=?` take integral operands (IEEE 1800-2017 §11.4.5, §11.4.6): two
-/// strings are an error at the comparison, as two reals are, and not a
-/// comparison of strings.
+/// The wildcard equalities `==?` and `!=?` take integral operands (IEEE
+/// 1800-2017 §11.3, Table 11-1): two strings are an error at the comparison,
+/// as two reals are, and not a comparison of strings.
 #[test]
-fn the_case_and_wildcard_equalities_take_no_strings() {
+fn the_wildcard_equalities_take_no_strings() {
     let scope = scope_of_sv("localparam string S = \"hi\"; localparam string U = \"ho\";");
-    for operator in ["===", "!==", "==?", "!=?"] {
+    for operator in ["==?", "!=?"] {
         let mut diagnostics = Diagnostics::new();
         let text = format!("S {operator} U");
         assert_eq!(
@@ -25163,22 +25171,87 @@ fn new_reports_what_breaks_a_rule_where_it_is_written() {
             "new[3]".to_owned()
         )
     );
-    // What is not read is unsupported at the `new` alone.
-    let unsupported = "a `new` expression that is not the whole of an initializer or of the \
-                       right-hand side of an assignment is not supported yet";
+    // Anywhere but the whole right-hand side of a declaration or blocking
+    // assignment, `new[...]` is an error of the language, at the `new` alone.
+    let misplaced = "`new[...]` stands only as the whole right-hand side of a declaration \
+                     assignment or of a blocking assignment to a dynamic array";
     let (found, at) = one_diagnostic(
         "function automatic int f(); int x; int d[]; x = 1 + new[3]; return x; endfunction \
          localparam int R = f();",
     );
-    assert_eq!(found, unsupported);
+    assert_eq!(found, misplaced);
     assert_eq!(at, "new[3]");
     let (_, diagnostics, source) = scope_reporting(
         "function automatic int g(input int d[]); return d.size(); endfunction \
          function automatic int f(); return g(new[2]); endfunction localparam int R = f();",
     );
-    assert_eq!(diagnostics.messages(), [unsupported], "{source}");
-    let (start, end) = diagnostics.unsupported_constructs()[0].range.as_usize();
-    assert_eq!(&source[start..end], "new[2]");
+    assert_eq!(diagnostics.messages(), [misplaced], "{source}");
+    assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+}
+
+/// Each place the grammar gives `new[...]` reads it (IEEE 1800-2017 §7.5.1):
+/// the initializer of a local of either lifetime and of a block, and a
+/// blocking assignment to a variable, an element or a member, with or
+/// without parentheses.
+#[test]
+fn new_is_read_wherever_the_grammar_gives_it() {
+    let scope = scope_of_sv(
+        "typedef struct { int m[]; } s_t; \
+         function automatic int f(); \
+             int a[] = new[2]; int b[][]; s_t s; static int t[] = new[1]; int n; \
+             b = new[2]; b[0] = new[4]; s.m = new[5]; a = new[3](a); a = (new[6]); \
+             begin : blk int c[] = new[7]; c = new[c.size() + 1](c); n = c.size(); end \
+             return a.size() + 10 * b[0].size() + 100 * s.m.size() + 1000 * t.size() \
+                 + 10000 * n; \
+         endfunction localparam int R = f();",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(81_546));
+}
+
+/// `===` and `!==` take two strings, or a string and an integral value, as
+/// `==` and `!=` do (IEEE 1800-2017 §11.3, Table 11-1), and give a two-state
+/// bit, as a string holds no `x` or `z`. A real takes neither.
+#[test]
+fn case_equality_of_strings_compares_their_characters() {
+    let scope = scope_of_sv(
+        "localparam string A = \"ab\", B = \"ab\", C = \"abc\"; \
+         function automatic int same(string x, string y); \
+             if (x === y) return 1; return 0; \
+         endfunction",
+    );
+    let bit = |value| Value::int(value, 1, Sign::Unsigned);
+    for (expression, value) in [
+        ("A === B", 1),
+        ("A !== B", 0),
+        ("A === C", 0),
+        ("A !== C", 1),
+        ("A === \"ab\"", 1),
+        ("\"ac\" !== A", 1),
+        ("A === 16'h6162", 1),
+    ] {
+        assert_eq!(eval_sv(&scope, expression), bit(value), "{expression}");
+        assert_eq!(
+            typed_sv(&scope, expression),
+            DataType::bit(),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "same(A, B)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "same(A, C)").to_i128(), Some(0));
+    for (expression, message) in [
+        (
+            "A === 1.5",
+            "`===` needs integral or real operands, not `string` and `real`",
+        ),
+        (
+            "1.5 !== 1.5",
+            "`!==` needs integral operands, and one is real",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        assert_eq!(diagnostics.messages(), [message], "{expression}");
+    }
 }
 
 /// Where a variable is initialized at run time, `new` is typed and gives no
@@ -29280,7 +29353,7 @@ fn a_default_of_an_associative_array_reads_what_verilator_does_not() {
 /// not integral for the wildcard `*`, a value that cannot take the element
 /// type, the value of a `default` that cannot, and a second `default`. A
 /// data type as a key is not read yet, and a pattern that mixes values
-/// without a key and entries with one is unsupported, as it is for any
+/// without a key and entries with one is an error, as it is for any
 /// array.
 #[test]
 fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_it_is_written() {
@@ -29305,8 +29378,8 @@ fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_
             "int a[string];",
             "a = '{\"x\": 1, 2};",
             "2",
-            "an assignment pattern that mixes values with no key and entries with a key",
-            true,
+            "an assignment pattern gives a key to every value or to none",
+            false,
         ),
         (
             "int a[integer];",

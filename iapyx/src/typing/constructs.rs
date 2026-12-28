@@ -666,13 +666,7 @@ impl Evaluator<'_> {
                 ),
                 )
             }
-            None => {
-                return self.unsupported(
-                    range,
-                    "a `new` expression that is not the whole of an initializer or of the \
-                     right-hand side of an assignment",
-                )
-            }
+            None => return self.error(range, MISPLACED_NEW),
         };
         if want && !self.scope.is_constant_function() {
             return self.error(
@@ -961,7 +955,7 @@ impl Evaluator<'_> {
                 Key::Default | Key::Expression(_) | Key::Type => !keyed,
             };
             if mixed {
-                return Err(self.unsupported(item.syntax().text_range(), MIXED));
+                return Err(self.error(item.syntax().text_range(), MIXED));
             }
         }
         Ok(keyed)
@@ -2096,9 +2090,13 @@ impl Evaluator<'_> {
     }
 }
 
-/// A pattern that gives some elements by position and others by key, which
-/// is not read.
-const MIXED: &str = "an assignment pattern that mixes values with no key and entries with a key";
+/// The one place the grammar gives `new[...]` (IEEE 1800-2017 §7.5.1).
+pub(super) const MISPLACED_NEW: &str = "`new[...]` stands only as the whole right-hand side of a \
+     declaration assignment or of a blocking assignment to a dynamic array";
+
+/// Every form of a pattern keys each value or none (IEEE 1800-2017 Annex
+/// A.6.7.1).
+const MIXED: &str = "an assignment pattern gives a key to every value or to none";
 
 /// The key of an element of an assignment pattern: what stands before its
 /// value (IEEE 1800-2017 §10.9.1).

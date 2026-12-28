@@ -66,7 +66,8 @@ compares as a string. An integral target requires an explicit conversion.
 A string literal alone is the unsigned constant it
 stands for (IEEE 1364-2005 §2.6.1), and a concatenation of those alone is
 a vector. Two strings, or a string and an integral value, compare by
-their characters with `==` and `!=`. Ordering with `<`, `<=`, `>` and
+their characters with `==`, `!=`, `===` and `!==` (IEEE 1800-2017 §11.3,
+Table 11-1), and give a `bit`. Ordering with `<`, `<=`, `>` and
 `>=` takes two strings, or a string and a string literal (IEEE 1800-2017
 §6.16, Table 6-9), and returns a two-state `bit`. At the first byte that
 differs the smaller byte is less, and a string that is a prefix of the
@@ -666,11 +667,9 @@ the errors of the language, with the range of the construct; the
 [coverage table](typing-coverage.md) lists each with a test that proves
 it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
-name or a type (a pattern that mixes values with keys and
-values without, a keyed pattern for a dynamic array or a queue, a data
+name or a type (a keyed pattern for a dynamic array or a queue, a data
 type as the key of a pattern for an associative array, a `default` that
-reaches into the elements of one), `new` as an operand of an expression or
-as an argument of a call, a
+reaches into the elements of one), a
 slice of a queue on the left-hand side of an assignment with out-of-range
 or reversed bounds or a mismatched source length, a slice written by a
 compound assignment or increment, a select after the slice on the

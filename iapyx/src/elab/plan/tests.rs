@@ -3246,9 +3246,7 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
     }
     let rendered = one("module top; localparam int A[2] = '{1, 1, default: 0}; endmodule\n");
     assert!(
-        rendered.contains(
-            "not supported yet in a constant expression: an assignment pattern that mixes values with no key and entries with a key"
-        ),
+        rendered.contains("an assignment pattern gives a key to every value or to none"),
         "{rendered}"
     );
     assert_eq!(rendered.lines().count(), 1, "{rendered}");

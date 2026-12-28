@@ -689,8 +689,10 @@ impl Evaluator<'_> {
     /// accepts two strings or a string and an integral value. String
     /// ordering accepts two strings or a string and a string literal
     /// (§6.16, Table 6-9), and gives a two-state bit in the lexicographic
-    /// order whose sign `compare` gives (§6.16.6). `==`, `!=`, `===` and
-    /// `!==` compare two values of one unpacked type part by part.
+    /// order whose sign `compare` gives (§6.16.6). `===` and `!==` take two
+    /// strings as `==` and `!=` do (§11.3, Table 11-1: any operand but a
+    /// real). `==`, `!=`, `===` and `!==` compare two values of one unpacked
+    /// type part by part.
     fn comparison(
         &mut self,
         kind: SyntaxKind,
@@ -711,12 +713,16 @@ impl Evaluator<'_> {
             kind,
             SyntaxKind::LT | SyntaxKind::LE | SyntaxKind::GT | SyntaxKind::GE
         ) && can_order_strings(lhs, first, rhs, second);
-        let string_equality = matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE)
+        let equality = matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE);
+        let case_equality = matches!(kind, SyntaxKind::EQ3 | SyntaxKind::NE3);
+        let string_equality = (equality || case_equality)
             && ((left_string && (right_string || second.is_integral()))
                 || (right_string && first.is_integral()));
         if string_order || string_equality {
+            // A case equality's bit is never `x`, and a string is two-state.
+            let two_state = string_order || case_equality;
             if !want {
-                return flag(None, string_order);
+                return flag(None, two_state);
             }
             let left = self.eval_element(lhs, SELF, want);
             let right = self.eval_element(rhs, SELF, want);
@@ -727,10 +733,8 @@ impl Evaluator<'_> {
                 (Some(left), Some(right)) => Some(compare_strings(kind, &left, &right)),
                 _ => None,
             };
-            return flag(value, string_order);
+            return flag(value, two_state);
         }
-        let equality = matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE);
-        let case_equality = matches!(kind, SyntaxKind::EQ3 | SyntaxKind::NE3);
         if (equality || case_equality) && (first.is_aggregate() || second.is_aggregate()) {
             return self.unpacked_equality(kind, lhs, rhs, first, second, want);
         }
@@ -1691,8 +1695,9 @@ pub(super) fn compare_strings(kind: SyntaxKind, first: &[u8], second: &[u8]) -> 
         SyntaxKind::LE => order <= 0,
         SyntaxKind::GT => order > 0,
         SyntaxKind::GE => order >= 0,
-        SyntaxKind::EQ2 => order == 0,
-        SyntaxKind::NE => order != 0,
+        // A string holds no `x` or `z` bit, so `===` reads as `==`.
+        SyntaxKind::EQ2 | SyntaxKind::EQ3 => order == 0,
+        SyntaxKind::NE | SyntaxKind::NE3 => order != 0,
         _ => unreachable!("a string comparison operator"),
     })
 }
