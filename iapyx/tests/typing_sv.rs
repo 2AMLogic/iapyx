@@ -4218,14 +4218,86 @@ fn an_ambiguous_condition_with_unpacked_branches_reads_both_arms() {
     );
 }
 
+/// IEEE 1800-2017 §11.2.2, §11.4.5: `===` and `!==` compare two values of
+/// one unpacked type part by part, an `x` or a `z` bit matching the same bit
+/// alone, so the result is known where `==` is ambiguous. Verilator 5.054
+/// reads `x` as 0, so the values with an unknown bit are checked here alone.
+#[test]
+fn case_equality_of_unpacked_values_compares_each_bit() {
+    let scope = scope_of_sv(
+        "typedef struct { logic [1:0] l; real r; string s; int m[2]; } mix_t; \
+         localparam mix_t P = '{2'b1x, 1.5, \"ab\", '{7, 8}}, Q = '{2'b1x, 1.5, \"ab\", '{7, 8}}, \
+         R = '{2'b1z, 1.5, \"ab\", '{7, 8}}, W = '{2'b1x, 1.5, \"ac\", '{7, 8}}; \
+         localparam logic L[2] = '{1'bx, 1'bz}, L2[2] = '{1'bx, 1'bz}, L3[2] = '{1'bz, 1'bz}; \
+         localparam logic DL[] = '{1'bx}, DM[] = '{1'bx}, DN[] = '{1'bx, 1'bx}; \
+         localparam logic QL[$] = '{1'bz}, QM[$] = '{1'b0}; \
+         localparam logic AA[string] = '{\"a\": 1'bx, \"b\": 1'b0}; \
+         localparam logic AB[string] = '{\"b\": 1'b0, \"a\": 1'bx}; \
+         localparam logic AC[string] = '{\"a\": 1'bz, \"b\": 1'b0}; \
+         localparam int D[2] = '{5, 6}, G[3] = '{5, 6, 7}; \
+         function automatic int same(logic a, logic b); \
+           logic x[2], y[2]; x = '{a, 1'b0}; y = '{b, 1'b0}; \
+           if (x === y) return 1; return 0; \
+         endfunction",
+    );
+    let one = || Value::int(1, 1, Sign::Unsigned);
+    let zero = || Value::int(0, 1, Sign::Unsigned);
+    for expression in [
+        "P === Q",
+        "L === L2",
+        "DL === DM",
+        "AA === AB",
+        "D === D",
+        "P !== R",
+        "P !== W",
+        "L !== L3",
+        "DL !== DN",
+        "QL !== QM",
+        "AA !== AC",
+    ] {
+        assert_eq!(eval_sv(&scope, expression), one(), "{expression}");
+    }
+    for expression in [
+        "P === R",
+        "P === W",
+        "L === L3",
+        "DL === DN",
+        "QL === QM",
+        "AA === AC",
+        "P !== Q",
+        "L !== L2",
+        "DL !== DM",
+        "AA !== AB",
+        "D !== D",
+    ] {
+        assert_eq!(eval_sv(&scope, expression), zero(), "{expression}");
+    }
+    assert_eq!(eval_sv(&scope, "same(1'bx, 1'bx)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "same(1'bx, 1'bz)").to_i128(), Some(0));
+    assert_eq!(typed_sv(&scope, "D === D"), DataType::bit());
+    assert_eq!(typed_sv(&scope, "L !== L2"), DataType::logic());
+    for (expression, operator) in [("D === G", "==="), ("D !== 1", "!==")] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        let messages = diagnostics.messages();
+        assert!(
+            messages.len() == 1
+                && messages[0].starts_with(&format!(
+                    "`{operator}` compares operands of equivalent types"
+                )),
+            "{expression}: {messages:?}"
+        );
+    }
+}
+
 /// IEEE 1800-2017 §11.4.6: `==` and `!=` compare two values of one unpacked
 /// type, each pair of elements or members under `==`. A pair that differs
 /// makes the whole differ, and otherwise a pair that is ambiguous makes the
 /// whole ambiguous, so an `x` or a `z` bit is not equal to itself. The
 /// operands shall be of equivalent types (§6.22.2), fixed dimensions
 /// corresponding by length; the result is `bit` when each operand is of a
-/// two-state type in every part and `logic` otherwise; and the other
-/// comparison operators take no unpacked operand. Verilator 5.054 reads `x`
+/// two-state type in every part and `logic` otherwise; and the relational and
+/// wildcard operators take no unpacked operand. Verilator 5.054 reads `x`
 /// as 0, and Icarus Verilog 13.0 reads no unpacked array as an operand;
 /// `docs/typing-coverage.md` records the disagreement.
 #[test]
@@ -4331,6 +4403,7 @@ fn equality_of_unpacked_values_compares_each_part() {
         ("D == 5", "int $ [0:1]", "logic signed [31:0]"),
         ("5 != D", "logic signed [31:0]", "int $ [0:1]"),
         ("D == \"ab\"", "int $ [0:1]", "logic [15:0]"),
+        ("5 === D", "logic signed [31:0]", "int $ [0:1]"),
     ] {
         let operator = expression.split(' ').nth(1).unwrap();
         let expected = format!(
@@ -4359,12 +4432,9 @@ fn equality_of_unpacked_values_compares_each_part() {
         ("D <= F", "int $ [0:1]", "int $ [0:1]"),
         ("D > F", "int $ [0:1]", "int $ [0:1]"),
         ("D >= F", "int $ [0:1]", "int $ [0:1]"),
-        ("D === F", "int $ [0:1]", "int $ [0:1]"),
-        ("D !== F", "int $ [0:1]", "int $ [0:1]"),
         ("D ==? F", "int $ [0:1]", "int $ [0:1]"),
         ("D !=? F", "int $ [0:1]", "int $ [0:1]"),
         ("D < 5", "int $ [0:1]", "logic signed [31:0]"),
-        ("5 === D", "logic signed [31:0]", "int $ [0:1]"),
     ] {
         let operator = expression.split(' ').nth(1).unwrap();
         let mut diagnostics = Diagnostics::new();

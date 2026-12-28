@@ -2051,7 +2051,7 @@ fn type_reference_comparisons_match_verilator() {
 }
 
 /// The declarations the comparison of two unpacked values stands on (IEEE
-/// 1800-2017 §11.4.6): two fixed-size arrays of one and of two dimensions,
+/// 1800-2017 §11.2.2, §11.4.5): two fixed-size arrays of one and of two dimensions,
 /// two structs and two arrays of a two-state element, each array pair equal
 /// or differing in one element. Icarus Verilog 13.0 reads no unpacked array
 /// as an operand of a parameter, so Verilator 5.054 alone is compared, and
@@ -2090,6 +2090,16 @@ fn equality_of_unpacked_values_match_verilator() {
         "S == T",
         "B == B2",
         "B == B3",
+        "D === F",
+        "D === E",
+        "D !== F",
+        "D !== E",
+        "H === D",
+        "M !== N",
+        "S === T",
+        "S !== T",
+        "B === B3",
+        "type(D === F) == type(bit)",
         "(D == F) ? 5 : 6",
         "(D == E) ? 5 : 6",
         "(D == F) + 3",
