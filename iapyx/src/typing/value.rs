@@ -765,7 +765,8 @@ fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
     unsigned_real(bits)
 }
 
-fn unsigned_real(bits: &Vec4) -> f64 {
+/// Convert a known unsigned magnitude to binary64, rounding once.
+pub(crate) fn unsigned_real(bits: &Vec4) -> f64 {
     if let Some(value) = bits.to_u128() {
         return value as f64;
     }

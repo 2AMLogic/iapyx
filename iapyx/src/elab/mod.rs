@@ -48,7 +48,7 @@ use crate::design::{
     ParameterOrigin, Port, Scope, ScopeId, Section, Select, Severity, SourceUnit, Sources, StmtId,
     SubroutineId, Type, TypeId,
 };
-use crate::typing::scope::identifier_key;
+use crate::typing::scope::{identifier_key, DelayCorner};
 use clocking::DefaultClaim;
 use hierarchical::{HierarchicalNames, References};
 
@@ -127,6 +127,8 @@ pub(crate) struct Ctx {
     in_process: bool,
     /// Read select operands and replication counts for an instance-array actual.
     array_actual: bool,
+    /// Keep the values of the constant select operands of a port connection.
+    port_actual: bool,
     /// The enclosing subroutine while lowering a declaration initializer.
     initializer: Option<SubroutineId>,
     /// What a hierarchical name of the expression being lowered stands for.
@@ -1367,6 +1369,7 @@ impl Elaborator<'_> {
                         plan_scope: id,
                         in_process: false,
                         array_actual: false,
+                        port_actual: false,
                         initializer: None,
                         names: HierarchicalNames::Read,
                         in_function: false,
@@ -1455,6 +1458,7 @@ impl Elaborator<'_> {
                     plan_scope: id,
                     in_process: false,
                     array_actual: false,
+                    port_actual: false,
                     initializer: None,
                     names: HierarchicalNames::Read,
                     in_function: false,
@@ -1521,11 +1525,13 @@ impl Elaborator<'_> {
             )
             .collect();
         constants.sort_by_key(|(loc, _, _)| (loc.unit, loc.start));
+        let mut specparams = Vec::new();
         for (_, index, is_specparam) in constants {
             if is_specparam {
                 let specparam = &scope.specparams[index];
                 let loc = self.name_loc(&specparam.declared.decl);
                 let (value, ty) = self.constant_object(&specparam.value, &specparam.ty, loc);
+                specparams.push((specparam.name.clone(), &specparam.declared.decl));
                 self.declare(Object {
                     name: specparam.name.clone(),
                     scope: ctx.scope,
@@ -1567,6 +1573,7 @@ impl Elaborator<'_> {
                 &param.ty,
             );
         }
+        self.record_specparam_reads(ctx, &specparams);
         if let Some(def) = def {
             if let Some(module) = self.modules[def.index()].clone() {
                 self.declare_header(ctx, &module);
@@ -2326,6 +2333,62 @@ impl Elaborator<'_> {
                     self.initializer_loc(item.syntax(), &value),
                     port_initializer_message(direction, written, name),
                 );
+            }
+        }
+    }
+
+    /// Keeps the value of a specparam under each of the `min`, `typ` and
+    /// `max` selections, where it has one.
+    fn record_specparam_values(&mut self, ctx: Ctx, object: ObjectId, declaration: &SyntaxNode) {
+        let ObjKind::Specparam {
+            value: Some(typed), ..
+        } = &self.design().object(object).kind
+        else {
+            return;
+        };
+        let typed = typed.clone();
+        let Some(written) = ast::exprs(declaration).last() else {
+            return;
+        };
+        let corners = [DelayCorner::Min, DelayCorner::Typ, DelayCorner::Max];
+        let [min, typ, max] = corners.map(|corner| {
+            let site = decl::ConstantSite::PathDelay(corner);
+            constant(&self.declaration_constant(ctx, &written, site))
+        });
+        // The declared value carries the range of the specparam, so it
+        // stands for every selection the expression does not tell apart.
+        let values = if min == typ && typ == max {
+            [Some(typed.clone()), Some(typed.clone()), Some(typed)]
+        } else {
+            [min, Some(typed), max]
+        };
+        let facts = self.builder.specify_facts();
+        facts.specparam_values.insert(object, values);
+    }
+
+    /// Records which specparams of the scope the value of each one names,
+    /// for an annotator that changes one (IEEE 1364-2001 §16.2.3).
+    fn record_specparam_reads(&mut self, ctx: Ctx, specparams: &[(String, &SyntaxNode)]) {
+        for (name, declaration) in specparams {
+            let Some(reader) = self.design().lookup(ctx.scope, name) else {
+                continue;
+            };
+            self.record_specparam_values(ctx, reader, declaration);
+            let read: Vec<ObjectId> = declaration
+                .descendant_tokens()
+                .filter(|token| !token.is_trivia())
+                .filter_map(|token| self.design().lookup(ctx.scope, token.text()))
+                .filter(|object| {
+                    *object != reader
+                        && matches!(
+                            self.design().object(*object).kind,
+                            ObjKind::Specparam { .. }
+                        )
+                })
+                .collect();
+            if !read.is_empty() {
+                let facts = self.builder.specify_facts();
+                facts.specparam_reads.insert(reader, read);
             }
         }
     }

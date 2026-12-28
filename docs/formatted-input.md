@@ -36,7 +36,7 @@ refused ends the scan with a diagnostic and assigns nothing.
 | `%d` | done | An optional sign, then decimal digits with `_` after a digit. A lone `x`, `X`, `z`, `Z` or `?` is the whole value, as a decimal literal reads it (§2.5.1). |
 | `%b` `%o` `%h` `%x` | done | Digits of the base with `x`, `X`, `z`, `Z` and `?` (§2.5.1: `?` is `z`), `_` after a digit. A leading `x` or `z` digit extends the value, as in a literal. No sign. `%x` is `%h`. |
 | `%c` | done | One byte, white space included; a width is ignored, as both references ignore it. |
-| `%s` | done | White space skipped, then bytes up to the next white space or the width. Right-justified in an integral destination, zero-filled, the leftmost bytes dropped when it does not fit. |
+| `%s` | done | White space skipped, then bytes up to the next white space or the width. As with `%c`, an integral destination keeps the low bits and pads on the left with zeros. For example, `"ab"` in 12 bits gives `12'h162`. |
 | `%f` `%e` `%g` | done | The longest run of an optional sign, digits, a fraction and an exponent with digits; an exponent without digits ends the field before it. `inf` and `nan` are not numbers here. |
 | `%t` | done | A real in the unit `$timeformat` set, or of the precision before any call of it, moved to the unit of the caller (§17.3.2). |
 | `%u` `%z` | done | The words `%u` and `%z` write, read back: 32 bits a word, least significant first, `%z` with the word that marks the unknown bits after each (§17.1.1.2). Fewer bytes than the words need is the end of the input. |
@@ -96,6 +96,11 @@ above.
 
 ### Cases the differential test leaves out
 
+- For the integer `27670116110564329473` read into a real under `%d` (or
+  `18000000000000801` under `%h`), iapyx rounds to the nearest binary64
+  value, with bit pattern `43f8000000000001`. Icarus Verilog 13.0 gives
+  `43f8000000000000` and Verilator 5.054 gives zero. The scanner unit test
+  checks the rounding at this midpoint boundary.
 - A `_` in a `%b` field, which Icarus Verilog 13.0 stops on, and a width
   past 32 bits, which it refuses: those cases run in Verilator alone.
 - `$sscanf` with a format that has no conversion: Icarus Verilog refuses
