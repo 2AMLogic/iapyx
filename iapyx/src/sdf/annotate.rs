@@ -48,6 +48,7 @@ use crate::design::{
     PathCondition as DesignCondition, PathConnection, PathId, ScopeId, Select, TimeUnit,
     TimingCheckEdge, TimingCheckEvent, TimingCheckId, TimingCheckKind,
 };
+use crate::path_delay::expand_delays;
 use crate::typing::scope::identifier_key;
 
 use super::{
@@ -539,8 +540,17 @@ impl<'a> Annotator<'a> {
         let design = self.design;
         for (index, path) in design.paths().iter().enumerate() {
             let scale = Scale::of(design, path.instance);
-            let delays = self.eval_list(&path.delays, scale);
-            let mut timing = Timing::of(expand_design(&delays));
+            // A negative declared delay is zero (IEEE 1800 §30.5.1), before
+            // the `x` delays are derived and before SDF adds to it.
+            let delays: Vec<Option<Femtoseconds>> = self
+                .eval_list(&path.delays, scale)
+                .into_iter()
+                .map(|delay| delay.map(|delay| delay.max(0)))
+                .collect();
+            // The table differs from the one of SDF in the transitions from
+            // `x`.
+            let transitions = expand_delays(&delays, min_opt, max_opt).unwrap_or([None; 12]);
+            let mut timing = Timing::of(transitions);
             // The limits a `PATHPULSE$` specparam gives the path, before
             // SDF; without one each limit is the delay (IEEE 1364-2001
             // §14.6).
@@ -2019,39 +2029,6 @@ fn min_opt(a: Option<Femtoseconds>, b: Option<Femtoseconds>) -> Option<Femtoseco
 
 fn max_opt(a: Option<Femtoseconds>, b: Option<Femtoseconds>) -> Option<Femtoseconds> {
     a.zip(b).map(|(a, b)| a.max(b))
-}
-
-/// The delays a design path declares, expanded to the twelve transitions by
-/// Table 30-2 of IEEE 1800 §30.5.1 (Table 47 of IEEE 1364-2001 §14.3.1).
-/// The table differs from the one of SDF in the transitions from `x`.
-fn expand_design(values: &[Option<Femtoseconds>]) -> Transitions {
-    // Two and three values are short forms of the six of the transitions
-    // between `0`, `1` and `z`.
-    let order: [usize; 6] = match values.len() {
-        1 => return [values[0]; 12],
-        2 => [0, 1, 0, 0, 1, 1],
-        3 => [0, 1, 2, 0, 2, 1],
-        6 => [0, 1, 2, 3, 4, 5],
-        12 => return values.try_into().expect("twelve values"),
-        _ => return [None; 12],
-    };
-    let six = order.map(|index| values[index]);
-    let min = |a: usize, b: usize| min_opt(six[a], six[b]);
-    let max = |a: usize, b: usize| max_opt(six[a], six[b]);
-    [
-        six[0],
-        six[1],
-        six[2],
-        six[3],
-        six[4],
-        six[5],
-        min(0, 2),
-        max(0, 3),
-        min(1, 4),
-        max(1, 5),
-        max(2, 4),
-        min(3, 5),
-    ]
 }
 
 /// The delays of a list of `delval`s over the twelve transitions, with the
