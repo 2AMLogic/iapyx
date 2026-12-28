@@ -29892,3 +29892,577 @@ fn a_method_on_the_value_of_an_expression_preserves_side_effects() {
         assert_eq!(value, Some(expected), "{body}");
     }
 }
+
+// ---- a function that returns an aggregate (IEEE 1800-2017 §13.4, §13.4.1) ----
+
+/// The functions of the tests of a return type that is an aggregate: a
+/// string built in a loop, a struct, a fixed-size array, a queue, a dynamic
+/// array and an associative array, each through a local of its type and
+/// through the variable of the function's name.
+const AGGREGATE_FUNCTIONS: &str = "typedef struct { int a; byte b; } s_t; \
+     typedef struct { int a[2]; string s; } n_t; \
+     typedef int arr_t[3]; typedef int q_t[$]; typedef int d_t[]; typedef int aa_t[string]; \
+     function automatic string greet(input int n); string s; \
+       for (int i = 0; i < n; i++) s = {s, \"a\"}; return s; endfunction \
+     function automatic string pass(input string s); return s; endfunction \
+     function automatic string name(); name = \"a\"; name = {name, \"b\"}; endfunction \
+     function automatic string fall(); string s; s = \"x\"; endfunction \
+     function automatic string rep(input int n); if (n == 0) return \"\"; return {rep(n - 1), \"z\"}; endfunction \
+     function automatic string pick(input int n); \
+       case (n) 1: return \"one\"; default: return \"other\"; endcase endfunction \
+     function automatic int len(input string s); return s.len(); endfunction \
+     function automatic s_t mk(input int n); s_t v; v.a = n; v.b = 3; return v; endfunction \
+     function automatic s_t by_name(input int n); by_name.a = n; endfunction \
+     function automatic struct { int a; } inline(); return '{a: 1}; endfunction \
+     function automatic n_t nested(input int n); n_t v; v.a = '{n, n + 1}; v.s = \"hi\"; return v; endfunction \
+     function automatic arr_t arr(input int n); arr_t v; \
+       for (int i = 0; i < 3; i++) v[i] = n + i; return v; endfunction \
+     function automatic int total(arr_t v); int t = 0; foreach (v[i]) t += v[i]; return t; endfunction \
+     function automatic int first(s_t v); return v.a; endfunction \
+     function automatic q_t queue(input int n); q_t v; for (int i = 0; i < n; i++) v.push_back(i); return v; endfunction \
+     function automatic d_t dynamic(input int n); d_t v; v = new[n]; \
+       for (int i = 0; i < n; i++) v[i] = 2 * i; return v; endfunction \
+     function automatic aa_t assoc(); aa_t v; v[\"x\"] = 1; v[\"y\"] = 2; return v; endfunction";
+
+/// The `Value` of the constant `name` in `scope`.
+fn constant(scope: &MapScope, name: &str) -> Option<Value> {
+    use iapyx::typing::Resolver as _;
+    scope
+        .lookup(&[name])
+        .and_then(|binding| binding.value().cloned())
+}
+
+/// A constant function whose return type is a string (IEEE 1800-2017 §13.4,
+/// §13.4.1; §6.16): `return expression;` converts the expression to the
+/// return type as an assignment does, the variable of the function's name is
+/// a string the body assigns and reads, and a function that ends without
+/// either gives the empty string. The value of the call is read as a
+/// constant's is: by the methods of a string, by a select, in a comparison,
+/// in a concatenation, in `inside`, in `$bits`, as a `case` value, as an
+/// argument of a call and through a recursive call.
+#[test]
+fn a_constant_function_returns_a_string() {
+    let scope = scope_of_sv(&format!(
+        "{AGGREGATE_FUNCTIONS} localparam string G = greet(3); localparam int L = greet(3).len(); \
+         localparam bit E = (greet(2) == \"aa\"); localparam bit N = (greet(2) == \"aaa\"); \
+         localparam int B = $bits(greet(2)); localparam string U = greet(3).toupper(); \
+         localparam int C = greet(3).compare(\"aaa\"); localparam int A = greet(3).getc(1); \
+         localparam int I = greet(3)[0]; localparam string S = greet(3).substr(1, 1); \
+         localparam string P = pass(greet(2)); localparam string M = name(); localparam int F = fall().len(); \
+         localparam string R = rep(3); localparam string K = pick(1); localparam string K2 = pick(7); \
+         localparam string W = {{greet(2), \"c\"}}; localparam bit D = greet(1) inside {{\"a\"}}; \
+         localparam int Q = len(greet(4)); localparam bit Z = (greet(0) == \"\"); localparam int Y = greet(0).len(); \
+         localparam string O = greet(0);"
+    ));
+    for (name, expected) in [
+        ("G", "aaa"),
+        ("U", "AAA"),
+        ("S", "a"),
+        ("P", "aa"),
+        ("M", "ab"),
+        ("R", "zzz"),
+        ("K", "one"),
+        ("K2", "other"),
+        ("W", "aac"),
+        ("O", ""),
+    ] {
+        assert_eq!(
+            constant(&scope, name),
+            Some(Value::string(expected)),
+            "{name}"
+        );
+    }
+    for (name, expected) in [
+        ("L", 3),
+        ("B", 16),
+        ("C", 0),
+        ("A", 97),
+        ("I", 97),
+        ("F", 0),
+        ("Q", 4),
+        ("Y", 0),
+        ("E", 1),
+        ("N", 0),
+        ("D", 1),
+        ("Z", 1),
+    ] {
+        assert_eq!(
+            constant(&scope, name).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{name}"
+        );
+    }
+}
+
+/// A constant function whose return type is an unpacked struct, written
+/// through a typedef or inline, or a fixed-size unpacked array (IEEE
+/// 1800-2017 §13.4, §13.4.1; §6.8, §7.4): the value of the call is read by
+/// member and by element, at an index inside the range and outside it, and
+/// is passed whole to a formal of its type; a `foreach` in the callee runs
+/// over the array the call gives.
+#[test]
+fn a_constant_function_returns_a_struct_or_an_array() {
+    let scope = scope_of_sv(&format!(
+        "{AGGREGATE_FUNCTIONS} localparam s_t S = mk(7); localparam int A = mk(7).a; \
+         localparam int B = mk(7).b; localparam int Y1 = by_name(5).a; localparam int Y2 = by_name(5).b; \
+         localparam int I = inline().a; localparam n_t N = nested(4); localparam int X = nested(4).a[1]; \
+         localparam int W = nested(4).s.len(); localparam string T = nested(4).s; \
+         localparam arr_t V = arr(10); localparam int E = arr(10)[2]; localparam int E7 = arr(10)[7]; \
+         localparam int TT = total(arr(10)); localparam int TV = total(V); localparam int F = first(mk(9)); \
+         localparam bit EQ = (mk(1) == mk(1)); localparam bit NE = (mk(1) == mk(2)); \
+         localparam bit AE = (arr(10) == arr(10)); localparam int BB = $bits(mk(1)) + $bits(arr(10));"
+    ));
+    assert_eq!(
+        constant(&scope, "S"),
+        Some(Value::Struct(vec![
+            Value::int(7, 32, Sign::Signed),
+            Value::int(3, 8, Sign::Signed)
+        ]))
+    );
+    for (name, expected) in [
+        ("A", 7),
+        ("B", 3),
+        ("Y1", 5),
+        ("Y2", 0),
+        ("I", 1),
+        ("X", 5),
+        ("W", 2),
+        ("E", 12),
+        ("E7", 0),
+        ("TT", 33),
+        ("TV", 33),
+        ("F", 9),
+        ("EQ", 1),
+        ("NE", 0),
+        ("AE", 1),
+        ("BB", 136),
+    ] {
+        assert_eq!(
+            constant(&scope, name).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{name}"
+        );
+    }
+    assert_eq!(constant(&scope, "T"), Some(Value::string("hi")));
+    assert_eq!(
+        constant(&scope, "V"),
+        Some(Value::Array(vec![
+            Value::int(10, 32, Sign::Signed),
+            Value::int(11, 32, Sign::Signed),
+            Value::int(12, 32, Sign::Signed)
+        ]))
+    );
+}
+
+/// A constant function whose return type is a queue, a dynamic array or an
+/// associative array, through a typedef (IEEE 1800-2017 §13.4, §13.4.1;
+/// §7.5, §7.8, §7.10): the value of the call has the elements the callee
+/// gave it, read by index and by key and by `size`, `num` and `exists`, an
+/// index or a key that names no element giving the default value of the
+/// element type. Verilator 5.054 reads these where a variable is
+/// initialized and refuses them where a parameter is; the differential test
+/// asks it at run time.
+#[test]
+fn a_constant_function_returns_a_queue_a_dynamic_array_or_an_associative_array() {
+    let scope = scope_of_sv(&format!(
+        "{AGGREGATE_FUNCTIONS} localparam q_t Q = queue(3); localparam int QS = queue(3).size(); \
+         localparam int QE = Q[1]; localparam int Q7 = queue(3)[7]; localparam int Q0 = queue(0).size(); \
+         localparam d_t D = dynamic(3); localparam int DS = dynamic(3).size(); localparam int DE = dynamic(3)[2]; \
+         localparam int D7 = dynamic(3)[7]; localparam int D0 = dynamic(0).size(); \
+         localparam aa_t A = assoc(); localparam int AN = assoc().num(); \
+         localparam int AE = assoc().exists(\"y\") * 10 + assoc().exists(\"z\"); localparam int AX = A[\"x\"]; \
+         localparam int AZ = A[\"z\"];"
+    ));
+    assert_eq!(
+        constant(&scope, "Q"),
+        Some(Value::Array(vec![
+            Value::int(0, 32, Sign::Signed),
+            Value::int(1, 32, Sign::Signed),
+            Value::int(2, 32, Sign::Signed)
+        ]))
+    );
+    for (name, expected) in [
+        ("QS", 3),
+        ("QE", 1),
+        ("Q7", 0),
+        ("Q0", 0),
+        ("DS", 3),
+        ("DE", 4),
+        ("D7", 0),
+        ("D0", 0),
+        ("AN", 2),
+        ("AE", 10),
+        ("AX", 1),
+        ("AZ", 0),
+    ] {
+        assert_eq!(
+            constant(&scope, name).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{name}"
+        );
+    }
+}
+
+/// What breaks a rule in a function that returns an aggregate is reported
+/// where it is written (IEEE 1800-2017 §10.8, §11.4.13, §6.16, §7.4): a
+/// `return` or an assignment to the variable of the function's name of a
+/// value of another type, a value of the call given to a target or a formal
+/// of another type, an operand of an operator, a member the struct does not
+/// have, a name that is no method, a method that writes its string where a
+/// value is read, and a wrong count of arguments.
+#[test]
+fn a_function_that_returns_an_aggregate_reports_what_breaks_a_rule_where_it_is_written() {
+    for (declarations, at, message) in [
+        (
+            "localparam int X = greet(1);",
+            "greet(1)",
+            "`greet(1)` is a value of type `string`, and the target has type `int`",
+        ),
+        (
+            "localparam string X = mk(1);",
+            "mk(1)",
+            "is a value of type `struct { int a, byte b }`, and the target has type `string`",
+        ),
+        (
+            "localparam int X = arr(10);",
+            "arr(10)",
+            "is a value of type `int $ [0:2]`, and the target has type `int`",
+        ),
+        (
+            "localparam int X = greet(1) + 1;",
+            "greet(1) + 1",
+            "`+` needs integral or real operands, not `string` and `logic signed [31:0]`",
+        ),
+        (
+            "localparam bit X = (greet(1) == mk(1));",
+            "greet(1) == mk(1)",
+            "`==` compares operands of equivalent types, not `string` and `struct { int a, byte b }`",
+        ),
+        (
+            "localparam int X = mk(1).c;",
+            "c",
+            "`struct { int a, byte b }` has no member `c`",
+        ),
+        (
+            "localparam int X = greet(1).bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "localparam int X = mk(1).a(1);",
+            "a",
+            "`a` is not a method of a value of type `struct { int a, byte b }`",
+        ),
+        (
+            "localparam int X = greet(1).putc(0, \"z\");",
+            "putc",
+            "the `putc` method of a string gives no value",
+        ),
+        (
+            "localparam int X = one(greet(1));",
+            "greet(1)",
+            "the argument `n` of `one` is a value of type `string`, and the port has type `int`",
+        ),
+        (
+            "localparam int X = one(arr(10));",
+            "arr(10)",
+            "the argument `n` of `one` is a value of type `int $ [0:2]`, and the port has type `int`",
+        ),
+        (
+            "localparam int X = greet(1, 2);",
+            "greet(1, 2)",
+            "`greet` takes at most 1 argument",
+        ),
+        (
+            "localparam int X = greet();",
+            "greet()",
+            "`greet` takes 1 argument, not 0",
+        ),
+        (
+            "localparam int X = arr(10).size();",
+            "size",
+            "`size` is not a method of a value of type `int $ [0:2]`",
+        ),
+        (
+            "localparam int X = $clog2(mk(1));",
+            "$clog2(mk(1))",
+            "`$clog2` needs an integral argument, and this is a struct { int a, byte b }",
+        ),
+        (
+            "localparam int X = string'(mk(1)).len();",
+            "mk(1)",
+            "the operand of a cast to `string` shall be an integral value or a string, and this is struct { int a, byte b }",
+        ),
+        (
+            "localparam int X = arr(10)[1:0];",
+            "[1:0]",
+            "an element of an array is selected by one index",
+        ),
+        (
+            "localparam int X = greet(1)[1:0];",
+            "[1:0]",
+            "`string` has no bits to select",
+        ),
+    ] {
+        let source = format!(
+            "module m; {AGGREGATE_FUNCTIONS} function automatic int one(input int n); return n; endfunction \
+             {declarations} endmodule\n"
+        );
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{declarations}: {diagnostics:?}");
+        let [error] = diagnostics.errors() else {
+            panic!("{declarations}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{declarations}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{declarations}: {}", error.message);
+    }
+    for (signature, call, body, at, message) in [
+        (
+            "arr_t f(input int n)",
+            "f(1)",
+            "return n;",
+            "n",
+            "`n` is a value of type `int`, and the target has type `int $ [0:2]`",
+        ),
+        (
+            "string f()",
+            "f()",
+            "return 3.5;",
+            "3.5",
+            "`3.5` is a value of type `real`, and the target has type `string`",
+        ),
+        (
+            "string f()",
+            "f()",
+            "f = 1; f = 3.5;",
+            "3.5",
+            "`3.5` is a value of type `real`, and the target has type `string`",
+        ),
+        (
+            "s_t f()",
+            "f()",
+            "s2_t v; return v;",
+            "v",
+            "`v` is a value of type `struct { int a, byte b }`, and the target has type `struct { int a, byte b }`",
+        ),
+        (
+            "arr_t f()",
+            "f()",
+            "q_t v; return v;",
+            "v",
+            "`v` is a value of type `int $ [$]`, and the target has type `int $ [0:2]`",
+        ),
+        (
+            "string f()",
+            "f()",
+            "s_t v; return v;",
+            "v",
+            "`v` is a value of type `struct { int a, byte b }`, and the target has type `string`",
+        ),
+        (
+            "s_t f()",
+            "f()",
+            "f = 1;",
+            "1",
+            "`1` is a value of type `logic signed [31:0]`, and the target has type `struct { int a, byte b }`",
+        ),
+        (
+            "s_t f()",
+            "f()",
+            "f.c = 1;",
+            "c",
+            "`struct { int a, byte b }` has no member `c`",
+        ),
+        (
+            "arr_t f()",
+            "f()",
+            "f = '{1};",
+            "'{1}",
+            "the assignment pattern has 1 value, and `int $ [0:2]` has 3 elements",
+        ),
+        (
+            "string f()",
+            "f()",
+            "return;",
+            "return;",
+            "a `return` without a value in a constant function",
+        ),
+    ] {
+        let source = format!(
+            "module m; typedef struct {{ int a; byte b; }} s2_t; {AGGREGATE_FUNCTIONS} \
+             function automatic {signature}; {body} endfunction localparam int R = {call}; endmodule\n"
+        );
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{signature} {body}: {diagnostics:?}");
+        // The call follows: where the function gives an aggregate, the
+        // `int` it is assigned to is reported after the `return`.
+        let [error, ..] = diagnostics.errors() else {
+            panic!("{signature} {body}: {diagnostics:?}");
+        };
+        assert!(diagnostics.errors().len() <= 2, "{signature} {body}: {diagnostics:?}");
+        assert!(error.message.contains(message), "{signature} {body}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{signature} {body}: {}", error.message);
+    }
+}
+
+/// A function that returns an aggregate is checked where its call is not
+/// taken, and typed where no value is read (IEEE 1800-2017 §13.4.3, §11.4.7,
+/// §11.4.11): the `return` of a value of another type in a statement of the
+/// callee that does not run, a name that is no method and a member a struct
+/// does not have in an operand that is not read, in a statement of a caller
+/// that is not run, and in the initializer of a runtime variable.
+#[test]
+fn a_function_that_returns_an_aggregate_is_checked_where_nothing_runs() {
+    let not_taken =
+        "module m; {AGGREGATE_FUNCTIONS} {function} localparam bit C = {call}; endmodule\n";
+    for (function, call, at, message) in [
+        (
+            "function automatic string f(input int n); if (0) return 1.5; return \"a\"; endfunction",
+            "0 && (f(1) == \"x\")",
+            "1.5",
+            "`1.5` is a value of type `real`, and the target has type `string`",
+        ),
+        (
+            "function automatic s_t f(input int n); if (0) return n; return '{a: 1, b: 2}; endfunction",
+            "1 || (f(1).a == 1)",
+            "n",
+            "`n` is a value of type `int`, and the target has type `struct { int a, byte b }`",
+        ),
+        (
+            "function automatic arr_t f(input int n); if (0) return n; return '{1, 2, 3}; endfunction",
+            "0 && (f(1)[0] == 1)",
+            "n",
+            "`n` is a value of type `int`, and the target has type `int $ [0:2]`",
+        ),
+        (
+            "function automatic string f(); if (0) return; return \"a\"; endfunction",
+            "0 && (f() == \"x\")",
+            "return;",
+            "a `return` without a value in a constant function",
+        ),
+        (
+            "function automatic int h(); int x; if (0) x = greet(1).bogus(); return 1; endfunction",
+            "0 && (h() == 1)",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "function automatic int h(); int x; if (0) x = mk(1).c; return 1; endfunction",
+            "0 && (h() == 1)",
+            "c",
+            "`struct { int a, byte b }` has no member `c`",
+        ),
+        (
+            "function automatic int h(); int x; if (0) x = greet(1) + 1; return 1; endfunction",
+            "0 && (h() == 1)",
+            "greet(1) + 1",
+            "`+` needs integral or real operands, not `string` and `logic signed [31:0]`",
+        ),
+        (
+            "",
+            "1 ? 0 : greet(1).bogus()",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "",
+            "0 && (greet(1) == mk(1))",
+            "greet(1) == mk(1)",
+            "`==` compares operands of equivalent types",
+        ),
+        (
+            "",
+            "1 ? 0 : mk(1).c",
+            "c",
+            "`struct { int a, byte b }` has no member `c`",
+        ),
+    ] {
+        let source = not_taken
+            .replace("{AGGREGATE_FUNCTIONS}", AGGREGATE_FUNCTIONS)
+            .replace("{function}", function)
+            .replace("{call}", call);
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{call}: {diagnostics:?}");
+        let [error] = diagnostics.errors() else {
+            panic!("{call}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{call}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{call}: {}", error.message);
+    }
+    // A call that is not taken and breaks no rule gives no diagnostic, and
+    // the initializer of a runtime variable is typed and not run.
+    for (declarations, at, message) in [
+        (
+            "function automatic string f(input int n); if (0) return \"b\"; return \"a\"; endfunction \
+             localparam bit C = 0 && (f(1) == \"x\"); localparam bit C2 = 1 || (mk(1) == mk(2)); \
+             int x = mk(1).a; string y = greet(1);",
+            "",
+            "",
+        ),
+        ("int x = mk(1).c;", "c", "`struct { int a, byte b }` has no member `c`"),
+        ("int x = greet(1) + 1;", "greet(1) + 1", "`+` needs integral or real operands"),
+        ("string y = mk(1);", "mk(1)", "is a value of type `struct { int a, byte b }`, and the target has type `string`"),
+    ] {
+        let source = format!("module m; {AGGREGATE_FUNCTIONS} {declarations} endmodule\n");
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{declarations}: {diagnostics:?}");
+        if at.is_empty() {
+            assert!(diagnostics.all().is_empty(), "{declarations}: {diagnostics:?}");
+            continue;
+        }
+        let [error] = diagnostics.errors() else {
+            panic!("{declarations}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{declarations}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{declarations}: {}", error.message);
+    }
+}
+
+/// The call of a function that returns an aggregate has the return type as
+/// its type, read where nothing is evaluated, and a parameter port's default
+/// can call one (IEEE 1800-2017 §13.4, §A.2.4; §6.16, §6.8, §7.4, §7.5,
+/// §7.8, §7.10).
+#[test]
+fn a_function_that_returns_an_aggregate_is_typed_by_its_return_type() {
+    let scope = scope_of_sv(AGGREGATE_FUNCTIONS);
+    assert_eq!(typed_sv(&scope, "greet(1)"), DataType::String);
+    for (call, declaration) in [
+        ("mk(1)", "s_t x"),
+        ("nested(1)", "n_t x"),
+        ("arr(1)", "arr_t x"),
+        ("queue(1)", "q_t x"),
+        ("dynamic(1)", "d_t x"),
+        ("assoc()", "aa_t x"),
+    ] {
+        let declared = declared_in(&scope, Language::SystemVerilog, declaration);
+        assert_eq!(typed_sv(&scope, call), declared, "{call}");
+    }
+    assert_eq!(
+        typed_sv(&scope, "greet(1).len()"),
+        declared_in(&scope, Language::SystemVerilog, "int x")
+    );
+    assert_eq!(
+        typed_sv(&scope, "mk(1).b"),
+        declared_in(&scope, Language::SystemVerilog, "byte x")
+    );
+    assert_eq!(
+        typed_sv(&scope, "arr(1)[0]"),
+        typed_sv(&scope, "queue(1)[0]")
+    );
+    assert_eq!(
+        typed_sv(&scope, "queue(1)[0]"),
+        declared_in(&scope, Language::SystemVerilog, "int x")
+    );
+    assert_eq!(typed_sv(&scope, "greet(3).substr(0, 1)"), DataType::String);
+    let scope = scope_of_sv_params(
+        "parameter string S = greet(2), parameter int L = greet(2).len()",
+        "",
+        AGGREGATE_FUNCTIONS,
+    );
+    assert_eq!(eval_sv(&scope, "S"), Value::string("aa"));
+    assert_eq!(eval_sv(&scope, "L").to_i128(), Some(2));
+}

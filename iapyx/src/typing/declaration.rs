@@ -1556,19 +1556,30 @@ impl Evaluator<'_> {
     }
 
     /// A function's return type: what `function` writes before the name, or
-    /// one bit of `logic` (IEEE 1364-2005 §10.2.1; IEEE 1800-2017 §13.4).
+    /// one bit of `logic` (IEEE 1364-2005 §10.2.1; IEEE 1800-2017 §13.4). A
+    /// constant function gives a string, an unpacked struct or an array of
+    /// any kind as it gives an integral or a real value, through the
+    /// variable of its name (IEEE 1800-2017 §13.4.1; §6.16, §6.8, §7.4 to
+    /// §7.10).
     pub fn function_return_type(&mut self, function: &ast::FunctionDecl) -> DataType {
         match self.type_in(function.syntax()) {
             None => DataType::logic(),
             Some(ty) if ty == DataType::Error => ty,
-            Some(ty) if ty.is_integral() && declares_anonymous_return_type(function) => {
+            Some(ty) if declares_anonymous_return_type(function) => {
                 self.function_returns.bind(function, ty)
             }
-            Some(ty) if ty.is_integral() || ty.is_real() || ty == DataType::Void => ty,
+            Some(ty)
+                if ty.is_integral()
+                    || ty.is_real()
+                    || ty.is_aggregate()
+                    || matches!(ty, DataType::String | DataType::Void) =>
+            {
+                ty
+            }
             Some(ty) => {
                 self.error(
                     function.syntax().text_range(),
-                    format!("a function returns an integral or a real value or `void`, not a {ty}"),
+                    format!("a function returns no value of type `{ty}`"),
                 )
                 .ty
             }
