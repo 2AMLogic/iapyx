@@ -347,7 +347,7 @@ fn expand(
         } else {
             None
         };
-        if spec.precision.is_some() && !matches!(letter, b'e' | b'f' | b'g') {
+        if spec.precision.is_some() && !matches!(letter, b'e'..=b'g') {
             refuse(out, Problem::Malformed, written);
             continue;
         }
@@ -488,7 +488,7 @@ fn convert(
             };
             spec.pad(out, &text, spec.width.unwrap_or(0), b' ');
         }
-        b'e' | b'f' | b'g' => {
+        b'e'..=b'g' => {
             let value = match (argument, bits) {
                 (_, Some(bits)) => crate::typing::Value::Int(bits.clone(), sign)
                     .as_real()

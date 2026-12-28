@@ -2087,7 +2087,61 @@ impl Elaborator<'_> {
     ) -> ExprId {
         let expr = self.lvalue(ctx, node, implicit);
         self.check_writable_target(expr);
+        self.check_target_selects(expr);
         expr
+    }
+
+    /// Refuses a destination that applies more selects than its object has
+    /// dimensions for (IEEE 1800-2017 §11.5.1): each index consumes one, an
+    /// unpacked one first and a packed one next, then the bits of an integer
+    /// atom (§7.4.1), or the byte of a `string` (§6.16) and then the bits of
+    /// that byte, and the select past the last names nothing to write. A hierarchical name is checked where
+    /// it resolves, and unread types already have a diagnostic.
+    fn check_target_selects(&mut self, expr: ExprId) {
+        match &self.design().expr(expr).kind {
+            ExprKind::Concat(parts) => {
+                let parts = parts.to_vec();
+                for part in parts {
+                    self.check_target_selects(part);
+                }
+            }
+            ExprKind::Select { base, .. } => {
+                let mut object = *base;
+                let mut indices = 1;
+                while let ExprKind::Select { base, .. } = self.design().expr(object).kind {
+                    indices += 1;
+                    object = base;
+                }
+                let ExprKind::Ref(id) = self.design().expr(object).kind else {
+                    return;
+                };
+                let object = self.design().object(id);
+                let ty = self.design().r#type(object.ty);
+                if ty.is_error() {
+                    return;
+                }
+                // An assignment can write a string byte, or bits of that
+                // byte, beyond the dimensions the lvalue check counts.
+                let string_selects = if ty.element == Element::String { 2 } else { 0 };
+                let selectable = Self::selectable_dimensions(ty) + string_selects;
+                if indices <= selectable {
+                    return;
+                }
+                // Quoted from the source: `expr_text` recurses once for
+                // each select, and their number is not bounded. A target
+                // written over several lines is joined into one.
+                let loc = self.design().expr(expr).loc;
+                let target = self.design().sources().text(loc).unwrap_or(&object.name);
+                let message = format!(
+                    "`{}` selects {indices} dimension{} of `{}`, which allows {selectable}",
+                    target.replace(['\r', '\n'], " "),
+                    if indices == 1 { "" } else { "s" },
+                    object.name,
+                );
+                self.error(Code::Assignment, loc, message);
+            }
+            _ => {}
+        }
     }
 
     /// Checks the written objects of a target. Select operands may still read constants.
@@ -2153,13 +2207,17 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Each bit or element index consumes a dimension. An integer atom
-    /// has one implicit packed dimension after any declared ranges (§7.4.1).
     fn can_select_after(&self, object: ObjectId, indices: usize) -> bool {
         let ty = self.design().r#type(self.design().object(object).ty);
-        let declared = ty.unpacked.len() + ty.packed.len();
-        indices < declared
-            || (indices == declared && ty.element.bits().is_some_and(|bits| bits > 1))
+        indices < Self::selectable_dimensions(ty)
+    }
+
+    /// Each bit or element index consumes a dimension. An integer atom
+    /// has one implicit packed dimension after any declared ranges (§7.4.1).
+    fn selectable_dimensions(ty: &Type) -> usize {
+        ty.unpacked.len()
+            + ty.packed.len()
+            + usize::from(ty.element.bits().is_some_and(|bits| bits > 1))
     }
 
     /// Whether an expression is the name of an object, a hierarchical one
