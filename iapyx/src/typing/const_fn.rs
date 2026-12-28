@@ -2709,16 +2709,12 @@ impl Frame<'_> {
         }
     }
 
-    /// The count of the arguments of each method that `expression` calls,
-    /// with parentheses or without them, whether or not its statement runs
-    /// (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.9, §7.10.2), and a name
-    /// that is no method of the value it is written after, an error of the
-    /// language as where the call is typed. The receiver is a variable of
-    /// the function or a constant of its scope; only it is typed, no
-    /// argument being read, and each error in it is reported here: the
-    /// names of the body are checked before this walk, and one they refuse
-    /// ends the call. A method called on the value of an expression, whose
-    /// receiver is no path, is checked by [`Self::check_expression_method`].
+    /// Validate method names and argument counts during the declaration walk,
+    /// including standalone paths and statements that never run
+    /// (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.9, §7.10.2).
+    /// For a named receiver, type the path and report its errors without
+    /// reading arguments. Name resolution has already checked the body.
+    /// For an expression receiver, use [`Self::check_expression_method`].
     /// `statement` means the expression stands on its own as a subroutine
     /// call. Returns `false` after reporting an error.
     fn check_method_arguments(
@@ -2800,15 +2796,14 @@ impl Frame<'_> {
                 reported.push(TextRange::new(at.start, name.text_range().start));
                 valid = false;
             }
-            // A value of another type has members.
-            if receiver.ty == DataType::Error || receiver.is_type {
+            if receiver.is_type {
                 continue;
             }
-            if !matches!(
-                receiver.ty,
-                DataType::String | DataType::Enum(_) | DataType::Array(_)
-            ) {
-                continue;
+            match receiver.ty {
+                DataType::String | DataType::Enum(_) | DataType::Array(_) => {}
+                // A standalone path is a subroutine call (A.6.10).
+                DataType::Struct(_) if statement && call.is_none() && node == *expression => {}
+                _ => continue,
             }
             let text = identifier_key(name.first_token_text().unwrap_or_default());
             let Some(method) = method_of(&receiver.ty, text) else {
@@ -2817,23 +2812,10 @@ impl Frame<'_> {
                 if deferred_array_method(&receiver.ty, text).is_some() {
                     continue;
                 }
-                // A path that is a statement of its own is refused where it
-                // runs in the words of a call on an array of the function
-                // (`array_method`), and on another value as a call of what
-                // it names; in an expression, in the words of a member
-                // (`named_method`).
-                let alone = statement && call.is_none() && node == *expression;
-                let written = callee
-                    .segments()
-                    .next()
-                    .is_some_and(|base| self.writable(&base));
-                if !alone || (written && receiver.ty.array().is_some()) {
-                    evaluator.diags.error(
-                        name.text_range(),
-                        no_such_method(text, &receiver.ty, call.is_some() || alone),
-                    );
-                    valid = false;
-                }
+                evaluator
+                    .diags
+                    .error(name.text_range(), no_such_method(text, &receiver.ty));
+                valid = false;
                 continue;
             };
             // The receiver's rule comes before any check of the arguments,
@@ -2883,10 +2865,9 @@ impl Frame<'_> {
                 if deferred_array_method(&ty, text).is_some() {
                     return true;
                 }
-                inner.diags.error(
-                    name.text_range(),
-                    no_such_method(text, &ty, call.args.is_some() || require_method),
-                );
+                inner
+                    .diags
+                    .error(name.text_range(), no_such_method(text, &ty));
                 return false;
             };
             if inner.check_method_clause(method, &call).is_err() {
@@ -2904,10 +2885,8 @@ impl Frame<'_> {
         })
     }
 
-    /// Whether a method is looked for on what the first name of `callee`
-    /// holds, in a statement that does not run: a variable of the function
-    /// or a constant of its scope. A type has no method, and any other name
-    /// is the names of the body's to report.
+    /// Whether the declaration walk should check methods on this path.
+    /// Its first name must denote a function variable or a constant in scope.
     fn method_receiver_named(&self, callee: &ast::PathExpr) -> bool {
         callee.segments().next().is_some_and(|base| {
             let base = identifier_key(&base);
@@ -4199,7 +4178,7 @@ impl Frame<'_> {
             return report(
                 evaluator,
                 method.text_range(),
-                no_such_method(method.text(), &ty, true),
+                no_such_method(method.text(), &ty),
             );
         }
         let at = callee.syntax().text_range();
@@ -4398,7 +4377,7 @@ impl Frame<'_> {
         } else {
             evaluator
                 .diags
-                .error(method.text_range(), no_such_method(text, &ty, true));
+                .error(method.text_range(), no_such_method(text, &ty));
         }
         Ok(true)
     }
@@ -4702,10 +4681,7 @@ impl Frame<'_> {
         }
         let text = method.first_token_text()?;
         let Some(Method::Array(pop)) = method_of(&receiver.ty, identifier_key(text)) else {
-            return Some(evaluator.error(
-                method.text_range(),
-                no_such_method(text, &receiver.ty, true),
-            ));
+            return Some(evaluator.error(method.text_range(), no_such_method(text, &receiver.ty)));
         };
         let arguments = match call {
             Some(call) => evaluator.method_arguments(

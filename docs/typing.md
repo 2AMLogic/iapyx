@@ -338,19 +338,20 @@ parentheses (`Evaluator::no_arguments`). Icarus Verilog 13.0 and Verilator
 5.054 read the spellings without parentheses at run time, and part on which
 of two pops in one expression comes first: this crate reads the left one
 first, as Icarus Verilog does.
-The count of the arguments of a method does not depend on whether its
-statement runs. `Frame::check_method_arguments` walks a function body
-before it runs, types the receiver of each method of a variable of the
-function or of a constant of the scope and checks the count, with
-parentheses or without them, reading no argument; the operand of a type
-query is not checked. A name that is no method of the value it is written
-after is an error there too, as where the statement runs (`no_such_method`
-in [`methods.rs`](../iapyx/src/typing/methods.rs)), a method this crate
-does not read yet being left to where the statement is typed. The receiver
-is typed with what its typing reports dropped, so a name the body reports is
-reported once, by the names. Verilator 5.054 refuses a miscounted call and
-a name that is no method in a branch that is not taken, and Icarus Verilog
-13.0 reads them.
+Before a constant function runs, its declaration pass checks method names
+and argument counts in `Frame::check_method_arguments`. It types the
+receiver without reading arguments and skips the operand of a type query.
+It checks a standalone path as a subroutine call, so both `s.bogus;` and
+`if (0) s.bogus;` report an error at `bogus`. This check applies to strings,
+enums, arrays, structs and constants in scope. In method calls, member
+expressions and standalone paths the same diagnostic wording comes from
+`no_such_method` in [`methods.rs`](../iapyx/src/typing/methods.rs). For example,
+`` `bogus` is not a method of a value of type `string` ``. Name resolution
+reports invalid names before the declaration pass, which reports other
+receiver errors once. Unsupported methods are diagnosed when their
+statements are typed.
+Verilator 5.054 rejects a wrong argument count or an unknown method in an
+untaken branch. Icarus Verilog 13.0 accepts these forms in an untaken branch.
 A method is called on the value of an expression too, as a `primary` ends
 in a member, a method call or a select after a call, a parenthesized
 expression or a cast (IEEE 1800-2017 Annex A.8.1; §6.24):
@@ -361,7 +362,10 @@ function that gives an enum value, `(T).b[1]` for a struct constant and
 its own. Enum `first`, `last` and `num` need only the receiver's type.
 A key iterator can write during evaluation of a selector or method
 argument, so a grouped variable is read again through its resolved
-selectors. Methods that write the receiver require a directly named path.
+selectors. Methods that write the receiver require a directly named path:
+on such a value a method that writes its string is reported as not read
+where no value is read, as a statement of its own or under `void'`, and
+gives no value where one is read, as on a path.
 The declaration pass checks the receiver and method arguments in untaken
 statements, including nested calls. A standalone statement, a `void'` cast
 used as a statement and a standalone `for` step require a callable member.
@@ -621,7 +625,10 @@ or `void'(s.itoa(n));` (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15),
 gives the string it names, a variable of the function, an argument it
 received, or an element or a member of one, the text the method writes.
 Such a method gives no value: read where a value is needed, it is an
-error, and its type is `void`, as the cast `void'(expression)` is.
+error, and its type is `void`, as the cast `void'(expression)` is. On the
+value of an expression, which no variable holds, it is not read where no
+value is, `s.substr(0, 1).putc(0, "z");` and `void'(s.substr(0, 1).putc(0,
+"z"));` being reported as not read at the method.
 In SystemVerilog a constant function can call a function as a statement, written
 `f(x);`, `void'(f(x));` or `f;` (IEEE 1800-2017 §13.4, A.6.10):
 `Frame::call_statement` runs it as a call read for a value runs and does

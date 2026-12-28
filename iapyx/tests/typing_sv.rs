@@ -13510,12 +13510,12 @@ fn method_errors_point_at_the_method_or_its_argument() {
         ),
         (
             "S.bogus",
-            "a value of type `string` has no method `bogus`",
+            "`bogus` is not a method of a value of type `string`",
             2..7,
         ),
         (
             "N.bogus",
-            "a value of type `enum logic [2:0] { X, Y }` has no method `bogus`",
+            "`bogus` is not a method of a value of type `enum logic [2:0] { X, Y }`",
             2..7,
         ),
         ("N.next(1, 2)", "takes 0 or 1 arguments, not 2", 0..12),
@@ -23461,7 +23461,7 @@ fn a_method_without_parentheses_is_checked_as_the_call_with_them_is() {
     }
 
     // A pop is no method of a dynamic array, with the parentheses or without
-    // them: an error at the name, worded by where it is found.
+    // them: an error at the name, in the same words.
     for body in ["d.pop_front;", "d.pop_front();"] {
         for item in ITEMS {
             let (value, unsupported, reported) = report(body, item);
@@ -23470,9 +23470,8 @@ fn a_method_without_parentheses_is_checked_as_the_call_with_them_is() {
             let [(message, at)] = reported.as_slice() else {
                 panic!("{body} in `{item}`: {reported:?}");
             };
-            assert!(
-                message == "`pop_front` is not a method of a value of type `int $ []`"
-                    || message == "a value of type `int $ []` has no method `pop_front`",
+            assert_eq!(
+                message, "`pop_front` is not a method of a value of type `int $ []`",
                 "{body} in `{item}`: {message}"
             );
             assert_eq!(at, "pop_front", "{body} in `{item}`");
@@ -23742,10 +23741,12 @@ fn a_method_of_a_constant_of_the_scope_is_checked_where_its_statement_does_not_r
 /// A name that is no method of the value it is written after is an error of
 /// the language, reported at the name in a statement that does not run as it
 /// is where the statement runs (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.8,
-/// §7.10.2; Annex A.8.2): a name that is no method at all, and a method of
+/// §7.10.2; Annex A.8.2, A.6.10): a name that is no method at all, and a method of
 /// another kind of value. With parentheses the call is refused, without
-/// them the member. The receiver is a variable of the function, a member, an
-/// element or a slice of one, or a constant of the scope.
+/// them the member, and a path that is a statement of its own as the call
+/// is, on a struct too, in one wording. The receiver is a variable of the
+/// function, a member, an element or a slice of one, or a constant of the
+/// scope.
 #[test]
 fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does_not_run() {
     let source = |body: &str| {
@@ -23771,7 +23772,7 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
         (
             "if (0) x = q.bogus;",
             "bogus",
-            "a value of type `int $ [$]` has no method `bogus`",
+            "`bogus` is not a method of a value of type `int $ [$]`",
         ),
         // A path that is a statement of its own is refused as the call is.
         (
@@ -23787,7 +23788,7 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
         (
             "if (0) x = q.len;",
             "len",
-            "a value of type `int $ [$]` has no method `len`",
+            "`len` is not a method of a value of type `int $ [$]`",
         ),
         (
             "if (0) x = qq[0].bogus();",
@@ -23817,7 +23818,7 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
         (
             "if (0) x = s.bogus;",
             "bogus",
-            "a value of type `string` has no method `bogus`",
+            "`bogus` is not a method of a value of type `string`",
         ),
         (
             "if (0) x = s.num();",
@@ -23827,12 +23828,12 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
         (
             "if (0) x = s.size;",
             "size",
-            "a value of type `string` has no method `size`",
+            "`size` is not a method of a value of type `string`",
         ),
         (
             "if (0) x = s.toupper.bogus;",
             "bogus",
-            "a value of type `string` has no method `bogus`",
+            "`bogus` is not a method of a value of type `string`",
         ),
         (
             "if (0) x = e.len();",
@@ -23847,7 +23848,7 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
         (
             "if (0) x = e.bogus;",
             "bogus",
-            "a value of type `enum int { A, B }` has no method `bogus`",
+            "`bogus` is not a method of a value of type `enum int { A, B }`",
         ),
         (
             "if (0) x = P.bogus();",
@@ -23857,7 +23858,7 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
         (
             "if (0) x = E.bogus;",
             "bogus",
-            "a value of type `enum int { A, B }` has no method `bogus`",
+            "`bogus` is not a method of a value of type `enum int { A, B }`",
         ),
         (
             "begin struct { string name; } t; if (0) x = t.name.bogus(); end",
@@ -23867,7 +23868,7 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
         (
             "begin struct { int m; string name; } t; if (0) x = t.m + t.name.bogus; end",
             "bogus",
-            "a value of type `string` has no method `bogus`",
+            "`bogus` is not a method of a value of type `string`",
         ),
         // Every statement of a body that does not run.
         (
@@ -23939,7 +23940,7 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
         (
             "x = q.bogus;",
             "bogus",
-            "a value of type `int $ [$]` has no method `bogus`",
+            "`bogus` is not a method of a value of type `int $ [$]`",
         ),
         (
             "q.bogus;",
@@ -23949,12 +23950,101 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
         (
             "x = s.bogus;",
             "bogus",
-            "a value of type `string` has no method `bogus`",
+            "`bogus` is not a method of a value of type `string`",
         ),
         (
             "x = e.len();",
             "len",
             "`len` is not a method of a value of type `enum int { A, B }`",
+        ),
+        // A path that is a statement of its own on a string, an enum, a
+        // struct or a constant of the scope is refused in the same words,
+        // where the statement runs and where it does not.
+        (
+            "s.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) s.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) s.size;",
+            "size",
+            "`size` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) e.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `enum int { A, B }`",
+        ),
+        (
+            "e.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `enum int { A, B }`",
+        ),
+        (
+            "if (0) P.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) E.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `enum int { A, B }`",
+        ),
+        (
+            "begin struct { int a; string name; } t; if (0) t.bogus; end",
+            "bogus",
+            "`bogus` is not a method of a value of type `struct { int a, string name }`",
+        ),
+        (
+            "begin struct { int a; string name; } t; if (0) t.a; end",
+            "a",
+            "`a` is not a method of a value of type `struct { int a, string name }`",
+        ),
+        (
+            "begin struct { int a; string name; } t; t.name.bogus; end",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "begin struct { int a; string name; } t; if (0) t.name.bogus; end",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        // Every statement of a body that does not run.
+        (
+            "while (0) s.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "repeat (0) e.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `enum int { A, B }`",
+        ),
+        (
+            "case (x) default: s.bogus; endcase",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) if (x) P.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "for (x = 0; x < 0; x = x + 1) s.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "void'(s.bogus);",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
         ),
     ] {
         let source = source(body);
@@ -23971,18 +24061,31 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
         assert_eq!(&source[start..end], at, "{body}: {}", error.message);
     }
 
-    // Each call of a body is reported, once.
-    let body = "if (0) begin x = q.bogus(); x = s.bogus; end";
+    // Each call of a body is reported, once, in the same words.
+    let body = "if (0) begin x = q.bogus(); x = s.bogus; s.bogus; end";
     let (_, diagnostics) = common::module_reporting_sv(&source(body));
     let messages = diagnostics.messages();
-    assert_eq!(messages.len(), 2, "{messages:?}");
-    assert!(
-        messages[0].contains("`bogus` is not a method"),
+    assert_eq!(
+        messages,
+        [
+            "`bogus` is not a method of a value of type `int $ [$]`",
+            "`bogus` is not a method of a value of type `string`",
+            "`bogus` is not a method of a value of type `string`",
+        ],
         "{messages:?}"
     );
-    assert!(
-        messages[1].contains("has no method `bogus`"),
-        "{messages:?}"
+
+    // The declaration walk reports standalone paths on both sides of a
+    // return. Reading a struct field as a value in the same block is valid.
+    let body = "begin struct { int a; } t; x = t.a; t.a; return 0; P.bogus; end";
+    let (_, diagnostics) = common::module_reporting_sv(&source(body));
+    assert_eq!(
+        diagnostics.messages(),
+        [
+            "`a` is not a method of a value of type `struct { int a }`",
+            "`bogus` is not a method of a value of type `string`",
+        ],
+        "{body}: {diagnostics:?}"
     );
 
     // An error in the receiver is an error of the language, reported once
@@ -24019,8 +24122,8 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
         "if (0) x = q[0].bogus();",
         "if (0) x = $bits(q.bogus()) + $bits(q.bogus);",
         "if (0) x = q.bogus() with (x > 1);",
-        "if (0) s.bogus;",
-        "if (0) P.bogus;",
+        "if (0) s;",
+        "if (0) x;",
     ] {
         let (_, diagnostics) = common::module_reporting_sv(&source(body));
         assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
@@ -24083,7 +24186,7 @@ fn an_error_in_the_condition_of_a_branch_or_of_a_loop_is_reported_once() {
         (
             "if (s.q) x = 1;",
             "q",
-            "a value of type `string` has no method `q`",
+            "`q` is not a method of a value of type `string`",
             false,
         ),
         (
@@ -29453,7 +29556,11 @@ fn the_errors_of_a_method_on_the_value_of_an_expression_are_reported_where_it_is
             "len",
             "`len` is not a method of a value of type `logic [23:0]`",
         ),
-        ("(T).s.z", "z", "a value of type `string` has no method `z`"),
+        (
+            "(T).s.z",
+            "z",
+            "`z` is not a method of a value of type `string`",
+        ),
     ] {
         let mut diagnostics = Diagnostics::new();
         let value = eval_sv_diags(&scope, text, &mut diagnostics);
@@ -29551,6 +29658,29 @@ fn a_method_is_called_on_the_value_of_an_expression_in_a_constant_function() {
         assert_eq!(value, Some(expected), "{body}");
     }
     for (body, at, unsupported) in [
+        // A method that writes its string is not read on the value of an
+        // expression as a statement, under `void'` or alone, where the
+        // statement runs.
+        (
+            "s.substr(0, 1).putc(0, \"z\");",
+            "putc",
+            "the `putc` method of a string, which writes it, called on the value of an expression",
+        ),
+        (
+            "void'(s.substr(0, 1).putc(0, \"z\"));",
+            "putc",
+            "the `putc` method of a string, which writes it, called on the value of an expression",
+        ),
+        (
+            "void'((s).putc(0, \"z\"));",
+            "putc",
+            "the `putc` method of a string, which writes it, called on the value of an expression",
+        ),
+        (
+            "void'(s.substr(0, 1).itoa(5));",
+            "itoa",
+            "the `itoa` method of a string, which writes it, called on the value of an expression",
+        ),
         (
             "x = $bits((q).pop_front);",
             "pop_front",
@@ -29829,7 +29959,7 @@ fn a_method_on_the_value_of_an_expression_is_checked_where_its_statement_does_no
         (
             "if (0) if (x) x = (s).bogus;",
             "bogus",
-            "a value of type `string` has no method `bogus`",
+            "`bogus` is not a method of a value of type `string`",
         ),
     ] {
         let source = source(body);

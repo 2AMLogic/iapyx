@@ -7481,9 +7481,12 @@ fn verilator_refuses_a_miscounted_method_in_a_statement_that_does_not_run() {
 /// A name that is no method of the value it is written after, and a method
 /// of a constant of the scope given a count of arguments it does not take,
 /// in a statement that does not run, is refused by Verilator 5.054, which
-/// names the method or its receiver. Icarus Verilog 13.0 reads such a
-/// statement and is not asked (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.8,
-/// §7.10.2).
+/// names the method or its receiver; so is a path that is a statement of
+/// its own and ends in such a name, on a string, an enum, a struct, a
+/// member of one or a constant of the scope, where the statement runs and
+/// where it does not. Icarus Verilog 13.0 reads such a statement and is
+/// not asked (IEEE 1800-2017 §6.16, §6.19.5, §7.5, §7.8, §7.10.2; Annex
+/// A.8.2, A.6.10).
 #[test]
 fn verilator_refuses_a_name_that_is_no_method_in_a_statement_that_does_not_run() {
     if !have_reference(
@@ -7557,6 +7560,47 @@ fn verilator_refuses_a_name_that_is_no_method_in_a_statement_that_does_not_run()
             "if (0) x = A.name(1);",
             "Can't find definition of task/function: 'name'",
         ),
+        ("string_statement", "s.bogus;", "string method 'bogus'"),
+        (
+            "string_statement_not_run",
+            "if (0) s.bogus;",
+            "string method 'bogus'",
+        ),
+        (
+            "string_statement_other_kind",
+            "if (0) s.size;",
+            "string method 'size'",
+        ),
+        (
+            "enum_statement_not_run",
+            "if (0) e.bogus;",
+            "enum method 'bogus'",
+        ),
+        (
+            "constant_statement_not_run",
+            "if (0) P.bogus;",
+            "string method 'bogus'",
+        ),
+        (
+            "constant_enum_statement_not_run",
+            "if (0) E.bogus;",
+            "enum method 'bogus'",
+        ),
+        (
+            "struct_statement_not_run",
+            "begin struct { int a; string name; } t; if (0) t.bogus; end",
+            "Member call on object",
+        ),
+        (
+            "struct_member_statement_not_run",
+            "begin struct { int a; string name; } t; if (0) t.a; end",
+            "Member call on object",
+        ),
+        (
+            "member_statement_not_run",
+            "begin struct { int a; string name; } t; if (0) t.name.bogus; end",
+            "string method 'bogus'",
+        ),
     ] {
         let function = format!(
             "typedef enum {{A, B}} e_t;\nlocalparam e_t E = B;\nlocalparam string P = \"abc\";\n\
@@ -7600,7 +7644,7 @@ fn verilator_refuses_a_name_that_is_no_method_in_a_statement_that_does_not_run()
         );
         refused += 1;
     }
-    assert_eq!(refused, 18);
+    assert_eq!(refused, 27);
 }
 
 /// A `disable` ends the statement its label names in a constant function as
