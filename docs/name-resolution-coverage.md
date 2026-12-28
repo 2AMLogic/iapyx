@@ -2008,12 +2008,12 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - The name in `default clocking name;` is that of a clocking block, declared before or after it (§14.11).
 - The label of a method whose body a declaration outside the class gives names the method (§8.24).
 - The label of `endconfig` is the name of the configuration it closes (A.1.5), and the label of a named procedural block is compared by the parser (A.6.3).
+- A generate block and a clocking block written without a name have none for a label to repeat: the parser reports `if (1) begin end : other` and `default clocking @(posedge c); endclocking : other` at the label, as it does the label of an unnamed procedural block. The label introduces no name.
+- Icarus Verilog 13.0 and Verilator 5.054 refuse a label after an unnamed generate block. Verilator 5.054 accepts one after an unnamed default or global clocking block, which Icarus Verilog 13.0 reports as a syntax error.
 - Icarus Verilog 13.0 and Verilator 5.054 refuse a label of another name after `endmodule`, `endprogram`, `endpackage`, `endclass`, `endfunction` and `endtask` and after the `end` of a generate block; Verilator 5.054 reads no label after `endinterface`, and Icarus Verilog 13.0 reads no checker and no method declared outside its class. Verilator 5.054 refuses a label of another name after `endgroup`, `endsequence` and `endproperty` and accepts one after `endclocking`; Icarus Verilog 13.0 reports a syntax error on all four constructs. See the end label probes below.
 
 **What is not resolved**
 
-- The resolver accepts an end label on an unnamed generate block, such as `if (1) begin end : other`.
-- The resolver accepts an end label on an unnamed default or global clocking block, `default clocking @(posedge c); endclocking : other`. The label remains unbound and introduces no name.
 - A member of a clocking signal, a field of the struct it samples, is reported: the resolver does not give a clocking signal the type of the signal it names.
 
 **Read by**
