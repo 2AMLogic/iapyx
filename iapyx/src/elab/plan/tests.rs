@@ -3171,6 +3171,26 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
             "module top; parameter N = 1; parameter N x = 2; endmodule\n",
             "top.sv:1:40: error: `N` is a value parameter and does not name a type",
         ),
+        (
+            "module inner #(type T = int); endmodule\nmodule top; parameter \\M = 5; inner #(.T(\\M )) u(); endmodule\n",
+            "top.sv:2:42: error: `\\M` is a value parameter, not a type: the type parameter `T` of `inner` takes a data type",
+        ),
+        (
+            "module inner #(type T = int); endmodule\nmodule top; parameter [3:0] W = 5; inner #(.T(W[0])) u(); endmodule\n",
+            "top.sv:2:47: error: `W[0]` is not a type: the type parameter `T` of `inner` takes a data type",
+        ),
+        (
+            "module inner #(type T = int); endmodule\nmodule top; parameter N = 5; inner #(.T((N))) u(); endmodule\n",
+            "top.sv:2:41: error: `(N)` is not a type: the type parameter `T` of `inner` takes a data type",
+        ),
+        (
+            "module top; parameter type \\T = int; localparam string s = \\T ; endmodule\n",
+            "top.sv:1:60: error: `\\T` is a type parameter and is not a value",
+        ),
+        (
+            "module top; parameter type T = int; localparam string s = (T); endmodule\n",
+            "top.sv:1:59: error: the value parameter `s` of `top` takes an expression, not a data type",
+        ),
     ] {
         let rendered = one(source);
         assert!(
