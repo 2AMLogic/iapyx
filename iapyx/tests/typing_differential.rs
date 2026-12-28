@@ -7831,18 +7831,27 @@ fn bits_of_a_pop_matches_verilator_at_runtime() {
         declarations: "",
         functions: r#"function automatic int bits_pop_string();
                        string q[$];
+                       int width, left;
                        q = '{"abcdefghijklmnopqrst", "bc"};
-                       return 100 * $bits(q.pop_front()) + q.size();
+                       width = $bits(q.pop_front());
+                       left = q.size();
+                       return 100 * width + left;
                      endfunction
                      function automatic int bits_pop_int();
                        int q[$];
+                       int width, left;
                        q = '{1, 2};
-                       return 100 * $bits(q.pop_front()) + q.size();
+                       width = $bits(q.pop_front());
+                       left = q.size();
+                       return 100 * width + left;
                      endfunction
                      function automatic int bits_pop_int_bare();
                        int q[$];
+                       int width, left;
                        q = '{1, 2};
-                       return 100 * $bits(q.pop_front) + q.size();
+                       width = $bits(q.pop_front);
+                       left = q.size();
+                       return 100 * width + left;
                      endfunction
                      function automatic string give_string(); return "abc"; endfunction
                      function automatic int bits_pop_function();
@@ -7852,8 +7861,12 @@ fn bits_of_a_pop_matches_verilator_at_runtime() {
                      endfunction
                      function automatic int bits_pop_after_write();
                        string q[$];
+                       int width, left, empty_width;
                        q = '{"abc"};
-                       return 1000 * $bits(q.pop_back()) + 100 * q.size() + ($bits(q.pop_back()) == 0);
+                       width = $bits(q.pop_back());
+                       left = q.size();
+                       empty_width = $bits(q.pop_back());
+                       return 1000 * width + 100 * left + (empty_width == 0);
                      endfunction"#,
     };
     let cases = cases_of(&[

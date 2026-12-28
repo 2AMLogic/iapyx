@@ -37,7 +37,7 @@ use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
     array_receiver, array_written, bare_write_name, deferred_array_method, dotted_method_name,
     gives_no_value, iterated_key, method_of, no_such_method, putc, sorted_keys, string_byte,
-    string_written, wildcard_index, writing_method, ArrayMethod, Method, MethodCall,
+    string_written, wildcard_index, writing_method, ArrayMethod, EnumMethod, Method, MethodCall,
 };
 use crate::typing::operators::Operand;
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
@@ -2583,12 +2583,19 @@ impl Frame<'_> {
                     // without its parentheses (Annex A.8.2), checked as the
                     // path it is, and a name alone refused where the
                     // statement does not run as where it does.
-                    if mode == FrameMode::CheckDeclarations && call.is_none() {
+                    // Every pass over a body refuses such a name, so a
+                    // function that is checked and not called refuses it too.
+                    if call.is_none() {
                         if let Some(callee) = callee {
-                            let path = callee.syntax().clone();
-                            self.check_expression_type(evaluator, mode, &path, true);
-                            self.name_alone(evaluator, &callee);
-                            continue;
+                            if mode == FrameMode::CheckDeclarations {
+                                let path = callee.syntax().clone();
+                                self.check_expression_type(evaluator, mode, &path, true);
+                                self.name_alone(evaluator, &callee);
+                                continue;
+                            }
+                            if self.name_alone(evaluator, &callee) {
+                                continue;
+                            }
                         }
                     }
                 }
@@ -4460,7 +4467,12 @@ impl Frame<'_> {
         let Some(name) = dotted_method_name(callee) else {
             return Ok(None);
         };
-        if !self.method_receiver_named(callee) {
+        let text = identifier_key(name.first_token_text().unwrap_or_default());
+        // A method of an enum can be called on a variable declared around
+        // the function: `first`, `last` and `num` read its type alone, and
+        // the others are refused for its value, as in an expression.
+        let named = self.method_receiver_named(callee);
+        if !named && EnumMethod::from_name(text).is_none() {
             return Ok(None);
         }
         // The type of what precedes the name tells a method from a member of
@@ -4471,8 +4483,9 @@ impl Frame<'_> {
         if receiver.ty == DataType::Error {
             return Err(());
         }
-        let text = identifier_key(name.first_token_text().unwrap_or_default());
-        if method_of(&receiver.ty, text).is_none() {
+        if method_of(&receiver.ty, text).is_none()
+            || (!named && !matches!(receiver.ty, DataType::Enum(_)))
+        {
             return Ok(None);
         }
         let read = self.read(evaluator, |inner| inner.evaluate_whole(callee.syntax()));

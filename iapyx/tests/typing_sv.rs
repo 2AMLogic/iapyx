@@ -30925,3 +30925,87 @@ fn a_function_that_returns_an_aggregate_is_typed_by_its_return_type() {
     assert_eq!(eval_sv(&scope, "S"), Value::string("aa"));
     assert_eq!(eval_sv(&scope, "L").to_i128(), Some(2));
 }
+
+/// A function that is checked and not run refuses a name alone as one that
+/// runs does: one an untaken arm of a conditional expression calls, and one
+/// an untaken statement calls (IEEE 1800-2017 Annex A.6.10).
+#[test]
+fn a_name_alone_is_refused_in_a_function_that_is_not_called() {
+    const F: &str = "function automatic int f(); int x; x; return 1; endfunction";
+    for source in [
+        format!("module m; {F} localparam int R = 1 ? 4 : f(); endmodule"),
+        format!(
+            "module m; {F} function automatic int g(); if (0) return f(); return 4; endfunction \
+             localparam int R = g(); endmodule"
+        ),
+        format!(
+            "module m; {F} function automatic int g(); int y; if (0) y = f(); return 4; \
+             endfunction localparam int R = g(); endmodule"
+        ),
+        format!("module m; {F} int v = f(); endmodule"),
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        let messages: Vec<_> = diagnostics.all().iter().map(|d| &d.message).collect();
+        assert_eq!(
+            messages,
+            [
+                "`x` is a variable of the function, not a task or a function, \
+              and no statement can call it"
+            ],
+            "{source}"
+        );
+    }
+}
+
+/// `first`, `last` and `num` written as a statement read the declared type of
+/// an enum variable of the module alone, as in an expression; `next`, `prev`
+/// and `name` read its value, which is refused (IEEE 1800-2017 §6.19.5).
+#[test]
+fn enum_methods_of_a_module_variable_as_statements() {
+    let source = |statement: &str| {
+        format!(
+            "module m; typedef enum {{A, B}} e_t; e_t e; \
+             typedef struct {{ e_t item; }} r_t; r_t r; e_t a [2]; \
+             function automatic int f(); {statement} return 1; endfunction \
+             localparam int R = f(); endmodule"
+        )
+    };
+    for statement in [
+        "e.first;",
+        "e.last;",
+        "e.num;",
+        "void'(e.first);",
+        "void'(e.last);",
+        "void'(e.num);",
+        "void'(e.first());",
+        "r.item.num;",
+        "a[0].first;",
+        "if (0) e.num;",
+        "if (0) void'(e.last);",
+    ] {
+        let (scope, diagnostics) = common::module_reporting_sv(&source(statement));
+        assert!(
+            diagnostics.all().is_empty(),
+            "{statement}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(eval_sv(&scope, "R").to_i128(), Some(1), "{statement}");
+    }
+    for statement in [
+        "e.next;",
+        "e.prev;",
+        "e.name;",
+        "void'(e.next);",
+        "void'(e.name);",
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source(statement));
+        assert!(
+            diagnostics
+                .all()
+                .iter()
+                .any(|d| d.message.contains("variable")),
+            "{statement}: {:?}",
+            diagnostics.all()
+        );
+    }
+}

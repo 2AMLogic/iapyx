@@ -8,7 +8,9 @@
   of the scope, in a statement that runs and in one that does not. The
   method is read as the expression it stands in is and its value is done
   without. Verilator 5.054 reads the same function bodies at run time, and
-  Icarus Verilog 13.0 those of `size` of a queue and of a dynamic array.
+  Icarus Verilog 13.0 those of `size` of a queue and of a dynamic array. On an
+  enum variable declared around the function, `e.first;`, `e.last;` and
+  `e.num;` read its declared type alone, as in an expression.
 - A path that is a statement of its own and is one name alone, `s;`, is an
   error at the name where the name is a variable of the function, an
   argument, a `const` variable, a constant or a name of an enum, in a
