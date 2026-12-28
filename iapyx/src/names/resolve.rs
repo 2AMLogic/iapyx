@@ -2360,7 +2360,7 @@ impl Builder {
         self.check_port_dimensions();
         self.resolve_deferred_types();
         self.resolve_type_members();
-        self.check_interface_names();
+        let mut interface_checks = self.check_interface_names();
         self.classify_binds();
         let parameterized = self.resolve_targets();
         self.check_method_lifetimes();
@@ -2382,7 +2382,8 @@ impl Builder {
         }
         self.resolve_configs();
         self.check_wildcard_conflicts();
-        self.check_specialized_receivers();
+        self.check_specialized_receivers(&mut interface_checks);
+        self.report_interface_conflicts(interface_checks);
         self.check_forward_typedefs();
     }
 
@@ -7278,7 +7279,7 @@ impl Builder {
             // the base class whose clause names it (§8.26).
             let mut implemented: Vec<(ElementId, usize)> = Vec::new();
             for (index, &class) in chain.iter().enumerate().rev() {
-                for &(interface, _) in &self.elements[class].implemented {
+                for &(interface, _, _) in &self.elements[class].implemented {
                     if !implemented.iter().any(|&(other, _)| other == interface) {
                         implemented.push((interface, index));
                     }
@@ -7290,8 +7291,8 @@ impl Builder {
                 let own = self.elements[element]
                     .implemented
                     .iter()
-                    .find(|&&(other, _)| other == interface)
-                    .map(|&(_, site)| site);
+                    .find(|&&(other, _, _)| other == interface)
+                    .map(|&(_, _, site)| site);
                 for name in self.interface_prototypes(interface) {
                     let Some(lack) = self.lacks_method(&chain, &name, virtual_class) else {
                         continue;
@@ -7536,24 +7537,22 @@ impl Builder {
         }
         // An interface class inherits from every interface class it extends
         // (§8.26). The cycle check uses every resolved base, even if the
-        // first is unbound.
+        // first is unbound. What `implements` names is kept for the check
+        // that the class has a method for each pure virtual method of the
+        // interface class (§8.26), and with what the clause gives the type
+        // parameters of that class, for the names it inherits in that
+        // specialization.
         if clause == Clause::Extends && first {
             self.elements[element].base = Some(target);
             self.elements[element].base_arguments = arguments;
         } else if clause == Clause::Extends && interface {
-            let further = &mut self.elements[element].further_bases;
-            if !further.iter().any(|&(base, _)| base == target) {
-                further.push((target, arguments));
-            }
-        }
-        // What `implements` names is kept for the check that the class has
-        // a method for each pure virtual method of the interface class
-        // (§8.26).
-        if clause == Clause::Implements && target_interface {
-            let implemented = &mut self.elements[element].implemented;
-            if !implemented.iter().any(|&(other, _)| other == target) {
-                implemented.push((target, range));
-            }
+            self.elements[element]
+                .further_bases
+                .push((target, arguments));
+        } else if clause == Clause::Implements && target_interface {
+            self.elements[element]
+                .implemented
+                .push((target, arguments, range));
         }
         // Only what `extends` names closes a cycle of base classes.
         (clause == Clause::Extends).then_some((target, last.node.text_range()))
@@ -7978,6 +7977,10 @@ impl Builder {
             PROPERTY_IF if is_constraint_foreach(&child) => {
                 let inner = self.constraint_loop(scope, file, &child);
                 queue(pending, inner, child);
+            }
+            TYPE_EXPR if self.wildcard_uses.is_none() => {
+                self.read_type_operand(scope, file, &child);
+                queue(pending, scope, child);
             }
             UNPACKED_DIMENSION => {
                 if let Some(path) = dimension_path(&child) {
@@ -11253,13 +11256,27 @@ impl Builder {
         let Some(arg) = list.child_node(ARG) else {
             return;
         };
-        if Self::type_data(&arg).is_some_and(|ty| ty.child_node(CLASS_TYPE).is_some()) {
-            if let Some(ty) = self.check_type_value(scope, file, &arg) {
-                self.class_type_uses
-                    .insert(source_loc(file, &arg), (scope, ty));
+        self.read_type_operand(scope, file, &arg);
+    }
+
+    /// Both a type reference (§6.23) and a type-query system call (§20.6)
+    /// admit a data type or an expression in the scope of the operand.
+    fn read_type_operand(&mut self, scope: ScopeId, file: FileId, operand: &SyntaxNode) {
+        let at = source_loc(file, operand);
+        if self
+            .class_type_uses
+            .get(&at)
+            .is_some_and(|(read_in, _)| *read_in == scope)
+        {
+            return;
+        }
+        if Self::type_data(operand).is_some_and(|ty| ty.child_node(CLASS_TYPE).is_some()) {
+            if let Some(ty) = self.check_type_value(scope, file, operand) {
+                self.class_type_uses.insert(at, (scope, ty));
             }
-        } else if let Some(path) = ast::Arg::from_syntax(arg)
-            .expr()
+        } else if let Some(path) = operand
+            .child_node(EXPR)
+            .and_then(ast::expr_of)
             .and_then(|expr| expression_path(&expr))
         {
             self.actual_uses
@@ -11677,7 +11694,26 @@ impl Builder {
         file: FileId,
         argument: &SyntaxNode,
     ) -> Option<TypeActual> {
+        // A type reference with a data-type operand denotes that very type
+        // (§6.23). Preserve the operand's actuals when this argument is
+        // forwarded through another class or module parameter.
         let data_type = Self::type_data(argument);
+        let query = argument
+            .child_node(EXPR)
+            .or_else(|| {
+                data_type
+                    .clone()
+                    .filter(|ty| ty.child_node(DIMENSION).is_none())
+            })
+            .and_then(|parent| parent.child_node(TYPE_EXPR));
+        if let Some(query) = query.filter(|query| Self::type_data(query).is_some()) {
+            let actual = self.type_override(scope, file, &query)?;
+            if let TypeActual::Read(ty) = &actual {
+                self.class_type_uses
+                    .insert(source_loc(file, &query), (scope, ty.clone()));
+            }
+            return Some(actual);
+        }
         let actual = match self.type_actual_path(file, argument) {
             Ok(Some(path)) => path,
             Ok(None) => {

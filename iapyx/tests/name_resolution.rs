@@ -21137,6 +21137,103 @@ module top; C#(1) c = new; initial $display(c.f()); endmodule",
 }
 
 #[test]
+fn unrelated_interface_names_do_not_require_recursive_member_checks() {
+    let recursive = "class C #(int N=0); C#((N+1)%300) next; endclass";
+    let top = "module top; C#(0) c; endmodule";
+    clean(&resolve(&format!(
+        "interface class Tag; endclass\n{recursive}\n{top}"
+    )));
+    // Multiple bases with no inherited names need no specialization check,
+    // even if the recursive class itself implements the interface.
+    clean(&resolve(&format!(
+        "interface class A; endclass\ninterface class B; endclass\n\
+         interface class Tag extends A, B; endclass\n\
+         class C #(int N=0) implements Tag; C#((N+1)%300) next; endclass\n{top}"
+    )));
+    // Even when a separate interface specialization needs checking, the
+    // recursive class supplies none of its arguments.
+    clean(&with_specialization_collision(&format!(
+        "{recursive}\nmodule top; C#(0) c; B#(bit) b; endmodule"
+    )));
+}
+
+#[test]
+fn recursive_interface_checks_follow_the_arguments_that_can_change() {
+    let wrap = "class Wrap #(type X=int); endclass";
+    clean(&with_specialization_collision(&format!(
+        "{wrap}
+         class C #(int N=0); C#((N+1)%300) next; Wrap#(int) w; endclass
+         module top; C#(0) c; Wrap#(B#(bit)) other; endmodule"
+    )));
+    for interface in ["B#(T)", "Fixed", "WithUnused#(N)", "Mixed#(T,N)"] {
+        clean(&with_specialization_collision(&format!(
+            "interface class L extends Base#(bit); endclass
+             interface class R extends Base#(bit); endclass
+             interface class Fixed extends L, R; endclass
+             interface class WithUnused #(int X) extends L, R; endclass
+             interface class Mixed #(type U=bit, int X=0) extends Base#(U), R; endclass
+             class C #(int N=0, type T=bit) implements {interface}; C#((N+1)%300,T) next; endclass
+             module top; C#(0) c; endmodule"
+        )));
+    }
+}
+
+/// Each revisit names a larger type, so following 256 of them would not finish.
+#[test]
+fn recursive_specializations_stop_following_a_growing_type_argument() {
+    let wrap = "class Wrap #(type X=int); endclass
+                class Pair #(type L=int, type R=int); endclass";
+    for actual in ["Wrap#(X)", "Wrap#(Wrap#(Wrap#(Wrap#(X))))", "Pair#(X, X)"] {
+        clean(&with_specialization_collision(&format!(
+            "{wrap}
+             class C #(type X=int); C#({actual}) next; endclass
+             module top; C#(int) c; B#(bit) b; endmodule"
+        )));
+    }
+    let design = resolve(&format!(
+        "{wrap}
+         class C #(type X=int); local static int s;
+           C#(Wrap#(Wrap#(Wrap#(X)))) next;
+           function int f(); return C#(X)::s; endfunction
+         endclass
+         module top; C#(int) c; endmodule"
+    ));
+    one_error(
+        &design,
+        &[
+            "cannot finish checking member access in class `C`",
+            "recursive class references give type arguments that grow past 64 types",
+        ],
+    );
+}
+
+#[test]
+fn a_recursive_caller_reports_a_limit_for_interface_names_that_depend_on_it() {
+    // The first unequal base arguments would be selected beyond the limit.
+    for implementation in [
+        "implements B#(N>=290)",
+        "extends Parent#(N>=290)",
+        "implements Wrap#(B#(N>=290))",
+    ] {
+        let design = resolve(&format!(
+            "interface class Base #(int P=0); typedef int t; endclass
+             interface class B #(int V=0) extends Base#(V), Base#(0); endclass
+             interface class Wrap #(type T=int); endclass
+             class Parent #(int X=0) implements B#(X); endclass
+             class C #(int N=0) {implementation}; C#((N+1)%300) next; endclass
+             module top; C#(0) c; endmodule"
+        ));
+        one_error(
+            &design,
+            &[
+                "cannot finish checking inherited interface names in class `C`",
+                "recursive class references exceed 256 distinct specializations",
+            ],
+        );
+    }
+}
+
+#[test]
 fn hidden_members_use_the_specialization_forwarded_by_each_caller() {
     let class = "class C #(int P); local static int s;
   static function int f(); return C#(2)::s; endfunction
@@ -35143,9 +35240,10 @@ fn specializations_are_told_apart_through_a_typedef_a_class_and_a_dimensioned_ty
 #[test]
 fn a_type_parameter_of_the_element_an_interface_class_is_declared_in_tells_nothing_apart() {
     // Each instantiation of the element gives its type parameter a type
-    // (§6.20.3), and the collision is read before any does: a base given the
-    // parameter is not told from a base given a type, so no instantiation
-    // that makes the two one is refused.
+    // (§6.20.3), and the declaration is read before any does: a base given
+    // the parameter is not told from a base given a type, so no
+    // instantiation that makes the two one is refused. The instantiation is
+    // read after, so one that makes them two is reported in it.
     let in_module = |first: &str, second: &str, given: &str| {
         resolve(&format!(
             "interface class Base #(type T = int); typedef int t; endclass\nmodule m #(type P = int);\n  interface class E1 extends Base{first}; endclass\n  interface class E2 extends Base{second}; endclass\n  interface class E3 extends E1, E2; endclass\nendmodule\nmodule top; m #(.P({given})) u(); endmodule\n"
@@ -35153,6 +35251,28 @@ fn a_type_parameter_of_the_element_an_interface_class_is_declared_in_tells_nothi
     };
     clean(&in_module("#(P)", "#(bit)", "bit"));
     clean(&in_module("#(P)", "#(P)", "logic"));
+    // `P` given `logic` makes `Base#(P)` another specialization than
+    // `Base#(bit)`, and `E3` inherits `T` from both.
+    reports(
+        &in_module("#(P)", "#(bit)", "logic"),
+        &[
+            "5:19: error: interface class `E3` inherits `T` from two specializations of interface class `Base`, and declares no parameter or type `T` to override them (§8.26.6.2, §8.26.6.3)",
+            "5:19: error: interface class `E3` inherits `t` from two specializations of interface class `Base`, and declares no parameter or type `t` to override them (§8.26.6.2, §8.26.6.3)",
+        ],
+    );
+    // An interface's own parameter stays unbound when reading its enclosing
+    // module. Equal instance bindings share a reading; distinct ones still
+    // select distinct bases.
+    reports(
+        &resolve(
+            "interface class Base #(type T=int); endclass
+module m #(type P=int);
+  interface class B #(type U=int) extends Base#(P), Base#(bit); endclass
+endmodule
+module top; m #(bit) a(); m #(bit) b(); m #(logic) c(); m #(logic) d(); endmodule",
+        ),
+        &["3:19: error: interface class `B` inherits `T` from two specializations"],
+    );
     // Two types written in the clause are told apart, whatever the
     // instantiation gives the parameter.
     reports(
@@ -35162,6 +35282,39 @@ fn a_type_parameter_of_the_element_an_interface_class_is_declared_in_tells_nothi
             "`E3` inherits `t` from two specializations of interface class `Base`, and declares no parameter or type `t` to override them (§8.26.6.2, §8.26.6.3)",
         ],
     );
+}
+
+#[test]
+fn instance_value_parameters_reach_every_path_to_an_interface_base() {
+    for extra in ["", ", type Unused=bit"] {
+        for (intermediate, bases) in [
+            ("", "Base#(P), Base#(0)"),
+            (
+                "interface class L extends Base#(P); endclass
+              interface class R extends Base#(0); endclass",
+                "L, R",
+            ),
+        ] {
+            let program = |value| {
+                resolve(&format!(
+                    "interface class Base #(int V=0); typedef int t; endclass
+                 module m #(int P=7{extra});
+                   {intermediate}
+                   interface class E extends {bases}; endclass
+                 endmodule
+                 module top; m #({value}) u(); endmodule"
+                ))
+            };
+            clean(&program(0));
+            reports(
+                &program(1),
+                &[
+                    "interface class `E` inherits `V` from two specializations",
+                    "interface class `E` inherits `t` from two specializations",
+                ],
+            );
+        }
+    }
 }
 
 #[test]
@@ -35238,4 +35391,235 @@ fn a_collision_that_arises_in_one_specialization_of_a_generic_interface_class_is
         "interface class B #(type U = int) extends Base#(U), Base#(bit); typedef U T; typedef int t; endclass",
         "interface class C extends B#(logic); endclass",
     ]));
+}
+
+/// The two reports of a collision in `B#(logic)`, a specialization of
+/// `interface class B #(type U = int) extends Base#(U), Base#(bit)`, at the
+/// name of `B` on line 2.
+const USED_SPECIALIZATION_COLLISION: [&str; 2] = [
+    "2:17: error: interface class `B` inherits `T` from two specializations of interface class `Base`, and declares no parameter or type `T` to override them (§8.26.6.2, §8.26.6.3)",
+    "2:17: error: interface class `B` inherits `t` from two specializations of interface class `Base`, and declares no parameter or type `t` to override them (§8.26.6.2, §8.26.6.3)",
+];
+
+/// A design of `Base` and `B`, the two interface classes of
+/// `USED_SPECIALIZATION_COLLISION`, followed by `items`.
+fn with_specialization_collision(items: &str) -> Design {
+    resolve(&format!(
+        "interface class Base #(type T = int); typedef int t; endclass\ninterface class B #(type U = int) extends Base#(U), Base#(bit); endclass\n{items}\n"
+    ))
+}
+
+#[test]
+fn a_collision_in_a_specialization_of_an_interface_class_is_read_where_the_design_uses_it() {
+    // §8.26.6.2, §8.26.6.3: `B#(logic)` inherits `T` from two
+    // specializations of `Base` and shall override it, whoever names that
+    // specialization. The declaration of the generic class does not say
+    // which specializations the design uses, so the collision is read
+    // where one is used, and reported at `B` once, as it is where a class
+    // extends it.
+    let in_top =
+        |body: &str| with_specialization_collision(&format!("module top; {body} endmodule"));
+    // A handle names the specialization, and a handle of the default one
+    // does, as `extends B` does. Two that have the collision report it once.
+    for body in ["B#(logic) b;", "B b;", "B#(logic) a; B#(reg) b;"] {
+        reports(&in_top(body), &USED_SPECIALIZATION_COLLISION);
+    }
+    clean(&in_top("B#(bit) b;"));
+    // A typedef, a handle declared in a class and one declared in a package
+    // name it.
+    reports(
+        &with_specialization_collision("typedef B#(logic) BL;"),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    reports(
+        &with_specialization_collision("class C; B#(logic) b; endclass"),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    reports(
+        &with_specialization_collision("package pk; B#(logic) b; endpackage"),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    // A typed constructor call names it, beside its own refusal (§8.26.5).
+    reports(
+        &in_top("initial begin void'(B#(logic)::new()); end"),
+        &[
+            USED_SPECIALIZATION_COLLISION[0],
+            USED_SPECIALIZATION_COLLISION[1],
+            "`B#(logic)::new` constructs an object of the interface class `B`; an object of an interface class shall not be constructed (§8.26.5, §8.8)",
+        ],
+    );
+    // Once, where a class extends the specialization and a handle names it.
+    reports(
+        &with_specialization_collision(
+            "interface class C extends B#(logic); endclass\nmodule top; B#(logic) b; endmodule",
+        ),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    // The specialization of a generic class names it: read in each one the
+    // design uses.
+    let generic = "class C #(type V = int); B#(V) b; endclass";
+    reports(
+        &with_specialization_collision(&format!("{generic}\nmodule top; C#(logic) c; endmodule")),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    clean(&with_specialization_collision(&format!(
+        "{generic}\nmodule top; C#(bit) c; endmodule"
+    )));
+    // Once, where the design uses both.
+    reports(
+        &with_specialization_collision(&format!(
+            "{generic}\nmodule top; C#(logic) a; C#(bit) b; endmodule"
+        )),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    // What `B` declares of the name overrides the collision.
+    clean(&resolve(
+        "interface class Base #(type T = int); typedef int t; endclass\ninterface class B #(type U = int) extends Base#(U), Base#(bit); typedef U T; typedef int t; endclass\nmodule top; B#(logic) b; endmodule\n",
+    ));
+}
+
+#[test]
+fn a_specialization_an_implements_clause_names_is_read_in_each_specialization_of_its_class() {
+    // §8.26.6.2, §8.26.6.3: what an `implements` clause names is a
+    // specialization of the interface class, whose collision is its own,
+    // read where the clause is. A generic class names one specialization
+    // per its own, so nothing is read until the design uses one, and a class
+    // in a module with a type parameter names one per instantiation
+    // (§6.20.3).
+    reports(
+        &with_specialization_collision(
+            "class D implements B#(logic); endclass\nmodule top; endmodule",
+        ),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    clean(&with_specialization_collision(
+        "class D implements B#(bit); endclass\nmodule top; endmodule",
+    ));
+    // A virtual class implements it alike, and a subclass through its base.
+    reports(
+        &with_specialization_collision(
+            "virtual class D implements B#(logic); endclass\nmodule top; endmodule",
+        ),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    reports(
+        &with_specialization_collision(
+            "class D implements B#(logic); endclass\nclass E extends D; endclass\nmodule top; E e; endmodule",
+        ),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    let generic = "class D #(type V = int) implements B#(V); endclass";
+    clean(&with_specialization_collision(generic));
+    reports(
+        &with_specialization_collision(&format!("{generic}\nmodule top; D#(logic) d; endmodule")),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    clean(&with_specialization_collision(&format!(
+        "{generic}\nmodule top; D#(bit) d; endmodule"
+    )));
+    let in_module = |given: &str| {
+        with_specialization_collision(&format!(
+            "module m #(type P = int); class D implements B#(P); endclass endmodule\nmodule top; m #(.P({given})) u(); endmodule"
+        ))
+    };
+    reports(&in_module("logic"), &USED_SPECIALIZATION_COLLISION);
+    clean(&in_module("bit"));
+}
+
+#[test]
+fn a_type_reference_discovers_its_class_operand_in_the_use_site_scope() {
+    for item in [
+        "typedef type(B#(T)) Alias; Alias h;",
+        "type(B#(T)) h;",
+        "class D implements W#(type(B#(T))); endclass",
+    ] {
+        let program = |ty| {
+            with_specialization_collision(&format!(
+                "interface class W #(type X=int); endclass
+             module m #(type T=bit); {item} endmodule
+             module top; m #({ty}) u(); endmodule"
+            ))
+        };
+        clean(&program("bit"));
+        reports(&program("logic"), &USED_SPECIALIZATION_COLLISION);
+    }
+    reports(
+        &with_specialization_collision("module top; type(B) h; endmodule"),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    // The class operand is also the type supplied to the formal. Forwarding
+    // that formal can select a different interface specialization.
+    reports(
+        &with_specialization_collision(
+            "class Leaf #(type X=int); endclass
+             class D #(type X=bit) implements B#(X); endclass
+             module top; D#(type(Leaf#(bit))) d; endmodule",
+        ),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+}
+
+#[test]
+fn every_implements_entry_selects_its_own_specialization() {
+    for interfaces in ["B#(bit), B#(logic)", "B#(logic), B#(bit)"] {
+        reports(
+            &with_specialization_collision(&format!("class D implements {interfaces}; endclass")),
+            &USED_SPECIALIZATION_COLLISION,
+        );
+    }
+}
+
+#[test]
+fn additional_bases_of_an_interface_keep_each_specialization() {
+    for bases in ["Base#(bit), Base#(logic)", "Base#(logic), Base#(bit)"] {
+        let design = interface_classes(&[
+            "interface class Base #(type T=int); endclass",
+            "interface class Tag; endclass",
+            &format!("interface class B extends Tag, {bases}; endclass"),
+        ]);
+        reports(
+            &design,
+            &["3:17: error: interface class `B` inherits `T` from two specializations"],
+        );
+    }
+}
+
+#[test]
+fn an_implemented_interface_discovers_specializations_in_its_actuals_and_body() {
+    for (body, actual) in [("", "B#(V)"), ("typedef B#(X) Alias;", "V")] {
+        let classes = format!(
+            "interface class W #(type X=int); {body} endclass\n\
+             class D #(type V=int) implements W#({actual}); endclass"
+        );
+        clean(&with_specialization_collision(&classes));
+        clean(&with_specialization_collision(&format!(
+            "{classes}\nmodule top; D#(bit) d; endmodule"
+        )));
+        reports(
+            &with_specialization_collision(&format!(
+                "{classes}\nmodule top; D#(logic) d; endmodule"
+            )),
+            &USED_SPECIALIZATION_COLLISION,
+        );
+        let concrete = format!(
+            "interface class W #(type X=int); {body} endclass\n\
+             class D implements W#({}); endclass",
+            actual.replace('V', "logic"),
+        );
+        reports(
+            &with_specialization_collision(&concrete),
+            &USED_SPECIALIZATION_COLLISION,
+        );
+    }
+}
+
+#[test]
+fn implemented_interfaces_use_the_inherited_and_enclosing_class_arguments() {
+    for class in [
+        "class Parent #(type X=bit); endclass\nclass D extends Parent#(V) implements B#(X); endclass",
+        "class Outer #(type X=bit); class D implements B#(X); endclass endclass\nmodule top; Outer#(V) o; endmodule",
+    ] {
+        reports(&with_specialization_collision(&class.replace('V', "logic")), &USED_SPECIALIZATION_COLLISION);
+        clean(&with_specialization_collision(&class.replace('V', "bit")));
+    }
 }

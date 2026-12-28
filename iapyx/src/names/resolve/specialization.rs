@@ -2,6 +2,7 @@
 //! access depend on the selected specialization (§8.10, §8.18, §8.25). The method
 //! body is resolved once. Its handles can be declared later or in another file.
 
+use super::interface_names::InterfaceChecks;
 use super::{
     lookup, path, ArrayShape, Builder, Callees, ClassArgument, ClassBindings, Cursor, ElementId,
     FileId, HeldArgument, HeldAssignments, InstanceId, ResultReceiver, ResultTail, ScopeId,
@@ -21,6 +22,121 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 // Recursive qualifiers can produce an unbounded sequence of distinct classes.
 // Independent uses and acyclic forwarding chains do not consume this budget.
 const MAX_RECURSIVE_SPECIALIZATIONS: usize = 256;
+// `C#(Wrap#(T)) next` in `C` gives each revisit a larger type argument, and
+// each comparison and substitution walks all of it. Stop once a revisit's
+// arguments grow past this many types, well before the count above would.
+const MAX_RECURSIVE_TYPE_ARGUMENTS: usize = 64;
+
+pub(super) type ClassUses = BTreeMap<ElementId, Vec<ClassBindings>>;
+
+/// A concrete use is checked normally. At the recursion limit, continue
+/// from that particular use with the varying arguments unknown. Keep those
+/// contexts separate: they describe which checks are still outstanding.
+#[derive(Clone, Copy)]
+enum Discovery {
+    Concrete(usize),
+    AfterLimit(ElementId),
+}
+
+#[derive(Default)]
+struct ReceiverSpecializations {
+    uses: ClassUses,
+    after_limit: BTreeMap<ElementId, ClassUses>,
+    member_reads: BTreeSet<ElementId>,
+    /// Classes cut off because their type arguments kept growing.
+    growing: BTreeSet<ElementId>,
+}
+
+/// How many types the arguments of a specialization name, nested ones and
+/// associative index types included.
+fn type_arguments(bindings: &[(SymbolId, ClassArgument)]) -> usize {
+    fn types(reference: &TypeRef) -> usize {
+        let indices = reference
+            .shape
+            .unpacked
+            .iter()
+            .map(|dimension| match dimension {
+                UnpackedDimension::IndexType(index) => types(index),
+                _ => 1,
+            });
+        1 + indices.sum::<usize>() + type_arguments(&reference.arguments)
+    }
+    bindings
+        .iter()
+        .filter_map(|(_, argument)| argument.as_type())
+        .map(types)
+        .sum()
+}
+
+impl ReceiverSpecializations {
+    fn for_member_check(&mut self, class: ElementId) -> Option<&[ClassBindings]> {
+        let uses = self.uses.get(&class)?;
+        if !self.after_limit.is_empty() {
+            self.member_reads.insert(class);
+        }
+        Some(uses)
+    }
+}
+
+/// Keep bindings shared by successive visits to a recursive class. A type
+/// can keep its declaration while an argument inside it changes, as in
+/// `Wrapper#(C#(N))`. Each revisit can only forget more of the prior type.
+fn common_bindings(
+    previous: &[(SymbolId, ClassArgument)],
+    next: &[(SymbolId, ClassArgument)],
+) -> ClassBindings {
+    let mut common: ClassBindings = previous
+        .iter()
+        .map(|(id, before)| {
+            let after = next
+                .iter()
+                .find(|(other, _)| other == id)
+                .map(|(_, arg)| arg);
+            let common = match (before, after) {
+                (_, Some(after)) if before == after => before.clone(),
+                (ClassArgument::Type(a), Some(ClassArgument::Type(b)))
+                    if a.name == b.name && a.shape == b.shape =>
+                {
+                    ClassArgument::Type(TypeRef {
+                        name: a.name.clone(),
+                        shape: a.shape.clone(),
+                        arguments: common_bindings(&a.arguments, &b.arguments),
+                    })
+                }
+                _ => ClassArgument::Type(TypeRef::unknown()),
+            };
+            (*id, common)
+        })
+        .collect();
+    // A missing binding on either path cannot select a declaration default
+    // on behalf of both paths.
+    for (id, _) in next {
+        if !previous.iter().any(|(other, _)| other == id) {
+            common.push((*id, ClassArgument::Type(TypeRef::unknown())));
+        }
+    }
+    common
+}
+
+/// Relation between specialization arguments (§8.25.1). Across a parameter
+/// list one known difference decides, otherwise an unresolved argument keeps
+/// the comparison open.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum TypeRelation {
+    Same,
+    Unresolved,
+    Different,
+}
+
+impl TypeRelation {
+    fn from_equal(equal: bool) -> Self {
+        if equal {
+            Self::Same
+        } else {
+            Self::Different
+        }
+    }
+}
 
 /// The packed dimensions of a type already evaluated by elaboration.
 fn resolved_packed_dimensions(mut ty: &DataType) -> Vec<PackedDimension> {
@@ -249,40 +365,73 @@ impl Builder {
             .filter_map(|id| self.scopes[id].element)
     }
 
-    pub(super) fn check_specialized_receivers(&mut self) {
+    pub(super) fn check_specialized_receivers(&mut self, interface_checks: &mut InterfaceChecks) {
         let members = std::mem::take(&mut self.scoped_members);
+        let check_interfaces = !interface_checks.conditional.is_empty();
         if members.is_empty()
             && self.dependent_members.is_empty()
             && self.dependent_news.is_empty()
             && self.dependent_scopes.is_empty()
             && self.dependent_bases.is_empty()
+            && !check_interfaces
         {
             return;
         }
-        let mut incomplete = BTreeSet::new();
-        let specializations = self.receiver_specializations(&mut incomplete);
+        let mut discovered = self.receiver_specializations();
+        let interface_limits: BTreeSet<_> = discovered
+            .after_limit
+            .iter()
+            .filter(|(_, uses)| check_interfaces && self.has_unfinished_interface_check(uses))
+            .map(|(&class, _)| class)
+            .collect();
         for (at, member) in members {
             let mismatched = if !self.in_generic_class(self.elements[member.receiver].scope) {
                 self.concrete_class_bindings(member.receiver)
                     .any(|(_, args)| self.selects_other(&member, &args))
             } else {
-                specializations
-                    .get(&member.receiver)
+                discovered
+                    .for_member_check(member.receiver)
                     .is_some_and(|uses| uses.iter().any(|args| self.selects_other(&member, args)))
             };
             if mismatched {
-                incomplete.remove(&member.receiver);
+                discovered.after_limit.remove(&member.receiver);
                 self.report_other_specialization(at, member);
             }
         }
-        self.check_dependent_uses(&specializations);
-        self.check_dependent_bases(&specializations);
-        for class in incomplete {
+        self.check_dependent_uses(&mut discovered);
+        self.check_dependent_bases(&mut discovered);
+        let member_limits: BTreeSet<_> = discovered
+            .after_limit
+            .iter()
+            .filter(|(_, uses)| {
+                uses.keys()
+                    .any(|class| discovered.member_reads.contains(class))
+            })
+            .map(|(&class, _)| class)
+            .collect();
+        if check_interfaces {
+            self.check_used_interface_names(&discovered.uses, interface_checks);
+        }
+        for &class in member_limits.union(&interface_limits) {
+            let check = if member_limits.contains(&class) {
+                "member access"
+            } else {
+                "inherited interface names"
+            };
             let declaration = &self.elements[class];
-            self.error(declaration.file, declaration.node.text_range(), format!(
-                "cannot finish checking member access in class `{}`: recursive class references exceed {MAX_RECURSIVE_SPECIALIZATIONS} distinct specializations",
-                declaration.name
-            ));
+            let limit = if discovered.growing.contains(&class) {
+                format!("give type arguments that grow past {MAX_RECURSIVE_TYPE_ARGUMENTS} types")
+            } else {
+                format!("exceed {MAX_RECURSIVE_SPECIALIZATIONS} distinct specializations")
+            };
+            self.error(
+                declaration.file,
+                declaration.node.text_range(),
+                format!(
+                    "cannot finish checking {check} in class `{}`: recursive class references {limit}",
+                    declaration.name
+                ),
+            );
         }
     }
 
@@ -421,7 +570,7 @@ impl Builder {
     fn used_specializations(
         &self,
         scope: ScopeId,
-        found: &BTreeMap<ElementId, Vec<ClassBindings>>,
+        found: &mut ReceiverSpecializations,
         mut read: impl FnMut(Option<InstanceId>, &ClassBindings),
     ) {
         if !self.in_generic_class(scope) {
@@ -446,7 +595,7 @@ impl Builder {
         // the outside in, where its type arguments are bound.
         let mut derived = Vec::new();
         for class in self.lexical_classes(scope) {
-            if let Some(uses) = found.get(&class) {
+            if let Some(uses) = found.for_member_check(class) {
                 for bindings in uses {
                     if derived.is_empty() {
                         read(None, bindings);
@@ -477,7 +626,7 @@ impl Builder {
     /// written in that the design uses. A specialization whose type lacks
     /// the member or hides it is reported, once for each distinct report; a
     /// class no specialization of which is used is not read.
-    fn check_dependent_uses(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
+    fn check_dependent_uses(&mut self, found: &mut ReceiverSpecializations) {
         let mut targets = BTreeMap::new();
         for (at, member) in std::mem::take(&mut self.dependent_members) {
             let mut reported = BTreeSet::new();
@@ -774,7 +923,7 @@ impl Builder {
     /// that definition in its own instances: the reference in the scope of
     /// each has what the path names there, and what two of them report
     /// alike is said once.
-    fn check_dependent_scopes(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
+    fn check_dependent_scopes(&mut self, found: &mut ReceiverSpecializations) {
         let mut targets = HashMap::new();
         // What the scopes read before this one reported of the path written
         // at the same place.
@@ -976,7 +1125,7 @@ impl Builder {
     /// interface class or a non-class type, including an array of class
     /// handles (§7.4), is reported at the parameter. Each distinct
     /// diagnostic is reported once. Unused specializations are not checked.
-    fn check_dependent_bases(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
+    fn check_dependent_bases(&mut self, found: &mut ReceiverSpecializations) {
         for base in std::mem::take(&mut self.dependent_bases) {
             let mut readings = Vec::new();
             self.used_specializations(self.elements[base.element].scope, found, |_, enclosing| {
@@ -1562,10 +1711,7 @@ impl Builder {
 
     /// Start with class uses outside generic classes. A use inside a generic
     /// class only becomes a receiver once the caller supplies its arguments.
-    fn receiver_specializations(
-        &self,
-        incomplete: &mut BTreeSet<ElementId>,
-    ) -> BTreeMap<ElementId, Vec<ClassBindings>> {
+    fn receiver_specializations(&self) -> ReceiverSpecializations {
         let declarations = self
             .named_types
             .iter()
@@ -1575,23 +1721,47 @@ impl Builder {
             .class_type_uses
             .values()
             .map(|(scope, ty)| (*scope, ty));
-        let bases: Vec<_> = self
-            .elements
-            .iter()
-            .filter(|element| !self.in_generic_class(element.scope))
-            .filter_map(|element| {
-                let base = element.base?;
-                let symbol = self.class_symbol(self.elements[base].scope)?;
-                Some((
-                    element.scope,
-                    TypeRef {
-                        shape: Default::default(),
-                        name: TypeName::Symbol(symbol),
-                        arguments: element.base_arguments.clone(),
-                    },
-                ))
-            })
-            .collect();
+        let mut headers = Vec::new();
+        // A concrete nested class belongs to each specialization of its
+        // enclosing class (§8.23), even without a handle of its own.
+        let mut nested: BTreeMap<ElementId, Vec<ElementId>> = BTreeMap::new();
+        for (id, element) in self.elements.iter().enumerate() {
+            if element.kind != ElementKind::Class {
+                continue;
+            }
+            let generic = self.in_generic_class(element.scope);
+            if generic && self.class_parameters(id).is_empty() {
+                if let Some(parent) = self.lexical_classes(element.scope).nth(1) {
+                    nested.entry(parent).or_default().push(id);
+                }
+            }
+            // A receiver already carries its first base's bindings. A
+            // concrete class also selects that base without a handle.
+            let first = element
+                .base
+                .filter(|_| !generic)
+                .map(|base| (base, &element.base_arguments));
+            let further = element
+                .further_bases
+                .iter()
+                .map(|(base, args)| (*base, args));
+            let implemented = element
+                .implemented
+                .iter()
+                .map(|(interface, args, _)| (*interface, args));
+            for (target, arguments) in first.into_iter().chain(further).chain(implemented) {
+                if let Some(symbol) = self.class_symbol(self.elements[target].scope) {
+                    headers.push((
+                        element.scope,
+                        TypeRef {
+                            shape: Default::default(),
+                            name: TypeName::Symbol(symbol),
+                            arguments: arguments.clone(),
+                        },
+                    ));
+                }
+            }
+        }
         // A module's selected type actual is also a concrete use, even
         // when the module declares no value of the type.
         let module_parameters: Vec<_> = self
@@ -1618,7 +1788,7 @@ impl Builder {
         let mut roots: BTreeMap<ScopeId, Vec<&TypeRef>> = BTreeMap::new();
         let mut dependent: BTreeMap<ElementId, Vec<&TypeRef>> = BTreeMap::new();
         for (scope, ty) in declarations.chain(type_uses).chain(
-            bases
+            headers
                 .iter()
                 .chain(&module_parameters)
                 .map(|(scope, ty)| (*scope, ty)),
@@ -1641,57 +1811,107 @@ impl Builder {
         for (scope, uses) in roots {
             // Class discovery needs each specialization only once, even if
             // many instances supply the same arguments.
-            let mut seen = Vec::new();
-            for (_, enclosing) in self.instance_parameter_bindings(scope) {
-                if seen.contains(&enclosing) {
-                    continue;
+            let class = self.lexical_classes(scope).next();
+            for mut enclosing in self.distinct_instance_bindings(scope) {
+                if let Some(class) = class {
+                    enclosing = self.specialization_bindings(class, &[], &enclosing);
                 }
                 for ty in &uses {
                     if let Some(receiver) = self.concrete_receiver(ty, &enclosing) {
-                        pending.push_back((receiver, pending.len(), Vec::new()));
+                        pending.push_back((
+                            receiver,
+                            Discovery::Concrete(pending.len()),
+                            Vec::new(),
+                        ));
                     }
                 }
-                seen.push(enclosing);
             }
         }
-        let mut found: BTreeMap<ElementId, Vec<ClassBindings>> = BTreeMap::new();
+        let mut found = ReceiverSpecializations::default();
         let mut recursive_expansions = BTreeMap::new();
-        while let Some(((class, bindings), root, callers)) = pending.pop_front() {
-            // The inherited body sees the bindings supplied by 'extends'.
-            let mut bases = BTreeSet::new();
-            let mut current = Some(class);
-            while let Some(caller) = current {
-                if !bases.insert(caller) {
-                    break;
-                }
-                let contexts = found.entry(caller).or_default();
-                current = self.elements[caller].base;
-                if contexts.contains(&bindings) {
-                    continue;
-                }
-                contexts.push(bindings.clone());
-                // A recursive qualifier such as C#(P+1) can introduce an
-                // unbounded set of receivers. Bound only recursive expansion,
-                // so even a long chain of distinct forwarding classes is read.
-                if callers.contains(&caller) {
-                    let count = recursive_expansions.entry((root, caller)).or_insert(0);
-                    if *count >= MAX_RECURSIVE_SPECIALIZATIONS {
-                        incomplete.insert(caller);
+        // Finish the concrete queue first so a use supplied by a different
+        // root can also discharge work reachable from a cutoff.
+        let mut cutoffs = VecDeque::new();
+        while let Some(((class, mut bindings), discovery, path)) =
+            pending.pop_front().or_else(|| cutoffs.pop_front())
+        {
+            let previous: Option<usize> = path
+                .iter()
+                .rev()
+                .find(|(caller, _)| *caller == class)
+                .map(|&(_, index)| index);
+            let contexts = match discovery {
+                Discovery::Concrete(root) => {
+                    let contexts = found.uses.entry(class).or_default();
+                    if contexts.contains(&bindings) {
                         continue;
                     }
-                    *count += 1;
-                }
-                let mut path = callers.clone();
-                path.push(caller);
-                // Type actuals themselves select specializations (e.g.
-                // Outer#(Box#(Hidden))), including inherited and default
-                // actuals. Process them through the same bounded queue.
-                let actuals = bindings.iter().filter_map(|(_, arg)| arg.as_type());
-                let uses = dependent.get(&caller).into_iter().flatten().copied();
-                for ty in uses.chain(actuals) {
-                    if let Some(receiver) = self.concrete_receiver(ty, &bindings) {
-                        pending.push_back((receiver, root, path.clone()));
+                    if let Some(index) = previous {
+                        let count = recursive_expansions.entry((root, class)).or_insert(0);
+                        let size = type_arguments(&bindings);
+                        let growing = size > MAX_RECURSIVE_TYPE_ARGUMENTS
+                            && size > type_arguments(&contexts[index]);
+                        if growing || *count >= MAX_RECURSIVE_SPECIALIZATIONS {
+                            if growing {
+                                found.growing.insert(class);
+                            }
+                            let remaining = common_bindings(&contexts[index], &bindings);
+                            contexts.push(bindings);
+                            cutoffs.push_back((
+                                (class, remaining),
+                                Discovery::AfterLimit(class),
+                                Vec::new(),
+                            ));
+                            continue;
+                        }
+                        *count += 1;
                     }
+                    contexts
+                }
+                Discovery::AfterLimit(cutoff) => {
+                    if let Some(index) = previous {
+                        bindings =
+                            common_bindings(&found.after_limit[&cutoff][&class][index], &bindings);
+                    }
+                    if found
+                        .uses
+                        .get(&class)
+                        .is_some_and(|uses| uses.contains(&bindings))
+                    {
+                        continue;
+                    }
+                    let contexts = found
+                        .after_limit
+                        .entry(cutoff)
+                        .or_default()
+                        .entry(class)
+                        .or_default();
+                    if contexts.contains(&bindings) {
+                        continue;
+                    }
+                    contexts
+                }
+            };
+            let mut path = path;
+            path.push((class, contexts.len()));
+            contexts.push(bindings.clone());
+
+            // Inherited bodies see the bindings supplied by extends.
+            if let Some(base) = self.elements[class].base {
+                pending.push_back(((base, bindings.clone()), discovery, path.clone()));
+            }
+            for &inner in nested.get(&class).into_iter().flatten() {
+                let mut enclosing = bindings.clone();
+                self.bind_class_bases(inner, &mut enclosing, 0, true, Substitution::Concrete);
+                pending.push_back(((inner, enclosing), discovery, path.clone()));
+            }
+            // Type actuals themselves select specializations, including
+            // defaults and the actuals of an implemented interface.
+            let actuals = bindings.iter().filter_map(|(_, arg)| arg.as_type());
+            let uses = dependent.get(&class).into_iter().flatten().copied();
+            for ty in uses.chain(actuals) {
+                if let Some(receiver) = self.concrete_receiver(ty, &bindings) {
+                    pending.push_back((receiver, discovery, path.clone()));
                 }
             }
         }
@@ -1770,6 +1990,18 @@ impl Builder {
             .last()
             .and_then(|class| self.scopes[self.elements[class].scope].parent)
             .unwrap_or(scope)
+    }
+
+    /// Specialization discovery and inherited-name checks depend on the
+    /// module's parameter values, independently of which instance supplied them.
+    pub(super) fn distinct_instance_bindings(&self, scope: ScopeId) -> Vec<ClassBindings> {
+        let mut distinct = Vec::new();
+        for (_, bindings) in self.instance_parameter_bindings(scope) {
+            if !distinct.contains(&bindings) {
+                distinct.push(bindings);
+            }
+        }
+        distinct
     }
 
     /// Parameter bindings for each active instance of the enclosing module.
@@ -2274,48 +2506,70 @@ impl Builder {
         }
     }
 
-    pub(super) fn different_specializations(
+    fn different_specializations(
         &self,
         class: ElementId,
         left: &[(SymbolId, ClassArgument)],
         right: &[(SymbolId, ClassArgument)],
         depth: usize,
     ) -> bool {
-        self.lexical_classes(self.elements[class].scope)
-            .flat_map(|class| self.class_parameters(class))
-            .any(|formal| {
-                let left = left.iter().find(|(id, _)| *id == formal);
-                let right = right.iter().find(|(id, _)| *id == formal);
-                matches!((left, right), (Some((_, a)), Some((_, b)))
-                    if self.different_arguments(a, b, depth + 1))
-            })
+        self.compare_specializations(class, left, right, depth) == TypeRelation::Different
     }
 
-    // Only a pair of known, unequal actuals proves a mismatch. An
-    // unresolved expression or type is left to its own diagnostic.
-    fn different_arguments(
+    pub(super) fn compare_specializations(
+        &self,
+        class: ElementId,
+        left: &[(SymbolId, ClassArgument)],
+        right: &[(SymbolId, ClassArgument)],
+        depth: usize,
+    ) -> TypeRelation {
+        let mut result = TypeRelation::Same;
+        for formal in self
+            .lexical_classes(self.elements[class].scope)
+            .flat_map(|class| self.class_parameters(class))
+        {
+            let left = left.iter().find(|(id, _)| *id == formal);
+            let right = right.iter().find(|(id, _)| *id == formal);
+            let relation = match (left, right) {
+                (Some((_, a)), Some((_, b))) => self.compare_arguments(a, b, depth + 1),
+                _ => TypeRelation::Unresolved,
+            };
+            result = result.max(relation);
+            if result == TypeRelation::Different {
+                break;
+            }
+        }
+        result
+    }
+
+    fn compare_arguments(
         &self,
         left: &ClassArgument,
         right: &ClassArgument,
         depth: usize,
-    ) -> bool {
+    ) -> TypeRelation {
         if depth > 32 {
-            return false;
+            return TypeRelation::Unresolved;
         }
         match (left, right) {
-            (ClassArgument::Constant(a), ClassArgument::Constant(b)) => a.value() != b.value(),
-            (ClassArgument::Type(a), ClassArgument::Type(b)) => self.different_types(a, b, depth),
-            _ => false,
+            (ClassArgument::Constant(a), ClassArgument::Constant(b)) => {
+                TypeRelation::from_equal(a.value() == b.value())
+            }
+            (ClassArgument::Type(a), ClassArgument::Type(b)) => self.compare_types(a, b, depth),
+            _ => TypeRelation::Unresolved,
         }
     }
 
-    fn different_types(&self, a: &TypeRef, b: &TypeRef, depth: usize) -> bool {
-        if depth > 32 {
-            return false;
+    fn compare_types(&self, a: &TypeRef, b: &TypeRef, depth: usize) -> TypeRelation {
+        if depth > 32 || matches!(a.name, TypeName::Unknown) || matches!(b.name, TypeName::Unknown)
+        {
+            return TypeRelation::Unresolved;
         }
-        match (&a.name, &b.name) {
-            (TypeName::Unknown, _) | (_, TypeName::Unknown) => false,
-            _ if self.different_unpacked(&a.shape, &b.shape, depth) => true,
+        let dimensions = self.compare_unpacked(&a.shape, &b.shape, depth);
+        if dimensions == TypeRelation::Different {
+            return dimensions;
+        }
+        let element = match (&a.name, &b.name) {
             // Distinct enum and aggregate declarations are distinct types even
             // when evaluating their fields would require more type information.
             (
@@ -2325,19 +2579,19 @@ impl Builder {
                 TypeName::Inline {
                     members: Some(y), ..
                 },
-            ) if x != y => true,
+            ) if x != y => TypeRelation::Different,
             (TypeName::Symbol(x), TypeName::Symbol(y)) => {
                 let (SymbolKind::Element(class), SymbolKind::Element(_)) =
                     (&self.symbols[*x].kind, &self.symbols[*y].kind)
                 else {
-                    return false;
+                    return TypeRelation::Unresolved;
                 };
                 if x != y {
-                    return true;
+                    return TypeRelation::Different;
                 }
                 let left = self.specialization_bindings(*class, &a.arguments, &[]);
                 let right = self.specialization_bindings(*class, &b.arguments, &[]);
-                self.different_specializations(*class, &left, &right, depth)
+                self.compare_specializations(*class, &left, &right, depth)
             }
             (
                 TypeName::Inline { .. } | TypeName::Resolved(_),
@@ -2345,7 +2599,7 @@ impl Builder {
             ) => {
                 let (Some(left), Some(right)) = (self.concrete_type(a), self.concrete_type(b))
                 else {
-                    return false;
+                    return TypeRelation::Unresolved;
                 };
                 // The evaluator creates a fresh enum or struct for every
                 // read. An alias of the same declaration keeps its identity.
@@ -2355,30 +2609,44 @@ impl Builder {
                 ) && matches!(a.name, TypeName::Inline { .. })
                     && a.name == b.name
                 {
-                    return left != right;
+                    TypeRelation::from_equal(left == right)
+                } else {
+                    TypeRelation::from_equal(left.matches_type(&right))
                 }
-                !left.matches_type(&right)
             }
-            (TypeName::Symbol(id), TypeName::Inline { .. } | TypeName::Resolved(_)) => {
-                matches!(self.symbols[*id].kind, SymbolKind::Element(_))
-                    && self.concrete_type(b).is_some()
+            (TypeName::Symbol(id), TypeName::Inline { .. } | TypeName::Resolved(_))
+                if matches!(self.symbols[*id].kind, SymbolKind::Element(_))
+                    && self.concrete_type(b).is_some() =>
+            {
+                TypeRelation::Different
             }
-            (TypeName::Inline { .. } | TypeName::Resolved(_), TypeName::Symbol(id)) => {
-                matches!(self.symbols[*id].kind, SymbolKind::Element(_))
-                    && self.concrete_type(a).is_some()
+            (TypeName::Inline { .. } | TypeName::Resolved(_), TypeName::Symbol(id))
+                if matches!(self.symbols[*id].kind, SymbolKind::Element(_))
+                    && self.concrete_type(a).is_some() =>
+            {
+                TypeRelation::Different
             }
-        }
+            _ => TypeRelation::Unresolved,
+        };
+        dimensions.max(element)
     }
 
-    fn different_unpacked(&self, a: &ArrayShape, b: &ArrayShape, depth: usize) -> bool {
+    fn compare_unpacked(&self, a: &ArrayShape, b: &ArrayShape, depth: usize) -> TypeRelation {
         use UnpackedDimension::{Evaluated, IndexType, Unknown};
-        a.unpacked.len() != b.unpacked.len()
-            || a.unpacked.iter().zip(&b.unpacked).any(|pair| match pair {
-                (IndexType(x), IndexType(y)) => self.different_types(x, y, depth + 1),
-                (Evaluated(x), Evaluated(y)) => !x.matches_dimension(y),
-                (Unknown, _) | (_, Unknown) => false,
-                _ => true,
+        if a.unpacked.len() != b.unpacked.len() {
+            return TypeRelation::Different;
+        }
+        a.unpacked
+            .iter()
+            .zip(&b.unpacked)
+            .map(|pair| match pair {
+                (IndexType(x), IndexType(y)) => self.compare_types(x, y, depth + 1),
+                (Evaluated(x), Evaluated(y)) => TypeRelation::from_equal(x.matches_dimension(y)),
+                (Unknown, _) | (_, Unknown) => TypeRelation::Unresolved,
+                _ => TypeRelation::Different,
             })
+            .max()
+            .unwrap_or(TypeRelation::Same)
     }
 
     /// Evaluate the unpacked dimensions where their declaration was written.
