@@ -2009,7 +2009,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 **What is not resolved**
 
-- The labels of a covergroup, of a clocking block, of a sequence and of a property are not compared with the names they close; Verilator 5.054 refuses each.
+- The resolver does not check the end labels of covergroups, sequences or properties. Verilator 5.054 rejects a mismatched label on each.
+- The resolver does not check clocking-block end labels. For a block named `ck`, Verilator 5.054 accepts both `endclocking : ck` and `endclocking : other`. Icarus Verilog 13.0 reports a syntax error on the clocking block with either label.
+- The resolver accepts an end label on an unnamed generate block, such as `if (1) begin end : other`.
 
 **Read by**
 

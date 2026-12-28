@@ -11755,18 +11755,17 @@ fn an_end_label_names_the_declaration_it_closes() {
             closed_subprogram("task", "t", "A.2.4"),
         ),
         (
-            "module top; class c; function void f(); endfunction : other endfunction "
-                .to_owned()
-                + "endclass endmodule\n",
-            closed_subprogram("function", "f", "A.2.3"),
-        ),
-        (
-            "class c; extern function void f(); endclass\nfunction void c::f(); endfunction : other endfunction\nmodule top; endmodule\n"
+            "module top; class c; function void f(); endfunction : other endclass endmodule\n"
                 .to_owned(),
             closed_subprogram("function", "f", "A.2.3"),
         ),
         (
-            "package pk; class c; extern task t(); endclass\n  task c::t(); endtask : other endtask\nendpackage\nmodule top; endmodule\n"
+            "class c; extern function void f(); endclass\nfunction void c::f(); endfunction : other\nmodule top; endmodule\n"
+                .to_owned(),
+            closed_subprogram("function", "f", "A.2.3"),
+        ),
+        (
+            "package pk; class c; extern task t(); endclass\n  task c::t(); endtask : other\nendpackage\nmodule top; endmodule\n"
                 .to_owned(),
             closed_subprogram("task", "t", "A.2.4"),
         ),
@@ -11798,6 +11797,8 @@ fn an_end_label_names_the_declaration_it_closes() {
             closed_block("inner"),
         ),
     ] {
+        let parsed = iapyx_syntax::parse_systemverilog(&program);
+        assert!(parsed.is_ok(), "{program}\n{}", parsed.render("t.sv"));
         let design = resolve(&program);
         let rendered = rendered(&design);
         assert_eq!(rendered.len(), 1, "{program}\n{}", design.render());

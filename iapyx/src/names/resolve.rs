@@ -5337,7 +5337,8 @@ impl Builder {
     }
 
     /// The `NAME` after the keyword `end` that closes `node`, when a label
-    /// follows it.
+    /// follows it. This assumes nested declarations have their own nodes.
+    /// Parser recovery can expose a nested closing keyword as a direct child.
     fn end_label(node: &SyntaxNode, end: iapyx_syntax::SyntaxKind) -> Option<SyntaxNode> {
         node.children_with_tokens()
             .skip_while(|element| element.kind() != end)
