@@ -654,7 +654,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `member_of_value`
 - `select_of_value`
 - `check_expression_method`
-- `bare_statement`
+- `check_method_arguments`
 - `no_such_method`
 - `string_result`
 - `string_written`
@@ -4482,18 +4482,18 @@ x = E.next(1, 2);` for an enum constant, `if (0) x = q.bogus();` and `if
 parentheses, `if (0) x = s.bogus;`. A path that is a statement of its own
 and ends in such a name is refused the same way, `if (0) s.bogus;`, `s.bogus;`,
 `if (0) e.bogus;`, `if (0) P.bogus;`, `if (0) E.bogus;`, and on a struct or
-a member of one, `if (0) t.bogus;`, `if (0) t.a;` and `if (0) t.name.bogus;`,
-where the statement runs (`Frame::bare_statement`) and where it does not
-(`check_method_arguments`), as on an array of the function. The one wording
+a member of one, `if (0) t.bogus;`, `if (0) t.a;` and `if (0) t.name.bogus;`.
+The declaration pass (`Frame::check_method_arguments`) checks these paths
+before the function runs, as it does for an array of the function. The wording
 is `` `bogus` is not a method of a value of type `string` ``, where before a
 path in an expression and a path that is a statement of its own on another
-value than an array were refused as a value that has no method. The receiver
-is typed and nothing its typing reports is kept, so a name the body reports
-is reported once, by the names (`validate.rs`). A method this crate does not
-read yet, as `q.sum()`, is left to where the statement is typed, as every
-construct is, and so are a type as the receiver and a value of another type;
-a method called on the result of a call, a cast or a parenthesized
-expression is checked there too (`check_expression_method`). Verilator 5.054
+value than an array were refused as a value that has no method. Name
+resolution (`validate.rs`) reports invalid names before the declaration pass,
+which types the receiver and reports its own errors once. The evaluator
+handles unsupported methods such as `q.sum()`, types used as receivers and
+other receiver types when their statements are typed. The declaration pass
+checks methods on the result of a call, a cast or a parenthesized expression
+in `check_expression_method`. Verilator 5.054
 refuses each of the 27 functions of
 `verilator_refuses_a_name_that_is_no_method_in_a_statement_that_does_not_run`,
 naming the method, as `Unknown built-in queue method 'bogus'`, or the

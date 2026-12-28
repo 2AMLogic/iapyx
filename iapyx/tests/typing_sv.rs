@@ -24075,6 +24075,19 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
         "{messages:?}"
     );
 
+    // The declaration walk reports standalone paths on both sides of a
+    // return. Reading a struct field as a value in the same block is valid.
+    let body = "begin struct { int a; } t; x = t.a; t.a; return 0; P.bogus; end";
+    let (_, diagnostics) = common::module_reporting_sv(&source(body));
+    assert_eq!(
+        diagnostics.messages(),
+        [
+            "`a` is not a method of a value of type `struct { int a }`",
+            "`bogus` is not a method of a value of type `string`",
+        ],
+        "{body}: {diagnostics:?}"
+    );
+
     // An error in the receiver is an error of the language, reported once
     // whether or not the statement runs, whatever is written after it.
     let real = "`real` is not an integer";

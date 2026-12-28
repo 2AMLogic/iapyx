@@ -338,24 +338,20 @@ parentheses (`Evaluator::no_arguments`). Icarus Verilog 13.0 and Verilator
 5.054 read the spellings without parentheses at run time, and part on which
 of two pops in one expression comes first: this crate reads the left one
 first, as Icarus Verilog does.
-The count of the arguments of a method does not depend on whether its
-statement runs. `Frame::check_method_arguments` walks a function body
-before it runs, types the receiver of each method of a variable of the
-function or of a constant of the scope and checks the count, with
-parentheses or without them, reading no argument; the operand of a type
-query is not checked. A name that is no method of the value it is written
-after is an error there too, as where the statement runs (`no_such_method`
-in [`methods.rs`](../iapyx/src/typing/methods.rs)), a method this crate
-does not read yet being left to where the statement is typed. The error has
-one wording wherever the name stands, `` `bogus` is not a method of a value
-of type `string` ``: in a call, written where a member would be, and in a
-path that is a statement of its own, `s.bogus;` and `if (0) s.bogus;`, on a
-string, an enum, a struct or a constant of the scope (`Frame::bare_statement`
-where the statement runs), as on an array of the function. The receiver is
-typed with what its typing reports dropped, so a name the body reports is
-reported once, by the names. Verilator 5.054 refuses a miscounted call and
-a name that is no method in a branch that is not taken, and Icarus Verilog
-13.0 reads them.
+Before a constant function runs, its declaration pass checks method names
+and argument counts in `Frame::check_method_arguments`. It types the
+receiver without reading arguments and skips the operand of a type query.
+It checks a standalone path as a subroutine call, so both `s.bogus;` and
+`if (0) s.bogus;` report an error at `bogus`. This check applies to strings,
+enums, arrays, structs and constants in scope. In method calls, member
+expressions and standalone paths the same diagnostic wording comes from
+`no_such_method` in [`methods.rs`](../iapyx/src/typing/methods.rs). For example,
+`` `bogus` is not a method of a value of type `string` ``. Name resolution
+reports invalid names before the declaration pass, which reports other
+receiver errors once. Unsupported methods are diagnosed when their
+statements are typed.
+Verilator 5.054 rejects a wrong argument count or an unknown method in an
+untaken branch. Icarus Verilog 13.0 accepts these forms in an untaken branch.
 A method is called on the value of an expression too, as a `primary` ends
 in a member, a method call or a select after a call, a parenthesized
 expression or a cast (IEEE 1800-2017 Annex A.8.1; §6.24):
