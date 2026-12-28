@@ -848,6 +848,262 @@ fn recovery_removal_and_recrem_match_the_control_first() {
     );
     assert_eq!(found.warnings, []);
     assert_eq!(limits(&found, "$recrem"), [Some(30_000), Some(40_000)]);
+    // The same entry gives its first value to `$recovery` and its second to
+    // `$removal` (Table 63).
+    assert_eq!(limits(&found, "$recovery"), [Some(30_000)]);
+    assert_eq!(limits(&found, "$removal"), [Some(40_000)]);
+    assert_eq!(found.counts.recrem, 1);
+
+    // A cell of the separate checks alone takes the same entry.
+    let (split, found) = annotated(
+        "$recovery(posedge rst, posedge clk, 1); $removal(posedge rst, posedge clk, 2);",
+        "(TIMINGCHECK (RECREM (posedge rst) (posedge clk) (30) (40)))",
+    );
+    assert_eq!(found.warnings, []);
+    assert_eq!(limits_of(&split, &found, "$recovery"), [Some(30_000)]);
+    assert_eq!(limits_of(&split, &found, "$removal"), [Some(40_000)]);
+    assert_eq!(found.counts.recrem, 1);
+    // A null value leaves the separate check's limit.
+    let (split, found) = annotated(
+        "$recovery(posedge rst, posedge clk, 1); $removal(posedge rst, posedge clk, 2);",
+        "(TIMINGCHECK (RECREM (posedge rst) (posedge clk) () (40)))",
+    );
+    assert_eq!(found.warnings, []);
+    assert_eq!(limits_of(&split, &found, "$recovery"), [Some(1_000)]);
+    assert_eq!(limits_of(&split, &found, "$removal"), [Some(40_000)]);
+}
+
+/// The limits of the check of `top.u` whose text starts with `prefix`.
+fn limits_of(design: &Design, found: &iapyx::sdf::Annotation, prefix: &str) -> Vec<Option<i64>> {
+    found
+        .check(check(design, instance(design, "top.u"), prefix))
+        .limits
+        .clone()
+}
+
+/// A `gate` cell of `top.u` with the timing checks given, annotated with the
+/// `TIMINGCHECK` section given.
+fn annotated(body: &str, sdf: &str) -> (Design, iapyx::sdf::Annotation) {
+    let design = design(&format!(
+        "`timescale 1ps/1ps\nmodule gate (input wire d, input wire clk, input wire rst, input wire en);\n\
+         reg notif;\n    specify {body} endspecify\nendmodule\n\
+         module top; wire d, clk, rst, en; gate u (.d(d), .clk(clk), .rst(rst), .en(en)); endmodule\n"
+    ));
+    let found = delays(&design, instance(&design, "top"), sdf, Corner::Typ);
+    (design, found)
+}
+
+/// IEEE 1364-2001 §16.2.2, Table 63: a `SETUPHOLD` gives its first value to
+/// `$setup` and its second to `$hold`, the data port first; one entry
+/// annotates the separate checks and the combined one; a null value leaves
+/// the separate check's limit, and an edge or a condition the entry carries
+/// must be the check's own.
+#[test]
+fn setuphold_reaches_the_separate_setup_and_hold() {
+    let split = "$setup(d, posedge clk, 9); $hold(posedge clk, d, 10);";
+    let (design, found) = annotated(split, "(TIMINGCHECK (SETUPHOLD d (posedge clk) (3) (4)))");
+    assert_eq!(found.warnings, []);
+    assert_eq!(limits_of(&design, &found, "$setup("), [Some(3_000)]);
+    assert_eq!(limits_of(&design, &found, "$hold("), [Some(4_000)]);
+    assert_eq!(found.counts.setup_hold, 1);
+
+    // With the clock first the entry names other terminals and matches nothing.
+    let (design, found) = annotated(split, "(TIMINGCHECK (SETUPHOLD (posedge clk) d (3) (4)))");
+    let found_warnings = warnings(&found);
+    assert_eq!(found_warnings.len(), 1);
+    assert!(
+        found_warnings[0].1.contains("is not the check's"),
+        "{found_warnings:?}"
+    );
+    assert_eq!(found.counts.setup_hold, 0);
+    assert_eq!(limits_of(&design, &found, "$setup("), [Some(9_000)]);
+    assert_eq!(limits_of(&design, &found, "$hold("), [Some(10_000)]);
+
+    // A null value leaves the separate check's limit.
+    let (design, found) = annotated(split, "(TIMINGCHECK (SETUPHOLD d (posedge clk) () (4)))");
+    assert_eq!(found.warnings, []);
+    assert_eq!(limits_of(&design, &found, "$setup("), [Some(9_000)]);
+    assert_eq!(limits_of(&design, &found, "$hold("), [Some(4_000)]);
+
+    // One entry annotates the separate checks and the combined one.
+    let (design, found) = annotated(
+        "$setup(d, posedge clk, 9); $hold(posedge clk, d, 10); $setuphold(posedge clk, d, 1, 2);",
+        "(TIMINGCHECK (SETUPHOLD d (posedge clk) (3) (4)))",
+    );
+    assert_eq!(found.warnings, []);
+    assert_eq!(limits_of(&design, &found, "$setup("), [Some(3_000)]);
+    assert_eq!(limits_of(&design, &found, "$hold("), [Some(4_000)]);
+    assert_eq!(
+        limits_of(&design, &found, "$setuphold("),
+        [Some(3_000), Some(4_000)]
+    );
+    assert_eq!(found.counts.setup_hold, 1);
+
+    // An edge or a condition the entry carries must be the check's own:
+    // `$setup` has the condition, `$hold` another edge and `$setuphold` no
+    // condition; the two keep their limits.
+    let (design, found) = annotated(
+        "$setup(d &&& en, posedge clk, 9); $hold(negedge clk, d, 10); $setuphold(posedge clk, d, 1, 2);",
+        "(TIMINGCHECK (SETUPHOLD (COND en d) (posedge clk) (3) (4)))",
+    );
+    assert_eq!(found.warnings, []);
+    assert_eq!(limits_of(&design, &found, "$setup("), [Some(3_000)]);
+    assert_eq!(limits_of(&design, &found, "$hold("), [Some(10_000)]);
+    assert_eq!(
+        limits_of(&design, &found, "$setuphold("),
+        [Some(1_000), Some(2_000)]
+    );
+    assert_eq!(found.counts.setup_hold, 1);
+}
+
+/// A `SCOND` or `CCOND` of a `SETUPHOLD` or a `RECREM` reaches a check that
+/// has a timestamp or a timecheck condition, `$setuphold` and `$recrem`
+/// alone (IEEE 1364-2001 §16.2.2, Table 63; SDF 3.0 §3-27); a negative value
+/// reaches a check that takes one, and the others keep their limit, which is
+/// reported.
+#[test]
+fn a_condition_or_a_negative_value_reaches_the_check_that_takes_it() {
+    let split = "$setup(d, posedge clk, 9); $hold(posedge clk, d, 10); \
+                 $recovery(posedge rst, posedge clk, 5); $removal(posedge rst, posedge clk, 6);";
+    let combined = "$setuphold(posedge clk, d, 1, 2, notif, en, en); \
+                    $recrem(posedge rst, posedge clk, 7, 8, notif, en, en);";
+    let conditioned = "(TIMINGCHECK (SETUPHOLD d (posedge clk) (3) (4) (SCOND en) (CCOND en)) \
+                       (RECREM (posedge rst) (posedge clk) (3) (4) (SCOND en) (CCOND en)))";
+
+    // The combined checks have the conditions and take the values; the
+    // separate checks have none and keep their limits.
+    let (design, found) = annotated(&format!("{split} {combined}"), conditioned);
+    assert_eq!(found.warnings, []);
+    assert_eq!(limits_of(&design, &found, "$setup("), [Some(9_000)]);
+    assert_eq!(limits_of(&design, &found, "$hold("), [Some(10_000)]);
+    assert_eq!(
+        limits_of(&design, &found, "$setuphold("),
+        [Some(3_000), Some(4_000)]
+    );
+    assert_eq!(limits_of(&design, &found, "$recovery("), [Some(5_000)]);
+    assert_eq!(limits_of(&design, &found, "$removal("), [Some(6_000)]);
+    assert_eq!(
+        limits_of(&design, &found, "$recrem("),
+        [Some(3_000), Some(4_000)]
+    );
+    assert_eq!((found.counts.setup_hold, found.counts.recrem), (1, 1));
+
+    // On a cell of separate checks alone the entries match nothing and say why.
+    let (design, found) = annotated(
+        split,
+        "(TIMINGCHECK (SETUPHOLD d (posedge clk) (3) (4) (SCOND en))\n  \
+         (RECREM (posedge rst) (posedge clk) (3) (4) (CCOND en)))",
+    );
+    let found_warnings = warnings(&found);
+    assert_eq!(
+        found_warnings
+            .iter()
+            .map(|(line, _)| *line)
+            .collect::<Vec<_>>(),
+        [3, 4]
+    );
+    assert!(
+        found_warnings[0]
+            .1
+            .contains("timestamp has condition `en` and the check none"),
+        "{found_warnings:?}"
+    );
+    assert!(
+        found_warnings[1]
+            .1
+            .contains("timecheck has condition `en` and the check none"),
+        "{found_warnings:?}"
+    );
+    assert_eq!((found.counts.setup_hold, found.counts.recrem), (0, 0));
+    assert_eq!(limits_of(&design, &found, "$setup("), [Some(9_000)]);
+    assert_eq!(limits_of(&design, &found, "$hold("), [Some(10_000)]);
+    assert_eq!(limits_of(&design, &found, "$recovery("), [Some(5_000)]);
+    assert_eq!(limits_of(&design, &found, "$removal("), [Some(6_000)]);
+
+    // A negative value is not given to a check that takes none: it keeps its
+    // limit, which is reported; the combined check takes it, and the other
+    // value still reaches its separate check.
+    let (design, found) = annotated(
+        &format!("{split} {combined}"),
+        "(TIMINGCHECK (SETUPHOLD d (posedge clk) (-3) (4)) \
+         (RECREM (posedge rst) (posedge clk) (5) (-4)))",
+    );
+    let found_warnings = warnings(&found);
+    assert_eq!(
+        found_warnings
+            .iter()
+            .map(|(line, _)| *line)
+            .collect::<Vec<_>>(),
+        [3, 3]
+    );
+    assert!(
+        found_warnings[0]
+            .1
+            .contains("$setup takes no negative limit; its limit is left unchanged"),
+        "{found_warnings:?}"
+    );
+    assert!(
+        found_warnings[1]
+            .1
+            .contains("$removal takes no negative limit; its limit is left unchanged"),
+        "{found_warnings:?}"
+    );
+    assert_eq!(limits_of(&design, &found, "$setup("), [Some(9_000)]);
+    assert_eq!(limits_of(&design, &found, "$hold("), [Some(4_000)]);
+    assert_eq!(
+        limits_of(&design, &found, "$setuphold("),
+        [Some(-3_000), Some(4_000)]
+    );
+    assert_eq!(limits_of(&design, &found, "$recovery("), [Some(5_000)]);
+    assert_eq!(limits_of(&design, &found, "$removal("), [Some(6_000)]);
+    assert_eq!(
+        limits_of(&design, &found, "$recrem("),
+        [Some(5_000), Some(-4_000)]
+    );
+    assert_eq!((found.counts.setup_hold, found.counts.recrem), (1, 1));
+
+    // Two negative values leave both separate checks alone, in one report
+    // beside the one for their sum.
+    let (design, found) = annotated(split, "(TIMINGCHECK (SETUPHOLD d (posedge clk) (-3) (-4)))");
+    let found_warnings = warnings(&found);
+    assert_eq!(found_warnings.len(), 2);
+    assert!(found_warnings[0].1.contains("sum"), "{found_warnings:?}");
+    assert!(
+        found_warnings[1]
+            .1
+            .contains("$setup and $hold take no negative limit; their limits are left unchanged"),
+        "{found_warnings:?}"
+    );
+    assert_eq!(limits_of(&design, &found, "$setup("), [Some(9_000)]);
+    assert_eq!(limits_of(&design, &found, "$hold("), [Some(10_000)]);
+    assert_eq!(found.counts.setup_hold, 1);
+}
+
+/// SDF 3.0 §3-35; IEEE 1364-2001 §16.2.2, Table 63: a `NOCHANGE` gives its
+/// first value to the start edge offset of `$nochange` and its second to the
+/// end edge offset, a null value leaves the offset, and an offset may be
+/// negative.
+#[test]
+fn nochange_annotates_each_offset_with_its_own_value() {
+    for (values, offsets) in [
+        ("(3) (7)", [3_000, 7_000]),
+        ("() (7)", [9_000, 7_000]),
+        ("(3) ()", [3_000, 10_000]),
+        ("(-3) ()", [-3_000, 10_000]),
+        ("() (-7)", [9_000, -7_000]),
+    ] {
+        let (design, found) = annotated(
+            "$nochange(posedge clk, d, 9, 10);",
+            &format!("(TIMINGCHECK (NOCHANGE (posedge clk) d {values}))"),
+        );
+        assert_eq!(found.warnings, [], "{values}");
+        assert_eq!(
+            limits_of(&design, &found, "$nochange("),
+            offsets.map(Some),
+            "{values}"
+        );
+        assert_eq!(found.counts.no_change, 1, "{values}");
+    }
 }
 
 /// SDF 3.0 §3-22: an `INTERCONNECT` joins two ports of one net, a wire
