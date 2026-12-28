@@ -97,6 +97,8 @@ with the change since the previous report.
   tasks write, and where the two references part.
 - [`docs/formatted-input.md`](docs/formatted-input.md): what `$sscanf` and
   `$fscanf` read into four-state values, and where the references part.
+- [`docs/file-io.md`](docs/file-io.md): the file table behind `$fopen` and the
+  other file calls, and where the references part.
 - [`docs/memory-files.md`](docs/memory-files.md): how `$readmemb`, `$readmemh`,
   `$writememb` and `$writememh` read and write a memory file, and where the
   two references part.
