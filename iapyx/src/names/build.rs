@@ -1806,12 +1806,49 @@ impl Builder {
             Some(node.clone()),
             file,
         );
-        if let Some(symbol) = symbol {
-            self.symbols[symbol].members = Some(inner);
-        }
         for item in clocking.items() {
             self.declare_item(inner, file, Item::from_node(item.syntax().clone()));
         }
+        if let Some(symbol) = symbol {
+            self.declare_clocking_members(symbol, inner, file, clocking);
+        }
+    }
+
+    /// What `cb.name` reads: the assertion items the block declares and its
+    /// signals (IEEE 1800 §14.2). The signals are kept out of the lexical
+    /// scope, so that the event and the expressions of the block go on
+    /// reading the declarations they are written over. A signal declared
+    /// twice is left to elaboration, which reports it.
+    fn declare_clocking_members(
+        &mut self,
+        owner: SymbolId,
+        inner: ScopeId,
+        file: FileId,
+        clocking: &ast::ClockingDecl,
+    ) {
+        let name = self.symbols[owner].name.clone();
+        let parent = self.symbols[owner].scope;
+        let members = self.new_scope(ScopeKind::Clocking, Some(name), Some(parent), None, file);
+        self.scopes[members].symbols = self.scopes[inner].symbols.clone();
+        for signal in clocking.items().flat_map(|item| item.signals()) {
+            let node = signal.syntax();
+            let Some(name) = node
+                .child_node(NAME)
+                .and_then(|name| path::identifier(&name))
+            else {
+                continue;
+            };
+            if !self.scopes[members].symbols.contains_key(&name) {
+                self.declare(
+                    members,
+                    &name,
+                    SymbolKind::ClockingSignal,
+                    node.clone(),
+                    file,
+                );
+            }
+        }
+        self.symbols[owner].members = Some(members);
     }
 
     /// A covergroup is a scope (IEEE 1800 §19.3): its formal arguments, those

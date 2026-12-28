@@ -5177,6 +5177,48 @@ impl Builder {
         }
     }
 
+    /// The name `default clocking name ;` selects is that of a clocking
+    /// block (IEEE 1800 §14.11). Any other clocking declaration is a scope,
+    /// read on its own.
+    fn default_clocking_reference(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        if self.wildcard_uses.is_some()
+            || !ast::ClockingDecl::from_syntax(node.clone()).is_default_reference()
+        {
+            return;
+        }
+        let Some(node) = node.child_node(NAME) else {
+            return;
+        };
+        let Some(name) = path::identifier(&node) else {
+            return;
+        };
+        let used = self.used(file, &node);
+        let target = match self.lookup(scope, &name, used) {
+            Ok(symbol) if self.symbols[symbol].kind == SymbolKind::Clocking => Some(symbol),
+            Ok(symbol) => {
+                let what = self.symbols[symbol].kind.as_str();
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!("`{name}` is {what}, not a clocking block (§14.11)"),
+                );
+                None
+            }
+            Err(miss) => {
+                self.miss(file, &node, &name, miss);
+                None
+            }
+        };
+        self.references.push(Reference {
+            node,
+            scope,
+            file,
+            target: target.map(Target::Symbol),
+            instance: None,
+            sites: Vec::new(),
+        });
+    }
+
     /// The label after the keyword that closes a declaration, `endmodule : m`,
     /// `endfunction : f` and `endgroup : cg`, and after the `end` of a
     /// generate block, is the name of what the construct declares (IEEE 1800
@@ -8285,6 +8327,9 @@ impl Builder {
                     .unwrap_or_else(|| child.clone()),
                 ScopeKind::Covergroup,
             ),
+            // `default clocking cb;` declares nothing: it names a block,
+            // which may be declared after it (§14.11).
+            CLOCKING_DECL => self.default_clocking_reference(scope, file, &child),
             kind if opens_scope(kind) => {}
             // The block of a constraint declared outside its class is read in
             // the class (§18.5.1), once the declaration is bound to it.

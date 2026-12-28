@@ -12069,6 +12069,73 @@ fn an_unnamed_clocking_block_does_not_declare_its_end_label() {
     }
 }
 
+#[test]
+fn a_clocking_signal_is_a_member_of_its_block() {
+    let program = concat!(
+        "module top; logic clk, sampled;\n",
+        "  clocking cb @(posedge clk);\n",
+        "    input sampled;\n",
+        "    sequence s; cb.sampled; endsequence : s\n",
+        "  endclocking : cb\n",
+        "  initial $display(cb.sampled);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let module = design.symbols_of(body(&design, "top"));
+    let members = design.symbol(module["cb"]).members.unwrap();
+    let signal = design.symbols_of(members)["sampled"];
+    assert_eq!(design.symbol(signal).kind, SymbolKind::ClockingSignal);
+    let targets: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|r| r.node.text() == "cb.sampled")
+        .map(|r| r.target)
+        .collect();
+    assert_eq!(targets, [Some(Target::Member(signal)); 2]);
+    // The block's own event reads the module's signal, not the clocking one.
+    let clock = design.references().iter().find(|r| r.node.text() == "clk");
+    assert_eq!(clock.unwrap().target, Some(Target::Symbol(module["clk"])));
+    let s = design.symbols_of(members)["s"];
+    assert!(design
+        .references()
+        .iter()
+        .any(|r| r.node.text() == "s" && r.target == Some(Target::Symbol(s))));
+
+    one_error(
+        &resolve(&program.replace("$display(cb.sampled)", "$display(cb.other)")),
+        &["`cb` is a clocking block and has no member `other`"],
+    );
+}
+
+#[test]
+fn a_default_clocking_selection_names_a_clocking_block() {
+    let program = concat!(
+        "module top; logic c;\n",
+        "  default clocking cb;\n",
+        "  clocking cb @(posedge c); endclocking\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let module = design.symbols_of(body(&design, "top"));
+    let selected: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|r| r.node.text() == "cb")
+        .map(|r| r.target)
+        .collect();
+    assert_eq!(selected, [Some(Target::Symbol(module["cb"]))]);
+
+    for (name, message) in [
+        ("c", "`c` is a variable, not a clocking block (§14.11)"),
+        ("missing", "`missing` is not declared"),
+    ] {
+        let wrong = program.replace("default clocking cb", &format!("default clocking {name}"));
+        one_error_at(&wrong, 2, &format!("{name};"), &[message.to_owned()]);
+    }
+}
+
 // ---- covergroups (§19.3–§19.10)
 
 /// `one_error_at`, with the fragments of the diagnostic as literals.

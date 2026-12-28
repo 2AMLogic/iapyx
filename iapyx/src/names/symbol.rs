@@ -345,6 +345,8 @@ pub enum SymbolKind {
     Modport,
     ModportAlias,
     Clocking,
+    /// A signal of a clocking block, read as `cb.name` (IEEE 1800 §14.3).
+    ClockingSignal,
     /// The label of a statement.
     Label,
     Let,
@@ -408,6 +410,7 @@ impl SymbolKind {
             Self::Modport => "a modport",
             Self::ModportAlias => "a modport alias",
             Self::Clocking => "a clocking block",
+            Self::ClockingSignal => "a clocking signal",
             Self::Label => "a statement label",
             Self::Let => "a let declaration",
             Self::Nettype => "a net type",

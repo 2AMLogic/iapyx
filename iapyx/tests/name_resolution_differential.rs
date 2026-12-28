@@ -11409,6 +11409,38 @@ fn end_labels_of_verification_constructs_follow_the_standard() {
     );
 }
 
+/// `default clocking name;` selects a clocking block (IEEE 1800 §14.11).
+/// Verilator 5.054 agrees; Icarus Verilog 13.0 reads no such selection.
+#[test]
+fn a_default_clocking_selection_follows_the_standard() {
+    check_typed(
+        "default-clocking-selection",
+        &[
+            Typed {
+                name: "a_block_declared_later",
+                program: "module top; logic c; default clocking cb; clocking cb @(posedge c); endclocking endmodule\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_variable",
+                program: "module top; logic c; default clocking c; endmodule\n",
+                iverilog: "syntax error",
+                verilator: "'c' is not a clocking identifier",
+                ours: &["`c` is a variable, not a clocking block"],
+            },
+            Typed {
+                name: "an_undeclared_name",
+                program: "module top; default clocking missing; endmodule\n",
+                iverilog: "syntax error",
+                verilator: "Can't find definition of clocking: 'missing'",
+                ours: &["`missing` is not declared"],
+            },
+        ],
+    );
+}
+
 /// IEEE 1800 §33.4: a design statement names "the library and cell of the
 /// top-level module or modules", which "cannot be configurations
 /// themselves" (§33.4.1.1); "there cannot be more than one default clause
