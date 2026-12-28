@@ -39,8 +39,8 @@ and the new row names the revision read and the specification it produced.
 
 | Source | What it is | Licence | Access | Read on | Revision | Spec |
 |---|---|---|---|---|---|---|
-| IEEE 1364 | The Verilog hardware description language standard, IEEE 1364-2005 | n/a | open to all | 2026-12-22 | — | — |
-| IEEE 1800 | The SystemVerilog language reference manual | n/a | open to all | 2026-12-24 | — | — |
+| IEEE 1364 | The Verilog hardware description language standard, IEEE 1364-2005 | n/a | open to all | 2026-12-28 | — | — |
+| IEEE 1800 | The SystemVerilog language reference manual | n/a | open to all | 2026-12-28 | — | — |
 | IEEE 1497 | The delay and power calculation standard, which specifies Standard Delay Format (SDF) | n/a | open to all | 2026-12-14 | — | — |
 | [Standard Delay Format Specification, Version 3.0](http://web.archive.org/web/2015id_/http://www.eda.org/sdf/sdf_3.0.pdf) | Open Verilog International, May 1995; the SDF text that `iapyx::sdf` follows, read from the Internet Archive copy of the eda.org file | n/a | open to all | 2026-12-25 | — | — |
 | [Standard Delay Format Specification, Version 2.1](http://web.archive.org/web/20100326105926id_/http://www.vhdl.org:80/sdf/sdf_2.1.pdf) | Open Verilog International, February 1994; `NETDELAY` in `iapyx::sdf`, read from the Internet Archive copy of the vhdl.org file | n/a | open to all | 2026-12-25 | — | — |
