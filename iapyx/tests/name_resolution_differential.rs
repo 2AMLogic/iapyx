@@ -11300,6 +11300,86 @@ fn end_labels_a_reference_does_not_read_follow_the_standard() {
     );
 }
 
+/// `endgroup`, `endsequence`, `endproperty` (IEEE 1800 A.2.10, A.2.11) and
+/// `endclocking` (A.6.11) take the name of what they close. Verilator 5.054
+/// refuses a label of another name after the first three and accepts one
+/// after `endclocking`; Icarus Verilog 13.0 reads none of the four
+/// constructs. The standard decides, and the resolver follows it.
+#[test]
+fn end_labels_of_verification_constructs_follow_the_standard() {
+    check_typed(
+        "end-labels-verification",
+        &[
+            Typed {
+                name: "a_covergroup",
+                program: "module top; covergroup cg; endgroup : other endmodule\n",
+                iverilog: "syntax error",
+                verilator: "End label 'other' does not match begin label 'cg'",
+                ours: &["`other` does not name the covergroup `cg` it closes"],
+            },
+            Typed {
+                name: "a_covergroup_named_by_its_label",
+                program: "module top; covergroup cg; endgroup : cg endmodule\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_sequence",
+                program: "module top; sequence s; 1; endsequence : other endmodule\n",
+                iverilog: "syntax error",
+                verilator: "End label 'other' does not match begin label 's'",
+                ours: &["`other` does not name the sequence `s` it closes"],
+            },
+            Typed {
+                name: "a_sequence_named_by_its_label",
+                program: "module top; sequence s; 1; endsequence : s endmodule\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_property",
+                program: "module top; property p; 1; endproperty : other endmodule\n",
+                iverilog: "syntax error",
+                verilator: "End label 'other' does not match begin label 'p'",
+                ours: &["`other` does not name the property `p` it closes"],
+            },
+            Typed {
+                name: "a_property_named_by_its_label",
+                program: "module top; property p; 1; endproperty : p endmodule\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "an_embedded_covergroup",
+                program:
+                    "class c; covergroup cg; endgroup : other endclass\nmodule top; endmodule\n",
+                iverilog: "syntax error",
+                verilator: "End label 'other' does not match begin label 'cg'",
+                ours: &["`other` does not name the covergroup `cg` it closes"],
+            },
+            Typed {
+                name: "a_clocking_block",
+                program:
+                    "module top; logic c; clocking ck @(posedge c); endclocking : other endmodule\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &["`other` does not name the clocking block `ck` it closes"],
+            },
+            Typed {
+                name: "a_clocking_block_named_by_its_label",
+                program:
+                    "module top; logic c; clocking ck @(posedge c); endclocking : ck endmodule\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &[],
+            },
+        ],
+    );
+}
+
 /// IEEE 1800 §33.4: a design statement names "the library and cell of the
 /// top-level module or modules", which "cannot be configurations
 /// themselves" (§33.4.1.1); "there cannot be more than one default clause

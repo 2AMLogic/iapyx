@@ -11904,6 +11904,97 @@ fn an_end_label_names_the_declaration_it_closes() {
     assert!(matches!(target(&design, "f"), Target::Symbol(_)));
 }
 
+#[test]
+fn the_end_label_of_a_verification_construct_names_the_declaration_it_closes() {
+    // `endgroup [ : covergroup_identifier ]` (A.2.11), `endsequence` and
+    // `endproperty` (A.2.10) and `endclocking` (A.6.11).
+    let closed = |what: &str, name: &str, keyword: &str, clause: &str| {
+        format!("`other` does not name the {what} `{name}` it closes: the label of `{keyword}` is the name of the {what} ({clause})")
+    };
+    let covergroup = closed("covergroup", "cg", "endgroup", "A.2.11");
+    let sequence = closed("sequence", "s", "endsequence", "A.2.10");
+    let property = closed("property", "p", "endproperty", "A.2.10");
+    let clocking = closed("clocking block", "ck", "endclocking", "A.6.11");
+    let top = "module top; endmodule\n";
+    for (program, message) in [
+        (
+            "module top; covergroup cg; endgroup : other endmodule\n".to_owned(),
+            &covergroup,
+        ),
+        // An embedded covergroup is a variable of the class (§19.4).
+        (
+            format!("class c; covergroup cg; endgroup : other endclass\n{top}"),
+            &covergroup,
+        ),
+        (
+            "module top; sequence s; 1; endsequence : other endmodule\n".to_owned(),
+            &sequence,
+        ),
+        (
+            format!("package pk; sequence s; 1; endsequence : other endpackage\n{top}"),
+            &sequence,
+        ),
+        (
+            "module top; property p; 1; endproperty : other endmodule\n".to_owned(),
+            &property,
+        ),
+        (
+            format!("checker k; property p; 1; endproperty : other endchecker\n{top}"),
+            &property,
+        ),
+        (
+            "module top; logic c; clocking ck @(posedge c); endclocking : other endmodule\n"
+                .to_owned(),
+            &clocking,
+        ),
+        (
+            "module top; logic c; default clocking ck @(posedge c); endclocking : other endmodule\n"
+                .to_owned(),
+            &clocking,
+        ),
+        (
+            "module top; logic c; global clocking ck @(posedge c); endclocking : other endmodule\n"
+                .to_owned(),
+            &clocking,
+        ),
+    ] {
+        let parsed = iapyx_syntax::parse_systemverilog(&program);
+        assert!(parsed.is_ok(), "{program}\n{}", parsed.render("t.sv"));
+        let design = resolve(&program);
+        let rendered = rendered(&design);
+        assert_eq!(rendered.len(), 1, "{program}\n{}", design.render());
+        assert!(
+            rendered[0].contains(message.as_str()),
+            "{} does not contain {message:?}",
+            rendered[0]
+        );
+        assert!(
+            reference(&design, "other").target.is_none(),
+            "{program}\n{}",
+            design.render()
+        );
+    }
+    // A label that names the declaration is a reference to it, escaped or
+    // not; an unnamed clocking block has no name to compare a label with.
+    let design = resolve(concat!(
+        "module top;\n",
+        "  logic c;\n",
+        "  covergroup cg; endgroup : cg\n",
+        "  sequence s; 1; endsequence : s\n",
+        "  property p; 1; endproperty : p\n",
+        "  clocking \\ck @(posedge c); endclocking : ck\n",
+        "  default clocking @(posedge c); endclocking : unnamed\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let symbols = design.symbols_of(body(&design, "top"));
+    for name in ["cg", "s", "p", "ck"] {
+        let declared = symbols.get(name).copied().map(Target::Symbol);
+        assert!(declared.is_some(), "{name}");
+        assert_eq!(Some(target(&design, name)), declared, "{name}");
+    }
+}
+
 // ---- covergroups (§19.3–§19.10)
 
 /// `one_error_at`, with the fragments of the diagnostic as literals.

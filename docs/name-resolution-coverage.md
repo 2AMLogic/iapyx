@@ -62,7 +62,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §17.2, §17.3 | partial |
 | §23.11 | partial |
 | §33.2, §33.2.1, §33.3.1, §33.4.1, §33.4.2, §33.4.3 | partial |
-| A.1.2, A.2.3, A.2.4, A.4.2 | partial |
+| A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11 | partial |
 | §19.3–§19.10 | partial |
 | §11.12, §16.8, §16.12 | partial |
 | IEEE 1364-2005 | partial |
@@ -1996,22 +1996,22 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_override_only_use_clause_takes_the_configuration_suffix_of_the_cell_it_selects`
 - `tests/name_resolution.rs::the_label_of_endconfig_names_the_configuration`
 
-### A.1.2, A.2.3, A.2.4, A.4.2
+### A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11
 
 **Rules**
 
 - The label after the keyword that closes a declaration is the name of what the construct declares: `endmodule : m`, `endinterface`, `endprogram`, `endpackage`, `endclass` and `endchecker` (A.1.2), `endfunction : f` and `endtask : t` (A.2.3, A.2.4), and the `end` of a generate block, of a conditional, a case, a loop, a region and one nested in another (A.4.2).
 - A label of another name is reported at the label and names nothing, whatever else the design declares of that name; an escaped name is compared without its backslash.
 - A label that names the declaration is a reference to it: the element, the subprogram, the block, and the alternatives of a conditional share one symbol (§27.5).
+- `endgroup : cg` (A.2.11), of an embedded covergroup too, `endsequence : s` and `endproperty : p` (A.2.10) and `endclocking : ck` (A.6.11) are compared in the same way.
 - The label of a method whose body a declaration outside the class gives names the method (§8.24).
 - The label of `endconfig` is the name of the configuration it closes (A.1.5), and the label of a named procedural block is compared by the parser (A.6.3).
-- Icarus Verilog 13.0 and Verilator 5.054 refuse a label of another name after `endmodule`, `endprogram`, `endpackage`, `endclass`, `endfunction` and `endtask` and after the `end` of a generate block; Verilator 5.054 reads no label after `endinterface`, and Icarus Verilog 13.0 reads no checker and no method declared outside its class. See the end label probes below.
+- Icarus Verilog 13.0 and Verilator 5.054 refuse a label of another name after `endmodule`, `endprogram`, `endpackage`, `endclass`, `endfunction` and `endtask` and after the `end` of a generate block; Verilator 5.054 reads no label after `endinterface`, and Icarus Verilog 13.0 reads no checker and no method declared outside its class. Verilator 5.054 refuses a label of another name after `endgroup`, `endsequence` and `endproperty` and accepts one after `endclocking`; Icarus Verilog 13.0 reports a syntax error on all four constructs. See the end label probes below.
 
 **What is not resolved**
 
-- The resolver does not check the end labels of covergroups, sequences or properties. Verilator 5.054 rejects a mismatched label on each.
-- The resolver does not check clocking-block end labels. For a block named `ck`, Verilator 5.054 accepts both `endclocking : ck` and `endclocking : other`. Icarus Verilog 13.0 reports a syntax error on the clocking block with either label.
 - The resolver accepts an end label on an unnamed generate block, such as `if (1) begin end : other`.
+- The resolver accepts an end label on an unnamed default or global clocking block, `default clocking @(posedge c); endclocking : other`.
 
 **Read by**
 
@@ -2023,6 +2023,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **Tests**
 
 - `tests/name_resolution.rs::an_end_label_names_the_declaration_it_closes`
+- `tests/name_resolution.rs::the_end_label_of_a_verification_construct_names_the_declaration_it_closes`
 
 ### §19.3–§19.10
 
@@ -4750,7 +4751,8 @@ Each probe has the one top `top` and was run with Icarus Verilog 13.0
 (`-g2012 -s top`) and Verilator 5.054 (`--lint-only --timing -Wno-fatal
 --top-module top`). A label of another name after the keyword that closes a
 declaration is refused by the resolver at the label, and a label that names
-the declaration is a reference to it (A.1.2, A.2.3, A.2.4, A.4.2).
+the declaration is a reference to it (A.1.2, A.2.3, A.2.4, A.2.10, A.2.11,
+A.4.2, A.6.11).
 
 | Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
 |---|---|---|---|
@@ -4770,10 +4772,15 @@ the declaration is a reference to it (A.1.2, A.2.3, A.2.4, A.4.2).
 | `interface i; endinterface : other` | `endinterface [ : interface_identifier ]` (A.1.2). | Reject, `interface end label other doesn't match interface name i` | Accept |
 | `checker c; endchecker : other` | `endchecker [ : checker_identifier ]` (A.1.2). | Reject, `syntax error`: it reads no checker | Reject, `End label 'other' does not match begin label 'c'` |
 | `class c; extern function void f(); endclass` and `function void c::f(); endfunction : other` | The label of a method whose body a declaration outside the class gives names the method (§8.24, A.2.3). | Reject, `sorry: External methods are not yet supported` | Reject, `End label 'other' does not match begin label 'f'` |
+| `module top; covergroup cg; endgroup : other endmodule`, and the same in a class | `endgroup [ : covergroup_identifier ]` (A.2.11). | Reject, `syntax error`: it reads no covergroup | Reject, `End label 'other' does not match begin label 'cg'` |
+| `module top; sequence s; 1; endsequence : other endmodule` | `endsequence [ : sequence_identifier ]` (A.2.10). | Reject, `syntax error` | Reject, `End label 'other' does not match begin label 's'` |
+| `module top; property p; 1; endproperty : other endmodule` | `endproperty [ : property_identifier ]` (A.2.10). | Reject, `syntax error` | Reject, `End label 'other' does not match begin label 'p'` |
+| `module top; logic c; clocking ck @(posedge c); endclocking : other endmodule` | `endclocking [ : clocking_identifier ]` (A.6.11). | Reject, `syntax error`, with `: ck` too | Accept |
 
 `end_labels_match_the_references` holds all three to the verdicts they share,
 and `end_labels_a_reference_does_not_read_follow_the_standard` each to its
-own.
+own, as is `end_labels_of_verification_constructs_follow_the_standard` for the
+constructs above.
 
 ## How the table is kept true
 

@@ -5177,10 +5177,10 @@ impl Builder {
         }
     }
 
-    /// The label after the keyword that closes a declaration, `endmodule : m`
-    /// and `endfunction : f`, and after the `end` of a generate block, is the
-    /// name of what the construct declares (IEEE 1800 A.1.2, A.2.3, A.2.4,
-    /// A.4.2). A label of another name is reported at the label; one that
+    /// The label after the keyword that closes a declaration, `endmodule : m`,
+    /// `endfunction : f` and `endgroup : cg`, and after the `end` of a
+    /// generate block, is the name of what the construct declares (IEEE 1800
+    /// A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11). A label of another name is reported at the label; one that
     /// names the declaration is a reference to it. The label of `endconfig`
     /// is read with its configuration (A.1.5), and the label of a named
     /// procedural block by the parser (A.6.3).
@@ -5215,9 +5215,19 @@ impl Builder {
             });
         }
         for (symbol, declaration) in self.symbols.iter().enumerate() {
-            let (what, end, clause) = match declaration.kind {
-                SymbolKind::Function => ("function", KW_endfunction, "A.2.3"),
-                SymbolKind::Task => ("task", KW_endtask, "A.2.4"),
+            // An embedded covergroup is a variable (§19.4), so it is told
+            // by its declaration; the others by what the symbol is.
+            let (what, end, keyword, clause) = match (&declaration.kind, declaration.node.kind()) {
+                (SymbolKind::Function, _) => ("function", KW_endfunction, "endfunction", "A.2.3"),
+                (SymbolKind::Task, _) => ("task", KW_endtask, "endtask", "A.2.4"),
+                (SymbolKind::Sequence, _) => ("sequence", KW_endsequence, "endsequence", "A.2.10"),
+                (SymbolKind::Property, _) => ("property", KW_endproperty, "endproperty", "A.2.10"),
+                (_, COVERGROUP_DECL) => ("covergroup", KW_endgroup, "endgroup", "A.2.11"),
+                // An unnamed default or global clocking block has no name
+                // for a label to be compared with.
+                (SymbolKind::Clocking, _) if !declaration.name.is_empty() => {
+                    ("clocking block", KW_endclocking, "endclocking", "A.6.11")
+                }
                 _ => continue,
             };
             if let Some(node) = Self::end_label(&declaration.node, end) {
@@ -5227,7 +5237,7 @@ impl Builder {
                     node,
                     what,
                     name: declaration.name.clone(),
-                    rule: format!("the label of `end{what}` is the name of the {what} ({clause})"),
+                    rule: format!("the label of `{keyword}` is the name of the {what} ({clause})"),
                     symbol: Some(symbol),
                 });
             }
