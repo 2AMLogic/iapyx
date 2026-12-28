@@ -459,7 +459,7 @@ impl Elaborator<'_> {
     /// available, without replacing the expression in a whole connection.
     fn select_or_count_operand(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         let expr = self.lower_expr(ctx, node);
-        if ctx.array_actual
+        if (ctx.array_actual || ctx.port_actual)
             && !matches!(
                 self.design().expr(expr).kind,
                 ExprKind::Const(_) | ExprKind::Unsupported
@@ -471,7 +471,13 @@ impl Elaborator<'_> {
                     .to_i128()
             });
             if let Some(value) = value {
-                self.array_constants.insert(expr, value);
+                if ctx.array_actual {
+                    self.array_constants.insert(expr, value);
+                }
+                if let Ok(value) = i64::try_from(value) {
+                    let facts = self.builder.specify_facts();
+                    facts.select_constants.insert(expr, value);
+                }
             }
         }
         expr
