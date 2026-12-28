@@ -77,7 +77,7 @@
 //!   | data | supply | strong | pull | large | medium | small | weak | highz |
 //!   |---|---|---|---|---|---|---|---|---|
 //!   | nonresistive | strong | strong | pull | large | medium | small | weak | highz |
-//!   | resistive | pull | pull | weak | medium | small | small | small | highz |
+//!   | resistive | pull | pull | weak | medium | small | small | medium | highz |
 //!
 //! # Unknowns
 //!
@@ -428,8 +428,8 @@ fn reduced(strength: Strength, resistive: bool) -> Strength {
     match strength {
         Strength::Supply | Strength::Strong => Strength::Pull,
         Strength::Pull => Strength::Weak,
-        Strength::Large => Strength::Medium,
-        Strength::Medium | Strength::Small | Strength::Weak => Strength::Small,
+        Strength::Large | Strength::Weak => Strength::Medium,
+        Strength::Medium | Strength::Small => Strength::Small,
         Strength::HighZ => Strength::HighZ,
     }
 }
@@ -605,7 +605,7 @@ mod tests {
             (Strength::Large, Strength::Medium),
             (Strength::Medium, Strength::Small),
             (Strength::Small, Strength::Small),
-            (Strength::Weak, Strength::Small),
+            (Strength::Weak, Strength::Medium),
             (Strength::HighZ, Strength::HighZ),
         ];
         for strength in Strength::ALL {
@@ -932,7 +932,7 @@ mod tests {
             (Strength::Large, Strength::Large, Strength::Medium),
             (Strength::Medium, Strength::Medium, Strength::Small),
             (Strength::Small, Strength::Small, Strength::Small),
-            (Strength::Weak, Strength::Weak, Strength::Small),
+            (Strength::Weak, Strength::Weak, Strength::Medium),
         ];
         for (strength, plain, resistive) in table {
             for value in [Bit::Zero, Bit::One] {
@@ -972,7 +972,7 @@ mod tests {
 
     /// An ambiguous data keeps a level per side, so the switch reduces
     /// each side on its own: `(strong1, weak0) x` is `36X`, a weak 0 or a
-    /// strong 1; through an `rnmos` it is `15X`, a small 0 or a pull 1.
+    /// strong 1; through an `rnmos` it is `25X`, a medium 0 or a pull 1.
     #[test]
     fn a_switch_keeps_the_polarity_of_an_ambiguous_data() {
         let ambiguous = Scalar::new(Bit::X, Drive::new(Strength::Weak, Strength::Strong));
@@ -981,15 +981,15 @@ mod tests {
             (Strength::Weak, Strength::Strong)
         );
         let out = switch(GateKind::Rnmos, ambiguous, Bit::One);
-        assert_eq!(out.sides(), (Strength::Small, Strength::Pull));
+        assert_eq!(out.sides(), (Strength::Medium, Strength::Pull));
         assert_eq!(switch(GateKind::Rnmos, ambiguous, Bit::X), out);
         assert_eq!(switch(GateKind::Rnmos, ambiguous, Bit::Zero).value, Bit::Z);
         let flipped = Scalar::new(Bit::X, Drive::new(Strength::Strong, Strength::Weak));
         assert_eq!(
             switch(GateKind::Rpmos, flipped, Bit::Zero).sides(),
-            (Strength::Pull, Strength::Small)
+            (Strength::Pull, Strength::Medium)
         );
-        // Downstream, the polarity decides: a pull 1 against the small 0
+        // Downstream, the polarity decides: a pull 1 against the medium 0
         // or pull 1 gives `Pu1`, a pull 0 gives `PuX`, a weak 0 `35X` and a
         // weak 1 `531`; with the sides swapped the pull 1 would give `PuX`.
         assert_eq!(

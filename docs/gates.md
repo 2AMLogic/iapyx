@@ -75,7 +75,7 @@ caller evaluates each and gets one `Scalar`.
   | data | supply | strong | pull | large | medium | small | weak | highz |
   |---|---|---|---|---|---|---|---|---|
   | `nmos`, `pmos`, `cmos` | strong | strong | pull | large | medium | small | weak | highz |
-  | `rnmos`, `rpmos`, `rcmos` | pull | pull | weak | medium | small | small | small | highz |
+  | `rnmos`, `rpmos`, `rcmos` | pull | pull | weak | medium | small | small | medium | highz |
 
 - **Out of scope.** The bidirectional `tran` family, delays, scheduling,
   pass-network solving and the user-defined primitives, which have their own
@@ -109,15 +109,19 @@ PATH="$PWD/tools/oracle:$PATH" IAPYX_REQUIRE_ORACLES=1 \
 | Logic gates at arities one to four, `buf` and `not` with three outputs, `pullup` and `pulldown`, every four-state tuple of four inputs | Icarus Verilog 13.0 | 256 tuples, 32 outputs each, 0 mismatches |
 | The same on every binary tuple | both references | 16 tuples, 0 mismatches, 0 reference disagreements |
 | Every `bufif` and `notif` table under three drives, `nmos` and `pmos` over data of every writable strength, every `cmos` tuple over data of every writable strength | Icarus Verilog 13.0 | 552 nets, 0 mismatches |
-| Three-state gates and switches on a net a pull or weak assignment drives as well | Icarus Verilog 13.0 | 1624 nets, 0 mismatches |
+| Three-state gates and switches on a net a pull or weak assignment drives as well; switches also against a chain of `rnmos` at pull, weak, medium and small | Icarus Verilog 13.0 | 2776 nets, 0 mismatches |
 | `pullup` and `pulldown` at every strength, alone and against each other | Icarus Verilog 13.0 | 26 nets, 0 mismatches |
 
 ### Reference limitations
 
 - **Charge strengths.** Icarus Verilog 13.0 has no `trireg`, and a net
-  declaration takes none of `small`, `medium` and `large`, so the three
-  charge-strength rows of the reduction table cannot be written in a fixture
-  a reference runs. The unit tests check them.
+  declaration takes none of `small`, `medium` and `large`. A chain of
+  `rnmos` from a strong source reaches the lower two, one reduction a
+  switch: pull, weak, medium, small. The contention fixture uses such chains
+  as counter-drivers, which tells every level from pull down apart, and as
+  `medium` and `small` data. No reduction of a stronger level gives `large`,
+  so the `large` row cannot be written in a fixture a reference runs; the
+  unit tests alone check it.
 - **Verilator 5.054.** Two-state: it prints `z` as `0` for the output of a
   three-state gate and models no strength, rejects `rnmos`, `rpmos`, `cmos`
   and `rcmos`, and rejects an explicit pull strength (`Unsupported: pullup
@@ -134,7 +138,7 @@ under the record that names them and fails if a record has no case.
 | Case | Icarus Verilog 13.0 | Standard | Compared instead by |
 |---|---|---|---|
 | `notif0` or `notif1` with an unknown control and decided data | `StX`, or `36X` under `(weak0, strong1)` | `H` for data `0`, `L` for data `1`, at the drive's side (§7.4, §7.10.2) | contention: the gate gives `651` against a pull `1`, as the `H` it is |
-| an `rnmos`, `rpmos` or `rcmos` output on its own | `St1` for a supply, strong, pull or weak data; `StX` for an unknown control | the reduced level, `Pu1` for a supply data; `PuH` or `PuL` | contention: `PuX` against a pull `0` for a supply or strong data, `WeX` for a pull data, `We0` for a weak data against a weak `0` |
+| an `rnmos`, `rpmos` or `rcmos` output on its own | `St1` for a supply, strong, pull or weak data; `StX` for an unknown control | the reduced level, `Pu1` for a supply data; `PuH` or `PuL` | contention: `PuX` against a pull `0` for a supply or strong data, `WeX` for a pull data, `We0` for a weak data against a weak `0` (which any level below weak would also give; the `rnmos` chains fix the level) |
 
 The order of the two digits of a `%v` range follows Icarus Verilog 13.0,
 the only reference that prints them: for an `x` whose sides differ, the

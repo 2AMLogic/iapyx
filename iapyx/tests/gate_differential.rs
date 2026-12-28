@@ -29,9 +29,10 @@
 //! kept out of that comparison and counted under the `Difference` that
 //! names it; a difference no case needs fails the test. The clause-derived
 //! tables of the evaluator's unit tests stay active for every case either
-//! reference cannot confirm, which also covers the charge strengths: Icarus
-//! Verilog 13.0 has no `trireg`, so `large`, `medium` and `small` cannot be
-//! written in a fixture it runs.
+//! reference cannot confirm. Icarus Verilog 13.0 has no `trireg`, so
+//! `medium` and `small` are reached through chains of `rnmos` (`CHAIN_NETS`)
+//! and `large`, which no reduction of a stronger level gives, is left to the
+//! unit tests.
 //!
 //! A simulator that is not on `PATH` is reported and skipped, unless
 //! `IAPYX_REQUIRE_ORACLES` is set, as the `pinned-oracles` CI job sets it.
@@ -275,6 +276,8 @@ struct Case {
 
 #[derive(Default)]
 struct Fixture {
+    /// Nets the cases read besides `DATA_NETS`.
+    nets: &'static str,
     cases: Vec<Case>,
 }
 
@@ -325,6 +328,25 @@ impl Fixture {
         });
     }
 
+    /// A switch on a net that the last `rnmos` of a chain drives as well,
+    /// which puts a counter-driver at a level no assignment can write.
+    fn against_chain(&mut self, kind: GateKind, terminals: &[(&str, Scalar)], link: &Link) {
+        let id = self.cases.len();
+        let names: Vec<&str> = terminals.iter().map(|(name, _)| *name).collect();
+        let hdl = format!(
+            "  {} (y{id}, {});\n  rnmos (y{id}, {}, d_st1);\n",
+            kind.name(),
+            names.join(", "),
+            link.source,
+        );
+        let output = self.output(kind, None, terminals);
+        self.cases.push(Case {
+            hdl,
+            expected: net_text(&[output, link.scalar]),
+            iverilog_differs: None,
+        });
+    }
+
     /// A pull source on a net of its own.
     fn pull(&mut self, kind: GateKind, drive: Option<Drive>) {
         let id = self.cases.len();
@@ -356,6 +378,7 @@ impl Fixture {
     fn module(&self) -> String {
         let mut source = String::from("module top;\n");
         source.push_str(DATA_NETS);
+        source.push_str(self.nets);
         for case in &self.cases {
             source.push_str(&case.hdl);
         }
@@ -536,11 +559,80 @@ fn strength_fixture() -> Fixture {
     fixture
 }
 
+/// Chains of `rnmos` from a strong `1` and a strong `0`, each net one
+/// reduction below the one before it (§7.12): pull, weak, medium, small.
+const CHAIN_NETS: &str = "
+  wire k_pu1, k_we1, k_me1, k_sm1, k_pu0, k_we0, k_me0, k_sm0;
+  rnmos (k_pu1, d_st1, d_st1); rnmos (k_pu0, d_st0, d_st1);
+  rnmos (k_we1, k_pu1, d_st1); rnmos (k_we0, k_pu0, d_st1);
+  rnmos (k_me1, k_we1, d_st1); rnmos (k_me0, k_we0, d_st1);
+  rnmos (k_sm1, k_me1, d_st1); rnmos (k_sm0, k_me0, d_st1);
+";
+
+/// One counter-driver made of a chain: the net its last `rnmos` reads and
+/// the scalar that switch leaves on its output.
+struct Link {
+    source: &'static str,
+    scalar: Scalar,
+}
+
+/// The counter-drivers at pull, weak, medium and small on either value.
+/// The levels are written out from the standard's table rather than taken
+/// from the evaluator, so the reference confirms them.
+fn chain_links() -> Vec<Link> {
+    [
+        ("d_st1", "d_st0", Strength::Pull),
+        ("k_pu1", "k_pu0", Strength::Weak),
+        ("k_we1", "k_we0", Strength::Medium),
+        ("k_me1", "k_me0", Strength::Small),
+    ]
+    .into_iter()
+    .flat_map(|(one, zero, level)| {
+        [
+            Link {
+                source: one,
+                scalar: Scalar::new(Bit::One, Drive::new(Strength::HighZ, level)),
+            },
+            Link {
+                source: zero,
+                scalar: Scalar::new(Bit::Zero, Drive::new(level, Strength::HighZ)),
+            },
+        ]
+    })
+    .collect()
+}
+
+/// The medium and small data a chain net carries, for the contention cases.
+fn chain_data() -> Vec<(&'static str, Scalar)> {
+    [
+        ("k_me1", "k_me0", Strength::Medium),
+        ("k_sm1", "k_sm0", Strength::Small),
+    ]
+    .into_iter()
+    .flat_map(|(one, zero, level)| {
+        [
+            (
+                one,
+                Scalar::new(Bit::One, Drive::new(Strength::HighZ, level)),
+            ),
+            (
+                zero,
+                Scalar::new(Bit::Zero, Drive::new(level, Strength::HighZ)),
+            ),
+        ]
+    })
+    .collect()
+}
+
 /// The contention cases: a switch or a three-state gate on a net a
-/// continuous assignment drives as well. Icarus Verilog shows the strength
-/// a resistive switch leaves and the `L` or `H` of a `notif` only here.
+/// continuous assignment, or for a switch a chain of `rnmos`, drives as
+/// well. Icarus Verilog shows the strength a resistive switch leaves and the
+/// `L` or `H` of a `notif` only here.
 fn contention_fixture() -> Fixture {
-    let mut fixture = Fixture::default();
+    let mut fixture = Fixture {
+        nets: CHAIN_NETS,
+        ..Fixture::default()
+    };
     let data = data_sources();
     let controls = controls();
     let others = [
@@ -565,6 +657,26 @@ fn contention_fixture() -> Fixture {
             for control in [on, controls[2], controls[3]] {
                 for other in others {
                     fixture.contention(kind, &[(data, *scalar), control], other);
+                }
+            }
+        }
+    }
+    let links = chain_links();
+    for kind in [
+        GateKind::Nmos,
+        GateKind::Pmos,
+        GateKind::Rnmos,
+        GateKind::Rpmos,
+    ] {
+        let on = if matches!(kind, GateKind::Nmos | GateKind::Rnmos) {
+            on_n
+        } else {
+            on_p
+        };
+        for (data, scalar) in data.iter().chain(&chain_data()) {
+            for control in [on, controls[2]] {
+                for link in &links {
+                    fixture.against_chain(kind, &[(data, *scalar), control], link);
                 }
             }
         }
