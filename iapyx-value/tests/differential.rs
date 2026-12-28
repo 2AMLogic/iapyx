@@ -21,6 +21,8 @@ use std::process::Command;
 use iapyx_value::strength::{resolve, Drive, Driver, Strength};
 use iapyx_value::{width, Bit, Sign, Vec4};
 
+mod net_oracle;
+
 #[path = "../../tools/oracle/iverilog.rs"]
 mod oracle_iverilog;
 
