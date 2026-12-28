@@ -250,6 +250,20 @@ impl<'s> Parser<'s> {
         }
     }
 
+    /// The `[ : name ]` that closes a generate block or a clocking block,
+    /// which may be written without a name. A label repeats the name of what
+    /// it closes (§A.4.2, §A.6.11), so one after a block with none is
+    /// reported at the label.
+    pub(super) fn optional_name_end_label(&mut self, named: bool, block: &str) {
+        if !named && self.at(COLON) && matches!(self.nth(1), IDENT | ESCAPED_IDENT | KW_new) {
+            self.bump();
+            self.error(format!("a closing label requires a named {block}"));
+            self.method_name();
+            return;
+        }
+        self.end_label();
+    }
+
     /// `[lifetime]`: `automatic` or `static` after a module, interface,
     /// program, package or function keyword (§A.1.3, §13.4.1).
     pub(super) fn opt_lifetime(&mut self) {
