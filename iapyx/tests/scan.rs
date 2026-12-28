@@ -175,6 +175,38 @@ fn four_state_digits_and_the_bits_they_give() {
     assert_eq!(out.count, Some(0));
 }
 
+#[test]
+fn a_decimal_width_warning_uses_the_magnitude_before_truncation() {
+    for (width, digits, low, wide) in [
+        (0, "0", 0, false),
+        (0, "1", 0, true),
+        (7, "127", 127, false),
+        (7, "-18446744073709551617", 127, true),
+    ] {
+        let dest = Destination::Integral {
+            width,
+            sign: Sign::Unsigned,
+            two_state: false,
+        };
+        let out = run(digits, "%d", &[dest]);
+        assert_eq!(assigned(&out), [Vec4::from_u64(width, low)]);
+        let problems: Vec<_> = out.diagnostics.iter().map(|d| d.problem).collect();
+        assert_eq!(problems, wide.then_some(Problem::WideValue).as_slice());
+    }
+}
+
+#[test]
+fn a_wide_integer_rounds_once_into_a_real() {
+    // One above the midpoint between two binary64 values.
+    for (digits, fmt) in [("27670116110564329473", "%d"), ("18000000000000801", "%h")] {
+        let out = run(digits, fmt, &[Destination::Real]);
+        assert_eq!(
+            out.assignments,
+            [(0, Value::Real(f64::from_bits(0x43f8_0000_0000_0001)))]
+        );
+    }
+}
+
 /// A real with an exponent, a character and a string.
 #[test]
 fn reals_characters_and_strings() {
@@ -204,6 +236,7 @@ fn reals_characters_and_strings() {
         }],
     );
     assert_eq!(assigned(&out), [bits("011011000110110001101111")]);
+    assert!(out.diagnostics.is_empty());
     let out = run("A", "%c", &[Destination::String]);
     assert_eq!(out.assignments[0].1, Value::Str(b"A".to_vec()));
 }
@@ -247,6 +280,9 @@ fn what_is_refused() {
         out.diagnostics[0].to_string(),
         "`%d` does not write a destination of this type"
     );
+    let out = run("1z", "%h", &[Destination::Real]);
+    assert!(out.assignments.is_empty());
+    assert_eq!(out.diagnostics[0].problem, Problem::Incompatible);
     // A width past the limit is reported and applied.
     let out = run("123", "%99999999999d", &[INT]);
     assert_eq!(out.diagnostics[0].problem, Problem::TooLarge);

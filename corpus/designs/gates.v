@@ -45,6 +45,8 @@ module g_mux2 (output wire y, input wire a, input wire b, input wire s);
     endspecify
 endmodule
 
+// The clock has a minimum pulse width, so the SDF files can annotate a
+// `WIDTH` check as a library's `min_pulse_width` arc becomes one.
 module g_dff (output reg q, output wire qn, input wire d, input wire clk, input wire rst_n);
     assign qn = ~q;
     always @(posedge clk or negedge rst_n) begin
@@ -55,6 +57,7 @@ module g_dff (output reg q, output wire qn, input wire d, input wire clk, input 
     end
     specify
         $setup(d, posedge clk, 0);
+        $width(posedge clk, 100);
         (posedge clk => (q +: d)) = (0, 0);
         (negedge rst_n => (q +: d)) = (0, 0);
     endspecify

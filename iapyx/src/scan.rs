@@ -21,6 +21,8 @@
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::format::{Context, MAX_FIELD_WIDTH};
+use crate::typing::literal::digits;
+use crate::typing::value::{collapse_unknown, convert_string_bits, unsigned_real};
 
 /// A destination of the call: what the kernel knows about a variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,9 +257,8 @@ pub fn read(
                     continue;
                 };
                 let index = next - 1;
-                let wide = item_is_wide(&item, destination);
                 match assign(item, destination) {
-                    Ok(value) => {
+                    Ok((value, wide)) => {
                         if wide {
                             report(&mut out, Problem::WideValue, written);
                         }
@@ -368,7 +369,7 @@ enum Field {
     Based(Vec<Bit>),
     /// The decimal digits of `%d`, without `_`, and whether `-` stood before
     /// them.
-    Decimal(Vec<u8>, bool),
+    Decimal(String, bool),
     /// A lone `x` or `z` under `%d`: the whole value, as a decimal literal
     /// reads it (IEEE 1364-2005 §2.5.1).
     Unknown(Bit),
@@ -390,53 +391,33 @@ fn incompatible(letter: u8, destination: Destination) -> Option<Problem> {
     (!fits).then_some(Problem::Incompatible)
 }
 
-/// The bits of `item` at `destination`, or the rule that keeps it from
-/// being written there.
-fn assign(item: Item, destination: Destination) -> Result<Value, Problem> {
+/// The assigned value and whether numeric digits were dropped.
+fn assign(item: Item, destination: Destination) -> Result<(Value, bool), Problem> {
     match (item, destination) {
         (
-            Item::Number(field),
+            item,
             Destination::Integral {
                 width, two_state, ..
             },
-        ) => Ok(Value::Bits(field_at(&field, width, two_state).0)),
-        (Item::Number(field), Destination::Real) => {
-            let limbs = known_limbs(&field).ok_or(Problem::Incompatible)?;
-            let mut value = limbs_to_f64(&limbs);
-            if matches!(field, Field::Decimal(_, true)) {
-                value = -value;
+        ) => {
+            let (mut bits, wide) = match item {
+                Item::Number(field) => field_at(field, width),
+                Item::Text(bytes) => (convert_string_bits(&bytes, width), false),
+                Item::Real(value) => (Vec4::from_real(width, value, two_state), false),
+                Item::Words(bits) => (bits, false),
+            };
+            if two_state && !bits.is_two_state() {
+                bits = collapse_unknown(&bits);
             }
-            Ok(Value::Real(value))
+            Ok((Value::Bits(bits), wide))
         }
-        (Item::Text(bytes), Destination::Integral { width, .. }) => {
-            Ok(Value::Bits(bytes_at(&bytes, width)))
+        (Item::Number(field), Destination::Real) => {
+            let value = field_real(field).ok_or(Problem::Incompatible)?;
+            Ok((Value::Real(value), false))
         }
-        (Item::Text(bytes), Destination::String) => Ok(Value::Str(bytes)),
-        (Item::Real(value), Destination::Real) => Ok(Value::Real(value)),
-        (
-            Item::Real(value),
-            Destination::Integral {
-                width, two_state, ..
-            },
-        ) => Ok(Value::Bits(Vec4::from_real(width, value, two_state))),
-        (Item::Words(bits), Destination::Integral { .. }) => Ok(Value::Bits(bits)),
+        (Item::Text(bytes), Destination::String) => Ok((Value::Str(bytes), false)),
+        (Item::Real(value), Destination::Real) => Ok((Value::Real(value), false)),
         _ => Err(Problem::Incompatible),
-    }
-}
-
-/// Whether the item read more than the destination holds.
-fn item_is_wide(item: &Item, destination: Destination) -> bool {
-    let Destination::Integral { width, .. } = destination else {
-        return false;
-    };
-    match item {
-        Item::Number(Field::Based(bits)) => bits.len() > width as usize,
-        Item::Number(Field::Decimal(text, _)) => {
-            bits_of(&decimal_limbs(text)).len() > width as usize
-        }
-        // The leftmost bytes of a string are dropped, as both references
-        // drop them, and nothing else is wider than its destination.
-        _ => false,
     }
 }
 
@@ -479,7 +460,7 @@ fn number(reader: &mut Reader<'_>, letter: u8, width: Option<usize>) -> Read {
         }
     }
     let mut bits = Vec::new();
-    let mut text = Vec::new();
+    let mut text = String::new();
     let mut any = false;
     while at < limit {
         let byte = reader.input[at];
@@ -494,7 +475,7 @@ fn number(reader: &mut Reader<'_>, letter: u8, width: Option<usize>) -> Read {
             bits.extend(std::iter::repeat_n(bit, per_digit));
         } else if let Some(digit) = char::from(byte).to_digit(radix) {
             if decimal {
-                text.push(byte);
+                text.push(char::from(byte));
             } else {
                 bits.extend(
                     (0..per_digit)
@@ -521,117 +502,41 @@ fn number(reader: &mut Reader<'_>, letter: u8, width: Option<usize>) -> Read {
 
 /// The digits of a field at the width of a destination: the low bits, and
 /// zeros or the leading `x` or `z` digit above them (IEEE 1364-2005 §2.5.1);
-/// a negative decimal in two's complement. A two-state destination reads
-/// `x` and `z` as 0. The second element says whether digits were dropped.
-fn field_at(field: &Field, width: u32, two_state: bool) -> (Vec4, bool) {
+/// a negative decimal in two's complement. The second element says whether
+/// digits were dropped.
+fn field_at(field: Field, width: u32) -> (Vec4, bool) {
     let (bits, negative) = match field {
-        Field::Based(bits) => (bits.clone(), false),
-        Field::Decimal(text, negative) => (bits_of(&decimal_limbs(text)), *negative),
-        Field::Unknown(bit) => {
-            let bit = if two_state { Bit::Zero } else { *bit };
-            return (Vec4::filled(width, bit), false);
+        Field::Based(bits) => (bits, false),
+        Field::Decimal(text, negative) => {
+            let bits = digits::decimal(&text, width).expect("scanned decimal digits");
+            // Zero fits even in a zero-width destination.
+            if bits == [Bit::Zero] {
+                return (Vec4::zero(width), false);
+            }
+            (bits, negative)
         }
+        Field::Unknown(bit) => return (Vec4::filled(width, bit), false),
     };
-    let fill = match bits.first() {
-        Some(bit @ (Bit::X | Bit::Z)) if !two_state => *bit,
-        _ => Bit::Zero,
-    };
-    let mut value = Vec4::filled(width, fill);
-    for (index, &bit) in bits.iter().rev().take(width as usize).enumerate() {
-        value.set_bit(
-            index as u32,
-            if two_state && matches!(bit, Bit::X | Bit::Z) {
-                Bit::Zero
-            } else {
-                bit
-            },
-        );
-    }
+    let mut value = digits::fit(&bits, width);
     if negative {
         value = value.neg(width, Sign::Unsigned);
     }
     (value, bits.len() > width as usize)
 }
 
-/// The bits of bytes, eight a byte and the first the most significant, in
-/// the low bits of a value of `width` bits. Bytes the width cannot hold are
-/// dropped from the left, as both references drop them.
-fn bytes_at(bytes: &[u8], width: u32) -> Vec4 {
-    let mut value = Vec4::zero(width);
-    for (index, &byte) in bytes.iter().rev().take(width as usize / 8).enumerate() {
-        for bit in 0..8 {
-            value.set_bit(index as u32 * 8 + bit, Bit::from_bool(byte >> bit & 1 == 1));
-        }
-    }
-    value
-}
-
-/// The value of known digits as limbs, least significant first; `None` for
-/// an unknown digit, which no real holds.
-fn known_limbs(field: &Field) -> Option<Vec<u64>> {
+/// A number as a real. A field with an unknown digit has no real value.
+fn field_real(field: Field) -> Option<f64> {
     match field {
         Field::Based(bits) => {
-            if bits.iter().all(|bit| matches!(bit, Bit::Zero | Bit::One)) {
-                Some(limbs_of(bits))
-            } else {
-                None
-            }
+            let magnitude = Vec4::from_bits(&bits);
+            magnitude.is_two_state().then(|| unsigned_real(&magnitude))
         }
-        Field::Decimal(text, _) => Some(decimal_limbs(text)),
+        Field::Decimal(text, negative) => {
+            let value = text.parse::<f64>().ok()?;
+            Some(if negative { -value } else { value })
+        }
         Field::Unknown(_) => None,
     }
-}
-
-/// The limbs of bits written most significant first.
-fn limbs_of(bits: &[Bit]) -> Vec<u64> {
-    let mut limbs = vec![0u64; bits.len().div_ceil(64)];
-    for (index, &bit) in bits.iter().rev().enumerate() {
-        limbs[index / 64] |= u64::from(bit == Bit::One) << (index % 64);
-    }
-    limbs
-}
-
-/// The value of decimal digits, least significant limb first.
-fn decimal_limbs(text: &[u8]) -> Vec<u64> {
-    let mut limbs: Vec<u64> = Vec::new();
-    for &digit in text {
-        let mut carry = u64::from(digit - b'0');
-        for limb in &mut limbs {
-            let product = 10 * u128::from(*limb) + u128::from(carry);
-            *limb = product as u64;
-            carry = (product >> 64) as u64;
-        }
-        if carry != 0 {
-            limbs.push(carry);
-        }
-    }
-    if limbs.is_empty() {
-        limbs.push(0);
-    }
-    limbs
-}
-
-/// The bits of a value, most significant first and without leading zeros;
-/// none for zero.
-fn bits_of(limbs: &[u64]) -> Vec<Bit> {
-    let mut bits = Vec::new();
-    for &limb in limbs.iter().rev() {
-        for shift in (0..64).rev() {
-            let bit = Bit::from_bool(limb >> shift & 1 == 1);
-            if !bits.is_empty() || bit == Bit::One {
-                bits.push(bit);
-            }
-        }
-    }
-    bits
-}
-
-/// The value of limbs as a real.
-fn limbs_to_f64(limbs: &[u64]) -> f64 {
-    limbs
-        .iter()
-        .rev()
-        .fold(0f64, |value, &limb| value * 2f64.powi(64) + limb as f64)
 }
 
 /// `%c`: one byte, white space included. A width is ignored, as both
@@ -666,10 +571,7 @@ fn string(reader: &mut Reader<'_>, width: Option<usize>) -> Read {
 /// bits after each (IEEE 1364-2005 §17.1.1.2). The input ends before the
 /// item when fewer bytes are left.
 fn unformatted(reader: &mut Reader<'_>, four_state: bool, destination: Destination) -> Read {
-    let Destination::Integral {
-        width, two_state, ..
-    } = destination
-    else {
+    let Destination::Integral { width, .. } = destination else {
         return Read::NoMatch;
     };
     let words = width.div_ceil(32) as usize;
@@ -698,22 +600,7 @@ fn unformatted(reader: &mut Reader<'_>, four_state: bool, destination: Destinati
         }
     }
     reader.at += needed;
-    Read::Assigned(Item::Words(low_bits(&bits, width, two_state)))
-}
-
-/// The low `width` bits of `bits`, most significant first, in a value; a
-/// two-state one reads `x` and `z` as 0.
-fn low_bits(bits: &[Bit], width: u32, two_state: bool) -> Vec4 {
-    let mut value = Vec4::zero(width);
-    for (index, &bit) in bits.iter().rev().enumerate() {
-        let bit = if two_state && matches!(bit, Bit::X | Bit::Z) {
-            Bit::Zero
-        } else {
-            bit
-        };
-        value.set_bit(index as u32, bit);
-    }
-    value
+    Read::Assigned(Item::Words(digits::fit(&bits, width)))
 }
 
 /// `%f`, `%e`, `%g` and `%t`: a real number, the longest run of the

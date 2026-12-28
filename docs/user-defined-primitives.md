@@ -159,4 +159,4 @@ the evaluator's output: no output difference was found.
   either side, which `edge_symbols_fire_on_the_changes_table_8_1_gives`
   covers in Rust alone.
 
-`[`Instance::event`]: ../iapyx/src/udp.rs
+[`Instance::event`]: ../iapyx/src/udp.rs

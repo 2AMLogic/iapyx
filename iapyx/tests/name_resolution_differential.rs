@@ -11130,6 +11130,176 @@ fn a_local_parameter_after_the_design_statement_is_refused_by_all_three() {
     }
 }
 
+/// The label after the keyword that closes a declaration, and after the
+/// `end` of a generate block, is the name of what the construct declares
+/// (IEEE 1800 A.1.2, A.2.3, A.2.4, A.4.2). Icarus Verilog 13.0 and
+/// Verilator 5.054 refuse a label of another name after `endmodule`,
+/// `endprogram`, `endpackage`, `endclass`, `endfunction`, `endtask` and the
+/// `end` of a generate block of each construct, and accept one that names
+/// the declaration. These are the programs all three refuse and the
+/// programs all three elaborate.
+#[test]
+fn end_labels_match_the_references() {
+    check_typed(
+        "end-labels",
+        &[
+            Typed {
+                name: "a_module",
+                program: "module top; endmodule : other\n",
+                iverilog: "module end label `other` doesn't match module name `top`",
+                verilator: "End label 'other' does not match begin label 'top'",
+                ours: &["`other` does not name the module `top` it closes"],
+            },
+            Typed {
+                name: "an_instantiated_module",
+                program: "module leaf; endmodule : other\nmodule top; leaf u(); endmodule\n",
+                iverilog: "module end label `other` doesn't match module name `leaf`",
+                verilator: "End label 'other' does not match begin label 'leaf'",
+                ours: &["`other` does not name the module `leaf` it closes"],
+            },
+            Typed {
+                name: "a_program",
+                program: "program p; endprogram : other\nmodule top; endmodule\n",
+                iverilog: "program end label `other` doesn't match program name `p`",
+                verilator: "End label 'other' does not match begin label 'p'",
+                ours: &["`other` does not name the program `p` it closes"],
+            },
+            Typed {
+                name: "a_package",
+                program: "package p; int x; endpackage : other\nmodule top; import p::*; int y = x; endmodule\n",
+                iverilog: "package end label `other` doesn't match package name `p`",
+                verilator: "End label 'other' does not match begin label 'p'",
+                ours: &["`other` does not name the package `p` it closes"],
+            },
+            Typed {
+                name: "a_class",
+                program: "class c; endclass : other\nmodule top; endmodule\n",
+                iverilog: "class end label `other` doesn't match class name `c`",
+                verilator: "End label 'other' does not match begin label 'c'",
+                ours: &["`other` does not name the class `c` it closes"],
+            },
+            Typed {
+                name: "a_function",
+                program: "module top; function void f(); endfunction : other endmodule\n",
+                iverilog: "function end label `other` doesn't match function name `f`",
+                verilator: "End label 'other' does not match begin label 'f'",
+                ours: &["`other` does not name the function `f` it closes"],
+            },
+            Typed {
+                name: "a_task",
+                program: "module top; task t(); endtask : other endmodule\n",
+                iverilog: "task end label `other` doesn't match task name `t`",
+                verilator: "End label 'other' does not match begin label 't'",
+                ours: &["`other` does not name the task `t` it closes"],
+            },
+            Typed {
+                name: "a_method_of_a_class",
+                program: "class c; task t(); endtask : other endclass\nmodule top; endmodule\n",
+                iverilog: "task end label `other` doesn't match task name `t`",
+                verilator: "End label 'other' does not match begin label 't'",
+                ours: &["`other` does not name the task `t` it closes"],
+            },
+            Typed {
+                name: "a_generate_block_of_a_conditional",
+                program: "module top; if (1) begin : g end : other endmodule\n",
+                iverilog: "block end label `other` doesn't match block name `g`",
+                verilator: "End label 'other' does not match begin label 'g'",
+                ours: &["`other` does not name the generate block `g` it closes"],
+            },
+            Typed {
+                name: "a_generate_block_of_a_case",
+                program: "module top; case (1) default: begin : g end : other endcase endmodule\n",
+                iverilog: "block end label `other` doesn't match block name `g`",
+                verilator: "End label 'other' does not match begin label 'g'",
+                ours: &["`other` does not name the generate block `g` it closes"],
+            },
+            Typed {
+                name: "a_generate_block_of_a_loop",
+                program: "module top; for (genvar i = 0; i < 2; i++) begin : g end : other endmodule\n",
+                iverilog: "block end label `other` doesn't match block name `g`",
+                verilator: "End label 'other' does not match begin label 'g'",
+                ours: &["`other` does not name the generate block `g` it closes"],
+            },
+            Typed {
+                name: "a_nested_generate_block",
+                program: "module top; if (1) begin : outer if (1) begin : inner end end : other endmodule\n",
+                iverilog: "block end label `other` doesn't match block name `outer`",
+                verilator: "End label 'other' does not match begin label 'outer'",
+                ours: &["`other` does not name the generate block `outer` it closes"],
+            },
+            Typed {
+                name: "a_module_named_by_its_label",
+                program: "module top; endmodule : top\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_class_named_by_its_label",
+                program: "class c; endclass : c\nmodule top; endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "a_function_and_a_task_named_by_their_labels",
+                program: "module top; function void f(); endfunction : f task t(); endtask : t endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+            Typed {
+                name: "generate_blocks_named_by_their_labels",
+                program: "module top; if (1) begin : g wire w; end : g else begin : g wire w; end : g case (1) default: begin : k wire w; end : k endcase endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+        ],
+    );
+}
+
+/// A reference that reads no construct says nothing of its label: Verilator
+/// 5.054 reads no label after `endinterface`, and Icarus Verilog 13.0 reads
+/// no checker and no method declared outside its class. The standard
+/// decides, and the resolver follows it.
+#[test]
+fn end_labels_a_reference_does_not_read_follow_the_standard() {
+    check_typed(
+        "end-labels-differ",
+        &[
+            Typed {
+                name: "an_interface",
+                program: "interface i; endinterface : other\nmodule top; endmodule\n",
+                iverilog: "interface end label `other` doesn't match interface name `i`",
+                verilator: "",
+                ours: &["`other` does not name the interface `i` it closes"],
+            },
+            Typed {
+                name: "a_checker",
+                program: "checker c; endchecker : other\nmodule top; endmodule\n",
+                iverilog: "syntax error",
+                verilator: "End label 'other' does not match begin label 'c'",
+                ours: &["`other` does not name the checker `c` it closes"],
+            },
+            Typed {
+                name: "a_method_declared_outside_its_class",
+                program: "class c; extern function void f(); endclass\nfunction void c::f(); endfunction : other\nmodule top; endmodule\n",
+                iverilog: "External methods are not yet supported",
+                verilator: "End label 'other' does not match begin label 'f'",
+                ours: &["`other` does not name the function `f` it closes"],
+            },
+            Typed {
+                name: "an_interface_named_by_its_label",
+                program: "interface i; endinterface : i\nmodule top; endmodule\n",
+                iverilog: "",
+                verilator: "",
+                ours: &[],
+            },
+        ],
+    );
+}
+
 /// IEEE 1800 §33.4: a design statement names "the library and cell of the
 /// top-level module or modules", which "cannot be configurations
 /// themselves" (§33.4.1.1); "there cannot be more than one default clause
