@@ -7,10 +7,11 @@
 //! [`sdf::annotate`] matches them against an elaborated design. [`memfile`]
 //! reads and writes the memory files of `$readmemb`, `$readmemh`, `$writememb`
 //! and `$writememh`, and [`scan`] reads the formatted input of `$sscanf` and
-//! `$fscanf` into the values they assign. These tasks await execution support.
-//! [`path_delay`] chooses the delay of a module path and filters pulses.
-//! [`timing`] says whether a timing check is violated by a list of events.
-//! [`vcd`] writes a waveform from a stream of
+//! `$fscanf` into the values they assign. [`path_delay`] chooses the delay of
+//! a module path and filters pulses. [`timing`] says whether a timing check is
+//! violated by a list of events. [`plusargs`] evaluates `$test$plusargs` and
+//! `$value$plusargs` over a list of arguments. These tasks and functions await
+//! execution support. [`vcd`] writes a waveform from a stream of
 //! changes. Coverage by language section is in
 //! `docs/name-resolution-coverage.md`, `docs/typing-coverage.md` and
 //! `docs/elaboration-coverage.md`. See `docs/elaborated-design.md` for the
@@ -31,6 +32,7 @@ pub mod format;
 pub mod memfile;
 pub mod names;
 pub mod path_delay;
+pub mod plusargs;
 pub mod scan;
 pub mod sdf;
 mod time_rules;

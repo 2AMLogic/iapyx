@@ -52,7 +52,7 @@ impl Elaborator<'_> {
         let node = decl.syntax();
         let name = decl.name().map(str::to_owned);
         // `default clocking name ;` names a block; anything else declares one.
-        if Self::names_a_block(decl) {
+        if decl.is_default_reference() {
             let loc = self.name_loc(node);
             self.clocking_defaults.push((
                 ctx.instance,
@@ -190,12 +190,6 @@ impl Elaborator<'_> {
         })
     }
 
-    /// Whether the declaration is `default clocking name ;`, which names
-    /// a block and declares none.
-    pub(super) fn names_a_block(decl: &ast::ClockingDecl) -> bool {
-        decl.is_default() && decl.name().is_some() && decl.event().is_none()
-    }
-
     /// Declares the name of a clocking block as the first pass reads it,
     /// so that every expression of the scope knows it, whatever the order
     /// of the items: the name is no value, and it is read through,
@@ -204,7 +198,7 @@ impl Elaborator<'_> {
         let Some(name) = decl.name() else {
             return;
         };
-        if Self::names_a_block(decl) {
+        if decl.is_default_reference() {
             return;
         }
         let loc = self.name_loc(decl.syntax());

@@ -689,8 +689,8 @@ impl Evaluator<'_> {
     /// accepts two strings or a string and an integral value. String
     /// ordering accepts two strings or a string and a string literal
     /// (§6.16, Table 6-9), and gives a two-state bit in the lexicographic
-    /// order whose sign `compare` gives (§6.16.6). `==` and `!=` compare
-    /// two values of one unpacked type part by part.
+    /// order whose sign `compare` gives (§6.16.6). `==`, `!=`, `===` and
+    /// `!==` compare two values of one unpacked type part by part.
     fn comparison(
         &mut self,
         kind: SyntaxKind,
@@ -730,7 +730,8 @@ impl Evaluator<'_> {
             return flag(value, string_order);
         }
         let equality = matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE);
-        if equality && (first.is_aggregate() || second.is_aggregate()) {
+        let case_equality = matches!(kind, SyntaxKind::EQ3 | SyntaxKind::NE3);
+        if (equality || case_equality) && (first.is_aggregate() || second.is_aggregate()) {
             return self.unpacked_equality(kind, lhs, rhs, first, second, want);
         }
         if !numeric(first) || !numeric(second) {
@@ -835,12 +836,14 @@ impl Evaluator<'_> {
         flag(bit, left.operand_two_state() && right.operand_two_state())
     }
 
-    /// `==` and `!=` over two values of one unpacked type (IEEE 1800-2017
-    /// §11.4.6): the operands shall be of equivalent types (§6.22.2), and
-    /// each pair of elements or members compares under `==`, so a pair that
-    /// differs makes the whole differ and otherwise a pair that is ambiguous
-    /// makes the whole ambiguous. The bit is `bit` when each operand is of a
-    /// two-state type in every part, and `logic` otherwise.
+    /// `==`, `!=`, `===` and `!==` over two values of one unpacked type
+    /// (IEEE 1800-2017 §11.2.2, §11.4.5): the operands shall be of
+    /// equivalent types (§6.22.2), and each pair of elements or members
+    /// compares under the operator. Under `==` a pair that differs makes the
+    /// whole differ and otherwise a pair that is ambiguous makes the whole
+    /// ambiguous; under `===` an `x` or a `z` bit matches the same bit, so
+    /// the result is always known. The bit is `bit` when each operand is of
+    /// a two-state type in every part, and `logic` otherwise.
     fn unpacked_equality(
         &mut self,
         kind: SyntaxKind,
@@ -869,12 +872,18 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         let bit = match (&left.value, &right.value) {
-            (Some(left), Some(right)) => Some(match logical_equality(left, right) {
-                equal if kind == SyntaxKind::EQ2 => equal,
-                Bit::Zero => Bit::One,
-                Bit::One => Bit::Zero,
-                _ => Bit::X,
-            }),
+            (Some(left), Some(right)) => {
+                let equal = match kind {
+                    SyntaxKind::EQ2 | SyntaxKind::NE => logical_equality(left, right),
+                    _ => Bit::from_bool(case_equality(left, right)),
+                };
+                Some(match equal {
+                    equal if matches!(kind, SyntaxKind::EQ2 | SyntaxKind::EQ3) => equal,
+                    Bit::Zero => Bit::One,
+                    Bit::One => Bit::Zero,
+                    _ => Bit::X,
+                })
+            }
             _ => None,
         };
         flag(bit, two_state)
@@ -1699,6 +1708,21 @@ pub(super) fn compare_strings(kind: SyntaxKind, first: &[u8], second: &[u8]) -> 
 /// element agrees; the value a `default` gave one is no entry and is not
 /// compared. Values of different kinds do not compare.
 fn logical_equality(left: &Value, right: &Value) -> Bit {
+    part_equality(left, right, &|left, right| left.eq(right, Sign::Unsigned))
+}
+
+/// `===` over two values of one type (IEEE 1800-2017 §11.4.5): the parts
+/// compare as [`logical_equality`] walks them, except that each bit of an
+/// integral part, an `x` or a `z` included, matches the same bit alone.
+fn case_equality(left: &Value, right: &Value) -> bool {
+    part_equality(left, right, &|left, right| {
+        left.case_eq(right, Sign::Unsigned)
+    }) == Bit::One
+}
+
+/// The walk [`logical_equality`] and [`case_equality`] share, with
+/// `integral` comparing the bits of two integral parts.
+fn part_equality(left: &Value, right: &Value, integral: &dyn Fn(&Vec4, &Vec4) -> Bit) -> Bit {
     fn combined(all: Bit, part: Bit) -> Bit {
         match (all, part) {
             (Bit::Zero, _) | (_, Bit::Zero) => Bit::Zero,
@@ -1707,7 +1731,7 @@ fn logical_equality(left: &Value, right: &Value) -> Bit {
         }
     }
     match (left, right) {
-        (Value::Int(left, _), Value::Int(right, _)) => left.eq(right, Sign::Unsigned),
+        (Value::Int(left, _), Value::Int(right, _)) => integral(left, right),
         (Value::Real(left), Value::Real(right)) => Bit::from_bool(left == right),
         (Value::Str(left), Value::Str(right)) => Bit::from_bool(left == right),
         (Value::Array(left), Value::Array(right)) | (Value::Struct(left), Value::Struct(right)) => {
@@ -1716,7 +1740,7 @@ fn logical_equality(left: &Value, right: &Value) -> Bit {
             }
             left.iter()
                 .zip(right)
-                .map(|(left, right)| logical_equality(left, right))
+                .map(|(left, right)| part_equality(left, right, integral))
                 .fold(Bit::One, combined)
         }
         (Value::Assoc(left, _), Value::Assoc(right, _)) => {
@@ -1728,7 +1752,9 @@ fn logical_equality(left: &Value, right: &Value) -> Bit {
                     right
                         .iter()
                         .find(|(seen, _)| Value::key_names(key, seen))
-                        .map_or(Bit::Zero, |(_, element)| logical_equality(value, element))
+                        .map_or(Bit::Zero, |(_, element)| {
+                            part_equality(value, element, integral)
+                        })
                 })
                 .fold(Bit::One, combined)
         }
