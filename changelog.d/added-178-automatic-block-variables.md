@@ -10,4 +10,6 @@
   reading the arguments before any call; in an `automatic` module it was
   reported as not elaborated yet. Icarus Verilog 13.0 reads a block variable
   of an `automatic` module as static, where Verilator reads it as the
-  standard does and as elaboration does.
+  standard does and as elaboration does. No hierarchical
+  name reaches an automatic block variable, and no nonblocking or procedural
+  continuous assignment writes one.

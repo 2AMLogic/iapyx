@@ -223,6 +223,11 @@ pub enum StmtKind {
     Parallel {
         name: Option<String>,
         join: Join,
+        /// The declaration assignments of the automatic variables of the
+        /// block, made in the order written when the block is entered and
+        /// before its branches fork (IEEE 1800 §6.21, A.6.3). They belong
+        /// to the block and to no branch.
+        entry: Box<[StmtId]>,
         stmts: Box<[StmtId]>,
     },
     If {
@@ -427,7 +432,8 @@ impl Stmt {
             | StmtKind::Call { .. }
             | StmtKind::Return(_)
             | StmtKind::Unsupported => Vec::new(),
-            StmtKind::Block { stmts, .. } | StmtKind::Parallel { stmts, .. } => stmts.to_vec(),
+            StmtKind::Block { stmts, .. } => stmts.to_vec(),
+            StmtKind::Parallel { entry, stmts, .. } => [&entry[..], &stmts[..]].concat(),
             StmtKind::If {
                 then, otherwise, ..
             } => {

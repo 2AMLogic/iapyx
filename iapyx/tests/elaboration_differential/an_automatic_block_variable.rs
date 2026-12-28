@@ -78,8 +78,8 @@ const SUBROUTINES: Program = Program {
         "begin : b i = k + 10; f = i; end",
         "begin : b i = k; #1 $display(\"t k=%0d i=%0d\", k, i); end",
         concat!(
-            "begin i = k; fork : f #1 $display(\"a k=%0d i=%0d\", k, i); ",
-            "#2 $display(\"b k=%0d i=%0d\", k, i); join end"
+            "fork : f (entry: i = k;) #1 $display(\"a k=%0d i=%0d\", k, i); ",
+            "#2 $display(\"b k=%0d i=%0d\", k, i); join"
         ),
     ],
     automatic: &["top.f.b.i", "top.t.b.i", "top.w.f.i"],
@@ -87,9 +87,7 @@ const SUBROUTINES: Program = Program {
 
 /// Both references read a variable of a block in an `automatic` module as
 /// the standard does, made on each entry of the block: a block inside a
-/// block and a `fork` block. A hierarchical name reaches such a variable of
-/// a sequential block as it reaches a static one; Verilator finds no scope
-/// of a `fork` block by one.
+/// block and a `fork` block.
 const MODULE: Program = Program {
     name: "a block variable of an automatic module",
     source: concat!(
@@ -111,18 +109,16 @@ const MODULE: Program = Program {
         "    int h = 7;\n",
         "    #4 $display(\"h=%0d\", h);\n",
         "  end\n",
-        "  initial #3 $display(\"hier h=%0d\", top.live.h);\n",
         "endmodule\n",
     ),
-    printed: &["a i=2", "a=2 b=3", "b i=2", "h=7", "hier h=7"],
+    printed: &["a i=2", "a=2 b=3", "b i=2", "h=7"],
     held: &[
-        "#3 $display(\"hier h=%0d\", top.live.h);",
         "begin : live h = 7; #4 $display(\"h=%0d\", h); end",
         concat!(
             "begin : outer a = m + 1; begin : inner b = a + 1; ",
             "$display(\"a=%0d b=%0d\", a, b); end end"
         ),
-        "begin i = 2; fork : f #1 $display(\"a i=%0d\", i); #2 $display(\"b i=%0d\", i); join end",
+        "fork : f (entry: i = 2;) #1 $display(\"a i=%0d\", i); #2 $display(\"b i=%0d\", i); join",
         "m = 1;",
     ],
     automatic: &["top.f.i", "top.live.h", "top.outer.a", "top.outer.inner.b"],
@@ -232,8 +228,9 @@ fn an_automatic_block_variable_initializes_at_each_entry_as_the_references_run_i
 /// initializes it once, before the processes start, as it does in a static
 /// module, and the design does not mark it `automatic`. Icarus Verilog 13.0
 /// reads it so, with a warning that the static variable's initialization
-/// requires an explicit lifetime; Verilator refuses the program, as it
-/// refuses a static initializer in any task.
+/// requires an explicit lifetime; Verilator refuses the initializer, which
+/// here reads an argument of the task. IEEE 1800 §6.21 requires `static` to
+/// be written on such a declaration, which elaboration does not check.
 #[test]
 fn a_block_variable_of_a_static_task_of_an_automatic_module_is_static_as_icarus_reads_it() {
     let source = concat!(
@@ -275,6 +272,42 @@ fn a_block_variable_of_a_static_task_of_an_automatic_module_is_static_as_icarus_
                 Err(error) if error.contains("Static variable initializer") => {}
                 Err(error) => failures.push(format!("verilator {version}: {error}")),
             },
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// No hierarchical name reaches an automatic variable of a block (IEEE
+/// 1800 §6.21), where both references read one of a sequential block of an
+/// `automatic` module.
+#[test]
+fn a_hierarchical_name_of_an_automatic_block_variable_is_refused_where_both_references_read_it() {
+    let source = concat!(
+        "module automatic top;\n",
+        "  initial begin : live\n",
+        "    int h = 7;\n",
+        "    #4;\n",
+        "  end\n",
+        "  initial #3 $display(\"%0d\", top.live.h);\n",
+        "endmodule\n",
+    );
+    let (_, _, rendered) = holds(source);
+    assert!(
+        rendered.contains("no hierarchical name reaches it"),
+        "{rendered}"
+    );
+    let work = Scratch::new("iapyx-elab", "automatic-block-variable-by-path");
+    let path = work.path().join("case.sv");
+    fs::write(&path, source).expect("the source");
+    let mut failures = Vec::new();
+    for (simulator, _, version) in &references() {
+        let printed = match *simulator {
+            "iverilog" => run_iverilog_as("-g2012", &path, work.path(), 0),
+            _ => run_verilator_as(Some("1800-2017"), &path, work.path(), 0),
+        };
+        match printed {
+            Ok(printed) if lines(&printed) == ["7"] => {}
+            other => failures.push(format!("{simulator} {version}: {other:?}")),
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

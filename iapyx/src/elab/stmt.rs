@@ -16,10 +16,11 @@ use super::plan;
 use super::{Ctx, Elaborator};
 use crate::body_rules::{Rule, Timing};
 use crate::design::{
-    AssertionKind, BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Deferred, Delay, Dim, Edge,
-    Element, EventControl, Expr, ExprId, ExprKind, Join, Loc, LoopDimension, LoopVariable, ObjKind,
-    Object, ObjectId, ProcdAssignKind, Qualifier, RandCaseArm, Scope, ScopeId, Section,
-    Sensitivity, Severity, Stmt, StmtId, StmtKind, SubroutineKind, TimingControl, Type,
+    AssertionKind, BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Deferred, Delay, Diagnostic,
+    Dim, Edge, Element, EventControl, Expr, ExprId, ExprKind, Join, Loc, LoopDimension,
+    LoopVariable, ObjKind, Object, ObjectId, ProcdAssignKind, Qualifier, RandCaseArm, Scope,
+    ScopeId, Section, Sensitivity, Severity, Stmt, StmtId, StmtKind, SubroutineKind, TimingControl,
+    Type,
 };
 use crate::typing::data_type::DataType;
 
@@ -586,10 +587,11 @@ impl Elaborator<'_> {
             StmtKind::Parallel {
                 name,
                 join,
+                entry: entry.into_boxed_slice(),
                 stmts: stmts.into_boxed_slice(),
             }
         } else {
-            let mut all = std::mem::take(&mut entry);
+            let mut all = entry;
             all.extend(stmts);
             StmtKind::Block {
                 name,
@@ -597,22 +599,7 @@ impl Elaborator<'_> {
             }
         };
         self.builder.set_stmt(id, Stmt { kind, loc });
-        let Some(entry) = (!entry.is_empty()).then_some(entry) else {
-            return id;
-        };
-        // The declaration assignments of a parallel block whose variables
-        // are automatic run when the block is entered, before its branches
-        // fork (IEEE 1800 §6.21, A.6.3): the block stands as a sequence of
-        // them and of the fork.
-        let mut stmts = entry;
-        stmts.push(id);
-        self.builder.add_stmt(Stmt {
-            kind: StmtKind::Block {
-                name: None,
-                stmts: stmts.into_boxed_slice(),
-            },
-            loc,
-        })
+        id
     }
 
     /// The declaration at the start of a block (IEEE 1364-2005 §9.8.1; IEEE
@@ -641,8 +628,11 @@ impl Elaborator<'_> {
                     for object in objects {
                         self.builder.set_object_automatic(object);
                     }
+                    // Read as Verilog-2005 the assignment is an error
+                    // already reported, and nothing of it is lowered.
                     let initializers: Vec<StmtId> = decl
                         .child_nodes(DECL_ITEM)
+                        .filter(|_| decl.language().is_systemverilog())
                         .filter_map(|item| self.header_initializer(ctx, &item))
                         .collect();
                     return self.header_clause(initializers, Some(loc));
@@ -1362,6 +1352,52 @@ impl Elaborator<'_> {
         }
     }
 
+    /// An automatic variable is written by no nonblocking and no
+    /// procedural continuous assignment (IEEE 1800 §6.21). Checks the
+    /// objects `target` writes: a select writes its base, and what its
+    /// index reads is not written.
+    fn refuse_automatic_write(&mut self, target: ExprId, what: &str) {
+        let mut pending = vec![target];
+        while let Some(expr) = pending.pop() {
+            match &self.design().expr(expr).kind {
+                ExprKind::Select { base, .. } => pending.push(*base),
+                ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
+                _ => self.refuse_automatic_operand(expr, what),
+            }
+        }
+    }
+
+    /// A reference to an automatic variable stands in procedural code
+    /// alone (IEEE 1800 §6.21), so none is read by a procedural continuous
+    /// assignment, which goes on reading after its statement has run.
+    fn refuse_automatic_operands(&mut self, root: ExprId, what: &str) {
+        let mut pending = vec![root];
+        while let Some(expr) = pending.pop() {
+            pending.extend(self.design().expr(expr).operands().into_iter().rev());
+            self.refuse_automatic_operand(expr, what);
+        }
+    }
+
+    fn refuse_automatic_operand(&mut self, expr: ExprId, what: &str) {
+        let expr = self.design().expr(expr);
+        let ExprKind::Ref(id) = expr.kind else {
+            return;
+        };
+        let loc = expr.loc;
+        let object = self.design().object(id);
+        if !object.automatic {
+            return;
+        }
+        let message = format!(
+            "`{}` is an automatic variable, which {what} cannot use (IEEE 1800 §6.21)",
+            object.name
+        );
+        let declared = object.loc;
+        self.report(
+            Diagnostic::error(Code::Assignment, loc, message).with_note(declared, "declared here"),
+        );
+    }
+
     /// `assign`, `deassign`, `force` or `release` in a process (IEEE
     /// 1364-2005 §6.3).
     fn procedural_assign(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
@@ -1374,6 +1410,11 @@ impl Elaborator<'_> {
         };
         let lhs = self.lvalue_of(ctx, node);
         let rhs = statement.value().map(|value| self.lower_expr(ctx, &value));
+        let what = format!("a procedural `{}`", statement.keyword().unwrap_or("assign"));
+        self.refuse_automatic_write(lhs, &what);
+        if let Some(rhs) = rhs {
+            self.refuse_automatic_operands(rhs, &what);
+        }
         StmtKind::ProceduralAssign { kind, lhs, rhs }
     }
 
@@ -1431,6 +1472,7 @@ impl Elaborator<'_> {
                 .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL))
                 .map(|child| self.loc(&child));
             self.drive_reference(lhs, written);
+            self.refuse_automatic_write(lhs, "a nonblocking assignment");
         }
         let kind = StmtKind::Assign {
             blocking,

@@ -1461,12 +1461,19 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   or a function declared `automatic` or written in one; `static`
   otherwise, and inside a `static` task or function of an `automatic`
   module. An automatic block variable is created when the block is entered
-  and destroyed on exit; the design marks it, `Object::automatic`, and its
+  and destroyed on exit; a `fork` block's lives until the last process the
+  block spawned has ended, which after `join_any` or `join_none` is later
+  than the statement after the block, each activation with its own. The
+  design marks it, `Object::automatic`, and its
   declaration assignment is the blocking assignment it stands for, the
   first statement of the block, made on each entry as a `for` header's is
   (§12.7.1), two or more of them the statements of a block without a name.
   In a `fork` block they run before the branches fork (IEEE 1800 A.6.3),
-  so the block stands as a sequence of them and of the fork. Both
+  and the fork holds them apart from its branches, `StmtKind::Parallel`'s
+  `entry`, so one scope owns the variables from entry through the last
+  child. No nonblocking and no procedural continuous assignment writes an
+  automatic block variable, and no procedural continuous assignment reads
+  one (IEEE 1800 §6.21). Both
   references read a variable of a block in an `automatic` task or function
   so, initialized at each call, where elaboration held its declaration
   assignment as a static initializer of the instance, reading the
@@ -1477,8 +1484,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   record](elaboration-coverage/disagreements/178-a-block-variable-of-a-static-task-of-an-automatic-module.md)
   has the row, and the row of the `automatic` module in the table of
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
-  the other. A hierarchical name reaches an automatic block variable of a
-  sequential block as it reaches a static one, as both references read it.
+  the other. No hierarchical name reaches an automatic block variable,
+  where both references read one of a sequential block
+  ([the
+  record](elaboration-coverage/disagreements/178-a-hierarchical-name-of-an-automatic-block-variable.md)).
   A `for` header that declares
   opens a scope without a name for the loop, and each initializer is the
   blocking assignment it stands for, the first statement of the loop, made

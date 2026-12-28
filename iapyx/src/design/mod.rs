@@ -511,7 +511,10 @@ pub struct Object {
     /// Whether a variable a block declares has an automatic lifetime, which
     /// it writes nowhere and inherits from an `automatic` module or from an
     /// `automatic` task or function it stands in (IEEE 1800 §6.21): it is
-    /// created when the block is entered and destroyed on exit, and its
+    /// created when the block is entered and destroyed on exit, a `fork`
+    /// block's when the last process it spawned has ended, which after
+    /// `join_any` or `join_none` is later than the statement after the
+    /// block, and each activation has its own. Its
     /// declaration assignment is the first statement of the block, made on
     /// each entry. The arguments and variables of a subroutine are
     /// `Subroutine::automatic`'s, and a variable a `for` header declares is
@@ -2035,11 +2038,24 @@ impl Design {
                 }
                 out.push_str(" end");
             }
-            StmtKind::Parallel { name, join, stmts } => {
+            StmtKind::Parallel {
+                name,
+                join,
+                entry,
+                stmts,
+            } => {
                 out.push_str("fork");
                 if let Some(name) = name {
                     out.push_str(" : ");
                     out.push_str(name);
+                }
+                if !entry.is_empty() {
+                    out.push_str(" (entry:");
+                    for stmt in entry.iter() {
+                        out.push(' ');
+                        self.write_stmt(out, *stmt);
+                    }
+                    out.push(')');
                 }
                 for stmt in stmts.iter() {
                     out.push(' ');

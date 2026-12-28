@@ -30626,8 +30626,8 @@ fn a_block_variable_of_an_automatic_subroutine_initializes_at_each_call() {
 
 /// A declaration assignment of a `fork` block whose variable is automatic
 /// runs when the block is entered, before its branches fork (IEEE 1800
-/// §6.21, A.6.3): the block stands as a sequence of the assignments and of
-/// the fork, which keeps its name and its scope. Both references read it
+/// §6.21, A.6.3): the fork holds them as its entry statements, apart from
+/// its branches. Both references read it
 /// so, in an `automatic` module and in an `automatic` task.
 #[test]
 fn a_fork_block_with_an_automatic_variable_initializes_before_its_branches_fork() {
@@ -30655,22 +30655,18 @@ fn a_fork_block_with_an_automatic_variable_initializes_before_its_branches_fork(
     assert!(found.design.object(object(&found, "top.f.i")).automatic);
     assert!(found.design.object(object(&found, "other.t.g.i")).automatic);
     let (_, body) = procedural(&found, "top", 0);
-    let StmtKind::Block { name: None, stmts } = &stmt(&found, body).kind else {
-        panic!("a sequence: {}", found.design.stmt_text(body));
-    };
-    let [entry, fork] = stmts[..] else {
-        panic!("the entry assignment and the fork");
-    };
-    assert_eq!(found.design.stmt_text(entry), "i = 1;");
     let StmtKind::Parallel {
         name: Some(name),
         join: iapyx::design::Join::All,
+        entry,
         stmts: branches,
-    } = &stmt(&found, fork).kind
+    } = &stmt(&found, body).kind
     else {
-        panic!("the fork: {}", found.design.stmt_text(fork));
+        panic!("the fork: {}", found.design.stmt_text(body));
     };
     assert_eq!(name, "f");
+    assert_eq!(entry.len(), 1);
+    assert_eq!(found.design.stmt_text(entry[0]), "i = 1;");
     assert_eq!(branches.len(), 2);
     let task = found
         .design
@@ -30680,8 +30676,8 @@ fn a_fork_block_with_an_automatic_variable_initializes_before_its_branches_fork(
         .unwrap();
     assert_eq!(
         found.design.stmt_text(task.body.unwrap()),
-        "begin i = k; fork : g #1 $display(\"a i=%0d\", i); #2 $display(\"b i=%0d\", i); \
-         join end"
+        "fork : g (entry: i = k;) #1 $display(\"a i=%0d\", i); #2 $display(\"b i=%0d\", i); \
+         join"
     );
     // A fork block of a static scope keeps its static initializer, and the
     // block is the fork alone.
@@ -30698,6 +30694,124 @@ fn a_fork_block_with_an_automatic_variable_initializes_before_its_branches_fork(
     let StmtKind::Parallel { .. } = &stmt(&found, procedural(&found, "top", 1).1).kind else {
         panic!("the fork alone: {}", found.render());
     };
+}
+
+/// The processes a `join_none` leaves running keep the variables of their
+/// block, so the entry assignment belongs to the named fork itself, and two
+/// calls made before the caller suspends each enter it (IEEE 1800 §6.21).
+#[test]
+fn a_forked_child_that_outlives_its_call_keeps_the_variables_of_the_fork() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  task automatic t(input int k);\n",
+        "    fork : b\n",
+        "      int x = k;\n",
+        "      #1 $display(\"x=%0d\", x);\n",
+        "    join_none\n",
+        "  endtask\n",
+        "  initial begin t(1); t(2); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.object(object(&found, "top.t.b.x")).automatic);
+    let task = &found.design.subroutines()[0];
+    assert!(task.automatic);
+    assert_eq!(
+        found.design.stmt_text(task.body.unwrap()),
+        "fork : b (entry: x = k;) #1 $display(\"x=%0d\", x); join_none"
+    );
+    assert_eq!(
+        found.design.stmt_text(procedural(&found, "top", 0).1),
+        "begin t(1); t(2); end"
+    );
+}
+
+/// An automatic block variable is written by no nonblocking and no
+/// procedural continuous assignment, and a procedural continuous assignment
+/// does not read it (IEEE 1800 §6.21). A nonblocking assignment may read it,
+/// as an index of its target too.
+#[test]
+fn an_automatic_block_variable_is_refused_where_its_lifetime_forbids() {
+    let program = |statement: &str| {
+        systemverilog(&format!(
+            "module top;\n  reg s;\n  reg [1:0] r;\n  task automatic t;\n    begin : b\n      \
+             int a = 0;\n      {statement}\n    end\n  endtask\n  initial t;\nendmodule\n"
+        ))
+    };
+    for statement in [
+        "a <= 7;",
+        "a <= #2 7;",
+        "a[0] <= 1'b1;",
+        "{a, s} <= 0;",
+        "assign a = 1;",
+        "assign s = a;",
+        "force a = 5;",
+        "force s = a + 1;",
+        "release a;",
+        "deassign a;",
+    ] {
+        let found = program(statement);
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{statement}: {}", found.render());
+        assert!(
+            found.render().contains("`a` is an automatic variable"),
+            "{statement}: {}",
+            found.render()
+        );
+    }
+    for statement in ["s <= a;", "r[a] <= 1'b1;", "a = 1;", "s <= #(a) 1'b0;"] {
+        let found = program(statement);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{statement}: {}",
+            found.render()
+        );
+    }
+}
+
+/// No hierarchical name reaches an automatic variable of a block, from
+/// another process or through the name of its own block (IEEE 1800 §6.21).
+#[test]
+fn no_hierarchical_name_reaches_an_automatic_block_variable() {
+    for source in [
+        "module automatic top;\n  initial begin : live\n    int h = 7;\n    #4;\n  end\n  \
+         initial #3 $display(top.live.h);\nendmodule\n",
+        "module automatic top;\n  initial begin : live\n    int h = 7;\n    \
+         $display(live.h);\n  end\nendmodule\n",
+    ] {
+        let found = systemverilog(source);
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{}", found.render());
+        assert!(
+            found.render().contains("no hierarchical name reaches it"),
+            "{}",
+            found.render()
+        );
+    }
+}
+
+/// Read as Verilog-2005 the declaration assignment of a block of an
+/// `automatic` task is a syntax error and its value is not read.
+#[test]
+fn a_verilog_2005_block_initializer_of_an_automatic_task_is_not_lowered() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  task automatic t;\n",
+        "    begin : b\n",
+        "      integer v = missing;\n",
+        "    end\n",
+        "  endtask\n",
+        "  initial t;\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(
+        !found.render().contains("missing` is"),
+        "{}",
+        found.render()
+    );
+    assert!(found.design.object(object(&found, "top.t.b.v")).automatic);
 }
 
 /// A parameter of a block that hides an enclosing one is in scope in the
