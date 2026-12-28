@@ -16,10 +16,11 @@ empty. What elaboration reads, section by section, is in
 
 The selection is the suite's tests typed `elaboration` (a test with no
 `:type:` counts as one) that carry a tag of IEEE 1800 §6.20.2 to §6.20.6, the
-constants, or of §13.4.3, constant functions. The runner enumerates them:
+constants, or of §13.4.3, constant functions. The runner enumerates them and
+resolves the inputs of each:
 
 ```sh
-tools/conformance/conformance list --type elaboration \
+tools/conformance/conformance list --json --type elaboration \
     --tag 6.20.2 --tag 6.20.3 --tag 6.20.4 --tag 6.20.5 --tag 6.20.6 --tag 13.4.3
 ```
 
@@ -27,7 +28,7 @@ At the pinned revision, `ba024934`, that is 16 tests: 15 the suite expects a
 simulator to accept and 1 it expects to be rejected,
 `chapter-6/6.20.5--specparam_inv.sv`. Each test is run three ways, with the
 files, the include directories, the defines, the runner flags and the top
-module that the runner's presets give it:
+module of its record, the inputs the runner's presets give it:
 
 | Tool | Command | What runs |
 |---|---|---|
