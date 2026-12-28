@@ -1669,7 +1669,9 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a `case ... inside` compares the selector with each arm as `inside` compares a member of its list, a value by the wildcard equality and a range `[low:high]` by its two bounds, the integral operands at the width and signedness they share, and runs the first arm the selector is inside;
 - an arm whose comparison is unknown is not one it is inside, the arms after the one that runs are typed and not read, and the selector shall be integral or a string (§12.5.2, §11.4.13);
 - a call of a function as a statement, `f(x);`, `void'(f(x));` or `f;`, runs the function as a call read for a value does, with each argument read in the type of its port, and does without the value it gives;
-- a function declared `void` is called this way alone, its name having the type `void` and no value, a task and a system task are not called, and a statement that is a cast to `void` of anything but a call is not read (§13.4.1, A.6.10, §6.24)
+- a function declared `void` is called this way alone, its name having the type `void` and no value, a task and a system task are not called, and a statement that is a cast to `void` of anything but a call is not read (§13.4.1, A.6.10, §6.24);
+- a function whose return type is a string, an unpacked struct, a fixed-size unpacked array, a dynamic array, a queue or an associative array, written through a typedef or inline (§13.4.1; §6.16, §6.8, §7.4 to §7.10): `return expression;` converts the expression to the return type as an assignment does and a value of another type is an error at the expression, the variable of the function's name has the return type in the body and is assigned and read as a local of that type, and a function that ends without a `return` or an assignment to its name gives the default value of the return type;
+- the call gives a value of the return type wherever an expression is read: a member, an element, a method or a select after it reads that value as it reads a constant's, an index or a key that names no element gives the default value of the element type, the value is passed whole to a formal of its type, a name that is no method and a member a struct does not have are errors at the name, a method that writes what it is called on is reported as on the value of any expression, and the call is typed where no value is read and checked where it is not taken
 
 **What is not done**
 
@@ -1677,6 +1679,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **Implemented by**
 
+- `function_return_type`
 - `call_function`
 - `bind_arguments`
 - `frame`
@@ -1737,6 +1740,13 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::call_statements_of_a_constant_function_report_what_breaks_a_rule`
 - `tests/typing_sv.rs::call_statements_are_typed_where_no_value_is_read`
 - `tests/typing_sv.rs::a_constant_function_reports_a_name_declared_twice_in_one_scope`
+- `tests/typing_sv.rs::a_constant_function_returns_a_string`
+- `tests/typing_sv.rs::a_constant_function_returns_a_struct_or_an_array`
+- `tests/typing_sv.rs::a_constant_function_returns_a_queue_a_dynamic_array_or_an_associative_array`
+- `tests/typing_sv.rs::a_function_that_returns_an_aggregate_reports_what_breaks_a_rule_where_it_is_written`
+- `tests/typing_sv.rs::a_function_that_returns_an_aggregate_is_checked_where_nothing_runs`
+- `tests/typing_sv.rs::a_function_that_returns_an_aggregate_is_typed_by_its_return_type`
+- `tests/typing_differential.rs::functions_that_return_an_aggregate_match_verilator_at_runtime`
 - `tests/typing_differential.rs::names_declared_afresh_in_a_function_match_both_references`
 
 ### 1800-2017 §6.23
@@ -4853,10 +4863,11 @@ and a system function call, `$sformatf("%0d", 1).len()`
 (`verilator_refuses_receivers_of_a_method`); the parser here refuses the
 last four as it does, and reads the cast, which the grammar gives.
 Verilator 5.054 accepts functions returning strings, packed structs and
-queues as receivers at run time. `iapyx::typing` supports packed-struct
-returns such as `mk(7).a`. String and unpacked aggregate returns remain open
-in the constant-function evaluator. Icarus Verilog 13.0 reports a syntax
-error for `s.substr(0, 1).len()`.
+queues as receivers at run time, and `iapyx::typing` reads each as the
+§13.4 row says; a function that returns a string, a struct or an array has
+its own differential test,
+`functions_that_return_an_aggregate_match_verilator_at_runtime`. Icarus
+Verilog 13.0 reports a syntax error for `s.substr(0, 1).len()`.
 
 ## How the table is kept true
 
@@ -4864,6 +4875,18 @@ error for `s.substr(0, 1).len()`.
   `methods_on_the_value_of_an_expression_match_verilator_at_runtime` made
   31 comparisons with zero mismatches against Verilator 5.054. Icarus
   Verilog 13.0 rejects the string method chain.
+- On 2026-12-28,
+  `functions_that_return_an_aggregate_match_verilator_at_runtime` made
+  36 comparisons with zero mismatches against Verilator 5.054: a function
+  that returns a string, a struct, a fixed-size array, a queue, a dynamic
+  array or an associative array, read where a variable is initialized.
+  Verilator 5.054 refuses the last three where a parameter is initialized,
+  `can't determine constant for FUNCREF 'mkq'`, and a method called on the
+  value of a function whose only `return` statements are in a `case`, which
+  it takes for a function that returns an `int`. Icarus Verilog 13.0 aborts
+  on a constant function that returns a string,
+  `elab_expr.cc: failed assertion def`, and does not read unpacked structs
+  or subroutine ports with unpacked dimensions, so it is not asked.
 - A row that becomes done adds its test to the `Tests` of its block under
   the table in the same change and removes its `What is not done`.
 - A construct a row lists as not done is written in backticks and has a

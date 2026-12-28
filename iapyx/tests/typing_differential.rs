@@ -7879,3 +7879,106 @@ fn verilator_refuses_receivers_of_a_method() {
     }
     assert_eq!(refused, 5);
 }
+
+const AGGREGATE_RETURNS: &str = "typedef struct { int a; byte b; } ar_t; \
+    typedef struct { int a[2]; string s; } ar_n_t; \
+    typedef int ar_arr_t[3]; \
+    function automatic string ar_greet(input int n); string s; \
+      for (int i = 0; i < n; i++) s = {s, \"a\"}; return s; endfunction \
+    function automatic string ar_fall(); string s; s = \"x\"; endfunction \
+    function automatic string ar_name(); ar_name = \"a\"; ar_name = {ar_name, \"b\"}; endfunction \
+    function automatic string ar_rep(input int n); if (n == 0) return \"\"; return {ar_rep(n - 1), \"z\"}; endfunction \
+    function automatic string ar_pass(input string s); return s; endfunction \
+    function automatic int ar_len(input string s); return s.len(); endfunction \
+    function automatic ar_t ar_mk(input int a); ar_t v; v.a = a; v.b = 3; return v; endfunction \
+    function automatic int ar_geta(input ar_t v); return v.a; endfunction \
+    function automatic int ar_getb(input ar_t v); return v.b; endfunction \
+    function automatic ar_n_t ar_nested(input int a); ar_n_t v; v.a = '{a, a + 1}; v.s = \"hi\"; return v; endfunction \
+    function automatic ar_arr_t ar_arr(input int a); ar_arr_t v; \
+      for (int i = 0; i < 3; i++) v[i] = a + i; return v; endfunction \
+    function automatic int ar_total(input ar_arr_t v); int t = 0; \
+      foreach (v[i]) t += v[i]; return t; endfunction \
+    function automatic int ar_string_case(input int n); \
+      case (n) 1: return \"one\"; default: return \"other\"; endcase endfunction \
+    function automatic int ar_eq(input string s); return (ar_greet(3) == s) ? 1 : 0; endfunction \
+    function automatic int ar_getc(); return ar_greet(3).getc(1); endfunction \
+    function automatic int ar_byte(); return ar_greet(3)[0]; endfunction \
+    function automatic int ar_inside(); return (ar_greet(1) inside {\"a\"}) ? 1 : 0; endfunction \
+    function automatic int ar_concat(); return ({ar_greet(2), \"c\"} == \"aac\") ? 1 : 0; endfunction \
+    function automatic int ar_member_b(); return ar_mk(7).b; endfunction \
+    typedef int ar_q_t[$]; typedef int ar_d_t[]; typedef int ar_aa_t[string]; \
+    function automatic ar_q_t ar_queue(input int n); ar_q_t v; \
+      for (int i = 0; i < n; i++) v.push_back(i * 10); return v; endfunction \
+    function automatic ar_d_t ar_dynamic(input int n); ar_d_t v; v = new[n]; \
+      for (int i = 0; i < n; i++) v[i] = i + 1; return v; endfunction \
+    function automatic ar_aa_t ar_assoc(); ar_aa_t v; v[\"x\"] = 1; v[\"y\"] = 2; return v; endfunction";
+
+/// A constant function whose return type is a string, an unpacked struct, a
+/// fixed-size unpacked array, a queue, a dynamic array or an associative
+/// array (IEEE 1800-2017 §13.4, §13.4.1; §6.16, §6.8, §7.4, §7.5, §7.8,
+/// §7.10), the functions of [`AGGREGATE_RETURNS`] run by Verilator 5.054 at
+/// run time: the string built in a loop and read by its methods, compared,
+/// concatenated, passed on and returned by a function that falls off its
+/// end or assigns to its own name; a struct read by member and passed as an
+/// argument whole; an array read by element and passed to a `foreach`; a
+/// queue, a dynamic array and an associative array read by index and by
+/// key and by `size`, `num` and `exists`. Verilator 5.054 reads the last
+/// three where a variable is initialized and refuses them where a parameter
+/// is. Icarus Verilog 13.0 aborts on a constant function that returns a
+/// string and does not read unpacked structs, so it is not asked.
+#[test]
+fn functions_that_return_an_aggregate_match_verilator_at_runtime() {
+    if !have_reference("verilator", "compare a function that returns an aggregate") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: AGGREGATE_RETURNS,
+    };
+    let cases = cases_of(&[
+        "ar_greet(3).len()",
+        "ar_greet(0).len()",
+        "ar_eq(\"aaa\")",
+        "ar_eq(\"aa\")",
+        "ar_greet(2).toupper().len()",
+        "ar_greet(3).compare(\"aaa\")",
+        "ar_getc()",
+        "ar_byte()",
+        "ar_greet(3).substr(1, 1).len()",
+        "$bits(ar_greet(2))",
+        "ar_inside()",
+        "ar_concat()",
+        "ar_fall().len()",
+        "ar_name().len()",
+        "ar_rep(4).len()",
+        "ar_pass(ar_greet(5)).len()",
+        "ar_len(ar_greet(6))",
+        "ar_mk(7).a",
+        "ar_member_b()",
+        "ar_mk(7).a * 10 + ar_mk(7).b",
+        "ar_geta(ar_mk(9)) * 10 + ar_getb(ar_mk(9))",
+        "ar_nested(4).a[1]",
+        "ar_nested(4).s.len()",
+        "ar_arr(10)[2]",
+        "ar_arr(10)[0]",
+        "ar_total(ar_arr(10))",
+        "ar_total(ar_arr(1))",
+        "ar_queue(3).size()",
+        "ar_queue(3)[2]",
+        "ar_queue(3)[7]",
+        "ar_queue(0).size()",
+        "ar_dynamic(4).size()",
+        "ar_dynamic(4)[3]",
+        "ar_dynamic(4)[7]",
+        "ar_assoc().num()",
+        "ar_assoc().exists(\"y\") * 10 + ar_assoc().exists(\"z\")",
+    ]);
+    compare_at_runtime(
+        &["verilator"],
+        "aggregate-returns",
+        "calls of a function that returns an aggregate",
+        &fixture,
+        &cases,
+    );
+}
