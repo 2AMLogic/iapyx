@@ -37,7 +37,12 @@
 //! warning. A timing check entry matches by its type, its terminals, its edges
 //! and its conditions (SDF 3.0 §3-27, §3-28; IEEE 1364-2001 §16.2.2): an
 //! edge or a condition the entry carries must be the check's own, and one it
-//! does not carry matches any. `ABSOLUTE` replaces and `INCREMENT` adds (SDF
+//! does not carry matches any. A `SETUPHOLD` reaches `$setup`, `$hold` and
+//! `$setuphold`, a `RECREM` `$recovery`, `$removal` and `$recrem` (§16.2.2,
+//! Table 63): a `SCOND` or `CCOND` reaches a check that has such a condition
+//! alone, and a negative value a check that takes one, `$setup`, `$hold`,
+//! `$recovery` and `$removal` keeping their limit, with a warning.
+//! `ABSOLUTE` replaces and `INCREMENT` adds (SDF
 //! 3.0 §3-15); a timing check is always replaced. A null slot changes
 //! nothing (SDF 3.0 §3-17, §3-18), and where two entries meet the later one
 //! wins (SDF 3.0 §3-8).
@@ -1322,6 +1327,9 @@ impl<'a> Annotator<'a> {
         }
         let mut found = false;
         let mut reason = None;
+        // The checks that kept their limit because a value is negative and
+        // they take no negative one.
+        let mut kept: Vec<&'static str> = Vec::new();
         for instance in instances {
             for id in self.design.timing_checks_of(*instance) {
                 let check = self.design.timing_check(id);
@@ -1334,10 +1342,17 @@ impl<'a> Annotator<'a> {
                 }
                 found = true;
                 let timing = &mut self.checks[id.index()];
-                for (slot, value) in slots.iter().zip(&limits) {
-                    if value.is_some() {
-                        timing.limits[*slot] = *value;
+                for &(value, slot) in slots {
+                    let Some(limit) = limits[value] else {
+                        continue;
+                    };
+                    if limit < 0 && is_separate(check.kind) {
+                        if !kept.contains(&check.kind.name()) {
+                            kept.push(check.kind.name());
+                        }
+                        continue;
                     }
+                    timing.limits[slot] = Some(limit);
                 }
             }
         }
@@ -1346,6 +1361,20 @@ impl<'a> Annotator<'a> {
                 entry.position,
                 reason.unwrap_or_else(|| format!("{keyword} matched no timing check")),
             );
+        }
+        match kept.as_slice() {
+            [] => {}
+            [one] => self.warn(
+                entry.position,
+                format!("{keyword}: {one} takes no negative limit; its limit is left unchanged"),
+            ),
+            _ => self.warn(
+                entry.position,
+                format!(
+                    "{keyword}: {} take no negative limit; their limits are left unchanged",
+                    kept.join(" and ")
+                ),
+            ),
         }
         match keyword {
             "SETUP" => self.counts.setup += 1,
@@ -1660,12 +1689,25 @@ impl<'a> Annotator<'a> {
     }
 }
 
-/// Which Verilog checks an entry annotates and which of their limits it
-/// gives (IEEE 1364-2001 §16.2.2, Table 63).
+/// Whether a check is one a `SETUPHOLD` or a `RECREM` gives one value of
+/// its two, which takes no negative limit (IEEE 1800 §31.9).
+fn is_separate(kind: TimingCheckKind) -> bool {
+    matches!(
+        kind,
+        TimingCheckKind::Setup
+            | TimingCheckKind::Hold
+            | TimingCheckKind::Recovery
+            | TimingCheckKind::Removal
+    )
+}
+
+/// Which Verilog checks an entry annotates and which of its values gives
+/// which of their limits (IEEE 1364-2001 §16.2.2, Table 63).
 struct Shape<'e> {
     keyword: &'static str,
-    /// The Verilog checks with the indexes of the limits the entry gives.
-    targets: Vec<(TimingCheckKind, &'static [usize])>,
+    /// The Verilog checks with the limits the entry gives, each as the index
+    /// of the value among the entry's and of the limit among the check's.
+    targets: Vec<(TimingCheckKind, &'static [(usize, usize)])>,
     /// The port against the reference event, the clock of a setup check.
     reference: &'e CheckPort,
     /// The port against the data event; `None` for `$width` and `$period`.
@@ -1686,7 +1728,7 @@ struct Shape<'e> {
 /// events, and the limit values.
 type ShapeParts<'e> = (
     &'static str,
-    Vec<(TimingCheckKind, &'static [usize])>,
+    Vec<(TimingCheckKind, &'static [(usize, usize)])>,
     &'e CheckPort,
     Option<&'e CheckPort>,
     Vec<&'e Value>,
@@ -1706,7 +1748,7 @@ impl<'e> Shape<'e> {
                 limit,
             } => (
                 "SETUP",
-                vec![(Setup, &[0]), (SetupHold, &[0])],
+                vec![(Setup, &[(0, 0)]), (SetupHold, &[(0, 0)])],
                 reference,
                 Some(data),
                 vec![limit],
@@ -1717,7 +1759,7 @@ impl<'e> Shape<'e> {
                 limit,
             } => (
                 "HOLD",
-                vec![(Hold, &[0]), (SetupHold, &[1])],
+                vec![(Hold, &[(0, 0)]), (SetupHold, &[(0, 1)])],
                 reference,
                 Some(data),
                 vec![limit],
@@ -1728,7 +1770,7 @@ impl<'e> Shape<'e> {
                 limit,
             } => (
                 "RECOVERY",
-                vec![(Recovery, &[0]), (RecRem, &[0])],
+                vec![(Recovery, &[(0, 0)]), (RecRem, &[(0, 0)])],
                 control,
                 Some(reference),
                 vec![limit],
@@ -1739,7 +1781,7 @@ impl<'e> Shape<'e> {
                 limit,
             } => (
                 "REMOVAL",
-                vec![(Removal, &[0]), (RecRem, &[1])],
+                vec![(Removal, &[(0, 0)]), (RecRem, &[(0, 1)])],
                 control,
                 Some(reference),
                 vec![limit],
@@ -1748,12 +1790,18 @@ impl<'e> Shape<'e> {
                 stamp,
                 check,
                 limit,
-            } => ("SKEW", vec![(Skew, &[0])], stamp, Some(check), vec![limit]),
+            } => (
+                "SKEW",
+                vec![(Skew, &[(0, 0)])],
+                stamp,
+                Some(check),
+                vec![limit],
+            ),
             CheckKind::Width { port, limit } => {
-                ("WIDTH", vec![(Width, &[0])], port, None, vec![limit])
+                ("WIDTH", vec![(Width, &[(0, 0)])], port, None, vec![limit])
             }
             CheckKind::Period { port, limit } => {
-                ("PERIOD", vec![(Period, &[0])], port, None, vec![limit])
+                ("PERIOD", vec![(Period, &[(0, 0)])], port, None, vec![limit])
             }
             CheckKind::NoChange {
                 control,
@@ -1763,7 +1811,7 @@ impl<'e> Shape<'e> {
             } => {
                 return Shape {
                     keyword: "NOCHANGE",
-                    targets: vec![(NoChange, &[0, 1])],
+                    targets: vec![(NoChange, &[(0, 0), (1, 1)])],
                     reference: control,
                     data: Some(data),
                     stamp: None,
@@ -1783,7 +1831,11 @@ impl<'e> Shape<'e> {
             } => {
                 return Shape {
                     keyword: "SETUPHOLD",
-                    targets: vec![(SetupHold, &[0, 1])],
+                    targets: vec![
+                        (Setup, &[(0, 0)]),
+                        (Hold, &[(1, 0)]),
+                        (SetupHold, &[(0, 0), (1, 1)]),
+                    ],
                     reference,
                     data: Some(data),
                     stamp: stamp.as_ref(),
@@ -1803,7 +1855,11 @@ impl<'e> Shape<'e> {
             } => {
                 return Shape {
                     keyword: "RECREM",
-                    targets: vec![(RecRem, &[0, 1])],
+                    targets: vec![
+                        (Recovery, &[(0, 0)]),
+                        (Removal, &[(1, 0)]),
+                        (RecRem, &[(0, 0), (1, 1)]),
+                    ],
                     reference: control,
                     data: Some(reference),
                     stamp: stamp.as_ref(),
@@ -1827,7 +1883,7 @@ impl<'e> Shape<'e> {
         }
     }
 
-    fn slots_for(&self, kind: TimingCheckKind) -> Option<&'static [usize]> {
+    fn slots_for(&self, kind: TimingCheckKind) -> Option<&'static [(usize, usize)]> {
         self.targets
             .iter()
             .find(|(found, _)| *found == kind)
