@@ -62,7 +62,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §17.2, §17.3 | partial |
 | §23.11 | partial |
 | §33.2, §33.2.1, §33.3.1, §33.4.1, §33.4.2, §33.4.3 | partial |
-| A.1.2, A.2.3, A.2.4, A.4.2 | partial |
+| A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11 | partial |
 | §19.3–§19.10 | partial |
 | §11.12, §16.8, §16.12 | partial |
 | IEEE 1364-2005 | partial |
@@ -980,7 +980,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A member of a virtual interface in a continuous assignment or in a sensitivity list is not reported, and Verilator 5.054 accepts it;
 - which pass reads the rule is to be decided.
 - An instance array the interface declares is not indexed through a virtual interface: `vo.sub[0].x` is reported as an instance unavailable in the static instance tree.
-- A member of a clocking block is not read through a virtual interface, as it is not through an interface port.
 - A virtual interface of an interface that contains a hierarchical reference or a port that references another interface is not reported (§25.9), which needs elaboration.
 
 **Read by**
@@ -1996,22 +1995,26 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_override_only_use_clause_takes_the_configuration_suffix_of_the_cell_it_selects`
 - `tests/name_resolution.rs::the_label_of_endconfig_names_the_configuration`
 
-### A.1.2, A.2.3, A.2.4, A.4.2
+### A.1.2, A.2.3, A.2.4, A.2.10, A.2.11, A.4.2, A.6.11
 
 **Rules**
 
 - The label after the keyword that closes a declaration is the name of what the construct declares: `endmodule : m`, `endinterface`, `endprogram`, `endpackage`, `endclass` and `endchecker` (A.1.2), `endfunction : f` and `endtask : t` (A.2.3, A.2.4), and the `end` of a generate block, of a conditional, a case, a loop, a region and one nested in another (A.4.2).
 - A label of another name is reported at the label and names nothing, whatever else the design declares of that name; an escaped name is compared without its backslash.
 - A label that names the declaration is a reference to it: the element, the subprogram, the block, and the alternatives of a conditional share one symbol (§27.5).
+- `endgroup : cg` (A.2.11), of an embedded covergroup too, `endsequence : s` and `endproperty : p` (A.2.10) and `endclocking : ck` (A.6.11) are compared in the same way.
+- Inside a clocking block, sequence and property end labels refer to declarations in the block's own scope (A.6.11).
+- A signal of a clocking block, and a sequence, property or `let` it declares, is read as `cb.name` (§14.2, §14.3), through an interface port or a virtual interface too.
+- The name in `default clocking name;` is that of a clocking block, declared before or after it (§14.11).
 - The label of a method whose body a declaration outside the class gives names the method (§8.24).
 - The label of `endconfig` is the name of the configuration it closes (A.1.5), and the label of a named procedural block is compared by the parser (A.6.3).
-- Icarus Verilog 13.0 and Verilator 5.054 refuse a label of another name after `endmodule`, `endprogram`, `endpackage`, `endclass`, `endfunction` and `endtask` and after the `end` of a generate block; Verilator 5.054 reads no label after `endinterface`, and Icarus Verilog 13.0 reads no checker and no method declared outside its class. See the end label probes below.
+- Icarus Verilog 13.0 and Verilator 5.054 refuse a label of another name after `endmodule`, `endprogram`, `endpackage`, `endclass`, `endfunction` and `endtask` and after the `end` of a generate block; Verilator 5.054 reads no label after `endinterface`, and Icarus Verilog 13.0 reads no checker and no method declared outside its class. Verilator 5.054 refuses a label of another name after `endgroup`, `endsequence` and `endproperty` and accepts one after `endclocking`; Icarus Verilog 13.0 reports a syntax error on all four constructs. See the end label probes below.
 
 **What is not resolved**
 
-- The resolver does not check the end labels of covergroups, sequences or properties. Verilator 5.054 rejects a mismatched label on each.
-- The resolver does not check clocking-block end labels. For a block named `ck`, Verilator 5.054 accepts both `endclocking : ck` and `endclocking : other`. Icarus Verilog 13.0 reports a syntax error on the clocking block with either label.
 - The resolver accepts an end label on an unnamed generate block, such as `if (1) begin end : other`.
+- The resolver accepts an end label on an unnamed default or global clocking block, `default clocking @(posedge c); endclocking : other`. The label remains unbound and introduces no name.
+- A member of a clocking signal, a field of the struct it samples, is reported: the resolver does not give a clocking signal the type of the signal it names.
 
 **Read by**
 
@@ -2023,6 +2026,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **Tests**
 
 - `tests/name_resolution.rs::an_end_label_names_the_declaration_it_closes`
+- `tests/name_resolution.rs::the_end_label_of_a_verification_construct_names_the_declaration_it_closes`
+- `tests/name_resolution.rs::assertion_end_labels_in_a_clocking_block_name_its_local_declarations`
+- `tests/name_resolution.rs::an_unnamed_clocking_block_does_not_declare_its_end_label`
+- `tests/name_resolution.rs::a_clocking_signal_is_a_member_of_its_block`
+- `tests/name_resolution.rs::a_default_clocking_selection_names_a_clocking_block`
 
 ### §19.3–§19.10
 
@@ -4166,7 +4174,7 @@ virtual interface used as a port was an interface port.
 | `typedef union { virtual bus v; int i; } u_t;` | A virtual interface shall not be used as a member of a union, reported at the declaration. | Accept |
 | `typedef virtual bus.m v1_t; v1_t v;` and `v.y` | A typedef names the type, the modport included (§6.18). | Accept |
 | `modport m(input .v(x));` and `vif.v` | An alias the modport declares is read through it (§25.5.4). | Reject, `Member 'v' not found in interface 'bus'` |
-| `virtual bus.m vif;` and `vif.cb.x` for a clocking block `cb` | A member of a clocking block is not read through a virtual interface, as it is not through an interface port. | Accept |
+| `virtual bus.m vif;` and `vif.cb.x` for a clocking block `cb` | A signal of a clocking block is a member of the block, through a virtual interface too (§14.3, §25.9). | Accept |
 | `assign y = vif.x;` and `always @(vif.x)` | A member in a continuous assignment or a sensitivity list is not reported. | Accept |
 
 `virtual_interfaces_agree_with_verilator` holds Verilator 5.054 and the
@@ -4750,7 +4758,8 @@ Each probe has the one top `top` and was run with Icarus Verilog 13.0
 (`-g2012 -s top`) and Verilator 5.054 (`--lint-only --timing -Wno-fatal
 --top-module top`). A label of another name after the keyword that closes a
 declaration is refused by the resolver at the label, and a label that names
-the declaration is a reference to it (A.1.2, A.2.3, A.2.4, A.4.2).
+the declaration is a reference to it (A.1.2, A.2.3, A.2.4, A.2.10, A.2.11,
+A.4.2, A.6.11).
 
 | Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
 |---|---|---|---|
@@ -4770,10 +4779,18 @@ the declaration is a reference to it (A.1.2, A.2.3, A.2.4, A.4.2).
 | `interface i; endinterface : other` | `endinterface [ : interface_identifier ]` (A.1.2). | Reject, `interface end label other doesn't match interface name i` | Accept |
 | `checker c; endchecker : other` | `endchecker [ : checker_identifier ]` (A.1.2). | Reject, `syntax error`: it reads no checker | Reject, `End label 'other' does not match begin label 'c'` |
 | `class c; extern function void f(); endclass` and `function void c::f(); endfunction : other` | The label of a method whose body a declaration outside the class gives names the method (§8.24, A.2.3). | Reject, `sorry: External methods are not yet supported` | Reject, `End label 'other' does not match begin label 'f'` |
+| `module top; covergroup cg; endgroup : other endmodule`, and the same in a class | `endgroup [ : covergroup_identifier ]` (A.2.11). | Reject, `syntax error`: it reads no covergroup | Reject, `End label 'other' does not match begin label 'cg'` |
+| `module top; sequence s; 1; endsequence : other endmodule` | `endsequence [ : sequence_identifier ]` (A.2.10). | Reject, `syntax error` | Reject, `End label 'other' does not match begin label 's'` |
+| `module top; property p; 1; endproperty : other endmodule` | `endproperty [ : property_identifier ]` (A.2.10). | Reject, `syntax error` | Reject, `End label 'other' does not match begin label 'p'` |
+| `module top; logic c; clocking ck @(posedge c); endclocking : other endmodule` | `endclocking [ : clocking_identifier ]` (A.6.11). | Reject, `syntax error`, with `: ck` too | Accept |
+| A sequence and a property declared in `clocking ck @(posedge c)`, each with an end label | Each label must name its own declaration (A.2.10, A.6.11). | Reject, `syntax error` | Reject a mismatch with `ENDLABEL`. With matching labels, report unsupported assertion items in clocking blocks. |
+| `default clocking name;` naming a later clocking block, a variable, or nothing | The name is that of a clocking block (§14.11): accept the first, refuse the others. | Reject all three, `syntax error` | Accept the first; reject the others, `'c' is not a clocking identifier` and `Can't find definition of clocking` |
 
 `end_labels_match_the_references` holds all three to the verdicts they share,
 and `end_labels_a_reference_does_not_read_follow_the_standard` each to its
-own.
+own, as is `end_labels_of_verification_constructs_follow_the_standard` for the
+constructs above; `a_default_clocking_selection_follows_the_standard`
+holds the `default clocking name;` row.
 
 ## How the table is kept true
 
