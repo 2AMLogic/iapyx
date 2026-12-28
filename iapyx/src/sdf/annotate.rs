@@ -1267,7 +1267,7 @@ impl<'a> Annotator<'a> {
                     let Some(limit) = limits[value] else {
                         continue;
                     };
-                    if limit < 0 && !check.kind.takes_negative_limit() {
+                    if limit < 0 && is_separate(check.kind) {
                         if !kept.contains(&check.kind.name()) {
                             kept.push(check.kind.name());
                         }
@@ -1610,6 +1610,18 @@ impl<'a> Annotator<'a> {
     }
 }
 
+/// Whether a check is one a `SETUPHOLD` or a `RECREM` gives one value of
+/// its two, which takes no negative limit (IEEE 1800 §31.9).
+fn is_separate(kind: TimingCheckKind) -> bool {
+    matches!(
+        kind,
+        TimingCheckKind::Setup
+            | TimingCheckKind::Hold
+            | TimingCheckKind::Recovery
+            | TimingCheckKind::Removal
+    )
+}
+
 /// Which Verilog checks an entry annotates and which of its values gives
 /// which of their limits (IEEE 1364-2001 §16.2.2, Table 63).
 struct Shape<'e> {
@@ -1720,7 +1732,7 @@ impl<'e> Shape<'e> {
             } => {
                 return Shape {
                     keyword: "NOCHANGE",
-                    targets: vec![(NoChange, &[(0, 0), (0, 1)])],
+                    targets: vec![(NoChange, &[(0, 0), (1, 1)])],
                     reference: control,
                     data: Some(data),
                     stamp: None,

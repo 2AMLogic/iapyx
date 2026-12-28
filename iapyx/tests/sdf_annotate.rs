@@ -1079,6 +1079,33 @@ fn a_condition_or_a_negative_value_reaches_the_check_that_takes_it() {
     assert_eq!(found.counts.setup_hold, 1);
 }
 
+/// SDF 3.0 §3-35; IEEE 1364-2001 §16.2.2, Table 63: a `NOCHANGE` gives its
+/// first value to the start edge offset of `$nochange` and its second to the
+/// end edge offset, a null value leaves the offset, and an offset may be
+/// negative.
+#[test]
+fn nochange_annotates_each_offset_with_its_own_value() {
+    for (values, offsets) in [
+        ("(3) (7)", [3_000, 7_000]),
+        ("() (7)", [9_000, 7_000]),
+        ("(3) ()", [3_000, 10_000]),
+        ("(-3) ()", [-3_000, 10_000]),
+        ("() (-7)", [9_000, -7_000]),
+    ] {
+        let (design, found) = annotated(
+            "$nochange(posedge clk, d, 9, 10);",
+            &format!("(TIMINGCHECK (NOCHANGE (posedge clk) d {values}))"),
+        );
+        assert_eq!(found.warnings, [], "{values}");
+        assert_eq!(
+            limits_of(&design, &found, "$nochange("),
+            offsets.map(Some),
+            "{values}"
+        );
+        assert_eq!(found.counts.no_change, 1, "{values}");
+    }
+}
+
 /// SDF 3.0 §3-22: an `INTERCONNECT` joins two ports of one net, a wire
 /// starts with no delay, and a `NETDELAY` names a net.
 #[test]

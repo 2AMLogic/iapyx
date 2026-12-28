@@ -380,12 +380,6 @@ impl TimingCheckKind {
             TimingCheckKind::NoChange => &[Reference, Data, Offset, Offset, Notifier],
         }
     }
-
-    /// Whether a limit of the check may be negative: `$setuphold` and
-    /// `$recrem` alone (IEEE 1800 §31.9).
-    pub fn takes_negative_limit(self) -> bool {
-        self.arguments().contains(&TimingCheckArgument::SignedLimit)
-    }
 }
 
 /// One transition an `edge [ ... ]` list names, `01` or `x1` (IEEE 1800
