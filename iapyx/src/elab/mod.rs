@@ -2127,9 +2127,8 @@ impl Elaborator<'_> {
                 if indices <= selectable {
                     return;
                 }
-                // Quoted from the source: `expr_text` recurses once for
-                // each select, and their number is not bounded. A target
-                // written over several lines is joined into one.
+                // Quoted from the source, as written. A target written
+                // over several lines is joined into one.
                 let loc = self.design().expr(expr).loc;
                 let target = self.design().sources().text(loc).unwrap_or(&object.name);
                 let message = format!(

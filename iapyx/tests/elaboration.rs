@@ -44829,8 +44829,8 @@ fn select_chain(selects: usize) -> String {
 
 /// The diagnostics of `program` with `{chain}` replaced by `selects`
 /// selects of `v`, as a long chain and a short one make equal: the
-/// severity, the code, the section, the message with the chain's text
-/// taken out, and where it stands relative to the nearer end of the chain.
+/// severity, the code, the section, the message with the chain's text and
+/// its count of selects taken out, and where it stands relative to the nearer end of the chain.
 fn select_chain_problems(program: &str, selects: usize) -> Vec<String> {
     let chain = select_chain(selects);
     let text = program.replace("{chain}", &chain);
@@ -44857,7 +44857,10 @@ fn select_chain_problems(program: &str, selects: usize) -> Vec<String> {
                 diagnostic.severity,
                 diagnostic.code,
                 diagnostic.section,
-                diagnostic.message.replace(&chain, "v[0]…")
+                diagnostic.message.replace(&chain, "v[0]…").replace(
+                    &format!("selects {selects} dimensions"),
+                    "selects … dimensions"
+                )
             )
         })
         .collect()
