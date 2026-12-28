@@ -7220,6 +7220,8 @@ fn an_omitted_end_label_is_not_the_declared_name() {
          property p; a; endproperty\n property p2; a; endproperty : p2\n\
          clocking cb @(posedge clk); endclocking\n\
          clocking cb2 @(posedge clk); endclocking : cb2\n\
+         default clocking @(posedge clk); endclocking : trailing\n\
+         global clocking @(posedge clk); endclocking : trailing\n\
          covergroup g @(posedge clk); endgroup\n\
          covergroup g2 @(posedge clk); endgroup : g2\n\
          endmodule\n");
@@ -7241,9 +7243,22 @@ fn an_omitted_end_label_is_not_the_declared_name() {
         .syntax()
         .descendants()
         .filter_map(ast::ClockingDecl::cast)
-        .map(|d| d.end_label().map(str::to_owned))
+        .map(|d| {
+            (
+                d.name().map(str::to_owned),
+                d.end_label().map(str::to_owned),
+            )
+        })
         .collect();
-    assert_eq!(clocking, [None, Some("cb2".to_owned())]);
+    assert_eq!(
+        clocking,
+        [
+            (Some("cb".to_owned()), None),
+            (Some("cb2".to_owned()), Some("cb2".to_owned())),
+            (None, Some("trailing".to_owned())),
+            (None, Some("trailing".to_owned())),
+        ]
+    );
     let groups: Vec<_> = parsed
         .syntax()
         .descendants()
@@ -7404,6 +7419,7 @@ fn a_default_clocking_reference_ends_at_its_semicolon() {
     assert!(block.event().is_some());
     assert_eq!(block.items().count(), 1);
     assert!(reference.is_default());
+    assert!(reference.is_default_reference());
     assert_eq!(reference.name(), Some("cb"));
     assert_eq!(reference.text(), "default clocking cb;");
     assert!(reference.event().is_none());

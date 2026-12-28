@@ -9,8 +9,9 @@
 //! reads and writes the memory files of `$readmemb`, `$readmemh`, `$writememb`
 //! and `$writememh`, and [`scan`] reads the formatted input of `$sscanf` and
 //! `$fscanf` into the values they assign. [`path_delay`] chooses the delay of
-//! a module path and filters pulses. These tasks await execution support.
-//! [`vcd`] writes a waveform from a stream of
+//! a module path and filters pulses. [`plusargs`] evaluates `$test$plusargs`
+//! and `$value$plusargs` over a list of arguments. These tasks and functions
+//! await execution support. [`vcd`] writes a waveform from a stream of
 //! changes. Coverage by language section is in
 //! `docs/name-resolution-coverage.md`, `docs/typing-coverage.md` and
 //! `docs/elaboration-coverage.md`. See `docs/elaborated-design.md` for the
@@ -31,6 +32,7 @@ pub mod format;
 pub mod memfile;
 pub mod names;
 pub mod path_delay;
+pub mod plusargs;
 pub mod scan;
 pub mod sdf;
 mod time_rules;
