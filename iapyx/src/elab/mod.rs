@@ -45,8 +45,8 @@ use iapyx_syntax::{
 use crate::design::{
     Builder, Code, Const, Def, DefId, DefKind, Diagnostic, Dim, Direction, Element, ExprId,
     ExprKind, GateKind, Instance, InstanceId, Loc, NetType, ObjKind, Object, ObjectId, Param,
-    ParameterOrigin, Port, Scope, ScopeId, Section, Select, Severity, SourceUnit, Sources, StmtId,
-    SubroutineId, Type, TypeId,
+    ParameterOrigin, Port, Scope, ScopeId, ScopeKind, Section, Select, Severity, SourceUnit,
+    Sources, StmtId, SubroutineId, Type, TypeId,
 };
 use crate::typing::scope::{identifier_key, DelayCorner};
 use clocking::DefaultClaim;
@@ -1356,6 +1356,7 @@ impl Elaborator<'_> {
                 self.unit = scope.file as u32;
                 let loc = self.loc(site.expect("generate scope has a source node"));
                 let block = self.builder.add_scope(Scope {
+                    kind: ScopeKind::Generate,
                     name: scope.name.clone(),
                     parent: Some(parent.scope),
                     instance: parent.instance,
@@ -1446,6 +1447,7 @@ impl Elaborator<'_> {
                 let Some(module) = module else { return };
                 self.unit = scope.file as u32;
                 let own_scope = self.builder.add_scope(Scope {
+                    kind: ScopeKind::Instance,
                     name: scope.name.clone(),
                     parent: None,
                     instance,

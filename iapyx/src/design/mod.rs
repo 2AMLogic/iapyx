@@ -425,10 +425,25 @@ pub struct Instance {
     pub loc: Loc,
 }
 
-/// A scope: an instance's own, or a named block's (IEEE 1364-2005
-/// §9.8.1).
+/// The construct a scope comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeKind {
+    /// An instance's own scope.
+    Instance,
+    /// A generate block (IEEE 1800 §27), one iteration of a loop included.
+    Generate,
+    /// A block of statements, named or not: `begin`, `fork` or the scope of
+    /// a loop's variables (IEEE 1800 §9.3).
+    Block,
+    /// A task or a function.
+    Subroutine,
+}
+
+/// A scope: an instance's own, a generate block's, a named block's (IEEE
+/// 1364-2005 §9.8.1) or a subroutine's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scope {
+    pub kind: ScopeKind,
     pub name: String,
     pub parent: Option<ScopeId>,
     pub instance: InstanceId,
@@ -1284,6 +1299,12 @@ impl Design {
         let segments = path_segments(path)?;
         self.find_by_walk(&segments)
             .or_else(|| self.find_by_path(&segments))
+    }
+
+    /// Finds an instance, scope or object by a hierarchical name that starts
+    /// in `scope` and goes down from it.
+    pub fn find_in(&self, scope: ScopeId, path: &str) -> Option<Found> {
+        self.find(&format!("{}.{path}", self.container_path(scope)))
     }
 
     /// Finds a scope or an object by the path `scope_path` writes for it
