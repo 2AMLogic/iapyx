@@ -23,37 +23,91 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 // Independent uses and acyclic forwarding chains do not consume this budget.
 const MAX_RECURSIVE_SPECIALIZATIONS: usize = 256;
 
-/// Concrete class uses and the callers whose bodies selected them. A
-/// recursive cutoff only leaves checks reachable from that class incomplete.
+pub(super) type ClassUses = BTreeMap<ElementId, Vec<ClassBindings>>;
+
+/// A concrete use is checked normally. At the recursion limit, continue
+/// from that particular use with the varying arguments unknown. Keep those
+/// contexts separate: they describe which checks are still outstanding.
+#[derive(Clone, Copy)]
+enum Discovery {
+    Concrete(usize),
+    AfterLimit(ElementId),
+}
+
 #[derive(Default)]
 struct ReceiverSpecializations {
-    uses: BTreeMap<ElementId, Vec<ClassBindings>>,
-    callers: BTreeMap<ElementId, BTreeSet<ElementId>>,
-    truncated: BTreeSet<ElementId>,
+    uses: ClassUses,
+    after_limit: BTreeMap<ElementId, ClassUses>,
     member_reads: BTreeSet<ElementId>,
 }
 
 impl ReceiverSpecializations {
     fn for_member_check(&mut self, class: ElementId) -> Option<&[ClassBindings]> {
         let uses = self.uses.get(&class)?;
-        if !self.truncated.is_empty() {
+        if !self.after_limit.is_empty() {
             self.member_reads.insert(class);
         }
         Some(uses)
     }
+}
 
-    fn incomplete_for(&self, checked: impl Iterator<Item = ElementId>) -> BTreeSet<ElementId> {
-        if self.truncated.is_empty() {
-            return BTreeSet::new();
+/// Keep bindings shared by successive visits to a recursive class. A type
+/// can keep its declaration while an argument inside it changes, as in
+/// `Wrapper#(C#(N))`. Each revisit can only forget more of the prior type.
+fn common_bindings(
+    previous: &[(SymbolId, ClassArgument)],
+    next: &[(SymbolId, ClassArgument)],
+) -> ClassBindings {
+    let mut common: ClassBindings = previous
+        .iter()
+        .map(|(id, before)| {
+            let after = next
+                .iter()
+                .find(|(other, _)| other == id)
+                .map(|(_, arg)| arg);
+            let common = match (before, after) {
+                (_, Some(after)) if before == after => before.clone(),
+                (ClassArgument::Type(a), Some(ClassArgument::Type(b)))
+                    if a.name == b.name && a.shape == b.shape =>
+                {
+                    ClassArgument::Type(TypeRef {
+                        name: a.name.clone(),
+                        shape: a.shape.clone(),
+                        arguments: common_bindings(&a.arguments, &b.arguments),
+                    })
+                }
+                _ => ClassArgument::Type(TypeRef::unknown()),
+            };
+            (*id, common)
+        })
+        .collect();
+    // A missing binding on either path cannot select a declaration default
+    // on behalf of both paths.
+    for (id, _) in next {
+        if !previous.iter().any(|(other, _)| other == id) {
+            common.push((*id, ClassArgument::Type(TypeRef::unknown())));
         }
-        let mut pending: Vec<_> = checked.collect();
-        let mut needed = BTreeSet::new();
-        while let Some(class) = pending.pop() {
-            if needed.insert(class) {
-                pending.extend(self.callers.get(&class).into_iter().flatten());
-            }
+    }
+    common
+}
+
+/// Relation between specialization arguments (§8.25.1). Across a parameter
+/// list one known difference decides, otherwise an unresolved argument keeps
+/// the comparison open.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum TypeRelation {
+    Same,
+    Unresolved,
+    Different,
+}
+
+impl TypeRelation {
+    fn from_equal(equal: bool) -> Self {
+        if equal {
+            Self::Same
+        } else {
+            Self::Different
         }
-        self.truncated.intersection(&needed).copied().collect()
     }
 }
 
@@ -297,8 +351,12 @@ impl Builder {
             return;
         }
         let mut discovered = self.receiver_specializations();
-        let interface_limits =
-            discovered.incomplete_for(interface_checks.conditional.iter().copied());
+        let interface_limits: BTreeSet<_> = discovered
+            .after_limit
+            .iter()
+            .filter(|(_, uses)| check_interfaces && self.has_unfinished_interface_check(uses))
+            .map(|(&class, _)| class)
+            .collect();
         for (at, member) in members {
             let mismatched = if !self.in_generic_class(self.elements[member.receiver].scope) {
                 self.concrete_class_bindings(member.receiver)
@@ -309,13 +367,21 @@ impl Builder {
                     .is_some_and(|uses| uses.iter().any(|args| self.selects_other(&member, args)))
             };
             if mismatched {
-                discovered.truncated.remove(&member.receiver);
+                discovered.after_limit.remove(&member.receiver);
                 self.report_other_specialization(at, member);
             }
         }
         self.check_dependent_uses(&mut discovered);
         self.check_dependent_bases(&mut discovered);
-        let member_limits = discovered.incomplete_for(discovered.member_reads.iter().copied());
+        let member_limits: BTreeSet<_> = discovered
+            .after_limit
+            .iter()
+            .filter(|(_, uses)| {
+                uses.keys()
+                    .any(|class| discovered.member_reads.contains(class))
+            })
+            .map(|(&class, _)| class)
+            .collect();
         if check_interfaces {
             self.check_used_interface_names(&discovered.uses, interface_checks);
         }
@@ -1716,59 +1782,94 @@ impl Builder {
                 }
                 for ty in &uses {
                     if let Some(receiver) = self.concrete_receiver(ty, &enclosing) {
-                        pending.push_back((receiver, pending.len(), Vec::new()));
+                        pending.push_back((
+                            receiver,
+                            Discovery::Concrete(pending.len()),
+                            Vec::new(),
+                        ));
                     }
                 }
             }
         }
         let mut found = ReceiverSpecializations::default();
         let mut recursive_expansions = BTreeMap::new();
-        while let Some(((class, bindings), root, callers)) = pending.pop_front() {
-            // The inherited body sees the bindings supplied by 'extends'.
-            let mut bases = BTreeSet::new();
-            let mut current = Some(class);
-            let mut parent = callers.last().copied();
-            while let Some(caller) = current {
-                if !bases.insert(caller) {
-                    break;
-                }
-                if let Some(parent) = parent {
-                    found.callers.entry(caller).or_default().insert(parent);
-                }
-                parent = Some(caller);
-                let contexts = found.uses.entry(caller).or_default();
-                current = self.elements[caller].base;
-                if contexts.contains(&bindings) {
-                    continue;
-                }
-                contexts.push(bindings.clone());
-                // A recursive qualifier such as C#(P+1) can introduce an
-                // unbounded set of receivers. Bound only recursive expansion,
-                // so even a long chain of distinct forwarding classes is read.
-                if callers.contains(&caller) {
-                    let count = recursive_expansions.entry((root, caller)).or_insert(0);
-                    if *count >= MAX_RECURSIVE_SPECIALIZATIONS {
-                        found.truncated.insert(caller);
+        // Finish the concrete queue first so a use supplied by a different
+        // root can also discharge work reachable from a cutoff.
+        let mut cutoffs = VecDeque::new();
+        while let Some(((class, mut bindings), discovery, path)) =
+            pending.pop_front().or_else(|| cutoffs.pop_front())
+        {
+            let previous: Option<usize> = path
+                .iter()
+                .rev()
+                .find(|(caller, _)| *caller == class)
+                .map(|&(_, index)| index);
+            let contexts = match discovery {
+                Discovery::Concrete(root) => {
+                    let contexts = found.uses.entry(class).or_default();
+                    if contexts.contains(&bindings) {
                         continue;
                     }
-                    *count += 1;
-                }
-                let mut path = callers.clone();
-                path.push(caller);
-                for &inner in nested.get(&caller).into_iter().flatten() {
-                    let mut enclosing = bindings.clone();
-                    self.bind_class_bases(inner, &mut enclosing, 0, true, Substitution::Concrete);
-                    pending.push_back(((inner, enclosing), root, path.clone()));
-                }
-                // Type actuals themselves select specializations (e.g.
-                // Outer#(Box#(Hidden))), including inherited and default
-                // actuals. Process them through the same bounded queue.
-                let actuals = bindings.iter().filter_map(|(_, arg)| arg.as_type());
-                let uses = dependent.get(&caller).into_iter().flatten().copied();
-                for ty in uses.chain(actuals) {
-                    if let Some(receiver) = self.concrete_receiver(ty, &bindings) {
-                        pending.push_back((receiver, root, path.clone()));
+                    if let Some(index) = previous {
+                        let count = recursive_expansions.entry((root, class)).or_insert(0);
+                        if *count >= MAX_RECURSIVE_SPECIALIZATIONS {
+                            let remaining = common_bindings(&contexts[index], &bindings);
+                            contexts.push(bindings);
+                            cutoffs.push_back((
+                                (class, remaining),
+                                Discovery::AfterLimit(class),
+                                Vec::new(),
+                            ));
+                            continue;
+                        }
+                        *count += 1;
                     }
+                    contexts
+                }
+                Discovery::AfterLimit(cutoff) => {
+                    if let Some(index) = previous {
+                        bindings =
+                            common_bindings(&found.after_limit[&cutoff][&class][index], &bindings);
+                    }
+                    if found
+                        .uses
+                        .get(&class)
+                        .is_some_and(|uses| uses.contains(&bindings))
+                    {
+                        continue;
+                    }
+                    let contexts = found
+                        .after_limit
+                        .entry(cutoff)
+                        .or_default()
+                        .entry(class)
+                        .or_default();
+                    if contexts.contains(&bindings) {
+                        continue;
+                    }
+                    contexts
+                }
+            };
+            let mut path = path;
+            path.push((class, contexts.len()));
+            contexts.push(bindings.clone());
+
+            // Inherited bodies see the bindings supplied by extends.
+            if let Some(base) = self.elements[class].base {
+                pending.push_back(((base, bindings.clone()), discovery, path.clone()));
+            }
+            for &inner in nested.get(&class).into_iter().flatten() {
+                let mut enclosing = bindings.clone();
+                self.bind_class_bases(inner, &mut enclosing, 0, true, Substitution::Concrete);
+                pending.push_back(((inner, enclosing), discovery, path.clone()));
+            }
+            // Type actuals themselves select specializations, including
+            // defaults and the actuals of an implemented interface.
+            let actuals = bindings.iter().filter_map(|(_, arg)| arg.as_type());
+            let uses = dependent.get(&class).into_iter().flatten().copied();
+            for ty in uses.chain(actuals) {
+                if let Some(receiver) = self.concrete_receiver(ty, &bindings) {
+                    pending.push_back((receiver, discovery, path.clone()));
                 }
             }
         }
@@ -2363,48 +2464,70 @@ impl Builder {
         }
     }
 
-    pub(super) fn different_specializations(
+    fn different_specializations(
         &self,
         class: ElementId,
         left: &[(SymbolId, ClassArgument)],
         right: &[(SymbolId, ClassArgument)],
         depth: usize,
     ) -> bool {
-        self.lexical_classes(self.elements[class].scope)
-            .flat_map(|class| self.class_parameters(class))
-            .any(|formal| {
-                let left = left.iter().find(|(id, _)| *id == formal);
-                let right = right.iter().find(|(id, _)| *id == formal);
-                matches!((left, right), (Some((_, a)), Some((_, b)))
-                    if self.different_arguments(a, b, depth + 1))
-            })
+        self.compare_specializations(class, left, right, depth) == TypeRelation::Different
     }
 
-    // Only a pair of known, unequal actuals proves a mismatch. An
-    // unresolved expression or type is left to its own diagnostic.
-    fn different_arguments(
+    pub(super) fn compare_specializations(
+        &self,
+        class: ElementId,
+        left: &[(SymbolId, ClassArgument)],
+        right: &[(SymbolId, ClassArgument)],
+        depth: usize,
+    ) -> TypeRelation {
+        let mut result = TypeRelation::Same;
+        for formal in self
+            .lexical_classes(self.elements[class].scope)
+            .flat_map(|class| self.class_parameters(class))
+        {
+            let left = left.iter().find(|(id, _)| *id == formal);
+            let right = right.iter().find(|(id, _)| *id == formal);
+            let relation = match (left, right) {
+                (Some((_, a)), Some((_, b))) => self.compare_arguments(a, b, depth + 1),
+                _ => TypeRelation::Unresolved,
+            };
+            result = result.max(relation);
+            if result == TypeRelation::Different {
+                break;
+            }
+        }
+        result
+    }
+
+    fn compare_arguments(
         &self,
         left: &ClassArgument,
         right: &ClassArgument,
         depth: usize,
-    ) -> bool {
+    ) -> TypeRelation {
         if depth > 32 {
-            return false;
+            return TypeRelation::Unresolved;
         }
         match (left, right) {
-            (ClassArgument::Constant(a), ClassArgument::Constant(b)) => a.value() != b.value(),
-            (ClassArgument::Type(a), ClassArgument::Type(b)) => self.different_types(a, b, depth),
-            _ => false,
+            (ClassArgument::Constant(a), ClassArgument::Constant(b)) => {
+                TypeRelation::from_equal(a.value() == b.value())
+            }
+            (ClassArgument::Type(a), ClassArgument::Type(b)) => self.compare_types(a, b, depth),
+            _ => TypeRelation::Unresolved,
         }
     }
 
-    fn different_types(&self, a: &TypeRef, b: &TypeRef, depth: usize) -> bool {
-        if depth > 32 {
-            return false;
+    fn compare_types(&self, a: &TypeRef, b: &TypeRef, depth: usize) -> TypeRelation {
+        if depth > 32 || matches!(a.name, TypeName::Unknown) || matches!(b.name, TypeName::Unknown)
+        {
+            return TypeRelation::Unresolved;
         }
-        match (&a.name, &b.name) {
-            (TypeName::Unknown, _) | (_, TypeName::Unknown) => false,
-            _ if self.different_unpacked(&a.shape, &b.shape, depth) => true,
+        let dimensions = self.compare_unpacked(&a.shape, &b.shape, depth);
+        if dimensions == TypeRelation::Different {
+            return dimensions;
+        }
+        let element = match (&a.name, &b.name) {
             // Distinct enum and aggregate declarations are distinct types even
             // when evaluating their fields would require more type information.
             (
@@ -2414,19 +2537,19 @@ impl Builder {
                 TypeName::Inline {
                     members: Some(y), ..
                 },
-            ) if x != y => true,
+            ) if x != y => TypeRelation::Different,
             (TypeName::Symbol(x), TypeName::Symbol(y)) => {
                 let (SymbolKind::Element(class), SymbolKind::Element(_)) =
                     (&self.symbols[*x].kind, &self.symbols[*y].kind)
                 else {
-                    return false;
+                    return TypeRelation::Unresolved;
                 };
                 if x != y {
-                    return true;
+                    return TypeRelation::Different;
                 }
                 let left = self.specialization_bindings(*class, &a.arguments, &[]);
                 let right = self.specialization_bindings(*class, &b.arguments, &[]);
-                self.different_specializations(*class, &left, &right, depth)
+                self.compare_specializations(*class, &left, &right, depth)
             }
             (
                 TypeName::Inline { .. } | TypeName::Resolved(_),
@@ -2434,7 +2557,7 @@ impl Builder {
             ) => {
                 let (Some(left), Some(right)) = (self.concrete_type(a), self.concrete_type(b))
                 else {
-                    return false;
+                    return TypeRelation::Unresolved;
                 };
                 // The evaluator creates a fresh enum or struct for every
                 // read. An alias of the same declaration keeps its identity.
@@ -2444,30 +2567,44 @@ impl Builder {
                 ) && matches!(a.name, TypeName::Inline { .. })
                     && a.name == b.name
                 {
-                    return left != right;
+                    TypeRelation::from_equal(left == right)
+                } else {
+                    TypeRelation::from_equal(left.matches_type(&right))
                 }
-                !left.matches_type(&right)
             }
-            (TypeName::Symbol(id), TypeName::Inline { .. } | TypeName::Resolved(_)) => {
-                matches!(self.symbols[*id].kind, SymbolKind::Element(_))
-                    && self.concrete_type(b).is_some()
+            (TypeName::Symbol(id), TypeName::Inline { .. } | TypeName::Resolved(_))
+                if matches!(self.symbols[*id].kind, SymbolKind::Element(_))
+                    && self.concrete_type(b).is_some() =>
+            {
+                TypeRelation::Different
             }
-            (TypeName::Inline { .. } | TypeName::Resolved(_), TypeName::Symbol(id)) => {
-                matches!(self.symbols[*id].kind, SymbolKind::Element(_))
-                    && self.concrete_type(a).is_some()
+            (TypeName::Inline { .. } | TypeName::Resolved(_), TypeName::Symbol(id))
+                if matches!(self.symbols[*id].kind, SymbolKind::Element(_))
+                    && self.concrete_type(a).is_some() =>
+            {
+                TypeRelation::Different
             }
-        }
+            _ => TypeRelation::Unresolved,
+        };
+        dimensions.max(element)
     }
 
-    fn different_unpacked(&self, a: &ArrayShape, b: &ArrayShape, depth: usize) -> bool {
+    fn compare_unpacked(&self, a: &ArrayShape, b: &ArrayShape, depth: usize) -> TypeRelation {
         use UnpackedDimension::{Evaluated, IndexType, Unknown};
-        a.unpacked.len() != b.unpacked.len()
-            || a.unpacked.iter().zip(&b.unpacked).any(|pair| match pair {
-                (IndexType(x), IndexType(y)) => self.different_types(x, y, depth + 1),
-                (Evaluated(x), Evaluated(y)) => !x.matches_dimension(y),
-                (Unknown, _) | (_, Unknown) => false,
-                _ => true,
+        if a.unpacked.len() != b.unpacked.len() {
+            return TypeRelation::Different;
+        }
+        a.unpacked
+            .iter()
+            .zip(&b.unpacked)
+            .map(|pair| match pair {
+                (IndexType(x), IndexType(y)) => self.compare_types(x, y, depth + 1),
+                (Evaluated(x), Evaluated(y)) => TypeRelation::from_equal(x.matches_dimension(y)),
+                (Unknown, _) | (_, Unknown) => TypeRelation::Unresolved,
+                _ => TypeRelation::Different,
             })
+            .max()
+            .unwrap_or(TypeRelation::Same)
     }
 
     /// Evaluate the unpacked dimensions where their declaration was written.

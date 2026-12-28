@@ -21158,21 +21158,50 @@ fn unrelated_interface_names_do_not_require_recursive_member_checks() {
 }
 
 #[test]
+fn recursive_interface_checks_follow_the_arguments_that_can_change() {
+    let wrap = "class Wrap #(type X=int); endclass";
+    clean(&with_specialization_collision(&format!(
+        "{wrap}
+         class C #(int N=0); C#((N+1)%300) next; Wrap#(int) w; endclass
+         module top; C#(0) c; Wrap#(B#(bit)) other; endmodule"
+    )));
+    for interface in ["B#(T)", "Fixed", "WithUnused#(N)", "Mixed#(T,N)"] {
+        clean(&with_specialization_collision(&format!(
+            "interface class L extends Base#(bit); endclass
+             interface class R extends Base#(bit); endclass
+             interface class Fixed extends L, R; endclass
+             interface class WithUnused #(int X) extends L, R; endclass
+             interface class Mixed #(type U=bit, int X=0) extends Base#(U), R; endclass
+             class C #(int N=0, type T=bit) implements {interface}; C#((N+1)%300,T) next; endclass
+             module top; C#(0) c; endmodule"
+        )));
+    }
+}
+
+#[test]
 fn a_recursive_caller_reports_a_limit_for_interface_names_that_depend_on_it() {
     // The first unequal base arguments would be selected beyond the limit.
-    let design = resolve(
-        "interface class Base #(int P=0); typedef int t; endclass
-         interface class B #(int V=0) extends Base#(V), Base#(0); endclass
-         class C #(int N=0) implements B#(N>=290); C#((N+1)%300) next; endclass
-         module top; C#(0) c; endmodule",
-    );
-    one_error(
-        &design,
-        &[
-            "cannot finish checking inherited interface names in class `C`",
-            "recursive class references exceed 256 distinct specializations",
-        ],
-    );
+    for implementation in [
+        "implements B#(N>=290)",
+        "extends Parent#(N>=290)",
+        "implements Wrap#(B#(N>=290))",
+    ] {
+        let design = resolve(&format!(
+            "interface class Base #(int P=0); typedef int t; endclass
+             interface class B #(int V=0) extends Base#(V), Base#(0); endclass
+             interface class Wrap #(type T=int); endclass
+             class Parent #(int X=0) implements B#(X); endclass
+             class C #(int N=0) {implementation}; C#((N+1)%300) next; endclass
+             module top; C#(0) c; endmodule"
+        ));
+        one_error(
+            &design,
+            &[
+                "cannot finish checking inherited interface names in class `C`",
+                "recursive class references exceed 256 distinct specializations",
+            ],
+        );
+    }
 }
 
 #[test]
@@ -35227,6 +35256,39 @@ module top; m #(bit) a(); m #(bit) b(); m #(logic) c(); m #(logic) d(); endmodul
 }
 
 #[test]
+fn instance_value_parameters_reach_every_path_to_an_interface_base() {
+    for extra in ["", ", type Unused=bit"] {
+        for (intermediate, bases) in [
+            ("", "Base#(P), Base#(0)"),
+            (
+                "interface class L extends Base#(P); endclass
+              interface class R extends Base#(0); endclass",
+                "L, R",
+            ),
+        ] {
+            let program = |value| {
+                resolve(&format!(
+                    "interface class Base #(int V=0); typedef int t; endclass
+                 module m #(int P=7{extra});
+                   {intermediate}
+                   interface class E extends {bases}; endclass
+                 endmodule
+                 module top; m #({value}) u(); endmodule"
+                ))
+            };
+            clean(&program(0));
+            reports(
+                &program(1),
+                &[
+                    "interface class `E` inherits `V` from two specializations",
+                    "interface class `E` inherits `t` from two specializations",
+                ],
+            );
+        }
+    }
+}
+
+#[test]
 fn a_collision_that_arises_in_one_specialization_of_a_generic_interface_class_is_reported_at_that_class(
 ) {
     // §8.26.6.2, §8.26.6.3: `B#(logic)` extends two specializations of `Base`
@@ -35433,6 +35495,39 @@ fn a_specialization_an_implements_clause_names_is_read_in_each_specialization_of
     };
     reports(&in_module("logic"), &USED_SPECIALIZATION_COLLISION);
     clean(&in_module("bit"));
+}
+
+#[test]
+fn a_type_reference_discovers_its_class_operand_in_the_use_site_scope() {
+    for item in [
+        "typedef type(B#(T)) Alias; Alias h;",
+        "type(B#(T)) h;",
+        "class D implements W#(type(B#(T))); endclass",
+    ] {
+        let program = |ty| {
+            with_specialization_collision(&format!(
+                "interface class W #(type X=int); endclass
+             module m #(type T=bit); {item} endmodule
+             module top; m #({ty}) u(); endmodule"
+            ))
+        };
+        clean(&program("bit"));
+        reports(&program("logic"), &USED_SPECIALIZATION_COLLISION);
+    }
+    reports(
+        &with_specialization_collision("module top; type(B) h; endmodule"),
+        &USED_SPECIALIZATION_COLLISION,
+    );
+    // The class operand is also the type supplied to the formal. Forwarding
+    // that formal can select a different interface specialization.
+    reports(
+        &with_specialization_collision(
+            "class Leaf #(type X=int); endclass
+             class D #(type X=bit) implements B#(X); endclass
+             module top; D#(type(Leaf#(bit))) d; endmodule",
+        ),
+        &USED_SPECIALIZATION_COLLISION,
+    );
 }
 
 #[test]

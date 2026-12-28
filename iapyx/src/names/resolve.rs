@@ -7978,6 +7978,10 @@ impl Builder {
                 let inner = self.constraint_loop(scope, file, &child);
                 queue(pending, inner, child);
             }
+            TYPE_EXPR if self.wildcard_uses.is_none() => {
+                self.read_type_operand(scope, file, &child);
+                queue(pending, scope, child);
+            }
             UNPACKED_DIMENSION => {
                 if let Some(path) = dimension_path(&child) {
                     self.actual_uses
@@ -11252,13 +11256,27 @@ impl Builder {
         let Some(arg) = list.child_node(ARG) else {
             return;
         };
-        if Self::type_data(&arg).is_some_and(|ty| ty.child_node(CLASS_TYPE).is_some()) {
-            if let Some(ty) = self.check_type_value(scope, file, &arg) {
-                self.class_type_uses
-                    .insert(source_loc(file, &arg), (scope, ty));
+        self.read_type_operand(scope, file, &arg);
+    }
+
+    /// Both a type reference (§6.23) and a type-query system call (§20.6)
+    /// admit a data type or an expression in the scope of the operand.
+    fn read_type_operand(&mut self, scope: ScopeId, file: FileId, operand: &SyntaxNode) {
+        let at = source_loc(file, operand);
+        if self
+            .class_type_uses
+            .get(&at)
+            .is_some_and(|(read_in, _)| *read_in == scope)
+        {
+            return;
+        }
+        if Self::type_data(operand).is_some_and(|ty| ty.child_node(CLASS_TYPE).is_some()) {
+            if let Some(ty) = self.check_type_value(scope, file, operand) {
+                self.class_type_uses.insert(at, (scope, ty));
             }
-        } else if let Some(path) = ast::Arg::from_syntax(arg)
-            .expr()
+        } else if let Some(path) = operand
+            .child_node(EXPR)
+            .and_then(ast::expr_of)
             .and_then(|expr| expression_path(&expr))
         {
             self.actual_uses
@@ -11676,7 +11694,26 @@ impl Builder {
         file: FileId,
         argument: &SyntaxNode,
     ) -> Option<TypeActual> {
+        // A type reference with a data-type operand denotes that very type
+        // (§6.23). Preserve the operand's actuals when this argument is
+        // forwarded through another class or module parameter.
         let data_type = Self::type_data(argument);
+        let query = argument
+            .child_node(EXPR)
+            .or_else(|| {
+                data_type
+                    .clone()
+                    .filter(|ty| ty.child_node(DIMENSION).is_none())
+            })
+            .and_then(|parent| parent.child_node(TYPE_EXPR));
+        if let Some(query) = query.filter(|query| Self::type_data(query).is_some()) {
+            let actual = self.type_override(scope, file, &query)?;
+            if let TypeActual::Read(ty) = &actual {
+                self.class_type_uses
+                    .insert(source_loc(file, &query), (scope, ty.clone()));
+            }
+            return Some(actual);
+        }
         let actual = match self.type_actual_path(file, argument) {
             Ok(Some(path)) => path,
             Ok(None) => {

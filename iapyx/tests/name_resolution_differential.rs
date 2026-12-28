@@ -16036,6 +16036,21 @@ fn a_collision_in_a_used_specialization_of_an_interface_class_follows_the_standa
             of_b(),
         ),
         (
+            "type_reference_in_a_typedef",
+            in_top("typedef type(B#(logic)) Alias; Alias h;"),
+            of_b(),
+        ),
+        (
+            "type_reference_in_an_implemented_interface",
+            format!("{BASES}interface class W #(type X=int); endclass\nclass D implements W#(type(B#(logic))); endclass\nmodule top; endmodule\n"),
+            of_b(),
+        ),
+        (
+            "instance_value_through_both_arms",
+            String::from("interface class Base #(int V=0); typedef int t; endclass\nmodule m #(int P=0);\ninterface class L extends Base#(P); endclass\ninterface class R extends Base#(0); endclass\ninterface class E extends L, R; endclass\nendmodule\nmodule top; m #(1) u(); endmodule\n"),
+            vec![collides("E", "V"), collides("E", "t")],
+        ),
+        (
             "an_instantiation_of_the_module",
             format!(
                 "{BASES}module m #(type P = int);\n  interface class E1 extends Base#(P); endclass\n  interface class E2 extends Base#(bit); endclass\n  interface class E3 extends E1, E2; endclass\nendmodule\nmodule top; m #(.P(logic)) u(); endmodule\n"
