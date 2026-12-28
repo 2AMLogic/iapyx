@@ -1,6 +1,7 @@
-//! The Icarus Verilog compile-and-run sequence that the value and the typing
-//! differential tests share: `iapyx-value/tests/differential.rs` and
-//! `iapyx/tests/typing_differential.rs` include this file with `#[path]`.
+//! The Icarus Verilog compile-and-run sequence that the value, the typing and
+//! the gate differential tests share: `iapyx-value/tests/differential.rs`,
+//! `iapyx/tests/typing_differential.rs` and `iapyx/tests/gate_differential.rs`
+//! include this file with `#[path]`.
 
 use std::fs;
 use std::path::Path;

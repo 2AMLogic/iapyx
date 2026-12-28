@@ -117,6 +117,9 @@ with the change since the previous report.
   lists the rules implemented and where the reference simulators disagree.
 - [`docs/elaborated-design.md`](docs/elaborated-design.md): the design tables
   and source locations the kernel can read directly.
+- [`docs/gates.md`](docs/gates.md): how the built-in gate and switch
+  primitives are evaluated on four-state inputs and strengths, and where
+  the two references cannot confirm the result.
 - [`docs/elaboration-coverage.md`](docs/elaboration-coverage.md): which
   sections of IEEE 1364 and 1800 elaboration reads, the instance tree it
   builds, and where the two references disagree.

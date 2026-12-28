@@ -110,10 +110,13 @@ weakest and the strongest level of every bit. For the value, no: a driver's
 `x` is exactly its two sides, so a [`Drive`] with one strength per side
 describes every driver a continuous assignment or a gate of fixed strength can
 produce, and the value follows from the strongest decided pull of each value
-and the strongest side of each `x` on the net. What the model does not yet
-represent is a driver whose own strength is already a range, the output of a
-gate fed by an ambiguous signal, which §7.10.4 makes ambiguous in turn; no
-such output is handed to a net resolution yet, and that is left as a gap.
+and the strongest side of each `x` on the net. The gate and switch
+primitives of `iapyx` produce such per-side drives, the `L`, the `H` and the
+ambiguous `x` of an unknown control ([gates.md](../docs/gates.md)). What the
+model does not yet represent is a driver whose own strength is already a
+range, the output of a gate fed by a signal of ambiguous strength, which
+§7.10.4 makes ambiguous in turn; no such output is handed to a net
+resolution yet, and that is left as a gap.
 
 ## Measured throughput
 
