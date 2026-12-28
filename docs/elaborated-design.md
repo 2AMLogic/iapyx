@@ -1664,15 +1664,15 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   other assignment, a concatenation, a variable of the instance or a
   hierarchical name that leads to any other object, the delay is an
   error at the `##` with the code `clocking`, as Verilator 5.054 refuses
-  it, `Cycle delays not allowed as intra-assignment delays`. In the body
-  of a constant function the statement is reported by the typing layer
-  as a timing control. The statement is of IEEE 1800: read as
-  Verilog-2005, `##` is no token the grammar has and the statement, or
-  the assignment that holds it, is a syntax error of the parser. With
-  the pinned references, Verilator 5.054 runs a cycle delay as the
-  standard says, in a process, in a task and in the drive of a clocking
-  block signal, and Icarus Verilog 13.0 refuses every one with a syntax
-  error.
+  it, `Cycle delays not allowed as intra-assignment delays`. A function
+  can schedule a cycle-delayed drive from a `fork ... join_none` branch
+  (§13.4.4). A direct drive with a cycle delay in a function reports a
+  `timing` error at `##` (§13.4). In a constant function the typing
+  layer reports the cycle delay statement as a timing control.
+  Verilog-2005 parsing reports a syntax error for either form because
+  its grammar has no `##` token. Verilator 5.054 runs cycle delays in a
+  process, in a task and in the drive of a clocking block signal. Icarus
+  Verilog 13.0 refuses them with a syntax error.
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records the disagreements. The text of IEEE 1800 was not opened for
   this increment: the clauses follow the syntax crate's citations and

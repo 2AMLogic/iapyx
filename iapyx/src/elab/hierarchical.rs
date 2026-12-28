@@ -433,20 +433,6 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Whether every name a drive writes is a hierarchical name, whose path
-    /// may lead to a signal of a clocking block: a select of one, or a
-    /// concatenation of those. A variable of the instance is none, so the
-    /// cycle delay of the drive is refused where it stands; a name lowering
-    /// could not read is left to what was reported of it.
-    pub(super) fn writes_references_alone(&self, expr: ExprId) -> bool {
-        match &self.design().expr(expr).kind {
-            ExprKind::Select { base, .. } => self.writes_references_alone(*base),
-            ExprKind::Concat(parts) => parts.iter().all(|&part| self.writes_references_alone(part)),
-            ExprKind::Unsupported => true,
-            _ => self.is_reference(expr),
-        }
-    }
-
     /// Notes that a reference, or a select of one, is the actual of a `ref`
     /// argument that is not `const` (IEEE 1800 §13.5.2). Only the rules of a
     /// clockvar read this: it is no write of any other object.

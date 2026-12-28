@@ -2336,16 +2336,20 @@ impl Design {
         }
     }
 
-    /// A cycle delay as written (IEEE 1800 A.6.2): `## count`, a number or
-    /// a name standing alone and any other count in parentheses.
+    /// A cycle delay (IEEE 1800 A.6.2). Print plain integer literals and
+    /// simple names bare, and wrap other counts as expressions.
     fn write_cycle_delay(&self, out: &mut String, count: ExprId) {
-        out.push_str("##");
-        if self.is_delay_value(count) {
-            out.push(' ');
-            out.push_str(&self.expr_text(count));
-        } else {
-            out.push_str(" (");
-            out.push_str(&self.expr_text(count));
+        let bare = match &self.expr(count).kind {
+            ExprKind::Ref(_) => !self.reference_names.contains_key(&count),
+            ExprKind::Const(Const::Int { value, signed }) => Self::is_plain_decimal(value, *signed),
+            _ => false,
+        };
+        out.push_str("## ");
+        if !bare {
+            out.push('(');
+        }
+        self.write_expr(out, count, 1);
+        if !bare {
             out.push(')');
         }
     }

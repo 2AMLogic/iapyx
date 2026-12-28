@@ -399,15 +399,19 @@ impl Elaborator<'_> {
     /// and it is an error at the control where it stands. A task and a
     /// process may wait, and so may what a `fork ... join_none` block of a
     /// function holds (IEEE 1800 §13.4.4), where Icarus Verilog 13.0 refuses
-    /// it and Verilator 5.054 reads it. A control written inside an
-    /// assignment is read as it was, where Icarus Verilog 13.0 reads it and
-    /// Verilator 5.054 refuses it.
+    /// it and Verilator 5.054 reads it. The same rule applies to a cycle
+    /// delay inside an assignment.
     fn refuse_timing(&mut self, control: &SyntaxNode) {
-        let Some(Rule::Timing(timing)) = self
-            .refused(self.loc(control))
+        let loc = self.loc(control);
+        let Some(timing) = self
+            .refused(loc)
             .iter()
-            .map(|refusal| refusal.rule)
-            .find(|rule| matches!(rule, Rule::Timing(_)))
+            .find_map(|refusal| match refusal.rule {
+                Rule::Timing(timing) | Rule::TimingWithinStatement(timing @ Timing::Cycle) => {
+                    Some(timing)
+                }
+                _ => None,
+            })
         else {
             return;
         };
@@ -420,7 +424,7 @@ impl Elaborator<'_> {
         };
         self.error(
             Code::Timing,
-            self.loc(control),
+            loc,
             format!(
                 "a function shall not contain {what} (IEEE 1364-2005 §10.3.1; IEEE 1800 \
                  §13.4)"
@@ -1499,23 +1503,22 @@ impl Elaborator<'_> {
                 }
             });
             if let Some(DriveControl::Cycle(cycle)) = drive {
-                if !self.writes_references_alone(lhs) {
-                    self.error(
-                        Code::Clocking,
-                        cycle,
-                        "a cycle delay inside an assignment is of the drive of a signal of a \
-                         clocking block alone, `cb.q <= ##2 y;` (IEEE 1800 §14.16)"
-                            .to_owned(),
-                    );
-                } else if matches!(self.design().expr(lhs).kind, ExprKind::Concat(_)) {
-                    self.error(
-                        Code::Clocking,
-                        cycle,
+                let base = self.select_base(lhs);
+                let problem = match self.design().expr(base).kind {
+                    ExprKind::Concat(_) => Some(
                         "a drive with a cycle delay writes one signal of a clocking block, not \
-                         a concatenation (IEEE 1800 §14.16)"
-                            .to_owned(),
-                    );
-                    // One report for the `##`, whatever its names lead to.
+                         a concatenation (IEEE 1800 §14.16)",
+                    ),
+                    ExprKind::Unsupported => None,
+                    _ if self.is_reference(base) => None,
+                    _ => Some(
+                        "a cycle delay inside an assignment is of the drive of a signal of a \
+                         clocking block alone, `cb.q <= ##2 y;` (IEEE 1800 §14.16)",
+                    ),
+                };
+                if let Some(problem) = problem {
+                    self.error(Code::Clocking, cycle, problem.to_owned());
+                    // Each target still counts as a drive for direction checks.
                     drive = None;
                 }
             }
@@ -1787,7 +1790,10 @@ impl Elaborator<'_> {
         match control.kind() {
             DELAY_CONTROL => Some(TimingControl::Delay(self.delay(ctx, &control))),
             EVENT_CONTROL => Some(TimingControl::Event(self.event_control(ctx, &control))),
-            _ => Some(TimingControl::Cycle(self.cycle_count(ctx, &control))),
+            _ => {
+                self.refuse_timing(&control);
+                Some(TimingControl::Cycle(self.cycle_count(ctx, &control)))
+            }
         }
     }
 

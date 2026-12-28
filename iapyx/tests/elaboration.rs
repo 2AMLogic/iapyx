@@ -48550,23 +48550,20 @@ fn a_cycle_delay_is_held_on_the_drive_of_a_signal_of_a_clocking_block() {
     ));
 }
 
-/// A cycle delay inside any other assignment is an error at the `##` with
-/// the code `clocking` (IEEE 1800 §14.16): the drive of a variable of the
-/// instance, a variable beside a clockvar in a concatenation, and a
-/// hierarchical name that leads to a variable of another instance. Each
-/// assignment is held with its delay, and the drive of two clockvars in the
-/// same block is not reported. Verilator 5.054 refuses the assignment with
-/// `Cycle delays not allowed as intra-assignment delays`; Icarus Verilog
-/// 13.0 refuses every cycle delay.
+/// A cycle delay on an ordinary variable or a concatenation is an error at
+/// the `##` with the code `clocking` (IEEE 1800 §14.16). Each assignment
+/// retains its delay and produces one diagnostic for the delay, including
+/// concatenations of clockvars and concatenations with local and hierarchical
+/// targets. The direction of each clockvar is still checked.
 #[test]
 fn a_cycle_delay_inside_any_other_assignment_is_an_error_at_the_cycle_delay() {
     let found = systemverilog(concat!(
-        "module leaf; int x; endmodule\n",
+        "module leaf; int x; logic b, c; endmodule\n",
         "module top;\n",
         "  logic clk = 0;\n",
-        "  logic q, r;\n",
+        "  logic q, r, a;\n",
         "  default clocking cb @(posedge clk);\n",
-        "    output q, r;\n",
+        "    output q, r; input a;\n",
         "  endclocking\n",
         "  int x = 0;\n",
         "  leaf u();\n",
@@ -48575,25 +48572,29 @@ fn a_cycle_delay_inside_any_other_assignment_is_an_error_at_the_cycle_delay() {
         "    {cb.q, x} <= ##2 1;\n",
         "    u.x <= ##2 1;\n",
         "    {cb.q, cb.r} <= ##2 1;\n",
+        "    {x, u.b, u.c, cb.a} <= ##2 4'b1111;\n",
         "  end\n",
         "endmodule\n",
     ));
     let alone = "a cycle delay inside an assignment is of the drive of a signal of a clocking \
                  block alone, `cb.q <= ##2 y;` (IEEE 1800 §14.16)";
+    let concat = "a drive with a cycle delay writes one signal of a clocking block, not a \
+                  concatenation (IEEE 1800 §14.16)";
     let mut held: Vec<String> = problems(&found, Severity::Error);
     held.sort();
     assert_eq!(
         held,
         [
             format!("top.sv:11:10: {alone}"),
-            format!("top.sv:12:18: {alone}"),
+            format!("top.sv:12:18: {concat}"),
             format!(
                 "top.sv:13:12: `u.x` is no signal of a clocking block, and its drive takes no \
                  cycle delay: {alone}"
             ),
-            "top.sv:14:21: a drive with a cycle delay writes one signal of a clocking \
-             block, not a concatenation (IEEE 1800 §14.16)"
+            format!("top.sv:14:21: {concat}"),
+            "top.sv:15:19: `cb.a` is an input clockvar and cannot be driven (IEEE 1800 §14.3)"
                 .to_owned(),
+            format!("top.sv:15:28: {concat}"),
         ],
         "{}",
         found.render()
@@ -48606,12 +48607,66 @@ fn a_cycle_delay_inside_any_other_assignment_is_an_error_at_the_cycle_delay() {
     let mut expected = [
         "{cb.q, cb.r} <= ## 2 1;",
         "{cb.q, x} <= ## 2 1;",
+        "{x, u.b, u.c, cb.a} <= ## 2 4'd15;",
         "u.x <= ## 2 1;",
         "x <= ## 2 1;",
     ]
     .map(str::to_owned);
     expected.sort();
     assert_eq!(cycle_drives(&found), expected, "{}", found.render());
+}
+
+/// A function may schedule a cycle-delayed drive in a `fork ... join_none`
+/// branch (IEEE 1800 §13.4.4). A drive in the function itself is a timing
+/// error at the `##` (§13.4).
+#[test]
+fn a_cycle_delayed_drive_in_a_function_requires_a_background_fork() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  logic clk, q;\n",
+        "  clocking cb @(posedge clk);\n",
+        "    output q;\n",
+        "  endclocking\n",
+        "  function automatic int direct(input int n);\n",
+        "    cb.q <= ##2 1;\n",
+        "    return n;\n",
+        "  endfunction\n",
+        "  function automatic int background(input int n);\n",
+        "    fork cb.q <= ##2 0; join_none\n",
+        "    return n;\n",
+        "  endfunction\n",
+        "  int result;\n",
+        "  initial result = direct(1) + background(2);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:7:13: a function shall not contain a cycle delay (IEEE 1364-2005 §10.3.1; IEEE 1800 §13.4)"],
+        "{}",
+        found.render()
+    );
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert_eq!(found.diagnostics[0].code, Code::Timing);
+    assert_eq!(cycle_drives(&found), ["cb.q <= ## 2 0;", "cb.q <= ## 2 1;"]);
+}
+
+/// A real or fractional time literal requires parentheses in a cycle
+/// delay count. Both forms print counts that the parser accepts.
+#[test]
+fn a_cycle_delay_with_a_parenthesized_literal_prints_parseable_text() {
+    let program = |body: &str| {
+        format!(
+            "module top; logic clk, q; \
+             default clocking cb @(posedge clk); output q; endclocking \
+             initial begin {body} end endmodule"
+        )
+    };
+    let found = systemverilog(&program("cb.q <= ##(1.5) 1; ##(1.5ns);"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let printed = block_statements(&found, initial_body(&found, "top"));
+    let parsed = Language::SystemVerilog.parse(&program(&printed.join(" ")));
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    assert_eq!(printed, ["cb.q <= ## (1.5) 1;", "## (1.5ns);"]);
 }
 
 /// A drive with a cycle delay counts cycles of the clocking block of its
