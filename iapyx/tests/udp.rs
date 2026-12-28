@@ -57,7 +57,8 @@ fn read(bit: Bit) -> Bit {
 /// Each level symbol matches the values Table 8-1 gives it: `0` and `1`
 /// the one value, `x` the unknown, `b` 0 or 1 and `?` any of the three; a
 /// `z` on an input reads as `x`; and a combination no row matches gives
-/// `x` (IEEE 1364-2005 §8.1.4, §8.1.5).
+/// `x` (IEEE 1364-2005 §8.1.5, §8.1.6, §8.2). A second input is held at
+/// 1, so that no row is one of unknown inputs alone.
 #[test]
 fn level_symbols_match_the_values_table_8_1_gives() {
     let one = UdpNext::Level(UdpLevel::One);
@@ -69,10 +70,11 @@ fn level_symbols_match_the_values_table_8_1_gives() {
         (UdpLevel::Any, [Bit::One; 4]),
     ];
     for (symbol, expected) in cases {
-        let udp = hand(false, 1, None, &[(&[Level(symbol)], None, one)]);
+        let row = [Level(symbol), Level(UdpLevel::One)];
+        let udp = hand(false, 2, None, &[(&row, None, one)]);
         for (value, expected) in Bit::ALL.into_iter().zip(expected) {
             assert_eq!(
-                evaluate(&udp, &[value], &[value], Bit::X),
+                evaluate(&udp, &[value, Bit::One], &[value, Bit::One], Bit::X),
                 Ok(expected),
                 "{symbol:?} with {value}"
             );
@@ -80,12 +82,60 @@ fn level_symbols_match_the_values_table_8_1_gives() {
     }
 }
 
+/// Inputs that are all unknown give `x`: a table may give no other output
+/// for them (IEEE 1364-2005 §8.1.4; IEEE 1800 §29.3.4).
+#[test]
+fn inputs_that_are_all_unknown_give_x() {
+    let mux = primitive(MUX);
+    let explicit = primitive(
+        "primitive p (y, a, b);\n  output y;\n  input a, b;\n  table x x : x ; 1 1 : 1 ; endtable\nendprimitive\n",
+    );
+    for unknown in [Bit::X, Bit::Z] {
+        assert_eq!(
+            evaluate(&mux, &[unknown; 3], &[unknown; 3], Bit::X),
+            Ok(Bit::X)
+        );
+        assert_eq!(
+            evaluate(&explicit, &[unknown; 2], &[unknown; 2], Bit::X),
+            Ok(Bit::X)
+        );
+    }
+}
+
+/// A sequential table is given one changed input at a time: a call that
+/// changes two is refused, `z` counted as `x`, and the two orders of the
+/// events are the caller's to apply (IEEE 1364-2005 §8.4).
+#[test]
+fn a_sequential_call_that_changes_two_inputs_is_an_error() {
+    let udp = primitive(
+        "primitive p (q, a, b);\n  output q; reg q;\n  input a, b;\n  initial q = 1'b0;\n  table 0 0 : ? : 0 ; r 1 : 0 : 1 ; 1 r : 0 : 1 ; endtable\nendprimitive\n",
+    );
+    assert_eq!(
+        evaluate(&udp, &[Bit::Zero; 2], &[Bit::One; 2], Bit::Zero),
+        Err(Error::Changes { changed: 2 })
+    );
+    assert_eq!(
+        evaluate(&udp, &[Bit::X, Bit::Zero], &[Bit::Z, Bit::One], Bit::Zero),
+        Ok(Bit::X),
+        "x to z is no change"
+    );
+    for order in [[0, 1], [1, 0]] {
+        let mut instance = Instance::new(&udp);
+        instance.event(0, Bit::Zero).expect("a table");
+        instance.event(1, Bit::Zero).expect("a table");
+        assert_eq!(instance.output(), Bit::Zero);
+        assert_eq!(instance.event(order[0], Bit::One), Ok(Bit::X));
+        assert_eq!(instance.event(order[1], Bit::One), Ok(Bit::X));
+    }
+    assert!(!Error::Changes { changed: 2 }.to_string().is_empty());
+}
+
 /// Each edge spelling fires on the changes Table 8-1 gives it and on no
 /// other: `r` and `f` the one change, `p` and `n` three each, `*` and
 /// `(??)` every change, and a pair in parentheses the changes its two
 /// level symbols match. A `z` reads as `x` on either side of a change.
 /// An input that does not change, `x` for `z` included, fires no edge
-/// (IEEE 1364-2005 §8.1.4, §8.1.7).
+/// (IEEE 1364-2005 §8.1.6, §8.4).
 #[test]
 fn edge_symbols_fire_on_the_changes_table_8_1_gives() {
     let one = UdpNext::Level(UdpLevel::One);
@@ -150,7 +200,7 @@ fn edge_symbols_fire_on_the_changes_table_8_1_gives() {
 
 /// The spellings a table writes for one edge evaluate alike: `R` as
 /// `(01)`, `(B1)` as `(01)` once an unchanged input fires nothing, and
-/// `X` as `x` (IEEE 1364-2005 §8.1.4).
+/// `X` as `x` (IEEE 1364-2005 §8.1.6).
 #[test]
 fn the_spellings_of_one_edge_evaluate_alike() {
     let text = |row: &str| {
@@ -192,7 +242,7 @@ fn the_spellings_of_one_edge_evaluate_alike() {
 /// A change that matches no row gives `x`, in a combinational table and
 /// in a sequential one: the flip-flop of edge-sensitive rows alone goes to
 /// `x` when `d` changes under a standing clock, and keeps `x` over a row
-/// that holds (IEEE 1364-2005 §8.1.5, §8.1.7).
+/// that holds (IEEE 1364-2005 §8.2, §8.4).
 #[test]
 fn a_change_no_row_matches_gives_x() {
     let udp = primitive(EDGES_ONLY);
@@ -233,7 +283,7 @@ fn a_change_no_row_matches_gives_x() {
 /// The `initial` statement gives the output its first value, `1'b0`,
 /// `1'b1` or `1'bx`, in either letter case, and a primitive without one
 /// starts from `x`, as a combinational primitive does (IEEE 1364-2005
-/// §8.1.3). No later event applies it again.
+/// §8.1.3, §8.5). No later event applies it again.
 #[test]
 fn the_initial_statement_gives_the_first_value_once() {
     let text = |initial: &str| {
@@ -294,7 +344,7 @@ fn the_initial_statement_gives_the_first_value_once() {
 /// under `d` at 1 matches a row that gives 1 and a row that gives 0, and
 /// the output is 0; the reset of `dff` holds 0 over a clock edge. Reversed,
 /// the edge over the level, each gives the other value (IEEE 1364-2005
-/// §8.1.6, §8.1.7).
+/// §8.7, §8.8).
 #[test]
 fn a_level_sensitive_row_dominates_an_edge_sensitive_one() {
     for reversed in [false, true] {
@@ -338,7 +388,7 @@ fn a_level_sensitive_row_dominates_an_edge_sensitive_one() {
 /// Events on several inputs are applied one at a time, and their order
 /// can decide the output: a latch that closes while `d` changes takes the
 /// new `d` when `d` moves first and keeps the old output when `en` moves
-/// first (IEEE 1364-2005 §8.1.6; clause 4 gives no order).
+/// first (IEEE 1364-2005 §8.3; clause 4 gives no order).
 #[test]
 fn events_one_at_a_time_depend_on_their_order() {
     let udp = primitive(LATCH);
@@ -359,7 +409,7 @@ fn events_one_at_a_time_depend_on_their_order() {
 
 /// An instance starts from the first value of the output with every input
 /// `x`, gives its events back, and refuses a port it has not (IEEE
-/// 1364-2005 §8.1.3).
+/// 1364-2005 §8.5).
 #[test]
 fn an_instance_holds_its_inputs_and_output() {
     let udp = primitive(NOTIFIER);
@@ -539,7 +589,7 @@ fn the_fixtures_elaborate_into_the_tables_their_tests_read() {
             vec!["clk".to_owned(), "d".to_owned(), "rst".to_owned()]
         )
     );
-    assert_eq!(dff.entries.len(), 9);
+    assert_eq!(dff.entries.len(), 10);
     let notifier = primitive(NOTIFIER);
     assert_eq!(
         (
@@ -553,8 +603,8 @@ fn the_fixtures_elaborate_into_the_tables_their_tests_read() {
             vec!["d".to_owned(), "clk".to_owned(), "notifier".to_owned()]
         )
     );
-    assert_eq!(notifier.entries.len(), 8);
+    assert_eq!(notifier.entries.len(), 9);
     assert_eq!(primitive(&common::priority(false)).entries.len(), 3);
-    assert_eq!(primitive(EDGES_ONLY).entries.len(), 6);
+    assert_eq!(primitive(EDGES_ONLY).entries.len(), 7);
     assert_eq!(elaborated(DFF).design.udps().len(), 1);
 }

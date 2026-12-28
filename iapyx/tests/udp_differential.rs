@@ -72,9 +72,9 @@ fn known(bit: Bit) -> bool {
 /// The inputs and the output of an instance.
 type State = (Vec<Bit>, Bit);
 
-/// What a reference printed for each case: the inputs and the output
-/// before the event, then after it.
-type Printed = BTreeMap<usize, (Vec<Bit>, Bit, Vec<Bit>, Bit)>;
+/// What a reference printed for each case: the inputs and the output of
+/// each line, in order.
+type Printed = BTreeMap<usize, Vec<(Vec<Bit>, Bit)>>;
 
 /// Every vector of `width` values, the first port the outermost.
 fn vectors(values: &[Bit], width: usize) -> Vec<Vec<Bit>> {
@@ -200,7 +200,7 @@ fn cases(udp: &Udp, values: &[Bit]) -> Vec<Case> {
 /// The output each fixture's table gives, written from its rows and the
 /// rules of the clause: the first row that matches, a level-sensitive row
 /// before an edge-sensitive one, `x` when none matches, `-` holding, and
-/// no event changing nothing (IEEE 1364-2005 §8.1.5 to §8.1.7).
+/// no event changing nothing (IEEE 1364-2005 §8.2 to §8.4, §8.7).
 fn clause(fixture: usize, case: &Case) -> Bit {
     let before: Vec<Bit> = case.before.iter().map(|bit| read(*bit)).collect();
     let after: Vec<Bit> = case.after.iter().map(|bit| read(*bit)).collect();
@@ -334,15 +334,14 @@ fn module(udp: &Udp, text: &str, cases: &[Case], paths: &[Option<Vec<(usize, Bit
     source
 }
 
-/// What a reference printed for each case, from the two lines a case
-/// prints.
+/// What a reference printed for each case, line by line.
 fn printed(stdout: &str) -> Printed {
     let bits = |text: &str| {
         text.chars()
             .map(|c| Bit::from_char(c).expect("four-state digits"))
             .collect::<Vec<_>>()
     };
-    let mut found: BTreeMap<usize, (Vec<Bit>, Bit, Vec<Bit>, Bit)> = BTreeMap::new();
+    let mut found = Printed::new();
     for line in stdout.lines() {
         let mut fields = line.split_whitespace();
         if fields.next() != Some("R") {
@@ -351,16 +350,7 @@ fn printed(stdout: &str) -> Printed {
         let index: usize = fields.next().expect("a case").parse().expect("a number");
         let inputs = bits(fields.next().expect("the inputs"));
         let output = bits(fields.next().expect("the output"))[0];
-        match found.entry(index) {
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                let (.., after, printed) = entry.get_mut();
-                *after = inputs;
-                *printed = output;
-            }
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert((inputs.clone(), output, inputs, output));
-            }
-        }
+        found.entry(index).or_default().push((inputs, output));
     }
     found
 }
@@ -454,7 +444,8 @@ const UNREACHABLE: [&[&str]; 4] = [
 
 /// The fixtures' cases over `0 1 x z` agree with the clause, and the
 /// states no sequence of events reaches are the ones recorded (IEEE
-/// 1364-2005 §8.1.5 to §8.1.7).
+/// 1364-2005 §8.2 to §8.4). Each table gives the same outputs with its
+/// rows reversed, so none leans on which of two rows is written first.
 #[test]
 fn the_matrix_matches_the_clause() {
     for (fixture, text) in fixtures().iter().enumerate() {
@@ -465,6 +456,21 @@ fn the_matrix_matches_the_clause() {
                 case.output,
                 clause(fixture, case),
                 "fixture {fixture}: {case:?}"
+            );
+        }
+        let mut reversed = udp.clone();
+        let mut entries = reversed.entries.to_vec();
+        entries.reverse();
+        reversed.entries = entries.into();
+        for case in &cases {
+            assert_eq!(
+                evaluate(&reversed, &case.before, &case.after, case.state),
+                Ok(if udp.sequential {
+                    case.output
+                } else {
+                    clause(fixture, case)
+                }),
+                "fixture {fixture}, rows reversed: {case:?}"
             );
         }
         let count = if udp.sequential {
@@ -499,10 +505,11 @@ struct Reached {
 }
 
 /// Compares what a reference printed for the `exercised` cases of `cases`
-/// with the evaluator. A sequential case is reached when the inputs and
-/// the output printed before its event are the intended ones; a
-/// combinational one when the inputs printed after it are, as its output
-/// is a function of them alone.
+/// with the evaluator. A case is observed when it printed one line before
+/// its event and one after. A sequential one is reached when the inputs
+/// and the output before and the inputs after are the intended ones; a
+/// combinational one when the inputs after are, as its output is a
+/// function of them alone.
 fn compare(
     sequential: bool,
     cases: &[Case],
@@ -526,17 +533,15 @@ fn compare(
         if !exercised[index] {
             continue;
         }
-        let Some((before, state, after, output)) = printed.get(&index) else {
+        let Some([(before, state), (after, output)]) = printed.get(&index).map(Vec::as_slice)
+        else {
             reached
                 .missed
                 .push((index, case.before.clone(), case.state));
             continue;
         };
-        let reached_now = if sequential {
-            *before == case.before && *state == case.state
-        } else {
-            *after == case.after
-        };
+        let reached_now = *after == case.after
+            && (!sequential || (*before == case.before && *state == case.state));
         if !reached_now {
             reached.missed.push((index, before.clone(), *state));
         } else if *output != case.output {
@@ -546,6 +551,34 @@ fn compare(
         }
     }
     reached
+}
+
+/// A transition is credited only when it is observed: one missing its line
+/// after the event, and one whose inputs were not driven, are both missed.
+#[test]
+fn a_missing_sample_or_drive_is_not_agreement() {
+    let cases = [Case {
+        before: vec![Bit::Zero, Bit::Zero],
+        state: Bit::Zero,
+        after: vec![Bit::One, Bit::Zero],
+        output: Bit::Zero,
+    }];
+    for (stdout, agreed) in [
+        ("R 0 00 0\nR 0 10 0\n", 1),
+        ("R 0 00 0\n", 0),
+        ("R 0 00 0\nR 0 00 0\n", 0),
+        ("R 0 00 0\nR 0 10 0\nR 0 10 0\n", 0),
+    ] {
+        for sequential in [true, false] {
+            let paths = [Some(Vec::new())];
+            let reached = compare(sequential, &cases, &paths, &[true], &printed(stdout));
+            assert_eq!(
+                (reached.agreed, reached.missed.len()),
+                (agreed, 1 - agreed),
+                "{stdout:?}, sequential = {sequential}"
+            );
+        }
+    }
 }
 
 /// The cases each reference exercised on 2026-12-28, by fixture: Icarus

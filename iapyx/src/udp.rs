@@ -43,6 +43,10 @@ pub enum Error {
         inputs: usize,
         expected: usize,
     },
+    /// More than one input of a sequential primitive changes in one call:
+    /// the events are applied one at a time, in an order the caller chooses
+    /// ([`Instance::event`]).
+    Changes { changed: usize },
     /// No input port has the number.
     Port { port: usize, inputs: usize },
     /// A row of the table is not one the clause gives.
@@ -78,6 +82,11 @@ impl fmt::Display for Error {
                 "the primitive has {expected} inputs, and {previous} previous and {inputs} new \
                  values were given"
             ),
+            Self::Changes { changed } => write!(
+                f,
+                "{changed} inputs of a sequential primitive change at once, and its events are \
+                 applied one at a time"
+            ),
             Self::Port { port, inputs } => {
                 write!(f, "no input port has the number {port}, of {inputs}")
             }
@@ -111,7 +120,7 @@ impl std::error::Error for Error {}
 
 /// The value the output of `udp` starts from: what its `initial` statement
 /// declares, `1'b0`, `1'b1` or `1'bx`, and `x` when it declares none (IEEE
-/// 1364-2005 §8.1.3). A combinational primitive holds no output between
+/// 1364-2005 §8.1.3, §8.5). A combinational primitive holds no output between
 /// events, and a constant that is not one bit reads as `x`.
 #[must_use]
 pub fn initial(udp: &Udp) -> Bit {
@@ -127,7 +136,7 @@ pub fn initial(udp: &Udp) -> Bit {
 
 /// The output of `udp` after an event that takes its inputs from
 /// `previous` to `inputs`, one value per input port in the order of the
-/// ports, where the output was `output` (IEEE 1364-2005 §8.1.5 to §8.1.7).
+/// ports, where the output was `output` (IEEE 1364-2005 §8.2 to §8.4).
 ///
 /// A row matches when each of its level symbols matches the new value of
 /// its input, each of its edge indicators the change of its input, and its
@@ -139,9 +148,14 @@ pub fn initial(udp: &Udp) -> Bit {
 /// `x`. A next state of `-` keeps the output. The previous values of a
 /// combinational primitive are not read.
 ///
+/// A table that gives the same inputs and edges two outputs is illegal
+/// (IEEE 1800 §29.3.4). It is not diagnosed: the first such row is taken.
+///
 /// Several inputs changing at once are one event each, applied in the
 /// order the caller chooses, each given the output of the one before
-/// ([`Instance::event`]). The order can decide the output. An event that
+/// ([`Instance::event`]). The order can decide the output, so a call that
+/// changes more than one input of a sequential primitive, `z` read as
+/// `x`, is [`Error::Changes`]. An event that
 /// changes no input, as a `z` for an `x`, is no event for a sequential
 /// primitive: its output stays as it is.
 pub fn evaluate(udp: &Udp, previous: &[Bit], inputs: &[Bit], output: Bit) -> Result<Bit, Error> {
@@ -153,10 +167,11 @@ pub fn evaluate(udp: &Udp, previous: &[Bit], inputs: &[Bit], output: Bit) -> Res
             expected,
         });
     }
-    let unchanged = previous
+    let changed = previous
         .iter()
         .zip(inputs)
-        .all(|(before, after)| level(*before) == level(*after));
+        .filter(|(before, after)| level(**before) != level(**after))
+        .count();
     let state = level(output);
     let (mut level_row, mut edge_row) = (None, None);
     for (index, entry) in udp.entries.iter().enumerate() {
@@ -178,8 +193,12 @@ pub fn evaluate(udp: &Udp, previous: &[Bit], inputs: &[Bit], output: Bit) -> Res
             first.get_or_insert(next);
         }
     }
-    if udp.sequential && unchanged {
-        return Ok(output);
+    if udp.sequential {
+        match changed {
+            0 => return Ok(output),
+            1 => {}
+            _ => return Err(Error::Changes { changed }),
+        }
     }
     Ok(match level_row.or(edge_row) {
         Some(UdpNext::Level(written)) => match written {
@@ -266,7 +285,7 @@ fn checked(udp: &Udp, row: usize, entry: &UdpEntry) -> Result<UdpNext, Error> {
 }
 
 /// The level a table reads in a value: `z` reads as `x` (IEEE 1364-2005
-/// §8.1.4).
+/// §8.1.5).
 fn level(value: Bit) -> UdpLevel {
     match value {
         Bit::Zero => UdpLevel::Zero,
@@ -276,7 +295,7 @@ fn level(value: Bit) -> UdpLevel {
 }
 
 /// Whether the level symbol `0`, `1`, `x`, `b` or `?` matches `value`
-/// (IEEE 1364-2005 §8.1.4, Table 8-1).
+/// (IEEE 1364-2005 §8.1.6, Table 8-1).
 fn accepts(symbol: UdpLevel, value: UdpLevel) -> bool {
     symbol == value
         || symbol == UdpLevel::Any
@@ -284,7 +303,7 @@ fn accepts(symbol: UdpLevel, value: UdpLevel) -> bool {
 }
 
 /// Whether the edge indicator matches the change of one input from
-/// `before` to `after` (IEEE 1364-2005 §8.1.7, Table 8-1): an input that
+/// `before` to `after` (IEEE 1364-2005 §8.1.6, Table 8-1; §8.4): an input that
 /// does not change fires no edge.
 fn fires(edge: UdpEdge, before: UdpLevel, after: UdpLevel) -> bool {
     if before == after {

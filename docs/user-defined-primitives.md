@@ -37,34 +37,41 @@ PATH="$PWD/tools/oracle:$PATH" IAPYX_REQUIRE_ORACLES=1 \
 
 "Done" is every form the clause gives, and it agrees with the evaluator's
 reading of the clause. The sub-clause numbers are those of the 2005
-edition's clause 8: §8.1.3 the initial statement, §8.1.4 the symbol
-summary, §8.1.5 the combinational example, §8.1.6 the level-sensitive
-sequential UDP and §8.1.7 the edge-sensitive one. The text of the standard
-was not opened for this page, so each rule names its heading beside its
-number; the readings were checked against Icarus Verilog 13.0, which agrees
-on every case it can reach.
+edition's clause 8: §8.1.3 the initial statement, §8.1.4 the state table,
+§8.1.5 `z` values, §8.1.6 the summary of symbols, §8.2 combinational UDPs,
+§8.3 level-sensitive and §8.4 edge-sensitive sequential UDPs, §8.5 their
+initialization, §8.7 mixing the two and §8.8 level-sensitive dominance.
+The text read for this page is IEEE 1800-2017 clause 29, which has the
+same headings as §29.3.3 to §29.3.6, §29.4 to §29.7, §29.9 and §29.10; the
+2005 edition was not opened. The readings were checked against Icarus
+Verilog 13.0, which agrees on every case it can reach.
 
 | Rule | Status | Notes |
 |---|---|---|
-| Level symbols | done | `0` and `1` match the one value, `x` the unknown, `b` 0 or 1 and `?` any of the three (§8.1.4, Table 8-1). |
-| `z` on an input | done | Reads as `x`, on either side of a change (§8.1.4). |
-| Edge symbols | done | `r` is `(01)`, `f` `(10)`, `p` `(01)`, `(0x)` or `(x1)`, `n` `(10)`, `(1x)` or `(x0)`, and `*` `(??)`, every change (§8.1.7, Table 8-1). Either letter case reads alike. |
+| Level symbols | done | `0` and `1` match the one value, `x` the unknown, `b` 0 or 1 and `?` any of the three (§8.1.6, Table 8-1). |
+| `z` on an input | done | Reads as `x`, on either side of a change (§8.1.5). |
+| Edge symbols | done | `r` is `(01)`, `f` `(10)`, `p` `(01)`, `(0x)` or `(x1)`, `n` `(10)`, `(1x)` or `(x0)`, and `*` `(??)`, every change (§8.1.6, Table 8-1). Either letter case reads alike. |
 | A pair in parentheses | done | Two level symbols, the level left and the level reached; `(0?)`, `(?1)`, `(b1)`, `(xb)` and `(??)` are read. `b` on either side is 0 or 1, so `(b1)` is `(01)` or `(11)`, and `(11)` is no change. |
-| An input that does not change fires no edge | done | An edge indicator matches only when its input changes, `x` for `z` included (§8.1.7). A data change under a standing clock therefore matches no row of a flip-flop written with edge-sensitive rows alone, and the output goes to `x`, as in the example of §8.1.7. |
-| One row per event, level before edge | done | The first row without an edge indicator that matches decides the output, else the first row with one (§8.1.6, §8.1.7). A reset row `? ? 1 : ? : 0` holds 0 over a clock edge whose own row would capture a 1. Reversed, the test `a_level_sensitive_row_dominates_an_edge_sensitive_one` fails. |
-| No row matches | done | The output is `x` (§8.1.5, §8.1.7), in a combinational table and in a sequential one. |
+| An input that does not change fires no edge | done | An edge indicator matches only when its input changes, `x` for `z` included (§8.4). A data change under a standing clock therefore matches no row of a flip-flop written with edge-sensitive rows alone, and the output goes to `x`, as in the example of §8.4. |
+| One row per event, level before edge | done | The first row without an edge indicator that matches decides the output, else the first row with one (§8.7, §8.8). A reset row `? ? 1 : ? : 0` holds 0 over a clock edge whose own row would capture a 1. Reversed, the test `a_level_sensitive_row_dominates_an_edge_sensitive_one` fails. |
+| No row matches | done | The output is `x` (§8.2, §8.4), in a combinational table and in a sequential one. |
 | `-` | done | Keeps the output, in a sequential table alone. |
-| The `initial` statement | done | `1'b0`, `1'b1` or `1'bx`, in either letter case; a primitive without one starts from `x`, as a combinational primitive does (§8.1.3). It is the output before the first event and is never applied again: an unmatched event gives `x`, and a later row gives what the row says. |
+| The `initial` statement | done | `1'b0`, `1'b1` or `1'bx`, in either letter case; a primitive without one starts from `x`, as a combinational primitive does (§8.1.3, §8.5). It is the output before the first event and is never applied again: an unmatched event gives `x`, and a later row gives what the row says. |
 | An event that changes no input | done | Is no event for a sequential primitive: the output stays. A combinational table is read from its inputs alone, so the kernel's first evaluation of one gives its table's output. |
 | A wrong number of values, a row the clause does not give | done | An error, never a panic: the row's width, an edge indicator in the row of a combinational primitive or two in one row, a current state where none belongs or none where one belongs, and a next state of `b`, `?` or, in a combinational row, `-`. Elaboration refuses each with the code `udp`, so one reaches a caller that built a `Udp` by hand. |
 
-Where the clause gives no order among rows of one kind that both match,
-the evaluator takes the first; the fixtures hold no such pair. A first
-value that is not one bit reads as `x`.
+A table that gives the same combination of inputs and edges two outputs is
+illegal (IEEE 1800 §29.3.4), as is one that gives a known output for inputs
+that are all `x`. Neither is diagnosed yet: among rows of one kind that
+both match, the evaluator takes the first, and the references need not.
+The fixtures hold no such pair, which the differential test checks by
+reversing their rows. A first value that is not one bit reads as `x`.
 
 ### The event contract
 
-The kernel applies one input event at a time. Several inputs changing at
+The kernel applies one input event at a time. A call to `evaluate` that
+changes more than one input of a sequential primitive, `z` read as `x`, is
+an error. Several inputs changing at
 one time are one event each, in the order the kernel chooses, and each is
 given the output of the one before ([`Instance::event`]). The order can
 decide the output: a latch that closes while `d` changes takes the new
@@ -82,7 +89,7 @@ Five original primitives, each of a kind the clause gives:
 |---|---|---|---|
 | `mux` | `out a b sel` | combinational | `sel` at 0 gives `a`, at 1 gives `b`, at `x` gives `a` where `a` and `b` agree, and `x` elsewhere. |
 | `latch` | `q d en` | level-sensitive sequential | Transparent while `en` is 1, holding when `en` is 0, and holding the value `en` leaves when it goes to `x`. No `initial`: the output starts from `x`. |
-| `dff` | `q clk d rst` | edge- and level-sensitive sequential | The reset row dominates the clock rows, which capture `d`; `(0?)`, `(?0)`, `(?1)` and `(1?)` hold; a data change under a known clock holds; `initial q = 1'b1`. |
+| `dff` | `q clk d rst` | edge- and level-sensitive sequential | The reset row dominates the clock rows, which capture `d`; `(0x)`, `(?0)`, `(x1)` and `(1?)` hold, as does a clock edge under `d` at `x`; a data change under a known clock holds; `initial q = 1'b1`. |
 | `dff_n` | `q d clk notifier` | edge-sensitive sequential | The clock is the second input; any change of the notifier drives the output to `x` with no clock edge; `initial q = 1'b0`. |
 | `dominant` | `q c d` | edge- and level-sensitive sequential | The clock rising to 1 matches a row that gives 1 and, with `d` at 1, a row that gives 0; the output is 0. |
 
