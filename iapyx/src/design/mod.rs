@@ -29,6 +29,7 @@
 pub mod clocking;
 pub mod diagnostic;
 pub mod expr;
+pub mod gate;
 pub mod source;
 pub mod specify;
 pub mod stmt;
