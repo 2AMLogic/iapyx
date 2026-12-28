@@ -228,6 +228,7 @@ fn variable(ctx: Ctx, name: &str, view: &View) -> Object {
         ty: view.ty,
         port: None,
         implicit: false,
+        automatic: false,
         net: None,
         loc: view.loc,
     }
@@ -566,6 +567,7 @@ impl Elaborator<'_> {
                     ty: view.ty,
                     port: None,
                     implicit: false,
+                    automatic: false,
                     net: None,
                     loc,
                 })
@@ -1036,6 +1038,7 @@ impl Elaborator<'_> {
             ty: completed.unwrap_or(view.ty),
             port: Some(direction),
             implicit: false,
+            automatic: false,
             net: None,
             loc,
         });

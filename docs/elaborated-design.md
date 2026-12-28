@@ -23,7 +23,7 @@ syntax, so running one never looks at the text it came from.
 | definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order, a port with the object it binds when the header names it apart from the port or binds the port to a select of it, and with the objects of the concatenation it binds; where it was written |
 | instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, the module paths and the system timing checks its specify blocks declare, the clocking blocks it declares and its default clocking block, its port connections, the part of its object, or the concatenation of its objects, each port binds where the header gives one, the delay of an instance of a user-defined primitive (one value, or rise and fall; a gate's delay is on its process), its time scale, where it was written |
 | scopes | An instance's own scope, a generate scope, a named statement block, a block without a name that declares, or the scope of the variables a `for` header declares | name, empty for a loop's scope; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
-| objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge, delay and vector kind; where the name was written |
+| objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; whether a variable a block declares is `automatic`, inheriting the lifetime of its scope; a net's strength, charge, delay and vector kind; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
 | processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance and scope it runs in |
 | subroutines | A task or a function (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) | name; the scope declaring it and the instance; the scope of its own, holding its arguments with their directions and the default value of an input, the variable a function returns its result through and the variables of its body; whether it is a task or a function and whether the function is `void`; whether it is `automatic`; the statement of its body, or nothing when no call the design lowers reaches it |
@@ -1455,16 +1455,43 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   initializers produce an unsupported diagnostic at the initializer. A static block variable's declaration assignment
   initializes it once, before the processes start, as one at the module
   level does (IEEE 1800 clause 6;
-  [scheduling.md](specs/scheduling.md) §S4). A block variable inheriting an
-  automatic module lifetime is reported as unsupported at its declaration
-  (IEEE 1800 §6.21). A `for` header that declares
+  [scheduling.md](specs/scheduling.md) §S4). A variable a block declares
+  writes no lifetime and inherits the one of the scope it stands in (IEEE
+  1800 §6.21): `automatic` in a module declared `automatic`, and in a task
+  or a function declared `automatic` or written in one; `static`
+  otherwise, and inside a `static` task or function of an `automatic`
+  module. An automatic block variable is created when the block is entered
+  and destroyed on exit; the design marks it, `Object::automatic`, and its
+  declaration assignment is the blocking assignment it stands for, the
+  first statement of the block, made on each entry as a `for` header's is
+  (§12.7.1), two or more of them the statements of a block without a name.
+  In a `fork` block they run before the branches fork (IEEE 1800 A.6.3),
+  so the block stands as a sequence of them and of the fork. Both
+  references read a variable of a block in an `automatic` task or function
+  so, initialized at each call, where elaboration held its declaration
+  assignment as a static initializer of the instance, reading the
+  subroutine's arguments before any call. Icarus Verilog 13.0 reads a
+  block variable of an `automatic` module as static, initialized once, and
+  a `static` task's as static too, where Verilator reads the first as the
+  standard does and refuses the second; [the
+  record](elaboration-coverage/disagreements/178-a-block-variable-of-a-static-task-of-an-automatic-module.md)
+  has the row, and the row of the `automatic` module in the table of
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  the other. A hierarchical name reaches an automatic block variable of a
+  sequential block as it reaches a static one, as both references read it.
+  A `for` header that declares
   opens a scope without a name for the loop, and each initializer is the
   blocking assignment it stands for, the first statement of the loop, made
   on each entry (IEEE 1800 §12.7.1). Two or more assignments of the
   initialization or of the step of a `for` header are lowered in the order
   they are written, as the statements of a block without a name that opens
   no scope (IEEE 1800 Annex A.6.8), each an operator assignment or an
-  increment as the blocking assignment it stands for. Verilator 5.054 runs
+  increment as the blocking assignment it stands for. The initialization
+  of a `for` header takes assignments written with `=` alone: an increment,
+  a decrement or an operator assignment as the whole of it is a syntax
+  error at the operator, in a process and in a constant function, as both
+  references refuse it, in Verilog-2005 and in SystemVerilog, while the
+  step of a SystemVerilog header may use them. Verilator 5.054 runs
   the loops as written; Icarus Verilog 13.0 refuses the header with a
   syntax error in every generation, which
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
@@ -1484,7 +1511,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   that holds the block: a parameter of an enclosing block, of a generate
   block or of the instance gives a name, a constant function may be called,
   and a variable of the block can supply its type to a width query such
-  as `$bits(data[3:0])`. A value parameter takes an expression. Only a
+  as `$bits(data[3:0])`, a select or a concatenation of one included, read
+  by the typing layer's evaluator as of a variable of the module, and a
+  width query requires a fixed-size bit-stream type. A value parameter takes an expression. Only a
   type parameter can take a data type as its initializer. A value parameter
   takes its declared type or infers one from its value. Its name hides a
   parameter of an enclosing scope, is no name after the block, and no instance

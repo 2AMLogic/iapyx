@@ -18,8 +18,8 @@ use crate::body_rules::{Rule, Timing};
 use crate::design::{
     AssertionKind, BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Deferred, Delay, Dim, Edge,
     Element, EventControl, Expr, ExprId, ExprKind, Join, Loc, LoopDimension, LoopVariable, ObjKind,
-    Object, ProcdAssignKind, Qualifier, RandCaseArm, Scope, ScopeId, Section, Sensitivity,
-    Severity, Stmt, StmtId, StmtKind, SubroutineKind, TimingControl, Type,
+    Object, ObjectId, ProcdAssignKind, Qualifier, RandCaseArm, Scope, ScopeId, Section,
+    Sensitivity, Severity, Stmt, StmtId, StmtKind, SubroutineKind, TimingControl, Type,
 };
 use crate::typing::data_type::DataType;
 
@@ -291,6 +291,7 @@ impl Elaborator<'_> {
                         ty: int,
                         port: None,
                         implicit: false,
+                        automatic: false,
                         net: None,
                         loc: name_loc,
                     });
@@ -560,8 +561,9 @@ impl Elaborator<'_> {
         } else if !items.is_empty() {
             self.open_block_scope(&mut ctx, String::new(), node, loc);
         }
+        let mut entry = Vec::new();
         for item in &items {
-            self.block_item(ctx, item);
+            entry.extend(self.block_item(ctx, item));
         }
         let stmts = if matches!(body, WrittenKind::Seq(_) | WrittenKind::Par(_)) {
             self.branches(node)
@@ -575,55 +577,77 @@ impl Elaborator<'_> {
             self.blocks.pop();
         }
         let name = name.map(str::to_owned);
-        let stmts = stmts.into_boxed_slice();
         let kind = if let WrittenKind::Par(block) = body {
             let join = match block.join_kind() {
                 Some("join_any") => Join::Any,
                 Some("join_none") => Join::None,
                 _ => Join::All,
             };
-            StmtKind::Parallel { name, join, stmts }
+            StmtKind::Parallel {
+                name,
+                join,
+                stmts: stmts.into_boxed_slice(),
+            }
         } else {
-            StmtKind::Block { name, stmts }
+            let mut all = std::mem::take(&mut entry);
+            all.extend(stmts);
+            StmtKind::Block {
+                name,
+                stmts: all.into_boxed_slice(),
+            }
         };
         self.builder.set_stmt(id, Stmt { kind, loc });
-        id
+        let Some(entry) = (!entry.is_empty()).then_some(entry) else {
+            return id;
+        };
+        // The declaration assignments of a parallel block whose variables
+        // are automatic run when the block is entered, before its branches
+        // fork (IEEE 1800 §6.21, A.6.3): the block stands as a sequence of
+        // them and of the fork.
+        let mut stmts = entry;
+        stmts.push(id);
+        self.builder.add_stmt(Stmt {
+            kind: StmtKind::Block {
+                name: None,
+                stmts: stmts.into_boxed_slice(),
+            },
+            loc,
+        })
     }
 
     /// The declaration at the start of a block (IEEE 1364-2005 §9.8.1; IEEE
     /// 1800 §9.8.1). A variable, an event, a parameter and a localparam
     /// declare in the scope of the block; a typedef, an import and a `let`
-    /// are reported where they stand.
-    fn block_item(&mut self, ctx: Ctx, item: &SyntaxNode) {
-        let Some(decl) = item.child_after_attributes() else {
-            return;
-        };
+    /// are reported where they stand. Returns the statement the declaration
+    /// of an automatic variable puts at the entry of the block.
+    fn block_item(&mut self, ctx: Ctx, item: &SyntaxNode) -> Option<StmtId> {
+        let decl = item.child_after_attributes()?;
         let loc = self.loc(item);
         match decl.kind() {
             VAR_DECL => {
+                let declared = self.design().scope(ctx.scope).objects.len();
                 self.declare_var(ctx, None, &decl);
-                let def = self.design().instance(ctx.instance).def;
-                let automatic = self.modules[def.index()]
-                    .as_ref()
-                    .and_then(ast::ModuleDecl::header)
-                    .is_some_and(|header| {
-                        header
-                            .syntax()
-                            .children_with_tokens()
-                            .any(|part| part.kind() == KW_automatic)
-                    });
                 let explicit_static = decl
                     .children_with_tokens()
                     .any(|part| part.kind() == KW_static);
-                if automatic && !explicit_static {
-                    self.unsupported(
-                        Section::LocalDeclarations,
-                        loc,
-                        "a block variable inheriting an automatic module lifetime",
-                    );
-                } else {
-                    self.block_initializers(ctx, &decl);
+                if !explicit_static && self.automatic_scope(ctx) {
+                    // A variable of the block inherits the automatic
+                    // lifetime of the scope (IEEE 1800 §6.21): its
+                    // declaration assignment is the blocking assignment it
+                    // stands for, the first statement of the block, made on
+                    // each entry as a `for` header's is (§12.7.1).
+                    let objects: Vec<ObjectId> =
+                        self.design().scope(ctx.scope).objects[declared..].to_vec();
+                    for object in objects {
+                        self.builder.set_object_automatic(object);
+                    }
+                    let initializers: Vec<StmtId> = decl
+                        .child_nodes(DECL_ITEM)
+                        .filter_map(|item| self.header_initializer(ctx, &item))
+                        .collect();
+                    return self.header_clause(initializers, Some(loc));
                 }
+                self.block_initializers(ctx, &decl);
             }
             EVENT_DECL => self.declare_event(ctx, None, &decl),
             PARAM_DECL => self.declare_block_parameters(ctx, &decl),
@@ -640,6 +664,29 @@ impl Elaborator<'_> {
                 "a declaration inside a block",
             ),
         }
+        None
+    }
+
+    /// Whether the statements being lowered stand in a scope of `automatic`
+    /// lifetime (IEEE 1800 §6.21): the body of an `automatic` task or
+    /// function, declared so or in an `automatic` module, or else a module
+    /// declared `automatic`. A variable a block declares in one inherits
+    /// it, and a `static` task or function of an `automatic` module is
+    /// static inside.
+    fn automatic_scope(&self, ctx: Ctx) -> bool {
+        if let Some(body) = self.bodies.last() {
+            return self.design().subroutine(*body).automatic;
+        }
+        let def = self.design().instance(ctx.instance).def;
+        self.modules[def.index()]
+            .as_ref()
+            .and_then(ast::ModuleDecl::header)
+            .is_some_and(|header| {
+                header
+                    .syntax()
+                    .children_with_tokens()
+                    .any(|part| part.kind() == KW_automatic)
+            })
     }
 
     /// What a static variable declaration of a block initializes. Its

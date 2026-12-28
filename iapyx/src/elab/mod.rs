@@ -1493,6 +1493,7 @@ impl Elaborator<'_> {
                     },
                     port: None,
                     implicit: false,
+                    automatic: false,
                     net: None,
                     loc,
                 },
@@ -1534,6 +1535,7 @@ impl Elaborator<'_> {
                     },
                     port: None,
                     implicit: false,
+                    automatic: false,
                     net: None,
                     loc,
                 });
@@ -1556,6 +1558,7 @@ impl Elaborator<'_> {
                     },
                     port: None,
                     implicit: false,
+                    automatic: false,
                     net: None,
                     loc,
                 },
@@ -2046,6 +2049,7 @@ impl Elaborator<'_> {
             ty,
             port: None,
             implicit: true,
+            automatic: false,
             net: None,
             loc,
         })

@@ -508,6 +508,15 @@ pub struct Object {
     pub port: Option<Direction>,
     /// Whether the rules for implicit nets declared the object.
     pub implicit: bool,
+    /// Whether a variable a block declares has an automatic lifetime, which
+    /// it writes nowhere and inherits from an `automatic` module or from an
+    /// `automatic` task or function it stands in (IEEE 1800 §6.21): it is
+    /// created when the block is entered and destroyed on exit, and its
+    /// declaration assignment is the first statement of the block, made on
+    /// each entry. The arguments and variables of a subroutine are
+    /// `Subroutine::automatic`'s, and a variable a `for` header declares is
+    /// the loop's.
+    pub automatic: bool,
     /// A net's strength, charge and delay.
     pub net: Option<NetProps>,
     pub loc: Loc,
@@ -677,6 +686,11 @@ impl Builder {
     /// Completes the type of an already declared object.
     pub fn set_object_type(&mut self, id: ObjectId, ty: TypeId) {
         self.design.objects[id.index()].ty = ty;
+    }
+
+    /// Marks a variable a block declares as `automatic` (`Object::automatic`).
+    pub fn set_object_automatic(&mut self, id: ObjectId) {
+        self.design.objects[id.index()].automatic = true;
     }
 
     /// A variable declared before its port direction is visible from this declaration.

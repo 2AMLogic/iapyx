@@ -369,6 +369,7 @@ impl Elaborator<'_> {
                     },
                     port: None,
                     implicit: false,
+                    automatic: false,
                     net: None,
                     loc,
                 },
@@ -490,6 +491,7 @@ impl Elaborator<'_> {
                     ty: data.ty,
                     port: None,
                     implicit: false,
+                    automatic: false,
                     net: data.props.clone(),
                     loc,
                 });
@@ -714,6 +716,7 @@ impl Elaborator<'_> {
                 ty: view.ty,
                 port: None,
                 implicit: false,
+                automatic: false,
                 net: view.props,
                 loc: view.loc,
             });
@@ -808,6 +811,7 @@ impl Elaborator<'_> {
             ty,
             port: direction,
             implicit: false,
+            automatic: false,
             net: props,
             loc,
         }

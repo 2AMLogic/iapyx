@@ -10826,7 +10826,6 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  initial #1ns x = 1;\n",
         "endmodule\n",
         "module other; parameter p = 1; endmodule\n",
-        "module automatic auto; initial begin : blk int v; end endmodule\n",
     ));
     let errors = problems(&found, Severity::Error);
     assert!(
@@ -10857,7 +10856,6 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
             "coverage",
             "dpi",
             "interfaces",
-            "local_declarations",
             "names",
             "packages",
             "parameters",
@@ -30435,31 +30433,271 @@ fn procedural_ranges_resolve_names_at_the_reference_position() {
     assert_eq!(found.design.r#type(ty).width(), Some(8));
 }
 
+/// A variable a block declares writes no lifetime and inherits the one of
+/// its scope (IEEE 1800 §6.21): in a module declared `automatic` it is
+/// automatic, created when the block is entered and destroyed on exit, and
+/// the design marks it. Its declaration assignment is the blocking
+/// assignment it stands for, the first statement of the block, made on each
+/// entry as a `for` header's is (§12.7.1), two or more of them the
+/// statements of a block without a name; no static initializer of it is
+/// held. A variable without an initializer is marked the same way. The
+/// module's own variable is initialized once, before the processes start,
+/// and is not marked. Icarus Verilog 13.0 reads the block variable as
+/// static; Verilator reads it as the standard does and as elaboration does.
 #[test]
-fn a_block_variable_in_an_automatic_module_is_reported_before_static_initialization() {
+fn a_block_variable_inherits_the_automatic_lifetime_of_an_automatic_module() {
     let found = systemverilog(
         r#"module automatic top;
+        int m = 1;
         initial repeat (2) begin : b
-            int n = 5;
+            int n = 5, k = n + m;
+            int q;
             n = n + 1;
+            begin : inner int r = k; r = r + 1; end
         end
     endmodule"#,
     );
-    let [diagnostic] = found.diagnostics.as_slice() else {
-        panic!("{}", found.render());
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for path in ["top.b.n", "top.b.k", "top.b.q", "top.b.inner.r"] {
+        assert!(
+            found.design.object(object(&found, path)).automatic,
+            "{path}"
+        );
+    }
+    assert!(!found.design.object(object(&found, "top.m")).automatic);
+    let [top] = found.design.roots()[..] else {
+        panic!("one top-level instance");
     };
-    assert_eq!(diagnostic.code, Code::Unsupported);
-    assert_eq!(diagnostic.section, Some(Section::LocalDeclarations));
-    assert!(diagnostic.message.contains("automatic module lifetime"));
-    assert_eq!(
-        found.design.position(diagnostic.loc.unwrap()).unwrap().line,
-        3
-    );
-    assert!(!found.design.is_complete());
-    let top = found.design.roots()[0];
     let processes: Vec<_> = found.design.processes_of(top).collect();
-    assert_eq!(processes.len(), 1);
-    assert_eq!(procedural(&found, "top", 0).0, Construct::Initial);
+    let [initializer, process] = processes[..] else {
+        panic!("two processes: {}", found.render());
+    };
+    let ProcessKind::Procedural {
+        construct: Construct::VariableInit,
+        body: initializer,
+    } = &found.design.process(initializer).kind
+    else {
+        panic!("the module variable's initializer");
+    };
+    assert_eq!(found.design.stmt_text(*initializer), "m = 1;");
+    assert_eq!(procedural(&found, "top", 1).0, Construct::Initial);
+    let ProcessKind::Procedural { body, .. } = &found.design.process(process).kind else {
+        panic!("the initial");
+    };
+    assert_eq!(
+        found.design.stmt_text(*body),
+        "repeat (2) begin : b begin n = 5; k = n + m; end n = n + 1; \
+         begin : inner r = k; r = r + 1; end end"
+    );
+    let StmtKind::Repeat { body: block, .. } = &stmt(&found, *body).kind else {
+        panic!("a repeat");
+    };
+    assert_eq!(
+        statements_of(&found, *block),
+        [
+            "begin n = 5; k = n + m; end",
+            "n = n + 1;",
+            "begin : inner r = k; r = r + 1; end"
+        ]
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, *block).kind else {
+        panic!("the named block");
+    };
+    let StmtKind::Block {
+        name: None,
+        stmts: entry,
+    } = &stmt(&found, stmts[0]).kind
+    else {
+        panic!("the entry assignments");
+    };
+    assert_eq!(entry.len(), 2);
+    for (statement, target, text) in [(entry[0], "top.b.n", "5"), (entry[1], "top.b.k", "n + m")] {
+        let StmtKind::Assign {
+            blocking: true,
+            lhs,
+            rhs,
+            control: None,
+        } = &stmt(&found, statement).kind
+        else {
+            panic!("a blocking assignment");
+        };
+        assert_eq!(named(&found, *lhs), target);
+        assert_eq!(found.design.expr_text(*rhs), text);
+        let read: Vec<_> = reads(&found, *rhs)
+            .iter()
+            .map(|&read| found.design.object_path(read))
+            .collect();
+        let operands = if text == "n + m" {
+            vec!["top.b.n".to_owned(), "top.m".to_owned()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(read, operands);
+    }
+}
+
+/// A variable of a block in an `automatic` task or function, one declared
+/// so or written in an `automatic` module, inherits the lifetime (IEEE 1800
+/// §6.21): its declaration assignment is the first statement of the block,
+/// made at each call, and no static initializer of the instance reads the
+/// arguments. Both references read it so, where elaboration held a static
+/// initializer of the instance, `i = k` before any call. A block variable
+/// of a `static` task of an `automatic` module is static, initialized once
+/// before the processes start, as Icarus Verilog 13.0 reads it.
+#[test]
+fn a_block_variable_of_an_automatic_subroutine_initializes_at_each_call() {
+    let found = systemverilog(concat!(
+        "module automatic top;\n",
+        "  function automatic int f(input int k);\n",
+        "    begin : b\n",
+        "      int i = k + 10;\n",
+        "      f = i;\n",
+        "    end\n",
+        "  endfunction\n",
+        "  function int g(input int k);\n",
+        "    begin : b\n",
+        "      int i = k + 20;\n",
+        "      g = i;\n",
+        "    end\n",
+        "  endfunction\n",
+        "  task static t(input int k);\n",
+        "    begin : b\n",
+        "      int i = k;\n",
+        "      $display(i);\n",
+        "    end\n",
+        "  endtask\n",
+        "  int a, c;\n",
+        "  initial begin a = f(1); c = g(2); t(3); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    assert!(found.design.object(object(&found, "top.f.b.i")).automatic);
+    assert!(found.design.object(object(&found, "top.g.b.i")).automatic);
+    assert!(!found.design.object(object(&found, "top.t.b.i")).automatic);
+    let subroutines: Vec<_> = found
+        .design
+        .subroutines()
+        .iter()
+        .map(|subroutine| (subroutine.name.as_str(), subroutine))
+        .collect();
+    for (name, text) in [
+        ("f", "begin : b i = k + 10; f = i; end"),
+        ("g", "begin : b i = k + 20; g = i; end"),
+        ("t", "begin : b $display(i); end"),
+    ] {
+        let (_, subroutine) = subroutines.iter().find(|(of, _)| *of == name).unwrap();
+        assert_eq!(
+            found.design.stmt_text(subroutine.body.expect("a body")),
+            text,
+            "{name}"
+        );
+    }
+    let [top] = found.design.roots()[..] else {
+        panic!("one top-level instance");
+    };
+    let processes: Vec<_> = found.design.processes_of(top).collect();
+    assert_eq!(processes.len(), 2, "{}", found.render());
+    let initializers: Vec<_> = processes
+        .iter()
+        .filter(|id| {
+            matches!(
+                found.design.process(**id).kind,
+                ProcessKind::Procedural {
+                    construct: Construct::VariableInit,
+                    ..
+                }
+            )
+        })
+        .collect();
+    let [initializer] = initializers[..] else {
+        panic!("the static task's block variable alone is initialized once");
+    };
+    let ProcessKind::Procedural { body, .. } = &found.design.process(*initializer).kind else {
+        unreachable!()
+    };
+    assert_eq!(found.design.stmt_text(*body), "i = k;");
+    assert_eq!(
+        found.design.process(*initializer).scope,
+        found.design.object(object(&found, "top.t.b.i")).scope
+    );
+}
+
+/// A declaration assignment of a `fork` block whose variable is automatic
+/// runs when the block is entered, before its branches fork (IEEE 1800
+/// §6.21, A.6.3): the block stands as a sequence of the assignments and of
+/// the fork, which keeps its name and its scope. Both references read it
+/// so, in an `automatic` module and in an `automatic` task.
+#[test]
+fn a_fork_block_with_an_automatic_variable_initializes_before_its_branches_fork() {
+    let found = systemverilog(concat!(
+        "module automatic top;\n",
+        "  initial fork : f\n",
+        "    int i = 1;\n",
+        "    #1 $display(\"a i=%0d\", i);\n",
+        "    #2 $display(\"b i=%0d\", i);\n",
+        "  join\n",
+        "endmodule\n",
+        "module static other;\n",
+        "  task automatic t(input int k);\n",
+        "    fork : g\n",
+        "      int i = k;\n",
+        "      #1 $display(\"a i=%0d\", i);\n",
+        "      #2 $display(\"b i=%0d\", i);\n",
+        "    join\n",
+        "  endtask\n",
+        "  initial t(1);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    assert!(found.design.object(object(&found, "top.f.i")).automatic);
+    assert!(found.design.object(object(&found, "other.t.g.i")).automatic);
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { name: None, stmts } = &stmt(&found, body).kind else {
+        panic!("a sequence: {}", found.design.stmt_text(body));
+    };
+    let [entry, fork] = stmts[..] else {
+        panic!("the entry assignment and the fork");
+    };
+    assert_eq!(found.design.stmt_text(entry), "i = 1;");
+    let StmtKind::Parallel {
+        name: Some(name),
+        join: iapyx::design::Join::All,
+        stmts: branches,
+    } = &stmt(&found, fork).kind
+    else {
+        panic!("the fork: {}", found.design.stmt_text(fork));
+    };
+    assert_eq!(name, "f");
+    assert_eq!(branches.len(), 2);
+    let task = found
+        .design
+        .subroutines()
+        .iter()
+        .find(|subroutine| subroutine.name == "t")
+        .unwrap();
+    assert_eq!(
+        found.design.stmt_text(task.body.unwrap()),
+        "begin i = k; fork : g #1 $display(\"a i=%0d\", i); #2 $display(\"b i=%0d\", i); \
+         join end"
+    );
+    // A fork block of a static scope keeps its static initializer, and the
+    // block is the fork alone.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  initial fork : f\n",
+        "    int i = 1;\n",
+        "    #1 $display(\"a i=%0d\", i);\n",
+        "  join\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(!found.design.object(object(&found, "top.f.i")).automatic);
+    let StmtKind::Parallel { .. } = &stmt(&found, procedural(&found, "top", 1).1).kind else {
+        panic!("the fork alone: {}", found.render());
+    };
 }
 
 /// A parameter of a block that hides an enclosing one is in scope in the
