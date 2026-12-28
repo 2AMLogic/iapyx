@@ -39,7 +39,6 @@ pub mod udp;
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::elab::reevaluate::{ConstantPlace, Replay, SpecparamPlace};
 use crate::typing::scope::identifier_key;
 use iapyx_value::Vec4;
 
@@ -639,12 +638,6 @@ pub(crate) struct SpecifyFacts {
     /// The values of the constant select operands of port connections that
     /// are not literals.
     pub select_constants: HashMap<ExprId, i64>,
-    /// Where each constant of `constants` is written, and where each
-    /// specparam of the body of a module is declared, in the hierarchy the
-    /// sources of `replay` give.
-    pub constant_places: HashMap<ExprId, ConstantPlace>,
-    pub specparam_places: HashMap<ObjectId, SpecparamPlace>,
-    pub replay: Option<Replay>,
 }
 
 /// Puts a design together, table by table.
@@ -1038,11 +1031,6 @@ impl Design {
     /// `Port::object_name` names.
     pub fn port_select(&self, instance: InstanceId, port: usize) -> Option<ExprId> {
         self.port_selects.get(&(instance, port as u32)).copied()
-    }
-
-    /// Keeps the sources an annotator reads the specify constants again from.
-    pub(crate) fn keep_replay(&mut self, replay: Replay) {
-        self.specify.replay = Some(replay);
     }
 
     pub(crate) fn specify_facts(&self) -> &SpecifyFacts {

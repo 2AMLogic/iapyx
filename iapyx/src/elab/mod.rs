@@ -33,6 +33,7 @@ pub use crate::design::ParameterOrigin as Origin;
 pub use plan::param::{Declared, ParamType};
 pub use plan::value::Value;
 pub use plan::{param, value};
+pub use reevaluate::{elaborate_for_sdf, SdfElaboration};
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -210,6 +211,7 @@ struct UnitDirectives {
 
 pub(crate) struct Elaborator<'a> {
     hierarchy: &'a plan::Plan,
+    specify_sites: Option<&'a mut reevaluate::SpecifySites>,
     builder: Builder,
     /// The unit every location of this text is in.
     unit: u32,
@@ -346,16 +348,9 @@ pub(crate) struct Elaborator<'a> {
 
 /// Elaborates parsed compilation units into a syntax-free design.
 /// With no named top, starts from the modules that no other module instantiates.
+/// Use [`elaborate_for_sdf`] to retain the inputs for SDF annotation.
 pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
-    let hierarchy = plan::build(files, top);
-    let mut elaborated = lower(&hierarchy).0;
-    let facts = elaborated.design.specify_facts();
-    // Only a design an annotator can change a specparam of keeps sources.
-    if !facts.specparam_places.is_empty() {
-        let replay = reevaluate::Replay::new(hierarchy.files, top);
-        elaborated.design.keep_replay(replay);
-    }
-    elaborated
+    lower(&plan::build(files, top), None).0
 }
 
 #[derive(Default)]
@@ -368,13 +363,17 @@ struct ProceduralBlock {
 
 type ProceduralBlocks = HashMap<(plan::ScopeId, TextRange), ProceduralBlock>;
 
-fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
+fn lower(
+    hierarchy: &plan::Plan,
+    specify_sites: Option<&mut reevaluate::SpecifySites>,
+) -> (Elaborated, ProceduralBlocks) {
     let mut sources = Sources::new();
     for file in &hierarchy.files {
         sources.add(file.source());
     }
     let mut elaborator = Elaborator {
         hierarchy,
+        specify_sites,
         builder: Builder::new(sources),
         unit: 0,
         diagnostics: Vec::new(),
@@ -1541,7 +1540,7 @@ impl Elaborator<'_> {
                 let loc = self.name_loc(&specparam.declared.decl);
                 let (value, ty) = self.constant_object(&specparam.value, &specparam.ty, loc);
                 specparams.push((specparam.name.clone(), &specparam.declared.decl));
-                self.declare(Object {
+                let object = self.declare(Object {
                     name: specparam.name.clone(),
                     scope: ctx.scope,
                     ty,
@@ -1555,6 +1554,9 @@ impl Elaborator<'_> {
                     net: None,
                     loc,
                 });
+                if let (Some(sites), Some(object)) = (&mut self.specify_sites, object) {
+                    sites.specparams.insert(object, (ctx.plan_scope, index));
+                }
                 continue;
             }
             let param = &scope.params[index];
@@ -1583,14 +1585,6 @@ impl Elaborator<'_> {
             );
         }
         self.record_specparam_reads(ctx, &specparams);
-        for (index, specparam) in scope.specparams.iter().enumerate() {
-            if let Some(object) = self.design().lookup(ctx.scope, &specparam.name) {
-                let facts = self.builder.specify_facts();
-                facts
-                    .specparam_places
-                    .insert(object, (ctx.plan_scope, index));
-            }
-        }
         if let Some(def) = def {
             if let Some(module) = self.modules[def.index()].clone() {
                 self.declare_header(ctx, &module);

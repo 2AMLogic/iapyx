@@ -1,103 +1,111 @@
-//! The constants of the specify blocks, read again with specparams an
-//! annotator changes (IEEE 1364-2001 §16.2.3).
-//!
-//! A [`Design`](crate::design::Design) holds no syntax. It keeps the parsed
-//! sources and where each specify constant and specparam of the body of a
-//! module stands in the hierarchy. [`Reevaluation`] builds that hierarchy
-//! again and reads a constant through the reader elaboration used, at the
-//! same selection of `min:typ:max`.
+//! The specify constants and hierarchy used to evaluate SDF label changes
+//! (IEEE 1364-2001 §16.2.3). Only the SDF elaboration retains syntax.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::ops::Deref;
 
-use iapyx_syntax::{SyntaxKind, SyntaxNode, TextRange};
+use iapyx_syntax::SyntaxNode;
 
-use super::{plan, SourceFile};
-use crate::design::{Const, Design, ExprId, ObjectId};
+use super::{lower, plan, Elaborated, SourceFile};
+use crate::design::{Const, ExprId, ObjectId};
 use crate::typing::scope::DelayCorner;
 
-/// The sources of an elaboration, which a design keeps to build the
-/// hierarchy of its specify constants again.
-#[derive(Clone)]
-pub(crate) struct Replay(Arc<(Vec<SourceFile>, Option<String>)>);
+type SpecparamPlace = (plan::ScopeId, usize);
 
-impl Replay {
-    pub(super) fn new(files: Vec<SourceFile>, top: Option<&str>) -> Self {
-        Replay(Arc::new((files, top.map(str::to_owned))))
-    }
+/// Recorded as lowering assigns the corresponding design IDs.
+#[derive(Default)]
+pub(super) struct SpecifySites {
+    pub constants: HashMap<ExprId, (plan::ScopeId, SyntaxNode)>,
+    pub specparams: HashMap<ObjectId, SpecparamPlace>,
 }
 
-impl std::fmt::Debug for Replay {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Replay").finish_non_exhaustive()
-    }
-}
-
-impl PartialEq for Replay {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-/// Where a specify constant stands: the scope of the hierarchy that reads it
-/// and its node in the file of that scope.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ConstantPlace {
-    pub scope: usize,
-    pub range: TextRange,
-    pub kind: SyntaxKind,
-}
-
-/// Where a specparam is declared: its scope of the hierarchy and its index
-/// among the specparams there.
-pub(crate) type SpecparamPlace = (usize, usize);
-
-/// The specify constants of a design with some specparams given new values.
-pub(crate) struct Reevaluation<'d> {
-    design: &'d Design,
+/// An elaboration prepared for [SDF annotation](crate::sdf::annotate()).
+/// Borrows as an ordinary elaboration for access to the design and diagnostics.
+pub struct SdfElaboration {
+    elaborated: Elaborated,
     plan: plan::Plan,
+    sites: SpecifySites,
+}
+
+impl Deref for SdfElaboration {
+    type Target = Elaborated;
+
+    fn deref(&self) -> &Elaborated {
+        &self.elaborated
+    }
+}
+
+impl SdfElaboration {
+    /// Releases the annotation inputs and returns the syntax-free design
+    /// and its diagnostics.
+    pub fn into_elaborated(self) -> Elaborated {
+        self.elaborated
+    }
+}
+
+/// Elaborates the same roots as [`super::elaborate`] and keeps the hierarchy
+/// alongside the design for one or more calls to [`crate::sdf::annotate()`].
+pub fn elaborate_for_sdf(files: Vec<SourceFile>, top: Option<&str>) -> SdfElaboration {
+    let plan = plan::build(files, top);
+    let mut sites = SpecifySites::default();
+    let elaborated = lower(&plan, Some(&mut sites)).0;
+    SdfElaboration {
+        elaborated,
+        plan,
+        sites,
+    }
+}
+
+/// One annotation's overrides. Several files or corners can use the same
+/// elaboration without sharing label values.
+pub(crate) struct Reevaluation<'a> {
+    input: &'a SdfElaboration,
     corner: DelayCorner,
     annotated: HashMap<SpecparamPlace, plan::Value>,
 }
 
-impl<'d> Reevaluation<'d> {
-    /// `None` for a design that keeps no sources.
-    pub fn new(design: &'d Design, corner: DelayCorner) -> Option<Self> {
-        let (files, top) = &*design.specify_facts().replay.as_ref()?.0;
-        Some(Reevaluation {
-            design,
-            plan: plan::build(files.clone(), top.as_deref()),
+impl<'a> Reevaluation<'a> {
+    pub fn new(input: &'a SdfElaboration, corner: DelayCorner) -> Self {
+        Self {
+            input,
             corner,
             annotated: HashMap::new(),
-        })
+        }
     }
 
-    /// Gives a specparam a new value, in the time unit of its module. It is
-    /// a real when `real` is set and otherwise an integer; the range the
-    /// specparam declares, if any, converts it.
-    pub fn annotate(&mut self, object: ObjectId, units: f64, real: bool) {
-        let Some(&place) = self.design.specify_facts().specparam_places.get(&object) else {
-            return;
-        };
-        let whole = units.fract() == 0.0 && units.abs() <= i64::MAX as f64;
-        let value = if !real && whole {
-            plan::Value::integer(units as i128)
-        } else {
-            plan::Value::Real(units)
+    /// Replaces a specparam with the annotated time in its module's unit.
+    /// A failed increment overrides the initializer with an unknown value.
+    pub fn annotate(&mut self, object: ObjectId, units: Option<f64>) -> Option<()> {
+        let &place = self.input.sites.specparams.get(&object)?;
+        let real = self
+            .input
+            .design
+            .specify_facts()
+            .specparam_values
+            .get(&object)
+            .is_some_and(|values| {
+                matches!(
+                    values[self.corner as usize],
+                    Some(Const::Real(_) | Const::Time { .. })
+                )
+            });
+        let value = match units {
+            Some(units) if !real && units.fract() == 0.0 && units.abs() <= i64::MAX as f64 => {
+                plan::Value::integer(units as i128)
+            }
+            Some(units) => plan::Value::Real(units),
+            None => plan::Value::Error,
         };
         self.annotated.insert(place, value);
+        Some(())
     }
 
-    /// The value of a constant of a specify block; `None` where it has none.
     pub fn constant(&self, expr: ExprId) -> Option<Const> {
-        let place = self.design.specify_facts().constant_places.get(&expr)?;
-        let file = self.plan.scopes.get(place.scope)?.file;
-        let root = self.plan.files.get(file)?.parse.syntax();
-        let node = node_at(root, place)?;
+        let (scope, node) = self.input.sites.constants.get(&expr)?;
         let read = plan::expression_annotated(
-            &self.plan,
-            place.scope,
-            &node,
+            &self.input.plan,
+            *scope,
+            node,
             &self.annotated,
             self.corner,
         );
@@ -107,25 +115,15 @@ impl<'d> Reevaluation<'d> {
         super::constant(&read.value)
     }
 
-    /// The value a specparam has from its declaration, read with the
-    /// annotated values of the specparams it names.
     pub fn specparam(&self, object: ObjectId) -> Option<Const> {
-        let &(scope, index) = self.design.specify_facts().specparam_places.get(&object)?;
-        let value =
-            plan::specparam_annotated(&self.plan, scope, index, &self.annotated, self.corner)?;
+        let &(scope, index) = self.input.sites.specparams.get(&object)?;
+        let value = plan::specparam_annotated(
+            &self.input.plan,
+            scope,
+            index,
+            &self.annotated,
+            self.corner,
+        )?;
         super::constant(&value)
-    }
-}
-
-fn node_at(root: SyntaxNode, place: &ConstantPlace) -> Option<SyntaxNode> {
-    let mut node = root;
-    loop {
-        if node.text_range() == place.range && node.kind() == place.kind {
-            return Some(node);
-        }
-        node = node.children().find(|child| {
-            child.text_range().start <= place.range.start
-                && place.range.end <= child.text_range().end
-        })?;
     }
 }
