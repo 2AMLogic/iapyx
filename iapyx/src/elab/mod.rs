@@ -1519,11 +1519,13 @@ impl Elaborator<'_> {
             )
             .collect();
         constants.sort_by_key(|(loc, _, _)| (loc.unit, loc.start));
+        let mut specparams = Vec::new();
         for (_, index, is_specparam) in constants {
             if is_specparam {
                 let specparam = &scope.specparams[index];
                 let loc = self.name_loc(&specparam.declared.decl);
                 let (value, ty) = self.constant_object(&specparam.value, &specparam.ty, loc);
+                specparams.push((specparam.name.clone(), &specparam.declared.decl));
                 self.declare(Object {
                     name: specparam.name.clone(),
                     scope: ctx.scope,
@@ -1563,6 +1565,7 @@ impl Elaborator<'_> {
                 &param.ty,
             );
         }
+        self.record_specparam_reads(ctx, &specparams);
         if let Some(def) = def {
             if let Some(module) = self.modules[def.index()].clone() {
                 self.declare_header(ctx, &module);
@@ -2321,6 +2324,32 @@ impl Elaborator<'_> {
                     self.initializer_loc(item.syntax(), &value),
                     port_initializer_message(direction, written, name),
                 );
+            }
+        }
+    }
+
+    /// Records which specparams of the scope the value of each one names,
+    /// for an annotator that changes one (IEEE 1364-2001 §16.2.3).
+    fn record_specparam_reads(&mut self, ctx: Ctx, specparams: &[(String, &SyntaxNode)]) {
+        for (name, declaration) in specparams {
+            let Some(reader) = self.design().lookup(ctx.scope, name) else {
+                continue;
+            };
+            let read: Vec<ObjectId> = declaration
+                .descendant_tokens()
+                .filter(|token| !token.is_trivia())
+                .filter_map(|token| self.design().lookup(ctx.scope, token.text()))
+                .filter(|object| {
+                    *object != reader
+                        && matches!(
+                            self.design().object(*object).kind,
+                            ObjKind::Specparam { .. }
+                        )
+                })
+                .collect();
+            if !read.is_empty() {
+                let facts = self.builder.specify_facts();
+                facts.specparam_reads.insert(reader, read);
             }
         }
     }

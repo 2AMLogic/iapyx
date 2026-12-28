@@ -240,7 +240,8 @@ nor the tables. The rules, each with the clause it follows and a test in
   Table 62). Without a `COND` it annotates every path between the ports, the
   conditional ones too; a `COND` annotates the `if` paths whose expression
   it spells the same, white space apart, and a `CONDELSE` the `ifnone` path.
-  Without an edge it matches any path between the ports; with an edge it
+  A port with a bit or part select matches the terminals that share a bit
+  with it. Without an edge it matches any path between the ports; with an edge it
   matches an edge-sensitive path of that edge, or one that names no edge,
   and no simple path. `01`, `0z` and `z1` read as `posedge`, `10`, `1z` and
   `z0` as `negedge` (IEEE 1364-2005 §9.7.3). A path of several terminals
@@ -254,20 +255,22 @@ nor the tables. The rules, each with the clause it follows and a test in
   eleven as twelve with the last left out. A value the design declares
   spreads by Table 30-2 of IEEE 1800 §30.5.1 and is read in its module's
   time unit, rounded to its precision; a module without a time scale is read
-  in seconds, and a value that is not a constant, or is `x`, is unknown.
+  in seconds. It is the value elaboration's constant evaluator gives under
+  the corner's selection; one with an `x` or `z` bit is unknown.
 - **Pulse limits.** A `delval` with limits sets the rejection and the error
   limit of its transitions (SDF 3.0 §3-18); `PATHPULSE` sets both for every
   transition of the paths between two ports, or of every path (§3-12), and
   `PATHPULSEPERCENT` gives both as a percentage of the delay of the
   transition that ended the pulse (§3-14), kept apart because a later entry
-  may still change the delay. An `INCREMENT` that would make a limit
+  may still change the delay. The two limits are independent: an empty slot
+  keeps its limit, and a limit given to one transition leaves the others. An `INCREMENT` that would make a limit
   negative clamps it to zero (IEEE 1364-2001 §16.5). Without a limit the
   limit is the delay.
 - **Timing checks** match by type, terminals, edges and conditions (SDF 3.0
   §3-27, §3-28; IEEE 1364-2001 §16.2.2, Table 63). The data port of `SETUP`,
   `HOLD` and `SETUPHOLD` is the data event and their clock the reference
-  event; the control port of `RECOVERY`, `REMOVAL` and `RECREM` is the data
-  event and their clock the reference; the stamp port of `SKEW` and the
+  event; the control port of `RECOVERY`, `REMOVAL` and `RECREM` is the
+  reference event and their clock the data event; the stamp port of `SKEW` and the
   control port of `NOCHANGE` are the reference event. `SETUP` and `HOLD`
   also give the setup and the hold limit of `$setuphold`, `RECOVERY` and
   `REMOVAL` those of `$recrem`. An edge or a `COND` the entry carries must be
@@ -279,13 +282,20 @@ nor the tables. The rules, each with the clause it follows and a test in
   too (§3-35). A limit is always replaced.
 - **Interconnect.** `INTERCONNECT` matches its source port, an output or a
   bidirectional port or an input port of the cell itself, and its load port,
-  an input or a bidirectional port (SDF 3.0 §3-22); `PORT` is a delay at the
-  load alone and `NETDELAY` one over a net or a port. `PORT` with
+  an input or a bidirectional port, on a net the port connections make one
+  (SDF 3.0 §3-22); `PORT` is a delay at the load alone and `NETDELAY` one
+  over a net or a port. A net is followed through names, selects with
+  constant bounds and concatenations, not through `assign`. An interconnect
+  starts with no delay. `PORT` with
   `INTERCONNECT` on one port, and `DEVICE` with `IOPATH`, are reported once
   per port (§3-23). `DEVICE` annotates every path of the instance that ends
   at the port it names.
 - **`LABEL`** annotates the specparam of its name (IEEE 1364-2001 §16.2.3);
-  a value of one is required. `TIMINGENV` and `RETAIN` are ignored without a
+  a value of one is required. `LABEL` entries are read before all others, so
+  an explicit delay or limit wins. A delay or limit that is the specparam
+  alone takes the new value; any other expression that reads it, directly or
+  through another specparam, is not re-evaluated: it is unknown, with a
+  warning. `TIMINGENV` and `RETAIN` are ignored without a
   warning (IEEE 1364-2001 §16.2.1, Table 62).
 
 Not annotated, and reported as a warning at the entry: a `DEVICE` on an

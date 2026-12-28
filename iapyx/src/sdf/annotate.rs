@@ -19,7 +19,14 @@
 //! without a `COND` annotates every path between the two ports, the
 //! conditional ones too; a `COND` annotates the `if` paths whose expression
 //! it spells the same, white space apart, and a `CONDELSE` the `ifnone`
-//! path. A timing check entry matches by its type, its terminals, its edges
+//! path. A port with a bit or part select matches the terminals that share a
+//! bit with it.
+//!
+//! `LABEL` entries are read before all the others, so that the delays and
+//! limits that read an annotated specparam see its new value and an explicit
+//! entry for them still wins. An expression that is the specparam alone
+//! takes the new value; any other one that reads it is not re-evaluated: it
+//! is unknown, with a warning. A timing check entry matches by its type, its terminals, its edges
 //! and its conditions (SDF 3.0 §3-27, §3-28; IEEE 1364-2001 §16.2.2): an
 //! edge or a condition the entry carries must be the check's own, and one it
 //! does not carry matches any. `ABSOLUTE` replaces and `INCREMENT` adds (SDF
@@ -27,14 +34,15 @@
 //! nothing (SDF 3.0 §3-17, §3-18), and where two entries meet the later one
 //! wins (SDF 3.0 §3-8).
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use iapyx_value::Bit;
 
 use crate::design::{
-    BinaryOp, Const, Design, Direction, ExprId, ExprKind, InstanceId, ModulePath, ObjKind,
-    ObjectId, PathCondition as DesignCondition, PathId, ScopeId, Select, TimeUnit, TimingCheckEdge,
-    TimingCheckEvent, TimingCheckId, TimingCheckKind, UnaryOp,
+    Const, Design, Direction, ExprId, ExprKind, InstanceId, ModulePath, ObjKind, ObjectId,
+    PathCondition as DesignCondition, PathId, ScopeId, Select, TimeUnit, TimingCheckEdge,
+    TimingCheckEvent, TimingCheckId, TimingCheckKind,
 };
 use crate::typing::scope::identifier_key;
 
@@ -97,21 +105,26 @@ pub type Transitions = [Option<Femtoseconds>; 12];
 pub struct PortRef {
     pub instance: InstanceId,
     pub object: ObjectId,
+    /// The bit or the part of the object the entry selects, as its declared
+    /// indices; `None` is the whole of it.
+    pub select: Option<(i64, i64)>,
 }
 
 /// The delays of a module path with its pulse limits (IEEE 1364-2001
 /// §14.6; SDF 3.0 §3-12 to §3-14, §3-18). A limit that is `None` is the
-/// delay of its transition; where [`Self::percent`] is set, the limits are
-/// that percentage of the delay of the transition that ended the pulse
-/// instead, for every transition.
+/// delay of its transition; where [`Self::reject_percent`] or
+/// [`Self::error_percent`] is set for a transition, that limit is the
+/// percentage of the delay of the transition that ended the pulse instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathTiming {
     pub path: PathId,
     pub delay: Transitions,
     pub reject: Transitions,
     pub error: Transitions,
-    /// `PATHPULSEPERCENT`: the rejection and the error limit, in [`Percent`].
-    pub percent: Option<(Percent, Percent)>,
+    /// `PATHPULSEPERCENT`: the rejection limit, in [`Percent`].
+    pub reject_percent: [Option<Percent>; 12],
+    /// `PATHPULSEPERCENT`: the error limit, in [`Percent`].
+    pub error_percent: [Option<Percent>; 12],
 }
 
 /// The limits of a system timing check, in the order the check writes them,
@@ -140,6 +153,15 @@ pub struct Interconnect {
 pub struct LabelValue {
     pub object: ObjectId,
     pub value: Option<Femtoseconds>,
+    /// Where the first entry that annotated it starts.
+    pub position: Position,
+}
+
+/// A specparam an expression reads that a `LABEL` changed.
+struct Changed {
+    object: ObjectId,
+    value: Option<Femtoseconds>,
+    position: Position,
 }
 
 /// An entry that matched nothing, or that breaks a rule of the
@@ -216,56 +238,20 @@ impl Annotation {
 /// every instance of its cell type below `scope`, itself included (SDF 3.0
 /// §3-10, §3-11). Every time is read at `corner`.
 pub fn annotate(design: &Design, file: &SdfFile, scope: InstanceId, corner: Corner) -> Annotation {
-    let paths = design
-        .paths()
-        .iter()
-        .enumerate()
-        .map(|(index, path)| {
-            let scale = Scale::of(design, path.instance);
-            let mut timing = PathTiming {
-                path: PathId::from(index as u32),
-                delay: expand_design(&eval_list(design, &path.delays, scale, corner)),
-                reject: [None; 12],
-                error: [None; 12],
-                percent: None,
-            };
-            // The limits a `PATHPULSE$` specparam gives the path, before
-            // SDF; without one each limit is the delay (IEEE 1364-2001
-            // §14.6).
-            if let Some(limits) = path.pulse_limits {
-                timing.reject = [eval_time(design, limits.reject, scale, corner); 12];
-                timing.error = [eval_time(design, limits.error, scale, corner); 12];
-            }
-            timing
-        })
-        .collect();
-    let checks = design
-        .timing_checks()
-        .iter()
-        .enumerate()
-        .map(|(index, check)| {
-            let scale = Scale::of(design, check.instance);
-            CheckTiming {
-                check: TimingCheckId::from(index as u32),
-                limits: eval_list(design, &check.limits, scale, corner),
-                threshold: check
-                    .threshold
-                    .and_then(|expr| eval_time(design, expr, scale, corner)),
-            }
-        })
-        .collect();
     let mut annotator = Annotator {
         design,
         corner,
-        paths,
-        checks,
+        paths: Vec::new(),
+        checks: Vec::new(),
         interconnects: Vec::new(),
         labels: Vec::new(),
         warnings: Vec::new(),
         counts: Counts::default(),
         on_ports: Vec::new(),
+        nets: None,
     };
     let subtree = subtree(design, scope);
+    let mut cells = Vec::new();
     for cell in &file.cells {
         let instances = match &cell.instance {
             Instance::Here => vec![scope],
@@ -303,14 +289,18 @@ pub fn annotate(design: &Design, file: &SdfFile, scope: InstanceId, corner: Corn
                 );
             }
         }
-        for entry in &cell.delays {
-            annotator.delay_entry(&instances, entry);
-        }
-        for check in &cell.checks {
-            annotator.check_entry(&instances, check);
-        }
         for label in &cell.labels {
             annotator.label_entry(&instances, label);
+        }
+        cells.push((cell, instances));
+    }
+    annotator.declared_timing();
+    for (cell, instances) in &cells {
+        for entry in &cell.delays {
+            annotator.delay_entry(instances, entry);
+        }
+        for check in &cell.checks {
+            annotator.check_entry(instances, check);
         }
     }
     annotator.check_mixing(file);
@@ -331,8 +321,6 @@ pub fn annotate(design: &Design, file: &SdfFile, scope: InstanceId, corner: Corn
 struct Scale {
     unit_fs: f64,
     precision_fs: f64,
-    /// The power of ten of the unit, `-12` for a picosecond.
-    unit_exponent: i32,
 }
 
 impl Scale {
@@ -354,29 +342,44 @@ impl Scale {
         Scale {
             unit_fs: unit.femtoseconds() as f64,
             precision_fs: precision.femtoseconds() as f64,
-            unit_exponent: unit.unit.exponent() + magnitude_exponent(unit.magnitude),
         }
     }
 
     /// A value in the unit as femtoseconds at the precision: a fraction of
     /// the precision is rounded to the nearest one, away from zero at a
     /// half (IEEE 1364-2001 clause 19).
-    fn femtoseconds(self, value: Number) -> Option<Femtoseconds> {
-        let units = value.as_f64()?;
+    fn femtoseconds(self, units: f64) -> Option<Femtoseconds> {
         let fs = units * self.unit_fs;
         let steps = (fs / self.precision_fs).abs().round() * self.precision_fs;
         let fs = steps.copysign(fs);
         (fs.is_finite() && fs.abs() <= i64::MAX as f64).then_some(fs as i64)
     }
-}
 
-fn magnitude_exponent(magnitude: u8) -> i32 {
-    match magnitude {
-        100 => 2,
-        10 => 1,
-        _ => 0,
+    /// A constant of the design; `None` for one with an unknown bit or that
+    /// is no number.
+    fn of_const(self, value: &Const) -> Option<Femtoseconds> {
+        let units = match value {
+            Const::Int { value, signed } => {
+                let bits = value.to_u128()?;
+                let width = value.width();
+                if *signed && (1..128).contains(&width) && bits >> (width - 1) != 0 {
+                    bits as f64 - 2f64.powi(width as i32)
+                } else if *signed {
+                    bits as i128 as f64
+                } else {
+                    bits as f64
+                }
+            }
+            Const::Real(value) => *value,
+            Const::Time { value, unit } => {
+                return self.femtoseconds(value * 10f64.powi(unit.exponent() + 15) / self.unit_fs)
+            }
+            Const::Fill(_) | Const::Str(_) | Const::Type(_) | Const::Array(_) => return None,
+        };
+        self.femtoseconds(units)
     }
 }
+
 /// Which delay entries landed on one port of an instance, to report a `PORT`
 /// with an `INTERCONNECT` and a `DEVICE` with an `IOPATH` on one port (SDF
 /// 3.0 §3-23).
@@ -424,11 +427,121 @@ struct Annotator<'a> {
     counts: Counts,
     /// The kinds that have annotated each port, in the order they came.
     on_ports: Vec<(PortRef, OnPort, Position)>,
+    /// The nets the port connections of the design make, built for the first
+    /// `INTERCONNECT`.
+    nets: Option<Nets>,
 }
 
 impl<'a> Annotator<'a> {
     fn warn(&mut self, position: Position, message: String) {
         self.warnings.push(Warning { position, message });
+    }
+
+    /// The timing the design declares, with the specparams `LABEL` entries
+    /// gave.
+    fn declared_timing(&mut self) {
+        let design = self.design;
+        for (index, path) in design.paths().iter().enumerate() {
+            let scale = Scale::of(design, path.instance);
+            let delays = self.eval_list(&path.delays, scale);
+            let mut timing = PathTiming {
+                path: PathId::from(index as u32),
+                delay: expand_design(&delays),
+                reject: [None; 12],
+                error: [None; 12],
+                reject_percent: [None; 12],
+                error_percent: [None; 12],
+            };
+            // The limits a `PATHPULSE$` specparam gives the path, before
+            // SDF; without one each limit is the delay (IEEE 1364-2001
+            // §14.6).
+            if let Some(limits) = path.pulse_limits {
+                timing.reject = [self.eval_time(limits.reject, scale); 12];
+                timing.error = [self.eval_time(limits.error, scale); 12];
+            }
+            self.paths.push(timing);
+        }
+        for (index, check) in design.timing_checks().iter().enumerate() {
+            let scale = Scale::of(design, check.instance);
+            let limits = self.eval_list(&check.limits, scale);
+            let threshold = check.threshold.and_then(|expr| self.eval_time(expr, scale));
+            self.checks.push(CheckTiming {
+                check: TimingCheckId::from(index as u32),
+                limits,
+                threshold,
+            });
+        }
+    }
+
+    fn eval_list(&mut self, exprs: &[ExprId], scale: Scale) -> Vec<Option<Femtoseconds>> {
+        exprs
+            .iter()
+            .map(|expr| self.eval_time(*expr, scale))
+            .collect()
+    }
+
+    /// A constant of a specify block at the corner: what elaboration
+    /// evaluated, unless it reads a specparam a `LABEL` changed.
+    fn eval_time(&mut self, expr: ExprId, scale: Scale) -> Option<Femtoseconds> {
+        if let Some(label) = self.changed_read(expr) {
+            if let ExprKind::Ref(object) = self.design.expr(expr).kind {
+                if object == label.object {
+                    return label.value;
+                }
+            }
+            let name = &self.design.object(label.object).name;
+            let message = format!(
+                "`{}` reads specparam {name}, which LABEL changed, and is not re-evaluated",
+                self.design.expr_text(expr)
+            );
+            self.warn(label.position, message);
+            return None;
+        }
+        let values = self.design.specify_facts().constants.get(&expr)?;
+        scale.of_const(values[self.corner as usize].as_ref()?)
+    }
+
+    /// The first annotated specparam an expression reads, directly or
+    /// through other specparams.
+    fn changed_read(&self, expr: ExprId) -> Option<Changed> {
+        if self.labels.is_empty() {
+            return None;
+        }
+        let mut exprs = vec![expr];
+        let mut objects = Vec::new();
+        while let Some(expr) = exprs.pop() {
+            let found = self.design.expr(expr);
+            if let ExprKind::Ref(object) = found.kind {
+                objects.push(object);
+            }
+            exprs.extend(found.operands());
+        }
+        let mut index = 0;
+        while index < objects.len() {
+            let object = objects[index];
+            if let Some(label) = self.labels.iter().find(|label| label.object == object) {
+                let position = label.position;
+                return Some(Changed {
+                    object,
+                    value: label.value,
+                    position,
+                });
+            }
+            for read in self
+                .design
+                .specify_facts()
+                .specparam_reads
+                .get(&object)
+                .into_iter()
+                .flatten()
+            {
+                if !objects.contains(read) {
+                    objects.push(*read);
+                }
+            }
+            index += 1;
+        }
+        None
     }
 
     fn delay_entry(&mut self, instances: &[InstanceId], entry: &DelayEntry) {
@@ -491,14 +604,15 @@ impl<'a> Annotator<'a> {
             .error
             .map(|value| self.chosen(value))
             .unwrap_or(reject);
-        let (Some(reject), Some(error)) = (reject, error) else {
-            let keyword = if percent {
-                "PATHPULSEPERCENT"
-            } else {
-                "PATHPULSE"
-            };
-            return self.warn(position, format!("{keyword} gives no limit"));
+        let keyword = if percent {
+            "PATHPULSEPERCENT"
+        } else {
+            "PATHPULSE"
         };
+        // An empty slot keeps the limit it stands for (SDF 3.0 §3-17).
+        if reject.is_none() && error.is_none() {
+            return self.warn(position, format!("{keyword} gives no limit"));
+        }
         let mut found = false;
         for instance in instances {
             for id in self.design.paths_of(*instance) {
@@ -508,24 +622,17 @@ impl<'a> Annotator<'a> {
                 found = true;
                 let timing = &mut self.paths[id.index()];
                 // The later of a `PATHPULSE` and a `PATHPULSEPERCENT` wins.
-                timing.percent = percent.then_some((reject, error));
-                timing.reject = if percent {
-                    [None; 12]
-                } else {
-                    [Some(reject); 12]
-                };
-                timing.error = if percent {
-                    [None; 12]
-                } else {
-                    [Some(error); 12]
-                };
+                for (limit, limits, percents) in [
+                    (reject, &mut timing.reject, &mut timing.reject_percent),
+                    (error, &mut timing.error, &mut timing.error_percent),
+                ] {
+                    if let Some(limit) = limit {
+                        *limits = [(!percent).then_some(limit); 12];
+                        *percents = [percent.then_some(limit); 12];
+                    }
+                }
             }
         }
-        let keyword = if percent {
-            "PATHPULSEPERCENT"
-        } else {
-            "PATHPULSE"
-        };
         self.count_or_warn(found, position, keyword, |counts| {
             if percent {
                 counts.path_pulse_percent += 1;
@@ -547,7 +654,7 @@ impl<'a> Annotator<'a> {
         ) else {
             return false;
         };
-        self.has_terminals(path, Some(input.object), Some(output.object))
+        self.has_terminals(path, Some(input), Some(output))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -571,7 +678,7 @@ impl<'a> Annotator<'a> {
             };
             for id in self.design.paths_of(*instance) {
                 let path = self.design.path(id);
-                if !self.has_terminals(path, Some(from.object), Some(to.object))
+                if !self.has_terminals(path, Some(from), Some(to))
                     || !self.condition_matches(path, condition)
                     || !self.edge_matches(path, input.edge)
                 {
@@ -634,15 +741,11 @@ impl<'a> Annotator<'a> {
     fn has_terminals(
         &self,
         path: &ModulePath,
-        input: Option<ObjectId>,
-        output: Option<ObjectId>,
+        input: Option<PortRef>,
+        output: Option<PortRef>,
     ) -> bool {
-        let among = |terms: &[ExprId], wanted: Option<ObjectId>| {
-            wanted.is_none_or(|wanted| {
-                terms
-                    .iter()
-                    .any(|term| self.root_object(*term) == Some(wanted))
-            })
+        let among = |terms: &[ExprId], wanted: Option<PortRef>| {
+            wanted.is_none_or(|wanted| terms.iter().any(|term| self.names(*term, wanted)))
         };
         among(&path.sources, input) && among(&path.destinations, output)
     }
@@ -656,7 +759,7 @@ impl<'a> Annotator<'a> {
             (PathCondition::None, _) => true,
             (PathCondition::CondElse, DesignCondition::Ifnone) => true,
             (PathCondition::Cond(sdf), DesignCondition::If(expr)) => {
-                same_condition(&sdf.text, &self.design.expr_text(*expr))
+                same_condition(&sdf.text, self.condition_text(*expr))
             }
             _ => false,
         }
@@ -691,19 +794,21 @@ impl<'a> Annotator<'a> {
                     timing.delay[index] = add(timing.delay[index], slots.delay[index])
                 }
             }
-            if let Some((reject, error)) = slots.limits[index] {
-                timing.percent = None;
-                let delay = timing.delay[index];
-                let (old_reject, old_error) = (timing.reject[index], timing.error[index]);
+            let (reject, error) = slots.limits[index];
+            let delay = timing.delay[index];
+            for (limit, limits, percents) in [
+                (reject, &mut timing.reject, &mut timing.reject_percent),
+                (error, &mut timing.error, &mut timing.error_percent),
+            ] {
+                let Some(limit) = limit else {
+                    continue;
+                };
+                percents[index] = None;
                 // An increment that would make a limit negative clamps it
                 // to zero (IEEE 1364-2001 §16.5).
-                timing.reject[index] = match mode {
-                    DelayMode::Absolute => Some(reject),
-                    DelayMode::Increment => add_limit(old_reject.or(delay), reject),
-                };
-                timing.error[index] = match mode {
-                    DelayMode::Absolute => Some(error),
-                    DelayMode::Increment => add_limit(old_error.or(delay), error),
+                limits[index] = match mode {
+                    DelayMode::Absolute => Some(limit),
+                    DelayMode::Increment => add_limit(limits[index].or(delay), limit),
                 };
             }
         }
@@ -736,7 +841,7 @@ impl<'a> Annotator<'a> {
                 let ends_here = output.is_none_or(|output| {
                     path.destinations
                         .iter()
-                        .any(|destination| self.root_object(*destination) == Some(output.object))
+                        .any(|destination| self.names(*destination, output))
                 });
                 if !ends_here {
                     continue;
@@ -750,6 +855,7 @@ impl<'a> Annotator<'a> {
                         .map(|object| PortRef {
                             instance: *instance,
                             object,
+                            select: None,
                         })
                 });
                 if let Some(output) = output {
@@ -834,12 +940,29 @@ impl<'a> Annotator<'a> {
                     continue;
                 }
             }
+            let object = self.design.object(load.object);
+            if !port_only && object.port.is_none() && !matches!(object.kind, ObjKind::Net(_)) {
+                reason.get_or_insert(format!("{keyword}: {} is not a net", self.port_text(load)));
+                continue;
+            }
             if port_only && !matches!(direction(load), Some(Direction::Input | Direction::Inout)) {
                 reason.get_or_insert(format!(
                     "{keyword}: {} is not an input port",
                     self.port_text(load)
                 ));
                 continue;
+            }
+            if let Some(source) = source {
+                let design = self.design;
+                let nets = self.nets.get_or_insert_with(|| Nets::of(design));
+                if !nets.joins(design, source, load) {
+                    reason.get_or_insert(format!(
+                        "{keyword}: no net joins {} and {}",
+                        self.port_text(source),
+                        self.port_text(load)
+                    ));
+                    continue;
+                }
             }
             found = true;
             let index = self
@@ -850,7 +973,8 @@ impl<'a> Annotator<'a> {
                     self.interconnects.push(Interconnect {
                         source,
                         load,
-                        delay: [None; 12],
+                        // A wire delays nothing until a file says so.
+                        delay: [Some(0); 12],
                     });
                     self.interconnects.len() - 1
                 });
@@ -887,16 +1011,16 @@ impl<'a> Annotator<'a> {
     /// §3-23): once per port.
     fn on_port(&mut self, port: PortRef, kind: OnPort, position: Position) {
         if let Some((other, pair)) = kind.conflict() {
-            if self
-                .on_ports
-                .iter()
-                .any(|(found, found_kind, _)| *found == port && *found_kind == other)
-            {
+            if self.on_ports.iter().any(|(found, found_kind, _)| {
+                found.overlaps(self.design, port) && *found_kind == other
+            }) {
                 self.warn(
                     position,
                     format!("{pair} both annotate {}", self.port_text(port)),
                 );
-                self.on_ports.retain(|(found, _, _)| *found != port);
+                let design = self.design;
+                self.on_ports
+                    .retain(|(found, _, _)| !found.overlaps(design, port));
                 return;
             }
         }
@@ -952,7 +1076,7 @@ impl<'a> Annotator<'a> {
                     || match &self.design.object(object).kind {
                         ObjKind::Specparam {
                             value: Some(value), ..
-                        } => scale.femtoseconds(Number::from_const(value, scale)),
+                        } => scale.of_const(value),
                         _ => None,
                     },
                     |found| found.value,
@@ -963,7 +1087,11 @@ impl<'a> Annotator<'a> {
             };
             match self.labels.iter().position(|found| found.object == object) {
                 Some(index) => self.labels[index].value = value,
-                None => self.labels.push(LabelValue { object, value }),
+                None => self.labels.push(LabelValue {
+                    object,
+                    value,
+                    position: label.position,
+                }),
             }
             found = true;
         }
@@ -1057,15 +1185,27 @@ impl<'a> Annotator<'a> {
         check: &crate::design::TimingCheck,
         shape: &Shape,
     ) -> Result<(), String> {
+        // `SCOND` and `CCOND` are the timestamp and the timecheck condition
+        // of the check, and take precedence over a `COND` on a port (SDF 3.0
+        // §3-27).
+        let qualified = shape.stamp.is_some() || shape.check.is_some();
+        for (sdf, found, role) in [
+            (shape.stamp, check.timestamp_condition, "timestamp"),
+            (shape.check, check.timecheck_condition, "timecheck"),
+        ] {
+            if let Some(sdf) = sdf {
+                self.condition_is(sdf, found, role)?;
+            }
+        }
         self.event_matches(
             instance,
             &check.reference,
             shape.reference,
-            shape.stamp,
+            qualified,
             "reference",
         )?;
         if let (Some(data), Some(event)) = (shape.data, check.data.as_ref()) {
-            self.event_matches(instance, event, data, shape.check, "data")?;
+            self.event_matches(instance, event, data, qualified, "data")?;
         }
         Ok(())
     }
@@ -1077,16 +1217,16 @@ impl<'a> Annotator<'a> {
         instance: InstanceId,
         event: &TimingCheckEvent,
         port: &CheckPort,
-        condition: Option<&Condition>,
+        qualified: bool,
         role: &str,
     ) -> Result<(), String> {
         let resolved = self
             .resolve_port(instance, &port.port.port)
             .map_err(|why| format!("{role} port: {why}"))?;
-        if self.root_object(event.signal) != Some(resolved.object) {
+        if !self.names(event.signal, resolved) {
             return Err(format!(
                 "{role} port {} is not the check's",
-                self.design.object(resolved.object).name
+                path_text(&port.port.port)
             ));
         }
         if let Some(edge) = port.port.edge {
@@ -1102,26 +1242,57 @@ impl<'a> Annotator<'a> {
                 None => return Err(format!("{role} port has an edge and the check none")),
             }
         }
-        // `SCOND` and `CCOND` take precedence over a `COND` on a port (SDF
-        // 3.0 §3-27).
-        let sdf = condition.or(port.condition.as_ref());
-        match (sdf, event.condition) {
-            (None, _) => Ok(()),
-            (Some(sdf), Some(expr)) => {
-                if same_condition(&sdf.text, &self.design.expr_text(expr)) {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "{role} port condition `{}` is not the check's `{}`",
-                        sdf.text,
-                        self.design.expr_text(expr)
-                    ))
-                }
+        match &port.condition {
+            Some(sdf) if !qualified => {
+                self.condition_is(sdf, event.condition, &format!("{role} port"))
             }
-            (Some(sdf), None) => Err(format!(
-                "{role} port has condition `{}` and the check none",
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a condition of an entry is the one of the check.
+    fn condition_is(
+        &self,
+        sdf: &Condition,
+        found: Option<ExprId>,
+        role: &str,
+    ) -> Result<(), String> {
+        let Some(expr) = found else {
+            return Err(format!(
+                "{role} has condition `{}` and the check none",
                 sdf.text
-            )),
+            ));
+        };
+        let written = self.condition_text(expr);
+        if same_condition(&sdf.text, written) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{role} condition `{}` is not the check's `{written}`",
+                sdf.text
+            ))
+        }
+    }
+
+    fn condition_text(&self, expr: ExprId) -> &str {
+        self.design
+            .specify_facts()
+            .conditions
+            .get(&expr)
+            .map_or("", |text| text)
+    }
+
+    /// Whether a terminal of the design names a bit of the port.
+    fn names(&self, term: ExprId, port: PortRef) -> bool {
+        if self.root_object(term) != Some(port.object) {
+            return false;
+        }
+        match self.design.specify_facts().terminals.get(&term) {
+            Some(&(low, width)) => {
+                let (from, size) = port.bits(self.design);
+                low < from + size && from < low + width
+            }
+            None => true,
         }
     }
 
@@ -1167,7 +1338,7 @@ impl<'a> Annotator<'a> {
             .instance(holder)
             .scope
             .ok_or("names a port of a primitive")?;
-        let name = segment_name(last);
+        let name = last.name.clone();
         let object = self
             .design
             .objects_of(holder)
@@ -1201,9 +1372,34 @@ impl<'a> Annotator<'a> {
                 self.design.instance_path(holder)
             ));
         };
+        let select = match last.select {
+            None => None,
+            Some(select) => {
+                let (left, right) = match select {
+                    SdfSelect::Bit(bit) => (bit, bit),
+                    SdfSelect::Range(left, right) => (left, right),
+                };
+                let found = self.design.object(object);
+                let range = self.design.r#type(found.ty).select_range();
+                let indices = i64::try_from(left).ok().zip(i64::try_from(right).ok());
+                let indices = indices.filter(|(left, right)| {
+                    range.is_some_and(|range| {
+                        range.range().contains(left) && range.range().contains(right)
+                    })
+                });
+                Some(indices.ok_or_else(|| {
+                    format!(
+                        "`{}` selects no bit of {}",
+                        segment_name(last),
+                        self.design.instance_path(holder)
+                    )
+                })?)
+            }
+        };
         Ok(PortRef {
             instance: holder,
             object,
+            select,
         })
     }
 
@@ -1220,8 +1416,13 @@ impl<'a> Annotator<'a> {
     }
 
     fn port_text(&self, port: PortRef) -> String {
+        let select = match port.select {
+            None => String::new(),
+            Some((left, right)) if left == right => format!("[{left}]"),
+            Some((left, right)) => format!("[{left}:{right}]"),
+        };
         format!(
-            "{} of {}",
+            "{}{select} of {}",
             self.design.object(port.object).name,
             self.design.instance_path(port.instance)
         )
@@ -1256,6 +1457,9 @@ impl<'a> Annotator<'a> {
         }
         let mut seen: Option<(bool, Position)> = None;
         for (value, position) in values {
+            if value == Value::Empty {
+                continue;
+            }
             let triple = matches!(value, Value::Triple(_));
             match seen {
                 None => seen = Some((triple, position)),
@@ -1307,9 +1511,10 @@ type ShapeParts<'e> = (
 impl<'e> Shape<'e> {
     fn of(kind: &'e CheckKind) -> Shape<'e> {
         use TimingCheckKind::*;
-        // The port of a check: the data port first, as SDF writes it, and
-        // the clock or the control port second; the reference event of a
-        // Verilog check is the clock and its data event the control.
+        // Which SDF port stands against which event of the Verilog check
+        // (IEEE 1364-2001 Table 63): the reference event of `$setup` and
+        // `$hold` is the clock, and that of `$recovery`, `$removal` and
+        // `$recrem` the control signal, which SDF writes first.
         let (keyword, targets, reference, data, limits): ShapeParts<'e> = match kind {
             CheckKind::Setup {
                 data,
@@ -1340,8 +1545,8 @@ impl<'e> Shape<'e> {
             } => (
                 "RECOVERY",
                 vec![(Recovery, &[0]), (RecRem, &[0])],
-                reference,
-                Some(control),
+                control,
+                Some(reference),
                 vec![limit],
             ),
             CheckKind::Removal {
@@ -1351,8 +1556,8 @@ impl<'e> Shape<'e> {
             } => (
                 "REMOVAL",
                 vec![(Removal, &[0]), (RecRem, &[1])],
-                reference,
-                Some(control),
+                control,
+                Some(reference),
                 vec![limit],
             ),
             CheckKind::Skew {
@@ -1415,8 +1620,8 @@ impl<'e> Shape<'e> {
                 return Shape {
                     keyword: "RECREM",
                     targets: vec![(RecRem, &[0, 1])],
-                    reference,
-                    data: Some(control),
+                    reference: control,
+                    data: Some(reference),
                     stamp: stamp.as_ref(),
                     check: check.as_ref(),
                     limits: vec![recovery, removal],
@@ -1717,7 +1922,7 @@ fn expand_design(values: &[Option<Femtoseconds>]) -> Transitions {
 struct Slots {
     delay: Transitions,
     /// The rejection and the error limit a `delval` gives the transition.
-    limits: [Option<(Femtoseconds, Femtoseconds)>; 12],
+    limits: [(Option<Femtoseconds>, Option<Femtoseconds>); 12],
 }
 
 fn expand_sdf(values: &[DelayValue], chosen: impl Fn(Value) -> Option<Femtoseconds>) -> Slots {
@@ -1735,18 +1940,18 @@ fn expand_sdf(values: &[DelayValue], chosen: impl Fn(Value) -> Option<Femtosecon
             }
         };
         delays.push(delay);
-        limits.push(reject.zip(error));
+        limits.push((reject, error));
     }
     // Four or five values are six with the last left out, and seven to
     // eleven are twelve (SDF 3.0 §3-18).
     match delays.len() {
         4 | 5 => {
             delays.resize(6, None);
-            limits.resize(6, None);
+            limits.resize(6, (None, None));
         }
         7..=11 => {
             delays.resize(12, None);
-            limits.resize(12, None);
+            limits.resize(12, (None, None));
         }
         _ => {}
     }
@@ -1811,431 +2016,175 @@ fn expand_sdf(values: &[DelayValue], chosen: impl Fn(Value) -> Option<Femtosecon
     };
     Slots {
         delay: delay.try_into().expect("twelve transitions"),
-        limits: std::array::from_fn(|index| limits.get(slot[index]).copied().flatten()),
+        limits: std::array::from_fn(|index| limits.get(slot[index]).copied().unwrap_or_default()),
     }
 }
 
-fn eval_list(
-    design: &Design,
-    exprs: &[ExprId],
-    scale: Scale,
-    corner: Corner,
-) -> Vec<Option<Femtoseconds>> {
-    exprs
-        .iter()
-        .map(|expr| eval_time(design, *expr, scale, corner))
-        .collect()
-}
+impl PortRef {
+    /// The bits the port names: the lowest, counted from the least
+    /// significant bit of its object, and how many.
+    fn bits(self, design: &Design) -> (u64, u64) {
+        let ty = design.r#type(design.object(self.object).ty);
+        let width = ty.width().unwrap_or(1);
+        let (Some((left, right)), Some(range)) = (self.select, ty.select_range()) else {
+            return (0, width);
+        };
+        let unit = u64::try_from(u128::from(width) / range.size()).unwrap_or(1);
+        let place = |index: i64| range.right.abs_diff(index);
+        let low = place(left).min(place(right));
+        let count = left.abs_diff(right) + 1;
+        (low * unit, count * unit)
+    }
 
-fn eval_time(design: &Design, expr: ExprId, scale: Scale, corner: Corner) -> Option<Femtoseconds> {
-    scale.femtoseconds(
-        Evaluator {
-            design,
-            scale,
-            corner,
+    fn overlaps(self, design: &Design, other: PortRef) -> bool {
+        if (self.instance, self.object) != (other.instance, other.object) {
+            return false;
         }
-        .value(expr),
-    )
-}
-
-/// The delays a design writes, evaluated at the corner in the unit of the
-/// instance: literals, parameters, the operators of IEEE 1364-2005 §5.1 on
-/// known integers and reals, and a select of a constant. What reads a net,
-/// a variable or an `x` is unknown.
-struct Evaluator<'a> {
-    design: &'a Design,
-    scale: Scale,
-    corner: Corner,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Number {
-    /// The low `width` bits of an integer, unsigned; `signed` reads them
-    /// two's complement.
-    Int {
-        bits: i128,
-        width: u32,
-        signed: bool,
-    },
-    Real(f64),
-    Unknown,
-}
-
-impl Number {
-    fn from_const(value: &Const, scale: Scale) -> Number {
-        match value {
-            Const::Int { value, signed } => Number::Int {
-                bits: low_bits(value),
-                width: value.width(),
-                signed: *signed,
-            },
-            // A fill literal takes the width of its context, which a
-            // constant of the design does not hold.
-            Const::Fill(_) | Const::Str(_) | Const::Type(_) | Const::Array(_) => Number::Unknown,
-            Const::Real(value) => Number::Real(*value),
-            Const::Time { value, unit } => {
-                Number::Real(value * 10f64.powi(unit.exponent() - scale.unit_exponent))
-            }
-        }
-    }
-
-    fn flag(self) -> Option<bool> {
-        match self {
-            Number::Int { bits, .. } => Some(bits != 0),
-            Number::Real(value) => Some(value != 0.0),
-            Number::Unknown => None,
-        }
-    }
-
-    /// The integer, sign-extended when signed.
-    fn signed(self) -> Option<i128> {
-        match self {
-            Number::Int {
-                bits,
-                width,
-                signed,
-            } => Some(extend(bits & mask(width), width, signed)),
-            Number::Real(value) => Some(value.round() as i128),
-            Number::Unknown => None,
-        }
-    }
-
-    fn as_f64(self) -> Option<f64> {
-        match self {
-            Number::Int {
-                bits,
-                width,
-                signed,
-            } => Some(if signed {
-                extend(bits & mask(width), width, true) as f64
-            } else {
-                (bits & mask(width)) as f64
-            }),
-            Number::Real(value) => Some(value),
-            Number::Unknown => None,
-        }
+        let ((low, width), (from, size)) = (self.bits(design), other.bits(design));
+        low < from + size && from < low + width
     }
 }
 
-fn flag_value(value: bool) -> Number {
-    Number::Int {
-        bits: value as i128,
-        width: 1,
-        signed: false,
-    }
+/// A bit of an object, as the port connections of a design join them.
+type NetBit = (ObjectId, u64);
+
+/// The bits the port connections of a design join: a union-find over them.
+/// An actual that is an expression of another kind than a name, a select
+/// with constant bounds or a concatenation drives a net of its own.
+struct Nets {
+    parents: HashMap<NetBit, NetBit>,
 }
 
-fn mask(width: u32) -> i128 {
-    if width >= 128 {
-        -1
-    } else {
-        (1i128 << width) - 1
-    }
-}
-
-fn extend(bits: i128, width: u32, signed: bool) -> i128 {
-    if !signed || width == 0 || width >= 128 {
-        return bits;
-    }
-    if bits & (1i128 << (width - 1)) != 0 {
-        bits | !mask(width)
-    } else {
-        bits
-    }
-}
-
-/// The low 128 bits of a vector, whatever its width and its `x` bits.
-fn low_bits(value: &iapyx_value::Vec4) -> i128 {
-    if let Some(bits) = value.to_u128() {
-        return bits as i128;
-    }
-    let mut bits = 0;
-    for index in 0..value.width().min(128) {
-        if value.bit(index) == Bit::One {
-            bits |= 1 << index;
-        }
-    }
-    bits
-}
-
-impl<'a> Evaluator<'a> {
-    fn value(&self, expr: ExprId) -> Number {
-        match &self.design.expr(expr).kind {
-            ExprKind::Const(value) => Number::from_const(value, self.scale),
-            ExprKind::Ref(object) => match &self.design.object(*object).kind {
-                ObjKind::Param {
-                    value: Some(value), ..
-                }
-                | ObjKind::Specparam {
-                    value: Some(value), ..
-                } => Number::from_const(value, self.scale),
-                _ => Number::Unknown,
-            },
-            ExprKind::Unary { op, operand } => self.unary(*op, self.value(*operand)),
-            ExprKind::Binary { op, lhs, rhs } => {
-                self.binary(*op, self.value(*lhs), self.value(*rhs))
-            }
-            ExprKind::Conditional {
-                cond,
-                then,
-                otherwise,
-            } => match self.value(*cond).flag() {
-                Some(true) => self.value(*then),
-                Some(false) => self.value(*otherwise),
-                None => Number::Unknown,
-            },
-            ExprKind::Select { base, select } => self.select(self.value(*base), select),
-            ExprKind::MinTypMax { min, typ, max } => match self.corner {
-                Corner::Min => self.value(*min),
-                Corner::Typ => self.value(*typ),
-                Corner::Max => self.value(*max),
-            },
-            _ => Number::Unknown,
-        }
-    }
-
-    fn unary(&self, op: UnaryOp, operand: Number) -> Number {
-        match op {
-            UnaryOp::Plus => operand,
-            UnaryOp::Minus => match operand {
-                Number::Real(value) => Number::Real(-value),
-                Number::Int {
-                    bits,
-                    width,
-                    signed,
-                } => Number::Int {
-                    bits: bits.wrapping_neg() & mask(width),
-                    width,
-                    signed,
-                },
-                Number::Unknown => Number::Unknown,
-            },
-            UnaryOp::LogicalNot => operand
-                .flag()
-                .map_or(Number::Unknown, |value| flag_value(!value)),
-            UnaryOp::BitNot => match operand {
-                Number::Int {
-                    bits,
-                    width,
-                    signed,
-                } => Number::Int {
-                    bits: !bits & mask(width),
-                    width,
-                    signed,
-                },
-                Number::Real(_) | Number::Unknown => Number::Unknown,
-            },
-            UnaryOp::ReduceAnd
-            | UnaryOp::ReduceNand
-            | UnaryOp::ReduceOr
-            | UnaryOp::ReduceNor
-            | UnaryOp::ReduceXor
-            | UnaryOp::ReduceXnor => match operand {
-                Number::Int { bits, width, .. } => {
-                    let bits = (bits & mask(width)) as u128;
-                    let ones = bits.count_ones();
-                    let all = width == 0 || ones == width;
-                    let odd = ones % 2 == 1;
-                    let result = match op {
-                        UnaryOp::ReduceAnd => all,
-                        UnaryOp::ReduceNand => !all,
-                        UnaryOp::ReduceOr => bits != 0,
-                        UnaryOp::ReduceNor => bits == 0,
-                        UnaryOp::ReduceXor => odd,
-                        _ => !odd,
-                    };
-                    flag_value(result)
-                }
-                Number::Real(_) | Number::Unknown => Number::Unknown,
-            },
-        }
-    }
-
-    fn binary(&self, op: BinaryOp, lhs: Number, rhs: Number) -> Number {
-        // A real operand makes an arithmetic operation real; a shift, a
-        // bitwise operator and a remainder round it to an integer (IEEE
-        // 1364-2005 §5.4.1, §5.5).
-        let real = |value: &Number| matches!(value, Number::Real(_));
-        let integral = matches!(
-            op,
-            BinaryOp::BitAnd
-                | BinaryOp::BitOr
-                | BinaryOp::BitXor
-                | BinaryOp::BitXnor
-                | BinaryOp::Rem
-                | BinaryOp::ShiftLeft
-                | BinaryOp::ShiftRight
-                | BinaryOp::ArithShiftLeft
-                | BinaryOp::ArithShiftRight
-        );
-        let (lhs, rhs) = if (real(&lhs) || real(&rhs)) && !integral {
-            let real = |value: Number| value.as_f64().map_or(Number::Unknown, Number::Real);
-            (real(lhs), real(rhs))
-        } else if real(&lhs) || real(&rhs) {
-            let int = |value: Number| match value {
-                Number::Real(value) => Number::Int {
-                    bits: value.round() as i128,
-                    width: 128,
-                    signed: true,
-                },
-                other => other,
+impl Nets {
+    fn of(design: &Design) -> Nets {
+        let mut nets = Nets {
+            parents: HashMap::new(),
+        };
+        for (index, instance) in design.instances().iter().enumerate() {
+            let id = InstanceId::from(index as u32);
+            let Some(scope) = instance.scope else {
+                continue;
             };
-            (int(lhs), int(rhs))
-        } else {
-            (lhs, rhs)
-        };
-        match (lhs, rhs) {
-            (Number::Real(a), Number::Real(b)) => match op {
-                BinaryOp::Add => Number::Real(a + b),
-                BinaryOp::Sub => Number::Real(a - b),
-                BinaryOp::Mul => Number::Real(a * b),
-                BinaryOp::Div => Number::Real(a / b),
-                BinaryOp::Pow => Number::Real(a.powf(b)),
-                BinaryOp::Less => flag_value(a < b),
-                BinaryOp::LessEq => flag_value(a <= b),
-                BinaryOp::Greater => flag_value(a > b),
-                BinaryOp::GreaterEq => flag_value(a >= b),
-                BinaryOp::Eq | BinaryOp::CaseEq | BinaryOp::WildcardEq => flag_value(a == b),
-                BinaryOp::Ne | BinaryOp::CaseNe | BinaryOp::WildcardNe => flag_value(a != b),
-                BinaryOp::LogicalAnd => flag_value(a != 0.0 && b != 0.0),
-                BinaryOp::LogicalOr => flag_value(a != 0.0 || b != 0.0),
-                BinaryOp::Implies => flag_value(a == 0.0 || b != 0.0),
-                BinaryOp::Equiv => flag_value((a != 0.0) == (b != 0.0)),
-                _ => Number::Unknown,
-            },
-            (
-                Number::Int {
-                    bits: a,
-                    width: wa,
-                    signed: sa,
-                },
-                Number::Int {
-                    bits: b,
-                    width: wb,
-                    signed: sb,
-                },
-            ) => {
-                let width = wa.max(wb).max(1);
-                let signed = sa && sb;
-                let (a, b) = (extend(a & mask(wa), wa, sa), extend(b & mask(wb), wb, sb));
-                let int = |value: i128| Number::Int {
-                    bits: value & mask(width),
-                    width,
-                    signed,
+            let ports = &design.def(instance.def).ports;
+            for connection in &instance.connections {
+                let (Some(port), Some(actual)) = (connection.port, connection.expr) else {
+                    continue;
                 };
-                let order = if signed {
-                    a.cmp(&b)
-                } else {
-                    (a & mask(width)).cmp(&(b & mask(width)))
+                let inner = match design.port_select(id, port as usize) {
+                    Some(expr) => bits_of(design, expr),
+                    None => ports
+                        .get(port as usize)
+                        .map(|port| port.object_name())
+                        .and_then(|name| design.lookup(scope, name))
+                        .map(|object| whole(design, object)),
                 };
-                match op {
-                    BinaryOp::Add => int(a.wrapping_add(b)),
-                    BinaryOp::Sub => int(a.wrapping_sub(b)),
-                    BinaryOp::Mul => int(a.wrapping_mul(b)),
-                    // Integer division truncates toward zero and a remainder
-                    // takes the sign of its first operand.
-                    BinaryOp::Div => {
-                        if b != 0 {
-                            int(a / b)
-                        } else {
-                            Number::Unknown
-                        }
+                let (Some(inner), Some(outer)) = (inner, bits_of(design, actual)) else {
+                    continue;
+                };
+                for (inner, outer) in inner.into_iter().zip(outer) {
+                    let (inner, outer) = (nets.root(inner), nets.root(outer));
+                    if inner != outer {
+                        nets.parents.insert(inner, outer);
                     }
-                    BinaryOp::Rem => {
-                        if b != 0 {
-                            int(a % b)
-                        } else {
-                            Number::Unknown
-                        }
-                    }
-                    BinaryOp::Pow => match u32::try_from(b) {
-                        Ok(power) => int(a.pow(power)),
-                        Err(_) => Number::Unknown,
-                    },
-                    BinaryOp::Less => flag_value(order.is_lt()),
-                    BinaryOp::LessEq => flag_value(order.is_le()),
-                    BinaryOp::Greater => flag_value(order.is_gt()),
-                    BinaryOp::GreaterEq => flag_value(order.is_ge()),
-                    BinaryOp::Eq | BinaryOp::CaseEq | BinaryOp::WildcardEq => flag_value(a == b),
-                    BinaryOp::Ne | BinaryOp::CaseNe | BinaryOp::WildcardNe => flag_value(a != b),
-                    BinaryOp::LogicalAnd => flag_value(a != 0 && b != 0),
-                    BinaryOp::LogicalOr => flag_value(a != 0 || b != 0),
-                    BinaryOp::Implies => flag_value(a == 0 || b != 0),
-                    BinaryOp::Equiv => flag_value((a == 0) == (b == 0)),
-                    BinaryOp::BitAnd => int(a & b),
-                    BinaryOp::BitOr => int(a | b),
-                    BinaryOp::BitXor => int(a ^ b),
-                    BinaryOp::BitXnor => int(!(a ^ b)),
-                    BinaryOp::ShiftLeft | BinaryOp::ArithShiftLeft => int(a << b),
-                    BinaryOp::ShiftRight => shift(a, b, width, signed, false),
-                    BinaryOp::ArithShiftRight => shift(a, b, width, signed, true),
                 }
             }
-            _ => Number::Unknown,
         }
+        nets
     }
 
-    fn select(&self, base: Number, select: &Select) -> Number {
-        let constant = |expr: ExprId| self.value(expr).signed();
-        let Number::Int { bits, width, .. } = base else {
-            return Number::Unknown;
-        };
-        // The bits from `low` to `high`, in range of the base.
-        let range = |low: i128, high: i128| -> Option<Number> {
-            let (low, high) = (low.min(high), low.max(high));
-            if low < 0 || high >= width as i128 {
-                return None;
+    fn root(&mut self, bit: NetBit) -> NetBit {
+        let mut current = bit;
+        while let Some(&parent) = self.parents.get(&current) {
+            // Halve the path on the way up.
+            if let Some(&above) = self.parents.get(&parent) {
+                self.parents.insert(current, above);
             }
-            let width = (high - low + 1) as u32;
-            Some(Number::Int {
-                bits: (bits >> low) & mask(width),
-                width,
-                signed: false,
-            })
-        };
-        match select {
-            Select::Bit(index) => constant(*index)
-                .and_then(|index| range(index, index))
-                .unwrap_or(Number::Unknown),
-            Select::Part { left, right } => match (constant(*left), constant(*right)) {
-                (Some(left), Some(right)) => range(left, right).unwrap_or(Number::Unknown),
-                _ => Number::Unknown,
-            },
-            Select::Up { base, width } | Select::Down { base, width } => {
-                match (constant(*base), constant(*width)) {
-                    (Some(base), Some(width)) if width > 0 => {
-                        let (low, high) = match select {
-                            Select::Up { .. } => (base, base + width - 1),
-                            _ => (base - width + 1, base),
-                        };
-                        range(low, high).unwrap_or(Number::Unknown)
-                    }
-                    _ => Number::Unknown,
-                }
-            }
+            current = parent;
         }
+        current
+    }
+
+    /// Whether a bit of one port and a bit of the other are one net.
+    fn joins(&mut self, design: &Design, source: PortRef, load: PortRef) -> bool {
+        let mut roots = HashSet::new();
+        let (low, width) = source.bits(design);
+        for bit in low..low + width {
+            roots.insert(self.root((source.object, bit)));
+        }
+        let (low, width) = load.bits(design);
+        (low..low + width).any(|bit| roots.contains(&self.root((load.object, bit))))
     }
 }
 
-/// `value` shifted right by `by`, read signed, in a result `width` wide: a
-/// shift by the width or more leaves the sign under an arithmetic shift of
-/// a signed operand and zero otherwise (IEEE 1364-2005 §5.5.1).
-fn shift(value: i128, by: i128, width: u32, signed: bool, arithmetic: bool) -> Number {
-    let int = |bits: i128| Number::Int {
-        bits: bits & mask(width),
-        width,
-        signed,
-    };
-    if by < 0 || by >= width as i128 {
-        return int(if arithmetic && signed && value < 0 {
-            -1
-        } else {
-            0
-        });
+fn whole(design: &Design, object: ObjectId) -> Vec<NetBit> {
+    let width = design.r#type(design.object(object).ty).width().unwrap_or(1);
+    (0..width).map(|bit| (object, bit)).collect()
+}
+
+/// The bits an expression names, the least significant one first.
+fn bits_of(design: &Design, expr: ExprId) -> Option<Vec<NetBit>> {
+    match &design.expr(expr).kind {
+        ExprKind::Ref(object) => Some(whole(design, *object)),
+        ExprKind::Concat(parts) => {
+            let mut bits = Vec::new();
+            for part in parts.iter().rev() {
+                bits.extend(bits_of(design, *part)?);
+            }
+            Some(bits)
+        }
+        ExprKind::Select { base, select } => {
+            let ExprKind::Ref(object) = design.expr(*base).kind else {
+                return None;
+            };
+            let all = whole(design, object);
+            let ty = design.r#type(design.object(object).ty);
+            let range = ty.select_range()?;
+            let unit = i64::try_from(all.len() as u128 / range.size()).ok()?;
+            let index = |expr: ExprId| constant_index(design, expr);
+            let up = if range.left >= range.right { 1 } else { -1 };
+            let place = |index: i64| (index - range.right) * up;
+            let (first, last) = match select {
+                Select::Bit(bit) => (index(*bit)?, index(*bit)?),
+                Select::Part { left, right } => (index(*left)?, index(*right)?),
+                Select::Up { base, width } => {
+                    let base = index(*base)?;
+                    (base, base.checked_add(index(*width)? - 1)?)
+                }
+                Select::Down { base, width } => {
+                    let base = index(*base)?;
+                    (base, base.checked_sub(index(*width)? - 1)?)
+                }
+            };
+            let low = place(first).min(place(last));
+            let high = place(first).max(place(last));
+            let start = usize::try_from(low.checked_mul(unit)?).ok()?;
+            let end = usize::try_from((high + 1).checked_mul(unit)?).ok()?;
+            all.get(start..end).map(<[NetBit]>::to_vec)
+        }
+        _ => None,
     }
-    if arithmetic && signed {
-        int(value >> by)
+}
+
+/// An index of a connection that is a literal or a parameter.
+fn constant_index(design: &Design, expr: ExprId) -> Option<i64> {
+    let value = match &design.expr(expr).kind {
+        ExprKind::Const(value) => value,
+        ExprKind::Ref(object) => match &design.object(*object).kind {
+            ObjKind::Param {
+                value: Some(value), ..
+            } => value,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let Const::Int { value, signed } = value else {
+        return None;
+    };
+    let bits = value.to_u128()?;
+    let width = value.width();
+    if *signed && (1..128).contains(&width) && bits >> (width - 1) != 0 {
+        i64::try_from(bits as i128 - (1i128 << width)).ok()
     } else {
-        int((value & mask(width)) >> by)
+        i64::try_from(bits).ok()
     }
 }

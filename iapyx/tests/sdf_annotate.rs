@@ -444,12 +444,27 @@ fn setuphold_annotates_both_limits_and_its_conditions_match() {
 
     let found = annotate(
         &design,
-        &file(U, "", "(SETUPHOLD d (posedge clk) (11) (21) (SCOND en) (CCOND en))\n  (SETUPHOLD d (posedge clk) (-30) (20))"),
+        &file(
+            U,
+            "",
+            "(SETUPHOLD d (posedge clk) (11) (21) (SCOND en) (CCOND en))",
+        ),
         top,
         Corner::Typ,
     );
     // `SCOND` and `CCOND` match the timestamp and timecheck conditions of
-    // the second check; a sum that is not positive is reported and kept.
+    // the second check alone.
+    assert_eq!(found.warnings, []);
+    assert_eq!(found.check(first).limits, [Some(1_000), Some(2_000)]);
+    assert_eq!(found.check(second).limits, [Some(11_000), Some(21_000)]);
+
+    let found = annotate(
+        &design,
+        &file(U, "", "\n  (SETUPHOLD d (posedge clk) (-30) (20))"),
+        top,
+        Corner::Typ,
+    );
+    // A sum that is not positive is reported and kept.
     let found_warnings = warnings(&found);
     assert_eq!(found_warnings.len(), 1);
     assert_eq!(found_warnings[0].0, 5);
@@ -578,7 +593,7 @@ fn a_wrong_instance_a_wrong_port_and_a_wrong_condition_warn() {
 /// a `PORT` is a delay at the load alone.
 #[test]
 fn interconnect_matches_its_source_and_its_load() {
-    let design = design("`timescale 1ps/1ps\nmodule drv (output wire y, input wire a);\n    assign y = a;\n    specify (a => y) = (0); endspecify\nendmodule\nmodule ld (input wire b, input wire clk);\n    specify $setup(b, posedge clk, 0); endspecify\nendmodule\nmodule top;\n    wire y, b, clk, a;\n    drv d (.y(y), .a(a));\n    ld l (.b(b), .clk(clk));\nendmodule\n");
+    let design = design("`timescale 1ps/1ps\nmodule drv (output wire y, input wire a);\n    assign y = a;\n    specify (a => y) = (0); endspecify\nendmodule\nmodule ld (input wire b, input wire clk);\n    specify $setup(b, posedge clk, 0); endspecify\nendmodule\nmodule top;\n    wire y, b, clk, a;\n    drv d (.y(y), .a(a));\n    ld l (.b(y), .clk(clk));\nendmodule\n");
     let top = instance(&design, "top");
     let d = instance(&design, "top.d");
     let l = instance(&design, "top.l");
@@ -603,12 +618,14 @@ fn interconnect_matches_its_source_and_its_load() {
         object: design
             .lookup(design.instance(d).scope.unwrap(), "y")
             .unwrap(),
+        select: None,
     };
     let l_b = iapyx::sdf::PortRef {
         instance: l,
         object: design
             .lookup(design.instance(l).scope.unwrap(), "b")
             .unwrap(),
+        select: None,
     };
     let between = found
         .interconnects
@@ -691,12 +708,215 @@ fn pulse_limits_come_from_pathpulse_percent_and_delvals() {
         Corner::Typ,
     );
     assert_eq!(found.warnings, []);
-    assert_eq!(
-        found.path(simple).percent,
-        Some((50 * 10i64.pow(15), 75 * 10i64.pow(15)))
-    );
+    let percent = |value: i64| [Some(value * 10i64.pow(15)); 12];
+    assert_eq!(found.path(simple).reject_percent, percent(50));
+    assert_eq!(found.path(simple).error_percent, percent(75));
     assert_eq!(found.path(simple).reject, [None; 12]);
 }
+/// The design and its instance `top.u`, a `gate` with the body given.
+fn gate(body: &str) -> (Design, InstanceId, InstanceId) {
+    let design = design(&format!(
+        "`timescale 1ps/1ps\nmodule gate (output wire [1:0] y, input wire [1:0] a, input wire en);\n\
+         {body}\nendmodule\n\
+         module top; wire [1:0] y, a; wire en; gate u (.y(y), .a(a), .en(en)); endmodule\n"
+    ));
+    let top = instance(&design, "top");
+    let u = instance(&design, "top.u");
+    (design, top, u)
+}
+
+fn delays(design: &Design, top: InstanceId, sdf: &str, corner: Corner) -> iapyx::sdf::Annotation {
+    let file = read_clean(&format!(
+        "(DELAYFILE (SDFVERSION \"3.0\") (DIVIDER .) (TIMESCALE 1ps)\n\
+         (CELL (CELLTYPE \"gate\") (INSTANCE u)\n{sdf}))\n"
+    ));
+    annotate(design, &file, top, corner)
+}
+
+/// The design's delays are the values of the constant evaluator (IEEE
+/// 1364-2005 §5): a system function, an unknown bit and a `min:typ:max`
+/// specparam.
+#[test]
+fn design_delays_are_the_constant_evaluators() {
+    let (design, top, u) = gate(
+        "specify specparam M = 1:2:3; (a[0] => y[0]) = $clog2(16); \
+         (a[1] => y[1]) = 4'b1x01; (en => y[0]) = M + 1; endspecify",
+    );
+    for (corner, expected) in [(Corner::Min, 2_000), (Corner::Max, 4_000)] {
+        let found = delays(&design, top, "", corner);
+        assert_eq!(found.path(path(&design, u, "(a[0]")).delay[T], Some(4_000));
+        assert_eq!(found.path(path(&design, u, "(a[1]")).delay[T], None);
+        assert_eq!(found.path(path(&design, u, "(en")).delay[T], Some(expected));
+    }
+}
+
+/// IEEE 1364-2001 §16.2.3: a delay that is an annotated specparam takes its
+/// new value; one computed from it is reported as not re-evaluated.
+#[test]
+fn a_label_reaches_the_delays_that_read_the_specparam() {
+    let (design, top, u) = gate(
+        "specify specparam D = 1; specparam E = D; (a[0] => y[0]) = D; \
+         (a[1] => y[1]) = D * 2; (en => y[0]) = E; endspecify",
+    );
+    let found = delays(&design, top, "(LABEL (ABSOLUTE (D (5))))", Corner::Typ);
+    assert_eq!(found.path(path(&design, u, "(a[0]")).delay[T], Some(5_000));
+    assert_eq!(found.path(path(&design, u, "(a[1]")).delay[T], None);
+    assert_eq!(found.path(path(&design, u, "(en")).delay[T], None);
+    assert_eq!(found.warnings.len(), 2, "{:?}", warnings(&found));
+
+    // An explicit delay wins over the label.
+    let found = delays(
+        &design,
+        top,
+        "(DELAY (ABSOLUTE (IOPATH a[0] y[0] (9)))) (LABEL (ABSOLUTE (D (5))))",
+        Corner::Typ,
+    );
+    assert_eq!(found.path(path(&design, u, "(a[0]")).delay[T], Some(9_000));
+}
+
+/// A selected terminal matches the paths that share a bit with it, and a
+/// `COND` the condition as the source spells it (SDF 3.0 §3-20).
+#[test]
+fn selects_and_conditions_match_as_written() {
+    let (design, top, u) = gate(
+        "specify (a[0] => y[0]) = 1; (a[1] => y[1]) = 2; \
+         if (en == 1'b1) (en => y[1]) = 3; endspecify",
+    );
+    let found = delays(
+        &design,
+        top,
+        "(DELAY (ABSOLUTE (IOPATH a[0] y[0] (10)) (COND en == 1'b1 (IOPATH en y[1] (30)))))",
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings, []);
+    assert_eq!(found.path(path(&design, u, "(a[0]")).delay[T], Some(10_000));
+    assert_eq!(found.path(path(&design, u, "(a[1]")).delay[T], Some(2_000));
+    assert_eq!(found.path(path(&design, u, "if")).delay[T], Some(30_000));
+
+    let found = delays(
+        &design,
+        top,
+        "(DELAY (ABSOLUTE (IOPATH a[2] y[0] (10))))",
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings.len(), 1);
+    assert!(found.warnings[0].message.contains("a[2]"));
+}
+
+/// IEEE 1364-2001 Table 63: the first port of `RECOVERY`, `REMOVAL` and
+/// `RECREM` is the control signal, the reference event of the check.
+#[test]
+fn recovery_removal_and_recrem_match_the_control_first() {
+    let design = design(
+        "`timescale 1ps/1ps\nmodule gate (input wire rst, input wire clk);\n\
+         specify $recovery(posedge rst, posedge clk, 1); $removal(posedge rst, posedge clk, 2); \
+         $recrem(posedge rst, posedge clk, 3, 4); endspecify\nendmodule\n\
+         module top; wire rst, clk; gate u (.rst(rst), .clk(clk)); endmodule\n",
+    );
+    let top = instance(&design, "top");
+    let u = instance(&design, "top.u");
+    let found = delays(
+        &design,
+        top,
+        "(TIMINGCHECK (RECOVERY (posedge rst) (posedge clk) (10)) \
+         (REMOVAL (posedge rst) (posedge clk) (20)))",
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings, []);
+    let limits =
+        |found: &iapyx::sdf::Annotation, text| found.check(check(&design, u, text)).limits.clone();
+    assert_eq!(limits(&found, "$recovery"), [Some(10_000)]);
+    assert_eq!(limits(&found, "$removal"), [Some(20_000)]);
+    assert_eq!(limits(&found, "$recrem"), [Some(10_000), Some(20_000)]);
+
+    let found = delays(
+        &design,
+        top,
+        "(TIMINGCHECK (RECREM (posedge rst) (posedge clk) (30) (40)))",
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings, []);
+    assert_eq!(limits(&found, "$recrem"), [Some(30_000), Some(40_000)]);
+}
+
+/// SDF 3.0 §3-22: an `INTERCONNECT` joins two ports of one net, a wire
+/// starts with no delay, and a `NETDELAY` names a net.
+#[test]
+fn an_interconnect_follows_the_connections_of_the_design() {
+    let design = design(
+        "`timescale 1ps/1ps\nmodule gate (output wire y, input wire a);\n\
+         parameter P = 1; assign y = a;\nendmodule\n\
+         module mid (input wire [1:0] in); gate g (.y(), .a(in[1])); endmodule\n\
+         module top; wire [1:0] w; wire other;\n\
+         gate d (.y(w[1]), .a(other)); gate e (.y(w[0]), .a(other));\n\
+         mid m (.in(w)); endmodule\n",
+    );
+    let top = instance(&design, "top");
+    let run = |delays: &str| {
+        let file = read_clean(&format!(
+            "(DELAYFILE (SDFVERSION \"3.0\") (DIVIDER .) (TIMESCALE 1ps)\n\
+             (CELL (CELLTYPE \"top\") (INSTANCE)\n(DELAY {delays})))\n"
+        ));
+        annotate(&design, &file, top, Corner::Typ)
+    };
+    let found = run("(INCREMENT (INTERCONNECT d.y m.g.a (5)))");
+    assert_eq!(found.warnings, []);
+    assert_eq!(found.interconnects[0].delay[T], Some(5_000));
+
+    for wrong in [
+        "(ABSOLUTE (INTERCONNECT e.y m.g.a (5)))",
+        "(ABSOLUTE (INTERCONNECT d.y e.a (5)))",
+        "(ABSOLUTE (NETDELAY d.P (5)))",
+    ] {
+        let found = run(wrong);
+        assert_eq!(found.warnings.len(), 1, "{wrong}");
+        assert_eq!(found.counts.interconnect + found.counts.net_delay, 0);
+    }
+}
+
+/// SDF 3.0 §3-17: an empty slot keeps its limit, and a limit given to one
+/// transition leaves the percentages of the others; an empty value is
+/// neither a single number nor a triple (§3-18).
+#[test]
+fn pulse_limits_are_independent() {
+    let (design, top, u) = gate("specify (en => y[0]) = 1; endspecify");
+    let found = delays(
+        &design,
+        top,
+        "(DELAY (ABSOLUTE (IOPATH en y[0] ((10) (2) (3))) (IOPATH en y[0] ((10) () (4)))))",
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings, []);
+    let timing = found.path(path(&design, u, "(en"));
+    assert_eq!(
+        (timing.reject[T], timing.error[T]),
+        (Some(2_000), Some(4_000))
+    );
+
+    let found = delays(
+        &design,
+        top,
+        "(DELAY (PATHPULSEPERCENT en y[0] (50) (75)) (ABSOLUTE (IOPATH en y[0] ((10) (2) ()) ())))",
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings, []);
+    let timing = found.path(path(&design, u, "(en"));
+    assert_eq!(
+        (timing.reject_percent[T], timing.reject[T]),
+        (None, Some(2_000))
+    );
+    assert!(timing.error_percent[T].is_some());
+    assert!(timing.reject_percent[F].is_some());
+
+    let found = delays(
+        &design,
+        top,
+        "(DELAY (ABSOLUTE (IOPATH en y[0] (1:2:3) ())))",
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings, []);
+}
+
 /// A keyword counted in the text of a file by its opening parenthesis and
 /// the character after it, independent of the reader and of the annotator.
 fn keyword_count(text: &str, keyword: &str) -> usize {
