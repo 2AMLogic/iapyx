@@ -49,12 +49,12 @@ terminal.
 | `nmos`, `pmos` (§7.5) | output, data, control | none: the data's strength passes, supply as strong |
 | `rnmos`, `rpmos` (§7.5) | output, data, control | none: the data's strength is reduced |
 | `cmos`, `rcmos` (§7.7) | output, data, n-type control, p-type control | as `nmos` and `pmos`; an `nmos` and a `pmos` in parallel |
-| `pullup`, `pulldown` (§7.8) | one output | a pull by default; the one strength the instance names |
+| `pullup`, `pulldown` (§7.8) | one or more outputs, no input | a pull by default; the one strength the instance names |
 | `tran`, `tranif0`, `tranif1`, `rtran`, `rtranif0`, `rtranif1` (§7.6) | — | not evaluated: no output terminal |
 
-A `pullup` or a `pulldown` has one output per instance: `pullup (a), (b);`
-is two instances and elaboration lowers each to a process of its own, so the
-caller evaluates each and gets one `Scalar`.
+Elaboration accepts `pullup p(a, b);`, one instance of two outputs, as
+Icarus Verilog does: every terminal takes the same drive. `pullup (a), (b);`
+is two instances, which the caller evaluates one at a time.
 
 ## Rules
 
@@ -108,9 +108,9 @@ PATH="$PWD/tools/oracle:$PATH" IAPYX_REQUIRE_ORACLES=1 \
 |---|---|---|
 | Logic gates at arities one to four, `buf` and `not` with three outputs, `pullup` and `pulldown`, every four-state tuple of four inputs | Icarus Verilog 13.0 | 256 tuples, 32 outputs each, 0 mismatches |
 | The same on every binary tuple | both references | 16 tuples, 0 mismatches, 0 reference disagreements |
-| Every `bufif` and `notif` table under three drives, `nmos` and `pmos` over data of every writable strength, every `cmos` tuple over data of every writable strength | Icarus Verilog 13.0 | 552 nets, 0 mismatches |
+| Every `bufif` and `notif` table under three drives, `nmos` and `pmos` over data of every writable strength, every `cmos` tuple over data of every writable strength | Icarus Verilog 13.0 | 576 nets, 0 mismatches |
 | Three-state gates and switches on a net a pull or weak assignment drives as well; switches also against a chain of `rnmos` at pull, weak, medium and small | Icarus Verilog 13.0 | 2776 nets, 0 mismatches |
-| `pullup` and `pulldown` at every strength, alone and against each other | Icarus Verilog 13.0 | 26 nets, 0 mismatches |
+| `pullup` and `pulldown` at every strength, alone and against each other, and one instance of three terminals of each | Icarus Verilog 13.0 | 38 nets, 0 mismatches |
 
 ### Reference limitations
 

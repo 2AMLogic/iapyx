@@ -349,7 +349,13 @@ impl Fixture {
 
     /// A pull source on a net of its own.
     fn pull(&mut self, kind: GateKind, drive: Option<Drive>) {
-        let id = self.cases.len();
+        self.pull_terminals(kind, drive, 1);
+    }
+
+    /// One `pullup` or `pulldown` instance of `count` terminals, a case for
+    /// each of them.
+    fn pull_terminals(&mut self, kind: GateKind, drive: Option<Drive>, count: usize) {
+        let first = self.cases.len();
         let strength = drive.map_or_else(String::new, |d| {
             let (side, level) = if kind == GateKind::Pullup {
                 ("1", d.strength1)
@@ -358,13 +364,25 @@ impl Fixture {
             };
             format!(" ({}{side})", level.as_str())
         });
-        let hdl = format!("  {}{} (y{id});\n", kind.name(), strength);
-        let output = evaluate(kind, drive, &[HIGH_Z])[0];
-        self.cases.push(Case {
-            hdl,
-            expected: net_text(&[output]),
-            iverilog_differs: None,
-        });
+        let nets = (first..first + count)
+            .map(|id| format!("y{id}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let outputs = evaluate(kind, drive, &vec![HIGH_Z; count]);
+        assert_eq!(outputs.len(), count, "{} terminals", kind.name());
+        for (terminal, output) in outputs.into_iter().enumerate() {
+            // The instance is written once, with its first terminal's case.
+            let hdl = if terminal == 0 {
+                format!("  {}{} u{first}({nets});\n", kind.name(), strength)
+            } else {
+                String::new()
+            };
+            self.cases.push(Case {
+                hdl,
+                expected: net_text(&[output]),
+                iverilog_differs: None,
+            });
+        }
     }
 
     /// The evaluator's output of an instance from its input terminals.
@@ -462,8 +480,8 @@ fn run_verilator(dir: &Scratch, name: &str, source: &str) -> String {
     )
 }
 
-fn unknown(control: &str) -> bool {
-    matches!(control, "d_x" | "d_z")
+fn unknown(net: &str) -> bool {
+    matches!(net, "d_x" | "d_z")
 }
 
 /// The strength tables: every `bufif` and `notif` data and control pair
@@ -485,7 +503,8 @@ fn strength_fixture() -> Fixture {
             for (data, scalar) in data[..4].iter().chain(&data[8..10]) {
                 for (control, control_scalar) in &controls {
                     let differs = (matches!(kind, GateKind::Notif0 | GateKind::Notif1)
-                        && unknown(control))
+                        && unknown(control)
+                        && !unknown(data))
                     .then_some(Difference::NotifUnknownControlPrintsX);
                     fixture.gate(
                         kind,
@@ -771,6 +790,21 @@ fn pull_sources_match_icarus_verilog() {
     for level in levels {
         fixture.pull(GateKind::Pullup, Some(Drive::new(Strength::HighZ, level)));
         fixture.pull(GateKind::Pulldown, Some(Drive::new(level, Strength::HighZ)));
+    }
+    // One instance with several terminals drives each of them.
+    for (kind, drive) in [
+        (GateKind::Pullup, None),
+        (GateKind::Pulldown, None),
+        (
+            GateKind::Pullup,
+            Some(Drive::new(Strength::HighZ, Strength::Weak)),
+        ),
+        (
+            GateKind::Pulldown,
+            Some(Drive::new(Strength::Weak, Strength::HighZ)),
+        ),
+    ] {
+        fixture.pull_terminals(kind, drive, 3);
     }
     for up in levels {
         for down in levels {

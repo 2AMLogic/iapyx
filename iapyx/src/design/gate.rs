@@ -22,13 +22,13 @@
 //! | `bufif0`, `bufif1`, `notif0`, `notif1` | output, data, control (§7.4) |
 //! | `nmos`, `pmos`, `rnmos`, `rpmos` | output, data, control (§7.5) |
 //! | `cmos`, `rcmos` | output, data, n-type control, p-type control (§7.7) |
-//! | `pullup`, `pulldown` | one output (§7.8) |
+//! | `pullup`, `pulldown` | one or more outputs, no input (§7.8) |
 //!
-//! Every output of a `buf` or a `not` is the same drive: the function
-//! returns one [`Scalar`] per output terminal and all are equal. A `pullup`
-//! or a `pulldown` has one output per instance; `pullup (a), (b);` is two
-//! instances, and elaboration lowers each to a process of its own, so the
-//! caller evaluates each and gets one [`Scalar`]. An instance with too few
+//! Every output of a `buf`, a `not`, a `pullup` or a `pulldown` is the same
+//! drive: the function returns one [`Scalar`] per output terminal and all
+//! are equal. Elaboration accepts `pullup p(a, b);`, one instance of two
+//! outputs, as Icarus Verilog does; `pullup (a), (b);` is two instances,
+//! which the caller evaluates one at a time. An instance with too few
 //! terminals, or a fixed-terminal primitive with the wrong count, evaluates
 //! to nothing: elaboration reports the instance, and the evaluator never
 //! indexes past what it is given.
@@ -183,15 +183,12 @@ pub fn evaluate(kind: GateKind, drive: Option<Drive>, terminals: &[Scalar]) -> V
         | GateKind::Rtranif0
         | GateKind::Rtranif1 => Vec::new(),
         GateKind::Pullup | GateKind::Pulldown => {
-            if count < 1 {
-                return Vec::new();
-            }
             let value = if kind == GateKind::Pullup {
                 Bit::One
             } else {
                 Bit::Zero
             };
-            vec![Scalar::new(value, drive.unwrap_or(Drive::PULL))]
+            vec![Scalar::new(value, drive.unwrap_or(Drive::PULL)); count]
         }
         GateKind::Buf | GateKind::Not => {
             if count < 2 {
@@ -1110,6 +1107,28 @@ mod tests {
                 side(evaluate(GateKind::Pulldown, Some(down), &[HIGH_Z])[0]),
                 strength
             );
+        }
+    }
+
+    #[test]
+    fn a_pull_instance_drives_every_terminal() {
+        for (kind, value, default) in [
+            (GateKind::Pullup, Bit::One, Drive::PULL),
+            (GateKind::Pulldown, Bit::Zero, Drive::PULL),
+        ] {
+            let named = if kind == GateKind::Pullup {
+                Drive::new(Strength::HighZ, Strength::Weak)
+            } else {
+                Drive::new(Strength::Weak, Strength::HighZ)
+            };
+            for (drive, expected) in [(None, default), (Some(named), named)] {
+                for count in 0..=3 {
+                    assert_eq!(
+                        evaluate(kind, drive, &vec![HIGH_Z; count]),
+                        vec![Scalar::new(value, expected); count]
+                    );
+                }
+            }
         }
     }
 

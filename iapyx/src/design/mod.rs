@@ -283,7 +283,7 @@ impl GateKind {
     /// connected to something that takes a value.
     pub fn outputs(self) -> (usize, Option<usize>) {
         match self {
-            GateKind::Buf | GateKind::Not => (1, None),
+            GateKind::Buf | GateKind::Not | GateKind::Pullup | GateKind::Pulldown => (1, None),
             GateKind::Tran
             | GateKind::Tranif0
             | GateKind::Tranif1
