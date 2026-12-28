@@ -926,7 +926,7 @@ impl Evaluator<'_> {
     /// declarations alone, and a selection they do not resolve ends the
     /// search: the read of the whole path reports it.
     fn packed_selection(&self, path: &ast::PathExpr) -> bool {
-        let names = self.path_binding_names(path.syntax());
+        let names = self.path_binding_names(path.syntax(), None);
         let Some((len, Binding::Value { mut ty, .. })) = self.lookup_path_binding(&names, false)
         else {
             return false;
