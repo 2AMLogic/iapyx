@@ -19,6 +19,7 @@ impl UnitTiming {
         root: &SyntaxNode,
         file: usize,
         diagnostics: &mut Vec<Diagnostic>,
+        precisions: &mut Vec<Scale>,
     ) -> Self {
         let mut scale = None;
         let mut directives = Vec::new();
@@ -34,6 +35,7 @@ impl UnitTiming {
                 Some("`timescale") => {
                     let text = words.collect::<Vec<_>>().join(" ");
                     if let Some(parsed) = parse_time_scale(&text) {
+                        precisions.push(parsed.precision);
                         scale = Some(parsed);
                     } else {
                         let message = if text.is_empty() {
@@ -52,6 +54,15 @@ impl UnitTiming {
             }
             directives.push((range.start.as_u32(), scale));
         }
+        // Every declaration counts for the global precision (IEEE 1800-2017
+        // §3.14.3), also one a later one of its scope replaces.
+        precisions.extend(
+            root.descendants()
+                .filter_map(TimeunitDecl::cast)
+                .filter(|decl| decl.keyword() != Some("timeunit") || decl.precision().is_some())
+                .filter_map(|decl| time_rules::declare(None, &decl).ok())
+                .map(|scale| scale.precision),
+        );
         let mut scale = None;
         for node in root.child_nodes(MODULE_ITEM) {
             if let Item::Timeunit(decl) = Item::from_node(node) {

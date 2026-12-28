@@ -521,15 +521,21 @@ sequence.
   declarations. Elaboration still reports the interface as not fully
   elaborated, and modports and interface ports are not there.
 - Only a generate block is `vpiGenScope`.
-- Nets are `vpiNet` and net arrays `vpiNetArray`. `reg` and `logic` are
+- Four-state vector nets are `vpiNet` and net arrays `vpiNetArray`. A net of
+  `integer`, `int`, `byte`, `shortint`, `longint`, `real` or `realtime` is
+  `vpiIntegerNet`, `vpiIntNet`, `vpiByteNet`, `vpiShortIntNet`,
+  `vpiLongIntNet` or `vpiRealNet`. IEEE 1800-2017 §6.7.1 allows only the
+  `integer` one of these without a `nettype`; elaboration accepts the rest.
+  The numbers of those that IEEE 1800-2017 does not list are the ones in the
+  `sv_vpi_user.h` cocotb 2.1.0 ships. `reg` and `logic` are
   `vpiReg`, the number `vpiLogicVar` shares; `bit`, the integer types, `real`,
   `realtime` and `string` have their own variable types. A variable with
   unpacked dimensions is `vpiRegArray` (IEEE 1800-2017 §37.10 detail 4).
 - The design keeps a structure, union or enumeration as its bits, so one is
   reported by its element type and not as `vpiStructVar` or `vpiEnumVar`.
 - No type is reported for a program, a user-defined primitive, a block of
-  statements, a task or function, an event, a specparam, or a `time` or
-  `shortreal` variable. Each can still be found by name, its type is
+  statements, a task or function, an event, a specparam, a type parameter, a
+  `time` or `shortreal` variable or net, or a `bit` net. Each can still be found by name, its type is
   `Unavailable::Unsupported`, and no iteration yields it. A variable in a
   block of statements is therefore reached by name only.
 
@@ -539,8 +545,9 @@ sequence.
 of its element. `vpiRange` yields the unpacked dimensions of an array and
 else the packed ones; the direct bounds are the first of these, and for an
 integer type, which declares none, those of its bits. The design-wide
-precision is the finest of the instances, and 1 ps when none has a time
-scale.
+precision is the finest that any `` `timescale ``, `timeunit` or
+`timeprecision` of the sources gives (IEEE 1800-2017 §3.14.3), and 1 ps when
+none does.
 
 **Where Icarus Verilog 13.0 differs**, seen with a VPI application on
 2026-12-28; the lookup follows the standard.

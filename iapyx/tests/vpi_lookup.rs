@@ -304,7 +304,7 @@ fn types_and_properties_follow_the_declarations() {
 }
 
 #[test]
-fn precision_is_the_finest_of_the_instances() {
+fn precision_is_the_finest_the_sources_declare() {
     let precision = |text: &str| Lookup::new(&design(text)).time_precision();
     let mixed = "`timescale 1us/10ns\nmodule a; endmodule\n\
                  `timescale 1ns/100fs\nmodule b; endmodule\n\
@@ -312,6 +312,20 @@ fn precision_is_the_finest_of_the_instances() {
     assert_eq!(precision(mixed), -13);
     let tens = "`timescale 1us/10ns\nmodule top; endmodule\n";
     assert_eq!(precision(tens), -8);
+    // A declaration no instance keeps counts too (§3.14.3).
+    let unit = "timeunit 1ns/1fs;\nmodule top; timeunit 1ns/1ns; endmodule\n";
+    assert_eq!(precision(unit), -15);
+    let top = design(unit);
+    assert_eq!(
+        top.instances()[0]
+            .time_scale
+            .unwrap()
+            .precision
+            .femtoseconds(),
+        1_000_000
+    );
+    let unused = "`timescale 1ns/1fs\n`timescale 1ns/1ns\nmodule top; endmodule\n";
+    assert_eq!(precision(unused), -15);
     // With no time scale anywhere, the default of the implementation.
     assert_eq!(precision("module top; endmodule\n"), -12);
 }
@@ -371,5 +385,70 @@ fn every_reported_type_is_in_the_table_of_the_vpi_document() {
             let cell = format!("`{}`", kind.name());
             assert!(listed.contains(&cell), "{} is not listed", kind.name());
         }
+    }
+}
+
+#[test]
+fn a_net_is_reported_by_its_data_type() {
+    use ObjectType::*;
+    let design = design(
+        "module top; wire real analog; wire int count; wire integer i; wire byte b; \
+         wire shortint s; wire longint l; wire logic [1:0] v; wire bit two; \
+         endmodule\n",
+    );
+    let lookup = Lookup::new(&design);
+    let top = Some(get(&lookup, "top"));
+    for (name, kind) in [
+        ("analog", RealNet),
+        ("count", IntNet),
+        ("i", IntegerNet),
+        ("b", ByteNet),
+        ("s", ShortIntNet),
+        ("l", LongIntNet),
+        ("v", Net),
+    ] {
+        let found = get(&lookup, &format!("top.{name}"));
+        assert_eq!(lookup.object_type(found), Ok(kind), "{name}");
+        assert_eq!(names(&lookup, top, Relation::Type(kind)), [name]);
+    }
+    let two = get(&lookup, "top.two");
+    assert_eq!(lookup.object_type(two), Err(Unavailable::Unsupported));
+}
+
+#[test]
+fn a_type_parameter_is_no_value_parameter() {
+    let design = design("module top #(parameter type T = int, parameter W = 4) (); endmodule\n");
+    let lookup = Lookup::new(&design);
+    let top = Some(get(&lookup, "top"));
+    let parameter = Relation::Type(ObjectType::Parameter);
+    assert_eq!(names(&lookup, top, parameter), ["W"]);
+    let t = get(&lookup, "top.T");
+    assert_eq!(lookup.object_type(t), Err(Unavailable::Unsupported));
+    assert_eq!(lookup.size(t), Err(Unavailable::Unsupported));
+}
+
+#[test]
+fn lookup_starts_in_a_block_without_a_name() {
+    let design = design(
+        "module top; initial begin int n; begin : child int member; end end \
+         initial begin int n; begin : child int member; end end endmodule\n",
+    );
+    let anonymous: Vec<_> = (0..design.scopes().len() as u32)
+        .map(iapyx::design::ScopeId::from)
+        .filter(|&id| design.scope(id).name.is_empty())
+        .collect();
+    assert_eq!(anonymous.len(), 2);
+    let lookup = Lookup::new(&design);
+    for (id, child) in anonymous
+        .into_iter()
+        .zip(["top.child", "top.unnamedblk2.child"])
+    {
+        let from = Some(Handle::Scope(id));
+        let n = lookup.find(from, "n").unwrap();
+        assert!(lookup.full_name(n).unwrap().ends_with(".n"));
+        assert_eq!(lookup.find(from, "child"), Some(get(&lookup, child)));
+        let member = get(&lookup, &format!("{child}.member"));
+        assert_eq!(lookup.find(from, "child.member"), Some(member));
+        assert_eq!(lookup.find(from, "missing"), None);
     }
 }

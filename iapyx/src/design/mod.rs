@@ -603,6 +603,8 @@ pub struct Design {
     instances: Vec<Instance>,
     scopes: Vec<Scope>,
     block_segments: HashMap<ScopeId, usize>,
+    /// The finest time precision the sources declare or an instance has.
+    time_precision: Option<Scale>,
     objects: Vec<Object>,
     types: Vec<Type>,
     exprs: Vec<Expr>,
@@ -670,6 +672,7 @@ impl Builder {
                 instances: Vec::new(),
                 scopes: Vec::new(),
                 block_segments: HashMap::new(),
+                time_precision: None,
                 objects: Vec::new(),
                 types: Vec::new(),
                 exprs: Vec::new(),
@@ -951,6 +954,17 @@ impl Builder {
     /// Gives an instance the time scale its delays are read in.
     pub fn set_time_scale(&mut self, instance: InstanceId, scale: Option<TimeScale>) {
         self.design.instances[instance.index()].time_scale = scale;
+        if let Some(scale) = scale {
+            self.declare_time_precision(scale.precision);
+        }
+    }
+
+    /// Takes a time precision into the design-wide one, which is the finest.
+    pub fn declare_time_precision(&mut self, precision: Scale) {
+        let finest = &mut self.design.time_precision;
+        if finest.is_none_or(|finest| precision.femtoseconds() < finest.femtoseconds()) {
+            *finest = Some(precision);
+        }
     }
 
     pub fn design(&self) -> &Design {
@@ -965,6 +979,14 @@ impl Builder {
 impl Design {
     pub fn sources(&self) -> &Sources {
         &self.sources
+    }
+
+    /// The global time precision: the finest of the precisions the
+    /// `` `timescale `` directives and the `timeunit` and `timeprecision`
+    /// declarations give, and of those of the instances (IEEE 1800-2017
+    /// §3.14.3). `None` when nothing gives one.
+    pub fn time_precision(&self) -> Option<Scale> {
+        self.time_precision
     }
 
     /// The user-defined primitives of the design, in the order they were
@@ -1304,7 +1326,12 @@ impl Design {
     /// Finds an instance, scope or object by a hierarchical name that starts
     /// in `scope` and goes down from it.
     pub fn find_in(&self, scope: ScopeId, path: &str) -> Option<Found> {
-        self.find(&format!("{}.{path}", self.container_path(scope)))
+        self.walk(Found::Scope(scope), &path_segments(path)?)
+            .or_else(|| {
+                // A path through an `unnamedblk<n>` segment.
+                let path = format!("{}.{path}", self.container_path(scope));
+                self.find_by_path(&path_segments(&path)?)
+            })
     }
 
     /// Finds a scope or an object by the path `scope_path` writes for it
@@ -1336,7 +1363,11 @@ impl Design {
             .iter()
             .copied()
             .find(|root| first.matches_local_name(&self.instance(*root).name))?;
-        let mut found = Found::Instance(root);
+        self.walk(Found::Instance(root), rest)
+    }
+
+    /// Goes down from `found` by one segment at a time.
+    fn walk(&self, mut found: Found, rest: &[PathSegment<'_>]) -> Option<Found> {
         for (index, segment) in rest.iter().enumerate() {
             let scope = match found {
                 Found::Instance(instance) => self.instance(instance).scope?,
@@ -1353,16 +1384,8 @@ impl Design {
                 })
             {
                 found = Found::Instance(child);
-            } else if let Some((id, _)) = self.scopes.iter().enumerate().find(|(id, candidate)| {
-                // A scope without a name is no segment of a path, so what
-                // it holds is named through the scope around it, as
-                // `scope_path` writes it. Of several of one name the one
-                // that owns the plain path is the one this path names.
-                segment.matches_local_name(&candidate.name)
-                    && self.named_parent(candidate.parent) == Some(scope)
-                    && !self.block_segments.contains_key(&ScopeId::from(*id as u32))
-            }) {
-                found = Found::Scope(ScopeId::from(id as u32));
+            } else if let Some(child) = self.child_scope(scope, segment) {
+                found = Found::Scope(child);
             } else if index + 1 == rest.len() && segment.index.is_none() {
                 return self.lookup(scope, segment.identifier).map(Found::Object);
             } else {
@@ -1370,6 +1393,39 @@ impl Design {
             }
         }
         Some(found)
+    }
+
+    /// The scope `segment` names in `scope`. A scope without a name is no
+    /// segment of a path, so what it holds is named through the scope around
+    /// it, as `scope_path` writes it. Of several of one name a named scope
+    /// takes the one that owns the plain path; a scope without a name, which
+    /// only [`Self::find_in`] starts from, takes its own.
+    fn child_scope(&self, scope: ScopeId, segment: &PathSegment<'_>) -> Option<ScopeId> {
+        let anonymous = self.scope(scope).name.is_empty();
+        let named = || {
+            (0..self.scopes.len() as u32)
+                .map(ScopeId::from)
+                .filter(|&id| segment.matches_local_name(&self.scope(id).name))
+        };
+        if anonymous {
+            if let Some(id) = named().find(|&id| self.scope(id).parent == Some(scope)) {
+                return Some(id);
+            }
+        }
+        named().find(|&id| {
+            let mut parent = self.scope(id).parent;
+            while let Some(above) = parent {
+                if above == scope {
+                    return anonymous || !self.block_segments.contains_key(&id);
+                }
+                let above = self.scope(above);
+                if !above.name.is_empty() {
+                    break;
+                }
+                parent = above.parent;
+            }
+            false
+        })
     }
 
     /// The nearest scope with a name, from `scope` outward.

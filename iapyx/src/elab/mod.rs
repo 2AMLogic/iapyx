@@ -409,6 +409,9 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         cycle_delays: Vec::new(),
         references: References::default(),
     };
+    for &precision in &hierarchy.time_precisions {
+        elaborator.builder.declare_time_precision(precision);
+    }
     elaborator.run();
     (
         Elaborated {

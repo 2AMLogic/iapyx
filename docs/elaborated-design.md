@@ -38,7 +38,9 @@ order of declaration, because a body is read in two passes: the first
 declares, the second lowers. A hierarchical name resolves to an object of
 any instance, when all are lowered. `Design::find` resolves paths such as
 `top.g[1].u.q` through instance and generate scopes. Use `instance_path`,
-`scope_path` and `object_path` to render names.
+`scope_path` and `object_path` to render names. `Design::time_precision` is
+the global time precision (IEEE 1800-2017 §3.14.3), declarations no
+instance keeps included.
 
 An expression is one of these: a constant, with its value (an integer as
 a four-state vector of the literal's width or a context-sized fill bit, a real, a string's bytes with

@@ -29,8 +29,8 @@ use std::collections::HashMap;
 use std::iter::FusedIterator;
 
 use crate::design::{
-    DefKind, Design, Dim, Direction, Element, Found, GateKind, InstanceId, ObjKind, ObjectId,
-    ScopeId, ScopeKind, TimeScale, Type,
+    Const, DefKind, Design, Dim, Direction, Element, Found, GateKind, InstanceId, ObjKind,
+    ObjectId, Scale, ScopeId, ScopeKind, TimeScale, Type,
 };
 
 /// An object of the design. A handle stays valid as long as its design.
@@ -58,6 +58,12 @@ pub enum ObjectType {
     GenScope,
     Net,
     NetArray,
+    IntegerNet,
+    IntNet,
+    ByteNet,
+    ShortIntNet,
+    LongIntNet,
+    RealNet,
     Reg,
     RegArray,
     BitVar,
@@ -74,7 +80,7 @@ pub enum ObjectType {
 
 impl ObjectType {
     /// Every type, in the order of the declaration.
-    pub const ALL: [ObjectType; 19] = [
+    pub const ALL: [ObjectType; 25] = [
         ObjectType::Module,
         ObjectType::Interface,
         ObjectType::Gate,
@@ -82,6 +88,12 @@ impl ObjectType {
         ObjectType::GenScope,
         ObjectType::Net,
         ObjectType::NetArray,
+        ObjectType::IntegerNet,
+        ObjectType::IntNet,
+        ObjectType::ByteNet,
+        ObjectType::ShortIntNet,
+        ObjectType::LongIntNet,
+        ObjectType::RealNet,
         ObjectType::Reg,
         ObjectType::RegArray,
         ObjectType::BitVar,
@@ -115,6 +127,12 @@ impl ObjectType {
             ObjectType::GenScope => (134, "vpiGenScope"),
             ObjectType::Net => (36, "vpiNet"),
             ObjectType::NetArray => (114, "vpiNetArray"),
+            ObjectType::IntegerNet => (681, "vpiIntegerNet"),
+            ObjectType::IntNet => (530, "vpiIntNet"),
+            ObjectType::ByteNet => (528, "vpiByteNet"),
+            ObjectType::ShortIntNet => (529, "vpiShortIntNet"),
+            ObjectType::LongIntNet => (531, "vpiLongIntNet"),
+            ObjectType::RealNet => (527, "vpiRealNet"),
             // `vpiLogicVar` is the same number.
             ObjectType::Reg => (48, "vpiReg"),
             ObjectType::RegArray => (116, "vpiRegArray"),
@@ -187,7 +205,6 @@ pub struct Lookup<'d> {
     instances: HashMap<ScopeId, Vec<InstanceId>>,
     /// The generate blocks each scope holds, in the order of the design.
     blocks: HashMap<ScopeId, Vec<ScopeId>>,
-    precision: i32,
 }
 
 impl<'d> Lookup<'d> {
@@ -206,18 +223,10 @@ impl<'d> Lookup<'d> {
                 blocks.entry(parent).or_default().push(id);
             }
         }
-        let precision = design
-            .instances()
-            .iter()
-            .filter_map(|instance| instance.time_scale)
-            .map(exponent)
-            .min()
-            .unwrap_or_else(|| exponent(TimeScale::DEFAULT));
         Lookup {
             design,
             instances,
             blocks,
-            precision,
         }
     }
 
@@ -266,8 +275,9 @@ impl<'d> Lookup<'d> {
     }
 
     /// The type of an object. A block of statements, a subroutine, a program,
-    /// a user-defined primitive, an event, a specparam, and a `time` or
-    /// `shortreal` variable have no type the lookup reports.
+    /// a user-defined primitive, an event, a specparam, a type parameter, a
+    /// `time` or `shortreal` variable or net and a `bit` net have no type the
+    /// lookup reports.
     pub fn object_type(&self, handle: Handle) -> Result<ObjectType, Unavailable> {
         match handle {
             Handle::Instance(id) => match self.def_kind(id) {
@@ -285,9 +295,13 @@ impl<'d> Lookup<'d> {
                 let ty = self.design.r#type(object.ty);
                 let array = !ty.unpacked.is_empty();
                 match object.kind {
+                    ObjKind::Param {
+                        value: Some(Const::Type(_)),
+                        ..
+                    } => Err(Unavailable::Unsupported),
                     ObjKind::Param { .. } => Ok(ObjectType::Parameter),
                     ObjKind::Net(_) if array => Ok(ObjectType::NetArray),
-                    ObjKind::Net(_) => Ok(ObjectType::Net),
+                    ObjKind::Net(_) => net_type(ty.element).ok_or(Unavailable::Unsupported),
                     ObjKind::Var => variable_type(ty.element)
                         .map(|scalar| if array { ObjectType::RegArray } else { scalar })
                         .ok_or(Unavailable::Unsupported),
@@ -371,11 +385,14 @@ impl<'d> Lookup<'d> {
         }
     }
 
-    /// `vpiTimePrecision` with a NULL handle: the finest precision of the
-    /// instances of the design, as a power of ten of a second (IEEE 1800-2017
-    /// §3.14.3).
+    /// `vpiTimePrecision` with a NULL handle: the global time precision of
+    /// [`Design::time_precision`], as a power of ten of a second.
     pub fn time_precision(&self) -> i32 {
-        self.precision
+        exponent(
+            self.design
+                .time_precision()
+                .unwrap_or(TimeScale::DEFAULT.precision),
+        )
     }
 
     /// The direction of a port, from the design; VPI gives it on a `vpiPort`
@@ -415,6 +432,14 @@ impl<'d> Lookup<'d> {
         let ty = self.design.r#type(object.ty);
         match (&object.kind, ty.element) {
             (ObjKind::Event, _) => Err(Unavailable::Inapplicable),
+            // A type parameter holds a type and no data.
+            (
+                ObjKind::Param {
+                    value: Some(Const::Type(_)),
+                    ..
+                },
+                _,
+            ) => Err(Unavailable::Unsupported),
             (_, Element::Error) => Err(Unavailable::Unsupported),
             _ => Ok(ty),
         }
@@ -502,10 +527,28 @@ fn identifier(name: &str) -> String {
     }
 }
 
-/// The precision of a time scale as a power of ten of a second.
-fn exponent(scale: TimeScale) -> i32 {
-    let precision = scale.precision;
+/// A precision as a power of ten of a second.
+fn exponent(precision: Scale) -> i32 {
     precision.unit.exponent() + i32::from(precision.magnitude.ilog10() as u8)
+}
+
+/// The type of a net that is no array.
+fn net_type(element: Element) -> Option<ObjectType> {
+    Some(match element {
+        Element::Logic => ObjectType::Net,
+        Element::Integer => ObjectType::IntegerNet,
+        Element::Int => ObjectType::IntNet,
+        Element::Byte => ObjectType::ByteNet,
+        Element::ShortInt => ObjectType::ShortIntNet,
+        Element::LongInt => ObjectType::LongIntNet,
+        Element::Real | Element::RealTime => ObjectType::RealNet,
+        Element::Bit
+        | Element::Time
+        | Element::ShortReal
+        | Element::String
+        | Element::Event
+        | Element::Error => return None,
+    })
 }
 
 /// The type of a variable that is no array.
