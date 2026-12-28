@@ -5316,14 +5316,30 @@ impl DefaultDisableDecl {
 }
 
 impl ClockingDecl {
-    /// The clocking block's name, when it has one.
+    /// The optional identifier immediately after `clocking` (IEEE 1800 A.6.11).
     pub fn name(&self) -> Option<&str> {
-        self.0.child_text(NAME)
+        let mut header = self.0.children_with_tokens().filter(|e| !e.is_trivia());
+        header.find(|e| e.kind() == KW_clocking)?;
+        let name = header
+            .next()?
+            .into_node()
+            .filter(|node| node.kind() == NAME)?;
+        Some(self.0.text_at(name.first_token()?.text_range()))
     }
 
     /// Whether the block is the default one (§14.11).
     pub fn is_default(&self) -> bool {
         has_direct_token(&self.0, KW_default)
+    }
+
+    /// Whether this is `default clocking name;`, which selects a declared
+    /// block (§14.11).
+    pub fn is_default_reference(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .filter(|element| !element.is_trivia() && element.kind() != ATTRIBUTE)
+            .map(|element| element.kind())
+            .eq([KW_default, KW_clocking, NAME, SEMI])
     }
 
     /// Whether the block is the global one (§14.12).

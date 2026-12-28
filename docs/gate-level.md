@@ -190,8 +190,11 @@ check against it.
 
 **SDF timing checks** (SDF 3.0 ch. 3, "Timing Check Entries") map onto the
 Verilog checks by Table 63 (§16.2.2): `SETUP` to `$setup` or the setup
-value of `$setuphold`, `HOLD` likewise, `SETUPHOLD` to both values,
-`RECOVERY`, `REMOVAL`, `RECREM`, `WIDTH`, `PERIOD`, `SKEW` to their checks.
+value of `$setuphold`, `HOLD` likewise, `SETUPHOLD` to `$setup` with its
+first value, to `$hold` with its second and to both values of `$setuphold`;
+`RECOVERY` to `$recovery` or the recovery value of `$recrem`, `REMOVAL`
+likewise, `RECREM` to `$recovery`, `$removal` and `$recrem` in the same
+way; `WIDTH`, `PERIOD`, `SKEW` to their checks.
 The SDF entry annotates every Verilog check of that type between the same
 two terminals **unless** it carries an edge or a condition, in which case
 the edge and condition must match exactly, including the text of the
@@ -280,15 +283,24 @@ nor the tables. The rules, each with the clause it follows and a test in
   reference event and their clock the data event; the stamp port of `SKEW` and the
   control port of `NOCHANGE` are the reference event. `SETUP` and `HOLD`
   also give the setup and the hold limit of `$setuphold`, `RECOVERY` and
-  `REMOVAL` those of `$recrem`. An edge or a `COND` the entry carries must be
+  `REMOVAL` those of `$recrem`; a `SETUPHOLD` gives its first value to
+  `$setup` and its second to `$hold`, and both to `$setuphold`, a `RECREM`
+  its first to `$recovery`, its second to `$removal` and both to `$recrem`,
+  so one entry annotates a cell that declares the combined check, the
+  separate ones or both, and a null value leaves the separate check's
+  limit. An edge or a `COND` the entry carries must be
   the check's own, and one it does not carry matches any (a `posedge` or a
   `negedge` also meets an edge list all of whose transitions rise, or
-  fall); `SCOND` and
+  fall), for the separate checks as for the combined one; `SCOND` and
   `CCOND` match the timestamp and the timecheck condition of `$setuphold`
-  and `$recrem` and take precedence over a `COND` on a port (§3-27). A
-  `SETUPHOLD` or `RECREM` whose two limits do not sum to more than zero is
-  reported (§3-30, §3-33), a `NOCHANGE` without an edge on its control port
-  too (§3-35). A limit is always replaced.
+  and `$recrem` and take precedence over a `COND` on a port (§3-27). Only
+  those two checks have such a condition, so an entry with a `SCOND` or a
+  `CCOND` does not annotate `$setup`, `$hold`, `$recovery` or `$removal`.
+  A negative value is given to `$setuphold` and `$recrem`, which take one;
+  a separate check takes no negative limit, keeps its own and is named in a
+  warning. A `SETUPHOLD` or `RECREM` whose two limits do not sum to more
+  than zero is reported (§3-30, §3-33), a `NOCHANGE` without an edge on its
+  control port too (§3-35). A limit is always replaced.
 - **Interconnect.** `INTERCONNECT` matches its source port, an output or a
   bidirectional port or an input port of the cell itself, and its load port,
   an input or a bidirectional port, on a net the port connections make one
