@@ -372,6 +372,52 @@ fn design_value_lists_expand_by_table_30_2() {
     );
 }
 
+/// IEEE 1800 §30.5.1: a negative delay the design declares is zero, in the
+/// `x` delays derived from it and before an `INCREMENT` adds to it.
+#[test]
+fn a_negative_design_delay_is_zero() {
+    use Transition::*;
+    let design = design("`timescale 1ps/1ps\nmodule gate (output wire y, input wire a);\n    buf (y, a); specify (a => y) = (-3, 5); endspecify\nendmodule\nmodule top; wire y, a; gate u (.y(y), .a(a)); endmodule\n");
+    let top = instance(&design, "top");
+    let id = path(&design, instance(&design, "top.u"), "(a => y)");
+
+    let found = annotate(&design, &file(GATE_U, "", ""), top, Corner::Typ);
+    let delay = found.path(id).delay;
+    assert_eq!(delay[ZeroToOne as usize], Some(0));
+    assert_eq!(delay[OneToZero as usize], Some(5_000));
+    assert_eq!(delay[ZeroToX as usize], Some(0));
+    assert_eq!(delay[XToOne as usize], Some(0));
+    assert_eq!(delay[OneToX as usize], Some(5_000));
+    assert_eq!(delay[XToZero as usize], Some(5_000));
+
+    let increment = read_clean(
+        "(DELAYFILE (SDFVERSION \"3.0\") (DIVIDER .) (TIMESCALE 1ps)\n\
+         (CELL (CELLTYPE \"gate\") (INSTANCE u)\n\
+         (DELAY (INCREMENT (IOPATH a y (5) (5))))))\n",
+    );
+    let found = annotate(&design, &increment, top, Corner::Typ);
+    let delay = found.path(id).delay;
+    assert_eq!(delay[ZeroToOne as usize], Some(5_000));
+    assert_eq!(delay[OneToZero as usize], Some(10_000));
+}
+
+/// IEEE 1800 §30.5.1: a delay that becomes negative when it is evaluated
+/// again with an annotated specparam is zero too.
+#[test]
+fn a_negative_reevaluated_delay_is_zero() {
+    use Transition::*;
+    let design = design("`timescale 1ps/1ps\nmodule gate (output wire y, input wire a);\n    specparam D = 20;\n    buf (y, a); specify (a => y) = (D - 10, 5); endspecify\nendmodule\nmodule top; wire y, a; gate u (.y(y), .a(a)); endmodule\n");
+    let top = instance(&design, "top");
+    let id = path(&design, instance(&design, "top.u"), "(a => y)");
+
+    let found = delays(&design, top, "(LABEL (ABSOLUTE (D (3))))", Corner::Typ);
+    assert_eq!(found.warnings, []);
+    let delay = found.path(id).delay;
+    assert_eq!(delay[ZeroToOne as usize], Some(0));
+    assert_eq!(delay[ZeroToX as usize], Some(0));
+    assert_eq!(delay[OneToZero as usize], Some(5_000));
+}
+
 /// SDF 3.0 §3-27, §3-28, §3-33; IEEE 1364-2001 §16.2.2, Table 63: a timing
 /// check entry matches by type, terminals, edges and conditions.
 #[test]
