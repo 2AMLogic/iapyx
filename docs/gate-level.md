@@ -4,8 +4,9 @@ Design note for epic #25 (gate-level timing and batched regressions), phase 1.
 It records what IEEE 1364 and IEEE 1497 require of a simulator that annotates
 a gate-level netlist, and which of those constructs the open-PDK standard-cell
 libraries actually contain. The engine work that reads this note is a later
-phase. Of what it describes, only the SDF file reader is implemented
-([SDF reader coverage](#sdf-reader-coverage)).
+phase. Of what it describes, the SDF file reader
+([SDF reader coverage](#sdf-reader-coverage)) and the evaluation of timing
+checks ([Timing check coverage](#timing-check-coverage)) are implemented.
 
 ## Sources and editions
 
@@ -501,3 +502,45 @@ two limits of `SETUPHOLD` and `RECREM` being positive, the edge that
 `NOCHANGE` requires on its control port, increasing `RETAIN` delays, not
 mixing single numbers with triples, and not combining `PORT` with
 `INTERCONNECT` or `DEVICE` with `IOPATH` on one port.
+
+## Timing check coverage
+
+`iapyx::timing::evaluate` takes one elaborated check, its limits and `$width`
+threshold, and the timed transitions of its signals with the value of each
+`&&&` condition, and returns the violations. `toggle_notifier` gives the
+notifier's next value. Nothing schedules either one: the simulation kernel
+will call them. Clause numbers here are those of IEEE 1800.
+
+**Neither pinned reference evaluates timing checks, so these results have no
+differential test.** A probe with violated `$setup`, `$hold`, `$width` and
+`$period` sharing one notifier left the notifier at `0` in both: Icarus
+Verilog 13.0, with `-gspecify`, warns `Timing checks are not supported.`, and
+Verilator 5.050 (the pin is 5.054, which was not run) warns `SPECIFYIGN` and
+ignores the specify block. The tests in `iapyx/tests/timing.rs` are written by
+hand from the clauses.
+
+| Construct | Evaluation |
+|---|---|
+| `$setup`, `$hold`, `$setuphold`, `$recovery`, `$removal`, `$recrem`, `$width`, `$period` | evaluated (§31.3, §31.4.4, §31.4.5) |
+| `posedge`, `negedge`, `edge`, `edge [...]`, `z` read as `x` | evaluated (§31.5) |
+| `&&&` conditions | evaluated; an `x` or `z` condition enables the check only when written with `==` or `!=` (§31.7) |
+| Notifier | `x` to `0`, `0` to `1`, `1` to `0`, `z` stays (§31.6) |
+| Delayed reference and data arguments | accepted and not read: with limits that are not negative the delayed signals are copies (§31.9). Driving them is left to the kernel |
+| Negative limits and thresholds | refused |
+| Timestamp and timecheck condition arguments | refused |
+| `$skew`, `$timeskew`, `$fullskew`, `$nochange` | refused |
+
+The refused rows are tracked in issue #1211.
+
+The boundaries are these, with `t` the time of the event that records and `c`
+that of the event that checks: `$setup` and `$removal` break when
+`0 < c - t < limit`, `$hold` and `$recovery` when `0 <= c - t < limit`,
+`$width` when `threshold < c - t < limit` and `$period` when `c - t < limit`.
+`$setuphold` and `$recrem` are their two halves, so events at one time break
+the hold or the recovery side, and only when its limit is not zero.
+
+Three points are this implementation's reading: an event at the time of the
+checking one does not hide an earlier event from a window that leaves out its
+end, whatever order the two are listed in; the opposite edge of an
+`edge [...]` list on `$width` is each pair reversed; and on a vector an edge
+is matched against the bits the caller gives, the least significant one.
