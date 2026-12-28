@@ -149,12 +149,14 @@ pub struct Delay {
 pub enum TimingControl {
     Delay(Delay),
     Event(EventControl),
-    /// A cycle delay, `## count` (IEEE 1800 §14.13), written inside the
-    /// nonblocking assignment that drives a signal of a clocking block,
-    /// `cb.q <= ##2 y;` (IEEE 1800 §14.16): the drive is made after `count`
-    /// cycles of the default clocking block of the module (§14.11), which
-    /// the statement form of a cycle delay waits for as well. The count is
-    /// an expression, read as the count of the statement form is.
+    /// A cycle delay (`## count`, IEEE 1800 §14.13) in a nonblocking
+    /// assignment to a clockvar, as in `cb.q <= ##2 y;`. The drive counts
+    /// cycles of the clockvar's own clocking block. This interpretation of
+    /// §14.16 follows the behavior and clause citation of Verilator 5.054,
+    /// the pinned reference.
+    ///
+    /// The statement form `## count;` uses the module's default clocking
+    /// block (§14.11). Both forms lower the count as an expression.
     Cycle(ExprId),
 }
 
