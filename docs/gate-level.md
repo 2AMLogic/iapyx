@@ -4,8 +4,10 @@ Design note for epic #25 (gate-level timing and batched regressions), phase 1.
 It records what IEEE 1364 and IEEE 1497 require of a simulator that annotates
 a gate-level netlist, and which of those constructs the open-PDK standard-cell
 libraries actually contain. The engine work that reads this note is a later
-phase. Of what it describes, only the SDF file reader is implemented
-([SDF reader coverage](#sdf-reader-coverage)).
+phase. Of what it describes, only the SDF file reader
+([SDF reader coverage](#sdf-reader-coverage)) and the choice of a path delay
+and the filtering of pulses ([Path delay evaluation](#path-delay-evaluation))
+are implemented.
 
 ## Sources and editions
 
@@ -501,3 +503,46 @@ two limits of `SETUPHOLD` and `RECREM` being positive, the edge that
 `NOCHANGE` requires on its control port, increasing `RETAIN` delays, not
 mixing single numbers with triples, and not combining `PORT` with
 `INTERCONNECT` or `DEVICE` with `IOPATH` on one port.
+
+## Path delay evaluation
+
+`iapyx::path_delay` holds two pure functions, over delays, condition results
+and input change times that the caller resolves: `select` chooses the delay
+and pulse limits of one output transition, and `schedule` gives the pending
+events of an output after a new transition. The clause numbers in the module
+and its tests are those of IEEE 1800-2017, which restates the rules of 1364
+clause 14 in its clause 30.
+
+| Evaluated | IEEE 1800-2017 | Compared with Icarus Verilog 13.0 |
+|---|---|---|
+| One, two, three, six and twelve delays for the twelve transitions, the derived `x` delays included | §30.5.1, §30.5.2 | agrees |
+| A negative delay is zero | §30.5.1 | differs: a negative rise delay never arrives |
+| The most recent source, then the smallest delay | §30.5.3 | agrees |
+| `if` and `ifnone` with known conditions | §30.4.4 | agrees |
+| An `x` or a `z` condition is true | §30.4.4.1 | differs: taken as false |
+| Default limits: a pulse narrower than the delay is rejected | §30.7 | agrees |
+| A third value while an edge is pending | §30.7 (not decided) | differs: the pending edge takes the new value at its old time |
+| `PATHPULSE$` reject and error limits | §30.7.1 | ignored |
+| `pulsestyle_ondetect` | §30.7.4.1 | ignored |
+| `showcancelled` | §30.7.4.2 | ignored |
+
+The comparison is `iapyx/tests/path_delay_differential.rs`, run by the
+`oracles` workflow. It records what Icarus prints for each case that differs.
+Verilator 5.054 ignores specify blocks (`SPECIFYIGN`), so it corroborates no
+delay; the test fails if that changes. The cases without an agreeing
+reference rest on the clause tests in `iapyx/tests/path_delay.rs`.
+
+Where the standard leaves a choice, the functions make these:
+
+- Active paths with the same delay and different pulse limits use the lowest
+  error limit, then the lowest reject limit, whatever their order.
+- A rejected pulse that ends on a third value, as 0 to 1 ended by `x`, takes
+  the delay the caller gives for the change from the pending value, and
+  schedules the new value by it.
+
+Still to be done before a run uses them: the kernel (#18) that keeps the
+input change times, evaluates conditions, detects the edge of an
+edge-sensitive path and applies the events; resolving the delay expressions,
+`min:typ:max` selection and time scales; SDF annotation, with its limits per
+transition (`Path` holds one pair for all of them); the global limit
+percentages (§30.7.2); and the larger of path and distributed delays (§30.6).
