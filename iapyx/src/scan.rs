@@ -9,6 +9,8 @@
 //! broken rule. Nothing executes a task and no file is read: a file caller
 //! passes the bytes it holds and seeks to where `consumed` says, and a
 //! literal that did not match stays where the next read finds it.
+//! [`Scanned::reached_end`] tells that caller, [`crate::files`], whether
+//! more bytes could have changed the result.
 //!
 //! The scan stops at the first failure. The assignments made before it stay
 //! and the call returns their number, or `-1` when the input ended before any
@@ -17,6 +19,8 @@
 //!
 //! Where the standard does not settle a detail, the rule is the one both
 //! references follow; where they part, `docs/formatted-input.md` records it.
+
+use std::cell::Cell;
 
 use iapyx_value::{Bit, Sign, Vec4};
 
@@ -117,6 +121,9 @@ pub struct Scanned {
     /// How many bytes of the input the scan consumed. A byte that a literal
     /// did not match is not among them.
     pub consumed: usize,
+    /// Whether the scan looked for a byte past the end of the input. When it
+    /// did not, a longer input with the same start gives the same result.
+    pub reached_end: bool,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -133,9 +140,14 @@ pub fn read(
         assignments: Vec::new(),
         count: Some(0),
         consumed: 0,
+        reached_end: false,
         diagnostics: Vec::new(),
     };
-    let mut reader = Reader { input, at: 0 };
+    let mut reader = Reader {
+        input,
+        at: 0,
+        reached_end: Cell::new(false),
+    };
     // Whether the input ended before the item a directive asked for.
     let mut ended = false;
     let mut next = 0;
@@ -283,6 +295,7 @@ pub fn read(
         Some(out.assignments.len())
     };
     out.consumed = reader.at;
+    out.reached_end = reader.reached_end.get();
     out
 }
 
@@ -297,11 +310,17 @@ fn report(out: &mut Scanned, problem: Problem, conversion: &[u8]) {
 struct Reader<'a> {
     input: &'a [u8],
     at: usize,
+    /// Set once a byte past the end of the input is asked for.
+    reached_end: Cell<bool>,
 }
 
 impl Reader<'_> {
     fn peek(&self) -> Option<u8> {
-        self.input.get(self.at).copied()
+        let byte = self.input.get(self.at).copied();
+        if byte.is_none() {
+            self.reached_end.set(true);
+        }
+        byte
     }
 
     fn take(&mut self) -> Option<u8> {
@@ -310,11 +329,23 @@ impl Reader<'_> {
         byte
     }
 
-    /// Where a field of `width` characters at most ends.
+    /// Where a field of `width` characters at most ends, whether or not the
+    /// input reaches that far.
     fn limit(&self, width: Option<usize>) -> usize {
-        width.map_or(self.input.len(), |width| {
-            self.at.saturating_add(width).min(self.input.len())
-        })
+        width.map_or(usize::MAX, |width| self.at.saturating_add(width))
+    }
+
+    /// Whether the input has a byte at `at` for a field that ends at
+    /// `limit`.
+    fn has(&self, at: usize, limit: usize) -> bool {
+        if at >= limit {
+            return false;
+        }
+        if at >= self.input.len() {
+            self.reached_end.set(true);
+            return false;
+        }
+        true
     }
 
     /// Passes over white space: a white space character of the format matches
@@ -449,11 +480,11 @@ fn number(reader: &mut Reader<'_>, letter: u8, width: Option<usize>) -> Read {
     };
     let mut at = reader.at;
     let mut negative = false;
-    if decimal && at < limit && matches!(reader.input.get(at), Some(b'+' | b'-')) {
+    if decimal && reader.has(at, limit) && matches!(reader.input[at], b'+' | b'-') {
         negative = reader.input[at] == b'-';
         at += 1;
     }
-    if decimal && at < limit {
+    if decimal && reader.has(at, limit) {
         if let Some(bit) = unknown(reader.input[at]) {
             reader.at = at + 1;
             return Read::Assigned(Item::Number(Field::Unknown(bit)));
@@ -462,7 +493,7 @@ fn number(reader: &mut Reader<'_>, letter: u8, width: Option<usize>) -> Read {
     let mut bits = Vec::new();
     let mut text = String::new();
     let mut any = false;
-    while at < limit {
+    while reader.has(at, limit) {
         let byte = reader.input[at];
         if byte == b'_' {
             if !any {
@@ -557,7 +588,7 @@ fn string(reader: &mut Reader<'_>, width: Option<usize>) -> Read {
     }
     let start = reader.at;
     let limit = reader.limit(width);
-    while reader.at < limit && reader.peek().is_some_and(|byte| !is_space(byte)) {
+    while reader.has(reader.at, limit) && !is_space(reader.input[reader.at]) {
         reader.at += 1;
     }
     if reader.at == start {
@@ -578,6 +609,7 @@ fn unformatted(reader: &mut Reader<'_>, four_state: bool, destination: Destinati
     let stride = if four_state { 8 } else { 4 };
     let needed = words * stride;
     if reader.input.len() - reader.at < needed {
+        reader.reached_end.set(true);
         return Read::Ended;
     }
     let mut bits = Vec::with_capacity(words * 32);
@@ -614,34 +646,34 @@ fn real(reader: &mut Reader<'_>, width: Option<usize>, letter: u8, context: &Con
         return Read::Ended;
     }
     let limit = reader.limit(width);
-    let digits = |at: usize| reader.input.get(at).is_some_and(u8::is_ascii_digit);
+    let digit = |at: usize| reader.has(at, limit) && reader.input[at].is_ascii_digit();
     let mut at = reader.at;
-    if at < limit && matches!(reader.input[at], b'+' | b'-') {
+    if reader.has(at, limit) && matches!(reader.input[at], b'+' | b'-') {
         at += 1;
     }
     let start_digits = at;
-    while at < limit && digits(at) {
+    while digit(at) {
         at += 1;
     }
     let mut any = at > start_digits;
-    if at < limit && reader.input[at] == b'.' {
+    if reader.has(at, limit) && reader.input[at] == b'.' {
         at += 1;
-        any |= digits(at);
-        while at < limit && digits(at) {
+        any |= digit(at);
+        while digit(at) {
             at += 1;
         }
     }
     if !any {
         return Read::NoMatch;
     }
-    if at < limit && matches!(reader.input[at], b'e' | b'E') {
+    if reader.has(at, limit) && matches!(reader.input[at], b'e' | b'E') {
         let mut exponent = at + 1;
-        if exponent < limit && matches!(reader.input[exponent], b'+' | b'-') {
+        if reader.has(exponent, limit) && matches!(reader.input[exponent], b'+' | b'-') {
             exponent += 1;
         }
-        if digits(exponent) && exponent < limit {
+        if digit(exponent) {
             at = exponent;
-            while at < limit && digits(at) {
+            while digit(at) {
                 at += 1;
             }
         }
