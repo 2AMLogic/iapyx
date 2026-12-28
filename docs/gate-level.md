@@ -3,13 +3,11 @@
 Design note for epic #25 (gate-level timing and batched regressions), phase 1.
 It records what IEEE 1364 and IEEE 1497 require of a simulator that annotates
 a gate-level netlist, and which of those constructs the open-PDK standard-cell
-libraries actually contain. The engine work that reads this note is a later
-phase. Of what it describes, the SDF file reader
-([SDF reader coverage](#sdf-reader-coverage)), the annotator
-([Annotation](#annotation)) and the choice of a path delay and the filtering
-of pulses ([Path delay evaluation](#path-delay-evaluation)) are implemented;
-running `$sdf_annotate`, the kernel that uses the delays and the checks are
-not.
+libraries actually contain. iapyx can [read SDF](#sdf-reader-coverage),
+[annotate a design](#annotation), [select module path delays and filter
+pulses](#path-delay-evaluation), and [evaluate user-defined primitive
+tables](user-defined-primitives.md). Running `$sdf_annotate`, applying the
+delays during simulation and executing timing checks are future kernel work.
 
 ## Sources and editions
 

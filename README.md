@@ -100,6 +100,9 @@ with the change since the previous report.
 - [`docs/memory-files.md`](docs/memory-files.md): how `$readmemb`, `$readmemh`,
   `$writememb` and `$writememh` read and write a memory file, and where the
   two references part.
+- [`docs/user-defined-primitives.md`](docs/user-defined-primitives.md): how the
+  table of a user-defined primitive gives its output, the event contract of
+  the evaluator, and where the two references part.
 - [`docs/architecture.md`](docs/architecture.md): the crate layout and the
   path from source text to results.
 - [`docs/syntax.md`](docs/syntax.md): the syntax tree, how it is built,
