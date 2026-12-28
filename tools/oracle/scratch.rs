@@ -7,8 +7,8 @@
 //! `typing_differential.rs`, `elaboration_differential.rs`,
 //! `name_resolution_differential.rs`, `display_differential.rs`,
 //! `memfile_differential.rs`, `plusargs_differential.rs`,
-//! `scan_differential.rs`, `elaboration_conformance.rs` and `cli.rs` include
-//! this file with `#[path]`.
+//! `scan_differential.rs`, `udp_differential.rs`, `elaboration_conformance.rs`
+//! and `cli.rs` include this file with `#[path]`.
 
 use std::env;
 use std::fs;
