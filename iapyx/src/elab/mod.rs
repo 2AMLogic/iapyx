@@ -19,6 +19,7 @@ pub mod expr;
 mod hierarchical;
 pub mod items;
 mod pulse;
+pub(crate) mod reevaluate;
 mod select;
 mod specify;
 pub mod stmt;
@@ -346,7 +347,15 @@ pub(crate) struct Elaborator<'a> {
 /// Elaborates parsed compilation units into a syntax-free design.
 /// With no named top, starts from the modules that no other module instantiates.
 pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
-    lower(&plan::build(files, top)).0
+    let hierarchy = plan::build(files, top);
+    let mut elaborated = lower(&hierarchy).0;
+    let facts = elaborated.design.specify_facts();
+    // Only a design an annotator can change a specparam of keeps sources.
+    if !facts.specparam_places.is_empty() {
+        let replay = reevaluate::Replay::new(hierarchy.files, top);
+        elaborated.design.keep_replay(replay);
+    }
+    elaborated
 }
 
 #[derive(Default)]
@@ -1574,6 +1583,14 @@ impl Elaborator<'_> {
             );
         }
         self.record_specparam_reads(ctx, &specparams);
+        for (index, specparam) in scope.specparams.iter().enumerate() {
+            if let Some(object) = self.design().lookup(ctx.scope, &specparam.name) {
+                let facts = self.builder.specify_facts();
+                facts
+                    .specparam_places
+                    .insert(object, (ctx.plan_scope, index));
+            }
+        }
         if let Some(def) = def {
             if let Some(module) = self.modules[def.index()].clone() {
                 self.declare_header(ctx, &module);

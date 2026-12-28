@@ -27,9 +27,14 @@
 //!
 //! `LABEL` entries are read before all the others, so that the delays and
 //! limits that read an annotated specparam see its new value and an explicit
-//! entry for them still wins. An expression that is the specparam alone
-//! takes the new value; any other one that reads it is not re-evaluated: it
-//! is unknown, with a warning. A timing check entry matches by its type, its terminals, its edges
+//! entry for them still wins. An expression that reads one, directly or
+//! through other specparams, is evaluated again by the constant reader of
+//! elaboration at the same corner, with the annotated values in place of the
+//! declared ones (IEEE 1364-2001 §16.2.3). An annotated value is a time in the
+//! unit of its module: a real where the specparam was declared as one or the
+//! value has a fraction, else an integer, converted to the range the
+//! specparam declares. An expression that then has no value is unknown, with a
+//! warning. A timing check entry matches by its type, its terminals, its edges
 //! and its conditions (SDF 3.0 §3-27, §3-28; IEEE 1364-2001 §16.2.2): an
 //! edge or a condition the entry carries must be the check's own, and one it
 //! does not carry matches any. `ABSOLUTE` replaces and `INCREMENT` adds (SDF
@@ -48,7 +53,9 @@ use crate::design::{
     PathCondition as DesignCondition, PathConnection, PathId, ScopeId, Select, TimeUnit,
     TimingCheckEdge, TimingCheckEvent, TimingCheckId, TimingCheckKind,
 };
+use crate::elab::reevaluate::Reevaluation;
 use crate::typing::scope::identifier_key;
+use crate::typing::scope::DelayCorner;
 
 use super::{
     CheckKind, CheckPort, Condition, DelayDef, DelayEntry, DelayKind, DelayMode, DelayValue, Edge,
@@ -332,6 +339,7 @@ pub fn annotate(design: &Design, file: &SdfFile, scope: InstanceId, corner: Corn
         checks: Vec::new(),
         interconnects: Vec::new(),
         labels: Vec::new(),
+        reevaluation: None,
         warnings: Vec::new(),
         counts: Counts::default(),
         on_ports: Vec::new(),
@@ -412,6 +420,34 @@ pub fn annotate(design: &Design, file: &SdfFile, scope: InstanceId, corner: Corn
         counts: annotator.counts,
         corner,
     }
+}
+
+/// Gives the constant reader the value a `LABEL` gave a specparam, as a time
+/// in the unit of its module.
+fn annotate_specparam(
+    reevaluation: &mut Reevaluation<'_>,
+    design: &Design,
+    corner: Corner,
+    label: &LabelValue,
+) {
+    let Some(value) = label.value else {
+        return;
+    };
+    let scale = Scale::of(
+        design,
+        design.scope(design.object(label.object).scope).instance,
+    );
+    let real = design
+        .specify_facts()
+        .specparam_values
+        .get(&label.object)
+        .is_some_and(|values| {
+            matches!(
+                values[corner as usize],
+                Some(Const::Real(_) | Const::Time { .. })
+            )
+        });
+    reevaluation.annotate(label.object, value as f64 / scale.unit_fs, real);
 }
 
 /// The time unit and precision the delays of an instance are written in
@@ -519,6 +555,9 @@ struct Annotator<'a> {
     checks: Vec<CheckTiming>,
     interconnects: Vec<Interconnect>,
     labels: Vec<LabelValue>,
+    /// The constants of the design read with the values of `labels`, built
+    /// for the first one that is read again.
+    reevaluation: Option<Reevaluation<'a>>,
     warnings: Vec<Warning>,
     counts: Counts,
     /// The kinds that have annotated each port, in the order they came.
@@ -574,32 +613,50 @@ impl<'a> Annotator<'a> {
     }
 
     /// A constant of a specify block at the corner: what elaboration
-    /// evaluated, unless it reads a specparam a `LABEL` changed.
+    /// evaluated, or, when it reads a specparam a `LABEL` changed, what the
+    /// constant reader of elaboration gives with the annotated values.
     fn eval_time(&mut self, expr: ExprId, scale: Scale) -> Option<Femtoseconds> {
-        if let Some(label) = self.changed_read(expr) {
-            if let ExprKind::Ref(object) = self.design.expr(expr).kind {
-                if object == label.object {
-                    return label.value;
-                }
-            }
+        let Some(label) = self.changed_read(self.expr_objects(expr)) else {
+            let values = self.design.specify_facts().constants.get(&expr)?;
+            return scale.of_const(values[self.corner as usize].as_ref()?);
+        };
+        // A label that gave no value leaves what reads it without one.
+        label.value?;
+        let value = self
+            .reevaluation()
+            .and_then(|reevaluation| reevaluation.constant(expr))
+            .and_then(|value| scale.of_const(&value));
+        if value.is_none() {
             let name = &self.design.object(label.object).name;
             let message = format!(
-                "`{}` reads specparam {name}, which LABEL changed, and is not re-evaluated",
+                "`{}` reads specparam {name}, which LABEL changed, and has no value",
                 self.design.expr_text(expr)
             );
             self.warn(label.position, message);
-            return None;
         }
-        let values = self.design.specify_facts().constants.get(&expr)?;
-        scale.of_const(values[self.corner as usize].as_ref()?)
+        value
     }
 
-    /// The first annotated specparam an expression reads, directly or
-    /// through other specparams.
-    fn changed_read(&self, expr: ExprId) -> Option<Changed> {
-        if self.labels.is_empty() {
-            return None;
+    /// The reader of the constants of the design with the values the labels
+    /// have given so far.
+    fn reevaluation(&mut self) -> Option<&Reevaluation<'a>> {
+        if self.reevaluation.is_none() {
+            let corner = match self.corner {
+                Corner::Min => DelayCorner::Min,
+                Corner::Typ => DelayCorner::Typ,
+                Corner::Max => DelayCorner::Max,
+            };
+            let mut reevaluation = Reevaluation::new(self.design, corner)?;
+            for label in &self.labels {
+                annotate_specparam(&mut reevaluation, self.design, self.corner, label);
+            }
+            self.reevaluation = Some(reevaluation);
         }
+        self.reevaluation.as_ref()
+    }
+
+    /// The objects an expression names.
+    fn expr_objects(&self, expr: ExprId) -> Vec<ObjectId> {
         let mut exprs = vec![expr];
         let mut objects = Vec::new();
         while let Some(expr) = exprs.pop() {
@@ -608,6 +665,15 @@ impl<'a> Annotator<'a> {
                 objects.push(object);
             }
             exprs.extend(found.operands());
+        }
+        objects
+    }
+
+    /// The first annotated specparam among `objects` and the specparams
+    /// their declarations read.
+    fn changed_read(&self, mut objects: Vec<ObjectId>) -> Option<Changed> {
+        if self.labels.is_empty() {
+            return None;
         }
         let mut index = 0;
         while index < objects.len() {
@@ -635,6 +701,21 @@ impl<'a> Annotator<'a> {
             index += 1;
         }
         None
+    }
+
+    /// The value of a specparam before a `LABEL` entry: what an earlier one
+    /// gave it, or what its declaration gives with the values of the
+    /// specparams annotated so far.
+    fn specparam_value(&mut self, object: ObjectId, scale: Scale) -> Option<Femtoseconds> {
+        if let Some(label) = self.labels.iter().find(|label| label.object == object) {
+            return label.value;
+        }
+        if self.changed_read(vec![object]).is_some() {
+            let value = self.reevaluation()?.specparam(object)?;
+            return scale.of_const(&value);
+        }
+        let values = self.design.specify_facts().specparam_values.get(&object)?;
+        scale.of_const(values[self.corner as usize].as_ref()?)
     }
 
     fn delay_entry(&mut self, instances: &[InstanceId], entry: &DelayEntry) {
@@ -1176,28 +1257,26 @@ impl<'a> Annotator<'a> {
                 continue;
             };
             let scale = Scale::of(self.design, *instance);
-            let old = self
-                .labels
-                .iter()
-                .find(|found| found.object == object)
-                .map_or_else(
-                    || {
-                        let values = self.design.specify_facts().specparam_values.get(&object)?;
-                        scale.of_const(values[self.corner as usize].as_ref()?)
-                    },
-                    |found| found.value,
-                );
+            let old = match label.mode {
+                DelayMode::Absolute => None,
+                DelayMode::Increment => self.specparam_value(object, scale),
+            };
             let value = match label.mode {
                 DelayMode::Absolute => Some(value),
                 DelayMode::Increment => add(old, Some(value)),
             };
-            match self.labels.iter().position(|found| found.object == object) {
-                Some(index) => self.labels[index].value = value,
-                None => self.labels.push(LabelValue {
+            let index = self.labels.iter().position(|found| found.object == object);
+            let index = index.unwrap_or_else(|| {
+                self.labels.push(LabelValue {
                     object,
                     value,
                     position: label.position,
-                }),
+                });
+                self.labels.len() - 1
+            });
+            self.labels[index].value = value;
+            if let Some(reevaluation) = &mut self.reevaluation {
+                annotate_specparam(reevaluation, self.design, self.corner, &self.labels[index]);
             }
             found = true;
         }

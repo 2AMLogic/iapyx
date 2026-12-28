@@ -761,28 +761,172 @@ fn design_delays_are_the_constant_evaluators() {
     }
 }
 
-/// IEEE 1364-2001 §16.2.3: a delay that is an annotated specparam takes its
-/// new value; one computed from it is reported as not re-evaluated.
+/// IEEE 1364-2001 §16.2.3: an expression that reads an annotated specparam,
+/// directly or through other specparams, is evaluated with the new value.
 #[test]
 fn a_label_reaches_the_delays_that_read_the_specparam() {
     let (design, top, u) = gate(
-        "specify specparam D = 1; specparam E = D; (a[0] => y[0]) = D; \
-         (a[1] => y[1]) = D * 2; (en => y[0]) = E; endspecify",
+        "specify specparam D = 1; specparam E = D; specparam G = E + 1; \
+         (a[0] => y[0]) = D; (a[1] => y[1]) = D * 2; (en => y[0]) = E; \
+         (en => y[1]) = G; endspecify",
     );
+    let delay = |found: &iapyx::sdf::Annotation, text| found.path(path(&design, u, text)).delay[T];
+    let all = |found: &iapyx::sdf::Annotation| {
+        ["(a[0]", "(a[1]", "(en => y[0]", "(en => y[1]"].map(|text| delay(found, text))
+    };
+    let before = design.paths().to_vec();
     let found = delays(&design, top, "(LABEL (ABSOLUTE (D (5))))", Corner::Typ);
-    assert_eq!(found.path(path(&design, u, "(a[0]")).delay[T], Some(5_000));
-    assert_eq!(found.path(path(&design, u, "(a[1]")).delay[T], None);
-    assert_eq!(found.path(path(&design, u, "(en")).delay[T], None);
-    assert_eq!(found.warnings.len(), 2, "{:?}", warnings(&found));
+    assert_eq!(found.warnings, []);
+    assert_eq!(all(&found), [5_000, 10_000, 5_000, 6_000].map(Some));
+
+    let found = delays(&design, top, "(LABEL (INCREMENT (D (4))))", Corner::Typ);
+    assert_eq!(all(&found), [5_000, 10_000, 5_000, 6_000].map(Some));
+
+    // An increment of a dependent specparam adds to what it evaluates to
+    // with the labels before it.
+    let found = delays(
+        &design,
+        top,
+        "(LABEL (ABSOLUTE (D (5))) (INCREMENT (E (2))))",
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings, []);
+    assert_eq!(all(&found), [5_000, 10_000, 7_000, 8_000].map(Some));
 
     // An explicit delay wins over the label.
     let found = delays(
         &design,
         top,
-        "(DELAY (ABSOLUTE (IOPATH a[0] y[0] (9)))) (LABEL (ABSOLUTE (D (5))))",
+        "(DELAY (ABSOLUTE (IOPATH a[1] y[1] (9)))) (LABEL (ABSOLUTE (D (5))))",
         Corner::Typ,
     );
-    assert_eq!(found.path(path(&design, u, "(a[0]")).delay[T], Some(9_000));
+    assert_eq!(delay(&found, "(a[1]"), Some(9_000));
+    assert_eq!(delay(&found, "(en => y[0]"), Some(5_000));
+
+    // The design is not changed.
+    assert_eq!(design.paths(), before);
+    assert_eq!(
+        all(&delays(&design, top, "", Corner::Typ)),
+        [1, 2, 1, 2].map(|d| Some(d * 1_000))
+    );
+}
+
+/// The annotated values are read with the semantics of elaboration: several
+/// in one expression, `min:typ:max` at the corner, parameters, the range of a
+/// specparam, a constant function, integer and real arithmetic.
+#[test]
+fn a_reevaluated_expression_has_the_semantics_of_elaboration() {
+    let (design, top, u) = gate(
+        "parameter P = 3; \
+         function integer twice(input integer v); twice = v * 2; endfunction \
+         specify specparam D = 1, F = 2; specparam [3:0] N = 1; specparam R = 1.0; \
+         specparam M = D + 1 : D + 2 : D + 3; \
+         (a[0] => y[0]) = D * P + F; (a[1] => y[1]) = M; \
+         (en => y[0]) = N + 0; (en => y[1]) = twice(D) + D / 2; \
+         (a[0] => y[1]) = R / 2; (a[1] => y[0]) = N; endspecify",
+    );
+    let sdf = "(LABEL (ABSOLUTE (D (5)) (F (7)) (N (18)) (R (5))))";
+    for (corner, mintypmax) in [(Corner::Min, 6), (Corner::Typ, 7), (Corner::Max, 8)] {
+        let found = delays(&design, top, sdf, corner);
+        assert_eq!(found.warnings, []);
+        for (text, expected) in [
+            ("(a[0] => y[0]", 22_000),
+            ("(a[1] => y[1]", mintypmax * 1_000),
+            ("(en => y[0]", 2_000),
+            ("(en => y[1]", 12_000),
+            ("(a[0] => y[1]", 3_000),
+            ("(a[1] => y[0]", 2_000),
+        ] {
+            let delay = found.path(path(&design, u, text)).delay[T];
+            assert_eq!(delay, Some(expected), "{text} {corner:?}");
+        }
+    }
+}
+
+/// Timing check limits, the `$width` threshold and the `PATHPULSE$` limits
+/// that depend on an annotated specparam are evaluated again, and an explicit
+/// entry still wins.
+#[test]
+fn a_label_reaches_checks_thresholds_and_pulse_limits() {
+    let (design, top, u) = gate(
+        "specify specparam D = 1; specparam E = D + 1; \
+         specparam PATHPULSE$ = (D * 2, E * 3); (en => y[0]) = 20; \
+         $setup(a[0], posedge en, D * 3); $hold(posedge en, a[0], E); \
+         $width(posedge en, D * 4, E - 1); endspecify",
+    );
+    let label = "(LABEL (ABSOLUTE (D (5))))";
+    let found = delays(&design, top, label, Corner::Typ);
+    assert_eq!(found.warnings, []);
+    let pulse = found.path(path(&design, u, "(en"));
+    assert_eq!(
+        (pulse.reject[T], pulse.error[T]),
+        (Some(10_000), Some(18_000))
+    );
+    let limits =
+        |found: &iapyx::sdf::Annotation, text| found.check(check(&design, u, text)).clone();
+    assert_eq!(limits(&found, "$setup").limits, [Some(15_000)]);
+    assert_eq!(limits(&found, "$hold").limits, [Some(6_000)]);
+    assert_eq!(limits(&found, "$width").limits, [Some(20_000)]);
+    assert_eq!(limits(&found, "$width").threshold, Some(5_000));
+
+    let found = delays(
+        &design,
+        top,
+        &format!("(TIMINGCHECK (SETUP a[0] (posedge en) (9))) (DELAY (PATHPULSE (3) (4))) {label}"),
+        Corner::Typ,
+    );
+    assert_eq!(found.warnings, []);
+    assert_eq!(limits(&found, "$setup").limits, [Some(9_000)]);
+    let pulse = found.path(path(&design, u, "(en"));
+    assert_eq!(
+        (pulse.reject[T], pulse.error[T]),
+        (Some(3_000), Some(4_000))
+    );
+}
+
+/// Each instance is read with its own parameters and labels, a label value
+/// with a fraction of the unit is a real, and an expression with no value
+/// under the labels is unknown with a warning.
+#[test]
+fn a_label_is_read_in_its_own_instance_and_unit() {
+    let design = design(
+        "`timescale 1ns/1ps
+module gate #(parameter P = 1) (output wire y, z, input wire a);
+    specparam D = 1;
+    specify (a => y) = D * P; (a => z) = 8 / D; endspecify
+endmodule
+module top;
+    wire a, y, z, v, w;
+    gate u (.y(y), .z(z), .a(a));
+    gate #(.P(4)) s (.y(v), .z(w), .a(a));
+endmodule
+",
+    );
+    let top = instance(&design, "top");
+    let annotated = |sdf: &str| {
+        let file = read_clean(&format!(
+            "(DELAYFILE (SDFVERSION \"3.0\") (DIVIDER .) (TIMESCALE 1ps)\n{sdf})\n"
+        ));
+        annotate(&design, &file, top, Corner::Typ)
+    };
+    let delays = |found: &iapyx::sdf::Annotation, name: &str| {
+        let gate = instance(&design, name);
+        ["(a => y)", "(a => z)"].map(|text| found.path(path(&design, gate, text)).delay[T])
+    };
+    let found = annotated(
+        "(CELL (CELLTYPE \"gate\") (INSTANCE u) (LABEL (ABSOLUTE (D (2500)))))
+         (CELL (CELLTYPE \"gate\") (INSTANCE s) (LABEL (ABSOLUTE (D (2000)))))",
+    );
+    assert_eq!(found.warnings, []);
+    assert_eq!(delays(&found, "top.u"), [Some(2_500_000), Some(3_200_000)]);
+    assert_eq!(delays(&found, "top.s"), [Some(8_000_000), Some(4_000_000)]);
+
+    // An integer divided by zero is unknown.
+    let found = annotated("(CELL (CELLTYPE \"gate\") (INSTANCE u) (LABEL (ABSOLUTE (D (0)))))");
+    assert_eq!(delays(&found, "top.u"), [Some(0), None]);
+    assert_eq!(delays(&found, "top.s"), [Some(4_000_000), Some(8_000_000)]);
+    assert_eq!(found.warnings.len(), 1, "{:?}", warnings(&found));
+    assert!(found.warnings[0].message.contains("has no value"));
 }
 
 /// A selected terminal matches the paths that share a bit with it, and a

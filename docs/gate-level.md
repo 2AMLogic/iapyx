@@ -301,11 +301,18 @@ nor the tables. The rules, each with the clause it follows and a test in
   at the port it names.
 - **`LABEL`** annotates the specparam of its name (IEEE 1364-2001 §16.2.3);
   a value of one is required. `LABEL` entries are read before all others, so
-  an explicit delay or limit wins. A delay or limit that is the specparam
-  alone takes the new value; any other expression that reads it, directly or
-  through another specparam, is not re-evaluated: it is unknown, with a
-  warning. `TIMINGENV` and `RETAIN` are ignored without a
-  warning (IEEE 1364-2001 §16.2.1, Table 62).
+  an explicit delay or limit wins. A delay, limit, threshold or `PATHPULSE$`
+  limit that reads an annotated specparam, directly or through other
+  specparams, is evaluated again at the corner by elaboration's constant
+  reader, with the annotated values in place of the declared ones; so is the
+  value an `INCREMENT` adds to when the specparam depends on an annotated
+  one. An annotated value is a time in the unit of its module: a real where
+  the specparam was declared as one or the value has a fraction, else an
+  integer, converted to the range the specparam declares. An expression that
+  then has no value is unknown, with a warning. The annotator builds the
+  hierarchy again from the sources the design keeps, once per file that needs
+  it. `TIMINGENV` and `RETAIN` are ignored without a warning (IEEE 1364-2001
+  §16.2.1, Table 62).
 
 Not annotated, and reported as a warning at the entry: a `DEVICE` on an
 instance without module paths, such as a gate primitive, and a `NETDELAY` on

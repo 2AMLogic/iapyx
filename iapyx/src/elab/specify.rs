@@ -17,6 +17,7 @@ use crate::typing::scope::DelayCorner;
 use super::decl::ConstantSite;
 use super::plan::Value;
 use super::pulse::PulseControl;
+use super::reevaluate::ConstantPlace;
 use super::select::SelectSite;
 use super::{Ctx, Elaborator};
 use crate::design::{
@@ -777,6 +778,14 @@ impl Elaborator<'_> {
         let selected = [0, 1, 2].map(|corner| super::constant(&values[corner]));
         let facts = self.builder.specify_facts();
         facts.constants.insert(lowered, selected);
+        facts.constant_places.insert(
+            lowered,
+            ConstantPlace {
+                scope: ctx.plan_scope,
+                range: written.text_range(),
+                kind: written.kind(),
+            },
+        );
         Some((lowered, values))
     }
 
