@@ -37,7 +37,7 @@ use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
     array_receiver, array_written, bare_write_name, deferred_array_method, dotted_method_name,
     gives_no_value, iterated_key, method_of, no_such_method, putc, sorted_keys, string_byte,
-    string_written, wildcard_index, writing_method, ArrayMethod, Method, MethodCall,
+    string_written, wildcard_index, writing_method, ArrayMethod, EnumMethod, Method, MethodCall,
 };
 use crate::typing::operators::Operand;
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
@@ -2579,25 +2579,32 @@ impl Frame<'_> {
                     )? {
                         continue;
                     }
-                    // The path alone is the statement: a method written
-                    // without its parentheses (Annex A.8.2), checked as the
-                    // path it is.
-                    if mode == FrameMode::CheckDeclarations && call.is_none() {
-                        if let Some(callee) = callee {
-                            let path = callee.syntax().clone();
-                            self.check_expression_type(evaluator, mode, &path, true);
+                    // A standalone path must call a subroutine even when
+                    // only checking a body that will not run (Annex A.6.10).
+                    if let Some(callee) = callee.filter(|_| call.is_none()) {
+                        self.check_bare_method_receiver(evaluator, &callee)?;
+                        if self.name_alone(evaluator, &callee) {
+                            continue;
+                        }
+                        if mode == FrameMode::CheckDeclarations {
+                            self.check_expression_type(evaluator, mode, callee.syntax(), true);
                             continue;
                         }
                     }
                 }
-                EXPR_STMT if mode == FrameMode::CheckDeclarations => {
+                EXPR_STMT => {
                     let statement = ast::ExprStmt::from_syntax(node.clone());
                     match void_operand(&statement).and_then(ast::expr_kind) {
-                        Some(ast::ExprKind::Call(call)) => {
+                        Some(ast::ExprKind::Path(callee)) => {
+                            self.check_bare_method_receiver(evaluator, &callee)?;
+                        }
+                        Some(ast::ExprKind::Call(call)) if mode == FrameMode::CheckDeclarations => {
                             self.read_declarations(evaluator, |inner| inner.call(&call, false));
                             continue;
                         }
-                        Some(ast::ExprKind::Member(member)) => {
+                        Some(ast::ExprKind::Member(member))
+                            if mode == FrameMode::CheckDeclarations =>
+                        {
                             self.check_expression_type(evaluator, mode, member.syntax(), true);
                             continue;
                         }
@@ -3189,6 +3196,12 @@ impl Frame<'_> {
                     if let Some(flow) = self.bare_array_write(evaluator, &callee)? {
                         return Ok(flow);
                     }
+                    // A method that gives a value, written without its
+                    // parentheses, is read as a statement and its value is
+                    // done without (Annex A.8.2, §13.4).
+                    if let Some(flow) = self.bare_method_statement(evaluator, &callee)? {
+                        return Ok(flow);
+                    }
                     if self.array_method(evaluator, &callee)? {
                         return Err(());
                     }
@@ -3201,6 +3214,11 @@ impl Frame<'_> {
                         None,
                     )? {
                         return Ok(Flow::Next);
+                    }
+                    // A name alone that is no task or function is refused
+                    // at the name, as where the statement does not run.
+                    if self.name_alone(evaluator, &callee) {
+                        return Err(());
                     }
                 }
                 let name = task
@@ -3233,6 +3251,9 @@ impl Frame<'_> {
                     }
                     Some(ast::ExprKind::Path(callee)) => {
                         if let Some(flow) = self.bare_array_write(evaluator, &callee)? {
+                            return Ok(flow);
+                        }
+                        if let Some(flow) = self.bare_method_statement(evaluator, &callee)? {
                             return Ok(flow);
                         }
                     }
@@ -3385,7 +3406,7 @@ impl Frame<'_> {
         array: &ast::PathExpr,
     ) -> Option<DataType> {
         self.read_declarations(evaluator, |inner| {
-            let names = inner.path_binding_names(array.syntax());
+            let names = inner.path_binding_names(array.syntax(), None);
             let (len, binding) = inner.lookup_path_binding(&names, false)?;
             let mut ty = binding.ty()?.clone();
             for selection in value_selections(array.syntax(), len) {
@@ -4421,6 +4442,142 @@ impl Frame<'_> {
         };
         self.write_array(evaluator, &writing, callee.syntax().text_range())?;
         Ok(Some(Flow::Next))
+    }
+
+    /// A method that gives a value, written as a statement of a constant
+    /// function without its parentheses (IEEE 1800-2017 Annex A.8.2, §13.4):
+    /// `s.len;`, `e.next;`, `q.size;`, `a.num;` and `P.len;`, as a statement
+    /// of its own or under `void'`. The method is read as the expression it
+    /// stands in is, on a variable of the function, an argument, a member or
+    /// an element of one, or a constant of the scope, and the value it gives
+    /// is done without, as the value of a function called as a statement is.
+    /// A method that writes an array is read before this, by
+    /// [`Self::bare_array_write`]. `Ok(None)` when the path names no method
+    /// of what precedes its last name.
+    fn bare_method_statement(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        callee: &ast::PathExpr,
+    ) -> Result<Option<Flow>, ()> {
+        if !callee.syntax().language().is_systemverilog() {
+            return Ok(None);
+        }
+        let Some(name) = dotted_method_name(callee) else {
+            return Ok(None);
+        };
+        let text = identifier_key(name.first_token_text().unwrap_or_default());
+        // A method of an enum can be called on a variable declared around
+        // the function: `first`, `last` and `num` read its type alone, and
+        // the others are refused for its value, as in an expression.
+        let named = self.method_receiver_named(callee);
+        if !named && EnumMethod::from_name(text).is_none() {
+            return Ok(None);
+        }
+        // The type of what precedes the name tells a method from a member of
+        // a struct of the same name, and is read without a value.
+        let receiver = self.read(evaluator, |inner| {
+            inner.path_before(callee, SELF, false, Some(&name))
+        });
+        if receiver.ty == DataType::Error {
+            return Err(());
+        }
+        if receiver.is_type
+            || method_of(&receiver.ty, text).is_none()
+            || (!named && !matches!(receiver.ty, DataType::Enum(_)))
+        {
+            return Ok(None);
+        }
+        let read = self.read(evaluator, |inner| inner.evaluate_whole(callee.syntax()));
+        if read.ty == DataType::Error {
+            return Err(());
+        }
+        Ok(Some(Flow::Next))
+    }
+
+    /// An enum literal may share the method's name. Use the receiver's
+    /// binding, before the dot, when validating a bare statement.
+    fn check_bare_method_receiver(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        callee: &ast::PathExpr,
+    ) -> Result<(), ()> {
+        let Some(method) = dotted_method_name(callee) else {
+            return Ok(());
+        };
+        if callee.selects().next().is_some() {
+            return Ok(());
+        }
+        let is_type = self.read_declarations(evaluator, |inner| {
+            let names = inner.path_binding_names(callee.syntax(), Some(&method));
+            matches!(inner.scope.lookup_type(&names), Some(Binding::Type(_)))
+        });
+        if is_type {
+            let receiver = callee
+                .syntax()
+                .child_nodes(SyntaxKind::PATH_NAME)
+                .take_while(|part| part != &method)
+                .last();
+            if let Some(receiver) = receiver {
+                return report(
+                    evaluator,
+                    receiver.text_range(),
+                    "a method receiver must be a value",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A path that is a statement of its own and names a value: `s;`, `x;`,
+    /// `P;` or `A;` is a call of a task or a function by its name alone (IEEE
+    /// 1800-2017 Annex A.6.10, A.8.2) of a name that is none, an error at
+    /// the name in a statement that runs and in one that does not, as
+    /// Verilator 5.054 refuses it at compile time. `false` when the path is
+    /// not such a name: the statement is reported in its own words.
+    fn name_alone(&self, evaluator: &mut Evaluator<'_>, callee: &ast::PathExpr) -> bool {
+        let Some((name, what)) = self.value_alone(callee) else {
+            return false;
+        };
+        evaluator.diags.error(
+            callee.syntax().text_range(),
+            format!("`{name}` is {what}, not a task or a function, and no statement can call it"),
+        );
+        true
+    }
+
+    /// What a path without a dot names, when its one name is a value: `"a
+    /// variable of the function"` for a local, an argument or the function's
+    /// own name, `"a `const` variable of the function"` for one declared
+    /// `const`, `"a constant of the function"` for a parameter or a name of
+    /// an enum its body declares, and `"a constant of the scope"` for one
+    /// declared around it. `None` for a function, a type, a name that is
+    /// neither, and a path with a dot, whose last name is a method or a
+    /// member (§6.16, §6.19.5, §7.5, §7.8).
+    fn value_alone(&self, callee: &ast::PathExpr) -> Option<(String, &'static str)> {
+        let segments: Vec<String> = callee.segments().collect();
+        let [name] = &segments[..] else {
+            return None;
+        };
+        let name = name.clone();
+        if let Some(local) = self.bindings.borrow().get(identifier_key(&name)) {
+            return match local {
+                Local::Variable(..) | Local::FunctionResult(..) => {
+                    Some((name, "a variable of the function"))
+                }
+                Local::ReadOnly(_) => Some((name, "a `const` variable of the function")),
+                Local::ConstantOrType(Binding::Value { .. }) => {
+                    Some((name, "a constant of the function"))
+                }
+                _ => None,
+            };
+        }
+        let scope = self.declaring_scope.resolver();
+        (scope.constant_name(&name) == ConstantName::ConstantOrType
+            && matches!(
+                scope.lookup_type(&[name.as_str()]),
+                Some(Binding::Value { .. })
+            ))
+        .then_some((name, "a constant of the scope"))
     }
 
     /// `q.pop_front()` or `q.pop_back()`, the whole of an expression the
