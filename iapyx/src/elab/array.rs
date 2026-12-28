@@ -188,22 +188,24 @@ impl Elaborator<'_> {
 
     /// A driven bit or indexed part select must identify its destination
     /// before the connection is distributed. Follow the written objects
-    /// through selects and concatenations.
+    /// through selects and concatenations, without a frame per select.
     pub(super) fn unresolved_destination_select(&self, expr: ExprId) -> Option<ExprId> {
-        match &self.design().expr(expr).kind {
-            ExprKind::Select {
-                select:
-                    Select::Bit(index)
-                    | Select::Up { base: index, .. }
-                    | Select::Down { base: index, .. },
-                ..
-            } if self.design_constant(*index).is_none() => Some(expr),
-            ExprKind::Select { base, .. } => self.unresolved_destination_select(*base),
-            ExprKind::Concat(parts) => parts
-                .iter()
-                .find_map(|part| self.unresolved_destination_select(*part)),
-            _ => None,
+        let mut pending = vec![expr];
+        while let Some(expr) = pending.pop() {
+            match &self.design().expr(expr).kind {
+                ExprKind::Select {
+                    select:
+                        Select::Bit(index)
+                        | Select::Up { base: index, .. }
+                        | Select::Down { base: index, .. },
+                    ..
+                } if self.design_constant(*index).is_none() => return Some(expr),
+                ExprKind::Select { base, .. } => pending.push(*base),
+                ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
+                _ => {}
+            }
         }
+        None
     }
 
     /// An explicit select requires an indexable declaration, including when
@@ -480,28 +482,31 @@ impl Elaborator<'_> {
 
     /// The packed dimensions left to index in `expr`, the outermost first:
     /// those of a name, less one for each index of a select of it. Empty
-    /// for any other value, whose bits are counted from zero.
+    /// for any other value, whose bits are counted from zero. The indices
+    /// of a chain of selects are counted without a frame per index.
     fn value_dims(&self, expr: ExprId) -> Option<Vec<Dim>> {
-        match &self.design().expr(expr).kind {
+        let mut indices = 0;
+        let mut base = expr;
+        while let ExprKind::Select {
+            base: inner,
+            select: Select::Bit(_),
+        } = &self.design().expr(base).kind
+        {
+            indices += 1;
+            base = *inner;
+        }
+        let mut dims = match &self.design().expr(base).kind {
             ExprKind::Ref(object) => {
                 let ty = self.design().r#type(self.design().object(*object).ty);
-                Some(ty.unpacked.iter().chain(&ty.packed).copied().collect())
-            }
-            ExprKind::Select {
-                base,
-                select: Select::Bit(_),
-            } => {
-                let mut dims = self.value_dims(*base)?;
-                if !dims.is_empty() {
-                    dims.remove(0);
-                }
-                Some(dims)
+                ty.unpacked.iter().chain(&ty.packed).copied().collect()
             }
             // A part select keeps the dimensions within the one it slices;
             // only a name's own indices are composed through it.
-            ExprKind::Select { .. } => None,
-            _ => Some(Vec::new()),
-        }
+            ExprKind::Select { .. } => return None,
+            _ => Vec::new(),
+        };
+        dims.drain(..indices.min(dims.len()));
+        Some(dims)
     }
 
     /// The `width` bits from `low` of `value`, which holds `total` bits in

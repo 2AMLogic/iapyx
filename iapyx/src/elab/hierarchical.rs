@@ -402,19 +402,17 @@ impl Elaborator<'_> {
     /// §14.16). `control` is where the delay or the event control of the
     /// assignment stands.
     pub(super) fn drive_reference(&mut self, expr: ExprId, control: Option<Loc>) {
-        match &self.design().expr(expr).kind {
-            ExprKind::Select { base, .. } => self.drive_reference(*base, control),
-            ExprKind::Concat(parts) => {
-                let parts = parts.to_vec();
-                for part in parts {
-                    self.drive_reference(part, control);
-                }
-            }
-            _ => {
-                if let Some(&index) = self.references.by_expr.get(&expr) {
-                    let reference = &mut self.references.met[index];
-                    reference.drive = true;
-                    reference.drive_control = control;
+        let mut pending = vec![expr];
+        while let Some(expr) = pending.pop() {
+            match &self.design().expr(expr).kind {
+                ExprKind::Select { base, .. } => pending.push(*base),
+                ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
+                _ => {
+                    if let Some(&index) = self.references.by_expr.get(&expr) {
+                        let reference = &mut self.references.met[index];
+                        reference.drive = true;
+                        reference.drive_control = control;
+                    }
                 }
             }
         }

@@ -1005,9 +1005,20 @@ impl Elaborator<'_> {
     /// The type a lowered expression holds where lowering knows it: the
     /// declared type of an object or function result, the element an index
     /// of an unpacked array names, or the elements a slice of a fixed-size
-    /// array takes (IEEE 1800 §7.6).
+    /// array takes (IEEE 1800 §7.6). A chain of selects is read from its
+    /// name outwards, without a frame per select.
     pub(crate) fn stored_type(&self, expr: ExprId) -> Option<DataType> {
-        match &self.design().expr(expr).kind {
+        let mut selects = Vec::new();
+        let mut base = expr;
+        while let ExprKind::Select {
+            base: inner,
+            select,
+        } = &self.design().expr(base).kind
+        {
+            selects.push(select);
+            base = *inner;
+        }
+        let mut stored = match &self.design().expr(base).kind {
             ExprKind::Ref(id) => Some(self.object_type(*id)),
             ExprKind::Call {
                 callee: Callee::Function(id),
@@ -1020,30 +1031,38 @@ impl Elaborator<'_> {
                 .clocking_signal(*var)
                 .signal
                 .and_then(|signal| self.stored_type(signal)),
-            ExprKind::Select { base, select } => {
-                let DataType::Array(mut array) = self.stored_type(*base)? else {
-                    return None;
-                };
-                let ArrayDimension::Fixed(_) = array.dims.first()? else {
-                    return None;
-                };
-                let constant = |expr: &ExprId| self.design_constant(*expr);
-                let length = match select {
-                    Select::Bit(_) => return Some(array.element_type()),
-                    Select::Part { left, right } => constant(left)?
-                        .checked_sub(constant(right)?)?
-                        .checked_abs()?
-                        .checked_add(1)?,
-                    Select::Up { width, .. } | Select::Down { width, .. } => constant(width)?,
-                };
-                array.dims[0] = ArrayDimension::Fixed(Range {
-                    left: 0,
-                    right: length.checked_sub(1).filter(|right| *right >= 0)?,
-                });
-                Some(DataType::Array(array))
-            }
             _ => None,
+        };
+        for select in selects.into_iter().rev() {
+            stored = self.selected_type(stored?, select);
         }
+        stored
+    }
+
+    /// The type a select of a value of the unpacked array type `stored`
+    /// holds: an element, or the elements a slice of a fixed-size array
+    /// takes (IEEE 1800 §7.6).
+    fn selected_type(&self, stored: DataType, select: &Select) -> Option<DataType> {
+        let DataType::Array(mut array) = stored else {
+            return None;
+        };
+        let ArrayDimension::Fixed(_) = array.dims.first()? else {
+            return None;
+        };
+        let constant = |expr: &ExprId| self.design_constant(*expr);
+        let length = match select {
+            Select::Bit(_) => return Some(array.element_type()),
+            Select::Part { left, right } => constant(left)?
+                .checked_sub(constant(right)?)?
+                .checked_abs()?
+                .checked_add(1)?,
+            Select::Up { width, .. } | Select::Down { width, .. } => constant(width)?,
+        };
+        array.dims[0] = ArrayDimension::Fixed(Range {
+            left: 0,
+            right: length.checked_sub(1).filter(|right| *right >= 0)?,
+        });
+        Some(DataType::Array(array))
     }
 
     /// Whether the expression is written in braces, or a branch of it is.

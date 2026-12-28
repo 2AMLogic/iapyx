@@ -981,23 +981,37 @@ impl Elaborator<'_> {
     /// an element or validated slice of a fixed array (§7.4.5, §7.4.6).
     /// An initializer or array connection reads a slice as
     /// `check_fixed_slice` validated it, where `stored_type` computes
-    /// one from the lowered bounds for a statement.
+    /// one from the lowered bounds for a statement. The indices of a chain
+    /// of selects are read from its name outwards, without a frame per
+    /// index.
     fn checked_slice_type(&self, expr: ExprId) -> Option<DataType> {
-        match &self.design().expr(expr).kind {
-            ExprKind::Select {
-                base,
-                select: Select::Bit(_),
-            } => Some(self.checked_slice_type(*base)?.array()?.element_type()),
-            ExprKind::Select { .. } => {
-                let end = self.design().expr(expr).loc.end;
-                self.fixed_slices
-                    .iter()
-                    .rev()
-                    .find(|(select, _)| select.text_range().end.as_u32() == end)
-                    .map(|(_, ty)| ty.clone())
+        let mut indices = 0;
+        let mut base = expr;
+        let mut ty = loop {
+            match &self.design().expr(base).kind {
+                ExprKind::Select {
+                    base: inner,
+                    select: Select::Bit(_),
+                } => {
+                    indices += 1;
+                    base = *inner;
+                }
+                ExprKind::Select { .. } => {
+                    let end = self.design().expr(base).loc.end;
+                    break self
+                        .fixed_slices
+                        .iter()
+                        .rev()
+                        .find(|(select, _)| select.text_range().end.as_u32() == end)
+                        .map(|(_, ty)| ty.clone());
+                }
+                _ => break self.stored_type(base),
             }
-            _ => self.stored_type(expr),
+        };
+        for _ in 0..indices {
+            ty = Some(ty?.array()?.element_type());
         }
+        ty
     }
 
     /// Declares one argument in the scope of the subroutine, before the next

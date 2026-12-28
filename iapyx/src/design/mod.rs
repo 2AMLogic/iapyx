@@ -1812,32 +1812,23 @@ impl Design {
                 self.write_list(out, parts, 1);
                 out.push_str("}}");
             }
-            ExprKind::Select { base, select } => {
-                self.write_expr(out, *base, 14);
-                match select {
-                    Select::Bit(index) => {
-                        out.push('[');
-                        self.write_expr(out, *index, 1);
-                        out.push(']');
-                    }
-                    Select::Part { left, right } => {
-                        out.push('[');
-                        self.write_expr(out, *left, 1);
-                        out.push(':');
-                        self.write_expr(out, *right, 1);
-                        out.push(']');
-                    }
-                    Select::Up { base, width } | Select::Down { base, width } => {
-                        out.push('[');
-                        self.write_expr(out, *base, 1);
-                        out.push_str(if matches!(select, Select::Up { .. }) {
-                            " +: "
-                        } else {
-                            " -: "
-                        });
-                        self.write_expr(out, *width, 1);
-                        out.push(']');
-                    }
+            ExprKind::Select { .. } => {
+                // A select binds as tightly as the select it is the base
+                // of, so a chain is written from its base outwards without
+                // a frame per select.
+                let mut selects = Vec::new();
+                let mut base = id;
+                while let ExprKind::Select {
+                    base: inner,
+                    select,
+                } = &self.expr(base).kind
+                {
+                    selects.push(select);
+                    base = *inner;
+                }
+                self.write_expr(out, base, 14);
+                for select in selects.into_iter().rev() {
+                    self.write_select(out, select);
                 }
             }
             ExprKind::Call { callee, args } => match callee {
@@ -1870,6 +1861,35 @@ impl Design {
         }
         if parens {
             out.push(')');
+        }
+    }
+
+    /// The `[ ... ]` after the expression it selects.
+    fn write_select(&self, out: &mut String, select: &Select) {
+        match select {
+            Select::Bit(index) => {
+                out.push('[');
+                self.write_expr(out, *index, 1);
+                out.push(']');
+            }
+            Select::Part { left, right } => {
+                out.push('[');
+                self.write_expr(out, *left, 1);
+                out.push(':');
+                self.write_expr(out, *right, 1);
+                out.push(']');
+            }
+            Select::Up { base, width } | Select::Down { base, width } => {
+                out.push('[');
+                self.write_expr(out, *base, 1);
+                out.push_str(if matches!(select, Select::Up { .. }) {
+                    " +: "
+                } else {
+                    " -: "
+                });
+                self.write_expr(out, *width, 1);
+                out.push(']');
+            }
         }
     }
 
