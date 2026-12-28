@@ -24110,7 +24110,8 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
 
     // Members of a struct, a method this crate does not read yet, a type
     // as the receiver, a value of another type, the operand of a type query
-    // and a `with` clause are left to where the statement is typed.
+    // and a `with` clause are left to where the statement is typed; a name
+    // alone is `a_name_alone_in_a_statement_of_a_constant_function`.
     for body in [
         "begin struct { int len; int bogus; string size; } t; if (0) x = t.len + t.bogus + t.size; end",
         "begin struct { int len; int bogus; string name; } t; if (0) x = t.len + t.bogus + t.name(); end",
@@ -24122,8 +24123,6 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
         "if (0) x = q[0].bogus();",
         "if (0) x = $bits(q.bogus()) + $bits(q.bogus);",
         "if (0) x = q.bogus() with (x > 1);",
-        "if (0) s;",
-        "if (0) x;",
     ] {
         let (_, diagnostics) = common::module_reporting_sv(&source(body));
         assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
@@ -24145,6 +24144,336 @@ fn a_name_that_is_no_method_of_its_receiver_is_an_error_where_its_statement_does
         let messages = diagnostics.messages();
         assert_eq!(messages.len(), 1, "{body}: {messages:?}");
         assert!(messages[0].contains(message), "{body}: {messages:?}");
+    }
+}
+
+/// A method that gives a value, written as a statement of a constant
+/// function without its parentheses, is the call with none (IEEE 1800-2017
+/// Annex A.8.2; §6.16, §6.19.5, §7.5, §7.8; §13.4, A.6.10): `s.len;`,
+/// `e.next;`, `q.size;`, `a.num;` and `P.len;` read the method as the
+/// expression it stands in is, on a variable of the function, an argument, a
+/// member or an element of one, a `const` variable and a constant of the
+/// scope, and the value it gives is done without, as a statement of its own
+/// and under `void'`, in a statement that runs and in one that does not. It
+/// writes nothing. Before, each was refused as a call of the name the path
+/// starts with.
+#[test]
+fn a_method_that_gives_a_value_is_called_as_a_statement_without_its_parentheses() {
+    const HEAD: &str = "module m; typedef enum {A, B} e_t; localparam e_t E = B; \
+         localparam string P = \"abc\"; \
+         function automatic int f(string arg); int q[$]; int d[]; int a[string]; string s; \
+         e_t e; int x; struct { string name; } t; int qq[$][$]; string aa[string]; \
+         const string c = \"const\"; const int cq[$] = '{1}; \
+         s = \"hello\"; q = '{1, 2}; d = new[2]; a[\"k\"] = 7; e = B; t.name = \"member\"; \
+         qq[0] = '{5}; aa[\"k\"] = \"entry\"; x = 0; ";
+    const TAIL: &str =
+        " return 1000 * s.len() + 100 * q.size() + 10 * (e == B) + (s == \"hello\"); \
+         endfunction localparam int R = f(\"argument\"); endmodule";
+    for statement in [
+        // Every method of a string that gives a value and needs no argument.
+        "s.len;",
+        "s.toupper;",
+        "s.tolower;",
+        "s.atoi;",
+        "s.atohex;",
+        "s.atooct;",
+        "s.atobin;",
+        "s.atoreal;",
+        // Every method of an enum.
+        "e.next;",
+        "e.prev;",
+        "e.first;",
+        "e.last;",
+        "e.num;",
+        "e.name;",
+        // The methods that give a value of a queue, a dynamic array and an
+        // associative array.
+        "q.size;",
+        "d.size;",
+        "a.size;",
+        "a.num;",
+        // An argument, a member of a struct, an element of a queue of queues
+        // and an entry of an associative array.
+        "arg.len;",
+        "t.name.len;",
+        "qq[0].size;",
+        "aa[\"k\"].len;",
+        // A `const` variable takes it: nothing is written.
+        "c.len;",
+        "cq.size;",
+        // A constant of the scope.
+        "P.len;",
+        "E.next;",
+        "A.name;",
+        // Under a cast to `void`.
+        "void'(s.len);",
+        "void'(e.next);",
+        "void'(q.size);",
+        "void'(d.size);",
+        "void'(P.len);",
+        "void'(t.name.len);",
+        // On the value of an expression.
+        "s.substr(0, 1).len;",
+        "void'(s.substr(0, 1).len);",
+        // Several in one block, and each statement of a body that does not run.
+        "begin s.len; e.next; q.size; P.len; end",
+        "if (x) s.len;",
+        "if (x) void'(e.next);",
+        "while (x) q.size;",
+        "do d.size; while (x);",
+        "for (x = 0; x < 2; x = x + 1) a.num;",
+        "repeat (0) P.len;",
+        "case (x) 1: s.len; default: e.next; endcase",
+        "if (x) if (s == \"hello\") qq[0].size;",
+    ] {
+        let source = format!("{HEAD}{statement}{TAIL}");
+        let (scope, diagnostics) = common::module_reporting_sv(&source);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{statement}: {:?}",
+            diagnostics.all()
+        );
+        // The value is done without and the receiver is as it was: the
+        // string, the queue and the enum are read again after the statement.
+        assert_eq!(eval_sv(&scope, "R").to_i128(), Some(5211), "{statement}");
+        // The same statement in a function the initializer of a runtime
+        // variable calls, which is typed and not run.
+        let runtime =
+            format!("{HEAD}{statement} return 1; endfunction int V = f(\"argument\"); endmodule");
+        let (_, diagnostics) = common::module_reporting_sv(&runtime);
+        assert!(
+            diagnostics.all().is_empty(),
+            "{statement} where a runtime variable is initialized: {:?}",
+            diagnostics.all()
+        );
+    }
+
+    // Where the statement follows a write to its receiver, the method sees
+    // the receiver as it is then, and the value it gives is still done
+    // without: the return value reads the receiver again.
+    for (body, expected) in [
+        ("for (x = 0; x < 3; x = x + 1) s.len;", 5211),
+        ("s = \"abc\"; s.len;", 3210),
+        ("q.delete; q.size;", 5011),
+        ("e = A; e.name;", 5201),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef enum {{A, B}} e_t; \
+             function automatic int f(); int q[$] = '{{1, 2}}; string s = \"hello\"; e_t e = B; \
+             int x; {body} return 1000 * s.len() + 100 * q.size() + 10 * (e == B) + (s == \"hello\"); \
+             endfunction localparam int R = f();"
+        ));
+        assert_eq!(eval_sv(&scope, "R").to_i128(), Some(expected), "{body}");
+    }
+
+    // The statement costs a step of the budget as any statement does: a
+    // loop of four passes whose body is `q.size;` needs four steps more than
+    // the same loop with an empty body.
+    let scope = scope_of_sv(
+        "function automatic int with_method(); int q[$]; \
+         for (int i = 0; i < 4; i++) begin q.size; end return 1; endfunction \
+         function automatic int without_method(); \
+         for (int i = 0; i < 4; i++) begin end return 1; endfunction",
+    );
+    let steps_needed = |function: &str| {
+        (1..=64).find(|steps| {
+            let mut diagnostics = Diagnostics::new();
+            let mut evaluator = Evaluator::with_options(
+                &scope,
+                &mut diagnostics,
+                Options {
+                    max_steps: *steps,
+                    ..Options::default()
+                },
+            );
+            let call = expr_sv(&format!("{function}()"));
+            evaluator.evaluate(&call, None).is_some() && diagnostics.is_empty()
+        })
+    };
+    let with = steps_needed("with_method").expect("the loop with the method ends");
+    let without = steps_needed("without_method").expect("the other loop ends");
+    assert_eq!(
+        with - without,
+        4,
+        "the method statement is a step of the budget"
+    );
+
+    // A mistake in the statement is reported once, in the same words whether
+    // the statement runs or not, at the call or at the name.
+    let source = |body: &str| {
+        format!(
+            "module m; function automatic int f(); int q[$]; string s; int x; \
+             {body} return 1; endfunction localparam int R = f(); endmodule"
+        )
+    };
+    for (body, at, message) in [
+        (
+            "s.len(1);",
+            "s.len(1)",
+            "the `len` method of a string takes no arguments, not 1",
+        ),
+        (
+            "if (0) s.len(1);",
+            "s.len(1)",
+            "the `len` method of a string takes no arguments, not 1",
+        ),
+        (
+            "s.getc;",
+            "getc",
+            "`getc` is a method of a string: call it with parentheses and its required arguments",
+        ),
+        ("q.push_back;", "push_back", "call it with parentheses"),
+        (
+            "q.num;",
+            "num",
+            "`num` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "s.bogus;",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        let [error] = diagnostics.errors() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {diagnostics:?}"
+        );
+        assert!(error.message.contains(message), "{body}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", error.message);
+    }
+}
+
+/// A path that is a statement of its own and is one name alone, `s;`, is a
+/// call of a task or a function by its name (IEEE 1800-2017 Annex A.6.10,
+/// A.8.2), and an error at the name where the name is a variable of the
+/// function, an argument, a `const` variable, a constant of the function or
+/// of the scope, or a name of an enum, in a statement that runs and in one
+/// that does not: Verilator 5.054 refuses each at compile time, and Icarus
+/// Verilog 13.0 at elaboration. Before, the error came only where the
+/// statement ran, as a call the constant function may not make. A function
+/// is called by its name alone as before, and a task and a system task keep
+/// their own diagnostics.
+#[test]
+fn a_name_alone_in_a_statement_of_a_constant_function() {
+    const FUNCTION: &str = "function automatic void quiet(); endfunction \
+         function automatic int give(input int a); return a + 1; endfunction \
+         function automatic int f(string arg); int x; ";
+    let source = |body: &str| {
+        format!(
+            "module m; typedef enum {{A, B}} e_t; localparam e_t E = B; \
+             localparam string P = \"abc\"; localparam int K = 4; \
+             {FUNCTION}{body} return 1; endfunction localparam int R = f(\"arg\"); endmodule"
+        )
+    };
+    let variable =
+        "is a variable of the function, not a task or a function, and no statement can call it";
+    let constant =
+        "is a constant of the scope, not a task or a function, and no statement can call it";
+    let r#const = "is a `const` variable of the function, not a task or a function, and no statement can call it";
+    let declared =
+        "is a constant of the function, not a task or a function, and no statement can call it";
+    for (body, name, at, what) in [
+        // Where the statement runs.
+        ("x;", "x", "x", variable),
+        ("arg;", "arg", "arg", variable),
+        ("begin int y; y; end", "y", "y", variable),
+        ("begin int y[2]; y[0]; end", "y", "y[0]", variable),
+        ("P;", "P", "P", constant),
+        ("E;", "E", "E", constant),
+        ("A;", "A", "A", constant),
+        ("K;", "K", "K", constant),
+        ("begin const string c = \"c\"; c; end", "c", "c", r#const),
+        ("begin parameter int W = 2; W; end", "W", "W", declared),
+        (
+            "begin typedef enum {Z0, Z1} z_t; Z0; end",
+            "Z0",
+            "Z0",
+            declared,
+        ),
+        // In every statement of a body that does not run.
+        ("if (0) x;", "x", "x", variable),
+        ("if (x) arg;", "arg", "arg", variable),
+        ("while (0) P;", "P", "P", constant),
+        ("do E; while (0);", "E", "E", constant),
+        ("for (x = 0; x < 0; x = x + 1) A;", "A", "A", constant),
+        ("repeat (0) K;", "K", "K", constant),
+        ("case (x) default: x; endcase", "x", "x", variable),
+        ("if (0) begin int y; y; end", "y", "y", variable),
+        ("if (0) if (x) arg;", "arg", "arg", variable),
+    ] {
+        let source = source(body);
+        let (scope, diagnostics) = common::module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert_eq!(
+            error.message,
+            format!("`{name}` {what}"),
+            "{body}: {}",
+            error.message
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", error.message);
+        assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
+    }
+
+    // Each statement of a body is reported, once, in order.
+    let every = source("if (0) begin x; arg; P; end return 0;");
+    let (scope, diagnostics) = common::module_reporting_sv(&every);
+    assert!(scope.get("R").and_then(Binding::value).is_none());
+    assert_eq!(diagnostics.errors().len(), 3, "{:?}", diagnostics.all());
+
+    // A function is called by its name alone as before: one declared `void`
+    // runs, one with an argument is refused for the count, and a task, a
+    // system task and an unknown name keep their own diagnostics.
+    for (body, message) in [
+        ("quiet;", ""),
+        ("give;", "`give` takes 1 argument, not 0"),
+        ("$display;", "a call of `$display` in a constant function"),
+        ("nothere;", "`nothere` is not a name this scope knows"),
+        (
+            "begin typedef int t2; t2; end",
+            "a call of `t2` in a constant function",
+        ),
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source(body));
+        let messages = diagnostics.messages();
+        if message.is_empty() {
+            assert!(messages.is_empty(), "{body}: {messages:?}");
+        } else {
+            assert_eq!(messages.len(), 1, "{body}: {messages:?}");
+            assert!(messages[0].contains(message), "{body}: {messages:?}");
+        }
+    }
+
+    // The same in a constant function read as Verilog-2005, where a task
+    // is enabled by its name alone.
+    let source = "module m; function integer f; integer x; x; f = 1; endfunction \
+                  localparam integer R = f(); endmodule";
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let (_, diagnostics) = module_reporting_in(language, source);
+        let [error] = diagnostics.errors() else {
+            panic!("{language:?}: {diagnostics:?}");
+        };
+        assert!(
+            error.message.contains(variable),
+            "{language:?}: {}",
+            error.message
+        );
+        assert_eq!(
+            &source[error.range.start.as_usize()..error.range.end.as_usize()],
+            "x"
+        );
     }
 }
 

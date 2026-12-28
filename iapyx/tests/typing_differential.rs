@@ -7647,6 +7647,378 @@ fn verilator_refuses_a_name_that_is_no_method_in_a_statement_that_does_not_run()
     assert_eq!(refused, 27);
 }
 
+/// A method that gives a value, written as a statement without its
+/// parentheses in a constant function (IEEE 1800-2017 Annex A.8.2; §6.16,
+/// §6.19.5, §7.5, §7.8): the method is read and its value done without, on a
+/// local, an argument, a member of a struct and a constant of the scope, as
+/// a statement of its own and under `void'`, after a method call, in a
+/// branch and in a loop. Verilator 5.054 reads the same function bodies at
+/// run time; Icarus Verilog 13.0 reports `Enable of unknown task` for a
+/// method of a string or of an enum and for one of an associative array,
+/// so it is not asked. All results have the return type `int`.
+#[test]
+fn methods_that_give_a_value_without_parentheses_match_verilator_at_runtime() {
+    let task = "compare the methods that give a value, called without parentheses";
+    if !have_reference("verilator", task) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "localparam string P = \"abc\";",
+        functions: BARE_VALUE_METHODS,
+    };
+    let cases = cases_of(&BARE_VALUE_METHOD_CASES);
+    compare_at_runtime(&["verilator"], "bare-value-methods", task, &fixture, &cases);
+}
+
+/// The functions of [`BARE_VALUE_METHODS`] and the calls that read them.
+const BARE_VALUE_METHODS: &str = r#"function automatic int bare_len();
+                         string s = "hello";
+                         s.len;
+                         return 10 * s.len() + (s == "hello");
+                       endfunction
+                       function automatic int bare_toupper();
+                         string s = "hello";
+                         s.toupper;
+                         return 10 * s.len() + (s == "hello");
+                       endfunction
+                       function automatic int bare_atoi();
+                         string s = "42x";
+                         s.atoi;
+                         return s.atoi();
+                       endfunction
+                       function automatic int bare_enum_next();
+                         typedef enum {A, B} e_t;
+                         e_t e = A;
+                         e.next;
+                         return 10 * e.num() + (e == A);
+                       endfunction
+                       function automatic int bare_enum_name();
+                         typedef enum {A, B} e_t;
+                         e_t e = B;
+                         e.name;
+                         return (e == B) + (e.name() == "B");
+                       endfunction
+                       function automatic int bare_queue_size();
+                         int q[$];
+                         q = '{1, 2, 3};
+                         q.size;
+                         return 10 * q.size() + q[1];
+                       endfunction
+                       function automatic int bare_dynamic_size();
+                         int d[];
+                         d = new[2];
+                         d.size;
+                         return 10 * d.size() + d[1];
+                       endfunction
+                       function automatic int bare_assoc_num();
+                         int a[string];
+                         a["k"] = 7;
+                         a.num;
+                         a.size;
+                         return 10 * a.num() + a["k"];
+                       endfunction
+                       function automatic int bare_void_len();
+                         string s = "hello";
+                         void'(s.len);
+                         return 10 * s.len() + (s == "hello");
+                       endfunction
+                       function automatic int bare_constant_len();
+                         P.len;
+                         return P.len();
+                       endfunction
+                       function automatic int bare_member_len();
+                         struct { string name; } t;
+                         t.name = "abcd";
+                         t.name.len;
+                         return t.name.len();
+                       endfunction
+                       function automatic int bare_arg_len(string a);
+                         a.len;
+                         return a.len();
+                       endfunction
+                       function automatic int bare_branch_len();
+                         string s = "hello";
+                         if (s == "hello") s.len;
+                         for (int i = 0; i < 2; i++) s.len;
+                         return s.len();
+                       endfunction
+                       function automatic int bare_chain_len();
+                         string s = "hello";
+                         s.substr(0, 1).len;
+                         void'(s.substr(2, 3).len);
+                         return s.len();
+                       endfunction"#;
+
+const BARE_VALUE_METHOD_CASES: [&str; 14] = [
+    "bare_len()",
+    "bare_toupper()",
+    "bare_atoi()",
+    "bare_enum_next()",
+    "bare_enum_name()",
+    "bare_queue_size()",
+    "bare_dynamic_size()",
+    "bare_assoc_num()",
+    "bare_void_len()",
+    "bare_constant_len()",
+    "bare_member_len()",
+    "bare_arg_len(\"wxyz\")",
+    "bare_branch_len()",
+    "bare_chain_len()",
+];
+
+/// `size` of a queue and of a dynamic array written as a statement without
+/// its parentheses, as a statement of its own and under `void'`, in a
+/// function of the static lifetime, which both references run at run time
+/// (IEEE 1800-2017 Annex A.8.2, §7.5.3, §7.10.2). Icarus Verilog 13.0 warns
+/// that a method function is called as a task, and reads it. All results
+/// have the return type `int`.
+#[test]
+fn size_without_parentheses_matches_both_references_at_runtime() {
+    let task = "compare `size` called without parentheses";
+    if !have_reference("iverilog", task) || !have_reference("verilator", task) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: r#"function int bs_q_size();
+                       int q[$];
+                       q = '{1, 2, 3};
+                       q.size;
+                       return 10 * q.size() + q[1];
+                     endfunction
+                     function int bs_d_size();
+                       int d[];
+                       d = new[3];
+                       d.size;
+                       return 10 * d.size() + d[1];
+                     endfunction
+                     function int bs_void_q_size();
+                       int q[$];
+                       q = '{1, 2, 3};
+                       void'(q.size);
+                       return 10 * q.size() + q[1];
+                     endfunction"#,
+    };
+    let cases = cases_of(&["bs_q_size()", "bs_d_size()", "bs_void_q_size()"]);
+    compare_at_runtime(
+        &["iverilog", "verilator"],
+        "bare-size-both",
+        task,
+        &fixture,
+        &cases,
+    );
+}
+
+/// `$bits` of a pop reads the pop for its type, and reads its value only
+/// where the width depends on it (IEEE 1800-2017 §20.6, §7.10.2): of a queue
+/// of strings the element is read for its characters and removed, and of a
+/// queue of `int`, whose type has its width, nothing is read and the queue
+/// keeps its element, with the parentheses and without them. A string a
+/// function gives is read the same way. Verilator 5.054 reads the same
+/// function bodies at run time; Icarus Verilog 13.0 aborts in `vthread.cc`
+/// where it runs these automatic functions, so it is not asked. All results
+/// have the return type `int`. Measured on 2026-12-28.
+#[test]
+fn bits_of_a_pop_matches_verilator_at_runtime() {
+    let task = "compare `$bits` of a pop";
+    if !have_reference("verilator", task) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: r#"function automatic int bits_pop_string();
+                       string q[$];
+                       q = '{"abcdefghijklmnopqrst", "bc"};
+                       return 100 * $bits(q.pop_front()) + q.size();
+                     endfunction
+                     function automatic int bits_pop_int();
+                       int q[$];
+                       q = '{1, 2};
+                       return 100 * $bits(q.pop_front()) + q.size();
+                     endfunction
+                     function automatic int bits_pop_int_bare();
+                       int q[$];
+                       q = '{1, 2};
+                       return 100 * $bits(q.pop_front) + q.size();
+                     endfunction
+                     function automatic string give_string(); return "abc"; endfunction
+                     function automatic int bits_pop_function();
+                       int n;
+                       n = $bits(give_string());
+                       return n;
+                     endfunction
+                     function automatic int bits_pop_after_write();
+                       string q[$];
+                       q = '{"abc"};
+                       return 1000 * $bits(q.pop_back()) + 100 * q.size() + ($bits(q.pop_back()) == 0);
+                     endfunction"#,
+    };
+    let cases = cases_of(&[
+        "bits_pop_string()",
+        "bits_pop_int()",
+        "bits_pop_int_bare()",
+        "bits_pop_function()",
+        "bits_pop_after_write()",
+    ]);
+    compare_at_runtime(&["verilator"], "bits-of-a-pop", task, &fixture, &cases);
+}
+
+/// A path that is a statement of its own and is one name alone, `x;`, is a
+/// call of a task or a function by its name (IEEE 1800-2017 Annex A.6.10,
+/// A.8.2) of a name that is none: Verilator 5.054 refuses it at compile time
+/// as a variable or an enum name where a task or a function is expected,
+/// where the statement runs and where it does not, and Icarus Verilog 13.0
+/// at elaboration as an unknown task, where the statement runs alone; it
+/// reads a statement that does not run. This crate reports one error at the
+/// name in each.
+#[test]
+fn the_references_refuse_a_name_alone_in_a_statement() {
+    let task = "compare a name alone in a statement";
+    if !have_reference("verilator", task) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "name-alone");
+    let mut refused = 0;
+    for (name, body, at, said, runs) in [
+        (
+            "local",
+            "x;",
+            "x",
+            "Found definition of 'x' as a VAR but expected a task/function",
+            true,
+        ),
+        (
+            "argument",
+            "arg;",
+            "arg",
+            "Found definition of 'arg' as a VAR but expected a task/function",
+            true,
+        ),
+        (
+            "block",
+            "begin int y; y; end",
+            "y",
+            "Found definition of 'y' as a VAR but expected a task/function",
+            true,
+        ),
+        (
+            "select",
+            "begin string s2 = \"q\"; s2[0]; end",
+            "s2[0]",
+            // A select is no task name the grammar of A.8.2 admits.
+            "syntax error",
+            true,
+        ),
+        (
+            "constant",
+            "P;",
+            "P",
+            "Found definition of 'P' as a VAR but expected a task/function",
+            true,
+        ),
+        (
+            "enum_name",
+            "A;",
+            "A",
+            "Found definition of 'A' as a ENUMITEM but expected a task/function",
+            true,
+        ),
+        (
+            "not_run",
+            "if (0) x;",
+            "x",
+            "Found definition of 'x' as a VAR but expected a task/function",
+            false,
+        ),
+        (
+            "not_run_constant",
+            "while (0) P;",
+            "P",
+            "Found definition of 'P' as a VAR but expected a task/function",
+            false,
+        ),
+        (
+            "not_run_enum_name",
+            "if (0) A;",
+            "A",
+            "Found definition of 'A' as a ENUMITEM but expected a task/function",
+            false,
+        ),
+    ] {
+        let function = format!(
+            "typedef enum {{A, B}} e_t;\nlocalparam string P = \"abc\";\n\
+             function automatic int f(string arg); int x; {body} return 1; endfunction"
+        );
+        let source = format!("module m;\n{function}\nlocalparam int R = f(\"a\");\nendmodule\n");
+        let (_, diagnostics) = typing_common::module_reporting_sv(&source);
+        assert_eq!(diagnostics.errors().len(), 1, "{name}: {diagnostics:?}");
+        let error = &diagnostics.errors()[0];
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{name}: {diagnostics:?}"
+        );
+        assert!(
+            error
+                .message
+                .ends_with("not a task or a function, and no statement can call it"),
+            "{name}: {}",
+            error.message
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{name}: {}", error.message);
+
+        let runtime = format!(
+            "module m;\n{function}\ninitial begin $display(\"%0d\", f(\"a\")); $finish; end\nendmodule\n"
+        );
+        let file = dir.path().join(format!("alone_{name}.sv"));
+        std::fs::write(&file, runtime).unwrap();
+        let out = std::process::Command::new("verilator")
+            .args([
+                "--lint-only",
+                "-Wno-fatal",
+                "-Wno-lint",
+                "-Wno-style",
+                "--Mdir",
+            ])
+            .arg(dir.path().join(format!("alone_{name}_obj")))
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run verilator");
+        let output = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{name}: Verilator reads the function:\n{output}"
+        );
+        assert!(
+            output.contains(said),
+            "{name}: Verilator refuses the function for another reason:\n{output}"
+        );
+        if runs && have_reference("iverilog", task) {
+            let built = std::process::Command::new("iverilog")
+                .args(["-g2012", "-o", "alone"])
+                .arg(&file)
+                .current_dir(dir.path())
+                .output()
+                .expect("run iverilog");
+            assert!(
+                !built.status.success(),
+                "{name}: Icarus Verilog reads the function"
+            );
+            let said = String::from_utf8_lossy(&built.stderr);
+            assert!(
+                said.contains("Enable of unknown task"),
+                "{name}: Icarus Verilog refuses the function for another reason:\n{said}"
+            );
+        }
+        refused += 1;
+    }
+    assert_eq!(refused, 9);
+}
+
 /// A `disable` ends the statement its label names in a constant function as
 /// it does where Verilator calls the function at run time, for each kind of
 /// statement, with a call that reaches the `disable` and one that does not.
