@@ -312,3 +312,127 @@ fn a_hierarchical_name_of_an_automatic_block_variable_is_refused_where_both_refe
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// The references check the actual argument to a hierarchical call on
+/// procedural assign, the index on force, and an automatic task's for
+/// variable on an NBA. A nonblocking write to a module variable samples
+/// the index immediately. Verilator also accepts the force RHS (see the
+/// disagreement record).
+#[test]
+fn the_references_check_the_lifetime_of_assignment_operands() {
+    let work = Scratch::new("iapyx-elab", "automatic-assignment-operands");
+    let references = references();
+    let task_program = |statement: &str| {
+        format!(
+            "module child; function int same(input int k); return k; endfunction endmodule
+         module top; child u(); int s; reg [3:0] r; wire [3:0] w;
+           task automatic t; begin : b int a = 1; {statement} end endtask
+           initial t();
+         endmodule"
+        )
+    };
+    let loop_nba = "for (int i = 0; i < 1; i++) i <= #3 7;";
+    for (index, (source, ours_ok, icarus_ok, verilator_ok)) in [
+        (task_program("assign s = u.same(a);"), false, false, false),
+        (task_program("force s = u.same(a);"), false, false, true),
+        (task_program("force w[a] = 1'b1;"), false, false, false),
+        (task_program(loop_nba), false, false, false),
+        (
+            format!("module top; initial {loop_nba} endmodule"),
+            false,
+            true,
+            false,
+        ),
+        (task_program("r[a] <= 1'b1;"), true, true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, _, diagnostics) = holds(&source);
+        assert_eq!(diagnostics.is_empty(), ours_ok, "{source}: {diagnostics}");
+        let path = work.path().join(format!("case{index}.sv"));
+        fs::write(&path, &source).unwrap();
+        for (simulator, _, version) in &references {
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, stderr) =
+                reference_stderr(simulator, &flags, &path, &work.path().join("model"));
+            let expected = if *simulator == "iverilog" {
+                icarus_ok
+            } else {
+                verilator_ok
+            };
+            assert_eq!(accepted, expected, "{source}, {version}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn a_join_none_child_keeps_its_enclosing_call_as_verilator_runs_it() {
+    let program = r#"module top;
+        task automatic t(input int k);
+            begin : outer
+                int saved = k;
+                fork #1 $display("saved=%0d", saved); join_none
+            end
+        endtask
+        initial begin t(1); t(2); #2; end
+    endmodule"#;
+    let (held, automatic, diagnostics) = holds(program);
+    assert!(diagnostics.is_empty(), "{diagnostics}");
+    assert_eq!(automatic, ["top.t.outer.saved"]);
+    assert!(held.iter().any(|body| body
+        == r#"begin : outer saved = k; fork #1 $display("saved=%0d", saved); join_none end"#));
+
+    let work = Scratch::new("iapyx-elab", "enclosing-fork-activation");
+    let path = work.path().join("top.sv");
+    fs::write(&path, program).unwrap();
+    for (simulator, _, version) in references() {
+        if simulator == "iverilog" {
+            // The compiler accepts this; the pinned vvp aborts on return from the fork.
+            let (accepted, stderr) = reference_stderr(
+                simulator,
+                &["-g2012", "-s", "top"],
+                &path,
+                &work.path().join("model"),
+            );
+            assert!(accepted, "{version}: {stderr}");
+        } else {
+            let printed = run_verilator_as(Some("1800-2017"), &path, work.path(), 0).unwrap();
+            assert_eq!(lines(&printed), ["saved=1", "saved=2"], "{version}");
+        }
+    }
+}
+
+#[test]
+fn a_monitor_of_an_automatic_variable_is_rejected_as_vvp_rejects_it() {
+    let source = r#"module top;
+        task automatic t;
+            begin : b int a = 1; $monitor("a=%0d", a); end
+        endtask
+        initial t();
+    endmodule"#;
+    let (_, _, diagnostics) = holds(source);
+    assert!(
+        diagnostics.contains("`a` is an automatic variable"),
+        "{diagnostics}"
+    );
+
+    let work = Scratch::new("iapyx-elab", "monitor-automatic-argument");
+    let path = work.path().join("top.sv");
+    let model = work.path().join("monitor.vvp");
+    fs::write(&path, source).unwrap();
+    // Icarus diagnoses the operand when vvp registers the monitor.
+    for (simulator, _, version) in references() {
+        if simulator == "iverilog" {
+            let (compiled, stderr) =
+                reference_stderr(simulator, &["-g2012", "-s", "top"], &path, &model);
+            assert!(compiled, "{version}: {stderr}");
+            let output = Command::new("vvp").arg(&model).output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{version}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("automatic variable"),
+                "{version}: {output:?}"
+            );
+        }
+    }
+}

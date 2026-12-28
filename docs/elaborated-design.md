@@ -23,7 +23,7 @@ syntax, so running one never looks at the text it came from.
 | definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order, a port with the object it binds when the header names it apart from the port or binds the port to a select of it, and with the objects of the concatenation it binds; where it was written |
 | instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, the module paths and the system timing checks its specify blocks declare, the clocking blocks it declares and its default clocking block, its port connections, the part of its object, or the concatenation of its objects, each port binds where the header gives one, the delay of an instance of a user-defined primitive (one value, or rise and fall; a gate's delay is on its process), its time scale, where it was written |
 | scopes | An instance's own scope, a generate scope, a named statement block, a block without a name that declares, or the scope of the variables a `for` header declares | name, empty for a loop's scope; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
-| objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; whether a variable a block declares is `automatic`, inheriting the lifetime of its scope; a net's strength, charge, delay and vector kind; where the name was written |
+| objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; whether a block variable, named event or loop variable has automatic storage; a net's strength, charge, delay and vector kind; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
 | processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance and scope it runs in |
 | subroutines | A task or a function (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) | name; the scope declaring it and the instance; the scope of its own, holding its arguments with their directions and the default value of an input, the variable a function returns its result through and the variables of its body; whether it is a task or a function and whether the function is `void`; whether it is `automatic`; the statement of its body, or nothing when no call the design lowers reaches it |
@@ -1455,26 +1455,31 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   initializers produce an unsupported diagnostic at the initializer. A static block variable's declaration assignment
   initializes it once, before the processes start, as one at the module
   level does (IEEE 1800 clause 6;
-  [scheduling.md](specs/scheduling.md) §S4). A variable a block declares
-  writes no lifetime and inherits the one of the scope it stands in (IEEE
-  1800 §6.21): `automatic` in a module declared `automatic`, and in a task
-  or a function declared `automatic` or written in one; `static`
-  otherwise, and inside a `static` task or function of an `automatic`
-  module. An automatic block variable is created when the block is entered
-  and destroyed on exit; a `fork` block's lives until the last process the
-  block spawned has ended, which after `join_any` or `join_none` is later
-  than the statement after the block, each activation with its own. The
-  design marks it, `Object::automatic`, and its
-  declaration assignment is the blocking assignment it stands for, the
-  first statement of the block, made on each entry as a `for` header's is
-  (§12.7.1), two or more of them the statements of a block without a name.
-  In a `fork` block they run before the branches fork (IEEE 1800 A.6.3),
-  and the fork holds them apart from its branches, `StmtKind::Parallel`'s
-  `entry`, so one scope owns the variables from entry through the last
-  child. No nonblocking and no procedural continuous assignment writes an
-  automatic block variable, and no procedural continuous assignment reads
-  one (IEEE 1800 §6.21). Both
-  references read a variable of a block in an `automatic` task or function
+  [scheduling.md](specs/scheduling.md) §S4). By default, block variables
+  and named events inherit the lifetime of their enclosing task or function,
+  or the module default outside a subroutine
+  (IEEE 1800 §6.21). A block in a `static` task of an `automatic` module
+  therefore has static storage by default.
+  Each entry allocates fresh storage for the block's automatic variables.
+  If the block encloses a fork, its activation lasts until the block has
+  exited and all processes spawned within it have finished. A delayed child
+  of a `join_none` can still read a variable of an enclosing sequential
+  block after the task returns. Two overlapping calls retain separate copies.
+  The design marks these objects with `Object::automatic` and lowers their
+  declaration assignments to blocking assignments in declaration order at
+  block entry. Two or more initializers of one declaration form an unnamed
+  block. In a fork, `StmtKind::Parallel::entry` holds these assignments so
+  they run before any branch starts (IEEE 1800 A.6.3).
+  A nonblocking assignment can read an automatic block variable in its
+  value, target index, or delay. Writing an automatic block variable this
+  way is an error.
+  Procedural continuous assignments and monitor tasks cannot reference
+  automatic block variables, including through select indices or function
+  arguments (IEEE 1800 §6.21). An immediate `$display` call can read them.
+  The reference records cover [procedural force](elaboration-coverage/disagreements/178-retained-automatic-operands.md),
+  [monitors](elaboration-coverage/disagreements/178-monitor-automatic-argument.md),
+  and [overlapping calls](elaboration-coverage/disagreements/178-enclosing-fork-activation.md).
+  Both references read a variable of a block in an `automatic` task or function
   so, initialized at each call, where elaboration held its declaration
   assignment as a static initializer of the instance, reading the
   subroutine's arguments before any call. Icarus Verilog 13.0 reads a
@@ -1489,7 +1494,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   ([the
   record](elaboration-coverage/disagreements/178-a-hierarchical-name-of-an-automatic-block-variable.md)).
   A `for` header that declares
-  opens a scope without a name for the loop, and each initializer is the
+  opens a scope without a name for the loop. Its declared indices have automatic
+  lifetime [even inside a static scope](elaboration-coverage/disagreements/178-for-variable-lifetime.md), and each initializer is the
   blocking assignment it stands for, the first statement of the loop, made
   on each entry (IEEE 1800 §12.7.1). Two or more assignments of the
   initialization or of the step of a `for` header are lowered in the order

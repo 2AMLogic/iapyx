@@ -486,6 +486,7 @@ impl Elaborator<'_> {
         }
         self.resolve_hierarchical_calls();
         self.resolve_references();
+        self.check_retained_operands();
         self.finish_clocking();
         self.report_held_duplicates();
     }
@@ -2235,8 +2236,8 @@ impl Elaborator<'_> {
     fn declare_item(&mut self, ctx: Ctx, def: Option<DefId>, item: Item) {
         match item {
             Item::Net(node) => self.declare_net(ctx, def, node.syntax()),
-            Item::Var(node) => self.declare_var(ctx, def, node.syntax()),
-            Item::Event(node) => self.declare_event(ctx, def, &node),
+            Item::Var(node) => self.declare_var(ctx, def, node.syntax(), false),
+            Item::Event(node) => self.declare_event(ctx, def, &node, false),
             Item::Port(node) => {
                 if let Some(def) = def {
                     self.record_port(ctx, def, node.syntax());

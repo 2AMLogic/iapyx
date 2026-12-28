@@ -1444,7 +1444,7 @@ impl Elaborator<'_> {
                         declarations.extend(diagnostics);
                     }
                 }
-                EVENT_DECL => self.declare_event(ctx, None, &decl),
+                EVENT_DECL => self.declare_event(ctx, None, &decl, false),
                 PARAM_DECL => {
                     self.declare_block_parameters(ctx, &decl);
                     declarations.extend(self.take_diagnostics_from(held));

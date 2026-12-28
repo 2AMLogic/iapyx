@@ -30696,33 +30696,50 @@ fn a_fork_block_with_an_automatic_variable_initializes_before_its_branches_fork(
     };
 }
 
-/// The processes a `join_none` leaves running keep the variables of their
-/// block, so the entry assignment belongs to the named fork itself, and two
-/// calls made before the caller suspends each enter it (IEEE 1800 §6.21).
+/// Two calls enter the fork before the caller suspends. Each child keeps
+/// its fork-local variable and the surrounding sequential block's variable
+/// from the same activation (IEEE 1800 §6.21).
 #[test]
 fn a_forked_child_that_outlives_its_call_keeps_the_variables_of_the_fork() {
-    let found = systemverilog(concat!(
-        "module top;\n",
-        "  task automatic t(input int k);\n",
-        "    fork : b\n",
-        "      int x = k;\n",
-        "      #1 $display(\"x=%0d\", x);\n",
-        "    join_none\n",
-        "  endtask\n",
-        "  initial begin t(1); t(2); end\n",
-        "endmodule\n",
-    ));
+    let found = systemverilog(
+        r#"module top;
+        task automatic t(input int k);
+            begin : outer
+                int saved = k;
+                fork : b
+                    int x = k;
+                    #1 $display("x=%0d saved=%0d", x, saved);
+                join_none
+            end
+        endtask
+        initial begin t(1); t(2); #2; end
+    endmodule"#,
+    );
     assert!(found.diagnostics.is_empty(), "{}", found.render());
-    assert!(found.design.object(object(&found, "top.t.b.x")).automatic);
     let task = &found.design.subroutines()[0];
     assert!(task.automatic);
+    let x = object(&found, "top.t.outer.b.x");
+    let saved = object(&found, "top.t.outer.saved");
+    assert!(found.design.object(x).automatic);
+    assert!(found.design.object(saved).automatic);
+    let body = task.body.unwrap();
     assert_eq!(
-        found.design.stmt_text(task.body.unwrap()),
-        "fork : b (entry: x = k;) #1 $display(\"x=%0d\", x); join_none"
+        found.design.stmt_text(body),
+        r#"begin : outer saved = k; fork : b (entry: x = k;) #1 $display("x=%0d saved=%0d", x, saved); join_none end"#
     );
+    let fork = stmt(&found, body).children()[1];
+    let StmtKind::Parallel {
+        stmts: branches, ..
+    } = &stmt(&found, fork).kind
+    else {
+        panic!("expected fork");
+    };
+    let mut used = Vec::new();
+    references(&found, branches[0], &mut used);
+    assert_eq!(used, [x, saved]);
     assert_eq!(
         found.design.stmt_text(procedural(&found, "top", 0).1),
-        "begin t(1); t(2); end"
+        "begin t(1); t(2); #2; end"
     );
 }
 
@@ -30766,6 +30783,114 @@ fn an_automatic_block_variable_is_refused_where_its_lifetime_forbids() {
             "{statement}: {}",
             found.render()
         );
+    }
+}
+
+/// Both sides of a procedural continuous assignment and every monitored
+/// argument retain their operands. Hierarchical calls acquire their actual
+/// arguments only when the instance hierarchy has been bound.
+#[test]
+fn retained_operands_are_checked_after_hierarchical_calls_bind() {
+    for (statement, forbidden) in [
+        ("assign s = u.same(a);", true),
+        ("force s = u.same(u.same(a));", true),
+        ("force w[a] = 1'b1;", true),
+        ("$monitor(a);", true),
+        ("$monitorh(u.same(a));", true),
+        ("$fmonitor(1, a);", true),
+        ("$display(u.same(a));", false),
+        ("$monitor(s);", false),
+        ("r[a] <= u.same(a);", false),
+    ] {
+        let source = format!(
+            "module child; function int same(input int x); return x; endfunction endmodule
+             module top; child u(); int s; wire [3:0] w; reg [3:0] r;
+               task automatic t; begin : b int a = 1; {statement} end endtask
+               initial t();
+             endmodule"
+        );
+        let found = systemverilog(&source);
+        if forbidden {
+            let [error] = found.diagnostics.as_slice() else {
+                panic!("{statement}: {}", found.render());
+            };
+            assert_eq!(error.severity, Severity::Error, "{}", found.render());
+            assert!(
+                error.message.contains("`a` is an automatic variable"),
+                "{}",
+                found.render()
+            );
+            let use_site = source.find(statement).unwrap() + statement.rfind('a').unwrap();
+            assert_eq!(error.loc.unwrap().start as usize, use_site);
+            assert_eq!(
+                error.notes[0].loc.start as usize,
+                source.find("a = 1").unwrap()
+            );
+        } else {
+            assert!(
+                found.diagnostics.is_empty(),
+                "{statement}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_block_event_inherits_its_lifetime_for_hierarchical_access() {
+    for lifetime in ["static", "automatic"] {
+        let source = format!(
+            "module {lifetime} top;
+               initial begin : b event e, f; -> e; -> f; end
+               initial -> top.b.f;
+             endmodule"
+        );
+        let found = systemverilog(&source);
+        for name in ["top.b.e", "top.b.f"] {
+            assert_eq!(
+                found.design.object(object(&found, name)).automatic,
+                lifetime == "automatic"
+            );
+        }
+        if lifetime == "automatic" {
+            let [error] = found.diagnostics.as_slice() else {
+                panic!("{}", found.render());
+            };
+            assert!(
+                error.message.contains("no hierarchical name reaches it"),
+                "{}",
+                found.render()
+            );
+        } else {
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+        }
+    }
+}
+
+#[test]
+fn loop_header_variables_have_automatic_storage_in_static_and_automatic_tasks() {
+    for lifetime in ["static", "automatic"] {
+        for header in [
+            "for (int i = 0; i < 1; i++) i <= #3 7;",
+            "foreach (arr[i]) $monitor(i);",
+        ] {
+            let found = systemverilog(&format!(
+                "module top; int arr[2];
+               task {lifetime} t;
+                 {header}
+               endtask
+               initial t();
+             endmodule"
+            ));
+            let [error] = found.diagnostics.as_slice() else {
+                panic!("{}", found.render());
+            };
+            assert!(
+                error.message.contains("`i` is an automatic variable"),
+                "{}",
+                found.render()
+            );
+        }
     }
 }
 

@@ -209,6 +209,17 @@ pub enum ProcdAssignKind {
     Release,
 }
 
+impl ProcdAssignKind {
+    pub(crate) fn keyword(self) -> &'static str {
+        match self {
+            Self::Assign => "assign",
+            Self::Deassign => "deassign",
+            Self::Force => "force",
+            Self::Release => "release",
+        }
+    }
+}
+
 /// What a statement does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StmtKind {
