@@ -1707,7 +1707,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   names the files that record it. In a primitive array each terminal takes
   one bit. For example, `p u[1:0](y, a, en)` with two-bit vectors declared
   `[0:1]` and a scalar `en` connects `u[1]` to `y[0], a[0], en` and `u[0]`
-  to `y[1], a[1], en`. Running the table is the kernel's job.
+  to `y[1], a[1], en`. The table is evaluated by `iapyx::udp`
+  ([user-defined-primitives.md](user-defined-primitives.md)); scheduling
+  its output is the kernel's job.
   The clause references follow the syntax crate and Verilator's
   diagnostics. They have not been checked against the standard's text.
 

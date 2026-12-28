@@ -6,8 +6,8 @@
 //! `tools/result-compare/tests/common/mod.rs` and, under `iapyx/tests/`,
 //! `typing_differential.rs`, `elaboration_differential.rs`,
 //! `name_resolution_differential.rs`, `display_differential.rs`,
-//! `memfile_differential.rs`, `elaboration_conformance.rs` and `cli.rs`
-//! include this file with `#[path]`.
+//! `memfile_differential.rs`, `udp_differential.rs`, `elaboration_conformance.rs`
+//! and `cli.rs` include this file with `#[path]`.
 
 use std::env;
 use std::fs;

@@ -4,8 +4,9 @@ Design note for epic #25 (gate-level timing and batched regressions), phase 1.
 It records what IEEE 1364 and IEEE 1497 require of a simulator that annotates
 a gate-level netlist, and which of those constructs the open-PDK standard-cell
 libraries actually contain. The engine work that reads this note is a later
-phase. Of what it describes, only the SDF file reader is implemented
-([SDF reader coverage](#sdf-reader-coverage)).
+phase. Of what it describes, the SDF file reader ([SDF reader coverage](#sdf-reader-coverage))
+and the evaluator of the tables of user-defined primitives
+([user-defined-primitives.md](user-defined-primitives.md)) are implemented.
 
 ## Sources and editions
 

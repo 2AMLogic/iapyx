@@ -3,7 +3,8 @@
 //! [`names`] resolves scopes, packages, hierarchical names and interfaces
 //! over the syntax tree. [`typing`] types expressions and evaluates constants.
 //! [`elab`] reads parsed compilation units directly and builds the [`design`]
-//! tables for the planned simulation kernel. [`sdf`] reads delay files; nothing
+//! tables for the planned simulation kernel. [`udp`] evaluates the tables of
+//! the user-defined primitives of a design. [`sdf`] reads delay files; nothing
 //! annotates a design with them yet. [`memfile`] reads and writes the memory
 //! files of `$readmemb`, `$readmemh`, `$writememb` and `$writememh`. These
 //! tasks await execution support. [`vcd`] writes a waveform from a stream of
@@ -29,4 +30,5 @@ pub mod names;
 pub mod sdf;
 mod time_rules;
 pub mod typing;
+pub mod udp;
 pub mod vcd;
