@@ -8,8 +8,25 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 use std::time::{Duration, Instant};
 
+/// Owns a module and releases its code and data pages on drop. Cranelift
+/// keeps the mappings when a `JITModule` is merely dropped.
+struct OwnedModule(Option<JITModule>);
+
+impl Drop for OwnedModule {
+    fn drop(&mut self) {
+        if let Some(module) = self.0.take() {
+            // SAFETY: the pointers into this module live in the `fns` of the
+            // `Jit` or `NativeCode` that owns this value, which are private,
+            // are not called from any `drop`, and go away together with it.
+            // An `Engine` calls them only through `&mut self` while it holds
+            // the `NativeCode`.
+            unsafe { module.free_memory() };
+        }
+    }
+}
+
 pub struct Jit {
-    module: JITModule,
+    module: OwnedModule,
     fns: Vec<NativeFn>,
     layout: Layout,
 }
@@ -335,7 +352,9 @@ pub fn compile(design: &Design, lanes: Lanes) -> Result<(Jit, Duration), String>
         cranelift_module::default_libcall_names(),
     )
     .map_err(|e| e.to_string())?;
-    let mut module = JITModule::new(builder);
+    // Owned from the start, so that an error below releases the pages too.
+    let mut owner = OwnedModule(Some(JITModule::new(builder)));
+    let module = owner.0.as_mut().expect("module is present until drop");
     let config = module.isa().frontend_config();
     let nwords = lanes.words(design.width);
     let valid = if lanes == Lanes::One {
@@ -415,7 +434,7 @@ pub fn compile(design: &Design, lanes: Lanes) -> Result<(Jit, Duration), String>
         .collect();
     Ok((
         Jit {
-            module,
+            module: owner,
             fns,
             layout: Layout::of(design, lanes),
         },

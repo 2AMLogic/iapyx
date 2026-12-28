@@ -694,3 +694,37 @@ fn design_fills_the_variable_index_space_at_its_limit() {
 fn design_refuses_the_first_unsupported_size() {
     kernel_exec_proto::design(kernel_exec_proto::MAX_DESIGN_PROCESSES + 4, 1, 42);
 }
+
+#[test]
+fn design_refuses_stores_that_disagree_with_the_declared_outputs() {
+    use kernel_exec_proto::{Process, Reg, Var};
+    let design = |outs: Vec<Var>, stores: &[Var]| {
+        let mut body = vec![Op::Const {
+            dst: Reg(0),
+            v: 1,
+            x: 0,
+        }];
+        body.extend(stores.iter().map(|&var| Op::Store { var, src: Reg(0) }));
+        Design {
+            width: 1,
+            nvars: 3,
+            processes: vec![Process {
+                sens: vec![Var(0)],
+                nregs: 1,
+                outs,
+                body,
+            }],
+        }
+    };
+    let (a, b) = (Var(1), Var(2));
+    assert!(design(vec![a, b], &[a, b]).validate().is_ok());
+    // Another variable, the same variables reordered, and a missing store.
+    for (outs, stores) in [
+        (vec![b], vec![a]),
+        (vec![a, b], vec![b, a]),
+        (vec![a, b], vec![a]),
+    ] {
+        let err = design(outs, &stores).validate().unwrap_err();
+        assert!(err.contains("do not match"), "{err}");
+    }
+}

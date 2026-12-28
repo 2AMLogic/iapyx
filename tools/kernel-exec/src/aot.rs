@@ -312,7 +312,7 @@ pub fn c_source(design: &Design, lanes: Lanes) -> String {
     src
 }
 
-fn work_dir() -> PathBuf {
+fn work_dir() -> Result<PathBuf, String> {
     let base = std::env::var_os("CARGO_TARGET_TMPDIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -320,9 +320,27 @@ fn work_dir() -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = base.join(format!("kernel-exec-proto-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create work dir");
-    dir
+    std::fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
+    let stem = format!("kernel-exec-proto-{}-{nanos}", std::process::id());
+    create_private_dir(&base, &stem)
+}
+
+/// Creates a directory that did not exist before this call, so that the
+/// caller alone may write to it and remove it. A name that is taken, by
+/// anything, is skipped.
+fn create_private_dir(base: &Path, stem: &str) -> Result<PathBuf, String> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    for attempt in 0..1000u32 {
+        let dir = base.join(format!("{stem}-{attempt}"));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+    }
+    Err(format!("{}: no free name for {stem}", base.display()))
 }
 
 fn run_cc(dir: &Path) -> Result<(), String> {
@@ -361,7 +379,7 @@ pub fn cc_version() -> String {
 
 pub fn compile(design: &Design, lanes: Lanes) -> Result<(Aot, AotTiming), String> {
     design.validate()?;
-    let dir = work_dir();
+    let dir = work_dir()?;
     let result = compile_in(design, lanes, &dir);
     let _ = std::fs::remove_dir_all(&dir);
     result
@@ -414,6 +432,25 @@ mod tests {
             rest = tail;
         }
         found
+    }
+
+    #[test]
+    fn a_taken_directory_name_is_never_shared() {
+        let root = std::env::temp_dir();
+        let base = create_private_dir(&root, &format!("kernel-exec-test-{}", std::process::id()))
+            .expect("test root");
+        std::fs::create_dir(base.join("same-0")).unwrap();
+        std::fs::write(base.join("same-0/kernel.c"), "theirs").unwrap();
+        // Two calls with one stem stand for two compiles that read the same clock.
+        let first = create_private_dir(&base, "same").unwrap();
+        let second = create_private_dir(&base, "same").unwrap();
+        assert_eq!(first, base.join("same-1"));
+        assert_eq!(second, base.join("same-2"));
+        assert_eq!(
+            std::fs::read_to_string(base.join("same-0/kernel.c")).unwrap(),
+            "theirs"
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

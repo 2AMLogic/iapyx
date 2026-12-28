@@ -85,7 +85,7 @@ impl Design {
             if !p.sens.iter().chain(&p.outs).all(|&v| var_ok(v)) {
                 return Err(format!("process {i}: variable out of range"));
             }
-            let mut stores = 0;
+            let mut stored = Vec::with_capacity(p.outs.len());
             for op in &p.body {
                 let ok = match *op {
                     Op::Const { dst, .. } => reg_ok(dst),
@@ -100,7 +100,7 @@ impl Design {
                         reg_ok(dst) && reg_ok(sel) && reg_ok(a) && reg_ok(b)
                     }
                     Op::Store { var, src } => {
-                        stores += 1;
+                        stored.push(var);
                         var_ok(var) && reg_ok(src)
                     }
                 };
@@ -108,10 +108,12 @@ impl Design {
                     return Err(format!("process {i}: operand out of range"));
                 }
             }
-            if stores != p.outs.len() {
+            // The engine commits to `outs` and the body names its stores, so
+            // the two must agree one for one, in order.
+            if stored != p.outs {
                 return Err(format!(
-                    "process {i}: {stores} stores for {} declared outputs",
-                    p.outs.len()
+                    "process {i}: stores to {stored:?} do not match the declared outputs {:?}",
+                    p.outs
                 ));
             }
         }

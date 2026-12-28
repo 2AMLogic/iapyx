@@ -226,11 +226,20 @@ reads. So it lives in a third plane next to the net's two value planes:
   X is *either* — a 0 at `strength0` or a 1 at `strength1` (IEEE 1364-2005
   § 7.10.4) — so one strength per driver cannot describe it.
 - A **net** carries an optional strength plane (`Option<Box<[u64]>`), set
-  at elaboration. It is allocated only for nets that have at least one
-  strength-relevant driver: a gate primitive with a strength other than
-  `strong`, a net declared `supply0/1` or `trireg`, a `tran`/`tranif`
-  network, a `force`, or a `%v` query. In RTL every net is `strong`, the
-  plane is absent, and resolution is the plain wired rule in §2.3.
+  at elaboration. It is allocated only for nets that need one, counting
+  explicit and implicit drive strengths:
+  - a continuous assignment, net declaration assignment or primitive
+    whose drive strength is written and is not `(strong0, strong1)`;
+  - a net type that drives by itself or stores charge: `tri0`, `tri1`,
+    `supply0`, `supply1`, `trireg`;
+  - a `pullup` or `pulldown`;
+  - on a net with several drivers, a primitive that can drive an
+    ambiguous strength (`bufif0/1`, `notif0/1` and the switches with a
+    control input);
+  - a `tran`/`tranif` network, a `force`, or a `%v` query.
+
+  In most RTL none of these applies: every driver is `strong`, the plane
+  is absent, and resolution is the plain wired rule in §2.3.
 - Strength ranges (an ambiguous strength such as `65X`, which arises when
   a strength-capable gate drives an X) are stored as two 4-bit fields, low
   and high, in the same plane. The common case stores low = high.
@@ -274,13 +283,21 @@ portable SIMD layer of the value library (#19) provides the lane-wise
 not established here.
 
 For a net with one driver — the overwhelmingly common gate-level case —
-elaboration removes the resolution step entirely and the driver's planes
-are the net's planes (a copy on commit).
+elaboration removes the resolution step and the driver's planes are the
+net's planes (a copy on commit), but only when those planes already are
+the effective drive: neither drive strength is `highz` and the net type
+adds no drive of its own. Otherwise the copy is wrong. On Icarus Verilog
+13.0, `assign (strong1, highz0) y = a;` gives `y=z` when `a` is 0.
 
 ### 2.3 Plain wired nets
 
-Without strength, resolution among `n` drivers is the fold of a
-four-state wired operator that treats Z as neutral:
+Without strength, that is when §2.1 allocates no strength plane,
+resolution among `n` drivers is the fold of a four-state wired operator
+that treats Z as neutral. It assumes equal strengths, so it does not
+apply otherwise: on Icarus Verilog 13.0 a weak 0 against a
+default-strength 1 resolves to 1, as does a weak 0 on a `tri1`, and a
+`bufif1` with an unknown control and a 0 input against a continuous 0
+resolves to 0.
 
 ```
 za = xa & ~va                  zb = xb & ~vb                (Z digits)
@@ -324,12 +341,12 @@ to make every such policy expressible as data.
 
 | Region (IEEE 1800-2017) | What runs there | Implementation |
 |---|---|---|
-| Preponed (§ 4.4.2) | Sampling of values for `clocking` blocks and concurrent assertions | A per-slot list of `(source, sampled)` plane pairs; copied in one pass before the active region starts |
+| Preponed (§ 4.4.2) | Sampling for concurrent assertions and for `#1step` clocking inputs, the default input skew | A per-slot list of `(source, sampled)` plane pairs; copied in one pass before the active region starts. Other clocking input skews are sampled elsewhere (below) |
 | Active (§ 4.4.3) | Blocking assignments, continuous assignment and primitive evaluation, evaluation of non-blocking right-hand sides, `$display` | The run queue: a deque of process indices, pushed by fanout when a variable commits a change, deduplicated by a pending flag |
 | Inactive (§ 4.4.4) | `#0` and events scheduled for the current time with zero delay | A second deque, drained when the run queue is empty; anything it wakes goes back to the run queue |
 | Non-blocking update (§ 4.4.5) | The updates whose values were sampled in the active region | A bump-allocated list of `(variable, planes)` applied in queue order when active and inactive are both empty; each change wakes its fanout and re-enters the active region |
 | Post-NBA, a PLI region (§ 4.4.3.4) | `cbReadWriteSynch` callbacks, once the design updates have settled | A list of pending callbacks, delivered when the active, inactive and update queues are all empty (§3.6) |
-| Observed (§ 4.4.6) | Evaluation of concurrent assertions on the sampled values | The property evaluators run once per slot over the preponed samples; failures enqueue action blocks |
+| Observed (§ 4.4.6) | Evaluation of concurrent assertions on the sampled values; sampling of `#0` clocking inputs; the clocking block event | The property evaluators run over the preponed samples, and failures enqueue action blocks. A clocking block whose event occurred copies its `#0` inputs here, then triggers its own event |
 | Reactive (§ 4.4.7) | Assertion action blocks, checkers, `clocking` outputs, testbench processes | A third deque with the same mechanics as the run queue; a reactive process that changes a design variable re-enters the active region |
 | Re-Inactive (§ 4.4.8), Re-NBA (§ 4.4.9) | `#0` and non-blocking updates from the reactive region | The same two structures, keyed by region |
 | Postponed (§ 4.4.10) | `$strobe`, `$monitor`, the end-of-slot trace flush | A list of pending outputs written after every other region is empty |
@@ -349,6 +366,25 @@ Two rules make the loop terminate and stay observable:
   loop with the processes involved, instead of hanging. (The prototype's
   limit is 1 000 000 per slot, kept apart from its lifetime total of
   rounds, which is only reported.)
+
+**Clocking input sampling** follows the signal's input skew
+(IEEE 1800-2017 § 14.3, § 14.4, § 14.13), which the elaborated design
+records per clocking signal, with the block's default applying where the
+signal writes none. One preponed pass for every input would be wrong:
+with `q` at 0 and `q <= 1` on the clock edge, Verilator 5.050 reads 1
+through an `input #0` clockvar and 0 through an `input #1step` one.
+
+| Input skew | Value the clockvar takes at the clocking event | Kernel |
+|---|---|---|
+| `#1step` (the default) | the signal's last value before the event's time step | the preponed copy |
+| explicit `#0` | its value in the Observed region | copied in the Observed region, after the active and NBA iterations; not copied again in that slot unless the clocking event occurs again |
+| `#N`, N > 0 | its value in the Postponed region of the time step N time units before the event | a per-signal history of `(time, planes)` recorded at the end of each slot that changes it, kept back to N |
+
+A skew that names an edge (`input negedge`) takes that edge of the
+clocking signal as the sampling instant (§ 14.3). In every case the
+clockvars are updated before the block's event is triggered, in the
+Observed region, so a process waiting on `@(cb)` reads the new samples.
+The prototype implements none of this.
 
 ### 3.3 Processes as segments
 
@@ -379,12 +415,14 @@ written by the block or its called functions (IEEE 1800-2017 § 9.2.2.2.1).
 `always @*` includes reads in its statement, including function call
 arguments, but does not extend sensitivity into the function body (§4.3).
 Edge sensitivities (`posedge`, `negedge`, `edge`)
-store the previous value plane of the variable and test the standard's
+store both bits, `v` and `x`, of the previous digit of the variable's
+least significant bit and test the standard's
 transitions (IEEE 1800-2017 § 9.4.2): posedge is 0→1, 0→X, 0→Z, X→1 or
 Z→1; negedge is 1→0, 1→X, 1→Z, X→0 or Z→0. A change between X and Z is
 neither. So `0 → z → 1` is two positive edges and `1 → z → 0` two negative
 ones, as the scheduling specification records (`docs/specs/scheduling.md`,
-S21).
+S21). The value plane alone is not enough: 1 and X both have `v=1`, yet
+1→Z is a negative edge and X→Z is none, as Icarus Verilog 13.0 observes.
 
 When a variable commits a new value, the kernel walks the variable's
 fanout list once and pushes each process that is not already pending.
