@@ -343,7 +343,18 @@ impl Elaborator<'_> {
     /// elaboration does not read.
     fn array_part(&mut self, actual: ExprId, low: u64, width: u64, loc: Loc) -> Option<ExprId> {
         match &self.design().expr(actual).kind {
-            ExprKind::Ref(object) => self.vector_part(*object, actual, low, width, loc),
+            ExprKind::Ref(object) => {
+                let object = *object;
+                if self.bit_range(object).is_some() {
+                    return self.vector_part(object, actual, low, width, loc);
+                }
+                // A multidimensional packed name takes its share as a
+                // select of its elements by their declared indices, as a
+                // slice of one does.
+                let ty = self.design().r#type(self.design().object(object).ty);
+                let dims = ty.packed.clone();
+                self.dims_share(actual, &dims, ty.width()?, low, width, loc)
+            }
             ExprKind::Select { base, select } => {
                 let base = *base;
                 let Some((object, range)) = self.vector_object(base) else {

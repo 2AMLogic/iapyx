@@ -29239,3 +29239,656 @@ fn a_flat_scope_and_elaboration_read_one_scale_of_time() {
         assert_eq!(parameter, Const::Real(value), "{declarations}");
     }
 }
+
+// ---- a method called on the value of an expression (IEEE 1800-2017 Annex A.8.1) ----
+
+/// The receivers of the tests of a method called on the value of an
+/// expression: a struct, an enum, a string constant, a struct constant and
+/// a function that gives an enum value.
+const EXPRESSION_RECEIVERS: &str = concat!(
+    "typedef struct { int a; string s; int b[2]; } st_t; ",
+    "typedef enum { A, B, C } e_t; ",
+    "localparam string S = \"abcdef\"; ",
+    "localparam st_t T = '{a: 3, s: \"x\", b: '{4, 5}}; ",
+    "localparam e_t E = B; e_t ev; ",
+    "function automatic int fi(); return 3; endfunction ",
+    "typedef struct packed { int a; } packed_t; ",
+    "function automatic packed_t mk(input int n); return packed_t'(n); endfunction ",
+    "function automatic e_t ek(input int n); return e_t'(n); endfunction ",
+);
+
+/// A method called on the value of an expression in a constant expression
+/// (IEEE 1800-2017 Annex A.8.1; §6.16, §6.19.5, §6.24): what stands before
+/// the `.` is the value of a method call, `S.substr(0, 1).len()`, of a
+/// parenthesized expression, `(S).len()`, of a cast, `e_t'(2).name()`, or
+/// of a member or a select of one of those, `(T).s.len()` and
+/// `(T).b[1]`, read first, on its own. A select of such a value reads an
+/// element, a byte or a bit as a select of a name does, `S.substr(0, 1)[0]`
+/// and `(T).s[0]`. A method without its parentheses is read on such a value
+/// as on what a path names, and a name after a struct is a member. Each
+/// form has the type and the value it has on what a path names.
+#[test]
+fn a_method_is_called_on_the_value_of_an_expression() {
+    let scope = scope_of_sv(EXPRESSION_RECEIVERS);
+    for (text, expected) in [
+        ("S.substr(0, 1).len()", 2),
+        ("(S).len()", 6),
+        ("((S)).len()", 6),
+        ("(S.substr(0, 1)).len()", 2),
+        ("S.toupper().tolower().len()", 6),
+        ("S.substr(0, 1)[0]", 97),
+        ("S.substr(0, 1)[1]", 98),
+        ("S.substr(0, 1)[2]", 0),
+        ("S.substr(4, 5)[1]", 102),
+        ("S.substr(0, 1).toupper()[0]", 65),
+        ("ek(0).next()", 1),
+        ("ek(2).prev()", 1),
+        ("(ek(0)).next(2)", 2),
+        ("ek(2).name().len()", 1),
+        ("e_t'(2).name().len()", 1),
+        ("e_t'(B).first()", 0),
+        ("e_t'(A).last()", 2),
+        ("(ek(2)).num()", 3),
+        ("(ev).num()", 3),
+        ("((ev)).first", 0),
+        ("(ev).last.name().len()", 1),
+        ("fi()[2:0][0]", 1),
+        ("S.substr(0, 1)[0][0]", 1),
+        ("mk(7).a", 7),
+        ("string'(S).len()", 6),
+        ("string'(\"abc\").toupper().len()", 3),
+        ("(T).a", 3),
+        ("(T).b[1]", 5),
+        ("(T).s.len()", 1),
+        ("(T).s[0]", 120),
+        ("T.s.len()", 1),
+        ("T.b[0]", 4),
+        ("(E).name().len()", 1),
+        ("(E).next().name().len()", 1),
+        ("(E).next(2).first()", 0),
+        ("(E).num()", 3),
+        ("(E).next", 2),
+        ("S.substr(1, 3).len() * 10 + (T).a", 33),
+        ("S.substr(0, 1).len() + ek(0).next() + (T).a", 6),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    for (text, expected) in [
+        ("S.substr(0, 1).toupper()", "AB"),
+        ("S.toupper().substr(1, 2)", "BC"),
+        ("S.substr(1, 3).tolower()", "bcd"),
+        ("ek(1).name()", "B"),
+        ("(ek(1)).name()", "B"),
+        ("(T).s", "x"),
+        ("string'(\"abc\").toupper()", "ABC"),
+        ("S.substr(0, 1).toupper().tolower()", "ab"),
+    ] {
+        assert_eq!(eval_sv(&scope, text).as_str(), Some(expected), "{text}");
+    }
+    let enumeration = typed_sv(&scope, "E.next");
+    for (text, expected) in [
+        ("S.substr(0, 1)", DataType::String),
+        (
+            "S.substr(0, 1)[0]",
+            vector(ElementType::Byte, Sign::Signed, &[]),
+        ),
+        ("(T).b[1]", DataType::int()),
+        ("(T).s", DataType::String),
+        ("(T).s[1]", vector(ElementType::Byte, Sign::Signed, &[])),
+        ("(T).a", DataType::int()),
+        ("ek(0).next()", enumeration.clone()),
+        ("(ek(2)).name()", DataType::String),
+        ("e_t'(2).name()", DataType::String),
+        ("(e_t'(2))", typed_sv(&scope, "e_t'(2)")),
+        ("S.substr(0, 1).bogus()", DataType::Error),
+        ("(T).z", DataType::Error),
+        ("(T).a(1)", DataType::Error),
+    ] {
+        assert_eq!(typed_sv(&scope, text), expected, "{text}");
+    }
+    // Read for its type alone, as the initializer of a runtime variable is.
+    let mut diagnostics = Diagnostics::new();
+    for text in [
+        "S.substr(0, 1).len()",
+        "(T).s.len()",
+        "string'(S).len()",
+        "$bits(S.substr(0, 1))",
+    ] {
+        let ty = typed_sv_diags(&scope, text, &mut diagnostics);
+        assert_eq!(ty, DataType::int(), "{text}");
+    }
+    assert_eq!(
+        typed_sv_diags(&scope, "ek(0).next()", &mut diagnostics),
+        enumeration
+    );
+    assert!(diagnostics.all().is_empty(), "{diagnostics:?}");
+}
+
+/// A name that is no method of the value of an expression, a member a
+/// struct does not have, a wrong count of arguments and a wrong type of an
+/// argument are reported once, where they are on what a path names: at the
+/// name, or at the whole call for the count (IEEE 1800-2017 §6.16, §6.19.5,
+/// §6.7; Annex A.8.1). A string literal in parentheses is an untyped
+/// vector, which has no method (§5.9). An error in the receiver is reported
+/// by the receiver alone, and not again by what is written after it.
+#[test]
+fn the_errors_of_a_method_on_the_value_of_an_expression_are_reported_where_it_is_written() {
+    let scope = scope_of_sv(EXPRESSION_RECEIVERS);
+    for (text, at, message) in [
+        ("(e_t).num()", "(e_t)", "is a type, not a value"),
+        ("(e_t).num", "(e_t)", "is a type, not a value"),
+        (
+            "fi()[0][0]",
+            "[0]",
+            "a bit select reads one bit, which no select reads again",
+        ),
+        (
+            "(S).len with (1)",
+            "with (1)",
+            "`len` does not accept a `with` clause",
+        ),
+        (
+            "(S).len() with (1)",
+            "with (1)",
+            "`len` does not accept a `with` clause",
+        ),
+        (
+            "S.substr(0, 1).bogus()",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "S.bogus().len()",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "S.substr(0, 1).len(1)",
+            "S.substr(0, 1).len(1)",
+            "the `len` method of a string takes no arguments, not 1",
+        ),
+        (
+            "(S).len(1)",
+            "(S).len(1)",
+            "the `len` method of a string takes no arguments, not 1",
+        ),
+        (
+            "S.substr(1).len()",
+            "S.substr(1)",
+            "the `substr` method of a string takes 2 arguments, not 1",
+        ),
+        (
+            "(ek(0)).next(1, 2)",
+            "(ek(0)).next(1, 2)",
+            "the `next` method of an enum takes 0 or 1 arguments, not 2",
+        ),
+        (
+            "(T).s.compare(T)",
+            "T",
+            "the argument of `compare` is a value of type `struct { int a, string s, int $ [0:1] \
+             b }`, and the method takes a `string`",
+        ),
+        (
+            "(S).compare(, )",
+            "(S).compare(, )",
+            "the `compare` method of a string takes 1 argument, not 2",
+        ),
+        (
+            "(T).z",
+            "z",
+            "`struct { int a, string s, int $ [0:1] b }` has no member `z`",
+        ),
+        (
+            "(T).a(1)",
+            "a",
+            "`a` is not a method of a value of type `struct { int a, string s, int $ [0:1] b }`",
+        ),
+        (
+            "(S).getc",
+            "getc",
+            "`getc` is a method of a string: call it with parentheses and its required arguments",
+        ),
+        (
+            "(\"abc\").len()",
+            "len",
+            "`len` is not a method of a value of type `logic [23:0]`",
+        ),
+        ("(T).s.z", "z", "a value of type `string` has no method `z`"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, text, &mut diagnostics);
+        assert!(value.is_none(), "{text}");
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{text}");
+        let [error] = diagnostics.errors() else {
+            panic!("{text}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{text}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        // The expression is read after `module m;\nwire w = ` in the module
+        // the fixture builds (`common::expr_in`).
+        let reported = &text[start - 19..end - 19];
+        assert_eq!(reported, at, "{text}: {}", error.message);
+    }
+    // The operand of a type query is not evaluated, and its errors stand.
+    let mut diagnostics = Diagnostics::new();
+    let ty = typed_sv_diags(&scope, "type(S.substr(0, 1)) == type(S)", &mut diagnostics);
+    assert_eq!(ty, vector(ElementType::Bit, Sign::Unsigned, &[]));
+    assert!(diagnostics.all().is_empty(), "{diagnostics:?}");
+}
+
+/// A method called on the value of an expression in a constant function
+/// (IEEE 1800-2017 Annex A.8.1; §6.16, §6.19.5, §7.5, §7.8, §7.10.2): the
+/// value of a parenthesized local, of an argument, of a member of a struct
+/// and of a constant of the scope, of a call and of a method call, read as
+/// an operand, as the value of an assignment, as a condition and as a
+/// `for` step, under `void'`, and as a statement of its own. A method that
+/// finds a key writes the key into the variable that is its argument, as on
+/// what a path names. A method that writes the array it is called on has
+/// no variable to write on such a value, and is reported as not read, at
+/// its name; a method that writes its string gives no value where one is
+/// read.
+#[test]
+fn a_method_is_called_on_the_value_of_an_expression_in_a_constant_function() {
+    let source = |body: &str| {
+        format!(
+            "module m; typedef struct {{ int a; string s; int b[2]; }} st_t; typedef enum {{A, B, C}} e_t; \
+             localparam st_t T = '{{a: 3, s: \"x\", b: '{{4, 5}}}}; localparam e_t E = B; localparam string P = \"abc\"; \
+             function automatic int f(); string s = \"abcdef\"; st_t t = '{{a: 6, s: \"yz\", b: '{{7, 8}}}}; \
+             int q[$]; int d[]; int aa[string]; string key; int x; int r; \
+             q.push_back(1); q.push_back(2); d = new[2]; d[0] = 7; d[1] = 8; aa[\"x\"] = 1; aa[\"y\"] = 2; \
+             {body} return r; endfunction localparam int R = f(); endmodule"
+        )
+    };
+    for (body, expected) in [
+        ("r = (s).len();", 6),
+        ("r = (t).b[1];", 8),
+        ("r = (t).s.len() + (T).s.len();", 3),
+        ("r = P.substr(0, 1).len();", 2),
+        ("r = (E).next().name().len();", 1),
+        ("r = e_t'(A).name().len() * 10 + (E).num();", 13),
+        ("r = (q).size();", 2),
+        ("r = (d).size();", 2),
+        ("r = (aa).num();", 2),
+        ("r = (aa).exists(\"x\") * 10 + (aa).exists(\"z\");", 10),
+        ("r = s.substr(0, 1)[7];", 0),
+        ("r = s[1];", 98),
+        ("r = 1; void'(s.substr(0, 1).len());", 1),
+        ("r = 1; void'((s).toupper());", 1),
+        ("r = 1; s.substr(0, 1).len();", 1),
+        ("r = 1; (s).len;", 1),
+        ("r = 1; void'((s).len);", 1),
+        ("for (int i = 0; i < 1; (s).len(), i++) r = r + 1;", 1),
+        (
+            "for (int i = 0; i < 1; i = s.substr(0, 1).len()) begin r = (q).size(); break; end",
+            2,
+        ),
+        (
+            "if ((aa).first(key)) begin r = (key == \"x\") ? 70 : 80; \
+             if ((aa).next(key)) r = r + ((key == \"y\") ? 1 : 0); end",
+            71,
+        ),
+        (
+            "r = (q).size() * 1000000 + (d).size() * 100000 + (aa).num() * 10000 \
+             + (aa).exists(\"x\") * 1000 + (s).len() * 10 + (t).b[1] + s.substr(0, 1)[7]; \
+             if ((aa).first(key)) r = r * 100 + 71;",
+            222_106_871,
+        ),
+        (
+            "if ((s).len() == 6 && (t).s == \"yz\" && s.substr(0, 1) == \"ab\") r = 1;",
+            1,
+        ),
+        (
+            "case (s.substr(0, 1)) \"ab\": r = 1; default: r = 2; endcase",
+            1,
+        ),
+    ] {
+        let source = source(body);
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+        let value = scope
+            .lookup(&["R"])
+            .and_then(|binding| binding.value().and_then(|value| value.to_i128()));
+        assert_eq!(value, Some(expected), "{body}");
+    }
+    for (body, at, unsupported) in [
+        (
+            "x = $bits((q).pop_front);",
+            "pop_front",
+            "the `pop_front` method of a dynamic array or a queue, which writes it, called on the value of an expression",
+        ),
+        (
+            "x = $bits((q).pop_front());",
+            "pop_front",
+            "the `pop_front` method of a dynamic array or a queue, which writes it, called on the value of an expression",
+        ),
+        (
+            "x = (q).pop_front();",
+            "pop_front",
+            "the `pop_front` method of a dynamic array or a queue, which writes it, called on the \
+             value of an expression",
+        ),
+        (
+            "x = (q).delete();",
+            "delete",
+            "the `delete` method of a dynamic array or a queue, which writes it, called on the \
+             value of an expression",
+        ),
+        (
+            "x = (d).delete();",
+            "delete",
+            "the `delete` method of a dynamic array or a queue, which writes it, called on the \
+             value of an expression",
+        ),
+        (
+            "x = (aa).delete();",
+            "delete",
+            "the `delete` method of an associative array, which writes it, called on the value of \
+             an expression",
+        ),
+        (
+            "x = (q).sum();",
+            "sum",
+            "the `sum` method of a queue in a constant function",
+        ),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.errors().is_empty(), "{body}: {diagnostics:?}");
+        let [reported] = diagnostics.unsupported_constructs() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert!(
+            reported.message.contains(unsupported),
+            "{body}: {}",
+            reported.message
+        );
+        let (start, end) = reported.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}");
+    }
+    for (body, at, message) in [
+        ("r = 1; (t).a;", "a", "is not a method of a value"),
+        ("r = 1; void'((t).a);", "a", "is not a method of a value"),
+        (
+            "for (int i = 0; i < 1; (t).a, i++) r = 1;",
+            "a",
+            "is not a method of a value",
+        ),
+        (
+            "x = (s).putc(0, \"z\");",
+            "putc",
+            "the `putc` method of a string gives no value: it writes the string it is called on, \
+             and is called as a statement",
+        ),
+        (
+            "x = s.substr(0, 1).bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "x = (s).substr(1).len();",
+            "(s).substr(1)",
+            "the `substr` method of a string takes 2 arguments, not 1",
+        ),
+        (
+            "x = (t).z;",
+            "z",
+            "`struct { int a, string s, int $ [0:1] b }` has no member `z`",
+        ),
+        (
+            "x = (t).a(1);",
+            "a",
+            "`a` is not a method of a value of type `struct { int a, string s, int $ [0:1] b }`",
+        ),
+        (
+            "x = (s).getc;",
+            "getc",
+            "`getc` is a method of a string: call it with parentheses and its required arguments",
+        ),
+        (
+            "x = s.bogus().len();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{body}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", error.message);
+    }
+}
+
+/// A method called on the value of an expression in a statement of a
+/// constant function that does not run is checked as one that runs: a name
+/// that is no method, a member a struct does not have, a method that needs
+/// its parentheses and a wrong count of arguments are errors once, where
+/// they are where the statement runs (IEEE 1800-2017 Annex A.8.1, §6.16,
+/// §6.19.5, §6.7). The operand of a type query is not evaluated.
+#[test]
+fn a_method_on_the_value_of_an_expression_is_checked_where_its_statement_does_not_run() {
+    let source = |body: &str| {
+        format!(
+            "module m; typedef struct {{ int a; string s; }} st_t; typedef enum {{A, B}} e_t; \
+             localparam e_t E = B; localparam string P = \"abc\"; \
+             function automatic int f(); string s = \"abc\"; st_t t; st_t rows[2]; int q[$]; int x; \
+             {body} return 1; endfunction localparam int R = f(); endmodule"
+        )
+    };
+    for (body, at, message) in [
+        ("if (0) (t).a;", "a", "is not a method of a value"),
+        ("if (0) void'((t).a);", "a", "is not a method of a value"),
+        (
+            "for (int i = 0; i < 0; (t).a, i++) x = 1;",
+            "a",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) x = rows[(s).bogus()].s.len();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        ("if (0) x = (e_t).num();", "(e_t)", "is a type, not a value"),
+        (
+            "if (0) x = (s).len with (1);",
+            "with (1)",
+            "`len` does not accept a `with` clause",
+        ),
+        (
+            "if (0) x = (s).getc((s).bogus());",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) x = (s).getc(s.len(1));",
+            "s.len(1)",
+            "takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = s.substr(0, 1).bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) x = s.substr(0, 1).len(1);",
+            "s.substr(0, 1).len(1)",
+            "the `len` method of a string takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = (s).substr(1).len();",
+            "(s).substr(1)",
+            "the `substr` method of a string takes 2 arguments, not 1",
+        ),
+        (
+            "if (0) x = (s).len(2);",
+            "(s).len(2)",
+            "the `len` method of a string takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = (t).z;",
+            "z",
+            "`struct { int a, string s }` has no member `z`",
+        ),
+        (
+            "if (0) x = (t).a(1);",
+            "a",
+            "`a` is not a method of a value of type `struct { int a, string s }`",
+        ),
+        (
+            "if (0) x = (q).bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `int $ [$]`",
+        ),
+        (
+            "if (0) x = (q).size(1);",
+            "(q).size(1)",
+            "the `size` method of a dynamic array or a queue takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = (E).name(1);",
+            "(E).name(1)",
+            "the `name` method of an enum takes no arguments, not 1",
+        ),
+        (
+            "if (0) x = (s).getc;",
+            "getc",
+            "`getc` is a method of a string: call it with parentheses and its required arguments",
+        ),
+        (
+            "if (0) x = s.bogus().len();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        (
+            "if (0) x = P.substr(0, 1).bogus();",
+            "bogus",
+            "`bogus` is not a method of a value of type `string`",
+        ),
+        // Every statement of a body that does not run.
+        (
+            "while (0) x = (s).bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "do x = 1; while ((s).bogus());",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "for (x = 0; x < 0; x = x + 1) x = (s).bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "repeat (0) x = (s).bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "x = 0 ? (s).bogus() : 1;",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "x = 1 ? 1 : (s).bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "case (x) 0: x = 1; default: x = (s).bogus(); endcase",
+            "bogus",
+            "is not a method",
+        ),
+        (
+            "if (x) x = (s).bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "foreach (q[i]) x = (s).bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) if (x) x = (s).bogus();",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) begin int y = s.substr(0, 1).bogus(); end",
+            "bogus",
+            "is not a method of a value",
+        ),
+        (
+            "if (0) if (x) x = (s).bogus;",
+            "bogus",
+            "a value of type `string` has no method `bogus`",
+        ),
+    ] {
+        let source = source(body);
+        let (_, diagnostics) = common::module_reporting_sv(&source);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{body}: {diagnostics:?}");
+        };
+        assert!(error.message.contains(message), "{body}: {}", error.message);
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{body}: {}", error.message);
+    }
+
+    // What each method takes, and the operand of a type query, which is not
+    // evaluated. A method that writes what it is called on is reported
+    // where its statement runs, as not read.
+    for body in [
+        "if (0) x = s.substr(0, 1).len() + (s).toupper().len() + (t).a + (q).size() + (E).name().len() + (s).len;",
+        "if (0) x = $bits(s.substr(0, 1).bogus()) + $bits((s).len(1));",
+        "if (0) x = (s).getc($bits((s).bogus()));",
+        "if (0) x = (s).putc(0, \"z\");",
+        "if (0) x = (q).pop_front();",
+    ] {
+        let (_, diagnostics) = common::module_reporting_sv(&source(body));
+        assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+    }
+}
+
+/// Iterators can write a selector or method receiver before it is read.
+/// The enum queries use the declared type without executing a queue pop.
+#[test]
+fn a_method_on_the_value_of_an_expression_preserves_side_effects() {
+    for (body, expected) in [
+        ("a[9] = 1; return q[(a).first(q[1])];", 9),
+        ("a[3] = 1; return b.exists((a).first(b[1]));", 1),
+        ("a[3] = 1; return ((b)).exists(a.first(b[1]));", 1),
+        ("a[3] = 1; return (b).exists((a).first(b[1]));", 1),
+        (
+            "a[3] = 1; return (b).first(q[(a).first(b[1])]) * 10 + q[1];",
+            11,
+        ),
+        ("n = eq.pop_front().num(); return 10*n + eq.size();", 21),
+        ("n = eq.pop_front().num; return 10*n + eq.size();", 21),
+        ("n = (eq.pop_front).num(); return 10*n + eq.size();", 21),
+        ("n = eq.pop_back().last; return 10*n + eq.size();", 11),
+        ("n = eq.pop_front().first(); return 10*n + eq.size();", 1),
+        ("n = eq.pop_front().next(); return 10*n + eq.size();", 10),
+    ] {
+        let source = format!(
+            "module m; typedef enum {{ A, B }} e_t;              function automatic int f(); int q[$] = '{{1, 2}}; int a[int]; int b[int];              e_t eq[$] = '{{A}}; int n; {body} endfunction localparam int R = f(); endmodule"
+        );
+        let (scope, diagnostics) = module_reporting_sv(&source);
+        assert!(diagnostics.all().is_empty(), "{body}: {diagnostics:?}");
+        let value = scope
+            .lookup(&["R"])
+            .and_then(|binding| binding.value().and_then(|value| value.to_i128()));
+        assert_eq!(value, Some(expected), "{body}");
+    }
+}

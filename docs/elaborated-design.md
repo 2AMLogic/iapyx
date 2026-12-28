@@ -361,7 +361,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   is its least significant bit; a size-only instance array `[N]` has
   the bounds `[0:N-1]`. The bits are read of a name, a select of a name,
   a concatenation, a replication, an integer literal, an operator
-  expression, a call or a select of a name that is no select of a single
+  expression, a call, a multidimensional packed name read whole or a
+  select of a name that is no select of a single
   packed vector (IEEE 1800 §23.3.3, §28.3.6, numbered as Verilator 5.054
   cites them). An operator expression is as wide as its self-determined
   type, which the typing layer reads as the actual is lowered (IEEE
@@ -402,8 +403,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   an input, or a slice of a multidimensional packed value (IEEE 1364-2005
   §5.2.1; IEEE 1800 §11.5.1), and a share of it names its bits by the
   packed indices the declaration leaves, in their direction: `words[0][5]`
-  and `words[0][4]` of a word declared `[5:4]`. A gate or module array can
-  drive a packed select of a word. For `wire [7:4] words [0:1]`, the outputs
+  and `words[0][4]` of a word declared `[5:4]`. A multidimensional packed
+  name read whole is read so too, as a select of it naming every element
+  is: `.b(p)` of `reg [2:0][1:0] p` binds as `.b(p[2:0])` does, and a port
+  of three bits takes `{p[2], p[1][1]}` and `{p[1][0], p[0]}` for its
+  shares. A gate or module array can drive
+  a packed select of a word. For `wire [7:4] words [0:1]`, the outputs
   of `buf b[1:0](words[0][6:5], a)` connect to `words[0][6]` and
   `words[0][5]` in that order. A share that does not start
   and end between the elements of a multidimensional value is a
