@@ -136,7 +136,9 @@ ambiguous, so an `x` or a `z` bit is not equal to itself; two variable-size
 arrays of different lengths differ, and two associative arrays agree when
 each key of one names an entry of the other whose element agrees. The bit is
 `bit` when each operand is of a two-state type in every part, and `logic`
-otherwise. The other comparison operators take no unpacked operand.
+otherwise. `===` and `!==` compare the same operands, each bit of a part, an
+`x` or a `z` included, matching the same bit alone (§11.4.5). The relational
+and wildcard operators take no unpacked operand.
 
 An assignment pattern has the type of its target (IEEE 1800-2017 §10.9),
 so it is read where a target is known: at the top of an initializer, in
@@ -319,7 +321,11 @@ select uses the updated queue. This also applies to a queue in a struct
 member or an array element. Earlier indices are evaluated once. With
 `q = '{1, 3, 7}`, the slice `q[q.pop_front():$]` gives `'{7}`.
 A string-width query such as `$bits(a[1].pop_front())` reads the selected
-string and preserves the queue when `a` is a const local.
+string and preserves the queue when `a` is a const local. Of a queue that is
+not `const`, `$bits` reads the pop for its type and its value only where the
+width depends on it: a queue of strings loses the element, as Verilator 5.054
+reads it at run time, and a queue of `int` keeps it, the width of `int`
+coming from its type.
 `delete`, `pop_front` and `pop_back` take no argument they require, so each
 is also written without its parentheses (Annex A.8.2): `q.delete;`,
 `q.pop_front;` and `x = q.pop_front + 1`. The path is then the call with no
@@ -338,6 +344,18 @@ parentheses (`Evaluator::no_arguments`). Icarus Verilog 13.0 and Verilator
 5.054 read the spellings without parentheses at run time, and part on which
 of two pops in one expression comes first: this crate reads the left one
 first, as Icarus Verilog does.
+A method that gives a value and needs no argument is written without its
+parentheses as a statement of a constant function too (Annex A.8.2; §13.4):
+`s.len;`, `e.next;`, `q.size;` and `void'(s.len);`. `Frame::bare_method_statement`
+reads the path as the expression it stands in is and does without the value,
+on a variable of the function, an argument, a member or an element of one, a
+`const` variable and a constant of the scope; a method that writes an array
+is read before it. A path that is one name alone, `s;`, is a call by its
+name of what is no task or function, and is refused at the name where the
+name is a variable, an argument or a constant (`Frame::name_alone`), in a
+statement that runs and in one that does not, as Verilator 5.054 refuses it
+at compile time. Before, the first was refused as a call of the name the
+path starts with, and the second only where the statement ran.
 Before a constant function runs, its declaration pass checks method names
 and argument counts in `Frame::check_method_arguments`. It types the
 receiver without reading arguments and skips the operand of a type query.
@@ -634,6 +652,9 @@ In SystemVerilog a constant function can call a function as a statement, written
 `Frame::call_statement` runs it as a call read for a value runs and does
 without the value it gives. A function declared `void` is called this way
 alone; a task and a system task are not called from a constant function.
+A method that gives a value, written without its parentheses as a statement,
+`s.len;` or `void'(s.len);`, is read the same way, and a name alone that is
+no task or function, `s;`, is an error at the name.
 A constant function can also assign to a character with `s[i] = c`
 (§6.16.2). Compound assignments and increments read the selected byte
 before writing it back.

@@ -13,7 +13,7 @@ the differential test below.
 ## The scalar drive
 
 A [`Scalar`](../iapyx/src/design/gate.rs) is a value and a
-[`Drive`](../../iapyx-value/src/strength.rs), one strength level per side:
+[`Drive`](../iapyx-value/src/strength.rs), one strength level per side:
 the 0 side applies while the value is `0` or `x`, the 1 side while it is `1`
 or `x`, and `z` drives nothing (§7.10). This is what a net resolution
 consumes, so one type is both what a terminal reads and what an output

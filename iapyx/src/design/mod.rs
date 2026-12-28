@@ -615,6 +615,30 @@ pub struct Design {
     /// The hierarchical name each expression was written as, `u[1].x`, with
     /// its indexes evaluated: the text of the reference.
     reference_names: HashMap<ExprId, Box<str>>,
+    /// What elaboration knows of the expressions of the specify blocks,
+    /// which an annotator reads.
+    specify: SpecifyFacts,
+}
+
+/// What elaboration read of the specify blocks beside their expressions.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SpecifyFacts {
+    /// The value of each constant expression under the `min`, `typ` and
+    /// `max` selections, as the constant evaluator gives it.
+    pub constants: HashMap<ExprId, [Option<Const>; 3]>,
+    /// Each condition as the source spells it, white space apart.
+    pub conditions: HashMap<ExprId, Box<str>>,
+    /// The bits each terminal names: the lowest, counted from the least
+    /// significant bit of its object, and how many.
+    pub terminals: HashMap<ExprId, (u64, u64)>,
+    /// The specparams the value of each specparam reads.
+    pub specparam_reads: HashMap<ObjectId, Vec<ObjectId>>,
+    /// The value of each specparam under the `min`, `typ` and `max`
+    /// selections.
+    pub specparam_values: HashMap<ObjectId, [Option<Const>; 3]>,
+    /// The values of the constant select operands of port connections that
+    /// are not literals.
+    pub select_constants: HashMap<ExprId, i64>,
 }
 
 /// Puts a design together, table by table.
@@ -649,6 +673,7 @@ impl Builder {
                 ref_bindings: HashMap::new(),
                 port_selects: HashMap::new(),
                 reference_names: HashMap::new(),
+                specify: SpecifyFacts::default(),
             },
         }
     }
@@ -789,6 +814,11 @@ impl Builder {
     }
 
     /// Gives an instance a module path of one of its specify blocks.
+    /// The record of what an annotator reads of the specify blocks.
+    pub fn specify_facts(&mut self) -> &mut SpecifyFacts {
+        &mut self.design.specify
+    }
+
     pub fn add_path(&mut self, path: ModulePath) -> PathId {
         let id = PathId::from(self.design.paths.len() as u32);
         self.design.instances[path.instance.index()].paths.push(id);
@@ -1002,6 +1032,10 @@ impl Design {
     /// `Port::object_name` names.
     pub fn port_select(&self, instance: InstanceId, port: usize) -> Option<ExprId> {
         self.port_selects.get(&(instance, port as u32)).copied()
+    }
+
+    pub(crate) fn specify_facts(&self) -> &SpecifyFacts {
+        &self.specify
     }
 
     pub fn types(&self) -> &[Type] {
