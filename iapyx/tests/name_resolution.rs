@@ -11904,6 +11904,238 @@ fn an_end_label_names_the_declaration_it_closes() {
     assert!(matches!(target(&design, "f"), Target::Symbol(_)));
 }
 
+#[test]
+fn the_end_label_of_a_verification_construct_names_the_declaration_it_closes() {
+    // `endgroup [ : covergroup_identifier ]` (A.2.11), `endsequence` and
+    // `endproperty` (A.2.10) and `endclocking` (A.6.11).
+    let closed = |what: &str, name: &str, keyword: &str, clause: &str| {
+        format!("`other` does not name the {what} `{name}` it closes: the label of `{keyword}` is the name of the {what} ({clause})")
+    };
+    let covergroup = closed("covergroup", "cg", "endgroup", "A.2.11");
+    let sequence = closed("sequence", "s", "endsequence", "A.2.10");
+    let property = closed("property", "p", "endproperty", "A.2.10");
+    let clocking = closed("clocking block", "ck", "endclocking", "A.6.11");
+    let top = "module top; endmodule\n";
+    for (program, message) in [
+        (
+            "module top; covergroup cg; endgroup : other endmodule\n".to_owned(),
+            &covergroup,
+        ),
+        // An embedded covergroup is a variable of the class (§19.4).
+        (
+            format!("class c; covergroup cg; endgroup : other endclass\n{top}"),
+            &covergroup,
+        ),
+        (
+            "module top; sequence s; 1; endsequence : other endmodule\n".to_owned(),
+            &sequence,
+        ),
+        (
+            format!("package pk; sequence s; 1; endsequence : other endpackage\n{top}"),
+            &sequence,
+        ),
+        (
+            "module top; property p; 1; endproperty : other endmodule\n".to_owned(),
+            &property,
+        ),
+        (
+            format!("checker k; property p; 1; endproperty : other endchecker\n{top}"),
+            &property,
+        ),
+        (
+            "module top; logic c; clocking ck @(posedge c); endclocking : other endmodule\n"
+                .to_owned(),
+            &clocking,
+        ),
+        (
+            "module top; logic c; default clocking ck @(posedge c); endclocking : other endmodule\n"
+                .to_owned(),
+            &clocking,
+        ),
+        (
+            "module top; logic c; global clocking ck @(posedge c); endclocking : other endmodule\n"
+                .to_owned(),
+            &clocking,
+        ),
+    ] {
+        let parsed = iapyx_syntax::parse_systemverilog(&program);
+        assert!(parsed.is_ok(), "{program}\n{}", parsed.render("t.sv"));
+        let design = resolve(&program);
+        let rendered = rendered(&design);
+        assert_eq!(rendered.len(), 1, "{program}\n{}", design.render());
+        assert!(
+            rendered[0].contains(message.as_str()),
+            "{} does not contain {message:?}",
+            rendered[0]
+        );
+        assert!(
+            reference(&design, "other").target.is_none(),
+            "{program}\n{}",
+            design.render()
+        );
+    }
+    // A label that names the declaration is a reference to it, escaped or not.
+    let design = resolve(concat!(
+        "module top;\n",
+        "  logic c;\n",
+        "  covergroup cg; endgroup : cg\n",
+        "  sequence s; 1; endsequence : s\n",
+        "  property p; 1; endproperty : p\n",
+        "  clocking \\ck @(posedge c); endclocking : ck\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let symbols = design.symbols_of(body(&design, "top"));
+    for name in ["cg", "s", "p", "ck"] {
+        let declared = symbols.get(name).copied().map(Target::Symbol);
+        assert!(declared.is_some(), "{name}");
+        assert_eq!(Some(target(&design, name)), declared, "{name}");
+    }
+}
+
+#[test]
+fn assertion_end_labels_in_a_clocking_block_name_its_local_declarations() {
+    let program = concat!(
+        "module top; logic c, s, p;\n",
+        "  clocking ck @(posedge c);\n",
+        "    sequence s; c; endsequence : s\n",
+        "    property p; s; endproperty : p\n",
+        "    assert property (p);\n",
+        "  endclocking : ck\n",
+        "  default clocking ck;\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let module = design.symbols_of(body(&design, "top"));
+    let clocking = design.symbol(module["ck"]).members.unwrap();
+    for (name, kind) in [("s", SymbolKind::Sequence), ("p", SymbolKind::Property)] {
+        let local = design.symbols_of(clocking)[name];
+        assert_eq!(design.symbol(local).kind, kind);
+        assert_ne!(local, module[name]);
+        // Both the closing label and the use in the next item name the local.
+        let targets: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|r| r.node.text() == name)
+            .map(|r| r.target)
+            .collect();
+        assert_eq!(targets, [Some(Target::Symbol(local)); 2], "{name}");
+    }
+
+    let wrong = program
+        .replace("endsequence : s", "endsequence : p")
+        .replace("endproperty : p", "endproperty : s");
+    let design = resolve(&wrong);
+    reports(
+        &design,
+        &[
+            "`p` does not name the sequence `s` it closes",
+            "`s` does not name the property `p` it closes",
+        ],
+    );
+    for diagnostic in design.diagnostics() {
+        let label = design
+            .references()
+            .iter()
+            .find(|r| r.node.text_range() == diagnostic.range)
+            .unwrap();
+        assert_eq!(label.target, None);
+    }
+
+    // A clocking block's lexical scope is not a type or package scope for `::`.
+    let scoped = program.replace("property (p)", "property (ck::p)");
+    one_error(
+        &resolve(&scoped),
+        &["`::` needs a package, a type or a class (ck::p)"],
+    );
+}
+
+#[test]
+fn an_unnamed_clocking_block_does_not_declare_its_end_label() {
+    for qualifier in ["default", "global"] {
+        let program = format!(
+            "module top; logic c; {qualifier} clocking @(posedge c); endclocking : ghost endmodule"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert!(!design
+            .symbols_of(body(&design, "top"))
+            .contains_key("ghost"));
+        assert!(!design
+            .references()
+            .iter()
+            .any(|r| r.node.text() == "ghost" && r.target.is_some()));
+    }
+}
+
+#[test]
+fn a_clocking_signal_is_a_member_of_its_block() {
+    let program = concat!(
+        "module top; logic clk, sampled;\n",
+        "  clocking cb @(posedge clk);\n",
+        "    input sampled;\n",
+        "    sequence s; cb.sampled; endsequence : s\n",
+        "  endclocking : cb\n",
+        "  initial $display(cb.sampled);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let module = design.symbols_of(body(&design, "top"));
+    let members = design.symbol(module["cb"]).members.unwrap();
+    let signal = design.symbols_of(members)["sampled"];
+    assert_eq!(design.symbol(signal).kind, SymbolKind::ClockingSignal);
+    let targets: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|r| r.node.text() == "cb.sampled")
+        .map(|r| r.target)
+        .collect();
+    assert_eq!(targets, [Some(Target::Member(signal)); 2]);
+    // The block's own event reads the module's signal, not the clocking one.
+    let clock = design.references().iter().find(|r| r.node.text() == "clk");
+    assert_eq!(clock.unwrap().target, Some(Target::Symbol(module["clk"])));
+    let s = design.symbols_of(members)["s"];
+    assert!(design
+        .references()
+        .iter()
+        .any(|r| r.node.text() == "s" && r.target == Some(Target::Symbol(s))));
+
+    one_error(
+        &resolve(&program.replace("$display(cb.sampled)", "$display(cb.other)")),
+        &["`cb` is a clocking block and has no member `other`"],
+    );
+}
+
+#[test]
+fn a_default_clocking_selection_names_a_clocking_block() {
+    let program = concat!(
+        "module top; logic c;\n",
+        "  default clocking cb;\n",
+        "  clocking cb @(posedge c); endclocking\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let module = design.symbols_of(body(&design, "top"));
+    let selected: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|r| r.node.text() == "cb")
+        .map(|r| r.target)
+        .collect();
+    assert_eq!(selected, [Some(Target::Symbol(module["cb"]))]);
+
+    for (name, message) in [
+        ("c", "`c` is a variable, not a clocking block (§14.11)"),
+        ("missing", "`missing` is not declared"),
+    ] {
+        let wrong = program.replace("default clocking cb", &format!("default clocking {name}"));
+        one_error_at(&wrong, 2, &format!("{name};"), &[message.to_owned()]);
+    }
+}
+
 // ---- covergroups (§19.3–§19.10)
 
 /// `one_error_at`, with the fragments of the diagnostic as literals.
