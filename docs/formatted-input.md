@@ -8,7 +8,8 @@ needs, and returns the assignments in order, what the call returns, how many
 bytes it consumed and one diagnostic per broken rule. Nothing executes a
 task and no file is read: a file caller passes the bytes it holds and seeks
 to where `consumed` says, and a literal that did not match stays for the
-next read. `$value$plusargs` is not built on it yet.
+next read. `$value$plusargs` converts by its own rules, in
+[`iapyx::plusargs`](#plusargs).
 
 `iapyx/tests/scan_differential.rs` writes its case table as one module, runs
 it through both pinned references and compares what each call returned, the
@@ -110,3 +111,69 @@ above.
   the unit test holds its behaviour.
 - `%v`, `%m`, `%l` and a malformed conversion, which both references refuse
   or stop on; the unit test holds their behaviour.
+
+## Plusargs
+
+`iapyx::plusargs` evaluates `$test$plusargs` and `$value$plusargs` over an
+ordered list of command-line arguments (IEEE 1800-2017 §21.6). Both
+functions are pure; nothing executes a call yet. Only an argument that
+starts with `+` takes part, and the `+` is not matched. Matching is by
+prefix, case included, and the first argument that matches is used. Leading
+NUL bytes of the string, the padding of an integral variable, are ignored.
+
+`$test$plusargs` returns 1 on a match. `$value$plusargs` returns 0 when
+nothing matches and leaves its variable alone. On a match it converts the
+whole remainder of the argument:
+
+| Conversion | Remainder |
+|---|---|
+| `%d` | An optional `+` or `-`, then decimal digits, with `_` after the first. A lone `x`, `z` or `?` without a sign is the whole value. |
+| `%b` `%o` `%h` `%x` | An optional sign, then digits of the base with `x`, `z` and `?` (`z`), with `_` after the first. A leading `x` or `z` digit extends the value, as in a literal (§5.7.1). |
+| `%e` `%f` `%g` | A decimal real, `inf` or `nan`, after any white space. |
+| `%s` | Every byte, white space included. |
+
+Each letter may be uppercase and may follow leading zeros (`%0H`). `%%` in
+the text before the conversion is one `%`. An empty remainder is zero, or the
+empty string. A value is zero-extended or truncated to its variable, a
+negative one in two's complement (§21.6). A character the conversion does
+not allow makes the whole value `'bx`, which is 0 in a two-state or real
+variable (§21.6, §6.11.2, §6.12.1); no digits before it are kept. A real
+rounds into an integral variable and an integer converts into a real one
+(§6.12.1).
+
+A format without one of these conversions returns 0 and assigns nothing.
+Characters after the conversion are ignored. A numeric conversion into a
+`string`, or `%s` into a `real`, returns nonzero and assigns nothing. Each of
+these, and an illegal character, is reported as a `plusargs::Problem`.
+
+### Where the references part
+
+`iapyx/tests/plusargs_differential.rs` passes one argument list to both
+pinned references and compares what each call returned and every variable.
+Verilator holds two states, so `x` and `z` are compared as 0.
+
+```sh
+PATH="$PWD/tools/oracle:$PATH" IAPYX_REQUIRE_ORACLES=1 \
+  cargo test -p iapyx --test plusargs_differential -- --nocapture
+```
+
+| Case | iapyx | Icarus Verilog 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| An illegal digit after a valid one (`1q` under `%d` `%o` `%h` `%b`) | `'bx` | `'bx`, with a warning | Keeps the leading digits: `8'h01` |
+| `x` from an illegal digit into `int` | 0 | Writes `x` | Keeps the leading digits |
+| `x` and `z` digits into `int` | 0 | Writes them | 0 |
+| A real followed by other characters (`1.5abc`, `1_000.5`) | 0.0 | The leading number, with a warning | The leading number |
+| `+7` under `%d` | 7 | `'bx` | 7 |
+| `_10` under `%d` | `'bx` | `'bx` | 10 |
+| ` 12` under `%d` | `'bx` | `'bx` | 12 |
+| `?` under `%d` | `z` | `x` | 0 |
+| `-` alone under `%d` | `'bx` | 0 | 0 |
+| An empty remainder under `%h` | 0 | `'bx` | 0 |
+| `-5` under `%h` | Two's complement | Two's complement | 5 |
+| A decimal number wider than 64 bits | The low bits | The low bits | Saturates |
+| `%d` into a `real` | The number | The number | The integer's bits as a `real` |
+| A real into an integral variable | Rounded | Rounded | 0 |
+
+The test leaves out of the Icarus Verilog run the calls that abort it:
+`%00d`, `%%`, a width such as `%5d`, a format that ends before its
+conversion and `%c`. Verilator runs them as iapyx does.
