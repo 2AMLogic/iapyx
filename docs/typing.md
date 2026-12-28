@@ -579,6 +579,19 @@ Repeated calls in one evaluation reuse the checks for foreach headers and call
 arguments, along with local parameters of the same function declaration.
 Constant functions run during these declaration checks share a second statement
 budget of the same size as the execution budget.
+A constant function returns a string, an unpacked struct or an array of any
+kind as it returns an integral or a real value (IEEE 1800-2017 §13.4,
+§13.4.1; §6.16, §6.8, §7.4 to §7.10): the type before the function's name is
+its return type, read through a typedef or written inline, and the variable
+of its name has that type in the body. `return expression;` converts the
+expression to the return type as an assignment does, and a value of another
+type is reported at the expression; a function that ends without a `return`
+or an assignment to its name gives the default value of the return type.
+The call gives a value of the return type wherever an expression is read: a
+member, an element, a method or a select after it reads that value as it
+reads a constant's, and it is passed whole to a formal of its type. A
+method that writes what it is called on has no variable to write on such a
+value and is reported as on the value of any expression.
 `new [ size ]` gives a dynamic array of the function as many elements as
 its size names, each the default value of its type, the elements of the
 array the value in parentheses names, which shall be one array the
@@ -638,10 +651,10 @@ left-hand side or a slice on which a writing method is called, a
 dimension that follows an empty loop variable,
 a `case ... matches` statement in a constant function, a statement of a
 constant function that is a cast to `void` of an expression other than a
-subroutine call, a function whose return type is a string, an unpacked
-struct or an unpacked array, classes, interfaces, tagged unions, randomize,
+subroutine call, classes, interfaces, tagged unions, randomize,
 and any name or type in another scope. A packed struct can be returned and
-selected from directly, as in `mk(7).a`.
+selected from directly, as in `mk(7).a`, and so can a string, an unpacked
+struct or an array.
 
 ## Tests
 
